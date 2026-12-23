@@ -603,6 +603,25 @@ fn build_bookmark_frame(meta: &ResourceMeta, rev: u64) -> Bytes {
     Bytes::from(buf)
 }
 
+fn build_initial_events_end_bookmark_frame(meta: &ResourceMeta, rev: u64) -> Bytes {
+    let bm = json!({
+        "type": "BOOKMARK",
+        "object": {
+            "apiVersion": meta.api_version,
+            "kind": meta.kind,
+            "metadata": {
+                "resourceVersion": rev.to_string(),
+                "annotations": {
+                    "k8s.io/initial-events-end": "true"
+                }
+            }
+        }
+    });
+    let mut buf = serde_json::to_vec(&bm).unwrap_or_default();
+    buf.push(b'\n');
+    Bytes::from(buf)
+}
+
 fn build_added_frame(raw_obj: &[u8]) -> Bytes {
     let mut buf = Vec::with_capacity(raw_obj.len() + 30);
     buf.extend_from_slice(br#"{"type":"ADDED","object":"#);
@@ -1322,19 +1341,25 @@ async fn dispatch_request(
     if is_watch {
         let prefix = storage_prefix(&route.group, route.plural, route.namespace);
         let selector = query.get("labelSelector").cloned().unwrap_or_default();
+        let field_selector = query.get("fieldSelector").cloned().unwrap_or_default();
         let requested_rv = query
             .get("resourceVersion")
             .and_then(|s| s.parse::<u64>().ok());
         let allow_bookmarks = query
             .get("allowWatchBookmarks")
             .is_some_and(|v| v == "true" || v == "1");
+        let send_initial_events = query
+            .get("sendInitialEvents")
+            .is_some_and(|v| v == "true" || v == "1");
         return start_watch_stream(
             Arc::clone(&state),
             meta,
             prefix,
             selector,
+            field_selector,
             requested_rv,
             allow_bookmarks,
+            send_initial_events,
             version,
         );
     }
@@ -3211,13 +3236,16 @@ fn finalize_object_deletion(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_watch_stream(
     state: Arc<ShimState>,
     meta: ResourceMeta,
     prefix: String,
     selector: String,
+    field_selector: String,
     requested_rv: Option<u64>,
     allow_bookmarks: bool,
+    send_initial_events: bool,
     version: Version,
 ) -> Response<ShimBody> {
     // Subscribe BEFORE collecting replay state so no concurrent writes are missed.
@@ -3234,10 +3262,53 @@ fn start_watch_stream(
         let _guard = ActiveStreamGuard {
             hub: Arc::clone(&state.watch_hub),
         };
-        let mut last_sent_rev: u64 = requested_rv.unwrap_or(0);
+        let mut last_sent_rev: u64 = if send_initial_events {
+            0
+        } else {
+            requested_rv.unwrap_or(0)
+        };
+        let has_filters = !selector.is_empty() || !field_selector.is_empty();
 
-        // 1. Optional resourceVersion resume replay without duplicates.
-        if let Some(min_rev) = requested_rv {
+        // 1. K8s 1.38 WatchListClient (sendInitialEvents=true) or resourceVersion resume replay.
+        if send_initial_events {
+            let mut initial_items: Vec<(u64, Bytes)> = Vec::new();
+            let entries = state.store.list_prefix(prefix.as_bytes());
+            for entry in entries {
+                let raw = trim_ascii_bytes(&entry.value);
+                if !is_json_object(raw) {
+                    continue;
+                }
+                if has_filters {
+                    let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
+                        continue;
+                    };
+                    if (!selector.is_empty() && !matches_label_selector(&obj, &selector))
+                        || (!field_selector.is_empty()
+                            && !matches_field_selector(&obj, &field_selector))
+                    {
+                        continue;
+                    }
+                }
+                initial_items.push((entry.mod_revision, build_added_frame(raw)));
+            }
+            initial_items.sort_by_key(|(rev, _)| *rev);
+            for (rev, frame) in initial_items {
+                if tx.send(frame).await.is_err() {
+                    return;
+                }
+                if rev > last_sent_rev {
+                    last_sent_rev = rev;
+                }
+            }
+            let current_rev = state.store.current_revision();
+            if current_rev > last_sent_rev {
+                last_sent_rev = current_rev;
+            }
+            let bm = build_initial_events_end_bookmark_frame(&meta, last_sent_rev);
+            if tx.send(bm).await.is_err() {
+                return;
+            }
+        } else if let Some(min_rev) = requested_rv {
             let mut replay_items: Vec<(u64, Bytes)> = Vec::new();
             let entries = state.store.list_prefix(prefix.as_bytes());
             for entry in entries {
@@ -3248,11 +3319,14 @@ fn start_watch_stream(
                 if !is_json_object(raw) {
                     continue;
                 }
-                if !selector.is_empty() {
+                if has_filters {
                     let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
                         continue;
                     };
-                    if !matches_label_selector(&obj, &selector) {
+                    if (!selector.is_empty() && !matches_label_selector(&obj, &selector))
+                        || (!field_selector.is_empty()
+                            && !matches_field_selector(&obj, &field_selector))
+                    {
                         continue;
                     }
                 }
@@ -3296,16 +3370,21 @@ fn start_watch_stream(
                             if !ev.key.starts_with(&prefix) {
                                 continue;
                             }
-                            if requested_rv.is_some() && ev.revision <= last_sent_rev {
+                            if (send_initial_events || requested_rv.is_some())
+                                && ev.revision <= last_sent_rev
+                            {
                                 continue;
                             }
-                            if !selector.is_empty()
+                            if has_filters
                                 && let Some(raw) = ev.raw_object.as_ref()
                             {
                                 let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
                                     continue;
                                 };
-                                if !matches_label_selector(&obj, &selector) {
+                                if (!selector.is_empty() && !matches_label_selector(&obj, &selector))
+                                    || (!field_selector.is_empty()
+                                        && !matches_field_selector(&obj, &field_selector))
+                                {
                                     continue;
                                 }
                             }
@@ -4466,6 +4545,87 @@ mod tests {
         assert_eq!(sa["kind"], "ServiceAccount");
         assert_eq!(sa["metadata"]["name"], "default");
         assert_eq!(sa["metadata"]["namespace"], "conformance");
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+    #[tokio::test]
+    async fn watch_list_client_send_initial_events_and_bookmark() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // Pre-seed two ConfigMaps before starting WatchListClient stream.
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some(r#"{"metadata":{"name":"wl-keep","labels":{"app":"wl"}}}"#),
+        )
+        .await;
+        assert_eq!(st, 201);
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some(r#"{"metadata":{"name":"wl-skip","labels":{"app":"other"}}}"#),
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        let mut watch = TcpStream::connect(addr).await.unwrap();
+        watch
+            .write_all(
+                b"GET /api/v1/namespaces/default/configmaps?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&labelSelector=app%3Dwl HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut live_posted = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), watch.read(&mut tmp)).await {
+                Ok(Ok(n)) if n > 0 => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    let text = String::from_utf8_lossy(&buf);
+                    if !live_posted && text.contains("k8s.io/initial-events-end") {
+                        live_posted = true;
+                        let (st, _) = http_req(
+                            addr,
+                            "POST",
+                            "/api/v1/namespaces/default/configmaps",
+                            Some(r#"{"metadata":{"name":"wl-live","labels":{"app":"wl"}}}"#),
+                        )
+                        .await;
+                        assert_eq!(st, 201);
+                    }
+                    if text.contains("wl-live") {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let text = String::from_utf8_lossy(&buf);
+        let idx_keep = text.find("wl-keep").expect("missing initial ADDED wl-keep");
+        let idx_bm = text
+            .find(r#""k8s.io/initial-events-end":"true""#)
+            .expect("missing initial-events-end BOOKMARK");
+        let idx_live = text.find("wl-live").expect("missing live ADDED wl-live");
+        assert!(idx_keep < idx_bm, "initial ADDED must precede BOOKMARK");
+        assert!(idx_bm < idx_live, "BOOKMARK must precede live ADDED");
+        assert!(!text.contains("wl-skip"), "filtered object must not appear");
 
         let _ = tx.send(());
         let _ = srv.await;
