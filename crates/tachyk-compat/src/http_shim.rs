@@ -3,9 +3,9 @@ use crate::admission::{
     AdmissionRegistry, AdmissionRequest,
 };
 use crate::api_machinery::{
-    accepts_aggregated_discovery, accepts_table, build_aggregated_discovery_apis,
-    build_aggregated_discovery_core, build_table_response, decode_continue_token,
-    encode_continue_token, parse_dry_run, validate_strict_fields,
+    accepts_table, build_aggregated_discovery_apis, build_aggregated_discovery_core,
+    build_table_response, decode_continue_token, encode_continue_token,
+    negotiate_aggregated_discovery, parse_dry_run, validate_strict_fields,
 };
 use crate::auth_review::{
     TokenSigner, build_token_request_response, evaluate_subject_access_review,
@@ -225,12 +225,28 @@ fn matches_label_selector(obj: &Value, selector: &str) -> bool {
     true
 }
 
-fn lookup_dotted_field<'a>(obj: &'a Value, path: &str) -> Option<&'a str> {
+fn lookup_dotted_field<'a>(obj: &'a Value, path: &str) -> Option<std::borrow::Cow<'a, str>> {
+    use std::borrow::Cow;
     let mut cur = obj;
     for seg in path.split('.') {
-        cur = cur.get(seg)?;
+        match cur.get(seg) {
+            Some(next) => cur = next,
+            None => {
+                // Kubernetes default-false boolean fields (e.g., Node.spec.unschedulable).
+                if path == "spec.unschedulable" {
+                    return Some(Cow::Borrowed("false"));
+                }
+                return None;
+            }
+        }
     }
-    cur.as_str()
+    match cur {
+        Value::String(s) => Some(Cow::Borrowed(s.as_str())),
+        Value::Bool(true) => Some(Cow::Borrowed("true")),
+        Value::Bool(false) => Some(Cow::Borrowed("false")),
+        Value::Number(n) => Some(Cow::Owned(n.to_string())),
+        _ => None,
+    }
 }
 
 fn matches_field_selector(obj: &Value, selector: &str) -> bool {
@@ -243,15 +259,15 @@ fn matches_field_selector(obj: &Value, selector: &str) -> bool {
             continue;
         }
         if let Some((k, v)) = e.split_once("!=") {
-            if lookup_dotted_field(obj, k.trim()) == Some(v.trim()) {
+            if lookup_dotted_field(obj, k.trim()).as_deref() == Some(v.trim()) {
                 return false;
             }
         } else if let Some((k, v)) = e.split_once("==") {
-            if lookup_dotted_field(obj, k.trim()) != Some(v.trim()) {
+            if lookup_dotted_field(obj, k.trim()).as_deref() != Some(v.trim()) {
                 return false;
             }
         } else if let Some((k, v)) = e.split_once('=')
-            && lookup_dotted_field(obj, k.trim()) != Some(v.trim())
+            && lookup_dotted_field(obj, k.trim()).as_deref() != Some(v.trim())
         {
             return false;
         }
@@ -952,6 +968,23 @@ fn json_value_response(
     json_bytes_response(status, payload, version, keep_alive)
 }
 
+fn json_value_response_with_content_type(
+    status: StatusCode,
+    content_type: &'static str,
+    body: &Value,
+    version: Version,
+    keep_alive: bool,
+) -> Response<ShimBody> {
+    let payload = Bytes::from(serde_json::to_vec(body).unwrap_or_default());
+    build_response(
+        status,
+        content_type,
+        ShimBody::Full(Some(payload)),
+        version,
+        keep_alive,
+    )
+}
+
 fn text_response(
     status: StatusCode,
     content_type: &'static str,
@@ -1117,9 +1150,15 @@ async fn dispatch_request(
                 return json_value_response(StatusCode::OK, &v, version, keep_alive);
             }
             "/api" => {
-                if accepts_aggregated_discovery(accept_header.as_deref()) {
-                    let v = build_aggregated_discovery_core();
-                    return json_value_response(StatusCode::OK, &v, version, keep_alive);
+                if let Some((ver, ct)) = negotiate_aggregated_discovery(accept_header.as_deref()) {
+                    let v = build_aggregated_discovery_core(ver);
+                    return json_value_response_with_content_type(
+                        StatusCode::OK,
+                        ct,
+                        &v,
+                        version,
+                        keep_alive,
+                    );
                 }
                 let v = json!({
                     "kind": "APIVersions",
@@ -1134,9 +1173,15 @@ async fn dispatch_request(
                 }
             }
             "/apis" => {
-                if accepts_aggregated_discovery(accept_header.as_deref()) {
-                    let v = build_aggregated_discovery_apis(&state.crds);
-                    return json_value_response(StatusCode::OK, &v, version, keep_alive);
+                if let Some((ver, ct)) = negotiate_aggregated_discovery(accept_header.as_deref()) {
+                    let v = build_aggregated_discovery_apis(&state.crds, ver);
+                    return json_value_response_with_content_type(
+                        StatusCode::OK,
+                        ct,
+                        &v,
+                        version,
+                        keep_alive,
+                    );
                 }
                 let mut groups = builtin_api_groups();
                 let mut seen: std::collections::BTreeSet<String> = groups
@@ -4166,6 +4211,160 @@ mod tests {
         );
 
         let _ = wh_task.await;
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+    #[test]
+    fn field_selector_matches_booleans_numbers_and_default_unschedulable() {
+        let schedulable_explicit = json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": { "name": "n1" },
+            "spec": { "unschedulable": false }
+        });
+        let schedulable_default = json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": { "name": "n2" },
+            "spec": {}
+        });
+        let unschedulable = json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": { "name": "n3" },
+            "spec": { "unschedulable": true }
+        });
+        let numbered = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "p1", "generation": 3 }
+        });
+
+        assert!(matches_field_selector(
+            &schedulable_explicit,
+            "spec.unschedulable=false"
+        ));
+        assert!(matches_field_selector(
+            &schedulable_explicit,
+            "spec.unschedulable!=true"
+        ));
+        assert!(!matches_field_selector(
+            &schedulable_explicit,
+            "spec.unschedulable=true"
+        ));
+
+        assert!(matches_field_selector(
+            &schedulable_default,
+            "spec.unschedulable=false"
+        ));
+        assert!(matches_field_selector(
+            &schedulable_default,
+            "spec.unschedulable!=true"
+        ));
+        assert!(!matches_field_selector(
+            &schedulable_default,
+            "spec.unschedulable=true"
+        ));
+
+        assert!(matches_field_selector(
+            &unschedulable,
+            "spec.unschedulable=true"
+        ));
+        assert!(!matches_field_selector(
+            &unschedulable,
+            "spec.unschedulable=false"
+        ));
+
+        assert!(matches_field_selector(&numbered, "metadata.generation=3"));
+        assert!(!matches_field_selector(&numbered, "metadata.generation=4"));
+    }
+
+    #[tokio::test]
+    async fn aggregated_discovery_returns_negotiated_content_type_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // Raw HTTP/1.1 request to inspect exact Content-Type header on /api and /apis
+        async fn raw_get_ct(
+            addr: std::net::SocketAddr,
+            path: &str,
+            accept: &str,
+        ) -> (u16, String, Value) {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept: {accept}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            let ct = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.eq_ignore_ascii_case("content-type") {
+                        Some(v.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            let json_val: Value = serde_json::from_str(body).unwrap();
+            (status, ct, json_val)
+        }
+
+        let v2_accept = "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList,application/json";
+        let (st, ct, v) = raw_get_ct(addr, "/api", v2_accept).await;
+        assert_eq!(st, 200);
+        assert_eq!(
+            ct,
+            "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList"
+        );
+        assert_eq!(v["apiVersion"], "apidiscovery.k8s.io/v2");
+        assert_eq!(v["kind"], "APIGroupDiscoveryList");
+
+        let (st, ct, v) = raw_get_ct(addr, "/apis", v2_accept).await;
+        assert_eq!(st, 200);
+        assert_eq!(
+            ct,
+            "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList"
+        );
+        assert_eq!(v["apiVersion"], "apidiscovery.k8s.io/v2");
+
+        let v2beta1_accept =
+            "application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList";
+        let (st, ct, v) = raw_get_ct(addr, "/api", v2beta1_accept).await;
+        assert_eq!(st, 200);
+        assert_eq!(
+            ct,
+            "application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList"
+        );
+        assert_eq!(v["apiVersion"], "apidiscovery.k8s.io/v2beta1");
+
+        let (st, ct, v) = raw_get_ct(addr, "/api", "application/json").await;
+        assert_eq!(st, 200);
+        assert_eq!(ct, "application/json");
+        assert_eq!(v["kind"], "APIVersions");
+
         let _ = tx.send(());
         let _ = srv.await;
     }
