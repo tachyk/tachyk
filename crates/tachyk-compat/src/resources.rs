@@ -350,6 +350,114 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         has_scale: false,
         short_names: &[],
     },
+    // admissionregistration.k8s.io/v1beta1
+    BuiltinResource {
+        group: "admissionregistration.k8s.io",
+        version: "v1beta1",
+        api_version: "admissionregistration.k8s.io/v1beta1",
+        plural: "mutatingadmissionpolicies",
+        singular: "mutatingadmissionpolicy",
+        kind: "MutatingAdmissionPolicy",
+        list_kind: "MutatingAdmissionPolicyList",
+        namespaced: false,
+        has_status: false,
+        has_scale: false,
+        short_names: &[],
+    },
+    BuiltinResource {
+        group: "admissionregistration.k8s.io",
+        version: "v1beta1",
+        api_version: "admissionregistration.k8s.io/v1beta1",
+        plural: "mutatingadmissionpolicybindings",
+        singular: "mutatingadmissionpolicybinding",
+        kind: "MutatingAdmissionPolicyBinding",
+        list_kind: "MutatingAdmissionPolicyBindingList",
+        namespaced: false,
+        has_status: false,
+        has_scale: false,
+        short_names: &[],
+    },
+    // authorization.k8s.io/v1
+    BuiltinResource {
+        group: "authorization.k8s.io",
+        version: "v1",
+        api_version: "authorization.k8s.io/v1",
+        plural: "subjectaccessreviews",
+        singular: "subjectaccessreview",
+        kind: "SubjectAccessReview",
+        list_kind: "SubjectAccessReviewList",
+        namespaced: false,
+        has_status: false,
+        has_scale: false,
+        short_names: &[],
+    },
+    BuiltinResource {
+        group: "authorization.k8s.io",
+        version: "v1",
+        api_version: "authorization.k8s.io/v1",
+        plural: "selfsubjectaccessreviews",
+        singular: "selfsubjectaccessreview",
+        kind: "SelfSubjectAccessReview",
+        list_kind: "SelfSubjectAccessReviewList",
+        namespaced: false,
+        has_status: false,
+        has_scale: false,
+        short_names: &[],
+    },
+    BuiltinResource {
+        group: "authorization.k8s.io",
+        version: "v1",
+        api_version: "authorization.k8s.io/v1",
+        plural: "localsubjectaccessreviews",
+        singular: "localsubjectaccessreview",
+        kind: "LocalSubjectAccessReview",
+        list_kind: "LocalSubjectAccessReviewList",
+        namespaced: true,
+        has_status: false,
+        has_scale: false,
+        short_names: &[],
+    },
+    // certificates.k8s.io/v1
+    BuiltinResource {
+        group: "certificates.k8s.io",
+        version: "v1",
+        api_version: "certificates.k8s.io/v1",
+        plural: "certificatesigningrequests",
+        singular: "certificatesigningrequest",
+        kind: "CertificateSigningRequest",
+        list_kind: "CertificateSigningRequestList",
+        namespaced: false,
+        has_status: true,
+        has_scale: false,
+        short_names: &["csr"],
+    },
+    // certificates.k8s.io/v1beta1
+    BuiltinResource {
+        group: "certificates.k8s.io",
+        version: "v1beta1",
+        api_version: "certificates.k8s.io/v1beta1",
+        plural: "clustertrustbundles",
+        singular: "clustertrustbundle",
+        kind: "ClusterTrustBundle",
+        list_kind: "ClusterTrustBundleList",
+        namespaced: false,
+        has_status: false,
+        has_scale: false,
+        short_names: &[],
+    },
+    BuiltinResource {
+        group: "certificates.k8s.io",
+        version: "v1beta1",
+        api_version: "certificates.k8s.io/v1beta1",
+        plural: "podcertificaterequests",
+        singular: "podcertificaterequest",
+        kind: "PodCertificateRequest",
+        list_kind: "PodCertificateRequestList",
+        namespaced: true,
+        has_status: true,
+        has_scale: false,
+        short_names: &[],
+    },
     // discovery.k8s.io/v1
     BuiltinResource {
         group: "discovery.k8s.io",
@@ -505,6 +613,26 @@ pub(crate) fn api_resource_entries(meta: &ResourceMeta) -> Vec<Value> {
             "namespaced": true,
             "kind": "ServiceProxyOptions",
             "verbs": ["create", "delete", "get", "patch", "update"]
+        }));
+    }
+    if meta.api_version == "v1" && meta.plural == "serviceaccounts" {
+        entries.push(json!({
+            "name": "serviceaccounts/token",
+            "singularName": "",
+            "namespaced": true,
+            "group": "authentication.k8s.io",
+            "version": "v1",
+            "kind": "TokenRequest",
+            "verbs": ["create"]
+        }));
+    }
+    if meta.api_version == "certificates.k8s.io/v1" && meta.plural == "certificatesigningrequests" {
+        entries.push(json!({
+            "name": "certificatesigningrequests/approval",
+            "singularName": "",
+            "namespaced": false,
+            "kind": "CertificateSigningRequest",
+            "verbs": ["get", "patch", "update"]
         }));
     }
     entries

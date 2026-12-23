@@ -23,6 +23,9 @@ pub const ADMISSION_GROUP_VERSION: &str = "admissionregistration.k8s.io/v1";
 pub const VALIDATING_WEBHOOK_PLURAL: &str = "validatingwebhookconfigurations";
 pub const MUTATING_WEBHOOK_PLURAL: &str = "mutatingwebhookconfigurations";
 pub const VALIDATING_POLICY_PLURAL: &str = "validatingadmissionpolicies";
+pub const ADMISSION_BETA_GROUP_VERSION: &str = "admissionregistration.k8s.io/v1beta1";
+pub const MUTATING_POLICY_PLURAL: &str = "mutatingadmissionpolicies";
+pub const MUTATING_POLICY_BINDING_PLURAL: &str = "mutatingadmissionpolicybindings";
 
 const DEFAULT_WEBHOOK_TIMEOUT_SECS: u64 = 10;
 
@@ -193,12 +196,75 @@ impl ValidatingAdmissionPolicy {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyMutation {
+    pub patch_type: String,
+    pub apply_configuration_expr: Option<String>,
+    pub apply_configuration_value: Option<Value>,
+    pub json_patch_expr: Option<String>,
+    pub json_patch_ops: Option<Vec<Value>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MutatingAdmissionPolicy {
+    pub name: String,
+    #[serde(default)]
+    pub failure_policy: Option<String>,
+    #[serde(default)]
+    pub match_constraints: MatchConstraints,
+    #[serde(default)]
+    pub mutations: Vec<PolicyMutation>,
+}
+
+impl MutatingAdmissionPolicy {
+    fn matches(&self, req: &AdmissionRequest) -> bool {
+        if self.match_constraints.resource_rules.is_empty() {
+            return false;
+        }
+        self.match_constraints
+            .resource_rules
+            .iter()
+            .any(|r| r.matches(req))
+    }
+
+    fn fail_open(&self) -> bool {
+        self.failure_policy
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("Ignore"))
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MutatingAdmissionPolicyBinding {
+    pub name: String,
+    pub policy_name: String,
+    #[serde(default)]
+    pub match_constraints: MatchConstraints,
+}
+
+impl MutatingAdmissionPolicyBinding {
+    fn matches(&self, req: &AdmissionRequest) -> bool {
+        if self.match_constraints.resource_rules.is_empty() {
+            return true;
+        }
+        self.match_constraints
+            .resource_rules
+            .iter()
+            .any(|r| r.matches(req))
+    }
+}
+
 /// Thread-safe registry of active admission webhooks and CEL policies.
 #[derive(Default)]
 pub struct AdmissionRegistry {
     validating_webhooks: RwLock<BTreeMap<String, ValidatingWebhookConfiguration>>,
     mutating_webhooks: RwLock<BTreeMap<String, MutatingWebhookConfiguration>>,
     validating_policies: RwLock<BTreeMap<String, ValidatingAdmissionPolicy>>,
+    mutating_policies: RwLock<BTreeMap<String, MutatingAdmissionPolicy>>,
+    mutating_bindings: RwLock<BTreeMap<String, MutatingAdmissionPolicyBinding>>,
 }
 
 impl AdmissionRegistry {
@@ -220,6 +286,14 @@ impl AdmissionRegistry {
             (
                 VALIDATING_POLICY_PLURAL,
                 format!("k8s/{ADMISSION_GROUP_VERSION}/{VALIDATING_POLICY_PLURAL}/"),
+            ),
+            (
+                MUTATING_POLICY_PLURAL,
+                format!("k8s/{ADMISSION_BETA_GROUP_VERSION}/{MUTATING_POLICY_PLURAL}/"),
+            ),
+            (
+                MUTATING_POLICY_BINDING_PLURAL,
+                format!("k8s/{ADMISSION_BETA_GROUP_VERSION}/{MUTATING_POLICY_BINDING_PLURAL}/"),
             ),
         ];
         for (plural, prefix) in prefixes {
@@ -263,6 +337,16 @@ impl AdmissionRegistry {
                 self.validating_policies.write().insert(name, policy);
                 Ok(())
             }
+            MUTATING_POLICY_PLURAL => {
+                let policy = parse_mutating_policy(&name, obj)?;
+                self.mutating_policies.write().insert(name, policy);
+                Ok(())
+            }
+            MUTATING_POLICY_BINDING_PLURAL => {
+                let binding = parse_mutating_policy_binding(&name, obj)?;
+                self.mutating_bindings.write().insert(name, binding);
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -278,6 +362,12 @@ impl AdmissionRegistry {
             }
             VALIDATING_POLICY_PLURAL => {
                 self.validating_policies.write().remove(name);
+            }
+            MUTATING_POLICY_PLURAL => {
+                self.mutating_policies.write().remove(name);
+            }
+            MUTATING_POLICY_BINDING_PLURAL => {
+                self.mutating_bindings.write().remove(name);
             }
             _ => {}
         }
@@ -335,6 +425,45 @@ impl AdmissionRegistry {
                             ),
                         };
                     }
+                }
+            }
+        }
+
+        // Phase 1b: MutatingAdmissionPolicy (in-process CEL / ApplyConfiguration / JSONPatch)
+        let mutating_policies: Vec<MutatingAdmissionPolicy> = {
+            let policies_guard = self.mutating_policies.read();
+            let bindings_guard = self.mutating_bindings.read();
+            policies_guard
+                .values()
+                .filter(|p| {
+                    if !p.matches(&req) {
+                        return false;
+                    }
+                    let policy_bindings: Vec<&MutatingAdmissionPolicyBinding> = bindings_guard
+                        .values()
+                        .filter(|b| b.policy_name == p.name)
+                        .collect();
+                    if policy_bindings.is_empty() {
+                        true
+                    } else {
+                        policy_bindings.iter().any(|b| b.matches(&req))
+                    }
+                })
+                .cloned()
+                .collect()
+        };
+
+        for policy in &mutating_policies {
+            for mutation in &policy.mutations {
+                if let Err(e) = apply_policy_mutation(mutation, &mut req)
+                    && !policy.fail_open()
+                {
+                    return AdmissionDecision::Deny {
+                        message: format!(
+                            "MutatingAdmissionPolicy '{}' mutation failed: {e}",
+                            policy.name
+                        ),
+                    };
                 }
             }
         }
@@ -455,6 +584,145 @@ fn parse_webhooks(obj: &Value) -> Result<Vec<WebhookConfig>, String> {
         out.push(cfg);
     }
     Ok(out)
+}
+
+fn parse_mutating_policy(name: &str, obj: &Value) -> Result<MutatingAdmissionPolicy, String> {
+    let spec = obj.get("spec").unwrap_or(&Value::Null);
+    let failure_policy = spec
+        .get("failurePolicy")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let match_constraints: MatchConstraints = spec
+        .get("matchConstraints")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| format!("invalid matchConstraints: {e}"))?
+        .unwrap_or_default();
+
+    let mut mutations = Vec::new();
+    if let Some(arr) = spec.get("mutations").and_then(Value::as_array) {
+        for item in arr {
+            let patch_type = item
+                .get("patchType")
+                .and_then(Value::as_str)
+                .unwrap_or("ApplyConfiguration")
+                .to_string();
+            let apply_configuration_expr = item
+                .get("applyConfiguration")
+                .and_then(|a| a.get("expression"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let apply_configuration_value = item
+                .get("applyConfiguration")
+                .and_then(|a| a.get("object"))
+                .cloned();
+            let json_patch_expr = item
+                .get("jsonPatch")
+                .and_then(|j| j.get("expression"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let json_patch_ops = item
+                .get("jsonPatch")
+                .and_then(|j| j.get("operations"))
+                .and_then(Value::as_array)
+                .cloned();
+            mutations.push(PolicyMutation {
+                patch_type,
+                apply_configuration_expr,
+                apply_configuration_value,
+                json_patch_expr,
+                json_patch_ops,
+            });
+        }
+    }
+
+    Ok(MutatingAdmissionPolicy {
+        name: name.to_string(),
+        failure_policy,
+        match_constraints,
+        mutations,
+    })
+}
+
+fn parse_mutating_policy_binding(
+    name: &str,
+    obj: &Value,
+) -> Result<MutatingAdmissionPolicyBinding, String> {
+    let spec = obj.get("spec").unwrap_or(&Value::Null);
+    let policy_name = spec
+        .get("policyName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "spec.policyName is required".to_string())?
+        .to_string();
+    let match_constraints: MatchConstraints = spec
+        .get("matchResources")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| format!("invalid matchResources: {e}"))?
+        .unwrap_or_default();
+
+    Ok(MutatingAdmissionPolicyBinding {
+        name: name.to_string(),
+        policy_name,
+        match_constraints,
+    })
+}
+
+fn deep_merge_apply_configuration(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(tmap), Value::Object(pmap)) => {
+            for (k, v) in pmap {
+                if v.is_null() {
+                    tmap.remove(k);
+                } else if let Some(existing) = tmap.get_mut(k) {
+                    deep_merge_apply_configuration(existing, v);
+                } else {
+                    tmap.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        (t, p) => {
+            *t = p.clone();
+        }
+    }
+}
+
+fn apply_policy_mutation(
+    mutation: &PolicyMutation,
+    req: &mut AdmissionRequest,
+) -> Result<(), String> {
+    let env = CelEnv::from_request(req);
+    if mutation.patch_type.eq_ignore_ascii_case("JSONPatch") {
+        if let Some(ref ops) = mutation.json_patch_ops {
+            return apply_json_patch(&mut req.object, ops);
+        }
+        if let Some(ref expr) = mutation.json_patch_expr {
+            let val = eval_cel(expr, &env)?;
+            let json_val = val.to_json();
+            let ops = json_val.as_array().ok_or_else(|| {
+                "jsonPatch.expression must evaluate to a list of patch operations".to_string()
+            })?;
+            return apply_json_patch(&mut req.object, ops);
+        }
+        return Ok(());
+    }
+
+    // Default: ApplyConfiguration
+    if let Some(ref patch_obj) = mutation.apply_configuration_value {
+        deep_merge_apply_configuration(&mut req.object, patch_obj);
+        return Ok(());
+    }
+    if let Some(ref expr) = mutation.apply_configuration_expr {
+        let val = eval_cel(expr, &env)?;
+        let patch_obj = val.to_json();
+        if patch_obj.is_object() {
+            deep_merge_apply_configuration(&mut req.object, &patch_obj);
+        }
+    }
+    Ok(())
 }
 
 fn parse_validating_policy(name: &str, obj: &Value) -> Result<ValidatingAdmissionPolicy, String> {
@@ -861,6 +1129,26 @@ impl CelValue {
         }
     }
 
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Null => Value::Null,
+            Self::Bool(b) => Value::Bool(*b),
+            Self::Int(i) => Value::Number((*i).into()),
+            Self::Float(f) => serde_json::Number::from_f64(*f)
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
+            Self::String(s) => Value::String(s.clone()),
+            Self::List(items) => Value::Array(items.iter().map(Self::to_json).collect()),
+            Self::Map(map) => {
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (k, v) in map {
+                    out.insert(k.clone(), v.to_json());
+                }
+                Value::Object(out)
+            }
+        }
+    }
+
     fn as_f64(&self) -> Option<f64> {
         match self {
             Self::Int(i) => Some(*i as f64),
@@ -954,6 +1242,8 @@ enum Token {
     RParen,
     LBracket,
     RBracket,
+    LBrace,
+    RBrace,
     Eof,
 }
 
@@ -982,6 +1272,14 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             }
             b']' => {
                 tokens.push(Token::RBracket);
+                i += 1;
+            }
+            b'{' => {
+                tokens.push(Token::LBrace);
+                i += 1;
+            }
+            b'}' => {
+                tokens.push(Token::RBrace);
                 i += 1;
             }
             b'.' => {
@@ -1163,6 +1461,7 @@ pub enum CelExpr {
     Literal(CelValue),
     Ident(String),
     List(Vec<CelExpr>),
+    Map(Vec<(CelExpr, CelExpr)>),
     Field(Box<CelExpr>, String),
     Index(Box<CelExpr>, Box<CelExpr>),
     Unary {
@@ -1416,10 +1715,45 @@ impl Parser {
                     self.expect(&Token::RBracket)?;
                     expr = CelExpr::Index(Box::new(expr), Box::new(index));
                 }
+                Token::LBrace => {
+                    // Struct constructor syntax: Object{metadata: Object.metadata{labels: {"k": "v"}}}
+                    // or JSONPatch{op: "add", path: "/metadata/labels/x", value: "y"}
+                    expr = self.parse_brace_map()?;
+                }
                 _ => break,
             }
         }
         Ok(expr)
+    }
+
+    fn parse_brace_map(&mut self) -> Result<CelExpr, String> {
+        self.expect(&Token::LBrace)?;
+        let mut entries = Vec::new();
+        if !matches!(self.peek(), Token::RBrace) {
+            loop {
+                let key = match self.peek() {
+                    Token::Ident(s) => {
+                        let s = s.clone();
+                        self.next();
+                        CelExpr::Literal(CelValue::String(s))
+                    }
+                    _ => self.parse_expr()?,
+                };
+                self.expect(&Token::Colon)?;
+                let val = self.parse_expr()?;
+                entries.push((key, val));
+                if matches!(self.peek(), Token::Comma) {
+                    self.next();
+                    if matches!(self.peek(), Token::RBrace) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(&Token::RBrace)?;
+        Ok(CelExpr::Map(entries))
     }
 
     fn parse_arg_list(&mut self) -> Result<Vec<CelExpr>, String> {
@@ -1478,6 +1812,11 @@ impl Parser {
                 self.expect(&Token::RBracket)?;
                 Ok(CelExpr::List(items))
             }
+            Token::LBrace => {
+                // Rewind one token so parse_brace_map consumes LBrace uniformly.
+                self.pos = self.pos.saturating_sub(1);
+                self.parse_brace_map()
+            }
             other => Err(format!("unexpected token {other:?}")),
         }
     }
@@ -1514,6 +1853,19 @@ fn eval_ast(ast: &CelExpr, env: &CelEnv) -> Result<CelValue, String> {
                 out.push(eval_ast(item, env)?);
             }
             Ok(CelValue::List(out))
+        }
+        CelExpr::Map(entries) => {
+            let mut out = BTreeMap::new();
+            for (k_expr, v_expr) in entries {
+                let k = match eval_ast(k_expr, env)? {
+                    CelValue::String(s) => s,
+                    CelValue::Int(i) => i.to_string(),
+                    other => return Err(format!("map key must be string or int, got {other:?}")),
+                };
+                let v = eval_ast(v_expr, env)?;
+                out.insert(k, v);
+            }
+            Ok(CelValue::Map(out))
         }
         CelExpr::Field(target, field) => {
             let val = eval_ast(target, env)?;

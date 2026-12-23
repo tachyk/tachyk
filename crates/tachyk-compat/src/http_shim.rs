@@ -1,6 +1,9 @@
 use crate::admission::{
-    ADMISSION_GROUP_VERSION, AdmissionDecision, AdmissionOperation, AdmissionRegistry,
-    AdmissionRequest,
+    ADMISSION_BETA_GROUP_VERSION, ADMISSION_GROUP_VERSION, AdmissionDecision, AdmissionOperation,
+    AdmissionRegistry, AdmissionRequest,
+};
+use crate::auth_review::{
+    TokenSigner, build_token_request_response, evaluate_subject_access_review,
 };
 use crate::controllers::{
     build_scale_object, extract_scale_replicas, reconcile_on_job_deleted, reconcile_on_node_event,
@@ -711,6 +714,8 @@ struct ShimState {
     crds: Arc<CrdRegistry>,
     admission: Arc<AdmissionRegistry>,
     net_allocator: ServiceNetworkAllocator,
+    token_signer: TokenSigner,
+    default_rbac: Arc<RbacEngine>,
     metrics: ShimMetrics,
     config: HttpShimConfig,
 }
@@ -822,6 +827,8 @@ where
         crds,
         admission,
         net_allocator,
+        token_signer: TokenSigner::new_random(),
+        default_rbac: RbacEngine::with_default_roles(),
         metrics: ShimMetrics::default(),
         config,
     });
@@ -1178,6 +1185,7 @@ async fn dispatch_request(
         method == Method::GET && query.get("watch").is_some_and(|w| w == "true" || w == "1");
 
     // Optional AuthN + RBAC enforcement on Kubernetes resource endpoints.
+    let mut caller_subject = String::from("admin");
     if let Some(auth) = state.config.auth.as_ref() {
         let Some(subject) = authenticate_request(&req, auth, peer_subject.as_deref()) else {
             let err = k8s_status_error(
@@ -1199,6 +1207,7 @@ async fn dispatch_request(
                 (None, Some(name)) => format!("{}/{name}", route.plural),
                 (None, None) => format!("{}/", route.plural),
             };
+            caller_subject = subject.clone();
             if !auth
                 .rbac
                 .authorize_resource(&subject, verb, &rbac_key, rbac_ns)
@@ -1330,6 +1339,142 @@ async fn dispatch_request(
                 version,
             )
             .await;
+        }
+        if route.group == "v1" && route.plural == "serviceaccounts" && sub == "token" {
+            if method != Method::POST {
+                let err = k8s_status_error(405, "MethodNotAllowed", "method not allowed");
+                return json_value_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    &err,
+                    version,
+                    keep_alive,
+                );
+            }
+            let (Some(ns), Some(name)) = (route.namespace, route.name) else {
+                let err = k8s_status_error(
+                    400,
+                    "BadRequest",
+                    "namespace and serviceaccount name are required for /token",
+                );
+                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            };
+            let sa_key = storage_key("v1", "serviceaccounts", Some(ns), name);
+            let Some(sa_entry) = store.get(sa_key.as_bytes()) else {
+                let err = k8s_status_error(
+                    404,
+                    "NotFound",
+                    &format!("serviceaccounts \"{name}\" not found"),
+                );
+                return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+            };
+            let sa_obj: Value =
+                serde_json::from_slice(&sa_entry.value).unwrap_or_else(|_| json!({}));
+            let sa_uid = sa_obj
+                .get("metadata")
+                .and_then(|m| m.get("uid"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let req_body: Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            };
+            return match build_token_request_response(
+                &state.token_signer,
+                ns,
+                name,
+                sa_uid,
+                &req_body,
+            ) {
+                Ok(resp) => json_value_response(StatusCode::CREATED, &resp, version, keep_alive),
+                Err(msg) => {
+                    let err = k8s_status_error(422, "Invalid", &msg);
+                    json_value_response(StatusCode::UNPROCESSABLE_ENTITY, &err, version, keep_alive)
+                }
+            };
+        }
+        if route.group == "certificates.k8s.io/v1"
+            && route.plural == "certificatesigningrequests"
+            && sub == "approval"
+        {
+            let Some(name) = route.name else {
+                let err =
+                    k8s_status_error(400, "BadRequest", "resource name is required for /approval");
+                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            };
+            let key = storage_key(&route.group, route.plural, None, name);
+            return match method.as_str() {
+                "GET" => match store.get(key.as_bytes()) {
+                    Some(e) => json_bytes_response(
+                        StatusCode::OK,
+                        Bytes::copy_from_slice(trim_ascii_bytes(&e.value)),
+                        version,
+                        keep_alive,
+                    ),
+                    None => {
+                        let err = k8s_status_error(
+                            404,
+                            "NotFound",
+                            &format!("certificatesigningrequests \"{name}\" not found"),
+                        );
+                        json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive)
+                    }
+                },
+                "PUT" | "PATCH" => {
+                    let incoming: Value = match serde_json::from_slice(&body_bytes) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                            return json_value_response(
+                                StatusCode::BAD_REQUEST,
+                                &err,
+                                version,
+                                keep_alive,
+                            );
+                        }
+                    };
+                    let Some(existing) = store.get(key.as_bytes()) else {
+                        let err = k8s_status_error(
+                            404,
+                            "NotFound",
+                            &format!("certificatesigningrequests \"{name}\" not found"),
+                        );
+                        return json_value_response(
+                            StatusCode::NOT_FOUND,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    };
+                    let mut obj: Value =
+                        serde_json::from_slice(&existing.value).unwrap_or_else(|_| json!({}));
+                    if let Some(conds) = incoming
+                        .get("status")
+                        .and_then(|s| s.get("conditions"))
+                        .cloned()
+                        && let Some(root) = obj.as_object_mut()
+                    {
+                        let status = root
+                            .entry("status".to_string())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        if let Some(smap) = status.as_object_mut() {
+                            smap.insert("conditions".to_string(), conds);
+                        }
+                    }
+                    set_resource_version(&mut obj, store.status().revision + 1);
+                    let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+                    if let Ok(rec) = store.put(key.into_bytes(), encoded) {
+                        set_resource_version(&mut obj, rec.revision);
+                    }
+                    json_value_response(StatusCode::OK, &obj, version, keep_alive)
+                }
+                _ => {
+                    let err = k8s_status_error(405, "MethodNotAllowed", "method not allowed");
+                    json_value_response(StatusCode::METHOD_NOT_ALLOWED, &err, version, keep_alive)
+                }
+            };
         }
         if sub == "scale" && meta.has_scale {
             let Some(name) = route.name else {
@@ -1906,6 +2051,53 @@ async fn dispatch_request(
             }
         }
         ("POST", None) => {
+            if route.group == "authorization.k8s.io/v1"
+                && matches!(
+                    route.plural,
+                    "subjectaccessreviews"
+                        | "selfsubjectaccessreviews"
+                        | "localsubjectaccessreviews"
+                )
+            {
+                let review_body: Value = match serde_json::from_slice(&body_bytes) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                        return json_value_response(
+                            StatusCode::BAD_REQUEST,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                };
+                let rbac = state
+                    .config
+                    .auth
+                    .as_ref()
+                    .map(|a| &a.rbac)
+                    .unwrap_or(&state.default_rbac);
+                let url_ns = if route.plural == "localsubjectaccessreviews" {
+                    route.namespace
+                } else {
+                    None
+                };
+                return match evaluate_subject_access_review(
+                    rbac,
+                    &caller_subject,
+                    &review_body,
+                    &meta.kind,
+                    url_ns,
+                ) {
+                    Ok(resp) => {
+                        json_value_response(StatusCode::CREATED, &resp, version, keep_alive)
+                    }
+                    Err(msg) => {
+                        let err = k8s_status_error(400, "BadRequest", &msg);
+                        json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive)
+                    }
+                };
+            }
             let mut obj: Value = match serde_json::from_slice(&body_bytes) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1974,7 +2166,8 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
                 }
             };
-            if route.group == ADMISSION_GROUP_VERSION
+            if (route.group == ADMISSION_GROUP_VERSION
+                || route.group == ADMISSION_BETA_GROUP_VERSION)
                 && let Err(msg) = state.admission.upsert_from_object(route.plural, &obj)
             {
                 let err = k8s_status_error(400, "Invalid", &msg);
@@ -2119,7 +2312,8 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
                 }
             };
-            if route.group == ADMISSION_GROUP_VERSION
+            if (route.group == ADMISSION_GROUP_VERSION
+                || route.group == ADMISSION_BETA_GROUP_VERSION)
                 && let Err(msg) = state.admission.upsert_from_object(route.plural, &obj)
             {
                 let err = k8s_status_error(400, "Invalid", &msg);
@@ -2277,7 +2471,8 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
                 }
             };
-            if route.group == ADMISSION_GROUP_VERSION
+            if (route.group == ADMISSION_GROUP_VERSION
+                || route.group == ADMISSION_BETA_GROUP_VERSION)
                 && let Err(msg) = state.admission.upsert_from_object(route.plural, &obj)
             {
                 let err = k8s_status_error(400, "Invalid", &msg);
@@ -2407,7 +2602,8 @@ async fn dispatch_request(
             let owner_uids = extract_owner_uids(&obj);
             let deleted_uid = extract_uid(&obj);
             let _ = store.delete(key.as_bytes());
-            if route.group == ADMISSION_GROUP_VERSION {
+            if route.group == ADMISSION_GROUP_VERSION || route.group == ADMISSION_BETA_GROUP_VERSION
+            {
                 state.admission.remove_by_name(route.plural, name);
             }
             if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
@@ -2581,7 +2777,7 @@ fn finalize_object_deletion(
     let owner_uids = extract_owner_uids(obj);
     let deleted_uid = extract_uid(obj);
     let _ = store.delete(key.as_bytes());
-    if group == ADMISSION_GROUP_VERSION {
+    if group == ADMISSION_GROUP_VERSION || group == ADMISSION_BETA_GROUP_VERSION {
         state.admission.remove_by_name(plural, name);
     }
     if group == CRD_GROUP_VERSION && plural == CRD_PLURAL {
