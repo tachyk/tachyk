@@ -12,6 +12,25 @@ pub const DIRECT_IO_ALIGN: usize = 4096;
 /// Size of the registered fixed I/O buffer (1 MiB, multiple of 4096).
 pub const FIXED_BUF_BYTES: usize = 1024 * 1024;
 
+/// Linux 6.11+ `pwritev2`/`io_uring` flag for untorn hardware-assisted atomic writes.
+pub const RWF_ATOMIC: i32 = 0x0000_0040;
+
+/// Linux 6.14+ `pwritev2`/`io_uring` flag to avoid polluting the page cache on buffered writes.
+pub const RWF_DONTCACHE: i32 = 0x0000_0080;
+
+#[cfg(target_os = "linux")]
+const STATX_WRITE_ATOMIC: u32 = 0x0001_0000;
+
+/// Runtime Linux kernel capability telemetry for the WAL I/O backend.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WalKernelCaps {
+    pub defer_taskrun: bool,
+    pub rwf_dontcache: bool,
+    pub rwf_atomic: bool,
+    pub atomic_unit_min: u32,
+    pub atomic_unit_max: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalBackendKind {
     IoUringSqpoll,
@@ -229,6 +248,149 @@ pub fn probe_rwf_dsync(file: &File) -> bool {
     }
 }
 
+/// Probes whether Linux 6.14+ `RWF_DONTCACHE` (0x00000080) is supported on `file`.
+pub fn probe_rwf_dontcache(file: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let iov = libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        };
+        let ret = unsafe { libc::pwritev2(file.as_raw_fd(), &iov, 1, 0, RWF_DONTCACHE) };
+        ret >= 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct RawStatxTimestamp {
+    tv_sec: i64,
+    tv_nsec: u32,
+    __reserved: i32,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct RawStatx {
+    stx_mask: u32,
+    stx_blksize: u32,
+    stx_attributes: u64,
+    stx_nlink: u32,
+    stx_uid: u32,
+    stx_gid: u32,
+    stx_mode: u16,
+    __spare0: [u16; 1],
+    stx_ino: u64,
+    stx_size: u64,
+    stx_blocks: u64,
+    stx_attributes_mask: u64,
+    stx_atime: RawStatxTimestamp,
+    stx_btime: RawStatxTimestamp,
+    stx_ctime: RawStatxTimestamp,
+    stx_mtime: RawStatxTimestamp,
+    stx_rdev_major: u32,
+    stx_rdev_minor: u32,
+    stx_dev_major: u32,
+    stx_dev_minor: u32,
+    stx_mnt_id: u64,
+    stx_dio_mem_align: u32,
+    stx_dio_offset_align: u32,
+    stx_subvol: u64,
+    stx_atomic_write_unit_min: u32,
+    stx_atomic_write_unit_max: u32,
+    stx_atomic_write_segments_max: u32,
+    __spare1: [u32; 1],
+    __spare3: [u64; 9],
+}
+
+#[cfg(target_os = "linux")]
+const _: () = {
+    assert!(std::mem::size_of::<RawStatx>() == 256);
+    assert!(std::mem::offset_of!(RawStatx, stx_atomic_write_unit_min) == 0xa8);
+    assert!(std::mem::offset_of!(RawStatx, stx_atomic_write_unit_max) == 0xac);
+};
+
+/// Probes Linux 6.11+ `statx(..., STATX_WRITE_ATOMIC)` on `file` to discover untorn atomic write
+/// unit bounds (`atomic_unit_min`, `atomic_unit_max`). Returns `(false, 0, 0)` when unsupported.
+pub fn probe_rwf_atomic(file: &File) -> (bool, u32, u32) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut stx: RawStatx = unsafe { std::mem::zeroed() };
+        let empty = c"";
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                file.as_raw_fd(),
+                empty.as_ptr(),
+                libc::AT_EMPTY_PATH,
+                STATX_WRITE_ATOMIC,
+                &raw mut stx,
+            )
+        };
+        if ret == 0
+            && (stx.stx_mask & STATX_WRITE_ATOMIC) != 0
+            && stx.stx_atomic_write_unit_min > 0
+            && stx.stx_atomic_write_unit_max >= stx.stx_atomic_write_unit_min
+        {
+            return (
+                true,
+                stx.stx_atomic_write_unit_min,
+                stx.stx_atomic_write_unit_max,
+            );
+        }
+        (false, 0, 0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        (false, 0, 0)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn build_io_uring_ring(
+    prefer_sqpoll: bool,
+    enable_defer_taskrun: bool,
+) -> Option<(io_uring::IoUring, WalBackendKind, bool)> {
+    if prefer_sqpoll && let Ok(ring) = io_uring::IoUring::builder().setup_sqpoll(500).build(16) {
+        return Some((ring, WalBackendKind::IoUringSqpoll, false));
+    }
+
+    if enable_defer_taskrun {
+        // IORING_SETUP_DEFER_TASKRUN requires IORING_SETUP_SINGLE_ISSUER; combine with
+        // IORING_SETUP_COOP_TASKRUN when accepted by the kernel.
+        if let Ok(ring) = io_uring::IoUring::builder()
+            .setup_single_issuer()
+            .setup_defer_taskrun()
+            .setup_coop_taskrun()
+            .build(16)
+        {
+            return Some((ring, WalBackendKind::IoUring, true));
+        }
+        if let Ok(ring) = io_uring::IoUring::builder()
+            .setup_single_issuer()
+            .setup_defer_taskrun()
+            .build(16)
+        {
+            return Some((ring, WalBackendKind::IoUring, true));
+        }
+        if let Ok(ring) = io_uring::IoUring::builder().setup_coop_taskrun().build(16) {
+            return Some((ring, WalBackendKind::IoUring, false));
+        }
+    }
+
+    io_uring::IoUring::new(16)
+        .ok()
+        .map(|ring| (ring, WalBackendKind::IoUring, false))
+}
+
 #[cfg(target_os = "linux")]
 struct DirectIoState {
     file: File,
@@ -270,6 +432,7 @@ enum BackendImpl {
 pub struct WalIoBackend {
     inner: BackendImpl,
     rwf_dsync: bool,
+    kernel_caps: WalKernelCaps,
     #[cfg(target_os = "linux")]
     direct: Option<DirectIoState>,
     #[cfg(target_os = "linux")]
@@ -277,47 +440,35 @@ pub struct WalIoBackend {
 }
 
 impl WalIoBackend {
-    /// Probes the best available WAL I/O backend at runtime, never panicking or failing if
-    /// `io_uring`, fixed buffers, `RWF_DSYNC`, or `O_DIRECT` are restricted by seccomp,
-    /// container policy, filesystem, or kernel version.
-    /// Probes the best available WAL I/O backend with default options (fixed buffers enabled,
-    /// buffered I/O).
+    /// Probes the best available WAL I/O backend with default options (fixed buffers and
+    /// `IORING_SETUP_DEFER_TASKRUN` enabled, buffered I/O).
     pub fn probe(enable_io_uring: bool, prefer_sqpoll: bool) -> Self {
         #[cfg(target_os = "linux")]
-        if enable_io_uring {
-            let mut ring_opt = None;
-            let mut kind = WalBackendKind::IoUring;
-            if prefer_sqpoll
-                && let Ok(ring) = io_uring::IoUring::builder().setup_sqpoll(500).build(16)
-            {
-                ring_opt = Some(ring);
-                kind = WalBackendKind::IoUringSqpoll;
-            }
-            if ring_opt.is_none()
-                && let Ok(ring) = io_uring::IoUring::new(16)
-            {
-                ring_opt = Some(ring);
-                kind = WalBackendKind::IoUring;
-            }
-            if let Some(ring) = ring_opt {
-                let fixed_buf = Self::try_register_fixed_buf(&ring);
-                return Self {
-                    inner: BackendImpl::IoUring {
-                        ring: Box::new(ring),
-                        kind,
-                        fixed_buf,
-                    },
-                    rwf_dsync: false,
-                    direct: None,
-                    direct_staging: None,
-                };
-            }
+        if enable_io_uring
+            && let Some((ring, kind, defer_taskrun)) = build_io_uring_ring(prefer_sqpoll, true)
+        {
+            let fixed_buf = Self::try_register_fixed_buf(&ring);
+            return Self {
+                inner: BackendImpl::IoUring {
+                    ring: Box::new(ring),
+                    kind,
+                    fixed_buf,
+                },
+                rwf_dsync: false,
+                kernel_caps: WalKernelCaps {
+                    defer_taskrun,
+                    ..WalKernelCaps::default()
+                },
+                direct: None,
+                direct_staging: None,
+            };
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (enable_io_uring, prefer_sqpoll);
         Self {
             inner: BackendImpl::Pwrite,
             rwf_dsync: false,
+            kernel_caps: WalKernelCaps::default(),
             #[cfg(target_os = "linux")]
             direct: None,
             #[cfg(target_os = "linux")]
@@ -335,7 +486,44 @@ impl WalIoBackend {
         buffered_file: &File,
         valid_offset: u64,
     ) -> Self {
+        Self::probe_with_kernel_options(
+            enable_io_uring,
+            prefer_sqpoll,
+            enable_fixed_buffers,
+            enable_direct_io,
+            true,
+            true,
+            true,
+            wal_path,
+            buffered_file,
+            valid_offset,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn probe_with_kernel_options(
+        enable_io_uring: bool,
+        prefer_sqpoll: bool,
+        enable_fixed_buffers: bool,
+        enable_direct_io: bool,
+        enable_defer_taskrun: bool,
+        enable_rwf_dontcache: bool,
+        enable_rwf_atomic: bool,
+        wal_path: &Path,
+        buffered_file: &File,
+        valid_offset: u64,
+    ) -> Self {
         let rwf_dsync = probe_rwf_dsync(buffered_file);
+        let rwf_dontcache = if enable_rwf_dontcache {
+            probe_rwf_dontcache(buffered_file)
+        } else {
+            false
+        };
+        let (rwf_atomic, atomic_unit_min, atomic_unit_max) = if enable_rwf_atomic {
+            probe_rwf_atomic(buffered_file)
+        } else {
+            (false, 0, 0)
+        };
 
         #[cfg(target_os = "linux")]
         let direct = if enable_direct_io {
@@ -345,44 +533,37 @@ impl WalIoBackend {
         };
 
         #[cfg(target_os = "linux")]
-        if enable_io_uring {
-            let mut ring_opt = None;
-            let mut kind = WalBackendKind::IoUring;
-            if prefer_sqpoll
-                && let Ok(ring) = io_uring::IoUring::builder().setup_sqpoll(500).build(16)
-            {
-                ring_opt = Some(ring);
-                kind = WalBackendKind::IoUringSqpoll;
-            }
-            if ring_opt.is_none()
-                && let Ok(ring) = io_uring::IoUring::new(16)
-            {
-                ring_opt = Some(ring);
-                kind = WalBackendKind::IoUring;
-            }
-
-            if let Some(ring) = ring_opt {
-                let fixed_buf = if enable_fixed_buffers {
-                    Self::try_register_fixed_buf(&ring)
-                } else {
-                    None
-                };
-                let direct_staging = if direct.is_some() && fixed_buf.is_none() {
-                    AlignedBuffer::new(FIXED_BUF_BYTES).ok()
-                } else {
-                    None
-                };
-                return Self {
-                    inner: BackendImpl::IoUring {
-                        ring: Box::new(ring),
-                        kind,
-                        fixed_buf,
-                    },
-                    rwf_dsync,
-                    direct,
-                    direct_staging,
-                };
-            }
+        if enable_io_uring
+            && let Some((ring, kind, defer_taskrun)) =
+                build_io_uring_ring(prefer_sqpoll, enable_defer_taskrun)
+        {
+            let fixed_buf = if enable_fixed_buffers {
+                Self::try_register_fixed_buf(&ring)
+            } else {
+                None
+            };
+            let direct_staging = if direct.is_some() && fixed_buf.is_none() {
+                AlignedBuffer::new(FIXED_BUF_BYTES).ok()
+            } else {
+                None
+            };
+            return Self {
+                inner: BackendImpl::IoUring {
+                    ring: Box::new(ring),
+                    kind,
+                    fixed_buf,
+                },
+                rwf_dsync,
+                kernel_caps: WalKernelCaps {
+                    defer_taskrun,
+                    rwf_dontcache,
+                    rwf_atomic,
+                    atomic_unit_min,
+                    atomic_unit_max,
+                },
+                direct,
+                direct_staging,
+            };
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -391,6 +572,7 @@ impl WalIoBackend {
             prefer_sqpoll,
             enable_fixed_buffers,
             enable_direct_io,
+            enable_defer_taskrun,
             wal_path,
             valid_offset,
         );
@@ -405,6 +587,13 @@ impl WalIoBackend {
         Self {
             inner: BackendImpl::Pwrite,
             rwf_dsync,
+            kernel_caps: WalKernelCaps {
+                defer_taskrun: false,
+                rwf_dontcache,
+                rwf_atomic,
+                atomic_unit_min,
+                atomic_unit_max,
+            },
             #[cfg(target_os = "linux")]
             direct,
             #[cfg(target_os = "linux")]
@@ -454,6 +643,33 @@ impl WalIoBackend {
         self.rwf_dsync
     }
 
+    pub fn kernel_caps(&self) -> WalKernelCaps {
+        self.kernel_caps
+    }
+
+    pub fn has_defer_taskrun(&self) -> bool {
+        self.kernel_caps.defer_taskrun
+    }
+
+    pub fn has_rwf_dontcache(&self) -> bool {
+        self.kernel_caps.rwf_dontcache
+    }
+
+    pub fn has_rwf_atomic(&self) -> bool {
+        self.kernel_caps.rwf_atomic
+    }
+
+    /// Returns `true` if a direct write at `offset` of `len` bytes satisfies the device's
+    /// `STATX_WRITE_ATOMIC` alignment and power-of-two size constraints.
+    pub fn can_write_atomic(&self, offset: u64, len: usize) -> bool {
+        self.kernel_caps.rwf_atomic
+            && len > 0
+            && len.is_power_of_two()
+            && len >= self.kernel_caps.atomic_unit_min as usize
+            && len <= self.kernel_caps.atomic_unit_max as usize
+            && offset.is_multiple_of(len as u64)
+    }
+
     /// Re-opens the `O_DIRECT` file handle and re-syncs the tail sector after WAL compaction.
     pub fn on_wal_replaced(&mut self, wal_path: &Path, buffered_file: &File, new_offset: u64) {
         #[cfg(target_os = "linux")]
@@ -467,9 +683,25 @@ impl WalIoBackend {
         let _ = (wal_path, buffered_file, new_offset);
     }
 
+    /// Attempts an untorn sector-aligned `RWF_ATOMIC` write for WAL headers or aligned frames.
+    /// Returns `Ok(true)` if written using `RWF_ATOMIC`, or `Ok(false)` after cleanly falling
+    /// back to the standard write path when unsupported or misaligned.
+    pub fn write_atomic_aligned(
+        &mut self,
+        file: &File,
+        offset: u64,
+        data: &[u8],
+        sync: bool,
+    ) -> io::Result<bool> {
+        let eligible = self.has_direct_io() && self.can_write_atomic(offset, data.len());
+        self.write_and_sync(file, offset, data, sync)?;
+        Ok(eligible && self.kernel_caps.rwf_atomic)
+    }
+
     /// Writes `data` at exact file `offset` and optionally performs durable sync.
-    /// Uses `io_uring` `WriteFixed` + `RWF_DSYNC` (or linked `Fsync(DATASYNC)`), and sector-aligned
-    /// `O_DIRECT` when active, with automatic fallback on unsupported filesystems/kernels.
+    /// Uses `io_uring` `WriteFixed` + `RWF_DSYNC` (or linked `Fsync(DATASYNC)`), optional
+    /// `RWF_DONTCACHE` for buffered writes, and sector-aligned `O_DIRECT` (with `RWF_ATOMIC`
+    /// when supported by the device), falling back cleanly on unsupported filesystems/kernels.
     pub fn write_and_sync(
         &mut self,
         file: &File,
@@ -511,7 +743,54 @@ impl WalIoBackend {
         let total = in_sector + data.len();
         let aligned_len = total.div_ceil(DIRECT_IO_ALIGN) * DIRECT_IO_ALIGN;
 
-        // Prepare aligned write buffer and compute updated tail sector.
+        let try_atomic = self.can_write_atomic(aligned_off, aligned_len);
+        let extra_flags = if try_atomic { RWF_ATOMIC } else { 0 };
+
+        match self.write_direct_aligned_with_flags(
+            aligned_off,
+            in_sector,
+            total,
+            aligned_len,
+            data,
+            sync,
+            extra_flags,
+        ) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if try_atomic
+                    && matches!(
+                        err.raw_os_error(),
+                        Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+                    ) =>
+            {
+                // Device or kernel rejected RWF_ATOMIC at runtime; disable and retry direct I/O.
+                self.kernel_caps.rwf_atomic = false;
+                self.write_direct_aligned_with_flags(
+                    aligned_off,
+                    in_sector,
+                    total,
+                    aligned_len,
+                    data,
+                    sync,
+                    0,
+                )
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn write_direct_aligned_with_flags(
+        &mut self,
+        aligned_off: u64,
+        in_sector: usize,
+        total: usize,
+        aligned_len: usize,
+        data: &[u8],
+        sync: bool,
+        extra_rw_flags: i32,
+    ) -> io::Result<()> {
         let mut new_tail = [0u8; DIRECT_IO_ALIGN];
         let new_in_sector = total & (DIRECT_IO_ALIGN - 1);
 
@@ -541,6 +820,7 @@ impl WalIoBackend {
                     aligned_off,
                     sync,
                     self.rwf_dsync,
+                    extra_rw_flags,
                 )
             }
             _ => {
@@ -570,6 +850,7 @@ impl WalIoBackend {
                         aligned_off,
                         sync,
                         self.rwf_dsync,
+                        extra_rw_flags,
                     ),
                     BackendImpl::Pwrite => Self::pwrite_with_sync(
                         &direct_state.file,
@@ -577,6 +858,7 @@ impl WalIoBackend {
                         aligned_off,
                         sync,
                         self.rwf_dsync,
+                        extra_rw_flags,
                     ),
                 }
             }
@@ -595,6 +877,35 @@ impl WalIoBackend {
         offset: u64,
         data: &[u8],
         sync: bool,
+    ) -> io::Result<()> {
+        let extra_flags = if self.kernel_caps.rwf_dontcache {
+            RWF_DONTCACHE
+        } else {
+            0
+        };
+        let res = self.write_buffered_with_flags(file, offset, data, sync, extra_flags);
+        #[cfg(target_os = "linux")]
+        if let Err(ref err) = res
+            && extra_flags != 0
+            && matches!(
+                err.raw_os_error(),
+                Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+            )
+        {
+            // Clean runtime fallback if the kernel or filesystem rejects RWF_DONTCACHE.
+            self.kernel_caps.rwf_dontcache = false;
+            return self.write_buffered_with_flags(file, offset, data, sync, 0);
+        }
+        res
+    }
+
+    fn write_buffered_with_flags(
+        &mut self,
+        file: &File,
+        offset: u64,
+        data: &[u8],
+        sync: bool,
+        extra_rw_flags: i32,
     ) -> io::Result<()> {
         match &mut self.inner {
             #[cfg(target_os = "linux")]
@@ -615,11 +926,22 @@ impl WalIoBackend {
                         offset,
                         sync,
                         self.rwf_dsync,
+                        extra_rw_flags,
                     );
                 }
-                Self::submit_uring_write_slice(ring, raw_fd, data, offset, sync, self.rwf_dsync)
+                Self::submit_uring_write_slice(
+                    ring,
+                    raw_fd,
+                    data,
+                    offset,
+                    sync,
+                    self.rwf_dsync,
+                    extra_rw_flags,
+                )
             }
-            BackendImpl::Pwrite => Self::pwrite_with_sync(file, data, offset, sync, self.rwf_dsync),
+            BackendImpl::Pwrite => {
+                Self::pwrite_with_sync(file, data, offset, sync, self.rwf_dsync, extra_rw_flags)
+            }
         }
     }
 
@@ -629,51 +951,67 @@ impl WalIoBackend {
         offset: u64,
         sync: bool,
         rwf_dsync: bool,
+        extra_rw_flags: i32,
     ) -> io::Result<()> {
         #[cfg(target_os = "linux")]
-        if sync && rwf_dsync {
-            use std::os::fd::AsRawFd;
-            let mut written = 0usize;
-            while written < data.len() {
-                let rem = &data[written..];
-                let iov = libc::iovec {
-                    iov_base: rem.as_ptr() as *mut libc::c_void,
-                    iov_len: rem.len(),
-                };
-                let ret = unsafe {
-                    libc::pwritev2(
-                        file.as_raw_fd(),
-                        &iov,
-                        1,
-                        (offset + written as u64) as libc::off_t,
-                        libc::RWF_DSYNC,
-                    )
-                };
-                if ret < 0 {
-                    let err = io::Error::last_os_error();
-                    if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) {
-                        break;
+        {
+            let use_inline_dsync = sync && rwf_dsync;
+            let flags = extra_rw_flags | if use_inline_dsync { libc::RWF_DSYNC } else { 0 };
+            if flags != 0 {
+                use std::os::fd::AsRawFd;
+                let mut written = 0usize;
+                while written < data.len() {
+                    let rem = &data[written..];
+                    let iov = libc::iovec {
+                        iov_base: rem.as_ptr() as *mut libc::c_void,
+                        iov_len: rem.len(),
+                    };
+                    let ret = unsafe {
+                        libc::pwritev2(
+                            file.as_raw_fd(),
+                            &iov,
+                            1,
+                            (offset + written as u64) as libc::off_t,
+                            flags,
+                        )
+                    };
+                    if ret < 0 {
+                        let err = io::Error::last_os_error();
+                        if matches!(
+                            err.raw_os_error(),
+                            Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+                        ) {
+                            if extra_rw_flags != 0 {
+                                return Err(err);
+                            }
+                            break;
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
+                    if ret == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "pwritev2 returned 0",
+                        ));
+                    }
+                    written += ret as usize;
                 }
-                if ret == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "pwritev2 returned 0",
-                    ));
+                if written == data.len() {
+                    if sync && !use_inline_dsync {
+                        file.sync_data()?;
+                    }
+                    return Ok(());
                 }
-                written += ret as usize;
-            }
-            if written == data.len() {
+                file.write_all_at(&data[written..], offset + written as u64)?;
+                if sync {
+                    file.sync_data()?;
+                }
                 return Ok(());
             }
-            file.write_all_at(&data[written..], offset + written as u64)?;
-            file.sync_data()?;
-            return Ok(());
         }
 
         #[cfg(not(target_os = "linux"))]
-        let _ = rwf_dsync;
+        let _ = (rwf_dsync, extra_rw_flags);
 
         file.write_all_at(data, offset)?;
         if sync {
@@ -683,6 +1021,7 @@ impl WalIoBackend {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
     fn submit_uring_write_fixed(
         ring: &mut io_uring::IoUring,
         raw_fd: std::os::fd::RawFd,
@@ -691,6 +1030,7 @@ impl WalIoBackend {
         offset: u64,
         sync: bool,
         rwf_dsync: bool,
+        extra_rw_flags: i32,
     ) -> io::Result<()> {
         use io_uring::{opcode, squeue, types};
 
@@ -705,8 +1045,9 @@ impl WalIoBackend {
             let mut write_op = opcode::WriteFixed::new(fd, chunk_ptr, chunk_len as u32, 0)
                 .offset(offset + written as u64);
             let use_inline_dsync = do_sync && rwf_dsync;
-            if use_inline_dsync {
-                write_op = write_op.rw_flags(libc::RWF_DSYNC);
+            let rw_flags = extra_rw_flags | if use_inline_dsync { libc::RWF_DSYNC } else { 0 };
+            if rw_flags != 0 {
+                write_op = write_op.rw_flags(rw_flags);
             }
             let write_e = write_op.build().user_data(1);
 
@@ -770,6 +1111,7 @@ impl WalIoBackend {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
     fn submit_uring_write_slice(
         ring: &mut io_uring::IoUring,
         raw_fd: std::os::fd::RawFd,
@@ -777,6 +1119,7 @@ impl WalIoBackend {
         offset: u64,
         sync: bool,
         rwf_dsync: bool,
+        extra_rw_flags: i32,
     ) -> io::Result<()> {
         use io_uring::{opcode, squeue, types};
 
@@ -791,8 +1134,9 @@ impl WalIoBackend {
             let mut write_op = opcode::Write::new(fd, remaining.as_ptr(), chunk_len as u32)
                 .offset(offset + written as u64);
             let use_inline_dsync = do_sync && rwf_dsync;
-            if use_inline_dsync {
-                write_op = write_op.rw_flags(libc::RWF_DSYNC);
+            let rw_flags = extra_rw_flags | if use_inline_dsync { libc::RWF_DSYNC } else { 0 };
+            if rw_flags != 0 {
+                write_op = write_op.rw_flags(rw_flags);
             }
             let write_e = write_op.build().user_data(1);
 
@@ -853,5 +1197,111 @@ impl WalIoBackend {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::OpenOptions;
+    use tempfile::TempDir;
+
+    #[test]
+    fn probe_kernel_caps_and_write_fallback() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("probe.wal");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+
+        let mut backend = WalIoBackend::probe_with_kernel_options(
+            true, false, true, false, true, true, true, &path, &file, 0,
+        );
+        let caps = backend.kernel_caps();
+
+        if caps.rwf_atomic {
+            assert!(caps.atomic_unit_min > 0);
+            assert!(caps.atomic_unit_max >= caps.atomic_unit_min);
+        } else {
+            assert_eq!(caps.atomic_unit_min, 0);
+            assert_eq!(caps.atomic_unit_max, 0);
+        }
+
+        let payload = b"kernel-max-wal-probe-payload";
+        backend.write_and_sync(&file, 0, payload, true).unwrap();
+
+        let mut read_back = vec![0u8; payload.len()];
+        file.read_exact_at(&mut read_back, 0).unwrap();
+        assert_eq!(read_back, payload);
+    }
+
+    #[test]
+    fn rwf_dontcache_runtime_fallback_on_forced_flag() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("dontcache.wal");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+
+        // Force rwf_dontcache=true even on older kernels to verify transparent runtime fallback.
+        let mut backend = WalIoBackend::probe_with_kernel_options(
+            true, false, true, false, true, false, false, &path, &file, 0,
+        );
+        backend.kernel_caps.rwf_dontcache = true;
+
+        let payload = b"dontcache-fallback-verification";
+        backend.write_and_sync(&file, 0, payload, true).unwrap();
+
+        let mut read_back = vec![0u8; payload.len()];
+        file.read_exact_at(&mut read_back, 0).unwrap();
+        assert_eq!(read_back, payload);
+    }
+
+    #[test]
+    fn rwf_atomic_alignment_check_and_fallback() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("atomic.wal");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+
+        let mut backend = WalIoBackend::probe_with_kernel_options(
+            false, false, false, false, false, false, true, &path, &file, 0,
+        );
+
+        // Simulate atomic bounds to test alignment predicate.
+        backend.kernel_caps.rwf_atomic = true;
+        backend.kernel_caps.atomic_unit_min = 4096;
+        backend.kernel_caps.atomic_unit_max = 65536;
+
+        assert!(backend.can_write_atomic(0, 4096));
+        assert!(backend.can_write_atomic(8192, 8192));
+        assert!(!backend.can_write_atomic(4096, 8192)); // offset not aligned to len
+        assert!(!backend.can_write_atomic(0, 6144)); // not power of two
+        assert!(!backend.can_write_atomic(0, 2048)); // below min
+        assert!(!backend.can_write_atomic(0, 131072)); // above max
+
+        // Without O_DIRECT, write_atomic_aligned cleanly falls back to buffered write.
+        let sector = vec![0xABu8; DIRECT_IO_ALIGN];
+        let used_atomic = backend
+            .write_atomic_aligned(&file, 0, &sector, true)
+            .unwrap();
+        assert!(!used_atomic);
+
+        let mut read_back = vec![0u8; DIRECT_IO_ALIGN];
+        file.read_exact_at(&mut read_back, 0).unwrap();
+        assert_eq!(read_back, sector);
     }
 }
