@@ -41,6 +41,10 @@ pub struct WalConfig {
     pub prefer_sqpoll: bool,
     /// Best-effort CPU core pinning for the dedicated WAL writer thread.
     pub pin_writer_core: bool,
+    /// Register a page-aligned fixed I/O buffer for Linux `io_uring` `WriteFixed`.
+    pub enable_fixed_buffers: bool,
+    /// Enable sector-aligned `O_DIRECT` WAL writes on Linux (falls back cleanly when unsupported).
+    pub enable_direct_io: bool,
 }
 
 impl Default for WalConfig {
@@ -53,6 +57,8 @@ impl Default for WalConfig {
             enable_sqpoll: false,
             prefer_sqpoll: true,
             pin_writer_core: false,
+            enable_fixed_buffers: true,
+            enable_direct_io: false,
         }
     }
 }
@@ -62,6 +68,9 @@ pub struct WalRuntimeInfo {
     pub backend: WalBackendKind,
     pub fallocate_prealloc: bool,
     pub pinned_core: Option<usize>,
+    pub fixed_buffers: bool,
+    pub direct_io: bool,
+    pub rwf_dsync: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,8 +296,19 @@ impl Wal {
             fallocate_prealloc = true;
         }
 
-        let io_backend = backend::WalIoBackend::probe(config.enable_io_uring, config.prefer_sqpoll);
+        let io_backend = backend::WalIoBackend::probe_with_options(
+            config.enable_io_uring,
+            config.prefer_sqpoll,
+            config.enable_fixed_buffers,
+            config.enable_direct_io,
+            &wal_path,
+            &file,
+            valid_offset,
+        );
         let backend_kind = io_backend.kind();
+        let fixed_buffers = io_backend.has_fixed_buffers();
+        let direct_io = io_backend.has_direct_io();
+        let rwf_dsync = io_backend.has_rwf_dsync();
 
         let (info_tx, info_rx) = crossbeam_channel::bounded::<Option<usize>>(1);
         let writer_shared = Arc::clone(&shared);
@@ -316,6 +336,9 @@ impl Wal {
             backend: backend_kind,
             fallocate_prealloc,
             pinned_core,
+            fixed_buffers,
+            direct_io,
+            rwf_dsync,
         };
 
         let wal = Self {
@@ -671,6 +694,7 @@ fn run_writer_loop(
                     {
                         allocated_len += config.prealloc_chunk_bytes;
                     }
+                    io_backend.on_wal_replaced(&dir.join(WAL_FILENAME), &file, wal_bytes);
                     shared.wal_bytes.0.store(wal_bytes, Ordering::Relaxed);
                     shared.snapshot_rev.0.store(snapshot_rev, Ordering::Relaxed);
                     if snapshot_rev > durable_rev {
@@ -1000,5 +1024,61 @@ mod tests {
         assert!(!dir.path().join("wal.tmp").exists());
         assert_eq!(recovered.wal_records.len(), 15);
         assert_eq!(recovered.stats.recovered_max_rev, 15);
+    }
+
+    #[test]
+    fn aligned_buffer_has_page_alignment() {
+        let buf = backend::AlignedBuffer::new(100).unwrap();
+        assert_eq!(buf.len(), backend::DIRECT_IO_ALIGN);
+        assert_eq!(buf.as_ptr() as usize % backend::DIRECT_IO_ALIGN, 0);
+    }
+
+    #[test]
+    fn wal_direct_io_and_fixed_buffer_fallback_roundtrip() {
+        let dir = TempDir::new().unwrap();
+        let cfg = WalConfig {
+            enable_io_uring: true,
+            enable_fixed_buffers: true,
+            enable_direct_io: true,
+            ..WalConfig::default()
+        };
+        {
+            let (wal, _) = Wal::open(dir.path(), cfg.clone()).unwrap();
+            for i in 1..=64u64 {
+                let key = format!("direct/k{i:04}");
+                let val = format!("payload-{i:04}-data");
+                wal.append_put(i, key.into(), val.into()).unwrap();
+            }
+            let durable = wal.flush().unwrap();
+            assert_eq!(durable, 64);
+
+            // Verify snapshot + WAL compaction works seamlessly under direct/fixed-buffer mode.
+            let entries = vec![SnapshotEntry {
+                key: bytes::Bytes::from_static(b"direct/k0064"),
+                value: bytes::Bytes::from_static(b"payload-0064-data"),
+                create_revision: 64,
+                mod_revision: 64,
+                version: 1,
+            }];
+            let stats = wal.write_snapshot(64, entries).unwrap();
+            assert_eq!(stats.snapshot_rev, 64);
+
+            wal.append_put(
+                65,
+                bytes::Bytes::from_static(b"direct/after-snap"),
+                bytes::Bytes::from_static(b"ok"),
+            )
+            .unwrap();
+            assert_eq!(wal.flush().unwrap(), 65);
+        }
+
+        let (_wal2, recovered) = Wal::open(dir.path(), cfg).unwrap();
+        assert_eq!(recovered.stats.snapshot_rev, 64);
+        assert_eq!(recovered.stats.replayed_wal_entries, 1);
+        assert_eq!(recovered.stats.recovered_max_rev, 65);
+        assert_eq!(
+            recovered.wal_records[0].key,
+            bytes::Bytes::from_static(b"direct/after-snap")
+        );
     }
 }
