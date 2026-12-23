@@ -15,7 +15,7 @@ State lives in memory and is made durable by an async group-commit WAL on
 - Advanced scheduler constraints: node/pod affinities, `PreferNoSchedule` taints, topology spread, and GPU resource accounting (`nvidia.com/gpu`, `amd.com/gpu`)
 - mTLS (TLS 1.3 via `aws-lc-rs`) + K8s RBAC, Prometheus `/metrics`, Cosign/SLSA signed releases, and a read-only `tachyk OS` UKI + `composefs` appliance (`appliance/`)
 
-> Status: v0.2.1 (v0.3.0 in development on `main`). APIs and on-disk formats may change before 1.0.
+> Status: v0.3.0. APIs and on-disk formats may change before 1.0.
 
 ## CLI walkthrough
 
@@ -150,7 +150,7 @@ tachyk serve --dashboard 127.0.0.1:8080
 
 Every release tarball, `SHA256SUMS`, `SHA256SUMS-darwin`, and the SPDX SBOM (`tachyk-<tag>-sbom.spdx.json`) is signed with Sigstore Cosign using keyless GitHub Actions OIDC. Each file ships with a `<file>.sigstore.json` bundle. Tarballs and checksum files also carry GitHub SLSA build provenance attestations.
 
-Verify the Cosign signature (replace `<tag>`, for example `v0.2.1`):
+Verify the Cosign signature (replace `<tag>`, for example `v0.3.0`):
 
 ```sh
 cosign verify-blob --bundle tachyk-<tag>-linux-x86_64.tar.gz.sigstore.json --certificate-identity-regexp='https://github.com/tachyk/tachyk/.github/workflows/release.yml@refs/tags/.*' --certificate-oidc-issuer='https://token.actions.githubusercontent.com' tachyk-<tag>-linux-x86_64.tar.gz

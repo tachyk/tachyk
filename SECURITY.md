@@ -4,7 +4,8 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 0.1.x   | yes       |
+| 0.3.x   | yes       |
+| <= 0.2.x | no       |
 
 ## Reporting
 
@@ -15,15 +16,24 @@ advisory unless they ask otherwise.
 
 ## Scope
 
-API server authentication and RBAC, mTLS, Raft peer transport, WAL/snapshot
-integrity, node agent isolation (namespaces, cgroups, OCI runtime), and the
+API server authentication and RBAC, mTLS (TLS 1.3 via `aws-lc-rs`), admission
+webhooks and in-process CEL policy enforcement, Raft peer transport, WAL and
+snapshot integrity, node agent isolation (namespaces, cgroups, OCI runtime),
+the read-only `tachyk OS` UKI/`composefs` appliance pipeline, and the
 installer.
+
+## Security Architecture
+
+- **Transport and identity**: mTLS TLS 1.3 via `rustls` + `aws-lc-rs` with built-in CA and certificate issuance (`tachyk cert`), Bearer token authentication (`--k8s-token`), mTLS client CN extraction, and optional `X-Remote-User` proxy identity.
+- **Authorization and audit**: Lock-free in-memory Kubernetes RBAC (`--rbac`) returning standard `401 Unauthorized` and `403 Forbidden` Status responses, paired with a non-blocking JSONL audit logger (`--audit-log`).
+- **Admission control**: `ValidatingWebhookConfiguration` and `MutatingWebhookConfiguration` HTTP hooks (RFC 6902 JSON Patch) plus in-process Rust CEL `ValidatingAdmissionPolicy` (`admissionregistration.k8s.io/v1`).
+- **Immutable appliance posture**: `tachyk OS` (`appliance/README.md`) packages `tachyk` and `crun` into a signed UEFI Unified Kernel Image backed by read-only `EROFS` + `composefs` + `fs-verity` with zero shell, zero SSH, a monolithic hardened Linux 6.12+ kernel (`lockdown=confidentiality`, Landlock, `BPF_LSM`), and TPM 2.0 PCR 7/11 measurement manifests.
 
 ## Verifying Release Signatures
 
 Every release tarball, `SHA256SUMS`, `SHA256SUMS-darwin`, and the SPDX SBOM (`tachyk-<tag>-sbom.spdx.json`) is signed with Sigstore Cosign using keyless GitHub Actions OIDC. Each file ships with a `<file>.sigstore.json` bundle. Tarballs and checksum files also carry GitHub SLSA build provenance attestations.
 
-Verify the Cosign signature (replace `<tag>`, for example `v0.2.1`):
+Verify the Cosign signature (replace `<tag>`, for example `v0.3.0`):
 
 ```sh
 cosign verify-blob --bundle tachyk-<tag>-linux-x86_64.tar.gz.sigstore.json --certificate-identity-regexp='https://github.com/tachyk/tachyk/.github/workflows/release.yml@refs/tags/.*' --certificate-oidc-issuer='https://token.actions.githubusercontent.com' tachyk-<tag>-linux-x86_64.tar.gz

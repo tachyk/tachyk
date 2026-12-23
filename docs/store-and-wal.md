@@ -1,131 +1,49 @@
-# Module Spec: In-Memory State Store & Async WAL (`store-and-wal`)
+# In-Memory MVCC State Store, Async `io_uring` WAL & PITR Backups (`tachyk-store`, `tachyk-wal`)
 
-> **Status:** Module 1 (`tachyk-wal`, `tachyk-store`, `tachyk-cli`)
-> **Date:** 2026-12-23
+## 1. Overview & Target Metrics
 
----
+- **`tachyk-store`:** 100% RAM-resident, 64-shard MVCC key-value and resource store with segmented prefix indexing, prefix-routed watch streams, and 2 MiB hugepage staging buffers.
+- **`tachyk-wal`:** Binary, CRC32-protected write-ahead log with a background group-commit `io_uring` writer, atomic snapshots, crash recovery with torn-tail truncation, and S3-compatible Point-in-Time Recovery (PITR) backups.
+- **Target latency:** In-memory `get` p50 < 1 µs, hot-path `put` p50 < 5 µs, durable group-committed `put` bound only by storage sync latency.
 
-## 1. Goal & Target Metrics
+## 2. Sharded In-Memory MVCC Store (`tachyk-store`)
 
-- **Scope:**
-  The central state and persistence layer of `tachyk`:
-  1. `tachyk-store`: a 100 % RAM-resident, sharded MVCC key-value/resource store with an event-driven watch engine (replaces the `etcd` hot path).
-  2. `tachyk-wal`: a binary, CRC32-protected write-ahead log with an async background group-commit writer, atomic snapshots and crash recovery including torn-tail cleanup (zero data loss for acknowledged state without blocking the hot path).
-  3. `tachyk-cli`: the first executable CLI (`tachyk`) for CRUD operations, status queries and reproducible release benchmarks.
-- **Target latency (p50 / p99):**
-  - In-memory read (`get`): p50 < 1 µs, p99 < 5 µs
-  - Hot-path write (`put`, async WAL enqueue): p50 < 5 µs, p99 < 25 µs
-  - Durable group-committed write (`put` + `wait_durable` under concurrency): p50 < 5 ms, p99 < 15 ms (SSD/virtio-blk, bound by `fdatasync`)
-- **Target throughput:**
-  - In-memory reads: > 1.000.000 ops/s (multi-threaded)
-  - Hot-path writes (async WAL): > 200.000 ops/s
-  - Durable group-committed writes: > 10.000 ops/s (parallel threads through group commit)
-- **Memory budget (RAM):**
-  - Minimal per-key overhead (< 256 bytes of metadata per entry plus key/value bytes), no double buffering from JSON serialization.
+- **64-shard `hashbrown` layout (`NUM_SHARDS = 64`):**
+  - Keys are partitioned across 64 cache-line-aligned shards (`#[repr(align(64))]`) using `hashbrown::HashMap` with `foldhash` for O(1) lookup and minimal allocator overhead.
+  - Each `KeySlot` stores `current: Option<Entry>` (`key`, `value`, `create_revision`, `mod_revision`, `version`) plus optional MVCC history for `get_at_revision` (compactable on snapshot or disabled via `--no-history`).
+  - A segmented prefix index accelerates `list_prefix` scans without locking all shards globally, and a prefix-routed watch registry delivers `WatchEvent` notifications only to subscribers whose prefix matches (zero-cost fast path when no watchers are registered).
+  - Keys and values use refcounted `bytes::Bytes` for zero-copy reads and watch fan-out.
+- **2 MiB hugepage staging buffers (`tachyk-store/src/hugepage.rs`):**
+  - `HugePageBuffer` allocates 2 MiB-aligned (`HUGE_PAGE_SIZE = 2 MiB`) anonymous mmap regions with `MADV_HUGEPAGE` (THP) for large snapshots and bulk buffers, falling back transparently to standard pages when hugepages are unavailable.
 
----
+## 3. Async Group-Commit WAL & `io_uring` Backend (`tachyk-wal/src/backend.rs`, `format.rs`)
 
-## 2. Hot Path (In-Memory)
+- **Binary format:**
+  - 12-byte WAL header: magic `b"TKWL"` | `version = 1` | `flags = 0`.
+  - Per-mutation frame: `payload_len: u32` | `crc32: u32` (`crc32fast`) | `op: u8` (`Put`/`Delete`) | `revision: u64` | `key_len: u32` | `val_len: u32` | `key` | `val`.
+- **Background group-commit writer:**
+  - Hot-path `put`/`delete` never performs disk I/O; records are pushed onto a lock-free `crossbeam-channel` and drained in batches (up to `max_batch_bytes`) by a dedicated writer thread.
+  - Waiters block asynchronously via `wait_durable(rev).await` (`tokio::sync::watch`) until the batch sync completes.
+- **`WalIoBackend` (`io_uring` + portable fallback):**
+  - Probes `IoUringSqpoll` (`IORING_SETUP_SQPOLL`), then `IoUring` (with `IORING_SETUP_DEFER_TASKRUN` on Linux 6.1+), then `PwriteFdatasync`.
+  - Uses pre-zeroed, `fallocate`-extended WAL segments, 1 MiB page-aligned registered buffers (`AlignedBuffer`, `IORING_OP_WRITE_FIXED`), linked `IORING_OP_FSYNC` (`IORING_FSYNC_DATASYNC`) SQEs, sector-aligned `O_DIRECT` (`DIRECT_IO_ALIGN = 4096`) with automatic buffered fallback, and runtime-probed `RWF_DSYNC`, `RWF_DONTCACHE`, and `RWF_ATOMIC` (`statx STATX_WRITE_ATOMIC`) reported via `WalKernelCaps`.
+- **Snapshots & crash recovery:**
+  - Atomic binary snapshots (`b"TKSN"` header + payload CRC32) written via `snapshot.tmp -> sync_all -> rename -> dir sync_all`, followed by WAL compaction.
+  - Recovery loads `snapshot.bin`, replays valid WAL frames with `revision > snapshot_rev`, treats a preallocated zero tail as clean EOF, and truncates genuine torn tails cleanly while flagging mid-file CRC32 corruption.
 
-- **Data structures & memory layout:**
-  - **Sharded MVCC store (`NUM_SHARDS = 64`):**
-    - Partitioned by FNV-1a-64 hash of the key (`hash & 63`).
-    - Each shard holds a `parking_lot::RwLock<BTreeMap<Bytes, KeySlot>>`.
-    - `KeySlot` stores the current state (`current: Option<Entry>`) for O(1) access after lookup plus a compact MVCC history (`history: Vec<VersionEntry>`) for historical reads (`get_at_revision`), which can be compacted up to `snapshot_rev` on snapshot.
-    - `Entry` holds `key: Bytes`, `value: Bytes`, `create_revision: u64`, `mod_revision: u64`, `version: u64`.
-    - Global monotonic revision counter: `AtomicU64` (`revision`), plus `AtomicUsize` (`live_keys`).
-  - **Event-driven watch engine:**
-    - Built on `tokio::sync::broadcast::Sender<WatchEvent>` (ring buffer, e.g. capacity 8192).
-    - Zero-cost fast path: when `receiver_count() == 0`, no `WatchEvent` is created or cloned.
-    - `WatchStream` filters events on the client side by byte prefix (`key.starts_with(&prefix)`).
-- **Concurrency / locking:**
-  - No global lock on data operations: reads and writes on different shards run fully in parallel.
-  - A `parking_lot::RwLock` per shard avoids syscalls when uncontended and allows any number of concurrent readers per shard.
-  - On `put`/`delete` the shard write lock is held while the next revision is taken via `AtomicU64::fetch_add(1, AcqRel)` and the WAL record is pushed into the MPSC channel without blocking. This keeps per-key revisions strictly monotonic and deterministic on recovery.
-  - **Guarantee:** no `write()`, `fsync()` or `fdatasync()` ever runs on the request/hot-path thread.
-- **Zero-copy / allocation budget:**
-  - Keys and values use `bytes::Bytes` (refcounted slices). Reads (`get`) and watch fanout only clone the `Bytes` handle (atomic refcount increment) without copying payloads.
-  - No JSON serialization on the hot path or in the WAL; binary framing only.
+## 4. S3-Compatible Backup & Point-in-Time Recovery (`tachyk-wal/src/pitr.rs`)
 
----
+- **Object backends (`ObjectBackend` trait):**
+  - `S3Backend`: pure-Rust AWS Signature Version 4 signer (`sign_sigv4`) supporting AWS S3 and S3-compatible endpoints (`s3://bucket/prefix`, custom endpoint/region/credentials via environment).
+  - `LocalFsBackend`: local filesystem archive backend (`file:///path/to/backup`) for air-gapped or single-host backups.
+- **Archive & verification:** Archives snapshots (`ArchivedSnapshotMeta`), incremental WAL segments (`ArchivedSegmentMeta`), and a JSON `BackupManifest` with CRC32 integrity verification on restore.
+- **Point-in-time restore:**
+  - `restore_to_revision`: restores the base snapshot plus WAL frames up to an exact inclusive MVCC revision.
+  - `restore_to_timestamp`: parses an RFC 3339 timestamp (`parse_rfc3339_unix_secs`) and restores cluster state as of that point in time.
 
-## 3. Durability Path (Async, Zero Data Loss)
+## 5. CLI Commands & Verification
 
-- **WAL format & batching / async writer:**
-  - **Binary file header (12 bytes):**
-    - Magic: `b"TKWL"` (4 B) | Version: `u32 = 1` (4 B, LE) | Flags: `u32 = 0` (4 B, LE).
-  - **Frame format per mutation:**
-    - `payload_len: u32` (LE) | `crc32: u32` (LE, `crc32fast`) | `payload: [u8; payload_len]`
-    - Payload layout: `op: u8` (`1 = Put`, `2 = Delete`) | `revision: u64` (LE) | `key_len: u32` (LE) | `val_len: u32` (LE) | `key` | `val`.
-  - **Background group-commit writer:**
-    - A dedicated OS background thread drains all pending `WalRecord`s from a lock-free MPSC channel (`crossbeam_channel`) in one go (`recv()` + `try_recv()` drain up to `max_batch_bytes`, default 512 KiB).
-    - All records of a batch are encoded into a reused `Vec<u8>` buffer, written with a single `write_all()` and persisted with `file.sync_data()` (`fdatasync`).
-    - After a successful `fdatasync`, `durable_rev: AtomicU64` (Release) is updated and all waiters are notified via `(Mutex<u64>, Condvar)` and `tokio::sync::watch::Sender<u64>`.
-    - *Note on evolution:* in module 1 the writer uses a dedicated OS thread with batched `write_all` + `fdatasync`. The interface is encapsulated so a later optimization step can swap in Linux `io_uring` (`IORING_OP_WRITE` + `IORING_OP_FSYNC`) without an API break.
-- **Snapshot strategy:**
-  - Atomic snapshot: all live entries at the consistent revision `snapshot_rev` are written in binary to `snapshot.tmp` (header `b"TKSN"` + version + `snapshot_rev` + `entry_count` + `payload_crc32`), persisted with `sync_all()`, atomically renamed to `snapshot.bin` and anchored in the directory with `dir.sync_all()`.
-  - The WAL is then rotated/compacted (only entries with `revision > snapshot_rev` remain, or a fresh WAL header after a full flush).
-- **Crash recovery:**
-  1. Open `<data_dir>`: if `snapshot.bin` exists, check magic/version/CRC32 and load all snapshot entries into the in-memory store (`base_rev = snapshot_rev`).
-  2. If `wal.log` exists: check the header, read frames sequentially and validate each frame against `crc32`.
-  3. Replay valid frames with `revision > base_rev` into the store (idempotent via revision comparison `frame.revision > slot.mod_revision`).
-  4. **Torn tail handling:** if the file ends in a partial frame (EOF mid-header/payload) or a CRC32 error after a hard crash (`SIGKILL`/power loss), the WAL file is truncated to the offset of the last valid frame (`set_len(valid_offset)` + `sync_all()`) and the number of truncated bytes is recorded in `RecoveryStats`.
-  5. The store is then ready for reads and writes with 0 lost acknowledged entries.
-
----
-
-## 4. Interfaces & CLI (`tachyk`)
-
-- **Internal Rust traits / API:**
-  - `tachyk_wal`:
-    - `WalConfig`, `WalOp`, `WalRecord`, `DurabilityToken`, `RecoveryStats`, `SnapshotEntry`
-    - `Wal::open(dir, config) -> Result<(Wal, RecoveredState)>`
-    - `Wal::append(&self, record: WalRecord) -> Result<DurabilityToken>` (non-blocking hot path)
-    - `Wal::durable_revision(&self) -> u64`
-    - `Wal::wait_durable_blocking(&self, rev: u64) -> Result<()>`
-    - `Wal::wait_durable(&self, rev: u64) -> impl Future<Output = Result<()>>`
-    - `Wal::flush(&self) -> Result<u64>`
-    - `Wal::write_snapshot(&self, snapshot_rev: u64, entries: &[SnapshotEntry]) -> Result<SnapshotStats>`
-  - `tachyk_store`:
-    - `StoreConfig`, `Entry`, `WriteReceipt`, `WatchEvent`, `WatchEventKind`, `WatchStream`, `StoreStatus`
-    - `Store::open(dir, config) -> Result<Store>`
-    - `Store::put(&self, key: impl Into<Bytes>, value: impl Into<Bytes>) -> Result<WriteReceipt>`
-    - `Store::get(&self, key: &[u8]) -> Option<Entry>`
-    - `Store::get_at_revision(&self, key: &[u8], revision: u64) -> Option<Entry>`
-    - `Store::delete(&self, key: &[u8]) -> Result<Option<WriteReceipt>>`
-    - `Store::list_prefix(&self, prefix: &[u8]) -> Vec<Entry>`
-    - `Store::watch(&self, prefix: impl Into<Bytes>) -> WatchStream`
-    - `Store::wait_durable_blocking(&self, rev: u64) -> Result<()>` / `Store::wait_durable(&self, rev: u64)`
-    - `Store::flush(&self) -> Result<u64>`
-    - `Store::snapshot(&self) -> Result<SnapshotStats>`
-    - `Store::status(&self) -> StoreStatus`
-- **CLI commands / flags (`tachyk`):**
-  - Globales Flag: `--data-dir <PATH>` (Env: `TACHYK_DATA_DIR`, Default: `./.tachyk-data`)
-- **CLI commands / flags (`tachyk`):**
-  - Global flag: `--data-dir <PATH>` (env: `TACHYK_DATA_DIR`, default: `./.tachyk-data`)
-  - `tachyk put <KEY> <VALUE> [--no-wait]`: writes a key/value (by default waits for `wait_durable` before exit)
-  - `tachyk get <KEY> [--revision <REV>]`: reads the current or a historical value from the in-memory store
-  - `tachyk delete <KEY>`: deletes a key and waits for WAL persistence
-  - `tachyk list [PREFIX]`: lists all keys, sorted, with an optional prefix
-  - `tachyk status`: shows revision, durable revision, key count, shards, WAL size, snapshot revision and recovery stats
-  - `tachyk bench [--ops <N>] [--threads <T>] [--value-size <BYTES>]`: runs reproducible latency, throughput and RSS benchmarks
-
----
-
-## 5. Tests & Acceptance Criteria
-
-- **Unit/integration tests:**
-  - `tachyk-wal`: frame encoding/CRC32 checks, group-commit batching under multithreading, snapshot write & load, WAL compaction, torn-tail corruption (truncated frame + flipped bit at end of file).
-  - `tachyk-store`: `put`/`get`/`delete`/`list_prefix`, MVCC `get_at_revision`, concurrent access across all 64 shards, watch stream prefix filtering for `Put` and `Delete`, snapshot followed by WAL entries.
-  - `tachyk-cli`: end-to-end CLI commands (`put`, `get`, `list`, `delete`, `status`).
-- **Crash/recovery test:**
-  - Real process abort test: a child process writes a fixed number of acknowledged entries (`wait_durable`), does not release the target directory cleanly and exits hard via `std::process::abort()` / `SIGKILL`. The test process then reopens the store in the same directory and verifies that **0 acknowledged entries were lost**.
-  - Additional torn-tail test: after regular acknowledged entries, partial/corrupt bytes are appended to `wal.log`; on reopen all acknowledged entries must be present and the damaged tail must be truncated cleanly.
-- **Benchmark scenario & baseline:**
-  - Release build (`cargo build --release`) on this host.
-  - Measured: p50, p95, p99, ops/s and RSS (`/proc/self/status`):
-    1. In-memory reads (`get`, 1 thread & multi-thread)
-    2. Hot-path writes (`put`, async WAL enqueue)
-    3. Durable group-committed writes (`put` + `wait_durable`, multi-thread)
-    4. Prefix scan (`list_prefix`)
-  - Baseline: a synchronous single-write `fdatasync` path (1 write = 1 `fdatasync`, no group commit) plus typical reference numbers for `etcd`/disk-bound key-value stores.
+- `tachyk put|get|delete|list|watch|status|snapshot|bench ...`
+- `tachyk backup --dest <s3://bucket/prefix | file:///path/to/backup>`
+- `tachyk restore --src <s3://bucket/prefix | file:///path/to/backup> [--target-rev <N> | --target-time <RFC3339>]`
+- Verified by unit, `SIGKILL` crash-recovery, torn-tail, `O_DIRECT`/`io_uring`, and S3/local PITR round-trip tests in `crates/tachyk-wal/` and `crates/tachyk-store/`.
