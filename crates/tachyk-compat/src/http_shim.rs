@@ -1,3 +1,7 @@
+use crate::patch::{
+    ApplyError, PatchKind, apply_merge_patch, apply_server_side, apply_strategic_merge_patch,
+    parse_patch_payload,
+};
 use crate::resources::{
     ResourceMeta, builtin_api_groups, builtin_resource_list, lookup_builtin_resource,
 };
@@ -168,21 +172,6 @@ fn matches_label_selector(obj: &Value, selector: &str) -> bool {
         }
     }
     true
-}
-
-fn merge_json(target: &mut Value, patch: &Value) {
-    match (target, patch) {
-        (Value::Object(t), Value::Object(p)) => {
-            for (k, v) in p {
-                if v.is_null() {
-                    t.remove(k);
-                } else {
-                    merge_json(t.entry(k.clone()).or_insert(Value::Null), v);
-                }
-            }
-        }
-        (t, p) => *t = p.clone(),
-    }
 }
 
 fn storage_key(group: &str, plural: &str, ns: Option<&str>, name: &str) -> String {
@@ -911,6 +900,11 @@ async fn dispatch_request(
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let query = parse_query(req.uri().query().unwrap_or(""));
+    let content_type = req
+        .headers()
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
 
     // Health, Metrics & Discovery endpoints
     if method == Method::GET {
@@ -1134,7 +1128,7 @@ async fn dispatch_request(
                     json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive)
                 }
             },
-            "PUT" | "PATCH" => {
+            "PUT" => {
                 let incoming: Value = match serde_json::from_slice(&body_bytes) {
                     Ok(v) => v,
                     Err(e) => {
@@ -1158,23 +1152,96 @@ async fn dispatch_request(
                 let mut obj: Value =
                     serde_json::from_slice(&existing.value).unwrap_or_else(|_| json!({}));
                 if let Some(root) = obj.as_object_mut() {
-                    if method == Method::PUT {
-                        match incoming.get("status") {
-                            Some(s) if !s.is_null() => {
-                                root.insert("status".to_string(), s.clone());
-                            }
-                            _ => {
-                                root.remove("status");
-                            }
+                    match incoming.get("status") {
+                        Some(s) if !s.is_null() => {
+                            root.insert("status".to_string(), s.clone());
                         }
-                    } else if let Some(status_patch) = incoming.get("status") {
-                        if status_patch.is_null() {
+                        _ => {
                             root.remove("status");
-                        } else {
-                            let target = root
-                                .entry("status".to_string())
-                                .or_insert_with(|| Value::Object(Map::new()));
-                            merge_json(target, status_patch);
+                        }
+                    }
+                }
+                set_resource_version(&mut obj, store.status().revision + 1);
+                let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+                if let Ok(rec) = store.put(key.into_bytes(), encoded) {
+                    set_resource_version(&mut obj, rec.revision);
+                }
+                json_value_response(StatusCode::OK, &obj, version, keep_alive)
+            }
+            "PATCH" => {
+                let patch_kind = match PatchKind::from_content_type(content_type.as_deref()) {
+                    Ok(k) => k,
+                    Err(msg) => {
+                        let err = k8s_status_error(415, "UnsupportedMediaType", &msg);
+                        return json_value_response(
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                };
+                let incoming = match parse_patch_payload(patch_kind, &body_bytes) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        let err = k8s_status_error(400, "BadRequest", &msg);
+                        return json_value_response(
+                            StatusCode::BAD_REQUEST,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                };
+                let Some(existing) = store.get(key.as_bytes()) else {
+                    let err = k8s_status_error(
+                        404,
+                        "NotFound",
+                        &format!("{} \"{name}\" not found", route.plural),
+                    );
+                    return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+                };
+                let mut obj: Value =
+                    serde_json::from_slice(&existing.value).unwrap_or_else(|_| json!({}));
+                if patch_kind.is_apply() {
+                    let field_manager = query.get("fieldManager").map(String::as_str).unwrap_or("");
+                    let force = query.get("force").is_some_and(|v| v == "true" || v == "1");
+                    let mut status_only = Map::new();
+                    if let Some(s) = incoming.get("status") {
+                        status_only.insert("status".to_string(), s.clone());
+                    }
+                    let ts = rfc3339_now();
+                    if let Err(e) = apply_server_side(
+                        &mut obj,
+                        &Value::Object(status_only),
+                        &meta.api_version,
+                        field_manager,
+                        force,
+                        Some("status"),
+                        &ts,
+                    ) {
+                        let (status, reason, msg) = match e {
+                            ApplyError::BadRequest(m) => (StatusCode::BAD_REQUEST, "BadRequest", m),
+                            ApplyError::Conflict(m) => (StatusCode::CONFLICT, "Conflict", m),
+                        };
+                        let err = k8s_status_error(status.as_u16(), reason, &msg);
+                        return json_value_response(status, &err, version, keep_alive);
+                    }
+                } else if let Some(root) = obj.as_object_mut()
+                    && let Some(status_patch) = incoming.get("status")
+                {
+                    if status_patch.is_null() {
+                        root.remove("status");
+                    } else {
+                        let target = root
+                            .entry("status".to_string())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        match patch_kind {
+                            PatchKind::MergePatch => apply_merge_patch(target, status_patch),
+                            PatchKind::StrategicMergePatch => {
+                                apply_strategic_merge_patch(target, status_patch);
+                            }
+                            PatchKind::ApplyYaml | PatchKind::ApplyJson => {}
                         }
                     }
                 }
@@ -1333,10 +1400,22 @@ async fn dispatch_request(
             json_value_response(StatusCode::OK, &obj, version, keep_alive)
         }
         ("PATCH", Some(name)) => {
-            let patch: Value = match serde_json::from_slice(&body_bytes) {
+            let patch_kind = match PatchKind::from_content_type(content_type.as_deref()) {
+                Ok(k) => k,
+                Err(msg) => {
+                    let err = k8s_status_error(415, "UnsupportedMediaType", &msg);
+                    return json_value_response(
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        &err,
+                        version,
+                        keep_alive,
+                    );
+                }
+            };
+            let patch = match parse_patch_payload(patch_kind, &body_bytes) {
                 Ok(v) => v,
-                Err(e) => {
-                    let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                Err(msg) => {
+                    let err = k8s_status_error(400, "BadRequest", &msg);
                     return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
                 }
             };
@@ -1346,22 +1425,59 @@ async fn dispatch_request(
                 None
             };
             let key = storage_key(&route.group, route.plural, ns, name);
-            let Some(existing) = store.get(key.as_bytes()) else {
-                let err = k8s_status_error(
-                    404,
-                    "NotFound",
-                    &format!("{} \"{name}\" not found", route.plural),
-                );
-                return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+            let existing = store.get(key.as_bytes());
+            let mut created = false;
+            let mut obj: Value = match existing {
+                Some(entry) => serde_json::from_slice(&entry.value).unwrap_or(json!({})),
+                None if patch_kind.is_apply() => {
+                    created = true;
+                    json!({})
+                }
+                None => {
+                    let err = k8s_status_error(
+                        404,
+                        "NotFound",
+                        &format!("{} \"{name}\" not found", route.plural),
+                    );
+                    return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+                }
             };
-            let mut obj: Value = serde_json::from_slice(&existing.value).unwrap_or(json!({}));
-            merge_json(&mut obj, &patch);
+            match patch_kind {
+                PatchKind::MergePatch => apply_merge_patch(&mut obj, &patch),
+                PatchKind::StrategicMergePatch => apply_strategic_merge_patch(&mut obj, &patch),
+                PatchKind::ApplyYaml | PatchKind::ApplyJson => {
+                    let field_manager = query.get("fieldManager").map(String::as_str).unwrap_or("");
+                    let force = query.get("force").is_some_and(|v| v == "true" || v == "1");
+                    let ts = rfc3339_now();
+                    if let Err(e) = apply_server_side(
+                        &mut obj,
+                        &patch,
+                        &meta.api_version,
+                        field_manager,
+                        force,
+                        None,
+                        &ts,
+                    ) {
+                        let (status, reason, msg) = match e {
+                            ApplyError::BadRequest(m) => (StatusCode::BAD_REQUEST, "BadRequest", m),
+                            ApplyError::Conflict(m) => (StatusCode::CONFLICT, "Conflict", m),
+                        };
+                        let err = k8s_status_error(status.as_u16(), reason, &msg);
+                        return json_value_response(status, &err, version, keep_alive);
+                    }
+                }
+            }
             enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
             }
-            json_value_response(StatusCode::OK, &obj, version, keep_alive)
+            let status_code = if created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            json_value_response(status_code, &obj, version, keep_alive)
         }
         ("DELETE", Some(name)) => {
             let ns = if meta.namespaced {
