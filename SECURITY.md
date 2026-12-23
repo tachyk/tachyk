@@ -43,3 +43,13 @@ sha256sum -c SHA256SUMS
 
 A release artifact that fails any of these checks did not come from the official tachyk release pipeline. Do not run it, and report it as described in this file.
 
+### macOS code signature
+
+When Apple signing is configured for a release, the macOS `tachyk` binary is signed with a Developer ID certificate using the hardened runtime and notarized by Apple. After extracting a darwin tarball, check it with:
+
+```sh
+codesign --verify --deep --strict --verbose=2 tachyk
+spctl --assess --type execute --verbose tachyk
+```
+
+The `spctl` output should report `accepted` with `source=Notarized Developer ID`.

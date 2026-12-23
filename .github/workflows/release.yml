@@ -106,6 +106,51 @@ jobs:
       - run: |
           cargo build --release --locked --target aarch64-apple-darwin -p tachyk-cli
           cargo build --release --locked --target x86_64-apple-darwin -p tachyk-cli
+      - name: import signing certificate
+        if: env.APPLE_DEVELOPER_ID_CERT_P12 != ''
+        env:
+          APPLE_DEVELOPER_ID_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+        run: |
+          kc="$RUNNER_TEMP/tachyk-signing.keychain-db"
+          kcpass="$(openssl rand -hex 24)"
+          printf '%s' "$APPLE_DEVELOPER_ID_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$kcpass" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kcpass" "$kc"
+          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$kc"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpass" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+      - name: codesign and notarize
+        if: env.APPLE_DEVELOPER_ID_CERT_P12 != ''
+        env:
+          APPLE_DEVELOPER_ID_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          APPLE_DEVELOPER_ID_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            bin="target/${target}/release/tachyk"
+            codesign --force --options runtime --timestamp --sign "$APPLE_DEVELOPER_ID_IDENTITY" "$bin"
+            codesign --verify --deep --strict --verbose=2 "$bin"
+          done
+          if [ -n "$APPLE_NOTARY_KEY_P8" ] && [ -n "$APPLE_NOTARY_KEY_ID" ] && [ -n "$APPLE_NOTARY_ISSUER_ID" ]; then
+            key="$RUNNER_TEMP/notary_key.p8"
+            printf '%s' "$APPLE_NOTARY_KEY_P8" > "$key"
+            for target in aarch64-apple-darwin x86_64-apple-darwin; do
+              zip_path="$RUNNER_TEMP/tachyk-${target}.zip"
+              ditto -c -k --keepParent "target/${target}/release/tachyk" "$zip_path"
+              xcrun notarytool submit "$zip_path" --key "$key" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID" --wait
+              rm -f "$zip_path"
+            done
+          fi
+      - name: clean up signing material
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/tachyk-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/notary_key.p8" "$RUNNER_TEMP"/tachyk-*.zip
       - name: package
         run: |
           for spec in aarch64-apple-darwin:aarch64 x86_64-apple-darwin:x86_64; do
