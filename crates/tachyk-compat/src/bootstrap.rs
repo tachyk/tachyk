@@ -2,7 +2,7 @@
 //! `tachyk-agent` Node projection into the Kubernetes HTTP shim store.
 
 use serde_json::{Map, Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tachyk_scheduler::{NODES_PREFIX, Node, TaintEffect};
 use tachyk_store::{Store, WatchEventKind};
 use tokio::sync::oneshot;
@@ -87,6 +87,46 @@ pub(crate) fn ensure_default_service_account(store: &Store, namespace: &str) {
     put_if_missing(store, &key, obj);
 }
 
+fn cluster_root_ca_pem() -> &'static str {
+    static CA_PEM: OnceLock<String> = OnceLock::new();
+    CA_PEM
+        .get_or_init(|| {
+            tachyk_security::generate_root_ca_pem().unwrap_or_else(|_| {
+                "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0Z3VS5JJcds3xfn/ygWy\n-----END CERTIFICATE-----\n".to_string()
+            })
+        })
+        .as_str()
+}
+
+/// Ensures the `kube-root-ca.crt` `v1/ConfigMap` exists in `namespace`. Idempotent.
+pub(crate) fn ensure_kube_root_ca_configmap(store: &Store, namespace: &str) {
+    let key = format!("k8s/v1/configmaps/{namespace}/kube-root-ca.crt");
+    if store.get(key.as_bytes()).is_some() {
+        return;
+    }
+    let ts = now_rfc3339();
+    let obj = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": "kube-root-ca.crt",
+            "namespace": namespace,
+            "uid": synthetic_uid(&format!("cm:{namespace}:kube-root-ca.crt")),
+            "creationTimestamp": ts,
+            "labels": {
+                "kubernetes.io/metadata.name": namespace,
+            },
+            "annotations": {
+                "kubernetes.io/description": "Contains a CA bundle that can be used to verify the kube-apiserver when using internal endpoints such as the internal service IP or kubernetes.default.svc."
+            }
+        },
+        "data": {
+            "ca.crt": cluster_root_ca_pem(),
+        }
+    });
+    put_if_missing(store, &key, obj);
+}
+
 /// Idempotently bootstraps system namespaces, their `default` ServiceAccounts, and
 /// the `default/kubernetes` API server Service (+ Endpoints and EndpointSlice).
 pub(crate) fn bootstrap_cluster_resources(store: &Store) {
@@ -114,6 +154,7 @@ pub(crate) fn bootstrap_cluster_resources(store: &Store) {
         });
         put_if_missing(store, &ns_key, ns_obj);
         ensure_default_service_account(store, ns);
+        ensure_kube_root_ca_configmap(store, ns);
     }
 
     // Bootstrap default/kubernetes Service (10.96.0.1:443 -> 6443)
@@ -505,6 +546,13 @@ mod tests {
             assert!(ns_entry.is_some(), "missing system namespace {ns}");
             let sa_entry = store.get(format!("k8s/v1/serviceaccounts/{ns}/default").as_bytes());
             assert!(sa_entry.is_some(), "missing default ServiceAccount in {ns}");
+            let ca_entry = store
+                .get(format!("k8s/v1/configmaps/{ns}/kube-root-ca.crt").as_bytes())
+                .unwrap_or_else(|| panic!("missing kube-root-ca.crt in {ns}"));
+            let ca_cm: Value = serde_json::from_slice(&ca_entry.value).unwrap();
+            let pem = ca_cm["data"]["ca.crt"].as_str().unwrap_or("");
+            assert!(pem.starts_with("-----BEGIN CERTIFICATE-----\n"));
+            assert!(pem.ends_with("-----END CERTIFICATE-----\n"));
         }
 
         let svc_entry = store

@@ -3877,7 +3877,7 @@ async fn conformance_21_openapi_v3_aggregated_discovery_table_dryrun_strict_and_
     assert_eq!(st, 200);
     let p1: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(p1["items"].as_array().unwrap().len(), 2);
-    assert_eq!(p1["metadata"]["remainingItemCount"], 3);
+    assert_eq!(p1["metadata"]["remainingItemCount"], 4);
     let cont1 = p1["metadata"]["continue"].as_str().unwrap();
 
     let (st, body) = http_req(
@@ -3892,7 +3892,7 @@ async fn conformance_21_openapi_v3_aggregated_discovery_table_dryrun_strict_and_
     assert_eq!(st, 200);
     let p2: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(p2["items"].as_array().unwrap().len(), 2);
-    assert_eq!(p2["metadata"]["remainingItemCount"], 1);
+    assert_eq!(p2["metadata"]["remainingItemCount"], 2);
     let cont2 = p2["metadata"]["continue"].as_str().unwrap();
 
     let (st, body) = http_req(
@@ -3906,7 +3906,7 @@ async fn conformance_21_openapi_v3_aggregated_discovery_table_dryrun_strict_and_
     .await;
     assert_eq!(st, 200);
     let p3: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(p3["items"].as_array().unwrap().len(), 1);
+    assert_eq!(p3["items"].as_array().unwrap().len(), 2);
     assert!(p3["metadata"].get("continue").is_none());
 
     // Malformed continue token returns 410 Gone
@@ -3936,7 +3936,7 @@ async fn conformance_21_openapi_v3_aggregated_discovery_table_dryrun_strict_and_
     assert_eq!(tbl["apiVersion"], "meta.k8s.io/v1");
     assert_eq!(tbl["kind"], "Table");
     assert_eq!(tbl["rows"].as_array().unwrap().len(), 2);
-    assert_eq!(tbl["metadata"]["remainingItemCount"], 3);
+    assert_eq!(tbl["metadata"]["remainingItemCount"], 4);
 
     let (st, body) = http_req_with_accept(
         addr,
@@ -3966,7 +3966,7 @@ async fn conformance_22_resource_quota_and_limit_range_enforcement() {
         "metadata": { "name": "ns-quota", "namespace": "default" },
         "spec": {
             "hard": {
-                "configmaps": "1",
+                "configmaps": "2",
                 "pods": "2",
                 "requests.cpu": "1"
             }
@@ -4028,7 +4028,7 @@ async fn conformance_22_resource_quota_and_limit_range_enforcement() {
     .await;
     assert_eq!(st, 200);
     let q_obj: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(q_obj["status"]["used"]["configmaps"], "1");
+    assert_eq!(q_obj["status"]["used"]["configmaps"], "2");
 
     // 2. Create LimitRange with defaults + min/max bounds
     let lr = json!({

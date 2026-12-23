@@ -33,6 +33,14 @@ pub enum SecurityError {
 /// - `server.crt` / `server.key` (SANs: localhost, 127.0.0.1, ::1, tachyk.local)
 /// - `admin.crt` / `admin.key` (CN=admin)
 /// - `viewer.crt` / `viewer.key` (CN=viewer)
+/// Generates a standalone self-signed cluster Root CA certificate in PEM format.
+pub fn generate_root_ca_pem() -> Result<String, SecurityError> {
+    let ca_params = build_ca_params();
+    let ca_key = KeyPair::generate()?;
+    let ca_cert = ca_params.self_signed(&ca_key)?;
+    Ok(ca_cert.pem())
+}
+
 pub fn init_cluster_certs(out_dir: &Path) -> Result<(), SecurityError> {
     fs::create_dir_all(out_dir)?;
 

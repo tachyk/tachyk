@@ -11,7 +11,8 @@ use crate::auth_review::{
     TokenSigner, build_token_request_response, evaluate_subject_access_review,
 };
 use crate::bootstrap::{
-    bootstrap_cluster_resources, ensure_default_service_account, spawn_native_node_projector,
+    bootstrap_cluster_resources, ensure_default_service_account, ensure_kube_root_ca_configmap,
+    spawn_native_node_projector,
 };
 use crate::controllers::{
     build_scale_object, extract_scale_replicas, reconcile_on_job_deleted, reconcile_on_node_event,
@@ -2543,6 +2544,7 @@ async fn dispatch_request(
             }
             if route.group == "v1" && route.plural == "namespaces" {
                 ensure_default_service_account(store, &name);
+                ensure_kube_root_ca_configmap(store, &name);
             }
             sync_after_write(&state, &route.group, route.plural, ns, &name, &obj);
             json_value_response(StatusCode::CREATED, &obj, version, keep_alive)
@@ -3722,8 +3724,13 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(conn, "close");
         let list_v: Value = serde_json::from_str(&list_body).unwrap();
-        assert_eq!(list_v["items"].as_array().unwrap().len(), 1);
-        assert_eq!(list_v["items"][0]["metadata"]["name"], "ka-cm");
+        let items = list_v["items"].as_array().unwrap();
+        assert!(items.iter().any(|i| i["metadata"]["name"] == "ka-cm"));
+        assert!(
+            items
+                .iter()
+                .any(|i| i["metadata"]["name"] == "kube-root-ca.crt")
+        );
 
         let _ = tx.send(());
         let _ = srv.await;
@@ -4545,6 +4552,24 @@ mod tests {
         assert_eq!(sa["kind"], "ServiceAccount");
         assert_eq!(sa["metadata"]["name"], "default");
         assert_eq!(sa["metadata"]["namespace"], "conformance");
+
+        // Verify auto-created kube-root-ca.crt ConfigMap in both default and conformance namespaces.
+        for ns in ["default", "conformance"] {
+            let (st, ca_body) = http_req(
+                addr,
+                "GET",
+                &format!("/api/v1/namespaces/{ns}/configmaps/kube-root-ca.crt"),
+                None,
+            )
+            .await;
+            assert_eq!(st, 200, "missing kube-root-ca.crt in {ns}: {ca_body}");
+            let ca_cm: Value = serde_json::from_str(&ca_body).unwrap();
+            assert_eq!(ca_cm["kind"], "ConfigMap");
+            assert_eq!(ca_cm["metadata"]["name"], "kube-root-ca.crt");
+            let pem = ca_cm["data"]["ca.crt"].as_str().unwrap_or("");
+            assert!(pem.contains("-----BEGIN CERTIFICATE-----"), "{pem}");
+            assert!(pem.contains("-----END CERTIFICATE-----"), "{pem}");
+        }
 
         let _ = tx.send(());
         let _ = srv.await;
