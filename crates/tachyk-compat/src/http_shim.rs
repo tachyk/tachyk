@@ -134,10 +134,7 @@ impl Default for HttpShimConfig {
 }
 
 fn rfc3339_now() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    format!("2026-12-23T00:00:{:02}Z", secs % 60)
+    crate::bootstrap::now_rfc3339()
 }
 
 fn next_uid() -> String {
@@ -4842,5 +4839,26 @@ mod tests {
 
         let _ = tx.send(());
         let _ = srv.await;
+    }
+    #[test]
+    fn rfc3339_now_returns_real_utc_timestamp() {
+        let ts = rfc3339_now();
+        assert_eq!(ts.len(), 20, "expected YYYY-MM-DDTHH:MM:SSZ, got {ts}");
+        assert!(ts.ends_with('Z'));
+        assert_eq!(&ts[4..5], "-");
+        assert_eq!(&ts[7..8], "-");
+        assert_eq!(&ts[10..11], "T");
+        assert_eq!(&ts[13..14], ":");
+        assert_eq!(&ts[16..17], ":");
+        let year: u32 = ts[0..4].parse().unwrap();
+        let month: u32 = ts[5..7].parse().unwrap();
+        let day: u32 = ts[8..10].parse().unwrap();
+        let hour: u32 = ts[11..13].parse().unwrap();
+        let min: u32 = ts[14..16].parse().unwrap();
+        let sec: u32 = ts[17..19].parse().unwrap();
+        assert!(year >= 2024);
+        assert!((1..=12).contains(&month));
+        assert!((1..=31).contains(&day));
+        assert!(hour <= 23 && min <= 59 && sec <= 59);
     }
 }
