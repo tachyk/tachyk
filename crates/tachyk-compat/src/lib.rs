@@ -1,5 +1,6 @@
 mod crd;
 pub mod http_shim;
+mod openapi;
 mod patch;
 mod resources;
 use serde::Deserialize;

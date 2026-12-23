@@ -1,0 +1,488 @@
+use crate::crd::{CrdEntry, CrdRegistry};
+use crate::resources::{BUILTIN_RESOURCES, BuiltinResource};
+use serde_json::{Map, Value, json};
+
+struct OpenApiResource {
+    group: String,
+    version: String,
+    plural: String,
+    kind: String,
+    list_kind: String,
+    namespaced: bool,
+    has_status: bool,
+    def_name: String,
+    list_def_name: String,
+    extra_properties: Map<String, Value>,
+}
+
+fn reverse_group(group: &str) -> String {
+    group.split('.').rev().collect::<Vec<_>>().join(".")
+}
+
+fn builtin_def_prefix(group: &str, version: &str) -> String {
+    match group {
+        "" => format!("io.k8s.api.core.{version}"),
+        "apps" => format!("io.k8s.api.apps.{version}"),
+        "batch" => format!("io.k8s.api.batch.{version}"),
+        "apiextensions.k8s.io" => {
+            format!("io.k8s.apiextensions-apiserver.pkg.apis.apiextensions.{version}")
+        }
+        other => format!("{}.{version}", reverse_group(other)),
+    }
+}
+
+fn builtin_extra_properties(res: &BuiltinResource) -> Map<String, Value> {
+    let mut props = Map::new();
+    match res.kind {
+        "ConfigMap" => {
+            props.insert(
+                "data".to_string(),
+                json!({ "type": "object", "additionalProperties": { "type": "string" } }),
+            );
+            props.insert(
+                "binaryData".to_string(),
+                json!({ "type": "object", "additionalProperties": { "type": "string", "format": "byte" } }),
+            );
+            props.insert("immutable".to_string(), json!({ "type": "boolean" }));
+        }
+        "Secret" => {
+            props.insert("type".to_string(), json!({ "type": "string" }));
+            props.insert(
+                "data".to_string(),
+                json!({ "type": "object", "additionalProperties": { "type": "string", "format": "byte" } }),
+            );
+            props.insert(
+                "stringData".to_string(),
+                json!({ "type": "object", "additionalProperties": { "type": "string" } }),
+            );
+            props.insert("immutable".to_string(), json!({ "type": "boolean" }));
+        }
+        "Endpoints" => {
+            props.insert(
+                "subsets".to_string(),
+                json!({ "type": "array", "items": { "type": "object" } }),
+            );
+        }
+        "Event" => {
+            props.insert("involvedObject".to_string(), json!({ "type": "object" }));
+            props.insert("reason".to_string(), json!({ "type": "string" }));
+            props.insert("message".to_string(), json!({ "type": "string" }));
+            props.insert("type".to_string(), json!({ "type": "string" }));
+            props.insert(
+                "count".to_string(),
+                json!({ "type": "integer", "format": "int32" }),
+            );
+        }
+        "ServiceAccount" => {
+            props.insert(
+                "secrets".to_string(),
+                json!({ "type": "array", "items": { "type": "object" } }),
+            );
+            props.insert(
+                "imagePullSecrets".to_string(),
+                json!({ "type": "array", "items": { "type": "object" } }),
+            );
+            props.insert(
+                "automountServiceAccountToken".to_string(),
+                json!({ "type": "boolean" }),
+            );
+        }
+        _ => {
+            props.insert("spec".to_string(), json!({ "type": "object" }));
+            if res.has_status {
+                props.insert("status".to_string(), json!({ "type": "object" }));
+            }
+        }
+    }
+    props
+}
+
+fn from_builtin(res: &BuiltinResource) -> OpenApiResource {
+    let prefix = builtin_def_prefix(res.group, res.version);
+    OpenApiResource {
+        group: res.group.to_string(),
+        version: res.version.to_string(),
+        plural: res.plural.to_string(),
+        kind: res.kind.to_string(),
+        list_kind: res.list_kind.to_string(),
+        namespaced: res.namespaced,
+        has_status: res.has_status,
+        def_name: format!("{prefix}.{}", res.kind),
+        list_def_name: format!("{prefix}.{}", res.list_kind),
+        extra_properties: builtin_extra_properties(res),
+    }
+}
+
+fn from_crd(entry: &CrdEntry) -> OpenApiResource {
+    let prefix = format!("{}.{}", reverse_group(&entry.group), entry.version);
+    let mut extra_properties = Map::new();
+    if let Some(schema) = &entry.schema
+        && let Some(props) = schema.get("properties").and_then(Value::as_object)
+    {
+        for (k, v) in props {
+            if matches!(k.as_str(), "apiVersion" | "kind" | "metadata") {
+                continue;
+            }
+            extra_properties.insert(k.clone(), v.clone());
+        }
+    }
+    if extra_properties.is_empty() {
+        extra_properties.insert("spec".to_string(), json!({ "type": "object" }));
+        if entry.has_status {
+            extra_properties.insert("status".to_string(), json!({ "type": "object" }));
+        }
+    }
+    OpenApiResource {
+        group: entry.group.clone(),
+        version: entry.version.clone(),
+        plural: entry.plural.clone(),
+        kind: entry.kind.clone(),
+        list_kind: entry.list_kind.clone(),
+        namespaced: entry.namespaced,
+        has_status: entry.has_status,
+        def_name: format!("{prefix}.{}", entry.kind),
+        list_def_name: format!("{prefix}.{}", entry.list_kind),
+        extra_properties,
+    }
+}
+
+fn add_resource_definitions(defs: &mut Map<String, Value>, res: &OpenApiResource) {
+    let mut props = Map::new();
+    props.insert("apiVersion".to_string(), json!({ "type": "string" }));
+    props.insert("kind".to_string(), json!({ "type": "string" }));
+    props.insert(
+        "metadata".to_string(),
+        json!({ "$ref": "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta" }),
+    );
+    for (k, v) in &res.extra_properties {
+        props.insert(k.clone(), v.clone());
+    }
+    defs.insert(
+        res.def_name.clone(),
+        json!({
+            "description": format!("{} represents a Kubernetes {} resource.", res.kind, res.kind),
+            "type": "object",
+            "properties": props,
+            "x-kubernetes-group-version-kind": [{
+                "group": res.group,
+                "version": res.version,
+                "kind": res.kind
+            }]
+        }),
+    );
+    defs.insert(
+        res.list_def_name.clone(),
+        json!({
+            "description": format!("{} is a list of {}.", res.list_kind, res.kind),
+            "type": "object",
+            "required": ["items"],
+            "properties": {
+                "apiVersion": { "type": "string" },
+                "kind": { "type": "string" },
+                "metadata": { "$ref": "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ListMeta" },
+                "items": {
+                    "type": "array",
+                    "items": { "$ref": format!("#/definitions/{}", res.def_name) }
+                }
+            },
+            "x-kubernetes-group-version-kind": [{
+                "group": res.group,
+                "version": res.version,
+                "kind": res.list_kind
+            }]
+        }),
+    );
+}
+
+fn add_resource_paths(paths: &mut Map<String, Value>, res: &OpenApiResource) {
+    let base = if res.group.is_empty() {
+        format!("/api/{}", res.version)
+    } else {
+        format!("/apis/{}/{}", res.group, res.version)
+    };
+    let gvk = json!({
+        "group": res.group,
+        "version": res.version,
+        "kind": res.kind
+    });
+    let obj_ref = format!("#/definitions/{}", res.def_name);
+    let list_ref = format!("#/definitions/{}", res.list_def_name);
+    let status_ref = "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.Status";
+    let patch_ref = "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.Patch";
+
+    let collection_path = if res.namespaced {
+        format!("{base}/namespaces/{{namespace}}/{}", res.plural)
+    } else {
+        format!("{base}/{}", res.plural)
+    };
+    let item_path = format!("{collection_path}/{{name}}");
+
+    let mut col_params = Vec::new();
+    if res.namespaced {
+        col_params.push(json!({
+            "name": "namespace",
+            "in": "path",
+            "required": true,
+            "type": "string"
+        }));
+    }
+
+    let mut post_params = col_params.clone();
+    post_params.push(json!({
+        "name": "body",
+        "in": "body",
+        "required": true,
+        "schema": { "$ref": obj_ref }
+    }));
+
+    paths.insert(
+        collection_path.clone(),
+        json!({
+            "get": {
+                "description": format!("list or watch objects of kind {}", res.kind),
+                "produces": ["application/json"],
+                "parameters": col_params,
+                "responses": {
+                    "200": { "description": "OK", "schema": { "$ref": list_ref } }
+                },
+                "x-kubernetes-action": "list",
+                "x-kubernetes-group-version-kind": gvk
+            },
+            "post": {
+                "description": format!("create a {}", res.kind),
+                "consumes": ["application/json"],
+                "produces": ["application/json"],
+                "parameters": post_params,
+                "responses": {
+                    "201": { "description": "Created", "schema": { "$ref": obj_ref } }
+                },
+                "x-kubernetes-action": "post",
+                "x-kubernetes-group-version-kind": gvk
+            }
+        }),
+    );
+
+    if res.namespaced {
+        let all_ns_path = format!("{base}/{}", res.plural);
+        paths.insert(
+            all_ns_path,
+            json!({
+                "get": {
+                    "description": format!("list or watch objects of kind {} across all namespaces", res.kind),
+                    "produces": ["application/json"],
+                    "responses": {
+                        "200": { "description": "OK", "schema": { "$ref": list_ref } }
+                    },
+                    "x-kubernetes-action": "list",
+                    "x-kubernetes-group-version-kind": gvk
+                }
+            }),
+        );
+    }
+
+    let mut item_params = col_params.clone();
+    item_params.push(json!({
+        "name": "name",
+        "in": "path",
+        "required": true,
+        "type": "string"
+    }));
+    let mut put_params = item_params.clone();
+    put_params.push(json!({
+        "name": "body",
+        "in": "body",
+        "required": true,
+        "schema": { "$ref": obj_ref }
+    }));
+    let mut patch_params = item_params.clone();
+    patch_params.push(json!({
+        "name": "body",
+        "in": "body",
+        "required": true,
+        "schema": { "$ref": patch_ref }
+    }));
+
+    paths.insert(
+        item_path.clone(),
+        json!({
+            "get": {
+                "description": format!("read the specified {}", res.kind),
+                "produces": ["application/json"],
+                "parameters": item_params,
+                "responses": {
+                    "200": { "description": "OK", "schema": { "$ref": obj_ref } }
+                },
+                "x-kubernetes-action": "get",
+                "x-kubernetes-group-version-kind": gvk
+            },
+            "put": {
+                "description": format!("replace the specified {}", res.kind),
+                "consumes": ["application/json"],
+                "produces": ["application/json"],
+                "parameters": put_params,
+                "responses": {
+                    "200": { "description": "OK", "schema": { "$ref": obj_ref } }
+                },
+                "x-kubernetes-action": "put",
+                "x-kubernetes-group-version-kind": gvk
+            },
+            "patch": {
+                "description": format!("partially update the specified {}", res.kind),
+                "consumes": [
+                    "application/merge-patch+json",
+                    "application/strategic-merge-patch+json",
+                    "application/apply-patch+yaml",
+                    "application/apply-patch+json"
+                ],
+                "produces": ["application/json"],
+                "parameters": patch_params,
+                "responses": {
+                    "200": { "description": "OK", "schema": { "$ref": obj_ref } }
+                },
+                "x-kubernetes-action": "patch",
+                "x-kubernetes-group-version-kind": gvk
+            },
+            "delete": {
+                "description": format!("delete a {}", res.kind),
+                "produces": ["application/json"],
+                "parameters": item_params,
+                "responses": {
+                    "200": { "description": "OK", "schema": { "$ref": status_ref } }
+                },
+                "x-kubernetes-action": "delete",
+                "x-kubernetes-group-version-kind": gvk
+            }
+        }),
+    );
+
+    if res.has_status {
+        let status_path = format!("{item_path}/status");
+        paths.insert(
+            status_path,
+            json!({
+                "get": {
+                    "description": format!("read status of the specified {}", res.kind),
+                    "produces": ["application/json"],
+                    "parameters": item_params,
+                    "responses": {
+                        "200": { "description": "OK", "schema": { "$ref": obj_ref } }
+                    },
+                    "x-kubernetes-action": "get",
+                    "x-kubernetes-group-version-kind": gvk
+                },
+                "put": {
+                    "description": format!("replace status of the specified {}", res.kind),
+                    "consumes": ["application/json"],
+                    "produces": ["application/json"],
+                    "parameters": put_params,
+                    "responses": {
+                        "200": { "description": "OK", "schema": { "$ref": obj_ref } }
+                    },
+                    "x-kubernetes-action": "put",
+                    "x-kubernetes-group-version-kind": gvk
+                },
+                "patch": {
+                    "description": format!("partially update status of the specified {}", res.kind),
+                    "consumes": [
+                        "application/merge-patch+json",
+                        "application/strategic-merge-patch+json",
+                        "application/apply-patch+yaml",
+                        "application/apply-patch+json"
+                    ],
+                    "produces": ["application/json"],
+                    "parameters": patch_params,
+                    "responses": {
+                        "200": { "description": "OK", "schema": { "$ref": obj_ref } }
+                    },
+                    "x-kubernetes-action": "patch",
+                    "x-kubernetes-group-version-kind": gvk
+                }
+            }),
+        );
+    }
+}
+
+/// Builds a Swagger 2.0 OpenAPI discovery document covering built-in and dynamic CRD resources.
+pub(crate) fn build_openapi_v2(crds: &CrdRegistry) -> Value {
+    let mut defs = Map::new();
+    defs.insert(
+        "io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta".to_string(),
+        json!({
+            "description": "ObjectMeta is metadata that all persisted resources must have.",
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "namespace": { "type": "string" },
+                "uid": { "type": "string" },
+                "resourceVersion": { "type": "string" },
+                "generation": { "type": "integer", "format": "int64" },
+                "creationTimestamp": { "type": "string", "format": "date-time" },
+                "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+                "annotations": { "type": "object", "additionalProperties": { "type": "string" } },
+                "managedFields": { "type": "array", "items": { "type": "object" } }
+            }
+        }),
+    );
+    defs.insert(
+        "io.k8s.apimachinery.pkg.apis.meta.v1.ListMeta".to_string(),
+        json!({
+            "description": "ListMeta describes metadata that synthetic resources must have.",
+            "type": "object",
+            "properties": {
+                "resourceVersion": { "type": "string" },
+                "continue": { "type": "string" }
+            }
+        }),
+    );
+    defs.insert(
+        "io.k8s.apimachinery.pkg.apis.meta.v1.Status".to_string(),
+        json!({
+            "description": "Status is a return value for calls that do not return other objects.",
+            "type": "object",
+            "properties": {
+                "apiVersion": { "type": "string" },
+                "kind": { "type": "string" },
+                "metadata": { "$ref": "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ListMeta" },
+                "status": { "type": "string" },
+                "message": { "type": "string" },
+                "reason": { "type": "string" },
+                "code": { "type": "integer", "format": "int32" },
+                "details": { "type": "object" }
+            },
+            "x-kubernetes-group-version-kind": [{
+                "group": "",
+                "version": "v1",
+                "kind": "Status"
+            }]
+        }),
+    );
+    defs.insert(
+        "io.k8s.apimachinery.pkg.apis.meta.v1.Patch".to_string(),
+        json!({
+            "description": "Patch is provided to give a concrete name and type to the Kubernetes PATCH request body.",
+            "type": "object"
+        }),
+    );
+
+    let mut paths = Map::new();
+    for res in BUILTIN_RESOURCES {
+        let spec = from_builtin(res);
+        add_resource_definitions(&mut defs, &spec);
+        add_resource_paths(&mut paths, &spec);
+    }
+    for entry in crds.all_entries() {
+        let spec = from_crd(&entry);
+        add_resource_definitions(&mut defs, &spec);
+        add_resource_paths(&mut paths, &spec);
+    }
+
+    json!({
+        "swagger": "2.0",
+        "info": {
+            "title": "Kubernetes",
+            "version": "v1.38.0-tachyk"
+        },
+        "paths": paths,
+        "definitions": defs
+    })
+}

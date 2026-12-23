@@ -23,7 +23,6 @@ pub(crate) struct CrdEntry {
     pub short_names: Vec<String>,
     pub namespaced: bool,
     pub has_status: bool,
-    #[allow(dead_code)]
     pub schema: Option<Value>,
 }
 
@@ -251,7 +250,6 @@ impl CrdRegistry {
         }))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn all_entries(&self) -> Vec<CrdEntry> {
         self.entries.read().values().cloned().collect()
     }
