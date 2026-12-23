@@ -44,6 +44,34 @@ pub fn try_fallocate_extend(file: &File, offset: u64, len: u64) -> bool {
     }
 }
 
+/// Default fixed-size WAL segment pre-zeroing chunk.
+/// Uses 8 MiB in release builds to amortize extent allocation, and 256 KiB in debug/test builds.
+#[cfg(not(debug_assertions))]
+pub const DEFAULT_PREALLOC_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+#[cfg(debug_assertions)]
+pub const DEFAULT_PREALLOC_CHUNK_BYTES: u64 = 256 * 1024;
+
+const ZERO_CHUNK_BYTES: usize = 256 * 1024;
+static ZERO_CHUNK: [u8; ZERO_CHUNK_BYTES] = [0u8; ZERO_CHUNK_BYTES];
+
+/// Pre-allocates and writes real zero bytes from `offset` for `len` bytes, then flushes data.
+/// Writing zeros converts ext4/XFS unwritten extents to initialized extents up front so
+/// subsequent `fdatasync` WAL commits avoid journal metadata transactions.
+pub fn prezero_extend(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let _ = try_fallocate_extend(file, offset, len);
+    let mut pos = offset;
+    let end = offset.saturating_add(len);
+    while pos < end {
+        let chunk = ((end - pos) as usize).min(ZERO_CHUNK_BYTES);
+        file.write_all_at(&ZERO_CHUNK[..chunk], pos)?;
+        pos += chunk as u64;
+    }
+    file.sync_data()?;
+    Ok(())
+}
 /// Best-effort Linux thread tuning for the dedicated WAL writer thread:
 /// sets PR_SET_TIMERSLACK = 1 ns and optionally pins to a dedicated CPU core.
 pub fn tune_wal_writer_thread(pin_core: bool) -> Option<usize> {

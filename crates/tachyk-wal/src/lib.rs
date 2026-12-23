@@ -31,7 +31,7 @@ pub struct WalConfig {
     /// Whether to call `fdatasync` after each group-commit batch.
     /// Must remain `true` for zero-data-loss durability guarantees.
     pub sync_on_commit: bool,
-    /// Pre-allocation chunk size in bytes via `fallocate(2)` (0 disables pre-allocation).
+    /// Pre-zeroed fixed-size segment chunk in bytes (0 disables pre-zeroing).
     pub prealloc_chunk_bytes: u64,
     /// Enable Linux `io_uring` WAL backend when supported by the kernel.
     pub enable_io_uring: bool,
@@ -48,7 +48,7 @@ impl Default for WalConfig {
         Self {
             max_batch_bytes: 512 * 1024,
             sync_on_commit: true,
-            prealloc_chunk_bytes: 16 * 1024 * 1024, // 16 MiB pre-allocated WAL segments
+            prealloc_chunk_bytes: backend::DEFAULT_PREALLOC_CHUNK_BYTES,
             enable_io_uring: true,
             enable_sqpoll: false,
             prefer_sqpoll: true,
@@ -279,7 +279,7 @@ impl Wal {
             && allocated_len < valid_offset + config.prealloc_chunk_bytes / 4
         {
             let extend_by = config.prealloc_chunk_bytes;
-            if backend::try_fallocate_extend(&file, allocated_len, extend_by) {
+            if backend::prezero_extend(&file, allocated_len, extend_by).is_ok() {
                 allocated_len += extend_by;
                 fallocate_prealloc = true;
             }
@@ -603,7 +603,7 @@ fn run_writer_loop(
             let needed = wal_bytes + encode_buf.len() as u64;
             if config.prealloc_chunk_bytes > 0 && needed > allocated_len {
                 let extend = config.prealloc_chunk_bytes.max(encode_buf.len() as u64);
-                if backend::try_fallocate_extend(&file, allocated_len, extend) {
+                if backend::prezero_extend(&file, allocated_len, extend).is_ok() {
                     allocated_len += extend;
                 }
             }
@@ -662,11 +662,12 @@ fn run_writer_loop(
                     wal_bytes = stats.wal_bytes_after;
                     allocated_len = wal_bytes;
                     if config.prealloc_chunk_bytes > 0
-                        && backend::try_fallocate_extend(
+                        && backend::prezero_extend(
                             &file,
                             allocated_len,
                             config.prealloc_chunk_bytes,
                         )
+                        .is_ok()
                     {
                         allocated_len += config.prealloc_chunk_bytes;
                     }
