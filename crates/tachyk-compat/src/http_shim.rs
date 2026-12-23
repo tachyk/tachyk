@@ -1,3 +1,7 @@
+use crate::admission::{
+    ADMISSION_GROUP_VERSION, AdmissionDecision, AdmissionOperation, AdmissionRegistry,
+    AdmissionRequest,
+};
 use crate::crd::{CRD_GROUP_VERSION, CRD_PLURAL, CrdRegistry, populate_crd_status};
 use crate::openapi::build_openapi_v2;
 use crate::patch::{
@@ -174,6 +178,13 @@ fn matches_label_selector(obj: &Value, selector: &str) -> bool {
         }
     }
     true
+}
+
+fn split_group_version(gv: &str) -> (String, String) {
+    match gv.split_once('/') {
+        Some((g, v)) => (g.to_string(), v.to_string()),
+        None => (String::new(), gv.to_string()),
+    }
 }
 
 fn storage_key(group: &str, plural: &str, ns: Option<&str>, name: &str) -> String {
@@ -581,6 +592,7 @@ struct ShimState {
     store: Arc<Store>,
     watch_hub: Arc<WatchHub>,
     crds: Arc<CrdRegistry>,
+    admission: Arc<AdmissionRegistry>,
     metrics: ShimMetrics,
     config: HttpShimConfig,
 }
@@ -672,6 +684,8 @@ where
 {
     let crds = CrdRegistry::new();
     crds.load_from_store(&store);
+    let admission = AdmissionRegistry::new();
+    admission.load_from_store(&store);
     let watch_hub = WatchHub::new();
     let pump_stop = watch_hub.spawn_pump(Arc::clone(&store), Arc::clone(&crds));
     let tls_acceptor = config.tls_config.as_ref().map(|cfg| {
@@ -685,6 +699,7 @@ where
         store,
         watch_hub,
         crds,
+        admission,
         metrics: ShimMetrics::default(),
         config,
     });
@@ -1403,6 +1418,31 @@ async fn dispatch_request(
                 return json_value_response(StatusCode::CONFLICT, &err, version, keep_alive);
             }
             enrich_object(&mut obj, &meta, ns, &name, store.status().revision + 1);
+            let (adm_group, adm_ver) = split_group_version(&route.group);
+            let adm_req = AdmissionRequest {
+                uid: format!("create-{}-{}", store.status().revision + 1, name),
+                operation: AdmissionOperation::Create,
+                group: adm_group,
+                version: adm_ver,
+                resource: route.plural.to_string(),
+                namespace: ns.map(str::to_string),
+                name: name.clone(),
+                object: obj,
+                old_object: None,
+            };
+            obj = match state.admission.admit(adm_req).await {
+                AdmissionDecision::Allow { mutated_object } => mutated_object,
+                AdmissionDecision::Deny { message } => {
+                    let err = k8s_status_error(403, "Forbidden", &message);
+                    return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+                }
+            };
+            if route.group == ADMISSION_GROUP_VERSION
+                && let Err(msg) = state.admission.upsert_from_object(route.plural, &obj)
+            {
+                let err = k8s_status_error(400, "Invalid", &msg);
+                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            }
             if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
                 if let Err(msg) = state.crds.upsert_from_crd(&obj) {
                     let err = k8s_status_error(400, "Invalid", &msg);
@@ -1431,7 +1471,35 @@ async fn dispatch_request(
                 None
             };
             let key = storage_key(&route.group, route.plural, ns, name);
+            let old_obj = store
+                .get(key.as_bytes())
+                .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok());
             enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
+            let (adm_group, adm_ver) = split_group_version(&route.group);
+            let adm_req = AdmissionRequest {
+                uid: format!("update-{}-{}", store.status().revision + 1, name),
+                operation: AdmissionOperation::Update,
+                group: adm_group,
+                version: adm_ver,
+                resource: route.plural.to_string(),
+                namespace: ns.map(str::to_string),
+                name: name.to_string(),
+                object: obj,
+                old_object: old_obj,
+            };
+            obj = match state.admission.admit(adm_req).await {
+                AdmissionDecision::Allow { mutated_object } => mutated_object,
+                AdmissionDecision::Deny { message } => {
+                    let err = k8s_status_error(403, "Forbidden", &message);
+                    return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+                }
+            };
+            if route.group == ADMISSION_GROUP_VERSION
+                && let Err(msg) = state.admission.upsert_from_object(route.plural, &obj)
+            {
+                let err = k8s_status_error(400, "Invalid", &msg);
+                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            }
             if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
                 if let Err(msg) = state.crds.upsert_from_crd(&obj) {
                     let err = k8s_status_error(400, "Invalid", &msg);
@@ -1474,6 +1542,9 @@ async fn dispatch_request(
             let key = storage_key(&route.group, route.plural, ns, name);
             let existing = store.get(key.as_bytes());
             let mut created = false;
+            let old_obj = existing
+                .as_ref()
+                .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok());
             let mut obj: Value = match existing {
                 Some(entry) => serde_json::from_slice(&entry.value).unwrap_or(json!({})),
                 None if patch_kind.is_apply() => {
@@ -1515,6 +1586,36 @@ async fn dispatch_request(
                 }
             }
             enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
+            let (adm_group, adm_ver) = split_group_version(&route.group);
+            let adm_op = if created {
+                AdmissionOperation::Create
+            } else {
+                AdmissionOperation::Update
+            };
+            let adm_req = AdmissionRequest {
+                uid: format!("patch-{}-{}", store.status().revision + 1, name),
+                operation: adm_op,
+                group: adm_group,
+                version: adm_ver,
+                resource: route.plural.to_string(),
+                namespace: ns.map(str::to_string),
+                name: name.to_string(),
+                object: obj,
+                old_object: old_obj,
+            };
+            obj = match state.admission.admit(adm_req).await {
+                AdmissionDecision::Allow { mutated_object } => mutated_object,
+                AdmissionDecision::Deny { message } => {
+                    let err = k8s_status_error(403, "Forbidden", &message);
+                    return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+                }
+            };
+            if route.group == ADMISSION_GROUP_VERSION
+                && let Err(msg) = state.admission.upsert_from_object(route.plural, &obj)
+            {
+                let err = k8s_status_error(400, "Invalid", &msg);
+                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            }
             if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
                 if let Err(msg) = state.crds.upsert_from_crd(&obj) {
                     let err = k8s_status_error(400, "Invalid", &msg);
@@ -1543,6 +1644,9 @@ async fn dispatch_request(
             let key = storage_key(&route.group, route.plural, ns, name);
             match store.delete(key.as_bytes()) {
                 Ok(Some(_)) => {
+                    if route.group == ADMISSION_GROUP_VERSION {
+                        state.admission.remove_by_name(route.plural, name);
+                    }
                     if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
                         state.crds.remove_by_crd_name(name);
                     }
@@ -2456,6 +2560,163 @@ mod tests {
         assert!(body.contains("tachyk_store_durable_revision "), "{body}");
         assert!(body.contains("tachyk_wal_bytes_total "), "{body}");
 
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn admission_policy_and_mutating_webhook_enforce_on_http_shim() {
+        use base64::Engine;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), Default::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // Start a tiny local mutating webhook server that injects metadata.labels.mutated = "yes"
+        let wh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wh_addr = wh_listener.local_addr().unwrap();
+        let wh_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = wh_listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let patch = serde_json::json!([
+                    { "op": "add", "path": "/metadata/labels/mutated", "value": "yes" }
+                ]);
+                let patch_b64 = base64::engine::general_purpose::STANDARD
+                    .encode(serde_json::to_vec(&patch).unwrap());
+                let resp_json = serde_json::json!({
+                    "apiVersion": "admission.k8s.io/v1",
+                    "kind": "AdmissionReview",
+                    "response": {
+                        "uid": "any",
+                        "allowed": true,
+                        "patchType": "JSONPatch",
+                        "patch": patch_b64
+                    }
+                });
+                let body = serde_json::to_vec(&resp_json).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            }
+        });
+
+        // 1. Register ValidatingAdmissionPolicy requiring app label
+        let policy = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicy",
+            "metadata": { "name": "require-app-label" },
+            "spec": {
+                "matchConstraints": {
+                    "resourceRules": [{
+                        "apiGroups": [""],
+                        "apiVersions": ["v1"],
+                        "operations": ["CREATE", "UPDATE"],
+                        "resources": ["pods"]
+                    }]
+                },
+                "validations": [{
+                    "expression": "has(object.metadata.labels) && has(object.metadata.labels.app)",
+                    "message": "pods must carry metadata.labels.app"
+                }]
+            }
+        });
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies",
+            Some(&policy.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        // 2. Register MutatingWebhookConfiguration
+        let mwh = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "MutatingWebhookConfiguration",
+            "metadata": { "name": "inject-mutated-label" },
+            "webhooks": [{
+                "name": "mutate.tachyk.dev",
+                "rules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "operations": ["CREATE"],
+                    "resources": ["pods"]
+                }],
+                "clientConfig": { "url": format!("http://{wh_addr}/mutate") },
+                "failurePolicy": "Fail"
+            }]
+        });
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations",
+            Some(&mwh.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        // 3. Compliant Pod: mutated by webhook and allowed by CEL policy
+        let good_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "ok-pod", "labels": { "app": "demo" } },
+            "spec": { "containers": [] }
+        });
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(&good_pod.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201, "{body}");
+        let created: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created["metadata"]["labels"]["mutated"], "yes");
+
+        // Remove mutating webhook before testing denial
+        let (st, _) = http_req(
+            addr,
+            "DELETE",
+            "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations/inject-mutated-label",
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        // 4. Non-compliant Pod: denied with 403 Forbidden and policy message
+        let bad_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "bad-pod" },
+            "spec": { "containers": [] }
+        });
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(&bad_pod.to_string()),
+        )
+        .await;
+        assert_eq!(st, 403, "{body}");
+        assert!(
+            body.contains("pods must carry metadata.labels.app"),
+            "{body}"
+        );
+
+        let _ = wh_task.await;
         let _ = tx.send(());
         let _ = srv.await;
     }
