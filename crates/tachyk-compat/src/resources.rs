@@ -230,6 +230,18 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         namespaced: true,
         has_status: true,
     },
+    // apiextensions.k8s.io/v1
+    BuiltinResource {
+        group: "apiextensions.k8s.io",
+        version: "v1",
+        api_version: "apiextensions.k8s.io/v1",
+        plural: "customresourcedefinitions",
+        singular: "customresourcedefinition",
+        kind: "CustomResourceDefinition",
+        list_kind: "CustomResourceDefinitionList",
+        namespaced: false,
+        has_status: true,
+    },
 ];
 
 pub(crate) fn lookup_builtin_resource(group_version: &str, plural: &str) -> Option<ResourceMeta> {

@@ -1,0 +1,296 @@
+use crate::resources::{ResourceMeta, api_resource_entries};
+use parking_lot::RwLock;
+use serde_json::{Map, Value, json};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use tachyk_store::Store;
+
+pub(crate) const CRD_GROUP_VERSION: &str = "apiextensions.k8s.io/v1";
+pub(crate) const CRD_PLURAL: &str = "customresourcedefinitions";
+const CRD_STORE_PREFIX: &str = "k8s/apiextensions.k8s.io/v1/customresourcedefinitions/";
+
+#[derive(Clone, Debug)]
+pub(crate) struct CrdEntry {
+    pub crd_name: String,
+    pub group: String,
+    pub version: String,
+    pub api_version: String,
+    pub plural: String,
+    pub singular: String,
+    pub kind: String,
+    pub list_kind: String,
+    pub short_names: Vec<String>,
+    pub namespaced: bool,
+    pub has_status: bool,
+    #[allow(dead_code)]
+    pub schema: Option<Value>,
+}
+
+impl CrdEntry {
+    pub(crate) fn to_meta(&self) -> ResourceMeta {
+        ResourceMeta {
+            api_version: Cow::Owned(self.api_version.clone()),
+            plural: Cow::Owned(self.plural.clone()),
+            singular: Cow::Owned(self.singular.clone()),
+            kind: Cow::Owned(self.kind.clone()),
+            list_kind: Cow::Owned(self.list_kind.clone()),
+            namespaced: self.namespaced,
+            has_status: self.has_status,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CrdRegistry {
+    entries: RwLock<BTreeMap<(String, String), CrdEntry>>,
+}
+
+impl CrdRegistry {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub(crate) fn load_from_store(&self, store: &Store) {
+        for rec in store.list_prefix(CRD_STORE_PREFIX.as_bytes()) {
+            if let Ok(obj) = serde_json::from_slice::<Value>(&rec.value) {
+                let _ = self.upsert_from_crd(&obj);
+            }
+        }
+    }
+
+    pub(crate) fn upsert_from_crd(&self, crd: &Value) -> Result<(), String> {
+        let crd_name = crd
+            .get("metadata")
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "CustomResourceDefinition metadata.name is required".to_string())?
+            .to_string();
+        let spec = crd
+            .get("spec")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "CustomResourceDefinition spec is required".to_string())?;
+        let group = spec
+            .get("group")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "CustomResourceDefinition spec.group is required".to_string())?
+            .to_string();
+        let names = spec
+            .get("names")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "CustomResourceDefinition spec.names is required".to_string())?;
+        let plural = names
+            .get("plural")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "CustomResourceDefinition spec.names.plural is required".to_string())?
+            .to_string();
+        let kind = names
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "CustomResourceDefinition spec.names.kind is required".to_string())?
+            .to_string();
+        let singular = names
+            .get("singular")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| kind.to_ascii_lowercase());
+        let list_kind = names
+            .get("listKind")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{kind}List"));
+        let short_names: Vec<String> = names
+            .get("shortNames")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let scope = spec
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("Namespaced");
+        let namespaced = match scope {
+            "Namespaced" => true,
+            "Cluster" => false,
+            other => {
+                return Err(format!(
+                    "CustomResourceDefinition spec.scope must be Namespaced or Cluster, got {other}"
+                ));
+            }
+        };
+        let versions = spec
+            .get("versions")
+            .and_then(Value::as_array)
+            .filter(|arr| !arr.is_empty())
+            .ok_or_else(|| {
+                "CustomResourceDefinition spec.versions must contain at least one version"
+                    .to_string()
+            })?;
+
+        let mut parsed = Vec::new();
+        for ver in versions {
+            let Some(v_obj) = ver.as_object() else {
+                continue;
+            };
+            let served = v_obj.get("served").and_then(Value::as_bool).unwrap_or(true);
+            if !served {
+                continue;
+            }
+            let Some(ver_name) = v_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let has_status = v_obj
+                .get("subresources")
+                .and_then(|sr| sr.get("status"))
+                .is_some_and(|v| !v.is_null());
+            let schema = v_obj
+                .get("schema")
+                .and_then(|s| s.get("openAPIV3Schema"))
+                .cloned();
+            let api_version = format!("{group}/{ver_name}");
+            parsed.push(CrdEntry {
+                crd_name: crd_name.clone(),
+                group: group.clone(),
+                version: ver_name.to_string(),
+                api_version,
+                plural: plural.clone(),
+                singular: singular.clone(),
+                kind: kind.clone(),
+                list_kind: list_kind.clone(),
+                short_names: short_names.clone(),
+                namespaced,
+                has_status,
+                schema,
+            });
+        }
+
+        let mut guard = self.entries.write();
+        guard.retain(|_, v| v.crd_name != crd_name);
+        for entry in parsed {
+            guard.insert((entry.api_version.clone(), entry.plural.clone()), entry);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_by_crd_name(&self, crd_name: &str) {
+        let mut guard = self.entries.write();
+        guard.retain(|_, v| v.crd_name != crd_name);
+    }
+
+    pub(crate) fn lookup(&self, group_version: &str, plural: &str) -> Option<ResourceMeta> {
+        let guard = self.entries.read();
+        guard
+            .get(&(group_version.to_string(), plural.to_string()))
+            .map(CrdEntry::to_meta)
+    }
+
+    pub(crate) fn api_groups(&self) -> Vec<Value> {
+        let guard = self.entries.read();
+        let mut by_group: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for entry in guard.values() {
+            let versions = by_group.entry(entry.group.clone()).or_default();
+            if !versions.iter().any(|(gv, _)| gv == &entry.api_version) {
+                versions.push((entry.api_version.clone(), entry.version.clone()));
+            }
+        }
+        by_group
+            .into_iter()
+            .map(|(group, versions)| {
+                let ver_objs: Vec<Value> = versions
+                    .iter()
+                    .map(|(gv, v)| json!({ "groupVersion": gv, "version": v }))
+                    .collect();
+                let preferred = ver_objs.first().cloned().unwrap_or(Value::Null);
+                json!({
+                    "name": group,
+                    "versions": ver_objs,
+                    "preferredVersion": preferred
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn resource_list(&self, group_version: &str) -> Option<Value> {
+        let guard = self.entries.read();
+        let mut resources = Vec::new();
+        for entry in guard.values() {
+            if entry.api_version != group_version {
+                continue;
+            }
+            let mut items = api_resource_entries(&entry.to_meta());
+            if !entry.short_names.is_empty()
+                && let Some(first) = items.first_mut()
+                && let Some(obj) = first.as_object_mut()
+            {
+                obj.insert("shortNames".to_string(), json!(entry.short_names));
+            }
+            resources.extend(items);
+        }
+        if resources.is_empty() {
+            return None;
+        }
+        Some(json!({
+            "kind": "APIResourceList",
+            "apiVersion": "v1",
+            "groupVersion": group_version,
+            "resources": resources
+        }))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn all_entries(&self) -> Vec<CrdEntry> {
+        self.entries.read().values().cloned().collect()
+    }
+}
+
+pub(crate) fn populate_crd_status(crd: &mut Value, timestamp: &str) {
+    let accepted_names = crd
+        .get("spec")
+        .and_then(|s| s.get("names"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let Some(root) = crd.as_object_mut() else {
+        return;
+    };
+    let status = root
+        .entry("status".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Some(st_obj) = status.as_object_mut() else {
+        return;
+    };
+    st_obj
+        .entry("acceptedNames".to_string())
+        .or_insert(accepted_names);
+    st_obj.entry("conditions".to_string()).or_insert_with(|| {
+        json!([
+            {
+                "type": "NamesAccepted",
+                "status": "True",
+                "lastTransitionTime": timestamp,
+                "reason": "NoConflicts",
+                "message": "no conflicts found"
+            },
+            {
+                "type": "Established",
+                "status": "True",
+                "lastTransitionTime": timestamp,
+                "reason": "InitialNamesAccepted",
+                "message": "the initial names have been accepted"
+            }
+        ])
+    });
+}

@@ -1,3 +1,4 @@
+mod crd;
 pub mod http_shim;
 mod patch;
 mod resources;
