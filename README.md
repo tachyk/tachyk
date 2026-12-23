@@ -146,6 +146,31 @@ tachyk license verify /etc/tachyk/license.json
 tachyk serve --dashboard 127.0.0.1:8080
 ```
 
+## Verifying Release Signatures
+
+Every release tarball, `SHA256SUMS`, `SHA256SUMS-darwin`, and the SPDX SBOM (`tachyk-<tag>-sbom.spdx.json`) is signed with Sigstore Cosign using keyless GitHub Actions OIDC. Each file ships with a `<file>.sigstore.json` bundle. Tarballs and checksum files also carry GitHub SLSA build provenance attestations.
+
+Verify the Cosign signature (replace `<tag>`, for example `v0.2.1`):
+
+```sh
+cosign verify-blob --bundle tachyk-<tag>-linux-x86_64.tar.gz.sigstore.json --certificate-identity-regexp='https://github.com/tachyk/tachyk/.github/workflows/release.yml@refs/tags/.*' --certificate-oidc-issuer='https://token.actions.githubusercontent.com' tachyk-<tag>-linux-x86_64.tar.gz
+```
+
+Verify the SLSA build provenance:
+
+```sh
+gh attestation verify tachyk-<tag>-linux-x86_64.tar.gz --repo tachyk/tachyk
+```
+
+Verify checksums (run `cosign verify-blob` on `SHA256SUMS` first so the checksum list itself is trusted):
+
+```sh
+sha256sum -c SHA256SUMS
+```
+
+A release artifact that fails any of these checks did not come from the official tachyk release pipeline. Do not run it, and report it as described in SECURITY.md.
+
+
 ## Building
 
 ```sh
