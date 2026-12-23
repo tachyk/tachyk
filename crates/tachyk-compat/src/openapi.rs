@@ -598,3 +598,255 @@ pub(crate) fn build_openapi_v2(crds: &CrdRegistry) -> Value {
         "definitions": defs
     })
 }
+
+/// Returns the OpenAPI v3 discovery index (`GET /openapi/v3`) mapping each
+/// group-version path (e.g. `api/v1`, `apis/apps/v1`) to its relative URL.
+pub(crate) fn build_openapi_v3_index(crds: &CrdRegistry) -> Value {
+    let mut gv_paths = std::collections::BTreeSet::<String>::new();
+    for res in BUILTIN_RESOURCES {
+        if res.group.is_empty() {
+            gv_paths.insert(format!("api/{}", res.version));
+        } else {
+            gv_paths.insert(format!("apis/{}/{}", res.group, res.version));
+        }
+    }
+    for crd in crds.all_entries() {
+        gv_paths.insert(format!("apis/{}/{}", crd.group, crd.version));
+    }
+
+    let mut paths = Map::new();
+    for gv in gv_paths {
+        // Lightweight deterministic hash per path for ETag/cache busting.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in gv.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        paths.insert(
+            gv.clone(),
+            json!({
+                "serverRelativeURL": format!("/openapi/v3/{gv}?hash={h:016X}"),
+            }),
+        );
+    }
+
+    json!({ "paths": Value::Object(paths) })
+}
+
+/// Builds an OpenAPI 3.0.0 schema document for a single group-version path
+/// such as `api/v1` or `apis/apps/v1`.
+pub(crate) fn build_openapi_v3_gv(crds: &CrdRegistry, gv_path: &str) -> Option<Value> {
+    let mut resources: Vec<OpenApiResource> = Vec::new();
+    if let Some(ver) = gv_path.strip_prefix("api/") {
+        for res in BUILTIN_RESOURCES {
+            if res.group.is_empty() && res.version == ver {
+                resources.push(from_builtin(res));
+            }
+        }
+    } else if let Some(rest) = gv_path.strip_prefix("apis/")
+        && let Some((group, ver)) = rest.split_once('/')
+    {
+        for res in BUILTIN_RESOURCES {
+            if res.group == group && res.version == ver {
+                resources.push(from_builtin(res));
+            }
+        }
+        for crd in crds.all_entries() {
+            if crd.group == group && crd.version == ver {
+                resources.push(from_crd(&crd));
+            }
+        }
+    }
+
+    if resources.is_empty() {
+        return None;
+    }
+
+    let mut schemas = Map::new();
+    schemas.insert(
+        "io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta".to_string(),
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "namespace": { "type": "string" },
+                "uid": { "type": "string" },
+                "resourceVersion": { "type": "string" },
+                "generation": { "type": "integer", "format": "int64" },
+                "creationTimestamp": { "type": "string", "format": "date-time" },
+                "deletionTimestamp": { "type": "string", "format": "date-time" },
+                "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+                "annotations": { "type": "object", "additionalProperties": { "type": "string" } },
+                "finalizers": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    schemas.insert(
+        "io.k8s.apimachinery.pkg.apis.meta.v1.ListMeta".to_string(),
+        json!({
+            "type": "object",
+            "properties": {
+                "resourceVersion": { "type": "string" },
+                "continue": { "type": "string" },
+                "remainingItemCount": { "type": "integer", "format": "int64" }
+            }
+        }),
+    );
+    schemas.insert(
+        "io.k8s.apimachinery.pkg.apis.meta.v1.Status".to_string(),
+        json!({
+            "type": "object",
+            "properties": {
+                "apiVersion": { "type": "string" },
+                "kind": { "type": "string" },
+                "status": { "type": "string" },
+                "message": { "type": "string" },
+                "reason": { "type": "string" },
+                "code": { "type": "integer", "format": "int32" }
+            }
+        }),
+    );
+
+    let mut paths = Map::new();
+    for res in &resources {
+        let mut obj_props = Map::new();
+        obj_props.insert("apiVersion".to_string(), json!({ "type": "string" }));
+        obj_props.insert("kind".to_string(), json!({ "type": "string" }));
+        obj_props.insert(
+            "metadata".to_string(),
+            json!({ "$ref": "#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta" }),
+        );
+        for (k, v) in &res.extra_properties {
+            obj_props.insert(k.clone(), v.clone());
+        }
+
+        schemas.insert(
+            res.def_name.clone(),
+            json!({
+                "type": "object",
+                "properties": Value::Object(obj_props),
+                "x-kubernetes-group-version-kind": [{
+                    "group": res.group,
+                    "version": res.version,
+                    "kind": res.kind,
+                }]
+            }),
+        );
+        schemas.insert(
+            res.list_def_name.clone(),
+            json!({
+                "type": "object",
+                "required": ["items"],
+                "properties": {
+                    "apiVersion": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "metadata": { "$ref": "#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.ListMeta" },
+                    "items": {
+                        "type": "array",
+                        "items": { "$ref": format!("#/components/schemas/{}", res.def_name) }
+                    }
+                },
+                "x-kubernetes-group-version-kind": [{
+                    "group": res.group,
+                    "version": res.version,
+                    "kind": res.list_kind,
+                }]
+            }),
+        );
+
+        let base_path = if res.group.is_empty() {
+            format!("/api/{}", res.version)
+        } else {
+            format!("/apis/{}/{}", res.group, res.version)
+        };
+        let collection_path = if res.namespaced {
+            format!("{base_path}/namespaces/{{namespace}}/{}", res.plural)
+        } else {
+            format!("{base_path}/{}", res.plural)
+        };
+        let item_path = format!("{collection_path}/{{name}}");
+
+        paths.insert(
+            collection_path,
+            json!({
+                "get": {
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": format!("#/components/schemas/{}", res.list_def_name) }
+                                }
+                            }
+                        }
+                    }
+                },
+                "post": {
+                    "responses": {
+                        "201": {
+                            "description": "Created",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": format!("#/components/schemas/{}", res.def_name) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+        paths.insert(
+            item_path,
+            json!({
+                "get": {
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": format!("#/components/schemas/{}", res.def_name) }
+                                }
+                            }
+                        }
+                    }
+                },
+                "put": {
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": format!("#/components/schemas/{}", res.def_name) }
+                                }
+                            }
+                        }
+                    }
+                },
+                "delete": {
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": "#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.Status" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+    }
+
+    Some(json!({
+        "openapi": "3.0.0",
+        "info": {
+            "title": "Kubernetes",
+            "version": "v1.38.0-tachyk"
+        },
+        "paths": Value::Object(paths),
+        "components": {
+            "schemas": Value::Object(schemas)
+        }
+    }))
+}

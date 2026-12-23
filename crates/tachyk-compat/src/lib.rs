@@ -1,4 +1,5 @@
 pub mod admission;
+mod api_machinery;
 mod auth_review;
 mod controllers;
 mod crd;
