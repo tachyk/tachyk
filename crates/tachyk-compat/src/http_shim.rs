@@ -2,6 +2,11 @@ use crate::admission::{
     ADMISSION_GROUP_VERSION, AdmissionDecision, AdmissionOperation, AdmissionRegistry,
     AdmissionRequest,
 };
+use crate::controllers::{
+    build_scale_object, extract_scale_replicas, reconcile_on_job_deleted, reconcile_on_node_event,
+    reconcile_on_pod_deleted, reconcile_on_pod_event, reconcile_on_replicaset_deleted,
+    reconcile_workload,
+};
 use crate::crd::{CRD_GROUP_VERSION, CRD_PLURAL, CrdRegistry, populate_crd_status};
 use crate::lifecycle::{
     FOREGROUND_DELETION_FINALIZER, PropagationPolicy, add_finalizer, cascade_delete_dependents,
@@ -1326,6 +1331,254 @@ async fn dispatch_request(
             )
             .await;
         }
+        if sub == "scale" && meta.has_scale {
+            let Some(name) = route.name else {
+                let err =
+                    k8s_status_error(400, "BadRequest", "resource name is required for /scale");
+                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            };
+            let ns = if meta.namespaced {
+                route.namespace
+            } else {
+                None
+            };
+            let key = storage_key(&route.group, route.plural, ns, name);
+            return match method.as_str() {
+                "GET" => match store.get(key.as_bytes()) {
+                    Some(e) => {
+                        let obj: Value =
+                            serde_json::from_slice(&e.value).unwrap_or_else(|_| json!({}));
+                        let scale = build_scale_object(&obj, route.plural);
+                        json_value_response(StatusCode::OK, &scale, version, keep_alive)
+                    }
+                    None => {
+                        let err = k8s_status_error(
+                            404,
+                            "NotFound",
+                            &format!("{} \"{name}\" not found", route.plural),
+                        );
+                        json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive)
+                    }
+                },
+                "PUT" => {
+                    let incoming: Value = match serde_json::from_slice(&body_bytes) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                            return json_value_response(
+                                StatusCode::BAD_REQUEST,
+                                &err,
+                                version,
+                                keep_alive,
+                            );
+                        }
+                    };
+                    let Some(existing) = store.get(key.as_bytes()) else {
+                        let err = k8s_status_error(
+                            404,
+                            "NotFound",
+                            &format!("{} \"{name}\" not found", route.plural),
+                        );
+                        return json_value_response(
+                            StatusCode::NOT_FOUND,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    };
+                    let mut obj: Value =
+                        serde_json::from_slice(&existing.value).unwrap_or_else(|_| json!({}));
+                    if let Err(msg) = check_resource_version_conflict(&obj, &incoming) {
+                        let err = k8s_status_error(409, "Conflict", &msg);
+                        return json_value_response(
+                            StatusCode::CONFLICT,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                    let new_replicas = match extract_scale_replicas(&incoming) {
+                        Ok(n) => n,
+                        Err(msg) => {
+                            let err = k8s_status_error(422, "Invalid", &msg);
+                            return json_value_response(
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                &err,
+                                version,
+                                keep_alive,
+                            );
+                        }
+                    };
+                    let old_replicas = obj
+                        .get("spec")
+                        .and_then(|s| s.get("replicas"))
+                        .and_then(Value::as_i64);
+                    if let Some(root) = obj.as_object_mut() {
+                        let spec = root
+                            .entry("spec".to_string())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        if let Some(s) = spec.as_object_mut() {
+                            s.insert("replicas".to_string(), json!(new_replicas));
+                        }
+                    }
+                    if old_replicas != Some(new_replicas) {
+                        bump_generation(&mut obj);
+                    }
+                    set_resource_version(&mut obj, store.status().revision + 1);
+                    let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+                    if let Ok(rec) = store.put(key.as_bytes().to_vec(), encoded) {
+                        set_resource_version(&mut obj, rec.revision);
+                    }
+                    sync_after_write(&state, &route.group, route.plural, ns, name, &obj);
+                    let latest = store
+                        .get(key.as_bytes())
+                        .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+                        .unwrap_or(obj);
+                    let scale = build_scale_object(&latest, route.plural);
+                    json_value_response(StatusCode::OK, &scale, version, keep_alive)
+                }
+                "PATCH" => {
+                    let patch_kind = match PatchKind::from_content_type(content_type.as_deref()) {
+                        Ok(k) => k,
+                        Err(msg) => {
+                            let err = k8s_status_error(415, "UnsupportedMediaType", &msg);
+                            return json_value_response(
+                                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                                &err,
+                                version,
+                                keep_alive,
+                            );
+                        }
+                    };
+                    let incoming = match parse_patch_payload(patch_kind, &body_bytes) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            let err = k8s_status_error(400, "BadRequest", &msg);
+                            return json_value_response(
+                                StatusCode::BAD_REQUEST,
+                                &err,
+                                version,
+                                keep_alive,
+                            );
+                        }
+                    };
+                    let Some(existing) = store.get(key.as_bytes()) else {
+                        let err = k8s_status_error(
+                            404,
+                            "NotFound",
+                            &format!("{} \"{name}\" not found", route.plural),
+                        );
+                        return json_value_response(
+                            StatusCode::NOT_FOUND,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    };
+                    let mut obj: Value =
+                        serde_json::from_slice(&existing.value).unwrap_or_else(|_| json!({}));
+                    let mut scale_obj = build_scale_object(&obj, route.plural);
+                    if patch_kind.is_apply() {
+                        let field_manager =
+                            query.get("fieldManager").map(String::as_str).unwrap_or("");
+                        let force = query.get("force").is_some_and(|v| v == "true" || v == "1");
+                        let ts = rfc3339_now();
+                        if let Err(e) = apply_server_side(
+                            &mut scale_obj,
+                            &incoming,
+                            "autoscaling/v1",
+                            field_manager,
+                            force,
+                            Some("scale"),
+                            &ts,
+                        ) {
+                            let (status, reason, msg) = match e {
+                                ApplyError::BadRequest(m) => {
+                                    (StatusCode::BAD_REQUEST, "BadRequest", m)
+                                }
+                                ApplyError::Conflict(m) => (StatusCode::CONFLICT, "Conflict", m),
+                            };
+                            let err = k8s_status_error(status.as_u16(), reason, &msg);
+                            return json_value_response(status, &err, version, keep_alive);
+                        }
+                    } else if patch_kind == PatchKind::JsonPatch {
+                        let Some(ops) = incoming.as_array() else {
+                            let err = k8s_status_error(
+                                400,
+                                "BadRequest",
+                                "JSON Patch payload must be an array of operations",
+                            );
+                            return json_value_response(
+                                StatusCode::BAD_REQUEST,
+                                &err,
+                                version,
+                                keep_alive,
+                            );
+                        };
+                        if let Err(msg) = crate::admission::apply_json_patch(&mut scale_obj, ops) {
+                            let err = k8s_status_error(422, "Invalid", &msg);
+                            return json_value_response(
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                &err,
+                                version,
+                                keep_alive,
+                            );
+                        }
+                    } else {
+                        match patch_kind {
+                            PatchKind::MergePatch => apply_merge_patch(&mut scale_obj, &incoming),
+                            PatchKind::StrategicMergePatch => {
+                                apply_strategic_merge_patch(&mut scale_obj, &incoming);
+                            }
+                            PatchKind::JsonPatch | PatchKind::ApplyYaml | PatchKind::ApplyJson => {}
+                        }
+                    }
+                    let new_replicas = match extract_scale_replicas(&scale_obj) {
+                        Ok(n) => n,
+                        Err(msg) => {
+                            let err = k8s_status_error(422, "Invalid", &msg);
+                            return json_value_response(
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                &err,
+                                version,
+                                keep_alive,
+                            );
+                        }
+                    };
+                    let old_replicas = obj
+                        .get("spec")
+                        .and_then(|s| s.get("replicas"))
+                        .and_then(Value::as_i64);
+                    if let Some(root) = obj.as_object_mut() {
+                        let spec = root
+                            .entry("spec".to_string())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        if let Some(s) = spec.as_object_mut() {
+                            s.insert("replicas".to_string(), json!(new_replicas));
+                        }
+                    }
+                    if old_replicas != Some(new_replicas) {
+                        bump_generation(&mut obj);
+                    }
+                    set_resource_version(&mut obj, store.status().revision + 1);
+                    let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+                    if let Ok(rec) = store.put(key.as_bytes().to_vec(), encoded) {
+                        set_resource_version(&mut obj, rec.revision);
+                    }
+                    sync_after_write(&state, &route.group, route.plural, ns, name, &obj);
+                    let latest = store
+                        .get(key.as_bytes())
+                        .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+                        .unwrap_or(obj);
+                    let scale = build_scale_object(&latest, route.plural);
+                    json_value_response(StatusCode::OK, &scale, version, keep_alive)
+                }
+                _ => {
+                    let err = k8s_status_error(405, "MethodNotAllowed", "method not allowed");
+                    json_value_response(StatusCode::METHOD_NOT_ALLOWED, &err, version, keep_alive)
+                }
+            };
+        }
         if sub != "status" || !meta.has_status {
             let err = k8s_status_error(
                 404,
@@ -1421,6 +1674,13 @@ async fn dispatch_request(
                 {
                     let ts = rfc3339_now();
                     on_pod_changed(store, &state.config.endpoint_registry, ns_name, &obj, &ts);
+                    reconcile_on_pod_event(
+                        store,
+                        &state.config.endpoint_registry,
+                        ns_name,
+                        &obj,
+                        &ts,
+                    );
                 }
                 json_value_response(StatusCode::OK, &obj, version, keep_alive)
             }
@@ -1546,6 +1806,13 @@ async fn dispatch_request(
                 {
                     let ts = rfc3339_now();
                     on_pod_changed(store, &state.config.endpoint_registry, ns_name, &obj, &ts);
+                    reconcile_on_pod_event(
+                        store,
+                        &state.config.endpoint_registry,
+                        ns_name,
+                        &obj,
+                        &ts,
+                    );
                 }
                 json_value_response(StatusCode::OK, &obj, version, keep_alive)
             }
@@ -1882,6 +2149,7 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::OK, &obj, version, keep_alive);
                 }
             }
+            bump_generation(&mut obj);
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
@@ -2042,6 +2310,9 @@ async fn dispatch_request(
             if created && route.group == "v1" && route.plural == "services" {
                 state.net_allocator.allocate_for_service(&mut obj);
             }
+            if !created {
+                bump_generation(&mut obj);
+            }
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
@@ -2176,15 +2447,16 @@ fn sync_after_write(
     name: &str,
     obj: &Value,
 ) {
-    if group != "v1" {
+    let ts = rfc3339_now();
+    if group == "v1" && plural == "nodes" {
+        reconcile_on_node_event(&state.store, &state.config.endpoint_registry, &ts);
         return;
     }
     let Some(ns_name) = ns else {
         return;
     };
-    let ts = rfc3339_now();
-    match plural {
-        "services" => {
+    match (group, plural) {
+        ("v1", "services") => {
             reconcile_service(
                 &state.store,
                 &state.config.endpoint_registry,
@@ -2194,12 +2466,32 @@ fn sync_after_write(
                 &ts,
             );
         }
-        "pods" => {
+        ("v1", "pods") => {
             on_pod_changed(
                 &state.store,
                 &state.config.endpoint_registry,
                 ns_name,
                 obj,
+                &ts,
+            );
+            reconcile_on_pod_event(
+                &state.store,
+                &state.config.endpoint_registry,
+                ns_name,
+                obj,
+                &ts,
+            );
+        }
+        ("apps/v1", "deployments" | "replicasets" | "statefulsets" | "daemonsets")
+        | ("v1", "replicationcontrollers")
+        | ("batch/v1", "jobs" | "cronjobs") => {
+            reconcile_workload(
+                &state.store,
+                &state.config.endpoint_registry,
+                group,
+                plural,
+                ns_name,
+                name,
                 &ts,
             );
         }
@@ -2216,14 +2508,15 @@ fn sync_after_delete(
     obj: &Value,
     ts: &str,
 ) {
-    if group != "v1" {
+    if group == "v1" && plural == "nodes" {
+        reconcile_on_node_event(&state.store, &state.config.endpoint_registry, ts);
         return;
     }
     let Some(ns_name) = ns else {
         return;
     };
-    match plural {
-        "services" => {
+    match (group, plural) {
+        ("v1", "services") => {
             on_service_deleted(
                 &state.store,
                 &state.net_allocator,
@@ -2233,7 +2526,7 @@ fn sync_after_delete(
                 obj,
             );
         }
-        "pods" => {
+        ("v1", "pods") => {
             on_pod_deleted(
                 &state.store,
                 &state.config.endpoint_registry,
@@ -2241,6 +2534,25 @@ fn sync_after_delete(
                 name,
                 ts,
             );
+            reconcile_on_pod_deleted(
+                &state.store,
+                &state.config.endpoint_registry,
+                ns_name,
+                obj,
+                ts,
+            );
+        }
+        ("apps/v1", "replicasets") => {
+            reconcile_on_replicaset_deleted(
+                &state.store,
+                &state.config.endpoint_registry,
+                ns_name,
+                obj,
+                ts,
+            );
+        }
+        ("batch/v1", "jobs") => {
+            reconcile_on_job_deleted(&state.store, ns_name, obj);
         }
         _ => {}
     }
@@ -2435,11 +2747,20 @@ fn enrich_object(obj: &mut Value, meta: &ResourceMeta, ns: Option<&str>, name: &
                 .or_insert_with(|| Value::String(next_uid()));
             m.entry("creationTimestamp".to_string())
                 .or_insert_with(|| Value::String(rfc3339_now()));
+            m.entry("generation".to_string())
+                .or_insert_with(|| json!(1));
             m.insert(
                 "resourceVersion".to_string(),
                 Value::String(rev.to_string()),
             );
         }
+    }
+}
+
+fn bump_generation(obj: &mut Value) {
+    if let Some(m) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
+        let next = m.get("generation").and_then(Value::as_i64).unwrap_or(1) + 1;
+        m.insert("generation".to_string(), json!(next));
     }
 }
 

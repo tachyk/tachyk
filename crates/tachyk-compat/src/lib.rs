@@ -1,4 +1,5 @@
 pub mod admission;
+mod controllers;
 mod crd;
 pub mod http_shim;
 mod lifecycle;

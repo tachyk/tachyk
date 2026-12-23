@@ -10,6 +10,8 @@ pub(crate) struct ResourceMeta {
     pub list_kind: Cow<'static, str>,
     pub namespaced: bool,
     pub has_status: bool,
+    pub has_scale: bool,
+    pub short_names: &'static [&'static str],
 }
 
 #[derive(Clone, Copy)]
@@ -23,6 +25,8 @@ pub(crate) struct BuiltinResource {
     pub list_kind: &'static str,
     pub namespaced: bool,
     pub has_status: bool,
+    pub has_scale: bool,
+    pub short_names: &'static [&'static str],
 }
 
 impl BuiltinResource {
@@ -35,6 +39,8 @@ impl BuiltinResource {
             list_kind: Cow::Borrowed(self.list_kind),
             namespaced: self.namespaced,
             has_status: self.has_status,
+            has_scale: self.has_scale,
+            short_names: self.short_names,
         }
     }
 }
@@ -51,6 +57,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "PodList",
         namespaced: true,
         has_status: true,
+        has_scale: false,
+        short_names: &["po"],
     },
     BuiltinResource {
         group: "",
@@ -62,6 +70,21 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "ServiceList",
         namespaced: true,
         has_status: true,
+        has_scale: false,
+        short_names: &["svc"],
+    },
+    BuiltinResource {
+        group: "",
+        version: "v1",
+        api_version: "v1",
+        plural: "replicationcontrollers",
+        singular: "replicationcontroller",
+        kind: "ReplicationController",
+        list_kind: "ReplicationControllerList",
+        namespaced: true,
+        has_status: true,
+        has_scale: true,
+        short_names: &["rc"],
     },
     BuiltinResource {
         group: "",
@@ -73,6 +96,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "ConfigMapList",
         namespaced: true,
         has_status: false,
+        has_scale: false,
+        short_names: &["cm"],
     },
     BuiltinResource {
         group: "",
@@ -84,6 +109,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "SecretList",
         namespaced: true,
         has_status: false,
+        has_scale: false,
+        short_names: &[],
     },
     BuiltinResource {
         group: "",
@@ -95,6 +122,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "NamespaceList",
         namespaced: false,
         has_status: true,
+        has_scale: false,
+        short_names: &["ns"],
     },
     BuiltinResource {
         group: "",
@@ -106,6 +135,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "NodeList",
         namespaced: false,
         has_status: true,
+        has_scale: false,
+        short_names: &["no"],
     },
     BuiltinResource {
         group: "",
@@ -117,6 +148,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "EndpointsList",
         namespaced: true,
         has_status: false,
+        has_scale: false,
+        short_names: &["ep"],
     },
     BuiltinResource {
         group: "",
@@ -128,6 +161,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "EventList",
         namespaced: true,
         has_status: false,
+        has_scale: false,
+        short_names: &["ev"],
     },
     BuiltinResource {
         group: "",
@@ -139,6 +174,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "ServiceAccountList",
         namespaced: true,
         has_status: false,
+        has_scale: false,
+        short_names: &["sa"],
     },
     BuiltinResource {
         group: "",
@@ -150,6 +187,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "PersistentVolumeList",
         namespaced: false,
         has_status: true,
+        has_scale: false,
+        short_names: &["pv"],
     },
     BuiltinResource {
         group: "",
@@ -161,6 +200,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "PersistentVolumeClaimList",
         namespaced: true,
         has_status: true,
+        has_scale: false,
+        short_names: &["pvc"],
     },
     // apps/v1
     BuiltinResource {
@@ -173,6 +214,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "DeploymentList",
         namespaced: true,
         has_status: true,
+        has_scale: true,
+        short_names: &["deploy"],
     },
     BuiltinResource {
         group: "apps",
@@ -184,6 +227,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "ReplicaSetList",
         namespaced: true,
         has_status: true,
+        has_scale: true,
+        short_names: &["rs"],
     },
     BuiltinResource {
         group: "apps",
@@ -195,6 +240,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "StatefulSetList",
         namespaced: true,
         has_status: true,
+        has_scale: true,
+        short_names: &["sts"],
     },
     BuiltinResource {
         group: "apps",
@@ -206,6 +253,21 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "DaemonSetList",
         namespaced: true,
         has_status: true,
+        has_scale: false,
+        short_names: &["ds"],
+    },
+    BuiltinResource {
+        group: "apps",
+        version: "v1",
+        api_version: "apps/v1",
+        plural: "controllerrevisions",
+        singular: "controllerrevision",
+        kind: "ControllerRevision",
+        list_kind: "ControllerRevisionList",
+        namespaced: true,
+        has_status: false,
+        has_scale: false,
+        short_names: &[],
     },
     // batch/v1
     BuiltinResource {
@@ -218,6 +280,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "JobList",
         namespaced: true,
         has_status: true,
+        has_scale: false,
+        short_names: &[],
     },
     BuiltinResource {
         group: "batch",
@@ -229,6 +293,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "CronJobList",
         namespaced: true,
         has_status: true,
+        has_scale: false,
+        short_names: &["cj"],
     },
     // apiextensions.k8s.io/v1
     BuiltinResource {
@@ -241,6 +307,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "CustomResourceDefinitionList",
         namespaced: false,
         has_status: true,
+        has_scale: false,
+        short_names: &["crd", "crds"],
     },
     // admissionregistration.k8s.io/v1
     BuiltinResource {
@@ -253,6 +321,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "ValidatingWebhookConfigurationList",
         namespaced: false,
         has_status: false,
+        has_scale: false,
+        short_names: &[],
     },
     BuiltinResource {
         group: "admissionregistration.k8s.io",
@@ -264,6 +334,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "MutatingWebhookConfigurationList",
         namespaced: false,
         has_status: false,
+        has_scale: false,
+        short_names: &[],
     },
     BuiltinResource {
         group: "admissionregistration.k8s.io",
@@ -275,6 +347,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "ValidatingAdmissionPolicyList",
         namespaced: false,
         has_status: true,
+        has_scale: false,
+        short_names: &[],
     },
     // discovery.k8s.io/v1
     BuiltinResource {
@@ -287,6 +361,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "EndpointSliceList",
         namespaced: true,
         has_status: false,
+        has_scale: false,
+        short_names: &[],
     },
     // networking.k8s.io/v1
     BuiltinResource {
@@ -299,6 +375,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "NetworkPolicyList",
         namespaced: true,
         has_status: false,
+        has_scale: false,
+        short_names: &["netpol"],
     },
     // gateway.networking.k8s.io/v1
     BuiltinResource {
@@ -311,6 +389,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "GatewayClassList",
         namespaced: false,
         has_status: true,
+        has_scale: false,
+        short_names: &["gc"],
     },
     BuiltinResource {
         group: "gateway.networking.k8s.io",
@@ -322,6 +402,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "GatewayList",
         namespaced: true,
         has_status: true,
+        has_scale: false,
+        short_names: &["gtw"],
     },
     BuiltinResource {
         group: "gateway.networking.k8s.io",
@@ -333,6 +415,8 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         list_kind: "HTTPRouteList",
         namespaced: true,
         has_status: true,
+        has_scale: false,
+        short_names: &[],
     },
 ];
 
@@ -344,19 +428,36 @@ pub(crate) fn lookup_builtin_resource(group_version: &str, plural: &str) -> Opti
 }
 
 pub(crate) fn api_resource_entries(meta: &ResourceMeta) -> Vec<Value> {
-    let mut entries = vec![json!({
+    let mut main = json!({
         "name": meta.plural,
         "singularName": meta.singular,
         "namespaced": meta.namespaced,
         "kind": meta.kind,
         "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]
-    })];
+    });
+    if !meta.short_names.is_empty()
+        && let Some(obj) = main.as_object_mut()
+    {
+        obj.insert("shortNames".to_string(), json!(meta.short_names));
+    }
+    let mut entries = vec![main];
     if meta.has_status {
         entries.push(json!({
             "name": format!("{}/status", meta.plural),
             "singularName": "",
             "namespaced": meta.namespaced,
             "kind": meta.kind,
+            "verbs": ["get", "patch", "update"]
+        }));
+    }
+    if meta.has_scale {
+        entries.push(json!({
+            "name": format!("{}/scale", meta.plural),
+            "singularName": "",
+            "namespaced": meta.namespaced,
+            "group": "autoscaling",
+            "version": "v1",
+            "kind": "Scale",
             "verbs": ["get", "patch", "update"]
         }));
     }

@@ -1,0 +1,1880 @@
+use crate::lifecycle::{extract_uid, has_deletion_timestamp};
+use crate::networking::{on_pod_changed, on_pod_deleted};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tachyk_net::EndpointRegistry;
+use tachyk_store::Store;
+
+static CTRL_UID_COUNTER: AtomicU64 = AtomicU64::new(1);
+static POD_IP_COUNTER: AtomicU64 = AtomicU64::new(10);
+
+fn next_ctrl_uid(prefix: &str) -> String {
+    let seq = CTRL_UID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("tk-ctrl-{prefix}-{nanos:x}-{seq:x}")
+}
+
+fn next_pod_ip() -> String {
+    let n = POD_IP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let b2 = ((n / 250) % 250) as u8;
+    let b3 = ((n % 250) + 2) as u8;
+    format!("10.244.{b2}.{b3}")
+}
+
+fn store_key(group: &str, plural: &str, ns: Option<&str>, name: &str) -> String {
+    match ns {
+        Some(n) => format!("k8s/{group}/{plural}/{n}/{name}"),
+        None => format!("k8s/{group}/{plural}/{name}"),
+    }
+}
+
+fn store_prefix(group: &str, plural: &str, ns: Option<&str>) -> String {
+    match ns {
+        Some(n) => format!("k8s/{group}/{plural}/{n}/"),
+        None => format!("k8s/{group}/{plural}/"),
+    }
+}
+
+fn get_json(store: &Store, key: &str) -> Option<Value> {
+    let entry = store.get(key.as_bytes())?;
+    serde_json::from_slice(&entry.value).ok()
+}
+
+fn put_json(store: &Store, key: &str, obj: &mut Value) {
+    let next_rev = store.status().revision + 1;
+    if let Some(m) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
+        m.insert(
+            "resourceVersion".to_string(),
+            Value::String(next_rev.to_string()),
+        );
+    }
+    let encoded = serde_json::to_vec(obj).unwrap_or_default();
+    if let Ok(rec) = store.put(key.as_bytes().to_vec(), encoded)
+        && let Some(m) = obj.get_mut("metadata").and_then(Value::as_object_mut)
+    {
+        m.insert(
+            "resourceVersion".to_string(),
+            Value::String(rec.revision.to_string()),
+        );
+    }
+}
+
+fn list_json(store: &Store, prefix: &str) -> Vec<(String, Value)> {
+    store
+        .list_prefix(prefix.as_bytes())
+        .into_iter()
+        .filter_map(|e| {
+            let key = String::from_utf8(e.key.to_vec()).ok()?;
+            let val: Value = serde_json::from_slice(&e.value).ok()?;
+            Some((key, val))
+        })
+        .collect()
+}
+
+/// Canonical deterministic hash used for pod-template-hash and ControllerRevision naming.
+pub(crate) fn deterministic_hash(value: &Value) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    fn feed(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    fn walk(h: &mut u64, v: &Value) {
+        match v {
+            Value::Null => feed(h, b"null;"),
+            Value::Bool(b) => feed(h, if *b { b"true;" } else { b"false;" }),
+            Value::Number(n) => {
+                feed(h, b"num:");
+                feed(h, n.to_string().as_bytes());
+                feed(h, b";");
+            }
+            Value::String(s) => {
+                feed(h, b"str:");
+                feed(h, s.as_bytes());
+                feed(h, b";");
+            }
+            Value::Array(arr) => {
+                feed(h, b"[");
+                for item in arr {
+                    walk(h, item);
+                }
+                feed(h, b"]");
+            }
+            Value::Object(map) => {
+                feed(h, b"{");
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                for k in keys {
+                    feed(h, k.as_bytes());
+                    feed(h, b"=");
+                    walk(h, &map[k]);
+                }
+                feed(h, b"}");
+            }
+        }
+    }
+    walk(&mut hash, value);
+    const ALPHABET: &[u8] = b"bcdfghjklmnpqrstvwxz2456789";
+    let mut out = String::with_capacity(10);
+    let mut x = hash;
+    for _ in 0..9 {
+        out.push(ALPHABET[(x as usize) % ALPHABET.len()] as char);
+        x /= ALPHABET.len() as u64;
+        if x == 0 {
+            x = hash.rotate_left(17) ^ 0x9e3779b97f4a7c15;
+        }
+    }
+    out
+}
+
+fn short_suffix(seed: &str, idx: usize) -> String {
+    let h = deterministic_hash(&json!({ "seed": seed, "idx": idx }));
+    h.chars().take(5).collect()
+}
+
+fn build_owner_ref(api_version: &str, kind: &str, owner: &Value) -> Option<Value> {
+    let name = owner
+        .get("metadata")
+        .and_then(|m| m.get("name"))
+        .and_then(Value::as_str)?;
+    let uid = extract_uid(owner)?;
+    Some(json!({
+        "apiVersion": api_version,
+        "kind": kind,
+        "name": name,
+        "uid": uid,
+        "controller": true,
+        "blockOwnerDeletion": true
+    }))
+}
+
+fn is_owned_by(obj: &Value, owner_uid: &str) -> bool {
+    obj.get("metadata")
+        .and_then(|m| m.get("ownerReferences"))
+        .and_then(Value::as_array)
+        .is_some_and(|refs| {
+            refs.iter()
+                .any(|r| r.get("uid").and_then(Value::as_str) == Some(owner_uid))
+        })
+}
+
+fn extract_controller_owner(obj: &Value) -> Option<(String, String, String)> {
+    let refs = obj
+        .get("metadata")
+        .and_then(|m| m.get("ownerReferences"))
+        .and_then(Value::as_array)?;
+    for r in refs {
+        let is_ctrl = r
+            .get("controller")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if is_ctrl
+            && let (Some(av), Some(kind), Some(name)) = (
+                r.get("apiVersion").and_then(Value::as_str),
+                r.get("kind").and_then(Value::as_str),
+                r.get("name").and_then(Value::as_str),
+            )
+        {
+            return Some((av.to_string(), kind.to_string(), name.to_string()));
+        }
+    }
+    None
+}
+
+fn observed_generation(obj: &Value) -> i64 {
+    obj.get("metadata")
+        .and_then(|m| m.get("generation"))
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+}
+
+fn pod_is_ready(pod: &Value) -> bool {
+    let phase = pod
+        .get("status")
+        .and_then(|s| s.get("phase"))
+        .and_then(Value::as_str)
+        .unwrap_or("Pending");
+    if phase != "Running" {
+        return false;
+    }
+    if let Some(conds) = pod
+        .get("status")
+        .and_then(|s| s.get("conditions"))
+        .and_then(Value::as_array)
+    {
+        for c in conds {
+            if c.get("type").and_then(Value::as_str) == Some("Ready") {
+                return c.get("status").and_then(Value::as_str) == Some("True");
+            }
+        }
+    }
+    true
+}
+
+fn pod_is_terminated(pod: &Value) -> bool {
+    matches!(
+        pod.get("status")
+            .and_then(|s| s.get("phase"))
+            .and_then(Value::as_str),
+        Some("Succeeded" | "Failed")
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pod_from_template(
+    ns: &str,
+    name: &str,
+    template: &Value,
+    extra_labels: &BTreeMap<String, String>,
+    owner_ref: Value,
+    node_name: Option<&str>,
+    hostname: Option<&str>,
+    subdomain: Option<&str>,
+    ts: &str,
+) -> Value {
+    let mut labels = Map::new();
+    if let Some(tl) = template
+        .get("metadata")
+        .and_then(|m| m.get("labels"))
+        .and_then(Value::as_object)
+    {
+        for (k, v) in tl {
+            labels.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in extra_labels {
+        labels.insert(k.clone(), Value::String(v.clone()));
+    }
+
+    let mut metadata = Map::new();
+    metadata.insert("name".to_string(), Value::String(name.to_string()));
+    metadata.insert("namespace".to_string(), Value::String(ns.to_string()));
+    metadata.insert("uid".to_string(), Value::String(next_ctrl_uid("pod")));
+    metadata.insert(
+        "creationTimestamp".to_string(),
+        Value::String(ts.to_string()),
+    );
+    metadata.insert("labels".to_string(), Value::Object(labels));
+    if let Some(ann) = template
+        .get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(Value::as_object)
+        && !ann.is_empty()
+    {
+        metadata.insert("annotations".to_string(), Value::Object(ann.clone()));
+    }
+    metadata.insert("ownerReferences".to_string(), Value::Array(vec![owner_ref]));
+
+    let mut spec = template
+        .get("spec")
+        .cloned()
+        .unwrap_or_else(|| json!({ "containers": [] }));
+    if let Some(spec_obj) = spec.as_object_mut() {
+        if let Some(node) = node_name {
+            spec_obj.insert("nodeName".to_string(), Value::String(node.to_string()));
+        }
+        if let Some(host) = hostname {
+            spec_obj.insert("hostname".to_string(), Value::String(host.to_string()));
+        }
+        if let Some(sub) = subdomain
+            && !sub.is_empty()
+        {
+            spec_obj.insert("subdomain".to_string(), Value::String(sub.to_string()));
+        }
+    }
+
+    let pod_ip = next_pod_ip();
+    json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": Value::Object(metadata),
+        "spec": spec,
+        "status": {
+            "phase": "Running",
+            "podIP": pod_ip,
+            "startTime": ts,
+            "conditions": [
+                {
+                    "type": "Ready",
+                    "status": "True",
+                    "lastTransitionTime": ts
+                }
+            ]
+        }
+    })
+}
+
+/// Formats a selector object into Kubernetes Scale status.selector format ("k1=v1,k2=v2").
+fn format_selector_string(obj: &Value, is_rc: bool) -> String {
+    let mut pairs: BTreeMap<String, String> = BTreeMap::new();
+    let map_opt = if is_rc {
+        obj.get("spec")
+            .and_then(|s| s.get("selector"))
+            .and_then(Value::as_object)
+    } else {
+        obj.get("spec")
+            .and_then(|s| s.get("selector"))
+            .and_then(|sel| sel.get("matchLabels"))
+            .and_then(Value::as_object)
+    };
+    if let Some(m) = map_opt {
+        for (k, v) in m {
+            if let Some(vs) = v.as_str() {
+                pairs.insert(k.clone(), vs.to_string());
+            }
+        }
+    }
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Builds an autoscaling/v1 Scale projection from a scalable workload object.
+pub(crate) fn build_scale_object(obj: &Value, plural: &str) -> Value {
+    let md = obj.get("metadata").cloned().unwrap_or_else(|| json!({}));
+    let mut scale_md = Map::new();
+    for field in [
+        "name",
+        "namespace",
+        "uid",
+        "resourceVersion",
+        "creationTimestamp",
+    ] {
+        if let Some(v) = md.get(field) {
+            scale_md.insert(field.to_string(), v.clone());
+        }
+    }
+    let spec_replicas = obj
+        .get("spec")
+        .and_then(|s| s.get("replicas"))
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let status_replicas = obj
+        .get("status")
+        .and_then(|s| s.get("replicas"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let selector = format_selector_string(obj, plural == "replicationcontrollers");
+    json!({
+        "apiVersion": "autoscaling/v1",
+        "kind": "Scale",
+        "metadata": Value::Object(scale_md),
+        "spec": {
+            "replicas": spec_replicas
+        },
+        "status": {
+            "replicas": status_replicas,
+            "selector": selector
+        }
+    })
+}
+
+/// Extracts and validates spec.replicas from a Scale payload.
+pub(crate) fn extract_scale_replicas(scale: &Value) -> Result<i64, String> {
+    let Some(replicas_val) = scale.get("spec").and_then(|s| s.get("replicas")) else {
+        return Ok(0);
+    };
+    let Some(n) = replicas_val.as_i64() else {
+        return Err("spec.replicas must be an integer".to_string());
+    };
+    if n < 0 {
+        return Err("spec.replicas must be greater than or equal to 0".to_string());
+    }
+    Ok(n)
+}
+
+/// Reconciles a workload object after a create or update.
+pub(crate) fn reconcile_workload(
+    store: &Store,
+    registry: &EndpointRegistry,
+    group: &str,
+    plural: &str,
+    ns: &str,
+    name: &str,
+    ts: &str,
+) {
+    match (group, plural) {
+        ("apps/v1", "deployments") => reconcile_deployment(store, registry, ns, name, ts),
+        ("apps/v1", "replicasets") => {
+            reconcile_replicaset_or_rc(
+                store,
+                registry,
+                "apps/v1",
+                "replicasets",
+                "ReplicaSet",
+                ns,
+                name,
+                ts,
+            );
+            let key = store_key("apps/v1", "replicasets", Some(ns), name);
+            if let Some(rs) = get_json(store, &key)
+                && let Some((av, kind, owner_name)) = extract_controller_owner(&rs)
+                && av == "apps/v1"
+                && kind == "Deployment"
+            {
+                reconcile_deployment_status_only(store, ns, &owner_name, ts);
+            }
+        }
+        ("v1", "replicationcontrollers") => {
+            reconcile_replicaset_or_rc(
+                store,
+                registry,
+                "v1",
+                "replicationcontrollers",
+                "ReplicationController",
+                ns,
+                name,
+                ts,
+            );
+        }
+        ("apps/v1", "statefulsets") => reconcile_statefulset(store, registry, ns, name, ts),
+        ("apps/v1", "daemonsets") => reconcile_daemonset(store, registry, ns, name, ts),
+        ("batch/v1", "jobs") => {
+            reconcile_job(store, registry, ns, name, ts);
+            let key = store_key("batch/v1", "jobs", Some(ns), name);
+            if let Some(job) = get_json(store, &key)
+                && let Some((av, kind, owner_name)) = extract_controller_owner(&job)
+                && av == "batch/v1"
+                && kind == "CronJob"
+            {
+                reconcile_cronjob_active_list(store, ns, &owner_name);
+            }
+        }
+        ("batch/v1", "cronjobs") => reconcile_cronjob(store, registry, ns, name, ts),
+        _ => {}
+    }
+}
+
+/// Reconciles the owning controller when a Pod is created, updated, or its status changes.
+pub(crate) fn reconcile_on_pod_event(
+    store: &Store,
+    registry: &EndpointRegistry,
+    ns: &str,
+    pod: &Value,
+    ts: &str,
+) {
+    let Some((av, kind, owner_name)) = extract_controller_owner(pod) else {
+        return;
+    };
+    let plural = match (av.as_str(), kind.as_str()) {
+        ("apps/v1", "ReplicaSet") => "replicasets",
+        ("v1", "ReplicationController") => "replicationcontrollers",
+        ("apps/v1", "StatefulSet") => "statefulsets",
+        ("apps/v1", "DaemonSet") => "daemonsets",
+        ("batch/v1", "Job") => "jobs",
+        _ => return,
+    };
+    reconcile_workload(store, registry, &av, plural, ns, &owner_name, ts);
+}
+
+/// Reconciles the owning controller when a Pod is deleted (self-healing if owner still exists).
+pub(crate) fn reconcile_on_pod_deleted(
+    store: &Store,
+    registry: &EndpointRegistry,
+    ns: &str,
+    deleted_pod: &Value,
+    ts: &str,
+) {
+    reconcile_on_pod_event(store, registry, ns, deleted_pod, ts);
+}
+
+/// Reconciles all DaemonSets across all namespaces when a Node is added, updated, or removed.
+pub(crate) fn reconcile_on_node_event(store: &Store, registry: &EndpointRegistry, ts: &str) {
+    let all_ds = list_json(store, "k8s/apps/v1/daemonsets/");
+    for (_key, ds) in all_ds {
+        if let (Some(ns), Some(name)) = (
+            ds.get("metadata")
+                .and_then(|m| m.get("namespace"))
+                .and_then(Value::as_str),
+            ds.get("metadata")
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str),
+        ) {
+            reconcile_daemonset(store, registry, ns, name, ts);
+        }
+    }
+}
+
+/// Reconciles a parent Deployment when one of its ReplicaSets is deleted.
+pub(crate) fn reconcile_on_replicaset_deleted(
+    store: &Store,
+    registry: &EndpointRegistry,
+    ns: &str,
+    deleted_rs: &Value,
+    ts: &str,
+) {
+    if let Some((av, kind, owner_name)) = extract_controller_owner(deleted_rs)
+        && av == "apps/v1"
+        && kind == "Deployment"
+    {
+        reconcile_deployment(store, registry, ns, &owner_name, ts);
+    }
+}
+
+/// Refreshes a parent CronJob active list when one of its Jobs is deleted.
+pub(crate) fn reconcile_on_job_deleted(store: &Store, ns: &str, deleted_job: &Value) {
+    if let Some((av, kind, owner_name)) = extract_controller_owner(deleted_job)
+        && av == "batch/v1"
+        && kind == "CronJob"
+    {
+        reconcile_cronjob_active_list(store, ns, &owner_name);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ReplicaSet & ReplicationController
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_replicaset_or_rc(
+    store: &Store,
+    registry: &EndpointRegistry,
+    api_version: &str,
+    plural: &str,
+    kind: &str,
+    ns: &str,
+    name: &str,
+    ts: &str,
+) {
+    let key = store_key(api_version, plural, Some(ns), name);
+    let Some(mut owner) = get_json(store, &key) else {
+        return;
+    };
+    if has_deletion_timestamp(&owner) {
+        return;
+    }
+    let Some(template) = owner.get("spec").and_then(|s| s.get("template")).cloned() else {
+        return;
+    };
+    let Some(owner_uid) = extract_uid(&owner) else {
+        return;
+    };
+    let Some(owner_ref) = build_owner_ref(api_version, kind, &owner) else {
+        return;
+    };
+
+    let desired = owner
+        .get("spec")
+        .and_then(|s| s.get("replicas"))
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(0) as usize;
+
+    let pod_prefix = store_prefix("v1", "pods", Some(ns));
+    let mut owned_pods: Vec<(String, String, Value)> = list_json(store, &pod_prefix)
+        .into_iter()
+        .filter(|(_, p)| {
+            is_owned_by(p, &owner_uid) && !has_deletion_timestamp(p) && !pod_is_terminated(p)
+        })
+        .map(|(k, p)| {
+            let pname = p
+                .get("metadata")
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            (pname, k, p)
+        })
+        .collect();
+    owned_pods.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut existing_names: BTreeSet<String> =
+        owned_pods.iter().map(|(n, _, _)| n.clone()).collect();
+
+    if owned_pods.len() < desired {
+        let to_create = desired - owned_pods.len();
+        let mut idx = 0usize;
+        let mut created = 0usize;
+        let extra = BTreeMap::new();
+        while created < to_create {
+            let cand = format!("{name}-{}", short_suffix(&owner_uid, idx));
+            idx += 1;
+            if existing_names.contains(&cand) {
+                continue;
+            }
+            let pod_key = store_key("v1", "pods", Some(ns), &cand);
+            if store.get(pod_key.as_bytes()).is_some() {
+                continue;
+            }
+            let mut pod = build_pod_from_template(
+                ns,
+                &cand,
+                &template,
+                &extra,
+                owner_ref.clone(),
+                None,
+                None,
+                None,
+                ts,
+            );
+            put_json(store, &pod_key, &mut pod);
+            on_pod_changed(store, registry, ns, &pod, ts);
+            existing_names.insert(cand.clone());
+            owned_pods.push((cand, pod_key, pod));
+            created += 1;
+        }
+    } else if owned_pods.len() > desired {
+        let to_delete = owned_pods.len() - desired;
+        for _ in 0..to_delete {
+            if let Some((pname, pkey, _)) = owned_pods.pop() {
+                let _ = store.delete(pkey.as_bytes());
+                on_pod_deleted(store, registry, ns, &pname, ts);
+            }
+        }
+    }
+
+    let total = owned_pods.len() as i64;
+    let ready = owned_pods
+        .iter()
+        .filter(|(_, _, p)| pod_is_ready(p))
+        .count() as i64;
+    let obs_gen = observed_generation(&owner);
+    if let Some(root) = owner.as_object_mut() {
+        root.insert(
+            "status".to_string(),
+            json!({
+                "replicas": total,
+                "fullyLabeledReplicas": total,
+                "readyReplicas": ready,
+                "availableReplicas": ready,
+                "observedGeneration": obs_gen
+            }),
+        );
+    }
+    put_json(store, &key, &mut owner);
+}
+
+// ---------------------------------------------------------------------------
+// Deployment (RollingUpdate, Revision Rollback, ReplicaSet Management)
+// ---------------------------------------------------------------------------
+
+fn parse_int_or_percent(val: Option<&Value>, total: i64, default_pct: i64) -> i64 {
+    match val {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(1).max(0),
+        Some(Value::String(s)) => {
+            if let Some(pct_str) = s.strip_suffix('%')
+                && let Ok(pct) = pct_str.trim().parse::<i64>()
+            {
+                return ((total * pct) + 99) / 100;
+            }
+            s.trim().parse::<i64>().unwrap_or(1).max(0)
+        }
+        _ => ((total * default_pct) + 99) / 100,
+    }
+}
+
+fn rs_revision(rs: &Value) -> i64 {
+    rs.get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(|a| a.get("deployment.kubernetes.io/revision"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+fn rs_template_hash(rs: &Value) -> Option<String> {
+    rs.get("metadata")
+        .and_then(|m| m.get("labels"))
+        .and_then(|l| l.get("pod-template-hash"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn reconcile_deployment(
+    store: &Store,
+    registry: &EndpointRegistry,
+    ns: &str,
+    name: &str,
+    ts: &str,
+) {
+    let key = store_key("apps/v1", "deployments", Some(ns), name);
+    let Some(mut dep) = get_json(store, &key) else {
+        return;
+    };
+    if has_deletion_timestamp(&dep) {
+        return;
+    }
+    let Some(template) = dep.get("spec").and_then(|s| s.get("template")).cloned() else {
+        return;
+    };
+    let Some(dep_uid) = extract_uid(&dep) else {
+        return;
+    };
+    let Some(owner_ref) = build_owner_ref("apps/v1", "Deployment", &dep) else {
+        return;
+    };
+
+    let desired = dep
+        .get("spec")
+        .and_then(|s| s.get("replicas"))
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(0);
+    let rev_history_limit = dep
+        .get("spec")
+        .and_then(|s| s.get("revisionHistoryLimit"))
+        .and_then(Value::as_i64)
+        .unwrap_or(10)
+        .max(0) as usize;
+
+    let template_hash = deterministic_hash(&template);
+    let rs_prefix = store_prefix("apps/v1", "replicasets", Some(ns));
+    let mut owned_rs: Vec<(String, Value)> = list_json(store, &rs_prefix)
+        .into_iter()
+        .filter(|(_, rs)| is_owned_by(rs, &dep_uid) && !has_deletion_timestamp(rs))
+        .collect();
+
+    let max_rev = owned_rs
+        .iter()
+        .map(|(_, rs)| rs_revision(rs))
+        .max()
+        .unwrap_or(0);
+    let target_idx = owned_rs
+        .iter()
+        .position(|(_, rs)| rs_template_hash(rs).as_deref() == Some(template_hash.as_str()));
+
+    let active_rs_name: String;
+    let active_rev: i64;
+
+    if let Some(idx) = target_idx {
+        let (rs_key, rs) = &mut owned_rs[idx];
+        active_rs_name = rs
+            .get("metadata")
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let current_rev = rs_revision(rs);
+        active_rev = if current_rev < max_rev || current_rev == 0 {
+            let new_rev = max_rev + 1;
+            if let Some(md) = rs.get_mut("metadata").and_then(Value::as_object_mut) {
+                let ann = md
+                    .entry("annotations".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(a) = ann.as_object_mut() {
+                    a.insert(
+                        "deployment.kubernetes.io/revision".to_string(),
+                        Value::String(new_rev.to_string()),
+                    );
+                }
+            }
+            new_rev
+        } else {
+            current_rev
+        };
+        if let Some(spec) = rs.get_mut("spec").and_then(Value::as_object_mut) {
+            spec.insert("replicas".to_string(), json!(desired));
+        }
+        put_json(store, rs_key, rs);
+    } else {
+        active_rev = max_rev + 1;
+        active_rs_name = format!("{name}-{template_hash}");
+        let rs_key = store_key("apps/v1", "replicasets", Some(ns), &active_rs_name);
+
+        let mut rs_labels = Map::new();
+        if let Some(tl) = template
+            .get("metadata")
+            .and_then(|m| m.get("labels"))
+            .and_then(Value::as_object)
+        {
+            for (k, v) in tl {
+                rs_labels.insert(k.clone(), v.clone());
+            }
+        }
+        rs_labels.insert(
+            "pod-template-hash".to_string(),
+            Value::String(template_hash.clone()),
+        );
+
+        let mut rs_selector = dep
+            .get("spec")
+            .and_then(|s| s.get("selector"))
+            .cloned()
+            .unwrap_or_else(|| json!({ "matchLabels": {} }));
+        if let Some(sel_obj) = rs_selector.as_object_mut() {
+            let ml = sel_obj
+                .entry("matchLabels".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(m) = ml.as_object_mut() {
+                m.insert(
+                    "pod-template-hash".to_string(),
+                    Value::String(template_hash.clone()),
+                );
+            }
+        }
+
+        let mut rs_template = template.clone();
+        if let Some(t_obj) = rs_template.as_object_mut() {
+            let md = t_obj
+                .entry("metadata".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(m) = md.as_object_mut() {
+                let lbls = m
+                    .entry("labels".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(l) = lbls.as_object_mut() {
+                    l.insert(
+                        "pod-template-hash".to_string(),
+                        Value::String(template_hash.clone()),
+                    );
+                }
+            }
+        }
+
+        let mut new_rs = json!({
+            "apiVersion": "apps/v1",
+            "kind": "ReplicaSet",
+            "metadata": {
+                "name": active_rs_name,
+                "namespace": ns,
+                "uid": next_ctrl_uid("rs"),
+                "generation": 1,
+                "creationTimestamp": ts,
+                "labels": Value::Object(rs_labels),
+                "annotations": {
+                    "deployment.kubernetes.io/revision": active_rev.to_string()
+                },
+                "ownerReferences": [owner_ref]
+            },
+            "spec": {
+                "replicas": desired,
+                "selector": rs_selector,
+                "template": rs_template
+            }
+        });
+        put_json(store, &rs_key, &mut new_rs);
+        owned_rs.push((rs_key, new_rs));
+    }
+
+    let strategy_type = dep
+        .get("spec")
+        .and_then(|s| s.get("strategy"))
+        .and_then(|st| st.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("RollingUpdate");
+
+    if strategy_type == "Recreate" {
+        for (rs_key, rs) in &mut owned_rs {
+            let rname = rs
+                .get("metadata")
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if rname != active_rs_name {
+                if let Some(spec) = rs.get_mut("spec").and_then(Value::as_object_mut) {
+                    spec.insert("replicas".to_string(), json!(0));
+                }
+                put_json(store, rs_key, rs);
+                reconcile_replicaset_or_rc(
+                    store,
+                    registry,
+                    "apps/v1",
+                    "replicasets",
+                    "ReplicaSet",
+                    ns,
+                    &rname,
+                    ts,
+                );
+            }
+        }
+        reconcile_replicaset_or_rc(
+            store,
+            registry,
+            "apps/v1",
+            "replicasets",
+            "ReplicaSet",
+            ns,
+            &active_rs_name,
+            ts,
+        );
+    } else {
+        let ru = dep
+            .get("spec")
+            .and_then(|s| s.get("strategy"))
+            .and_then(|st| st.get("rollingUpdate"));
+        let _max_surge = parse_int_or_percent(ru.and_then(|r| r.get("maxSurge")), desired, 25);
+        let _max_unavail =
+            parse_int_or_percent(ru.and_then(|r| r.get("maxUnavailable")), desired, 25);
+
+        reconcile_replicaset_or_rc(
+            store,
+            registry,
+            "apps/v1",
+            "replicasets",
+            "ReplicaSet",
+            ns,
+            &active_rs_name,
+            ts,
+        );
+        for (rs_key, rs) in &mut owned_rs {
+            let rname = rs
+                .get("metadata")
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if rname != active_rs_name {
+                if let Some(spec) = rs.get_mut("spec").and_then(Value::as_object_mut) {
+                    spec.insert("replicas".to_string(), json!(0));
+                }
+                put_json(store, rs_key, rs);
+                reconcile_replicaset_or_rc(
+                    store,
+                    registry,
+                    "apps/v1",
+                    "replicasets",
+                    "ReplicaSet",
+                    ns,
+                    &rname,
+                    ts,
+                );
+            }
+        }
+    }
+
+    let mut old_rs: Vec<(i64, String)> = owned_rs
+        .iter()
+        .filter_map(|(k, rs)| {
+            let rname = rs.get("metadata")?.get("name")?.as_str()?;
+            if rname == active_rs_name {
+                return None;
+            }
+            Some((rs_revision(rs), k.clone()))
+        })
+        .collect();
+    old_rs.sort_by_key(|(rev, _)| *rev);
+    if old_rs.len() > rev_history_limit {
+        let excess = old_rs.len() - rev_history_limit;
+        for (_, old_key) in old_rs.into_iter().take(excess) {
+            let _ = store.delete(old_key.as_bytes());
+        }
+    }
+
+    if let Some(md) = dep.get_mut("metadata").and_then(Value::as_object_mut) {
+        let ann = md
+            .entry("annotations".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(a) = ann.as_object_mut() {
+            a.insert(
+                "deployment.kubernetes.io/revision".to_string(),
+                Value::String(active_rev.to_string()),
+            );
+        }
+    }
+    put_json(store, &key, &mut dep);
+    reconcile_deployment_status_only(store, ns, name, ts);
+}
+
+fn reconcile_deployment_status_only(store: &Store, ns: &str, name: &str, ts: &str) {
+    let key = store_key("apps/v1", "deployments", Some(ns), name);
+    let Some(mut dep) = get_json(store, &key) else {
+        return;
+    };
+    let Some(dep_uid) = extract_uid(&dep) else {
+        return;
+    };
+    let desired = dep
+        .get("spec")
+        .and_then(|s| s.get("replicas"))
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(0);
+    let active_hash = dep
+        .get("spec")
+        .and_then(|s| s.get("template"))
+        .map(deterministic_hash);
+
+    let rs_prefix = store_prefix("apps/v1", "replicasets", Some(ns));
+    let owned_rs: Vec<Value> = list_json(store, &rs_prefix)
+        .into_iter()
+        .filter(|(_, rs)| is_owned_by(rs, &dep_uid) && !has_deletion_timestamp(rs))
+        .map(|(_, rs)| rs)
+        .collect();
+
+    let mut total_replicas = 0i64;
+    let mut updated_replicas = 0i64;
+    let mut ready_replicas = 0i64;
+    let mut available_replicas = 0i64;
+    for rs in &owned_rs {
+        let r = rs
+            .get("status")
+            .and_then(|s| s.get("replicas"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let ready = rs
+            .get("status")
+            .and_then(|s| s.get("readyReplicas"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let avail = rs
+            .get("status")
+            .and_then(|s| s.get("availableReplicas"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        total_replicas += r;
+        ready_replicas += ready;
+        available_replicas += avail;
+        if active_hash.as_deref().is_some()
+            && rs_template_hash(rs).as_deref() == active_hash.as_deref()
+        {
+            updated_replicas += r;
+        }
+    }
+    let unavailable_replicas = (desired - available_replicas).max(0);
+    let is_available = available_replicas >= desired;
+    let obs_gen = observed_generation(&dep);
+    if let Some(root) = dep.as_object_mut() {
+        root.insert(
+            "status".to_string(),
+            json!({
+                "observedGeneration": obs_gen,
+                "replicas": total_replicas,
+                "updatedReplicas": updated_replicas,
+                "readyReplicas": ready_replicas,
+                "availableReplicas": available_replicas,
+                "unavailableReplicas": unavailable_replicas,
+                "conditions": [
+                    {
+                        "type": "Available",
+                        "status": if is_available { "True" } else { "False" },
+                        "reason": if is_available { "MinimumReplicasAvailable" } else { "MinimumReplicasUnavailable" },
+                        "lastUpdateTime": ts,
+                        "lastTransitionTime": ts
+                    },
+                    {
+                        "type": "Progressing",
+                        "status": "True",
+                        "reason": "NewReplicaSetAvailable",
+                        "lastUpdateTime": ts,
+                        "lastTransitionTime": ts
+                    }
+                ]
+            }),
+        );
+    }
+    put_json(store, &key, &mut dep);
+}
+
+// ---------------------------------------------------------------------------
+// StatefulSet (Ordered Ordinals, ControllerRevision, volumeClaimTemplates)
+// ---------------------------------------------------------------------------
+
+fn parse_statefulset_ordinal(sts_name: &str, pod_name: &str) -> Option<usize> {
+    let prefix = format!("{sts_name}-");
+    let rest = pod_name.strip_prefix(&prefix)?;
+    rest.parse::<usize>().ok()
+}
+
+fn reconcile_statefulset(
+    store: &Store,
+    registry: &EndpointRegistry,
+    ns: &str,
+    name: &str,
+    ts: &str,
+) {
+    let key = store_key("apps/v1", "statefulsets", Some(ns), name);
+    let Some(mut sts) = get_json(store, &key) else {
+        return;
+    };
+    if has_deletion_timestamp(&sts) {
+        return;
+    }
+    let Some(template) = sts.get("spec").and_then(|s| s.get("template")).cloned() else {
+        return;
+    };
+    let Some(sts_uid) = extract_uid(&sts) else {
+        return;
+    };
+    let Some(owner_ref) = build_owner_ref("apps/v1", "StatefulSet", &sts) else {
+        return;
+    };
+
+    let desired = sts
+        .get("spec")
+        .and_then(|s| s.get("replicas"))
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(0) as usize;
+    let service_name = sts
+        .get("spec")
+        .and_then(|s| s.get("serviceName"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let rev_hash = deterministic_hash(&template);
+    let rev_name = format!("{name}-{rev_hash}");
+    let rev_prefix = store_prefix("apps/v1", "controllerrevisions", Some(ns));
+    let owned_revs: Vec<Value> = list_json(store, &rev_prefix)
+        .into_iter()
+        .filter(|(_, r)| is_owned_by(r, &sts_uid))
+        .map(|(_, r)| r)
+        .collect();
+    let max_rev_num = owned_revs
+        .iter()
+        .filter_map(|r| r.get("revision").and_then(Value::as_i64))
+        .max()
+        .unwrap_or(0);
+    let rev_key = store_key("apps/v1", "controllerrevisions", Some(ns), &rev_name);
+    if store.get(rev_key.as_bytes()).is_none() {
+        let mut cr = json!({
+            "apiVersion": "apps/v1",
+            "kind": "ControllerRevision",
+            "metadata": {
+                "name": rev_name,
+                "namespace": ns,
+                "uid": next_ctrl_uid("cr"),
+                "creationTimestamp": ts,
+                "labels": {
+                    "controller.kubernetes.io/hash": rev_hash
+                },
+                "ownerReferences": [owner_ref.clone()]
+            },
+            "data": {
+                "spec": {
+                    "template": template
+                }
+            },
+            "revision": max_rev_num + 1
+        });
+        put_json(store, &rev_key, &mut cr);
+    }
+
+    let vcts = sts
+        .get("spec")
+        .and_then(|s| s.get("volumeClaimTemplates"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    for ord in 0..desired {
+        for vct in &vcts {
+            let Some(claim_base) = vct
+                .get("metadata")
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let pvc_name = format!("{claim_base}-{name}-{ord}");
+            let pvc_key = store_key("v1", "persistentvolumeclaims", Some(ns), &pvc_name);
+            if store.get(pvc_key.as_bytes()).is_none() {
+                let mut pvc = json!({
+                    "apiVersion": "v1",
+                    "kind": "PersistentVolumeClaim",
+                    "metadata": {
+                        "name": pvc_name,
+                        "namespace": ns,
+                        "uid": next_ctrl_uid("pvc"),
+                        "creationTimestamp": ts,
+                        "labels": vct.get("metadata").and_then(|m| m.get("labels")).cloned().unwrap_or_else(|| json!({})),
+                        "ownerReferences": [owner_ref.clone()]
+                    },
+                    "spec": vct.get("spec").cloned().unwrap_or_else(|| json!({})),
+                    "status": {
+                        "phase": "Bound"
+                    }
+                });
+                put_json(store, &pvc_key, &mut pvc);
+            }
+        }
+
+        let pod_name = format!("{name}-{ord}");
+        let pod_key = store_key("v1", "pods", Some(ns), &pod_name);
+        let needs_create_or_update = match get_json(store, &pod_key) {
+            None => true,
+            Some(existing) => {
+                let existing_rev = existing
+                    .get("metadata")
+                    .and_then(|m| m.get("labels"))
+                    .and_then(|l| l.get("controller-revision-hash"))
+                    .and_then(Value::as_str);
+                existing_rev != Some(rev_name.as_str())
+            }
+        };
+        if needs_create_or_update {
+            let mut extra_labels = BTreeMap::new();
+            extra_labels.insert(
+                "statefulset.kubernetes.io/pod-name".to_string(),
+                pod_name.clone(),
+            );
+            extra_labels.insert("controller-revision-hash".to_string(), rev_name.clone());
+            let mut pod = build_pod_from_template(
+                ns,
+                &pod_name,
+                &template,
+                &extra_labels,
+                owner_ref.clone(),
+                None,
+                Some(&pod_name),
+                Some(&service_name),
+                ts,
+            );
+            put_json(store, &pod_key, &mut pod);
+            on_pod_changed(store, registry, ns, &pod, ts);
+        }
+    }
+
+    let pod_prefix = store_prefix("v1", "pods", Some(ns));
+    let mut excess: Vec<(usize, String, String)> = Vec::new();
+    let mut active_pods: Vec<Value> = Vec::new();
+    for (pkey, pod) in list_json(store, &pod_prefix) {
+        if !is_owned_by(&pod, &sts_uid) || has_deletion_timestamp(&pod) {
+            continue;
+        }
+        let pname = pod
+            .get("metadata")
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if let Some(ord) = parse_statefulset_ordinal(name, &pname)
+            && ord >= desired
+        {
+            excess.push((ord, pname, pkey));
+        } else {
+            active_pods.push(pod);
+        }
+    }
+    excess.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, pname, pkey) in excess {
+        let _ = store.delete(pkey.as_bytes());
+        on_pod_deleted(store, registry, ns, &pname, ts);
+    }
+
+    let total = active_pods.len() as i64;
+    let ready = active_pods.iter().filter(|p| pod_is_ready(p)).count() as i64;
+    let updated = active_pods
+        .iter()
+        .filter(|p| {
+            p.get("metadata")
+                .and_then(|m| m.get("labels"))
+                .and_then(|l| l.get("controller-revision-hash"))
+                .and_then(Value::as_str)
+                == Some(rev_name.as_str())
+        })
+        .count() as i64;
+    let obs_gen = observed_generation(&sts);
+    if let Some(root) = sts.as_object_mut() {
+        root.insert(
+            "status".to_string(),
+            json!({
+                "observedGeneration": obs_gen,
+                "replicas": total,
+                "readyReplicas": ready,
+                "currentReplicas": updated,
+                "updatedReplicas": updated,
+                "availableReplicas": ready,
+                "currentRevision": rev_name,
+                "updateRevision": rev_name
+            }),
+        );
+    }
+    put_json(store, &key, &mut sts);
+}
+
+// ---------------------------------------------------------------------------
+// DaemonSet (One Owned Pod per Matching Node)
+// ---------------------------------------------------------------------------
+
+fn node_matches_selector(node: &Value, selector: Option<&Map<String, Value>>) -> bool {
+    let Some(sel) = selector else {
+        return true;
+    };
+    if sel.is_empty() {
+        return true;
+    }
+    let labels = node
+        .get("metadata")
+        .and_then(|m| m.get("labels"))
+        .and_then(Value::as_object);
+    for (k, v) in sel {
+        let matched = labels.and_then(|l| l.get(k)).is_some_and(|lv| lv == v);
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+fn reconcile_daemonset(store: &Store, registry: &EndpointRegistry, ns: &str, name: &str, ts: &str) {
+    let key = store_key("apps/v1", "daemonsets", Some(ns), name);
+    let Some(mut ds) = get_json(store, &key) else {
+        return;
+    };
+    if has_deletion_timestamp(&ds) {
+        return;
+    }
+    let Some(template) = ds.get("spec").and_then(|s| s.get("template")).cloned() else {
+        return;
+    };
+    let Some(ds_uid) = extract_uid(&ds) else {
+        return;
+    };
+    let Some(owner_ref) = build_owner_ref("apps/v1", "DaemonSet", &ds) else {
+        return;
+    };
+
+    let node_selector = template
+        .get("spec")
+        .and_then(|s| s.get("nodeSelector"))
+        .and_then(Value::as_object);
+
+    let target_nodes: BTreeSet<String> = list_json(store, "k8s/v1/nodes/")
+        .into_iter()
+        .filter(|(_, n)| !has_deletion_timestamp(n) && node_matches_selector(n, node_selector))
+        .filter_map(|(_, n)| {
+            n.get("metadata")
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+
+    let pod_prefix = store_prefix("v1", "pods", Some(ns));
+    let mut existing_by_node: BTreeMap<String, (String, String, Value)> = BTreeMap::new();
+    for (pkey, pod) in list_json(store, &pod_prefix) {
+        if !is_owned_by(&pod, &ds_uid) || has_deletion_timestamp(&pod) {
+            continue;
+        }
+        let pname = pod
+            .get("metadata")
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let node_name = pod
+            .get("spec")
+            .and_then(|s| s.get("nodeName"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !target_nodes.contains(&node_name) || existing_by_node.contains_key(&node_name) {
+            let _ = store.delete(pkey.as_bytes());
+            on_pod_deleted(store, registry, ns, &pname, ts);
+        } else {
+            existing_by_node.insert(node_name, (pname, pkey, pod));
+        }
+    }
+
+    let extra = BTreeMap::new();
+    for node_name in &target_nodes {
+        if !existing_by_node.contains_key(node_name) {
+            let suffix = short_suffix(&format!("{ds_uid}:{node_name}"), 0);
+            let pod_name = format!("{name}-{suffix}");
+            let pod_key = store_key("v1", "pods", Some(ns), &pod_name);
+            let mut pod = build_pod_from_template(
+                ns,
+                &pod_name,
+                &template,
+                &extra,
+                owner_ref.clone(),
+                Some(node_name),
+                None,
+                None,
+                ts,
+            );
+            put_json(store, &pod_key, &mut pod);
+            on_pod_changed(store, registry, ns, &pod, ts);
+            existing_by_node.insert(node_name.clone(), (pod_name, pod_key, pod));
+        }
+    }
+
+    let desired = target_nodes.len() as i64;
+    let current = existing_by_node.len() as i64;
+    let ready = existing_by_node
+        .values()
+        .filter(|(_, _, p)| pod_is_ready(p))
+        .count() as i64;
+    let obs_gen = observed_generation(&ds);
+    if let Some(root) = ds.as_object_mut() {
+        root.insert(
+            "status".to_string(),
+            json!({
+                "desiredNumberScheduled": desired,
+                "currentNumberScheduled": current,
+                "numberMisscheduled": 0,
+                "numberReady": ready,
+                "updatedNumberScheduled": current,
+                "numberAvailable": ready,
+                "observedGeneration": obs_gen
+            }),
+        );
+    }
+    put_json(store, &key, &mut ds);
+}
+
+// ---------------------------------------------------------------------------
+// Job & CronJob
+// ---------------------------------------------------------------------------
+
+fn parse_rfc3339_epoch_secs(ts: &str) -> Option<i64> {
+    let s = ts.strip_suffix('Z')?;
+    let (date, time) = s.split_once('T')?;
+    let mut dp = date.split('-');
+    let year: i64 = dp.next()?.parse().ok()?;
+    let month: i64 = dp.next()?.parse().ok()?;
+    let day: i64 = dp.next()?.parse().ok()?;
+    let mut tp = time.split(':');
+    let hour: i64 = tp.next()?.parse().ok()?;
+    let min: i64 = tp.next()?.parse().ok()?;
+    let sec_str = tp.next()?.split('.').next()?;
+    let sec: i64 = sec_str.parse().ok()?;
+
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hour * 3600 + min * 60 + sec)
+}
+
+fn job_is_finished(job: &Value) -> bool {
+    job.get("status")
+        .and_then(|s| s.get("conditions"))
+        .and_then(Value::as_array)
+        .is_some_and(|conds| {
+            conds.iter().any(|c| {
+                matches!(
+                    c.get("type").and_then(Value::as_str),
+                    Some("Complete" | "Failed")
+                ) && c.get("status").and_then(Value::as_str) == Some("True")
+            })
+        })
+}
+
+fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &str, ts: &str) {
+    let key = store_key("batch/v1", "jobs", Some(ns), name);
+    let Some(mut job) = get_json(store, &key) else {
+        return;
+    };
+    if has_deletion_timestamp(&job) {
+        return;
+    }
+    let Some(template) = job.get("spec").and_then(|s| s.get("template")).cloned() else {
+        return;
+    };
+    let Some(job_uid) = extract_uid(&job) else {
+        return;
+    };
+    let Some(owner_ref) = build_owner_ref("batch/v1", "Job", &job) else {
+        return;
+    };
+
+    let completions = job
+        .get("spec")
+        .and_then(|s| s.get("completions"))
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(0);
+    let parallelism = job
+        .get("spec")
+        .and_then(|s| s.get("parallelism"))
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(0);
+    let backoff_limit = job
+        .get("spec")
+        .and_then(|s| s.get("backoffLimit"))
+        .and_then(Value::as_i64)
+        .unwrap_or(6)
+        .max(0);
+    let active_deadline = job
+        .get("spec")
+        .and_then(|s| s.get("activeDeadlineSeconds"))
+        .and_then(Value::as_i64);
+
+    let start_time = job
+        .get("status")
+        .and_then(|s| s.get("startTime"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| ts.to_string());
+
+    let pod_prefix = store_prefix("v1", "pods", Some(ns));
+    let owned_pods: Vec<(String, Value)> = list_json(store, &pod_prefix)
+        .into_iter()
+        .filter(|(_, p)| is_owned_by(p, &job_uid) && !has_deletion_timestamp(p))
+        .collect();
+
+    let mut active_pods: Vec<(String, String)> = Vec::new();
+    let mut succeeded = 0i64;
+    let mut failed = 0i64;
+    let mut existing_names: BTreeSet<String> = BTreeSet::new();
+
+    for (pkey, pod) in &owned_pods {
+        let pname = pod
+            .get("metadata")
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        existing_names.insert(pname.clone());
+        match pod
+            .get("status")
+            .and_then(|s| s.get("phase"))
+            .and_then(Value::as_str)
+        {
+            Some("Succeeded") => succeeded += 1,
+            Some("Failed") => failed += 1,
+            _ => active_pods.push((pname, pkey.clone())),
+        }
+    }
+
+    let deadline_exceeded = active_deadline.is_some_and(|dl| {
+        if dl <= 0 {
+            return true;
+        }
+        match (
+            parse_rfc3339_epoch_secs(&start_time),
+            parse_rfc3339_epoch_secs(ts),
+        ) {
+            (Some(s), Some(now)) => (now - s) >= dl,
+            _ => false,
+        }
+    });
+
+    let mut conditions: Vec<Value> = Vec::new();
+    let mut completion_time = job
+        .get("status")
+        .and_then(|s| s.get("completionTime"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    if succeeded >= completions {
+        if completion_time.is_none() {
+            completion_time = Some(ts.to_string());
+        }
+        conditions.push(json!({
+            "type": "Complete",
+            "status": "True",
+            "reason": "CompletionsReached",
+            "lastProbeTime": ts,
+            "lastTransitionTime": ts
+        }));
+    } else if deadline_exceeded {
+        for (pname, pkey) in active_pods.drain(..) {
+            let _ = store.delete(pkey.as_bytes());
+            on_pod_deleted(store, registry, ns, &pname, ts);
+        }
+        conditions.push(json!({
+            "type": "Failed",
+            "status": "True",
+            "reason": "DeadlineExceeded",
+            "message": "Job was active longer than specified deadline",
+            "lastProbeTime": ts,
+            "lastTransitionTime": ts
+        }));
+    } else if failed > backoff_limit {
+        for (pname, pkey) in active_pods.drain(..) {
+            let _ = store.delete(pkey.as_bytes());
+            on_pod_deleted(store, registry, ns, &pname, ts);
+        }
+        conditions.push(json!({
+            "type": "Failed",
+            "status": "True",
+            "reason": "BackoffLimitExceeded",
+            "message": "Job has reached the specified backoff limit",
+            "lastProbeTime": ts,
+            "lastTransitionTime": ts
+        }));
+    } else {
+        let remaining = (completions - succeeded).max(0);
+        let target_active = parallelism.min(remaining) as usize;
+        if active_pods.len() < target_active {
+            let to_spawn = target_active - active_pods.len();
+            let mut idx = owned_pods.len();
+            let mut spawned = 0usize;
+            let mut extra = BTreeMap::new();
+            extra.insert("job-name".to_string(), name.to_string());
+            while spawned < to_spawn {
+                let cand = format!("{name}-{}", short_suffix(&job_uid, idx));
+                idx += 1;
+                if existing_names.contains(&cand) {
+                    continue;
+                }
+                let pod_key = store_key("v1", "pods", Some(ns), &cand);
+                if store.get(pod_key.as_bytes()).is_some() {
+                    continue;
+                }
+                let mut pod = build_pod_from_template(
+                    ns,
+                    &cand,
+                    &template,
+                    &extra,
+                    owner_ref.clone(),
+                    None,
+                    None,
+                    None,
+                    ts,
+                );
+                put_json(store, &pod_key, &mut pod);
+                on_pod_changed(store, registry, ns, &pod, ts);
+                existing_names.insert(cand.clone());
+                active_pods.push((cand, pod_key));
+                spawned += 1;
+            }
+        }
+    }
+
+    let mut status_obj = Map::new();
+    status_obj.insert("startTime".to_string(), Value::String(start_time));
+    if let Some(ct) = completion_time {
+        status_obj.insert("completionTime".to_string(), Value::String(ct));
+    }
+    status_obj.insert("active".to_string(), json!(active_pods.len() as i64));
+    status_obj.insert("succeeded".to_string(), json!(succeeded));
+    status_obj.insert("failed".to_string(), json!(failed));
+    status_obj.insert("conditions".to_string(), Value::Array(conditions));
+    status_obj.insert(
+        "observedGeneration".to_string(),
+        json!(observed_generation(&job)),
+    );
+
+    if let Some(root) = job.as_object_mut() {
+        root.insert("status".to_string(), Value::Object(status_obj));
+    }
+    put_json(store, &key, &mut job);
+}
+
+/// Validates standard 5-field cron schedules and Kubernetes cron macros.
+pub(crate) fn is_valid_cron_schedule(schedule: &str) -> bool {
+    let trimmed = schedule.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(
+        trimmed,
+        "@yearly" | "@annually" | "@monthly" | "@weekly" | "@daily" | "@midnight" | "@hourly"
+    ) {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("@every ") {
+        return !rest.trim().is_empty();
+    }
+    let fields: Vec<&str> = trimmed.split_whitespace().collect();
+    if fields.len() != 5 {
+        return false;
+    }
+    fields.iter().all(|f| {
+        !f.is_empty()
+            && f.bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'*' | b'/' | b',' | b'-'))
+    })
+}
+
+fn reconcile_cronjob(store: &Store, registry: &EndpointRegistry, ns: &str, name: &str, ts: &str) {
+    let key = store_key("batch/v1", "cronjobs", Some(ns), name);
+    let Some(mut cj) = get_json(store, &key) else {
+        return;
+    };
+    if has_deletion_timestamp(&cj) {
+        return;
+    }
+    let Some(job_template) = cj.get("spec").and_then(|s| s.get("jobTemplate")).cloned() else {
+        return;
+    };
+    let Some(cj_uid) = extract_uid(&cj) else {
+        return;
+    };
+    let Some(owner_ref) = build_owner_ref("batch/v1", "CronJob", &cj) else {
+        return;
+    };
+
+    let schedule = cj
+        .get("spec")
+        .and_then(|s| s.get("schedule"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let suspend = cj
+        .get("spec")
+        .and_then(|s| s.get("suspend"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let concurrency_policy = cj
+        .get("spec")
+        .and_then(|s| s.get("concurrencyPolicy"))
+        .and_then(Value::as_str)
+        .unwrap_or("Allow");
+
+    let job_prefix = store_prefix("batch/v1", "jobs", Some(ns));
+    let owned_jobs: Vec<(String, Value)> = list_json(store, &job_prefix)
+        .into_iter()
+        .filter(|(_, j)| is_owned_by(j, &cj_uid) && !has_deletion_timestamp(j))
+        .collect();
+
+    let mut active_jobs: Vec<(String, Value)> = owned_jobs
+        .iter()
+        .filter(|(_, j)| !job_is_finished(j))
+        .cloned()
+        .collect();
+
+    let mut last_schedule = cj
+        .get("status")
+        .and_then(|s| s.get("lastScheduleTime"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    if !suspend && is_valid_cron_schedule(schedule) {
+        let should_spawn = match concurrency_policy {
+            "Forbid" => active_jobs.is_empty(),
+            "Replace" => {
+                for (jkey, _) in active_jobs.drain(..) {
+                    let _ = store.delete(jkey.as_bytes());
+                }
+                true
+            }
+            _ => true,
+        };
+
+        if should_spawn {
+            let seq = owned_jobs.len() + 1;
+            let epoch_min = parse_rfc3339_epoch_secs(ts).unwrap_or(0) / 60;
+            let job_name = format!("{name}-{epoch_min}-{seq}");
+            let job_key = store_key("batch/v1", "jobs", Some(ns), &job_name);
+            let mut job = json!({
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {
+                    "name": job_name,
+                    "namespace": ns,
+                    "uid": next_ctrl_uid("job"),
+                    "generation": 1,
+                    "creationTimestamp": ts,
+                    "labels": job_template
+                        .get("metadata")
+                        .and_then(|m| m.get("labels"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
+                    "ownerReferences": [owner_ref]
+                },
+                "spec": job_template.get("spec").cloned().unwrap_or_else(|| json!({}))
+            });
+            put_json(store, &job_key, &mut job);
+            reconcile_job(store, registry, ns, &job_name, ts);
+            if let Some(updated_job) = get_json(store, &job_key)
+                && !job_is_finished(&updated_job)
+            {
+                active_jobs.push((job_key, updated_job));
+            }
+            last_schedule = Some(ts.to_string());
+        }
+    }
+
+    let active_refs: Vec<Value> = active_jobs
+        .iter()
+        .filter_map(|(_, j)| {
+            let jname = j.get("metadata")?.get("name")?.as_str()?;
+            let juid = extract_uid(j)?;
+            Some(json!({
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "name": jname,
+                "namespace": ns,
+                "uid": juid
+            }))
+        })
+        .collect();
+
+    let mut status_obj = Map::new();
+    status_obj.insert("active".to_string(), Value::Array(active_refs));
+    if let Some(ls) = last_schedule {
+        status_obj.insert("lastScheduleTime".to_string(), Value::String(ls));
+    }
+    if let Some(root) = cj.as_object_mut() {
+        root.insert("status".to_string(), Value::Object(status_obj));
+    }
+    put_json(store, &key, &mut cj);
+}
+
+fn reconcile_cronjob_active_list(store: &Store, ns: &str, name: &str) {
+    let key = store_key("batch/v1", "cronjobs", Some(ns), name);
+    let Some(mut cj) = get_json(store, &key) else {
+        return;
+    };
+    let Some(cj_uid) = extract_uid(&cj) else {
+        return;
+    };
+    let job_prefix = store_prefix("batch/v1", "jobs", Some(ns));
+    let active_refs: Vec<Value> = list_json(store, &job_prefix)
+        .into_iter()
+        .filter(|(_, j)| {
+            is_owned_by(j, &cj_uid) && !has_deletion_timestamp(j) && !job_is_finished(j)
+        })
+        .filter_map(|(_, j)| {
+            let jname = j.get("metadata")?.get("name")?.as_str()?;
+            let juid = extract_uid(&j)?;
+            Some(json!({
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "name": jname,
+                "namespace": ns,
+                "uid": juid
+            }))
+        })
+        .collect();
+    if let Some(root) = cj.as_object_mut() {
+        let st = root
+            .entry("status".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(st_obj) = st.as_object_mut() {
+            st_obj.insert("active".to_string(), Value::Array(active_refs));
+        }
+    }
+    put_json(store, &key, &mut cj);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deterministic_hash_is_order_independent_for_objects() {
+        let a = json!({ "b": 2, "a": 1, "nested": { "y": "hello", "x": true } });
+        let b = json!({ "nested": { "x": true, "y": "hello" }, "a": 1, "b": 2 });
+        assert_eq!(deterministic_hash(&a), deterministic_hash(&b));
+        let c = json!({ "a": 1, "b": 3 });
+        assert_ne!(deterministic_hash(&a), deterministic_hash(&c));
+    }
+
+    #[test]
+    fn cron_schedule_validation() {
+        assert!(is_valid_cron_schedule("*/5 * * * *"));
+        assert!(is_valid_cron_schedule("0 12 * * 1-5"));
+        assert!(is_valid_cron_schedule("@hourly"));
+        assert!(is_valid_cron_schedule("@every 5m"));
+        assert!(!is_valid_cron_schedule(""));
+        assert!(!is_valid_cron_schedule("* * *"));
+        assert!(!is_valid_cron_schedule("bad cron expr here now"));
+    }
+
+    #[test]
+    fn scale_object_formats_selector_and_validates_replicas() {
+        let dep = json!({
+            "metadata": { "name": "web", "namespace": "default", "uid": "u1", "resourceVersion": "7" },
+            "spec": { "replicas": 3, "selector": { "matchLabels": { "tier": "fe", "app": "web" } } },
+            "status": { "replicas": 3 }
+        });
+        let sc = build_scale_object(&dep, "deployments");
+        assert_eq!(sc["apiVersion"], "autoscaling/v1");
+        assert_eq!(sc["kind"], "Scale");
+        assert_eq!(sc["spec"]["replicas"], 3);
+        assert_eq!(sc["status"]["replicas"], 3);
+        assert_eq!(sc["status"]["selector"], "app=web,tier=fe");
+
+        assert_eq!(
+            extract_scale_replicas(&json!({ "spec": { "replicas": 5 } })).unwrap(),
+            5
+        );
+        assert!(extract_scale_replicas(&json!({ "spec": { "replicas": -1 } })).is_err());
+    }
+}
