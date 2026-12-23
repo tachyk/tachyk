@@ -1,4 +1,8 @@
+use crate::env::{PodDownwardContext, resolve_field_ref, resolve_resource_field_ref};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_GEN: AtomicU64 = AtomicU64::new(1);
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -20,6 +24,8 @@ pub enum VolumeError {
     MissingKey { volume: String, key: String },
     #[error("CSI volume '{0}' must be mounted through VolumeManager")]
     CsiRequiresManager(String),
+    #[error("downward API error in volume '{volume}': {reason}")]
+    DownwardApi { volume: String, reason: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -44,6 +50,60 @@ pub struct KeyToPath {
     pub key: String,
     pub path: String,
     pub mode: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceFieldRef {
+    pub container_name: Option<String>,
+    pub resource: String,
+    pub divisor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownwardApiVolumeFile {
+    pub path: String,
+    pub field_ref: Option<String>,
+    pub resource_field_ref: Option<ResourceFieldRef>,
+    pub mode: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownwardApiVolumeSource {
+    pub items: Vec<DownwardApiVolumeFile>,
+    pub default_mode: u32,
+    pub context: PodDownwardContext,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VolumeProjection {
+    ConfigMap {
+        name: String,
+        items: Vec<KeyToPath>,
+        optional: bool,
+        data: BTreeMap<String, String>,
+    },
+    Secret {
+        name: String,
+        items: Vec<KeyToPath>,
+        optional: bool,
+        data: BTreeMap<String, Vec<u8>>,
+    },
+    DownwardApi {
+        items: Vec<DownwardApiVolumeFile>,
+        context: PodDownwardContext,
+    },
+    ServiceAccountToken {
+        audience: Option<String>,
+        expiration_seconds: Option<u64>,
+        path: String,
+        token: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectedVolumeSource {
+    pub sources: Vec<VolumeProjection>,
+    pub default_mode: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +134,8 @@ pub enum VolumeSource {
         claim_name: String,
         read_only: bool,
     },
+    DownwardApi(DownwardApiVolumeSource),
+    Projected(ProjectedVolumeSource),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +249,46 @@ impl VolumeMounter {
             }
             VolumeSource::PersistentVolumeClaim { claim_name, .. } => {
                 return Err(VolumeError::CsiRequiresManager(claim_name.clone()));
+            }
+            VolumeSource::DownwardApi(src) => {
+                let dir = pod_root.join("downward-api").join(&spec.name);
+                fs::create_dir_all(&dir)?;
+                set_dir_mode(&dir, 0o755)?;
+                let default_mode = normalize_configmap_mode(src.default_mode);
+                let mut files: BTreeMap<String, (Vec<u8>, u32)> = BTreeMap::new();
+                collect_downward_api_files(
+                    &spec.name,
+                    &src.items,
+                    &src.context,
+                    default_mode,
+                    &mut files,
+                )?;
+                write_atomic_projected_tree(&dir, &files)?;
+                (dir, false, None, true)
+            }
+            VolumeSource::Projected(proj) => {
+                let dir = pod_root.join("projected").join(&spec.name);
+                fs::create_dir_all(&dir)?;
+                set_dir_mode(&dir, 0o755)?;
+                let default_mode = normalize_configmap_mode(proj.default_mode);
+                let mut files: BTreeMap<String, (Vec<u8>, u32)> = BTreeMap::new();
+                collect_projected_files(&spec.name, &proj.sources, default_mode, &mut files)?;
+                let has_sensitive = proj.sources.iter().any(|s| {
+                    matches!(
+                        s,
+                        VolumeProjection::Secret { .. }
+                            | VolumeProjection::ServiceAccountToken { .. }
+                    )
+                });
+                let tmpfs = if has_sensitive {
+                    let mounted = try_mount_tmpfs(&dir, Some(16 * 1024 * 1024));
+                    set_dir_mode(&dir, 0o755)?;
+                    mounted
+                } else {
+                    false
+                };
+                write_atomic_projected_tree(&dir, &files)?;
+                (dir, tmpfs, None, true)
             }
         };
 
@@ -449,6 +551,218 @@ fn project_secret(
             }
         }
     }
+    Ok(())
+}
+
+fn collect_downward_api_files(
+    volume_name: &str,
+    items: &[DownwardApiVolumeFile],
+    ctx: &PodDownwardContext,
+    default_mode: u32,
+    out: &mut BTreeMap<String, (Vec<u8>, u32)>,
+) -> Result<(), VolumeError> {
+    for item in items {
+        validate_relative_subpath(&item.path)?;
+        let content = if let Some(field_path) = &item.field_ref {
+            resolve_field_ref(field_path, ctx).map_err(|e| VolumeError::DownwardApi {
+                volume: volume_name.to_string(),
+                reason: e.to_string(),
+            })?
+        } else if let Some(rref) = &item.resource_field_ref {
+            resolve_resource_field_ref(
+                rref.container_name.as_deref(),
+                &rref.resource,
+                rref.divisor.as_deref(),
+                ctx,
+            )
+            .map_err(|e| VolumeError::DownwardApi {
+                volume: volume_name.to_string(),
+                reason: e.to_string(),
+            })?
+        } else {
+            return Err(VolumeError::DownwardApi {
+                volume: volume_name.to_string(),
+                reason: format!(
+                    "item '{}' has neither fieldRef nor resourceFieldRef",
+                    item.path
+                ),
+            });
+        };
+        let mode = item
+            .mode
+            .map(normalize_configmap_mode)
+            .unwrap_or(default_mode);
+        out.insert(item.path.clone(), (content.into_bytes(), mode));
+    }
+    Ok(())
+}
+
+fn collect_projected_files(
+    volume_name: &str,
+    sources: &[VolumeProjection],
+    default_mode: u32,
+    out: &mut BTreeMap<String, (Vec<u8>, u32)>,
+) -> Result<(), VolumeError> {
+    for source in sources {
+        match source {
+            VolumeProjection::ConfigMap {
+                items,
+                optional,
+                data,
+                ..
+            } => {
+                if items.is_empty() {
+                    if data.is_empty() && !*optional {
+                        continue;
+                    }
+                    for (k, v) in data {
+                        validate_relative_subpath(k)?;
+                        out.insert(k.clone(), (v.as_bytes().to_vec(), default_mode));
+                    }
+                } else {
+                    for item in items {
+                        validate_relative_subpath(&item.path)?;
+                        match data.get(&item.key) {
+                            Some(v) => {
+                                let mode = item
+                                    .mode
+                                    .map(normalize_configmap_mode)
+                                    .unwrap_or(default_mode);
+                                out.insert(item.path.clone(), (v.as_bytes().to_vec(), mode));
+                            }
+                            None if *optional => {}
+                            None => {
+                                return Err(VolumeError::MissingKey {
+                                    volume: volume_name.to_string(),
+                                    key: item.key.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            VolumeProjection::Secret {
+                items,
+                optional,
+                data,
+                ..
+            } => {
+                if items.is_empty() {
+                    if data.is_empty() && !*optional {
+                        continue;
+                    }
+                    for (k, v) in data {
+                        validate_relative_subpath(k)?;
+                        out.insert(k.clone(), (v.clone(), default_mode));
+                    }
+                } else {
+                    for item in items {
+                        validate_relative_subpath(&item.path)?;
+                        match data.get(&item.key) {
+                            Some(v) => {
+                                let mode = item
+                                    .mode
+                                    .map(normalize_configmap_mode)
+                                    .unwrap_or(default_mode);
+                                out.insert(item.path.clone(), (v.clone(), mode));
+                            }
+                            None if *optional => {}
+                            None => {
+                                return Err(VolumeError::MissingKey {
+                                    volume: volume_name.to_string(),
+                                    key: item.key.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            VolumeProjection::DownwardApi { items, context } => {
+                collect_downward_api_files(volume_name, items, context, default_mode, out)?;
+            }
+            VolumeProjection::ServiceAccountToken { path, token, .. } => {
+                validate_relative_subpath(path)?;
+                out.insert(path.clone(), (token.as_bytes().to_vec(), default_mode));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes projected files into a versioned subdirectory and atomically swaps the "..data" symlink.
+fn write_atomic_projected_tree(
+    dir: &Path,
+    files: &BTreeMap<String, (Vec<u8>, u32)>,
+) -> Result<(), VolumeError> {
+    let gen_id = ATOMIC_GEN.fetch_add(1, Ordering::Relaxed);
+    let data_dir_name = format!("..data_{gen_id}");
+    let data_dir = dir.join(&data_dir_name);
+    fs::create_dir_all(&data_dir)?;
+    set_dir_mode(&data_dir, 0o755)?;
+
+    let mut top_entries: Vec<String> = Vec::new();
+    for (rel_path, (bytes, mode)) in files {
+        write_projected_file(&data_dir.join(rel_path), bytes, *mode)?;
+        if let Some(first) = Path::new(rel_path).components().next()
+            && let Component::Normal(os) = first
+            && let Some(s) = os.to_str()
+            && !top_entries.iter().any(|e| e == s)
+        {
+            top_entries.push(s.to_string());
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let tmp_link = dir.join("..data_tmp");
+        if tmp_link.symlink_metadata().is_ok() {
+            let _ = fs::remove_file(&tmp_link);
+        }
+        symlink(&data_dir_name, &tmp_link)?;
+        fs::rename(&tmp_link, dir.join("..data"))?;
+
+        // Ensure top-level symlinks point through "..data/<entry>" and remove stale symlinks.
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let fname = entry.file_name();
+            let name_str = fname.to_string_lossy();
+            if name_str == "..data" || name_str == data_dir_name {
+                continue;
+            }
+            if name_str.starts_with("..data_") {
+                let _ = fs::remove_dir_all(entry.path());
+                continue;
+            }
+            if !top_entries.iter().any(|e| e == name_str.as_ref()) {
+                let p = entry.path();
+                if p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                    let _ = fs::remove_dir_all(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+        for top in &top_entries {
+            let link_path = dir.join(top);
+            let target = PathBuf::from("..data").join(top);
+            if link_path.symlink_metadata().is_ok() {
+                if fs::read_link(&link_path).ok().as_ref() == Some(&target) {
+                    continue;
+                }
+                let _ = fs::remove_file(&link_path);
+            }
+            symlink(&target, &link_path)?;
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        for (rel_path, (bytes, mode)) in files {
+            write_projected_file(&dir.join(rel_path), bytes, *mode)?;
+        }
+    }
+
     Ok(())
 }
 
@@ -774,5 +1088,212 @@ mod tests {
         let prep_f = mounter.prepare_volume("pod-4", &ok_file, &mount).unwrap();
         assert_eq!(prep_f.host_path, created_file);
         assert!(created_file.is_file());
+    }
+    #[test]
+    fn downward_api_volume_renders_field_and_resource_refs_with_modes() {
+        let tmp = tempdir().unwrap();
+        let mounter = VolumeMounter::new(tmp.path().to_path_buf());
+        let mut labels = BTreeMap::new();
+        labels.insert("app".to_string(), "api".to_string());
+        let mut containers = BTreeMap::new();
+        containers.insert(
+            "main".to_string(),
+            crate::env::ContainerResources {
+                limits_cpu_millis: Some(500),
+                limits_memory_bytes: Some(256 * 1024 * 1024),
+                requests_cpu_millis: Some(100),
+                requests_memory_bytes: Some(64 * 1024 * 1024),
+            },
+        );
+        let ctx = PodDownwardContext {
+            name: "api-0".to_string(),
+            namespace: "prod".to_string(),
+            uid: "pod-uid-9".to_string(),
+            labels,
+            annotations: BTreeMap::new(),
+            node_name: "node-1".to_string(),
+            service_account_name: "api-sa".to_string(),
+            pod_ip: "10.244.0.9".to_string(),
+            host_ip: "192.168.1.9".to_string(),
+            containers,
+        };
+        let spec = VolumeSpec {
+            name: "podinfo".to_string(),
+            source: VolumeSource::DownwardApi(DownwardApiVolumeSource {
+                default_mode: 0o644,
+                context: ctx,
+                items: vec![
+                    DownwardApiVolumeFile {
+                        path: "labels".to_string(),
+                        field_ref: Some("metadata.labels".to_string()),
+                        resource_field_ref: None,
+                        mode: None,
+                    },
+                    DownwardApiVolumeFile {
+                        path: "pod_name".to_string(),
+                        field_ref: Some("metadata.name".to_string()),
+                        resource_field_ref: None,
+                        mode: Some(0o444),
+                    },
+                    DownwardApiVolumeFile {
+                        path: "cpu_limit_m".to_string(),
+                        field_ref: None,
+                        resource_field_ref: Some(ResourceFieldRef {
+                            container_name: Some("main".to_string()),
+                            resource: "limits.cpu".to_string(),
+                            divisor: Some("1m".to_string()),
+                        }),
+                        mode: None,
+                    },
+                    DownwardApiVolumeFile {
+                        path: "mem_limit_mi".to_string(),
+                        field_ref: None,
+                        resource_field_ref: Some(ResourceFieldRef {
+                            container_name: Some("main".to_string()),
+                            resource: "limits.memory".to_string(),
+                            divisor: Some("1Mi".to_string()),
+                        }),
+                        mode: None,
+                    },
+                ],
+            }),
+        };
+        let mount = VolumeMount {
+            name: "podinfo".to_string(),
+            mount_path: PathBuf::from("/etc/podinfo"),
+            sub_path: None,
+            read_only: true,
+        };
+        let prep = mounter.prepare_volume("pod-dw-1", &spec, &mount).unwrap();
+        assert!(prep.read_only);
+        assert_eq!(
+            fs::read_to_string(prep.host_path.join("labels")).unwrap(),
+            "app=\"api\""
+        );
+        assert_eq!(
+            fs::read_to_string(prep.host_path.join("pod_name")).unwrap(),
+            "api-0"
+        );
+        assert_eq!(
+            fs::read_to_string(prep.host_path.join("cpu_limit_m")).unwrap(),
+            "500"
+        );
+        assert_eq!(
+            fs::read_to_string(prep.host_path.join("mem_limit_mi")).unwrap(),
+            "256"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(prep.host_path.join("pod_name"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o444);
+            assert!(
+                prep.host_path
+                    .join("..data")
+                    .symlink_metadata()
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+    }
+
+    #[test]
+    fn projected_volume_merges_sources_handles_optional_and_swaps_atomically() {
+        let tmp = tempdir().unwrap();
+        let mounter = VolumeMounter::new(tmp.path().to_path_buf());
+        let mut cm_data = BTreeMap::new();
+        cm_data.insert(
+            "config.ini".to_string(),
+            "mode=prod
+"
+            .to_string(),
+        );
+        let mut sec_data = BTreeMap::new();
+        sec_data.insert("api.key".to_string(), b"secret-v1".to_vec());
+        let ctx = PodDownwardContext {
+            name: "proj-pod".to_string(),
+            namespace: "default".to_string(),
+            ..PodDownwardContext::default()
+        };
+        let spec = VolumeSpec {
+            name: "all-in-one".to_string(),
+            source: VolumeSource::Projected(ProjectedVolumeSource {
+                default_mode: 0o640,
+                sources: vec![
+                    VolumeProjection::ConfigMap {
+                        name: "cfg".to_string(),
+                        items: vec![
+                            KeyToPath {
+                                key: "config.ini".to_string(),
+                                path: "config.ini".to_string(),
+                                mode: None,
+                            },
+                            KeyToPath {
+                                key: "missing-optional".to_string(),
+                                path: "opt.txt".to_string(),
+                                mode: None,
+                            },
+                        ],
+                        optional: true,
+                        data: cm_data,
+                    },
+                    VolumeProjection::Secret {
+                        name: "sec".to_string(),
+                        items: vec![KeyToPath {
+                            key: "api.key".to_string(),
+                            path: "creds/api.key".to_string(),
+                            mode: Some(0o400),
+                        }],
+                        optional: false,
+                        data: sec_data,
+                    },
+                    VolumeProjection::DownwardApi {
+                        items: vec![DownwardApiVolumeFile {
+                            path: "meta/pod-name".to_string(),
+                            field_ref: Some("metadata.name".to_string()),
+                            resource_field_ref: None,
+                            mode: None,
+                        }],
+                        context: ctx,
+                    },
+                    VolumeProjection::ServiceAccountToken {
+                        audience: Some("api".to_string()),
+                        expiration_seconds: Some(3600),
+                        path: "token".to_string(),
+                        token: "eyJhbGciOiJSUzI1NiJ9.payload.sig".to_string(),
+                    },
+                ],
+            }),
+        };
+        let mount = VolumeMount {
+            name: "all-in-one".to_string(),
+            mount_path: PathBuf::from("/var/run/projected"),
+            sub_path: None,
+            read_only: true,
+        };
+        let prep = mounter.prepare_volume("pod-proj-1", &spec, &mount).unwrap();
+        assert_eq!(
+            fs::read_to_string(prep.host_path.join("config.ini")).unwrap(),
+            "mode=prod
+"
+        );
+        assert!(!prep.host_path.join("opt.txt").exists());
+        assert_eq!(
+            fs::read(prep.host_path.join("creds/api.key")).unwrap(),
+            b"secret-v1"
+        );
+        assert_eq!(
+            fs::read_to_string(prep.host_path.join("meta/pod-name")).unwrap(),
+            "proj-pod"
+        );
+        assert_eq!(
+            fs::read_to_string(prep.host_path.join("token")).unwrap(),
+            "eyJhbGciOiJSUzI1NiJ9.payload.sig"
+        );
     }
 }
