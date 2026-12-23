@@ -1,8 +1,12 @@
 pub mod csi;
 pub mod oci_image;
+pub mod probes;
 pub mod runtime;
 pub mod volumes;
 
+use crate::probes::{
+    InitContainerSpec, PodProbeConfig, PodReadinessRegistry, ProbeRunner, run_init_containers,
+};
 use crate::runtime::{
     HostResources, RuntimeBackendKind, RuntimeCapabilities, RuntimeMode, detect_host_resources,
     spawn_pod_process, terminate_process_group, unmount_overlay_rootfs,
@@ -70,6 +74,7 @@ pub struct NodeAgent {
     resources: HostResources,
     running: Mutex<HashMap<String, RunningPodEntry>>,
     status_client: Mutex<Option<Client>>,
+    readiness: Arc<PodReadinessRegistry>,
 }
 
 impl NodeAgent {
@@ -89,6 +94,7 @@ impl NodeAgent {
             resources,
             running: Mutex::new(HashMap::new()),
             status_client: Mutex::new(None),
+            readiness: PodReadinessRegistry::new(),
         }))
     }
 
@@ -106,6 +112,10 @@ impl NodeAgent {
 
     pub fn node_name(&self) -> &str {
         &self.cfg.node_name
+    }
+
+    pub fn readiness_registry(&self) -> Arc<PodReadinessRegistry> {
+        Arc::clone(&self.readiness)
     }
 
     fn build_node_object(&self) -> Node {
@@ -396,6 +406,27 @@ impl NodeAgent {
                 }
             }
 
+            // Execute initContainers sequentially if specified in pod env.
+            if let Some(init_json) = pod.runtime_spec.env.get("TACHYK_INIT_CONTAINERS_JSON")
+                && let Ok(init_specs) = serde_json::from_str::<Vec<InitContainerSpec>>(init_json)
+                && !init_specs.is_empty()
+                && run_init_containers(
+                    &init_specs,
+                    pod.runtime_spec.restart_policy,
+                    3,
+                    &mut cancel_rx,
+                )
+                .await
+                .is_err()
+            {
+                pod.phase = PodPhase::Failed;
+                pod.runtime_status.exit_code = Some(-1);
+                pod.runtime_status.finished_at_ms = now_ms();
+                self.report_pod_status(&key, &pod).await;
+                self.readiness.remove(&key).await;
+                return;
+            }
+
             // Spawn isolated process
             let spawned = match spawn_pod_process(
                 &self.backend,
@@ -418,6 +449,29 @@ impl NodeAgent {
             let oci_cleanup = spawned.oci_cleanup;
             let overlay_merged = spawned.overlay_merged;
 
+            // Start configured pod probes and register live readiness state.
+            let probe_cfg: PodProbeConfig = pod
+                .runtime_spec
+                .env
+                .get("TACHYK_PROBES_JSON")
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
+            let has_probes = probe_cfg.startup.is_some()
+                || probe_cfg.liveness.is_some()
+                || probe_cfg.readiness.is_some();
+            let readiness_state = self.readiness.register(&key, &probe_cfg).await;
+            let mut probe_sub = readiness_state.subscribe();
+            let (probe_cancel_tx, probe_cancel_rx) = watch::channel(false);
+            let probe_handle = if has_probes {
+                Some(ProbeRunner::spawn(
+                    probe_cfg,
+                    Arc::clone(&readiness_state),
+                    probe_cancel_rx,
+                ))
+            } else {
+                None
+            };
+
             // Transition -> Running
             pod.phase = PodPhase::Running;
             pod.runtime_status.pid = Some(spawned.pid);
@@ -425,10 +479,16 @@ impl NodeAgent {
             pod.runtime_status.runtime_backend = Some(spawned.backend_name);
             self.report_pod_status(&key, &pod).await;
 
-            // Wait for either process exit or cancellation (delete / eviction / agent shutdown)
+            // Wait for process exit, liveness failure, or cancellation.
+            let mut liveness_killed = false;
             let exit_status = tokio::select! {
                 biased;
                 _ = cancel_rx.changed() => {
+                    let _ = probe_cancel_tx.send(true);
+                    if let Some(h) = probe_handle {
+                        let _ = h.await;
+                    }
+                    self.readiness.remove(&key).await;
                     terminate_process_group(
                         &mut child,
                         pgid,
@@ -440,8 +500,34 @@ impl NodeAgent {
                     }
                     return;
                 }
+                _ = async {
+                    loop {
+                        if !probe_sub.borrow().alive {
+                            break;
+                        }
+                        if probe_sub.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                }, if has_probes => {
+                    liveness_killed = true;
+                    terminate_process_group(
+                        &mut child,
+                        pgid,
+                        self.cfg.grace_period,
+                        oci_cleanup.as_ref(),
+                    ).await;
+                    Err(std::io::Error::other("liveness probe failed"))
+                }
                 res = child.wait() => res,
             };
+
+            let _ = probe_cancel_tx.send(true);
+            if let Some(h) = probe_handle {
+                let _ = h.await;
+            }
+            self.readiness.remove(&key).await;
+            let _ = liveness_killed;
 
             let exit_code = match exit_status {
                 Ok(st) => st.code().unwrap_or(-1),

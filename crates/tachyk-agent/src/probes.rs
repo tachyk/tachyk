@@ -1,0 +1,1011 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tachyk_scheduler::{RestartPolicy, now_ms};
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::process::Command;
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
+
+#[derive(Debug, Error)]
+pub enum InitContainerError {
+    #[error("init container '{name}' failed to spawn: {source}")]
+    SpawnFailed {
+        name: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("init container '{name}' exited with code {exit_code}: {stderr}")]
+    NonZeroExit {
+        name: String,
+        exit_code: i32,
+        stderr: String,
+    },
+    #[error("init container '{name}' timed out after {timeout_ms}ms")]
+    TimedOut { name: String, timeout_ms: u64 },
+    #[error("init container execution cancelled")]
+    Cancelled,
+    #[error("init container '{name}' has empty command")]
+    EmptyCommand { name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitContainerSpec {
+    pub name: String,
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub working_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitContainerResult {
+    pub name: String,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u64,
+    pub attempts: u32,
+}
+
+/// Runs initContainers strictly sequentially to exit code 0 before main containers start.
+pub async fn run_init_containers(
+    specs: &[InitContainerSpec],
+    restart_policy: RestartPolicy,
+    max_retries_on_failure: u32,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<Vec<InitContainerResult>, InitContainerError> {
+    let mut results = Vec::with_capacity(specs.len());
+
+    for spec in specs {
+        if *cancel_rx.borrow() {
+            return Err(InitContainerError::Cancelled);
+        }
+        if spec.command.is_empty() {
+            return Err(InitContainerError::EmptyCommand {
+                name: spec.name.clone(),
+            });
+        }
+
+        let mut attempts = 0u32;
+        loop {
+            attempts = attempts.saturating_add(1);
+            let started = Instant::now();
+
+            let mut cmd = Command::new(&spec.command[0]);
+            if spec.command.len() > 1 {
+                cmd.args(&spec.command[1..]);
+            }
+            cmd.args(&spec.args);
+            cmd.envs(&spec.env);
+            if let Some(dir) = &spec.working_dir {
+                cmd.current_dir(dir);
+            }
+            cmd.stdout(std::process::Stdio::piped());
+            cmd.stderr(std::process::Stdio::piped());
+            cmd.kill_on_drop(true);
+
+            let child = cmd
+                .spawn()
+                .map_err(|source| InitContainerError::SpawnFailed {
+                    name: spec.name.clone(),
+                    source,
+                })?;
+
+            let timeout = spec.timeout_secs.map(Duration::from_secs);
+            let wait_fut = child.wait_with_output();
+
+            let outcome = if let Some(limit) = timeout {
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => {
+                        return Err(InitContainerError::Cancelled);
+                    }
+                    res = tokio::time::timeout(limit, wait_fut) => {
+                        match res {
+                            Ok(inner) => inner.map_err(|source| InitContainerError::SpawnFailed {
+                                name: spec.name.clone(),
+                                source,
+                            })?,
+                            Err(_) => {
+                                return Err(InitContainerError::TimedOut {
+                                    name: spec.name.clone(),
+                                    timeout_ms: limit.as_millis() as u64,
+                                });
+                            }
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => {
+                        return Err(InitContainerError::Cancelled);
+                    }
+                    res = wait_fut => res.map_err(|source| InitContainerError::SpawnFailed {
+                        name: spec.name.clone(),
+                        source,
+                    })?,
+                }
+            };
+
+            let exit_code = outcome.status.code().unwrap_or(-1);
+            let stdout = String::from_utf8_lossy(&outcome.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
+
+            if exit_code == 0 {
+                results.push(InitContainerResult {
+                    name: spec.name.clone(),
+                    exit_code,
+                    stdout,
+                    stderr,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    attempts,
+                });
+                break;
+            }
+
+            let can_retry = match restart_policy {
+                RestartPolicy::Never => false,
+                RestartPolicy::OnFailure | RestartPolicy::Always => {
+                    attempts <= max_retries_on_failure
+                }
+            };
+            if !can_retry {
+                return Err(InitContainerError::NonZeroExit {
+                    name: spec.name.clone(),
+                    exit_code,
+                    stderr,
+                });
+            }
+
+            let backoff_ms = (25u64.saturating_mul(1u64 << attempts.min(5))).min(500);
+            tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => return Err(InitContainerError::Cancelled),
+                () = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+            }
+        }
+    }
+
+    Ok(results)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HttpScheme {
+    #[default]
+    Http,
+    Https,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProbeAction {
+    HttpGet {
+        host: String,
+        port: u16,
+        path: String,
+        #[serde(default)]
+        scheme: HttpScheme,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    },
+    TcpSocket {
+        host: String,
+        port: u16,
+    },
+    Exec {
+        command: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        #[serde(default)]
+        working_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeSpec {
+    pub action: ProbeAction,
+    #[serde(default)]
+    pub initial_delay_seconds: u32,
+    #[serde(default = "default_period_seconds")]
+    pub period_seconds: u32,
+    #[serde(default = "default_timeout_seconds")]
+    pub timeout_seconds: u32,
+    #[serde(default = "default_success_threshold")]
+    pub success_threshold: u32,
+    #[serde(default = "default_failure_threshold")]
+    pub failure_threshold: u32,
+    #[serde(skip)]
+    pub initial_delay_override: Option<Duration>,
+    #[serde(skip)]
+    pub period_override: Option<Duration>,
+    #[serde(skip)]
+    pub timeout_override: Option<Duration>,
+}
+
+fn default_period_seconds() -> u32 {
+    10
+}
+
+fn default_timeout_seconds() -> u32 {
+    1
+}
+
+fn default_success_threshold() -> u32 {
+    1
+}
+
+fn default_failure_threshold() -> u32 {
+    3
+}
+
+impl ProbeSpec {
+    pub fn new(action: ProbeAction) -> Self {
+        Self {
+            action,
+            initial_delay_seconds: 0,
+            period_seconds: default_period_seconds(),
+            timeout_seconds: default_timeout_seconds(),
+            success_threshold: default_success_threshold(),
+            failure_threshold: default_failure_threshold(),
+            initial_delay_override: None,
+            period_override: None,
+            timeout_override: None,
+        }
+    }
+
+    pub fn with_timings(
+        mut self,
+        initial_delay: Duration,
+        period: Duration,
+        timeout: Duration,
+    ) -> Self {
+        self.initial_delay_override = Some(initial_delay);
+        self.period_override = Some(period);
+        self.timeout_override = Some(timeout);
+        self
+    }
+
+    pub fn effective_initial_delay(&self) -> Duration {
+        self.initial_delay_override
+            .unwrap_or_else(|| Duration::from_secs(u64::from(self.initial_delay_seconds)))
+    }
+
+    pub fn effective_period(&self) -> Duration {
+        self.period_override
+            .unwrap_or_else(|| Duration::from_secs(u64::from(self.period_seconds.max(1))))
+    }
+
+    pub fn effective_timeout(&self) -> Duration {
+        self.timeout_override
+            .unwrap_or_else(|| Duration::from_secs(u64::from(self.timeout_seconds.max(1))))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PodProbeConfig {
+    #[serde(default)]
+    pub startup: Option<ProbeSpec>,
+    #[serde(default)]
+    pub liveness: Option<ProbeSpec>,
+    #[serde(default)]
+    pub readiness: Option<ProbeSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeCheckOutcome {
+    pub success: bool,
+    pub detail: String,
+    pub latency_ms: u64,
+}
+
+pub async fn execute_probe(action: &ProbeAction, timeout: Duration) -> ProbeCheckOutcome {
+    let started = Instant::now();
+    let res = match action {
+        ProbeAction::TcpSocket { host, port } => {
+            let addr = format!("{host}:{port}");
+            match tokio::time::timeout(timeout, TcpStream::connect(&addr)).await {
+                Ok(Ok(_stream)) => Ok("tcp connect ok".to_string()),
+                Ok(Err(e)) => Err(format!("tcp connect failed: {e}")),
+                Err(_) => Err("tcp probe timed out".to_string()),
+            }
+        }
+        ProbeAction::HttpGet {
+            host,
+            port,
+            path,
+            scheme,
+            headers,
+        } => match scheme {
+            HttpScheme::Http => http_get_plain(host, *port, path, headers, timeout).await,
+            HttpScheme::Https => http_get_tls(host, *port, path, headers, timeout).await,
+        },
+        ProbeAction::Exec {
+            command,
+            env,
+            working_dir,
+        } => {
+            if command.is_empty() {
+                Err("exec probe has empty command".to_string())
+            } else {
+                let mut cmd = Command::new(&command[0]);
+                if command.len() > 1 {
+                    cmd.args(&command[1..]);
+                }
+                cmd.envs(env);
+                if let Some(dir) = working_dir {
+                    cmd.current_dir(dir);
+                }
+                cmd.stdout(std::process::Stdio::null());
+                cmd.stderr(std::process::Stdio::piped());
+                cmd.kill_on_drop(true);
+                match cmd.spawn() {
+                    Ok(child) => {
+                        match tokio::time::timeout(timeout, child.wait_with_output()).await {
+                            Ok(Ok(out)) if out.status.success() => Ok("exec exit 0".to_string()),
+                            Ok(Ok(out)) => Err(format!(
+                                "exec exit {}: {}",
+                                out.status.code().unwrap_or(-1),
+                                String::from_utf8_lossy(&out.stderr).trim()
+                            )),
+                            Ok(Err(e)) => Err(format!("exec wait failed: {e}")),
+                            Err(_) => Err("exec probe timed out".to_string()),
+                        }
+                    }
+                    Err(e) => Err(format!("exec spawn failed: {e}")),
+                }
+            }
+        }
+    };
+
+    let latency_ms = started.elapsed().as_millis() as u64;
+    match res {
+        Ok(detail) => ProbeCheckOutcome {
+            success: true,
+            detail,
+            latency_ms,
+        },
+        Err(detail) => ProbeCheckOutcome {
+            success: false,
+            detail,
+            latency_ms,
+        },
+    }
+}
+
+async fn http_get_plain(
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let req_path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let mut raw = format!(
+        "GET {req_path} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: tachyk-probe/1.0\r\nConnection: close\r\n"
+    );
+    for (k, v) in headers {
+        raw.push_str(&format!("{k}: {v}\r\n"));
+    }
+    raw.push_str("\r\n");
+
+    let work = async {
+        let mut stream = TcpStream::connect((host, port))
+            .await
+            .map_err(|e| format!("http connect failed: {e}"))?;
+        stream
+            .write_all(raw.as_bytes())
+            .await
+            .map_err(|e| format!("http write failed: {e}"))?;
+        let mut buf = [0u8; 512];
+        let n = stream
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("http read failed: {e}"))?;
+        if n == 0 {
+            return Err("empty HTTP response".to_string());
+        }
+        let head = String::from_utf8_lossy(&buf[..n]);
+        let status_line = head.lines().next().unwrap_or("");
+        let code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| format!("malformed HTTP status line: {status_line}"))?;
+        if (200..400).contains(&code) {
+            Ok(format!("HTTP {code}"))
+        } else {
+            Err(format!("HTTP {code}"))
+        }
+    };
+
+    match tokio::time::timeout(timeout, work).await {
+        Ok(inner) => inner,
+        Err(_) => Err("http probe timed out".to_string()),
+    }
+}
+
+async fn http_get_tls(
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let req_path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let url = format!("https://{host}:{port}{req_path}");
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("https client init failed: {e}"))?;
+    let mut req = client.get(&url);
+    for (k, v) in headers {
+        req = req.header(k, v);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("https request failed: {e}"))?;
+    let code = resp.status().as_u16();
+    if (200..400).contains(&code) {
+        Ok(format!("HTTPS {code}"))
+    } else {
+        Err(format!("HTTPS {code}"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PodProbeSnapshot {
+    pub started: bool,
+    pub ready: bool,
+    pub alive: bool,
+    pub startup_failures: u32,
+    pub liveness_failures: u32,
+    pub readiness_successes: u32,
+    pub readiness_failures: u32,
+    pub last_message: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+/// Live probe state for a single pod, observable by Service endpoint controllers.
+pub struct PodReadinessState {
+    tx: watch::Sender<PodProbeSnapshot>,
+}
+
+impl PodReadinessState {
+    pub fn new(has_startup: bool, has_readiness: bool) -> Arc<Self> {
+        let initial = PodProbeSnapshot {
+            started: !has_startup,
+            ready: !has_startup && !has_readiness,
+            alive: true,
+            startup_failures: 0,
+            liveness_failures: 0,
+            readiness_successes: 0,
+            readiness_failures: 0,
+            last_message: None,
+            updated_at_ms: now_ms(),
+        };
+        let (tx, _rx) = watch::channel(initial);
+        Arc::new(Self { tx })
+    }
+
+    pub fn snapshot(&self) -> PodProbeSnapshot {
+        self.tx.borrow().clone()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        let s = self.tx.borrow();
+        s.started && s.alive && s.ready
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.tx.borrow().alive
+    }
+
+    pub fn is_started(&self) -> bool {
+        self.tx.borrow().started
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<PodProbeSnapshot> {
+        self.tx.subscribe()
+    }
+
+    pub fn update<F>(&self, f: F)
+    where
+        F: FnOnce(&mut PodProbeSnapshot),
+    {
+        self.tx.send_modify(|snap| {
+            f(snap);
+            snap.updated_at_ms = now_ms();
+        });
+    }
+}
+
+/// Node-wide registry mapping pod keys to their live readiness/liveness state.
+#[derive(Default)]
+pub struct PodReadinessRegistry {
+    pods: Mutex<HashMap<String, Arc<PodReadinessState>>>,
+}
+
+impl PodReadinessRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub async fn register(&self, pod_key: &str, cfg: &PodProbeConfig) -> Arc<PodReadinessState> {
+        let state = PodReadinessState::new(cfg.startup.is_some(), cfg.readiness.is_some());
+        let mut guard = self.pods.lock().await;
+        guard.insert(pod_key.to_string(), Arc::clone(&state));
+        state
+    }
+
+    pub async fn get(&self, pod_key: &str) -> Option<Arc<PodReadinessState>> {
+        let guard = self.pods.lock().await;
+        guard.get(pod_key).cloned()
+    }
+
+    pub async fn remove(&self, pod_key: &str) {
+        let mut guard = self.pods.lock().await;
+        guard.remove(pod_key);
+    }
+
+    pub async fn ready_pods(&self) -> Vec<String> {
+        let guard = self.pods.lock().await;
+        guard
+            .iter()
+            .filter_map(|(k, st)| if st.is_ready() { Some(k.clone()) } else { None })
+            .collect()
+    }
+}
+
+pub struct ProbeRunner;
+
+impl ProbeRunner {
+    /// Spawns startup, liveness, and readiness probe loops wired into `state`.
+    pub fn spawn(
+        config: PodProbeConfig,
+        state: Arc<PodReadinessState>,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            // Phase 1: startupProbe gates liveness and readiness.
+            if let Some(startup) = config.startup {
+                let passed = run_startup_probe(&startup, &state, &mut cancel_rx).await;
+                if !passed {
+                    return;
+                }
+                if config.readiness.is_none() {
+                    state.update(|s| s.ready = true);
+                }
+            }
+
+            // Phase 2: run liveness and readiness concurrently until cancelled or liveness fails.
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let mut tasks = Vec::new();
+
+            if let Some(readiness) = config.readiness {
+                let st = Arc::clone(&state);
+                let mut rx = stop_rx.clone();
+                tasks.push(tokio::spawn(async move {
+                    run_readiness_loop(readiness, st, &mut rx).await;
+                }));
+            }
+
+            if let Some(liveness) = config.liveness {
+                let st = Arc::clone(&state);
+                let mut rx = stop_rx.clone();
+                let stop_parent = stop_tx.clone();
+                tasks.push(tokio::spawn(async move {
+                    run_liveness_loop(liveness, st, &mut rx).await;
+                    let _ = stop_parent.send(true);
+                }));
+            }
+
+            let mut stop_wait = stop_rx;
+            tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    let _ = stop_tx.send(true);
+                }
+                _ = stop_wait.changed() => {}
+            }
+
+            for t in tasks {
+                let _ = t.await;
+            }
+        })
+    }
+}
+
+async fn run_startup_probe(
+    spec: &ProbeSpec,
+    state: &Arc<PodReadinessState>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    if !sleep_or_cancel(spec.effective_initial_delay(), cancel_rx).await {
+        return false;
+    }
+    let success_threshold = spec.success_threshold.max(1);
+    let failure_threshold = spec.failure_threshold.max(1);
+    let mut consecutive_ok = 0u32;
+    let mut consecutive_err = 0u32;
+
+    loop {
+        if *cancel_rx.borrow() {
+            return false;
+        }
+        let out = execute_probe(&spec.action, spec.effective_timeout()).await;
+        if out.success {
+            consecutive_ok = consecutive_ok.saturating_add(1);
+            consecutive_err = 0;
+            if consecutive_ok >= success_threshold {
+                state.update(|s| {
+                    s.started = true;
+                    s.startup_failures = 0;
+                    s.last_message = Some(format!("startup ok: {}", out.detail));
+                });
+                return true;
+            }
+        } else {
+            consecutive_ok = 0;
+            consecutive_err = consecutive_err.saturating_add(1);
+            state.update(|s| {
+                s.startup_failures = consecutive_err;
+                s.last_message = Some(format!("startup failed: {}", out.detail));
+                if consecutive_err >= failure_threshold {
+                    s.alive = false;
+                    s.ready = false;
+                }
+            });
+            if consecutive_err >= failure_threshold {
+                return false;
+            }
+        }
+
+        if !sleep_or_cancel(spec.effective_period(), cancel_rx).await {
+            return false;
+        }
+    }
+}
+
+async fn run_readiness_loop(
+    spec: ProbeSpec,
+    state: Arc<PodReadinessState>,
+    stop_rx: &mut watch::Receiver<bool>,
+) {
+    if !sleep_or_cancel(spec.effective_initial_delay(), stop_rx).await {
+        return;
+    }
+    let success_threshold = spec.success_threshold.max(1);
+    let failure_threshold = spec.failure_threshold.max(1);
+    let mut consecutive_ok = 0u32;
+    let mut consecutive_err = 0u32;
+
+    loop {
+        if *stop_rx.borrow() {
+            return;
+        }
+        let out = execute_probe(&spec.action, spec.effective_timeout()).await;
+        if out.success {
+            consecutive_ok = consecutive_ok.saturating_add(1);
+            consecutive_err = 0;
+            state.update(|s| {
+                s.readiness_successes = consecutive_ok;
+                s.readiness_failures = 0;
+                s.last_message = Some(format!("readiness ok: {}", out.detail));
+                if consecutive_ok >= success_threshold {
+                    s.ready = true;
+                }
+            });
+        } else {
+            consecutive_ok = 0;
+            consecutive_err = consecutive_err.saturating_add(1);
+            state.update(|s| {
+                s.readiness_successes = 0;
+                s.readiness_failures = consecutive_err;
+                s.last_message = Some(format!("readiness failed: {}", out.detail));
+                if consecutive_err >= failure_threshold {
+                    s.ready = false;
+                }
+            });
+        }
+
+        if !sleep_or_cancel(spec.effective_period(), stop_rx).await {
+            return;
+        }
+    }
+}
+
+async fn run_liveness_loop(
+    spec: ProbeSpec,
+    state: Arc<PodReadinessState>,
+    stop_rx: &mut watch::Receiver<bool>,
+) {
+    if !sleep_or_cancel(spec.effective_initial_delay(), stop_rx).await {
+        return;
+    }
+    let failure_threshold = spec.failure_threshold.max(1);
+    let mut consecutive_err = 0u32;
+
+    loop {
+        if *stop_rx.borrow() {
+            return;
+        }
+        let out = execute_probe(&spec.action, spec.effective_timeout()).await;
+        if out.success {
+            consecutive_err = 0;
+            state.update(|s| {
+                s.liveness_failures = 0;
+                s.last_message = Some(format!("liveness ok: {}", out.detail));
+            });
+        } else {
+            consecutive_err = consecutive_err.saturating_add(1);
+            state.update(|s| {
+                s.liveness_failures = consecutive_err;
+                s.last_message = Some(format!("liveness failed: {}", out.detail));
+                if consecutive_err >= failure_threshold {
+                    s.alive = false;
+                    s.ready = false;
+                }
+            });
+            if consecutive_err >= failure_threshold {
+                return;
+            }
+        }
+
+        if !sleep_or_cancel(spec.effective_period(), stop_rx).await {
+            return;
+        }
+    }
+}
+
+async fn sleep_or_cancel(dur: Duration, cancel_rx: &mut watch::Receiver<bool>) -> bool {
+    if dur.is_zero() {
+        return !*cancel_rx.borrow();
+    }
+    tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => false,
+        () = tokio::time::sleep(dur) => !*cancel_rx.borrow(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tempfile::tempdir;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn init_containers_run_in_order_and_propagate_failure() {
+        let tmp = tempdir().unwrap();
+        let log_file = tmp.path().join("order.log");
+        let log_str = log_file.display().to_string();
+
+        let specs = vec![
+            InitContainerSpec {
+                name: "step-1".to_string(),
+                command: vec!["/bin/sh".to_string()],
+                args: vec!["-c".to_string(), format!("printf '1\n' >> {log_str}")],
+                env: BTreeMap::new(),
+                working_dir: None,
+                timeout_secs: Some(5),
+            },
+            InitContainerSpec {
+                name: "step-2".to_string(),
+                command: vec!["/bin/sh".to_string()],
+                args: vec!["-c".to_string(), format!("printf '2\n' >> {log_str}")],
+                env: BTreeMap::new(),
+                working_dir: None,
+                timeout_secs: Some(5),
+            },
+        ];
+
+        let (_tx, mut rx) = watch::channel(false);
+        let results = run_init_containers(&specs, RestartPolicy::Never, 0, &mut rx)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(std::fs::read_to_string(&log_file).unwrap(), "1\n2\n");
+
+        // Failure in step-1 must block step-2 from running.
+        let fail_log = tmp.path().join("fail.log");
+        let fail_str = fail_log.display().to_string();
+        let failing = vec![
+            InitContainerSpec {
+                name: "bad-init".to_string(),
+                command: vec!["/bin/sh".to_string()],
+                args: vec!["-c".to_string(), "echo boom >&2; exit 7".to_string()],
+                env: BTreeMap::new(),
+                working_dir: None,
+                timeout_secs: Some(5),
+            },
+            InitContainerSpec {
+                name: "never-runs".to_string(),
+                command: vec!["/bin/sh".to_string()],
+                args: vec!["-c".to_string(), format!("printf 'ran' > {fail_str}")],
+                env: BTreeMap::new(),
+                working_dir: None,
+                timeout_secs: Some(5),
+            },
+        ];
+
+        let err = run_init_containers(&failing, RestartPolicy::Never, 0, &mut rx)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            InitContainerError::NonZeroExit { exit_code: 7, .. }
+        ));
+        assert!(!fail_log.exists());
+    }
+
+    #[tokio::test]
+    async fn http_tcp_and_exec_probes_drive_pod_readiness_state() {
+        // Spawn a tiny HTTP server whose /readyz status can be flipped live.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let healthy = Arc::new(AtomicBool::new(true));
+        let srv_healthy = Arc::clone(&healthy);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let is_ok = srv_healthy.load(Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = if is_ok {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".as_slice()
+                    } else {
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 3\r\n\r\nerr"
+                            .as_slice()
+                    };
+                    let _ = sock.write_all(resp).await;
+                });
+            }
+        });
+
+        let mut startup = ProbeSpec::new(ProbeAction::TcpSocket {
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+        })
+        .with_timings(
+            Duration::from_millis(5),
+            Duration::from_millis(15),
+            Duration::from_millis(200),
+        );
+        startup.success_threshold = 1;
+
+        let mut readiness = ProbeSpec::new(ProbeAction::HttpGet {
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            path: "/readyz".to_string(),
+            scheme: HttpScheme::Http,
+            headers: BTreeMap::new(),
+        })
+        .with_timings(
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+            Duration::from_millis(200),
+        );
+        readiness.success_threshold = 2;
+        readiness.failure_threshold = 2;
+
+        let mut liveness = ProbeSpec::new(ProbeAction::Exec {
+            command: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "exit 0".to_string(),
+            ],
+            env: BTreeMap::new(),
+            working_dir: None,
+        })
+        .with_timings(
+            Duration::from_millis(5),
+            Duration::from_millis(25),
+            Duration::from_millis(200),
+        );
+        liveness.failure_threshold = 2;
+
+        let cfg = PodProbeConfig {
+            startup: Some(startup),
+            liveness: Some(liveness),
+            readiness: Some(readiness),
+        };
+        let registry = PodReadinessRegistry::new();
+        let state = registry.register("pods/default/web", &cfg).await;
+        assert!(!state.is_started());
+        assert!(!state.is_ready());
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let runner = ProbeRunner::spawn(cfg, Arc::clone(&state), cancel_rx);
+
+        // Wait for startup + 2 readiness successes.
+        let mut sub = state.subscribe();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !sub.borrow().ready {
+                sub.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("pod should become ready");
+        assert!(state.is_started());
+        assert!(state.is_alive());
+        assert_eq!(
+            registry.ready_pods().await,
+            vec!["pods/default/web".to_string()]
+        );
+
+        // Flip HTTP readiness to 503 and verify readiness transitions to false.
+        healthy.store(false, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sub.borrow().ready {
+                sub.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("pod should become unready after 503s");
+        assert!(registry.ready_pods().await.is_empty());
+
+        let _ = cancel_tx.send(true);
+        let _ = runner.await;
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn liveness_failure_marks_pod_not_alive() {
+        let mut liveness = ProbeSpec::new(ProbeAction::Exec {
+            command: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "exit 1".to_string(),
+            ],
+            env: BTreeMap::new(),
+            working_dir: None,
+        })
+        .with_timings(
+            Duration::from_millis(5),
+            Duration::from_millis(15),
+            Duration::from_millis(200),
+        );
+        liveness.failure_threshold = 2;
+
+        let cfg = PodProbeConfig {
+            startup: None,
+            liveness: Some(liveness),
+            readiness: None,
+        };
+        let state = PodReadinessState::new(false, false);
+        assert!(state.is_alive());
+
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let runner = ProbeRunner::spawn(cfg, Arc::clone(&state), cancel_rx);
+        tokio::time::timeout(Duration::from_secs(2), runner)
+            .await
+            .expect("liveness runner should exit on failure")
+            .unwrap();
+        assert!(!state.is_alive());
+        assert!(!state.is_ready());
+    }
+}
