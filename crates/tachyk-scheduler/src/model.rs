@@ -1,3 +1,7 @@
+use crate::constraints::{
+    ExtReader, NodeAffinity, PodAffinity, PodAntiAffinity, TopologySpreadConstraint,
+    decode_pod_scheduling_ext, encode_pod_scheduling_ext, put_u64_map,
+};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -50,6 +54,7 @@ pub enum ModelError {
 pub enum TaintEffect {
     NoSchedule = 1,
     NoExecute = 2,
+    PreferNoSchedule = 3,
 }
 
 impl TaintEffect {
@@ -57,6 +62,7 @@ impl TaintEffect {
         match v {
             1 => Ok(Self::NoSchedule),
             2 => Ok(Self::NoExecute),
+            3 => Ok(Self::PreferNoSchedule),
             _ => Err(ModelError::Malformed("invalid taint effect")),
         }
     }
@@ -91,7 +97,7 @@ impl Toleration {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Node {
     pub name: String,
     pub cpu_capacity_millis: u64,
@@ -101,6 +107,8 @@ pub struct Node {
     pub labels: BTreeMap<String, String>,
     pub taints: Vec<Taint>,
     pub ready: bool,
+    /// Extended allocatable resources such as `nvidia.com/gpu` or `amd.com/gpu`.
+    pub extended_allocatable: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -186,6 +194,12 @@ pub struct Pod {
     pub labels: BTreeMap<String, String>,
     pub pod_ip: Option<String>,
     pub pod_port: Option<u16>,
+    /// Extended resource requests (e.g. `nvidia.com/gpu`, `amd.com/gpu`).
+    pub extended_resources: BTreeMap<String, u64>,
+    pub node_affinity: Option<NodeAffinity>,
+    pub pod_affinity: Option<PodAffinity>,
+    pub pod_anti_affinity: Option<PodAntiAffinity>,
+    pub topology_spread_constraints: Vec<TopologySpreadConstraint>,
 }
 
 impl Pod {
@@ -392,6 +406,9 @@ impl Node {
             out.put_u8(t.effect as u8);
         }
         out.put_u8(u8::from(self.ready));
+        if !self.extended_allocatable.is_empty() {
+            put_u64_map(&mut out, &self.extended_allocatable);
+        }
         out.freeze()
     }
 
@@ -416,6 +433,12 @@ impl Node {
             taints.push(Taint { key, value, effect });
         }
         let ready = c.u8()? != 0;
+        let extended_allocatable = if c.remaining() > 0 {
+            let tail = c.take(c.remaining())?;
+            ExtReader::new(tail).u64_map()?
+        } else {
+            BTreeMap::new()
+        };
         Ok(Self {
             name,
             cpu_capacity_millis,
@@ -425,6 +448,7 @@ impl Node {
             labels,
             taints,
             ready,
+            extended_allocatable,
         })
     }
 }
@@ -445,8 +469,16 @@ impl Pod {
         put_opt_str(&mut out, self.node_name.as_deref());
         out.put_u64_le(self.created_at_ns);
         out.put_u64_le(self.scheduled_at_ns);
-        // Optional backwards-compatible runtime extension block
-        let has_net = !self.labels.is_empty() || self.pod_ip.is_some() || self.pod_port.is_some();
+        // Optional backwards-compatible runtime & scheduling extension blocks
+        let has_sched_ext = !self.extended_resources.is_empty()
+            || self.node_affinity.is_some()
+            || self.pod_affinity.is_some()
+            || self.pod_anti_affinity.is_some()
+            || !self.topology_spread_constraints.is_empty();
+        let has_net = has_sched_ext
+            || !self.labels.is_empty()
+            || self.pod_ip.is_some()
+            || self.pod_port.is_some();
         let has_runtime = has_net
             || !self.runtime_spec.command.is_empty()
             || !self.runtime_spec.args.is_empty()
@@ -491,6 +523,16 @@ impl Pod {
                     }
                     None => out.put_u8(0),
                 }
+                if has_sched_ext {
+                    encode_pod_scheduling_ext(
+                        &mut out,
+                        &self.extended_resources,
+                        self.node_affinity.as_ref(),
+                        self.pod_affinity.as_ref(),
+                        self.pod_anti_affinity.as_ref(),
+                        &self.topology_spread_constraints,
+                    );
+                }
             }
         }
         out.freeze()
@@ -514,7 +556,18 @@ impl Pod {
         let node_name = c.opt_string()?;
         let created_at_ns = c.u64()?;
         let scheduled_at_ns = c.u64()?;
-        let (runtime_spec, runtime_status, labels, pod_ip, pod_port) = if c.remaining() > 0 {
+        let (
+            runtime_spec,
+            runtime_status,
+            labels,
+            pod_ip,
+            pod_port,
+            extended_resources,
+            node_affinity,
+            pod_affinity,
+            pod_anti_affinity,
+            topology_spread_constraints,
+        ) = if c.remaining() > 0 {
             let command = c.str_vec()?;
             let args = c.str_vec()?;
             let env = c.map()?;
@@ -533,7 +586,7 @@ impl Pod {
             let started_at_ms = c.u64()?;
             let finished_at_ms = c.u64()?;
             let runtime_backend = c.opt_string()?;
-            let (labels, pod_ip, pod_port) = if c.remaining() > 0 {
+            let (labels, pod_ip, pod_port, sched_ext) = if c.remaining() > 0 {
                 let labels = c.map()?;
                 let pod_ip = c.opt_string()?;
                 let pod_port = match c.u8()? {
@@ -541,9 +594,20 @@ impl Pod {
                     1 => Some(c.u16()?),
                     _ => return Err(ModelError::Malformed("invalid pod_port tag")),
                 };
-                (labels, pod_ip, pod_port)
+                let sched_ext = if c.remaining() > 0 {
+                    let tail = c.take(c.remaining())?;
+                    decode_pod_scheduling_ext(tail)?
+                } else {
+                    (BTreeMap::new(), None, None, None, Vec::new())
+                };
+                (labels, pod_ip, pod_port, sched_ext)
             } else {
-                (BTreeMap::new(), None, None)
+                (
+                    BTreeMap::new(),
+                    None,
+                    None,
+                    (BTreeMap::new(), None, None, None, Vec::new()),
+                )
             };
             (
                 PodRuntimeSpec {
@@ -563,6 +627,11 @@ impl Pod {
                 labels,
                 pod_ip,
                 pod_port,
+                sched_ext.0,
+                sched_ext.1,
+                sched_ext.2,
+                sched_ext.3,
+                sched_ext.4,
             )
         } else {
             (
@@ -571,6 +640,11 @@ impl Pod {
                 BTreeMap::new(),
                 None,
                 None,
+                BTreeMap::new(),
+                None,
+                None,
+                None,
+                Vec::new(),
             )
         };
         Ok(Self {
@@ -591,6 +665,11 @@ impl Pod {
             labels,
             pod_ip,
             pod_port,
+            extended_resources,
+            node_affinity,
+            pod_affinity,
+            pod_anti_affinity,
+            topology_spread_constraints,
         })
     }
 }

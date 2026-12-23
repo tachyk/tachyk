@@ -20,6 +20,7 @@ fn make_node(name: &str, cpu_millis: u64, mem_mib: u64, ready: bool) -> Node {
         labels: BTreeMap::new(),
         taints: Vec::new(),
         ready,
+        extended_allocatable: Default::default(),
     }
 }
 

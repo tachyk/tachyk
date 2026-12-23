@@ -266,6 +266,7 @@ pub async fn run_node_cmd(
                 labels: parse_kv(&labels)?,
                 taints: parse_taints(&taints)?,
                 ready: !not_ready,
+                extended_allocatable: Default::default(),
             };
             let rev = kv_put(data_dir, addr, &node_key(&name), &node.encode()).await?;
             println!(
@@ -526,6 +527,7 @@ async fn run_local_sched_bench(
             labels: BTreeMap::new(),
             taints: Vec::new(),
             ready: true,
+            extended_allocatable: Default::default(),
         };
         store.put(node_key(&n.name), n.encode())?;
     }
@@ -639,6 +641,7 @@ async fn run_remote_sched_bench(
                 labels: BTreeMap::new(),
                 taints: Vec::new(),
                 ready: true,
+                extended_allocatable: Default::default(),
             };
             cli.put(node_key(&n.name).as_bytes(), &n.encode(), false)
                 .await?;
@@ -653,6 +656,7 @@ async fn run_remote_sched_bench(
             labels: BTreeMap::new(),
             taints: Vec::new(),
             ready: true,
+            extended_allocatable: Default::default(),
         };
         cli.put(node_key(&n0.name).as_bytes(), &n0.encode(), true)
             .await?;

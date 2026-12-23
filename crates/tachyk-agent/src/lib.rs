@@ -154,6 +154,7 @@ impl NodeAgent {
             labels,
             taints: Vec::new(),
             ready: true,
+            extended_allocatable: Default::default(),
         }
     }
 

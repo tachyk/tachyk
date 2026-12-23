@@ -1,4 +1,5 @@
-use crate::model::{NODES_PREFIX, Node, PODS_PREFIX, Pod, PodPhase, now_ns};
+use crate::constraints::{PodAffinityTerm, UnsatisfiableAction};
+use crate::model::{NODES_PREFIX, Node, PODS_PREFIX, Pod, PodPhase, TaintEffect, now_ns};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::future::Future;
@@ -16,6 +17,7 @@ struct NodeState {
     spec: Node,
     used_cpu_millis: u64,
     used_mem_mib: u64,
+    used_extended: HashMap<String, u64>,
     bound_pods: HashSet<String>,
 }
 
@@ -25,11 +27,30 @@ impl NodeState {
             spec,
             used_cpu_millis: 0,
             used_mem_mib: 0,
+            used_extended: HashMap::new(),
             bound_pods: HashSet::new(),
         }
     }
 
-    fn fits(&self, pod: &Pod) -> bool {
+    fn reserve(&mut self, pod: &Pod) {
+        self.used_cpu_millis += pod.cpu_millis;
+        self.used_mem_mib += pod.mem_mib;
+        for (res, qty) in &pod.extended_resources {
+            *self.used_extended.entry(res.clone()).or_insert(0) += *qty;
+        }
+    }
+
+    fn release(&mut self, pod: &Pod) {
+        self.used_cpu_millis = self.used_cpu_millis.saturating_sub(pod.cpu_millis);
+        self.used_mem_mib = self.used_mem_mib.saturating_sub(pod.mem_mib);
+        for (res, qty) in &pod.extended_resources {
+            if let Some(slot) = self.used_extended.get_mut(res) {
+                *slot = slot.saturating_sub(*qty);
+            }
+        }
+    }
+
+    fn fits_node_local(&self, pod: &Pod) -> bool {
         if !self.spec.ready {
             return false;
         }
@@ -39,17 +60,42 @@ impl NodeState {
         if self.used_mem_mib.saturating_add(pod.mem_mib) > self.spec.mem_allocatable_mib {
             return false;
         }
+        for (res, &req) in &pod.extended_resources {
+            let alloc = self
+                .spec
+                .extended_allocatable
+                .get(res)
+                .copied()
+                .unwrap_or(0);
+            let used = self.used_extended.get(res).copied().unwrap_or(0);
+            if used.saturating_add(req) > alloc {
+                return false;
+            }
+        }
         for (k, v) in &pod.node_selector {
             if self.spec.labels.get(k) != Some(v) {
                 return false;
             }
         }
         for taint in &self.spec.taints {
-            if !pod.tolerates_taint(taint) {
+            if taint.effect != TaintEffect::PreferNoSchedule && !pod.tolerates_taint(taint) {
                 return false;
             }
         }
+        if let Some(ref na) = pod.node_affinity
+            && !na.matches_required(&self.spec.labels)
+        {
+            return false;
+        }
         true
+    }
+
+    fn untolerated_prefer_no_schedule_count(&self, pod: &Pod) -> i64 {
+        self.spec
+            .taints
+            .iter()
+            .filter(|t| t.effect == TaintEffect::PreferNoSchedule && !pod.tolerates_taint(t))
+            .count() as i64
     }
 
     /// Least-Allocated / Spread score in range [0, 10_000].
@@ -129,8 +175,7 @@ impl ClusterCache {
                     && let Some(ns) = self.nodes.get_mut(node_name)
                     && ns.bound_pods.insert(key.clone())
                 {
-                    ns.used_cpu_millis += pod.cpu_millis;
-                    ns.used_mem_mib += pod.mem_mib;
+                    ns.reserve(&pod);
                 } else if pod.phase == PodPhase::Pending {
                     self.pending_heap.push(PendingItem {
                         priority: pod.priority,
@@ -163,8 +208,7 @@ impl ClusterCache {
             && let Some(ns) = self.nodes.get_mut(old_node)
             && ns.bound_pods.remove(key)
         {
-            ns.used_cpu_millis = ns.used_cpu_millis.saturating_sub(prev.cpu_millis);
-            ns.used_mem_mib = ns.used_mem_mib.saturating_sub(prev.mem_mib);
+            ns.release(prev);
             return true;
         }
         false
@@ -206,7 +250,8 @@ impl ClusterCache {
                                 && pod.is_bound()
                                 && prev.node_name == pod.node_name
                                 && prev.cpu_millis == pod.cpu_millis
-                                && prev.mem_mib == pod.mem_mib;
+                                && prev.mem_mib == pod.mem_mib
+                                && prev.extended_resources == pod.extended_resources;
                             if !same_binding {
                                 freed = self.release_pod_from_node(&key, &prev);
                             }
@@ -217,8 +262,7 @@ impl ClusterCache {
                             && let Some(ns) = self.nodes.get_mut(node_name)
                             && ns.bound_pods.insert(key.clone())
                         {
-                            ns.used_cpu_millis += pod.cpu_millis;
-                            ns.used_mem_mib += pod.mem_mib;
+                            ns.reserve(&pod);
                         } else if pod.phase == PodPhase::Pending {
                             self.unschedulable.remove(&key);
                             self.pending_heap.push(PendingItem {
@@ -246,13 +290,135 @@ impl ClusterCache {
         }
     }
 
-    fn select_best_node(&self, pod: &Pod) -> Option<String> {
-        let mut best: Option<(u64, &str)> = None;
-        for ns in self.nodes.values() {
-            if !ns.fits(pod) {
+    fn has_matching_pod_in_topology(&self, candidate: &NodeState, term: &PodAffinityTerm) -> bool {
+        let Some(cand_domain) = candidate.spec.labels.get(&term.topology_key) else {
+            return false;
+        };
+        for other in self.pods.values() {
+            if !other.is_bound() || !term.matches_pod_labels(&other.labels) {
                 continue;
             }
-            let sc = ns.score(pod);
+            if let Some(other_node_name) = &other.node_name
+                && let Some(other_ns) = self.nodes.get(other_node_name)
+                && other_ns.spec.labels.get(&term.topology_key) == Some(cand_domain)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn topology_domain_counts(
+        &self,
+        topology_key: &str,
+        label_selector: &std::collections::BTreeMap<String, String>,
+    ) -> HashMap<String, u32> {
+        let mut counts: HashMap<String, u32> = HashMap::new();
+        for ns in self.nodes.values() {
+            if ns.spec.ready
+                && let Some(dom) = ns.spec.labels.get(topology_key)
+            {
+                counts.entry(dom.clone()).or_insert(0);
+            }
+        }
+        for p in self.pods.values() {
+            if !p.is_bound() {
+                continue;
+            }
+            if !label_selector
+                .iter()
+                .all(|(k, v)| p.labels.get(k) == Some(v))
+            {
+                continue;
+            }
+            if let Some(nn) = &p.node_name
+                && let Some(ns) = self.nodes.get(nn)
+                && let Some(dom) = ns.spec.labels.get(topology_key)
+            {
+                *counts.entry(dom.clone()).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    fn fits_cluster_constraints(&self, candidate: &NodeState, pod: &Pod) -> bool {
+        if !candidate.fits_node_local(pod) {
+            return false;
+        }
+        if let Some(ref pa) = pod.pod_affinity {
+            for term in &pa.required {
+                if !self.has_matching_pod_in_topology(candidate, term) {
+                    return false;
+                }
+            }
+        }
+        if let Some(ref paa) = pod.pod_anti_affinity {
+            for term in &paa.required {
+                if self.has_matching_pod_in_topology(candidate, term) {
+                    return false;
+                }
+            }
+        }
+        for tsc in &pod.topology_spread_constraints {
+            if tsc.when_unsatisfiable != UnsatisfiableAction::DoNotSchedule {
+                continue;
+            }
+            let Some(cand_dom) = candidate.spec.labels.get(&tsc.topology_key) else {
+                return false;
+            };
+            let counts = self.topology_domain_counts(&tsc.topology_key, &tsc.label_selector);
+            let min_count = counts.values().copied().min().unwrap_or(0);
+            let cand_count = counts.get(cand_dom).copied().unwrap_or(0);
+            if cand_count.saturating_add(1).saturating_sub(min_count) > tsc.max_skew {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn score_candidate(&self, candidate: &NodeState, pod: &Pod) -> i64 {
+        let mut sc = candidate.score(pod) as i64;
+        // Soft penalty for untolerated PreferNoSchedule taints.
+        sc -= candidate.untolerated_prefer_no_schedule_count(pod) * 2_000;
+        // Preferred node affinity bonus.
+        if let Some(ref na) = pod.node_affinity {
+            sc += na.preferred_score(&candidate.spec.labels) * 25;
+        }
+        // Preferred pod affinity bonus.
+        if let Some(ref pa) = pod.pod_affinity {
+            for wt in &pa.preferred {
+                if self.has_matching_pod_in_topology(candidate, &wt.term) {
+                    sc += i64::from(wt.weight.clamp(1, 100)) * 25;
+                }
+            }
+        }
+        // Preferred pod anti-affinity penalty.
+        if let Some(ref paa) = pod.pod_anti_affinity {
+            for wt in &paa.preferred {
+                if self.has_matching_pod_in_topology(candidate, &wt.term) {
+                    sc -= i64::from(wt.weight.clamp(1, 100)) * 25;
+                }
+            }
+        }
+        // Topology spread balance bonus (favor domains with fewer matching pods).
+        for tsc in &pod.topology_spread_constraints {
+            if let Some(cand_dom) = candidate.spec.labels.get(&tsc.topology_key) {
+                let counts = self.topology_domain_counts(&tsc.topology_key, &tsc.label_selector);
+                let max_count = counts.values().copied().max().unwrap_or(0);
+                let cand_count = counts.get(cand_dom).copied().unwrap_or(0);
+                sc += i64::from(max_count.saturating_sub(cand_count)) * 500;
+            }
+        }
+        sc
+    }
+
+    fn select_best_node(&self, pod: &Pod) -> Option<String> {
+        let mut best: Option<(i64, &str)> = None;
+        for ns in self.nodes.values() {
+            if !self.fits_cluster_constraints(ns, pod) {
+                continue;
+            }
+            let sc = self.score_candidate(ns, pod);
             let name = ns.spec.name.as_str();
             let better = match best {
                 None => true,
@@ -340,8 +506,7 @@ impl Scheduler {
                 if let Some(ns) = cache.nodes.get_mut(&node_name)
                     && ns.bound_pods.insert(item.key.clone())
                 {
-                    ns.used_cpu_millis += pod.cpu_millis;
-                    ns.used_mem_mib += pod.mem_mib;
+                    ns.reserve(&pod);
                 }
 
                 pod.phase = PodPhase::Scheduled;
