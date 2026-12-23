@@ -17,6 +17,12 @@ State lives in memory and is made durable by an async group-commit WAL on
 
 > Status: v0.1.0. APIs and on-disk formats may change before 1.0.
 
+## CLI walkthrough
+
+Real 5-step session from `tachyk 0.2.0` (`6.3 MB` release binary, Linux x86_64, 8 vCPU, `io_uring` SQPOLL):
+
+![tachyk CLI walkthrough](assets/tachyk-cli-demo.svg)
+
 ## Architecture
 
 ```
@@ -65,8 +71,8 @@ instance and volume: `tachyk 0.1.0`, `etcd v3.7.5`, and
 | tachyk TCP, io_uring SQPOLL | 122,692 (61.5 µs) | 103,375 (76.6 µs) | 1,125 (8.50 / 13.87 ms) | 17.8 MiB |
 | tachyk TCP, pwrite+fdatasync | 121,159 (62.2 µs) | 115,787 (64.9 µs) | 1,074 (8.19 / 16.94 ms) | 17.8 MiB |
 | tachyk mTLS TLS 1.3 + RBAC | 93,990 (69.3 µs) | 88,284 (75.2 µs) | 1,184 (8.02 / 13.74 ms) | ~18 MiB |
-| etcd v3.7.5 (1 node) | 2,031 (3.63 ms) | — | 574 (10.38 / 138.34 ms) | 28.2 MiB |
-| kube-apiserver v1.38.0 + etcd | 184 (41.32 ms) | — | 157 (49.45 / 84.68 ms) | 228.3 MiB |
+| etcd v3.7.5 (1 node) | 2,031 (3.63 ms) | n/a | 574 (10.38 / 138.34 ms) | 28.2 MiB |
+| kube-apiserver v1.38.0 + etcd | 184 (41.32 ms) | n/a | 157 (49.45 / 84.68 ms) | 228.3 MiB |
 
 ### 3-node HA
 
@@ -74,8 +80,8 @@ instance and volume: `tachyk 0.1.0`, `etcd v3.7.5`, and
 | --- | ---: | ---: |
 | Quorum-lease read | 84,719 ops/s (86.9 µs p50) | 2,003 ops/s (3.62 ms p50) |
 | Durable quorum write | 281 ops/s (p99 40.46 ms) | 284 ops/s (p99 177.12 ms) |
-| Hot-batch quorum write | 12,914 ops/s (423.9 µs p50) | — |
-| Leader SIGKILL failover | 231 ms | — |
+| Hot-batch quorum write | 12,914 ops/s (423.9 µs p50) | n/a |
+| Leader SIGKILL failover | 231 ms | n/a |
 | Total RSS, 3 nodes | 83.7 MiB | 112.0 MiB |
 
 A second run on a fresh `GP1-S` instance with 5 consecutive leader

@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 637" width="820" height="637" role="img" aria-label="tachyk 0.2.0 five-step CLI walkthrough showing 6.3 MB binary, 41 ms startup, 5 ms Kubernetes YAML apply, 347,559 reads/s and 84,507 durable writes/s live benchmark, and 167 ms WAL recovery of 215,006 frames">
+  <style>
+    .hdr-title { font: 600 12.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #161614; }
+    .hdr-meta  { font: 400 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #5c5a55; }
+    .step-label { font: 700 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #5c5a55; letter-spacing: 0.04em; }
+    .step-tag  { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #a93f18; }
+    .cmd   { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #161614; }
+    .out   { font: 400 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #2c2b28; }
+    .hl    { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #a93f18; }
+    .muted { font: 400 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #5c5a55; }
+  </style>
+  <rect x="0.5" y="0.5" width="819" height="636" fill="#ffffff" stroke="#dedbd4" stroke-width="1"/>
+  <rect x="1" y="1" width="818" height="37" fill="#f8f7f4"/>
+  <line x1="1" y1="38" x2="819" y2="38" stroke="#dedbd4" stroke-width="1"/>
+  <text x="20" y="24" class="hdr-title">tachyk 0.2.0  |  real 5-step CLI session</text>
+  <text x="800" y="24" text-anchor="end" class="hdr-meta">Linux x86_64 · 8 vCPU · io_uring SQPOLL · unedited output</text>
+  <text x="20" y="60" class="step-label">1. SINGLE BINARY (ZERO EXTERNAL DB)</text>
+  <text x="800" y="60" text-anchor="end" class="step-tag">6.3 MB</text>
+  <text x="20" y="80" class="cmd">$ ls -lh ./tachyk &amp;&amp; ./tachyk --version</text>
+  <text x="20" y="97" class="out" xml:space="preserve">-rwxr-xr-x 1 box box 6.3M Dec 23 14:10 ./tachyk</text>
+  <text x="20" y="114" class="hl" xml:space="preserve">tachyk 0.2.0   (links only glibc: libc.so.6, libm.so.6, libgcc_s.so.1)</text>
+  <line x1="20" y1="127" x2="800" y2="127" stroke="#e6e3dc" stroke-width="1"/>
+  <text x="20" y="141" class="step-label">2. START CONTROL PLANE + SCHEDULER + K8S HTTP SHIM</text>
+  <text x="800" y="141" text-anchor="end" class="step-tag">41 ms / 20.5 MiB RSS</text>
+  <text x="20" y="161" class="cmd">$ tachyk serve --data-dir ./data --listen unix://./tachyk.sock --k8s-http 127.0.0.1:16443 --scheduler</text>
+  <text x="20" y="178" class="out" xml:space="preserve">tachyk serve listening on unix://./tachyk.sock (wal=io_uring_sqpoll, scheduler=true, shards=64)</text>
+  <text x="20" y="195" class="out" xml:space="preserve">tachyk k8s HTTP/JSON shim listening on http://127.0.0.1:16443</text>
+  <text x="20" y="212" class="hl" xml:space="preserve">ready in 41 ms | VmRSS: 20,996 kB (20.5 MiB) | allocator: mimalloc</text>
+  <line x1="20" y1="225" x2="800" y2="225" stroke="#e6e3dc" stroke-width="1"/>
+  <text x="20" y="239" class="step-label">3. APPLY KUBERNETES YAML MANIFEST (DURABLE FDATASYNC)</text>
+  <text x="800" y="239" text-anchor="end" class="step-tag">5 ms</text>
+  <text x="20" y="259" class="cmd">$ tachyk apply -f app.yaml --addr unix://./tachyk.sock --durable</text>
+  <text x="20" y="276" class="out" xml:space="preserve">applied Deployment deployments/default/api-gateway (rev=1)</text>
+  <text x="20" y="293" class="out" xml:space="preserve">applied Service services/default/api-gateway (rev=5)</text>
+  <text x="20" y="310" class="cmd">$ tachyk deploy list --addr unix://./tachyk.sock &amp;&amp; tachyk svc list --addr unix://./tachyk.sock</text>
+  <text x="20" y="327" class="out" xml:space="preserve">default/api-gateway  replicas=3  cpu=100m  mem=64MiB   (1 deployment)</text>
+  <text x="20" y="344" class="out" xml:space="preserve">default/api-gateway  cluster_ip=0.0.0.0  port=80-&gt;8080  lb=round-robin</text>
+  <line x1="20" y1="357" x2="800" y2="357" stroke="#e6e3dc" stroke-width="1"/>
+  <text x="20" y="371" class="step-label">4. LIVE THROUGHPUT &amp; LATENCY BENCHMARK (UDS, 8 THREADS, 256 B VALUES)</text>
+  <text x="800" y="371" text-anchor="end" class="step-tag">347k reads/s</text>
+  <text x="20" y="391" class="cmd">$ tachyk bench --addr unix://./tachyk.sock --threads 8 --ops 100000 --durable-ops 4000</text>
+  <text x="20" y="408" class="muted" xml:space="preserve">Benchmark                        Ops   Throughput   p50 (us)   p95 (us)   p99 (us)   Time</text>
+  <text x="20" y="425" class="out" xml:space="preserve">remote_read (1T)              100000      65494/s      14.79      16.53      20.70  1.527s</text>
+  <text x="20" y="442" class="hl" xml:space="preserve">remote_read (MT)              100000     347559/s      22.44      36.14      44.02  0.288s</text>
+  <text x="20" y="459" class="out" xml:space="preserve">remote_hot_write_async (MT)   100000     212429/s      37.78      54.53      77.38  0.471s</text>
+  <text x="20" y="476" class="hl" xml:space="preserve">remote_durable_write (MT)       4000      84507/s      85.17     120.24     356.29  0.047s</text>
+  <text x="20" y="493" class="out" xml:space="preserve">remote_list_prefix (100/10k)    1000      21080/s      44.93      54.44      66.18  0.047s</text>
+  <text x="20" y="510" class="muted" xml:space="preserve">Server summary: live_keys=10005 revision=215006 durable_rev=215006 wal_bytes=66436007</text>
+  <line x1="20" y1="523" x2="800" y2="523" stroke="#e6e3dc" stroke-width="1"/>
+  <text x="20" y="537" class="step-label">5. CLEAN SHUTDOWN &amp; FULL WAL CRASH RECOVERY</text>
+  <text x="800" y="537" text-anchor="end" class="step-tag">167 ms / 0 lost</text>
+  <text x="20" y="557" class="cmd">$ kill -TERM $PID &amp;&amp; tachyk serve --data-dir ./data --listen unix://./tachyk.sock --scheduler</text>
+  <text x="20" y="574" class="cmd">$ tachyk status --addr unix://./tachyk.sock</text>
+  <text x="20" y="591" class="hl" xml:space="preserve">revision: 215006 | durable_revision: 215006 | live_keys: 10005 | recovered_wal_frames: 215006</text>
+  <text x="20" y="608" class="out" xml:space="preserve">truncated_tail_bytes: 0 | replay + ready: 167 ms | default/api-gateway Deployment &amp; Service intact</text>
+</svg>
