@@ -1,3 +1,4 @@
+pub mod admission;
 mod crd;
 pub mod http_shim;
 mod openapi;

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true

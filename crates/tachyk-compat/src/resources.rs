@@ -242,6 +242,40 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         namespaced: false,
         has_status: true,
     },
+    // admissionregistration.k8s.io/v1
+    BuiltinResource {
+        group: "admissionregistration.k8s.io",
+        version: "v1",
+        api_version: "admissionregistration.k8s.io/v1",
+        plural: "validatingwebhookconfigurations",
+        singular: "validatingwebhookconfiguration",
+        kind: "ValidatingWebhookConfiguration",
+        list_kind: "ValidatingWebhookConfigurationList",
+        namespaced: false,
+        has_status: false,
+    },
+    BuiltinResource {
+        group: "admissionregistration.k8s.io",
+        version: "v1",
+        api_version: "admissionregistration.k8s.io/v1",
+        plural: "mutatingwebhookconfigurations",
+        singular: "mutatingwebhookconfiguration",
+        kind: "MutatingWebhookConfiguration",
+        list_kind: "MutatingWebhookConfigurationList",
+        namespaced: false,
+        has_status: false,
+    },
+    BuiltinResource {
+        group: "admissionregistration.k8s.io",
+        version: "v1",
+        api_version: "admissionregistration.k8s.io/v1",
+        plural: "validatingadmissionpolicies",
+        singular: "validatingadmissionpolicy",
+        kind: "ValidatingAdmissionPolicy",
+        list_kind: "ValidatingAdmissionPolicyList",
+        namespaced: false,
+        has_status: true,
+    },
 ];
 
 pub(crate) fn lookup_builtin_resource(group_version: &str, plural: &str) -> Option<ResourceMeta> {
