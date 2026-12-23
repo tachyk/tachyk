@@ -1,7 +1,7 @@
 pub mod backend;
 pub mod format;
 
-pub use backend::WalBackendKind;
+pub use backend::{WalBackendKind, WalKernelCaps};
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use format::{
@@ -45,6 +45,12 @@ pub struct WalConfig {
     pub enable_fixed_buffers: bool,
     /// Enable sector-aligned `O_DIRECT` WAL writes on Linux (falls back cleanly when unsupported).
     pub enable_direct_io: bool,
+    /// Enable `IORING_SETUP_DEFER_TASKRUN` (+ `SINGLE_ISSUER`/`COOP_TASKRUN`) on Linux `io_uring`.
+    pub enable_defer_taskrun: bool,
+    /// Auto-probe and use Linux 6.14+ `RWF_DONTCACHE` on buffered WAL appends.
+    pub enable_rwf_dontcache: bool,
+    /// Auto-probe Linux 6.11+ `STATX_WRITE_ATOMIC` and use `RWF_ATOMIC` on eligible direct writes.
+    pub enable_rwf_atomic: bool,
 }
 
 impl Default for WalConfig {
@@ -59,6 +65,9 @@ impl Default for WalConfig {
             pin_writer_core: false,
             enable_fixed_buffers: true,
             enable_direct_io: false,
+            enable_defer_taskrun: true,
+            enable_rwf_dontcache: true,
+            enable_rwf_atomic: true,
         }
     }
 }
@@ -71,6 +80,7 @@ pub struct WalRuntimeInfo {
     pub fixed_buffers: bool,
     pub direct_io: bool,
     pub rwf_dsync: bool,
+    pub kernel_caps: WalKernelCaps,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,28 +306,44 @@ impl Wal {
             fallocate_prealloc = true;
         }
 
-        let io_backend = backend::WalIoBackend::probe_with_options(
-            config.enable_io_uring,
-            config.prefer_sqpoll,
-            config.enable_fixed_buffers,
-            config.enable_direct_io,
-            &wal_path,
-            &file,
-            valid_offset,
+        type WriterInitInfo = (
+            Option<usize>,
+            WalBackendKind,
+            bool,
+            bool,
+            bool,
+            WalKernelCaps,
         );
-        let backend_kind = io_backend.kind();
-        let fixed_buffers = io_backend.has_fixed_buffers();
-        let direct_io = io_backend.has_direct_io();
-        let rwf_dsync = io_backend.has_rwf_dsync();
-
-        let (info_tx, info_rx) = crossbeam_channel::bounded::<Option<usize>>(1);
+        let (info_tx, info_rx) = crossbeam_channel::bounded::<WriterInitInfo>(1);
         let writer_shared = Arc::clone(&shared);
         let writer_dir = dir.clone();
+        let writer_wal_path = wal_path.clone();
         let writer_handle = thread::Builder::new()
             .name("tachyk-wal-writer".to_string())
             .spawn(move || {
                 let pinned = backend::tune_wal_writer_thread(config.pin_writer_core);
-                let _ = info_tx.send(pinned);
+                // Probe and build the io_uring backend on the dedicated writer thread so
+                // IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN binds to this thread.
+                let io_backend = backend::WalIoBackend::probe_with_kernel_options(
+                    config.enable_io_uring,
+                    config.enable_sqpoll && config.prefer_sqpoll,
+                    config.enable_fixed_buffers,
+                    config.enable_direct_io,
+                    config.enable_defer_taskrun,
+                    config.enable_rwf_dontcache,
+                    config.enable_rwf_atomic,
+                    &writer_wal_path,
+                    &file,
+                    valid_offset,
+                );
+                let _ = info_tx.send((
+                    pinned,
+                    io_backend.kind(),
+                    io_backend.has_fixed_buffers(),
+                    io_backend.has_direct_io(),
+                    io_backend.has_rwf_dsync(),
+                    io_backend.kernel_caps(),
+                ));
                 run_writer_loop(
                     writer_dir,
                     file,
@@ -331,7 +357,15 @@ impl Wal {
                 );
             })?;
 
-        let pinned_core = info_rx.recv().unwrap_or(None);
+        let (pinned_core, backend_kind, fixed_buffers, direct_io, rwf_dsync, kernel_caps) =
+            info_rx.recv().unwrap_or((
+                None,
+                WalBackendKind::PwriteFdatasync,
+                false,
+                false,
+                false,
+                WalKernelCaps::default(),
+            ));
         let runtime_info = WalRuntimeInfo {
             backend: backend_kind,
             fallocate_prealloc,
@@ -339,6 +373,7 @@ impl Wal {
             fixed_buffers,
             direct_io,
             rwf_dsync,
+            kernel_caps,
         };
 
         let wal = Self {
