@@ -6,16 +6,47 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 
-/// Checks if the HTTP `Accept` header requests Kubernetes Aggregated Discovery v2
-/// (`as=APIGroupDiscoveryList;v=v2;g=apidiscovery.k8s.io`).
-pub(crate) fn accepts_aggregated_discovery(accept: Option<&str>) -> bool {
-    let Some(header) = accept else {
-        return false;
-    };
-    header.split(',').any(|part| {
+pub(crate) const AGGREGATED_DISCOVERY_V2_CT: &str =
+    "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList";
+pub(crate) const AGGREGATED_DISCOVERY_V2BETA1_CT: &str =
+    "application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList";
+
+/// Negotiates Kubernetes Aggregated Discovery version and exact `Content-Type` header
+/// from the HTTP `Accept` header. Prefers `v2` over `v2beta1` when both are offered.
+pub(crate) fn negotiate_aggregated_discovery(
+    accept: Option<&str>,
+) -> Option<(&'static str, &'static str)> {
+    let header = accept?;
+    let mut wants_v2 = false;
+    let mut wants_v2beta1 = false;
+    for part in header.split(',') {
         let lower = part.to_ascii_lowercase();
-        lower.contains("as=apigroupdiscoverylist")
-    })
+        if !lower.contains("as=apigroupdiscoverylist") {
+            continue;
+        }
+        let mut saw_v = false;
+        for param in lower.split(';').skip(1) {
+            let trimmed = param.trim();
+            if let Some(v) = trimmed.strip_prefix("v=") {
+                saw_v = true;
+                if v == "v2" {
+                    wants_v2 = true;
+                } else if v == "v2beta1" {
+                    wants_v2beta1 = true;
+                }
+            }
+        }
+        if !saw_v {
+            wants_v2 = true;
+        }
+    }
+    if wants_v2 {
+        Some(("v2", AGGREGATED_DISCOVERY_V2_CT))
+    } else if wants_v2beta1 {
+        Some(("v2beta1", AGGREGATED_DISCOVERY_V2BETA1_CT))
+    } else {
+        None
+    }
 }
 
 /// Checks if the HTTP `Accept` header requests `meta.k8s.io/v1` `Table` rendering
@@ -96,7 +127,7 @@ fn build_discovery_resources_for_gv(
 }
 
 /// Builds `apidiscovery.k8s.io/v2` `APIGroupDiscoveryList` for core `/api`.
-pub(crate) fn build_aggregated_discovery_core() -> Value {
+pub(crate) fn build_aggregated_discovery_core(ver: &str) -> Value {
     let metas: Vec<ResourceMeta> = BUILTIN_RESOURCES
         .iter()
         .filter(|r| r.group.is_empty() && r.version == "v1")
@@ -104,7 +135,7 @@ pub(crate) fn build_aggregated_discovery_core() -> Value {
         .collect();
     let resources = build_discovery_resources_for_gv("", "v1", &metas);
     json!({
-        "apiVersion": "apidiscovery.k8s.io/v2",
+        "apiVersion": format!("apidiscovery.k8s.io/{ver}"),
         "kind": "APIGroupDiscoveryList",
         "metadata": {},
         "items": [
@@ -123,7 +154,7 @@ pub(crate) fn build_aggregated_discovery_core() -> Value {
 }
 
 /// Builds `apidiscovery.k8s.io/v2` `APIGroupDiscoveryList` for `/apis` (built-in + CRDs).
-pub(crate) fn build_aggregated_discovery_apis(crds: &CrdRegistry) -> Value {
+pub(crate) fn build_aggregated_discovery_apis(crds: &CrdRegistry, ver: &str) -> Value {
     let mut by_group: BTreeMap<String, BTreeMap<String, Vec<ResourceMeta>>> = BTreeMap::new();
     for res in BUILTIN_RESOURCES {
         if res.group.is_empty() {
@@ -174,7 +205,7 @@ pub(crate) fn build_aggregated_discovery_apis(crds: &CrdRegistry) -> Value {
     }
 
     json!({
-        "apiVersion": "apidiscovery.k8s.io/v2",
+        "apiVersion": format!("apidiscovery.k8s.io/{ver}"),
         "kind": "APIGroupDiscoveryList",
         "metadata": {},
         "items": items,
