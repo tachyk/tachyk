@@ -19,9 +19,13 @@ State lives in memory and is made durable by an async group-commit WAL on
 
 ## CLI walkthrough
 
-Real 5-step session from `tachyk 0.2.0` (`6.3 MB` release binary, Linux x86_64, 8 vCPU, `io_uring` SQPOLL):
+Real 23-second terminal recording of `tachyk 0.2.0` (`6.3 MB` release binary, Linux x86_64, 8 vCPU, `io_uring` SQPOLL):
+binary check, control-plane start (29 ms, 18.4 MiB RSS), durable Kubernetes YAML apply (6.6 ms),
+8-thread UDS benchmark (335k reads/s, 81.9k durable writes/s), and `SIGTERM` WAL recovery (215,006 frames in 204 ms).
 
-![tachyk CLI walkthrough](assets/tachyk-cli-demo.svg)
+[![tachyk CLI walkthrough](assets/tachyk-cli-demo.gif)](https://tachyk.dev/#walkthrough)
+
+[Open the interactive, copyable asciinema player on tachyk.dev](https://tachyk.dev/#walkthrough)
 
 ## Architecture
 
