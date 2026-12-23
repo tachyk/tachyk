@@ -93,6 +93,8 @@ jobs:
 
   build-macos:
     runs-on: macos-latest
+    env:
+      HAS_APPLE_CERT: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 != '' }}
     continue-on-error: true
     permissions:
       contents: read
@@ -107,7 +109,7 @@ jobs:
           cargo build --release --locked --target aarch64-apple-darwin -p tachyk-cli
           cargo build --release --locked --target x86_64-apple-darwin -p tachyk-cli
       - name: import signing certificate
-        if: env.APPLE_DEVELOPER_ID_CERT_P12 != ''
+        if: env.HAS_APPLE_CERT == 'true'
         env:
           APPLE_DEVELOPER_ID_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
           APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
@@ -123,7 +125,7 @@ jobs:
           security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
           rm -f "$RUNNER_TEMP/cert.p12"
       - name: codesign and notarize
-        if: env.APPLE_DEVELOPER_ID_CERT_P12 != ''
+        if: env.HAS_APPLE_CERT == 'true'
         env:
           APPLE_DEVELOPER_ID_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
           APPLE_DEVELOPER_ID_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
