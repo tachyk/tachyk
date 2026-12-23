@@ -9,6 +9,10 @@ use crate::lifecycle::{
     is_protected_namespace, purge_namespace_resources, set_deletion_timestamp, set_namespace_phase,
     try_finalize_foreground_owners, try_finalize_terminating_namespace,
 };
+use crate::networking::{
+    DEFAULT_SERVICE_CIDR, ServiceNetworkAllocator, bootstrap_net_registry, on_pod_changed,
+    on_pod_deleted, on_service_deleted, reconcile_service,
+};
 use crate::openapi::build_openapi_v2;
 use crate::patch::{
     ApplyError, PatchKind, apply_merge_patch, apply_server_side, apply_strategic_merge_patch,
@@ -40,6 +44,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tachyk_agent::streams::PodLogRegistry;
+use tachyk_net::EndpointRegistry;
 use tachyk_security::{RbacEngine, Verb, extract_cn_from_der};
 use tachyk_store::{Store, WatchEventKind};
 use tokio::net::TcpListener;
@@ -87,6 +92,10 @@ pub struct HttpShimConfig {
     pub auth: Option<HttpAuthConfig>,
     /// Shared pod log ring-buffer registry for `/pods/{name}/log` and `/attach`.
     pub log_registry: Arc<PodLogRegistry>,
+    /// ClusterIP CIDR for automatic Service IP allocation (default `10.96.0.0/12`).
+    pub service_cidr: String,
+    /// Shared live EndpointRegistry synced to tachyk-net DNS and VIP proxy tables.
+    pub endpoint_registry: Arc<EndpointRegistry>,
 }
 
 impl Default for HttpShimConfig {
@@ -96,6 +105,8 @@ impl Default for HttpShimConfig {
             tls_config: None,
             auth: None,
             log_registry: PodLogRegistry::new(),
+            service_cidr: DEFAULT_SERVICE_CIDR.to_string(),
+            endpoint_registry: EndpointRegistry::new(),
         }
     }
 }
@@ -694,6 +705,7 @@ struct ShimState {
     watch_hub: Arc<WatchHub>,
     crds: Arc<CrdRegistry>,
     admission: Arc<AdmissionRegistry>,
+    net_allocator: ServiceNetworkAllocator,
     metrics: ShimMetrics,
     config: HttpShimConfig,
 }
@@ -796,11 +808,15 @@ where
         }
         TlsAcceptor::from(Arc::new(srv_cfg))
     });
+    let net_allocator = ServiceNetworkAllocator::new(&config.service_cidr);
+    net_allocator.seed_from_store(&store);
+    bootstrap_net_registry(&store, &config.endpoint_registry);
     let state = Arc::new(ShimState {
         store,
         watch_hub,
         crds,
         admission,
+        net_allocator,
         metrics: ShimMetrics::default(),
         config,
     });
@@ -1399,6 +1415,13 @@ async fn dispatch_request(
                 if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                     set_resource_version(&mut obj, rec.revision);
                 }
+                if route.group == "v1"
+                    && route.plural == "pods"
+                    && let Some(ns_name) = ns
+                {
+                    let ts = rfc3339_now();
+                    on_pod_changed(store, &state.config.endpoint_registry, ns_name, &obj, &ts);
+                }
                 json_value_response(StatusCode::OK, &obj, version, keep_alive)
             }
             "PATCH" => {
@@ -1516,6 +1539,13 @@ async fn dispatch_request(
                 let encoded = serde_json::to_vec(&obj).unwrap_or_default();
                 if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                     set_resource_version(&mut obj, rec.revision);
+                }
+                if route.group == "v1"
+                    && route.plural == "pods"
+                    && let Some(ns_name) = ns
+                {
+                    let ts = rfc3339_now();
+                    on_pod_changed(store, &state.config.endpoint_registry, ns_name, &obj, &ts);
                 }
                 json_value_response(StatusCode::OK, &obj, version, keep_alive)
             }
@@ -1691,6 +1721,9 @@ async fn dispatch_request(
                 let ts = rfc3339_now();
                 populate_crd_status(&mut obj, &ts);
             }
+            if route.group == "v1" && route.plural == "services" {
+                state.net_allocator.allocate_for_service(&mut obj);
+            }
             if route.group == "v1" && route.plural == "namespaces" {
                 let has_phase = obj
                     .get("status")
@@ -1705,6 +1738,7 @@ async fn dispatch_request(
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
             }
+            sync_after_write(&state, &route.group, route.plural, ns, &name, &obj);
             json_value_response(StatusCode::CREATED, &obj, version, keep_alive)
         }
         ("PUT", Some(name)) => {
@@ -1852,6 +1886,7 @@ async fn dispatch_request(
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
             }
+            sync_after_write(&state, &route.group, route.plural, ns, name, &obj);
             json_value_response(StatusCode::OK, &obj, version, keep_alive)
         }
         ("PATCH", Some(name)) => {
@@ -2004,10 +2039,14 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::OK, &obj, version, keep_alive);
                 }
             }
+            if created && route.group == "v1" && route.plural == "services" {
+                state.net_allocator.allocate_for_service(&mut obj);
+            }
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
             }
+            sync_after_write(&state, &route.group, route.plural, ns, name, &obj);
             let status_code = if created {
                 StatusCode::CREATED
             } else {
@@ -2103,6 +2142,7 @@ async fn dispatch_request(
             if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
                 state.crds.remove_by_crd_name(name);
             }
+            sync_after_delete(&state, &route.group, route.plural, ns, name, &obj, &ts);
             if policy != PropagationPolicy::Orphan
                 && let Some(uid) = deleted_uid
             {
@@ -2125,6 +2165,84 @@ async fn dispatch_request(
             let err = k8s_status_error(405, "MethodNotAllowed", "method not allowed");
             json_value_response(StatusCode::METHOD_NOT_ALLOWED, &err, version, keep_alive)
         }
+    }
+}
+
+fn sync_after_write(
+    state: &ShimState,
+    group: &str,
+    plural: &str,
+    ns: Option<&str>,
+    name: &str,
+    obj: &Value,
+) {
+    if group != "v1" {
+        return;
+    }
+    let Some(ns_name) = ns else {
+        return;
+    };
+    let ts = rfc3339_now();
+    match plural {
+        "services" => {
+            reconcile_service(
+                &state.store,
+                &state.config.endpoint_registry,
+                ns_name,
+                name,
+                obj,
+                &ts,
+            );
+        }
+        "pods" => {
+            on_pod_changed(
+                &state.store,
+                &state.config.endpoint_registry,
+                ns_name,
+                obj,
+                &ts,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn sync_after_delete(
+    state: &ShimState,
+    group: &str,
+    plural: &str,
+    ns: Option<&str>,
+    name: &str,
+    obj: &Value,
+    ts: &str,
+) {
+    if group != "v1" {
+        return;
+    }
+    let Some(ns_name) = ns else {
+        return;
+    };
+    match plural {
+        "services" => {
+            on_service_deleted(
+                &state.store,
+                &state.net_allocator,
+                &state.config.endpoint_registry,
+                ns_name,
+                name,
+                obj,
+            );
+        }
+        "pods" => {
+            on_pod_deleted(
+                &state.store,
+                &state.config.endpoint_registry,
+                ns_name,
+                name,
+                ts,
+            );
+        }
+        _ => {}
     }
 }
 
@@ -2157,6 +2275,7 @@ fn finalize_object_deletion(
     if group == CRD_GROUP_VERSION && plural == CRD_PLURAL {
         state.crds.remove_by_crd_name(name);
     }
+    sync_after_delete(state, group, plural, ns, name, obj, ts);
     if let Some(uid) = deleted_uid {
         cascade_delete_dependents(store, &state.crds, &state.admission, &uid, ts);
     }
