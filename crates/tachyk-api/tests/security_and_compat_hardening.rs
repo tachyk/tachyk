@@ -325,6 +325,7 @@ spec:
             labels: std::collections::BTreeMap::new(),
             taints: Vec::new(),
             ready: true,
+            extended_allocatable: Default::default(),
         };
         store.put(node_key(&name), node.encode()).unwrap();
     }

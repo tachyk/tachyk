@@ -209,6 +209,7 @@ async fn cli_hardening_repeated_sigkill_mid_scheduling_zero_overcommit() {
                 labels: BTreeMap::new(),
                 taints: Vec::new(),
                 ready: true,
+                extended_allocatable: Default::default(),
             };
             store.put(node_key(&n.name), n.encode()).unwrap();
         }
