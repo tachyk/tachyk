@@ -1,0 +1,1190 @@
+use base64::Engine as _;
+use bytes::Bytes;
+use http::header::{
+    CONNECTION, CONTENT_TYPE, HeaderName, HeaderValue, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY,
+    SEC_WEBSOCKET_PROTOCOL, UPGRADE,
+};
+use http::{Method, Request, Response, StatusCode, Version};
+use hyper::body::Incoming;
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use tachyk_agent::streams::{
+    ExecOutputChunk, ExecRequest, LogQuery, LogStreamKind, PodExecSession, PodLogRegistry,
+};
+use tachyk_store::Store;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+
+use crate::http_shim::{ShimBody, k8s_status_error_value};
+
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+pub(crate) const EXEC_SUBPROTOCOLS: &[&str] =
+    &["v5.channel.k8s.io", "v4.channel.k8s.io", "channel.k8s.io"];
+
+pub(crate) const PORTFORWARD_SUBPROTOCOLS: &[&str] = &[
+    "v5.channel.k8s.io",
+    "v4.channel.k8s.io",
+    "portforward.k8s.io",
+];
+
+pub(crate) const CHANNEL_STDIN: u8 = 0;
+pub(crate) const CHANNEL_STDOUT: u8 = 1;
+pub(crate) const CHANNEL_STDERR: u8 = 2;
+pub(crate) const CHANNEL_ERROR: u8 = 3;
+pub(crate) const CHANNEL_CLOSE: u8 = 255;
+
+const WS_OP_CONTINUATION: u8 = 0x0;
+const WS_OP_TEXT: u8 = 0x1;
+const WS_OP_BINARY: u8 = 0x2;
+const WS_OP_CLOSE: u8 = 0x8;
+const WS_OP_PING: u8 = 0x9;
+const WS_OP_PONG: u8 = 0xA;
+
+/// Pure-Rust FIPS 180-4 SHA-1 used exclusively for RFC 6455 Sec-WebSocket-Accept derivation.
+pub(crate) fn sha1_digest(input: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 80];
+    for chunk in msg.as_chunks::<64>().0 {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+pub(crate) fn websocket_accept_key(client_key: &str) -> String {
+    let mut combined = String::with_capacity(client_key.len() + WS_GUID.len());
+    combined.push_str(client_key.trim());
+    combined.push_str(WS_GUID);
+    let digest = sha1_digest(combined.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(digest)
+}
+
+pub(crate) fn negotiate_subprotocol(
+    header_val: Option<&str>,
+    supported: &[&'static str],
+) -> Option<&'static str> {
+    let offered: Vec<&str> = header_val?
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    supported
+        .iter()
+        .copied()
+        .find(|proto| offered.iter().any(|o| o.eq_ignore_ascii_case(proto)))
+}
+
+pub(crate) fn is_websocket_upgrade(req: &Request<Incoming>) -> bool {
+    let has_upgrade = req
+        .headers()
+        .get(UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    has_upgrade && req.headers().contains_key(SEC_WEBSOCKET_KEY)
+}
+
+pub(crate) fn parse_query_multi(qs: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for pair in qs.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        out.push((percent_decode(k), percent_decode(v)));
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(b) = u8::from_str_radix(hex, 16)
+        {
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(crate) async fn write_ws_frame<W>(io: &mut W, opcode: u8, payload: &[u8]) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut header = Vec::with_capacity(10);
+    header.push(0x80 | (opcode & 0x0F));
+    let len = payload.len();
+    if len < 126 {
+        header.push(len as u8);
+    } else if len <= 0xFFFF {
+        header.push(126);
+        header.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        header.push(127);
+        header.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    io.write_all(&header).await?;
+    io.write_all(payload).await?;
+    io.flush().await
+}
+
+pub(crate) async fn write_ws_channel_frame<W>(
+    io: &mut W,
+    channel: u8,
+    data: &[u8],
+) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut frame = Vec::with_capacity(1 + data.len());
+    frame.push(channel);
+    frame.extend_from_slice(data);
+    write_ws_frame(io, WS_OP_BINARY, &frame).await
+}
+
+pub(crate) async fn read_ws_frame<R>(io: &mut R) -> std::io::Result<Option<(u8, Vec<u8>)>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut hdr = [0u8; 2];
+    match io.read_exact(&mut hdr).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let opcode = hdr[0] & 0x0F;
+    let masked = (hdr[1] & 0x80) != 0;
+    let mut payload_len = (hdr[1] & 0x7F) as u64;
+    if payload_len == 126 {
+        let mut ext = [0u8; 2];
+        io.read_exact(&mut ext).await?;
+        payload_len = u16::from_be_bytes(ext) as u64;
+    } else if payload_len == 127 {
+        let mut ext = [0u8; 8];
+        io.read_exact(&mut ext).await?;
+        payload_len = u64::from_be_bytes(ext);
+    }
+    if payload_len > 16 * 1024 * 1024 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "websocket frame exceeds maximum size",
+        ));
+    }
+    let mask = if masked {
+        let mut m = [0u8; 4];
+        io.read_exact(&mut m).await?;
+        Some(m)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; payload_len as usize];
+    if !payload.is_empty() {
+        io.read_exact(&mut payload).await?;
+    }
+    if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i & 3];
+        }
+    }
+    Ok(Some((opcode, payload)))
+}
+
+fn json_err_response(
+    status: StatusCode,
+    reason: &str,
+    message: &str,
+    version: Version,
+) -> Response<ShimBody> {
+    let val = k8s_status_error_value(status.as_u16(), reason, message);
+    let body = Bytes::from(serde_json::to_vec(&val).unwrap_or_default());
+    let mut resp = Response::new(ShimBody::Full(Some(body)));
+    *resp.status_mut() = status;
+    *resp.version_mut() = version;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp
+}
+
+pub(crate) async fn handle_pod_log(
+    store: &Store,
+    log_registry: &Arc<PodLogRegistry>,
+    ns: &str,
+    name: &str,
+    query: &HashMap<String, String>,
+    version: Version,
+) -> Response<ShimBody> {
+    let pod_key = format!("k8s/v1/pods/{ns}/{name}");
+    if store.get(pod_key.as_bytes()).is_none() {
+        return json_err_response(
+            StatusCode::NOT_FOUND,
+            "NotFound",
+            &format!("pods \"{name}\" not found"),
+            version,
+        );
+    }
+
+    let container = query.get("container").map(String::as_str);
+    let log_query = LogQuery {
+        tail_lines: query.get("tailLines").and_then(|v| v.parse::<usize>().ok()),
+        since_seconds: query
+            .get("sinceSeconds")
+            .and_then(|v| v.parse::<u64>().ok()),
+        timestamps: query
+            .get("timestamps")
+            .is_some_and(|v| v == "true" || v == "1"),
+        follow: query.get("follow").is_some_and(|v| v == "true" || v == "1"),
+    };
+
+    let registry_key = match container {
+        Some(c) if !c.is_empty() => format!("pods/{ns}/{name}/{c}"),
+        _ => format!("pods/{ns}/{name}"),
+    };
+
+    let buf = if let Some(b) = log_registry.get(&registry_key).await {
+        Some(b)
+    } else if container.is_some() {
+        log_registry.get(&format!("pods/{ns}/{name}")).await
+    } else {
+        None
+    };
+
+    if log_query.follow {
+        let buffer = match buf {
+            Some(b) => b,
+            None => log_registry.get_or_create(&registry_key).await,
+        };
+        let (snapshot, mut rx) = buffer.follow(&log_query);
+        let (tx, body_rx) = mpsc::channel::<Bytes>(64);
+        let timestamps = log_query.timestamps;
+        tokio::spawn(async move {
+            for line in snapshot {
+                let mut out = line.into_bytes();
+                out.push(b'\n');
+                if tx.send(Bytes::from(out)).await.is_err() {
+                    return;
+                }
+            }
+            while let Ok(entry) = rx.recv().await {
+                let mut out = entry.format_line(timestamps).into_bytes();
+                out.push(b'\n');
+                if tx.send(Bytes::from(out)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut resp = Response::new(ShimBody::Stream(body_rx));
+        *resp.status_mut() = StatusCode::OK;
+        *resp.version_mut() = version;
+        resp.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        return resp;
+    }
+
+    let body_text = match buf {
+        Some(b) => {
+            let lines = b.query(&log_query);
+            if lines.is_empty() {
+                String::new()
+            } else {
+                let mut s = lines.join("\n");
+                s.push('\n');
+                s
+            }
+        }
+        None => String::new(),
+    };
+
+    let mut resp = Response::new(ShimBody::Full(Some(Bytes::from(body_text))));
+    *resp.status_mut() = StatusCode::OK;
+    *resp.version_mut() = version;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    resp
+}
+
+pub(crate) fn handle_pod_exec_or_attach(
+    mut req: Request<Incoming>,
+    store: &Store,
+    log_registry: &Arc<PodLogRegistry>,
+    ns: &str,
+    name: &str,
+    is_attach: bool,
+    version: Version,
+) -> Response<ShimBody> {
+    let pod_key = format!("k8s/v1/pods/{ns}/{name}");
+    if store.get(pod_key.as_bytes()).is_none() {
+        return json_err_response(
+            StatusCode::NOT_FOUND,
+            "NotFound",
+            &format!("pods \"{name}\" not found"),
+            version,
+        );
+    }
+
+    if !is_websocket_upgrade(&req) {
+        return json_err_response(
+            StatusCode::BAD_REQUEST,
+            "BadRequest",
+            "Upgrade request required",
+            version,
+        );
+    }
+
+    let client_key = req
+        .headers()
+        .get(SEC_WEBSOCKET_KEY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let accept_key = websocket_accept_key(&client_key);
+    let negotiated = negotiate_subprotocol(
+        req.headers()
+            .get(SEC_WEBSOCKET_PROTOCOL)
+            .and_then(|v| v.to_str().ok()),
+        EXEC_SUBPROTOCOLS,
+    );
+
+    let params = parse_query_multi(req.uri().query().unwrap_or(""));
+    let mut command = Vec::new();
+    let mut stdin = false;
+    let mut stdout = true;
+    let mut stderr = true;
+    let mut container: Option<String> = None;
+    for (k, v) in params {
+        match k.as_str() {
+            "command" => command.push(v),
+            "stdin" => stdin = v == "true" || v == "1",
+            "stdout" => stdout = v == "true" || v == "1",
+            "stderr" => stderr = v == "true" || v == "1",
+            "container" if !v.is_empty() => container = Some(v),
+            _ => {}
+        }
+    }
+
+    let on_upgrade = hyper::upgrade::on(&mut req);
+    let logs = Arc::clone(log_registry);
+    let ns_owned = ns.to_string();
+    let name_owned = name.to_string();
+
+    tokio::spawn(async move {
+        let Ok(upgraded) = on_upgrade.await else {
+            return;
+        };
+        let mut ws = TokioIo::new(upgraded);
+        if is_attach {
+            run_attach_session(&mut ws, &logs, &ns_owned, &name_owned, container.as_deref()).await;
+        } else {
+            run_exec_session(&mut ws, command, stdin, stdout, stderr).await;
+        }
+    });
+
+    let mut resp = Response::new(ShimBody::Full(None));
+    *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    *resp.version_mut() = version;
+    resp.headers_mut()
+        .insert(UPGRADE, HeaderValue::from_static("websocket"));
+    resp.headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+    if let Ok(val) = HeaderValue::from_str(&accept_key) {
+        resp.headers_mut().insert(SEC_WEBSOCKET_ACCEPT, val);
+    }
+    if let Some(proto) = negotiated {
+        resp.headers_mut()
+            .insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(proto));
+    }
+    resp
+}
+
+async fn run_exec_session<IO>(
+    ws: &mut IO,
+    command: Vec<String>,
+    stdin: bool,
+    stdout: bool,
+    stderr: bool,
+) where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    if command.is_empty() {
+        let status = json!({
+            "metadata": {},
+            "status": "Failure",
+            "message": "command is required for exec",
+            "reason": "BadRequest",
+            "code": 400
+        });
+        let _ = write_ws_channel_frame(ws, CHANNEL_ERROR, status.to_string().as_bytes()).await;
+        let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
+        return;
+    }
+
+    let mut req = ExecRequest::new(command);
+    req.stdin = stdin;
+    req.stdout = stdout;
+    req.stderr = stderr;
+    req.timeout = Some(Duration::from_secs(30));
+
+    let mut session = match PodExecSession::spawn(req) {
+        Ok(s) => s,
+        Err(e) => {
+            let status = json!({
+                "metadata": {},
+                "status": "Failure",
+                "message": e.to_string(),
+                "reason": "InternalError",
+                "code": 500
+            });
+            let _ = write_ws_channel_frame(ws, CHANNEL_ERROR, status.to_string().as_bytes()).await;
+            let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
+            return;
+        }
+    };
+
+    let mut child_stdin = session.take_stdin();
+    let mut exit_code = 0i32;
+
+    loop {
+        tokio::select! {
+            chunk = session.next_chunk() => {
+                match chunk {
+                    Some(ExecOutputChunk::Stdout(b)) => {
+                        if write_ws_channel_frame(ws, CHANNEL_STDOUT, &b).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some(ExecOutputChunk::Stderr(b)) => {
+                        if write_ws_channel_frame(ws, CHANNEL_STDERR, &b).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some(ExecOutputChunk::Exit(code)) => {
+                        exit_code = code;
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            frame = read_ws_frame(ws) => {
+                match frame {
+                    Ok(Some((WS_OP_CLOSE, _))) | Ok(None) | Err(_) => {
+                        drop(child_stdin.take());
+                        break;
+                    }
+                    Ok(Some((WS_OP_PING, payload))) => {
+                        let _ = write_ws_frame(ws, WS_OP_PONG, &payload).await;
+                    }
+                    Ok(Some((WS_OP_BINARY | WS_OP_TEXT | WS_OP_CONTINUATION, payload))) => {
+                        if let Some((&ch, data)) = payload.split_first() {
+                            if ch == CHANNEL_STDIN {
+                                if let Some(ref mut sin) = child_stdin {
+                                    let _ = sin.write_all(data).await;
+                                    let _ = sin.flush().await;
+                                }
+                            } else if ch == CHANNEL_CLOSE && data.first() == Some(&CHANNEL_STDIN) {
+                                drop(child_stdin.take());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let status_json = if exit_code == 0 {
+        json!({
+            "metadata": {},
+            "status": "Success"
+        })
+    } else {
+        json!({
+            "metadata": {},
+            "status": "Failure",
+            "message": format!("command terminated with exit code {exit_code}"),
+            "reason": "NonZeroExitCode",
+            "details": {
+                "causes": [{
+                    "reason": "ExitCode",
+                    "message": exit_code.to_string()
+                }]
+            }
+        })
+    };
+    let _ = write_ws_channel_frame(ws, CHANNEL_ERROR, status_json.to_string().as_bytes()).await;
+    let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
+}
+
+async fn run_attach_session<IO>(
+    ws: &mut IO,
+    log_registry: &Arc<PodLogRegistry>,
+    ns: &str,
+    name: &str,
+    container: Option<&str>,
+) where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let key = match container {
+        Some(c) if !c.is_empty() => format!("pods/{ns}/{name}/{c}"),
+        _ => format!("pods/{ns}/{name}"),
+    };
+    let buf = log_registry.get_or_create(&key).await;
+    let (snapshot, mut rx) = buf.follow(&LogQuery::default());
+    for line in snapshot {
+        let mut out = line.into_bytes();
+        out.push(b'\n');
+        if write_ws_channel_frame(ws, CHANNEL_STDOUT, &out)
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+
+    loop {
+        tokio::select! {
+            entry = rx.recv() => {
+                match entry {
+                    Ok(e) => {
+                        let ch = match e.stream {
+                            LogStreamKind::Stdout => CHANNEL_STDOUT,
+                            LogStreamKind::Stderr => CHANNEL_STDERR,
+                        };
+                        let mut out = e.line.into_bytes();
+                        out.push(b'\n');
+                        if write_ws_channel_frame(ws, ch, &out).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            frame = read_ws_frame(ws) => {
+                match frame {
+                    Ok(Some((WS_OP_CLOSE, _))) | Ok(None) | Err(_) => break,
+                    Ok(Some((WS_OP_PING, payload))) => {
+                        let _ = write_ws_frame(ws, WS_OP_PONG, &payload).await;
+                    }
+                    Ok(Some((WS_OP_BINARY | WS_OP_TEXT, payload))) => {
+                        if let Some((&ch, data)) = payload.split_first()
+                            && ch == CHANNEL_CLOSE
+                            && data.first() == Some(&CHANNEL_STDIN)
+                        {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let status = json!({ "metadata": {}, "status": "Success" });
+    let _ = write_ws_channel_frame(ws, CHANNEL_ERROR, status.to_string().as_bytes()).await;
+    let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
+}
+
+pub(crate) fn handle_pod_portforward(
+    mut req: Request<Incoming>,
+    store: &Store,
+    ns: &str,
+    name: &str,
+    version: Version,
+) -> Response<ShimBody> {
+    let pod_key = format!("k8s/v1/pods/{ns}/{name}");
+    let Some(entry) = store.get(pod_key.as_bytes()) else {
+        return json_err_response(
+            StatusCode::NOT_FOUND,
+            "NotFound",
+            &format!("pods \"{name}\" not found"),
+            version,
+        );
+    };
+
+    if !is_websocket_upgrade(&req) {
+        return json_err_response(
+            StatusCode::BAD_REQUEST,
+            "BadRequest",
+            "Upgrade request required",
+            version,
+        );
+    }
+
+    let pod_obj = serde_json::from_slice::<Value>(&entry.value).unwrap_or_else(|_| json!({}));
+    let pod_ip = pod_obj
+        .get("status")
+        .and_then(|s| s.get("podIP"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<IpAddr>().ok())
+        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+
+    let params = parse_query_multi(req.uri().query().unwrap_or(""));
+    let mut ports: Vec<u16> = Vec::new();
+    for (k, v) in params {
+        if k == "ports" {
+            for part in v.split(',') {
+                if let Ok(p) = part.trim().parse::<u16>() {
+                    ports.push(p);
+                }
+            }
+        }
+    }
+    let target_port = ports.first().copied().unwrap_or(80);
+    let target_addr = SocketAddr::new(pod_ip, target_port);
+
+    let client_key = req
+        .headers()
+        .get(SEC_WEBSOCKET_KEY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let accept_key = websocket_accept_key(&client_key);
+    let negotiated = negotiate_subprotocol(
+        req.headers()
+            .get(SEC_WEBSOCKET_PROTOCOL)
+            .and_then(|v| v.to_str().ok()),
+        PORTFORWARD_SUBPROTOCOLS,
+    );
+
+    let on_upgrade = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        let Ok(upgraded) = on_upgrade.await else {
+            return;
+        };
+        let mut ws = TokioIo::new(upgraded);
+        run_portforward_session(&mut ws, target_addr, target_port).await;
+    });
+
+    let mut resp = Response::new(ShimBody::Full(None));
+    *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    *resp.version_mut() = version;
+    resp.headers_mut()
+        .insert(UPGRADE, HeaderValue::from_static("websocket"));
+    resp.headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+    if let Ok(val) = HeaderValue::from_str(&accept_key) {
+        resp.headers_mut().insert(SEC_WEBSOCKET_ACCEPT, val);
+    }
+    if let Some(proto) = negotiated {
+        resp.headers_mut()
+            .insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(proto));
+    }
+    resp
+}
+
+async fn run_portforward_session<IO>(ws: &mut IO, target_addr: SocketAddr, port: u16)
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let port_le = port.to_le_bytes();
+    // Announce data channel (0) and error channel (1) with 2-byte little-endian port headers.
+    if write_ws_channel_frame(ws, 0, &port_le).await.is_err()
+        || write_ws_channel_frame(ws, 1, &port_le).await.is_err()
+    {
+        return;
+    }
+
+    let mut tcp =
+        match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target_addr)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                let msg = format!("error forwarding port {port}: {e}");
+                let _ = write_ws_channel_frame(ws, 1, msg.as_bytes()).await;
+                let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
+                return;
+            }
+            Err(_) => {
+                let msg = format!("timed out connecting to {target_addr}");
+                let _ = write_ws_channel_frame(ws, 1, msg.as_bytes()).await;
+                let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
+                return;
+            }
+        };
+
+    let mut tcp_buf = [0u8; 8192];
+    loop {
+        tokio::select! {
+            res = tcp.read(&mut tcp_buf) => {
+                match res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if write_ws_channel_frame(ws, 0, &tcp_buf[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            frame = read_ws_frame(ws) => {
+                match frame {
+                    Ok(Some((WS_OP_CLOSE, _))) | Ok(None) | Err(_) => break,
+                    Ok(Some((WS_OP_PING, payload))) => {
+                        let _ = write_ws_frame(ws, WS_OP_PONG, &payload).await;
+                    }
+                    Ok(Some((WS_OP_BINARY | WS_OP_TEXT, payload))) => {
+                        if let Some((&ch, data)) = payload.split_first() {
+                            if ch == 0 {
+                                if tcp.write_all(data).await.is_err() {
+                                    break;
+                                }
+                            } else if ch == CHANNEL_CLOSE && data.first() == Some(&0) {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
+}
+
+fn parse_proxy_name(raw_name: &str) -> (&str, Option<u16>) {
+    // Supports "name", "name:port", "http:name:port", "https:name:port"
+    let parts: Vec<&str> = raw_name.split(':').collect();
+    match parts.as_slice() {
+        [name] => (name, None),
+        [a, b] => {
+            if let Ok(port) = b.parse::<u16>() {
+                (a, Some(port))
+            } else {
+                (b, None)
+            }
+        }
+        [_scheme, name, port_str] => (name, port_str.parse::<u16>().ok()),
+        _ => (raw_name, None),
+    }
+}
+
+fn resolve_service_proxy_target(
+    store: &Store,
+    ns: &str,
+    svc_name: &str,
+    explicit_port: Option<u16>,
+) -> Result<SocketAddr, (StatusCode, &'static str, String)> {
+    let svc_key = format!("k8s/v1/services/{ns}/{svc_name}");
+    let Some(svc_entry) = store.get(svc_key.as_bytes()) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "NotFound",
+            format!("services \"{svc_name}\" not found"),
+        ));
+    };
+    let svc_obj = serde_json::from_slice::<Value>(&svc_entry.value).unwrap_or_else(|_| json!({}));
+
+    // 1. Check Endpoints object
+    let ep_key = format!("k8s/v1/endpoints/{ns}/{svc_name}");
+    if let Some(ep_entry) = store.get(ep_key.as_bytes())
+        && let Ok(ep_obj) = serde_json::from_slice::<Value>(&ep_entry.value)
+        && let Some(subsets) = ep_obj.get("subsets").and_then(Value::as_array)
+    {
+        for subset in subsets {
+            let ip = subset
+                .get("addresses")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|a| a.get("ip"))
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<IpAddr>().ok());
+            let port = explicit_port.or_else(|| {
+                subset
+                    .get("ports")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|p| p.get("port"))
+                    .and_then(Value::as_u64)
+                    .map(|p| p as u16)
+            });
+            if let (Some(ip), Some(port)) = (ip, port) {
+                return Ok(SocketAddr::new(ip, port));
+            }
+        }
+    }
+
+    // 2. Check discovery.k8s.io/v1 EndpointSlice objects
+    let slice_prefix = format!("k8s/discovery.k8s.io/v1/endpointslices/{ns}/");
+    for entry in store.list_prefix(slice_prefix.as_bytes()) {
+        let Ok(slice_obj) = serde_json::from_slice::<Value>(&entry.value) else {
+            continue;
+        };
+        let matches_svc = slice_obj
+            .get("metadata")
+            .and_then(|m| m.get("labels"))
+            .and_then(|l| l.get("kubernetes.io/service-name"))
+            .and_then(Value::as_str)
+            == Some(svc_name);
+        if !matches_svc {
+            continue;
+        }
+        let port = explicit_port.or_else(|| {
+            slice_obj
+                .get("ports")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|p| p.get("port"))
+                .and_then(Value::as_u64)
+                .map(|p| p as u16)
+        });
+        if let Some(endpoints) = slice_obj.get("endpoints").and_then(Value::as_array) {
+            for ep in endpoints {
+                let ready = ep
+                    .get("conditions")
+                    .and_then(|c| c.get("ready"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if !ready {
+                    continue;
+                }
+                let ip = ep
+                    .get("addresses")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<IpAddr>().ok());
+                if let (Some(ip), Some(port)) = (ip, port) {
+                    return Ok(SocketAddr::new(ip, port));
+                }
+            }
+        }
+    }
+
+    // 3. Fallback: match Pods by Service.spec.selector
+    if let Some(selector) = svc_obj
+        .get("spec")
+        .and_then(|s| s.get("selector"))
+        .and_then(Value::as_object)
+        && !selector.is_empty()
+    {
+        let target_port = explicit_port
+            .or_else(|| {
+                svc_obj
+                    .get("spec")
+                    .and_then(|s| s.get("ports"))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|p| {
+                        p.get("targetPort")
+                            .and_then(Value::as_u64)
+                            .or_else(|| p.get("port").and_then(Value::as_u64))
+                    })
+                    .map(|p| p as u16)
+            })
+            .unwrap_or(80);
+        let pod_prefix = format!("k8s/v1/pods/{ns}/");
+        for entry in store.list_prefix(pod_prefix.as_bytes()) {
+            let Ok(pod_obj) = serde_json::from_slice::<Value>(&entry.value) else {
+                continue;
+            };
+            let labels = pod_obj
+                .get("metadata")
+                .and_then(|m| m.get("labels"))
+                .and_then(Value::as_object);
+            let matched = labels.is_some_and(|l| {
+                selector
+                    .iter()
+                    .all(|(k, v)| l.get(k).and_then(Value::as_str) == v.as_str())
+            });
+            if !matched {
+                continue;
+            }
+            if let Some(ip) = pod_obj
+                .get("status")
+                .and_then(|s| s.get("podIP"))
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<IpAddr>().ok())
+            {
+                return Ok(SocketAddr::new(ip, target_port));
+            }
+        }
+    }
+
+    Err((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "ServiceUnavailable",
+        format!("no endpoints available for service \"{svc_name}\" in namespace \"{ns}\""),
+    ))
+}
+
+fn resolve_pod_proxy_target(
+    store: &Store,
+    ns: &str,
+    pod_name: &str,
+    explicit_port: Option<u16>,
+) -> Result<SocketAddr, (StatusCode, &'static str, String)> {
+    let pod_key = format!("k8s/v1/pods/{ns}/{pod_name}");
+    let Some(entry) = store.get(pod_key.as_bytes()) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "NotFound",
+            format!("pods \"{pod_name}\" not found"),
+        ));
+    };
+    let pod_obj = serde_json::from_slice::<Value>(&entry.value).unwrap_or_else(|_| json!({}));
+    let Some(ip) = pod_obj
+        .get("status")
+        .and_then(|s| s.get("podIP"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<IpAddr>().ok())
+    else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ServiceUnavailable",
+            format!("pod \"{pod_name}\" has no assigned podIP"),
+        ));
+    };
+    let port = explicit_port
+        .or_else(|| {
+            pod_obj
+                .get("spec")
+                .and_then(|s| s.get("containers"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|c| c.get("ports"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|p| p.get("containerPort"))
+                .and_then(Value::as_u64)
+                .map(|p| p as u16)
+        })
+        .unwrap_or(80);
+    Ok(SocketAddr::new(ip, port))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_resource_proxy(
+    store: &Store,
+    plural: &str,
+    ns: &str,
+    raw_name: &str,
+    subpath: Option<&str>,
+    raw_query: Option<&str>,
+    method: &Method,
+    content_type: Option<&str>,
+    body: &[u8],
+    version: Version,
+) -> Response<ShimBody> {
+    let (name, explicit_port) = parse_proxy_name(raw_name);
+    let target = match plural {
+        "services" => resolve_service_proxy_target(store, ns, name, explicit_port),
+        "pods" => resolve_pod_proxy_target(store, ns, name, explicit_port),
+        _ => Err((
+            StatusCode::NOT_FOUND,
+            "NotFound",
+            format!("proxy subresource not supported for {plural}"),
+        )),
+    };
+
+    let target_addr = match target {
+        Ok(addr) => addr,
+        Err((status, reason, msg)) => return json_err_response(status, reason, &msg, version),
+    };
+
+    let mut path_and_query = match subpath {
+        Some(p) if !p.is_empty() => format!("/{p}"),
+        _ => "/".to_string(),
+    };
+    if let Some(q) = raw_query
+        && !q.is_empty()
+    {
+        path_and_query.push('?');
+        path_and_query.push_str(q);
+    }
+
+    let mut stream =
+        match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target_addr)).await {
+            Ok(Ok(s)) => s,
+            _ => {
+                return json_err_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "ServiceUnavailable",
+                    &format!("failed to connect to proxy target {target_addr}"),
+                    version,
+                );
+            }
+        };
+
+    let ct_header = content_type
+        .map(|ct| format!("Content-Type: {ct}\r\n"))
+        .unwrap_or_default();
+    let req_head = format!(
+        "{method} {path_and_query} HTTP/1.1\r\nHost: {target_addr}\r\n{ct_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    if stream.write_all(req_head.as_bytes()).await.is_err()
+        || (!body.is_empty() && stream.write_all(body).await.is_err())
+    {
+        return json_err_response(
+            StatusCode::BAD_GATEWAY,
+            "BadGateway",
+            "failed to send request to proxy target",
+            version,
+        );
+    }
+
+    let mut raw_resp = Vec::new();
+    if tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw_resp))
+        .await
+        .is_err()
+    {
+        return json_err_response(
+            StatusCode::GATEWAY_TIMEOUT,
+            "Timeout",
+            "proxy target timed out",
+            version,
+        );
+    }
+
+    let Some(split_pos) = raw_resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return json_err_response(
+            StatusCode::BAD_GATEWAY,
+            "BadGateway",
+            "malformed HTTP response from proxy target",
+            version,
+        );
+    };
+    let head_str = String::from_utf8_lossy(&raw_resp[..split_pos]);
+    let resp_body = Bytes::copy_from_slice(&raw_resp[split_pos + 4..]);
+
+    let mut lines = head_str.split("\r\n");
+    let status_code = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .and_then(|c| StatusCode::from_u16(c).ok())
+        .unwrap_or(StatusCode::OK);
+
+    let mut resp = Response::new(ShimBody::Full(Some(resp_body)));
+    *resp.status_mut() = status_code;
+    *resp.version_mut() = version;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let k_lower = k.trim().to_ascii_lowercase();
+            if k_lower == "content-type"
+                && let Ok(hv) = HeaderValue::from_str(v.trim())
+            {
+                resp.headers_mut().insert(CONTENT_TYPE, hv);
+            } else if k_lower.starts_with("x-")
+                && let (Ok(hn), Ok(hv)) = (
+                    HeaderName::from_bytes(k.trim().as_bytes()),
+                    HeaderValue::from_str(v.trim()),
+                )
+            {
+                resp.headers_mut().insert(hn, hv);
+            }
+        }
+    }
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc6455_websocket_accept_key_matches_spec_vector() {
+        assert_eq!(
+            websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[test]
+    fn subprotocol_negotiation_prefers_v5_channel() {
+        assert_eq!(
+            negotiate_subprotocol(
+                Some("v4.channel.k8s.io, v5.channel.k8s.io"),
+                EXEC_SUBPROTOCOLS
+            ),
+            Some("v5.channel.k8s.io")
+        );
+        assert_eq!(
+            negotiate_subprotocol(Some("v4.channel.k8s.io"), EXEC_SUBPROTOCOLS),
+            Some("v4.channel.k8s.io")
+        );
+        assert_eq!(
+            negotiate_subprotocol(Some("unknown"), EXEC_SUBPROTOCOLS),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_proxy_name_handles_scheme_and_port() {
+        assert_eq!(parse_proxy_name("web"), ("web", None));
+        assert_eq!(parse_proxy_name("web:8080"), ("web", Some(8080)));
+        assert_eq!(parse_proxy_name("http:web:8080"), ("web", Some(8080)));
+    }
+}

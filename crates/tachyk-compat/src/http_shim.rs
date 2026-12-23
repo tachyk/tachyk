@@ -17,6 +17,9 @@ use crate::patch::{
 use crate::resources::{
     ResourceMeta, builtin_api_groups, builtin_resource_list, lookup_builtin_resource,
 };
+use crate::streaming::{
+    handle_pod_exec_or_attach, handle_pod_log, handle_pod_portforward, handle_resource_proxy,
+};
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Response, StatusCode, Version};
 use http_body_util::BodyExt;
@@ -36,6 +39,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tachyk_agent::streams::PodLogRegistry;
 use tachyk_security::{RbacEngine, Verb, extract_cn_from_der};
 use tachyk_store::{Store, WatchEventKind};
 use tokio::net::TcpListener;
@@ -81,6 +85,8 @@ pub struct HttpShimConfig {
     pub tls_config: Option<Arc<rustls::ServerConfig>>,
     /// Optional AuthN + RBAC enforcement. `None` preserves open local dev mode.
     pub auth: Option<HttpAuthConfig>,
+    /// Shared pod log ring-buffer registry for `/pods/{name}/log` and `/attach`.
+    pub log_registry: Arc<PodLogRegistry>,
 }
 
 impl Default for HttpShimConfig {
@@ -89,6 +95,7 @@ impl Default for HttpShimConfig {
             bookmark_interval: Duration::from_secs(5),
             tls_config: None,
             auth: None,
+            log_registry: PodLogRegistry::new(),
         }
     }
 }
@@ -106,6 +113,10 @@ fn next_uid() -> String {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
     format!("tachyk-{ns:016x}-{seq:08x}")
+}
+
+pub(crate) fn k8s_status_error_value(code: u16, reason: &str, message: &str) -> Value {
+    k8s_status_error(code, reason, message)
 }
 
 fn k8s_status_error(code: u16, reason: &str, message: &str) -> Value {
@@ -298,6 +309,7 @@ struct ParsedRoute<'a> {
     namespace: Option<&'a str>,
     name: Option<&'a str>,
     subresource: Option<&'a str>,
+    subpath: Option<String>,
 }
 
 fn parse_resource_route(path: &str) -> Option<ParsedRoute<'_>> {
@@ -323,6 +335,7 @@ fn parse_group_tail<'a>(group: String, tail: &[&'a str]) -> Option<ParsedRoute<'
             namespace: Some(ns),
             name: None,
             subresource: None,
+            subpath: None,
         }),
         ["namespaces", ns, plural, name] => Some(ParsedRoute {
             group,
@@ -330,6 +343,7 @@ fn parse_group_tail<'a>(group: String, tail: &[&'a str]) -> Option<ParsedRoute<'
             namespace: Some(ns),
             name: Some(name),
             subresource: None,
+            subpath: None,
         }),
         ["namespaces", ns, plural, name, sub] => Some(ParsedRoute {
             group,
@@ -337,13 +351,25 @@ fn parse_group_tail<'a>(group: String, tail: &[&'a str]) -> Option<ParsedRoute<'
             namespace: Some(ns),
             name: Some(name),
             subresource: Some(sub),
+            subpath: None,
         }),
+        ["namespaces", ns, plural, name, "proxy", rest @ ..] if !rest.is_empty() => {
+            Some(ParsedRoute {
+                group,
+                plural,
+                namespace: Some(ns),
+                name: Some(name),
+                subresource: Some("proxy"),
+                subpath: Some(rest.join("/")),
+            })
+        }
         [plural] => Some(ParsedRoute {
             group,
             plural,
             namespace: None,
             name: None,
             subresource: None,
+            subpath: None,
         }),
         [plural, name] => Some(ParsedRoute {
             group,
@@ -351,6 +377,7 @@ fn parse_group_tail<'a>(group: String, tail: &[&'a str]) -> Option<ParsedRoute<'
             namespace: None,
             name: Some(name),
             subresource: None,
+            subpath: None,
         }),
         [plural, name, sub] => Some(ParsedRoute {
             group,
@@ -358,6 +385,7 @@ fn parse_group_tail<'a>(group: String, tail: &[&'a str]) -> Option<ParsedRoute<'
             namespace: None,
             name: Some(name),
             subresource: Some(sub),
+            subpath: None,
         }),
         _ => None,
     }
@@ -670,7 +698,7 @@ struct ShimState {
     config: HttpShimConfig,
 }
 
-enum ShimBody {
+pub(crate) enum ShimBody {
     Full(Option<Bytes>),
     Stream(mpsc::Receiver<Bytes>),
 }
@@ -806,7 +834,7 @@ where
                                     }
                                 });
                                 let _ =
-                                    builder.serve_connection(TokioIo::new(tls_stream), svc).await;
+                                    builder.serve_connection_with_upgrades(TokioIo::new(tls_stream), svc).await;
                             }
                         } else {
                             let svc = service_fn(move |req: Request<Incoming>| {
@@ -815,7 +843,7 @@ where
                                     Ok::<_, Infallible>(handle_request(req, st, None).await)
                                 }
                             });
-                            let _ = builder.serve_connection(TokioIo::new(stream), svc).await;
+                            let _ = builder.serve_connection_with_upgrades(TokioIo::new(stream), svc).await;
                         }
                     });
                 }
@@ -1192,6 +1220,54 @@ async fn dispatch_request(
         );
     }
 
+    // Pod streaming subresources (must run before consuming req.into_body() for WebSocket upgrades).
+    if route.group == "v1"
+        && route.plural == "pods"
+        && let (Some(ns), Some(name), Some(sub)) = (route.namespace, route.name, route.subresource)
+    {
+        match sub {
+            "log" if method == Method::GET => {
+                return handle_pod_log(
+                    &state.store,
+                    &state.config.log_registry,
+                    ns,
+                    name,
+                    &query,
+                    version,
+                )
+                .await;
+            }
+            "exec" if method == Method::GET || method == Method::POST => {
+                return handle_pod_exec_or_attach(
+                    req,
+                    &state.store,
+                    &state.config.log_registry,
+                    ns,
+                    name,
+                    false,
+                    version,
+                );
+            }
+            "attach" if method == Method::GET || method == Method::POST => {
+                return handle_pod_exec_or_attach(
+                    req,
+                    &state.store,
+                    &state.config.log_registry,
+                    ns,
+                    name,
+                    true,
+                    version,
+                );
+            }
+            "portforward" if method == Method::GET || method == Method::POST => {
+                return handle_pod_portforward(req, &state.store, ns, name, version);
+            }
+            _ => {}
+        }
+    }
+
+    let raw_query = req.uri().query().map(str::to_string);
+
     // Collect request body (bounded to MAX_REQUEST_BODY_BYTES).
     let body_bytes = match req.into_body().collect().await {
         Ok(collected) => {
@@ -1215,6 +1291,25 @@ async fn dispatch_request(
 
     let store = &state.store;
     if let Some(sub) = route.subresource {
+        if sub == "proxy"
+            && route.group == "v1"
+            && (route.plural == "services" || route.plural == "pods")
+            && let (Some(ns), Some(name)) = (route.namespace, route.name)
+        {
+            return handle_resource_proxy(
+                store,
+                route.plural,
+                ns,
+                name,
+                route.subpath.as_deref(),
+                raw_query.as_deref(),
+                &method,
+                content_type.as_deref(),
+                &body_bytes,
+                version,
+            )
+            .await;
+        }
         if sub != "status" || !meta.has_status {
             let err = k8s_status_error(
                 404,
