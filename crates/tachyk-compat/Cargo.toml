@@ -17,6 +17,7 @@ serde_json.workspace = true
 serde_yaml.workspace = true
 tachyk-net = { path = "../tachyk-net" }
 tachyk-scheduler = { path = "../tachyk-scheduler" }
+tachyk-security = { path = "../tachyk-security" }
 tachyk-store = { path = "../tachyk-store" }
 thiserror.workspace = true
 tokio.workspace = true
