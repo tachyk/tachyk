@@ -1585,6 +1585,7 @@ dependencies = [
  "serde_yaml",
  "tachyk-net",
  "tachyk-scheduler",
+ "tachyk-security",
  "tachyk-store",
  "tempfile",
  "thiserror",

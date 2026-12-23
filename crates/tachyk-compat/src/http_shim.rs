@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tachyk_security::{RbacEngine, Verb, extract_cn_from_der};
 use tachyk_store::{Store, WatchEventKind};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -29,6 +30,28 @@ const WATCH_BROADCAST_CAPACITY: usize = 4096;
 const WATCH_HISTORY_CAPACITY: usize = 4096;
 const WATCH_CLIENT_CHANNEL_CAPACITY: usize = 512;
 
+/// Optional authentication and RBAC policy configuration for the Kubernetes HTTP shim.
+#[derive(Clone)]
+pub struct HttpAuthConfig {
+    /// RBAC policy engine used to authorize every Kubernetes API request.
+    pub rbac: Arc<RbacEngine>,
+    /// Static bearer token -> subject mapping (e.g. `"tok-admin" -> "admin"`).
+    pub bearer_tokens: HashMap<String, String>,
+    /// Whether to trust the `X-Remote-User` header for authenticating proxies or local tests.
+    pub trust_remote_user: bool,
+}
+
+impl HttpAuthConfig {
+    /// Creates an auth configuration using `rbac` with static bearer tokens.
+    pub fn with_tokens(rbac: Arc<RbacEngine>, bearer_tokens: HashMap<String, String>) -> Self {
+        Self {
+            rbac,
+            bearer_tokens,
+            trust_remote_user: false,
+        }
+    }
+}
+
 /// Runtime configuration for the Kubernetes HTTP/JSON compatibility shim.
 #[derive(Clone)]
 pub struct HttpShimConfig {
@@ -36,6 +59,8 @@ pub struct HttpShimConfig {
     pub bookmark_interval: Duration,
     /// Optional rustls ServerConfig for HTTPS (h2 + http/1.1 via ALPN).
     pub tls_config: Option<Arc<rustls::ServerConfig>>,
+    /// Optional AuthN + RBAC enforcement. `None` preserves open local dev mode.
+    pub auth: Option<HttpAuthConfig>,
 }
 
 impl Default for HttpShimConfig {
@@ -43,6 +68,7 @@ impl Default for HttpShimConfig {
         Self {
             bookmark_interval: Duration::from_secs(5),
             tls_config: None,
+            auth: None,
         }
     }
 }
@@ -583,15 +609,32 @@ where
                     let acceptor = tls_acceptor.clone();
                     tokio::spawn(async move {
                         let builder = AutoConnBuilder::new(TokioExecutor::new());
-                        let svc = service_fn(move |req: Request<Incoming>| {
-                            let st = Arc::clone(&st);
-                            async move { Ok::<_, Infallible>(handle_request(req, st).await) }
-                        });
                         if let Some(acc) = acceptor {
                             if let Ok(tls_stream) = acc.accept(stream).await {
-                                let _ = builder.serve_connection(TokioIo::new(tls_stream), svc).await;
+                                let peer_subject: Option<Arc<str>> = tls_stream
+                                    .get_ref()
+                                    .1
+                                    .peer_certificates()
+                                    .and_then(|certs| certs.first())
+                                    .and_then(|der| extract_cn_from_der(der.as_ref()))
+                                    .map(Arc::<str>::from);
+                                let svc = service_fn(move |req: Request<Incoming>| {
+                                    let st = Arc::clone(&st);
+                                    let peer = peer_subject.clone();
+                                    async move {
+                                        Ok::<_, Infallible>(handle_request(req, st, peer).await)
+                                    }
+                                });
+                                let _ =
+                                    builder.serve_connection(TokioIo::new(tls_stream), svc).await;
                             }
                         } else {
+                            let svc = service_fn(move |req: Request<Incoming>| {
+                                let st = Arc::clone(&st);
+                                async move {
+                                    Ok::<_, Infallible>(handle_request(req, st, None).await)
+                                }
+                            });
                             let _ = builder.serve_connection(TokioIo::new(stream), svc).await;
                         }
                     });
@@ -698,7 +741,57 @@ fn wants_keep_alive(req: &Request<Incoming>) -> bool {
     keep_alive
 }
 
-async fn handle_request(req: Request<Incoming>, state: Arc<ShimState>) -> Response<ShimBody> {
+fn authenticate_request(
+    req: &Request<Incoming>,
+    auth: &HttpAuthConfig,
+    peer_subject: Option<&str>,
+) -> Option<String> {
+    if let Some(raw_auth) = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+    {
+        let token = raw_auth
+            .strip_prefix("Bearer ")
+            .or_else(|| raw_auth.strip_prefix("bearer "))
+            .map(str::trim)?;
+        return auth.bearer_tokens.get(token).cloned();
+    }
+    if let Some(cn) = peer_subject
+        && !cn.is_empty()
+    {
+        return Some(cn.to_string());
+    }
+    if auth.trust_remote_user
+        && let Some(user) = req
+            .headers()
+            .get("x-remote-user")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+        && !user.is_empty()
+    {
+        return Some(user.to_string());
+    }
+    None
+}
+
+fn map_http_verb(method: &Method, has_name: bool, is_watch: bool) -> Option<Verb> {
+    if method == Method::GET && is_watch {
+        return Some(Verb::Watch);
+    }
+    match *method {
+        Method::GET => Some(if has_name { Verb::Get } else { Verb::List }),
+        Method::POST | Method::PUT | Method::PATCH => Some(Verb::Put),
+        Method::DELETE => Some(Verb::Delete),
+        _ => None,
+    }
+}
+
+async fn handle_request(
+    req: Request<Incoming>,
+    state: Arc<ShimState>,
+    peer_subject: Option<Arc<str>>,
+) -> Response<ShimBody> {
     let version = req.version();
     let keep_alive = wants_keep_alive(&req);
     let method = req.method().clone();
@@ -793,9 +886,54 @@ async fn handle_request(req: Request<Incoming>, state: Arc<ShimState>) -> Respon
         return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
     };
 
+    let is_watch =
+        method == Method::GET && query.get("watch").is_some_and(|w| w == "true" || w == "1");
+
+    // Optional AuthN + RBAC enforcement on Kubernetes resource endpoints.
+    if let Some(auth) = state.config.auth.as_ref() {
+        let Some(subject) = authenticate_request(&req, auth, peer_subject.as_deref()) else {
+            let err = k8s_status_error(
+                401,
+                "Unauthorized",
+                "Unauthorized: missing or invalid credentials",
+            );
+            return json_value_response(StatusCode::UNAUTHORIZED, &err, version, keep_alive);
+        };
+        if let Some(verb) = map_http_verb(&method, route.name.is_some(), is_watch) {
+            let rbac_ns = if meta.namespaced {
+                route.namespace
+            } else {
+                None
+            };
+            let rbac_key = match (rbac_ns, route.name) {
+                (Some(ns), Some(name)) => format!("{}/{ns}/{name}", route.plural),
+                (Some(ns), None) => format!("{}/{ns}/", route.plural),
+                (None, Some(name)) => format!("{}/{name}", route.plural),
+                (None, None) => format!("{}/", route.plural),
+            };
+            if !auth
+                .rbac
+                .authorize_resource(&subject, verb, &rbac_key, rbac_ns)
+            {
+                let scope = rbac_ns.unwrap_or("cluster");
+                let err = k8s_status_error(
+                    403,
+                    "Forbidden",
+                    &format!(
+                        "{} is forbidden: User \"{subject}\" cannot {} resource \"{}\" in scope \"{scope}\"",
+                        route.plural,
+                        verb.as_str(),
+                        route.plural
+                    ),
+                );
+                return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+            }
+        }
+    }
+
     // Streaming Watch (GET ...?watch=true) with zero-copy broadcast fan-out,
     // resourceVersion resume, and optional K8s BOOKMARK frames.
-    if method == Method::GET && query.get("watch").is_some_and(|w| w == "true" || w == "1") {
+    if is_watch {
         let prefix = storage_prefix(route.group, route.plural, route.namespace);
         let selector = query.get("labelSelector").cloned().unwrap_or_default();
         let requested_rv = query
@@ -1654,6 +1792,192 @@ mod tests {
             watch_text.contains("BOOKMARK") && watch_text.contains("h2-cm"),
             "h2 watch stream must emit BOOKMARK and h2-cm: {watch_text}"
         );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    async fn http_req_with_headers(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let payload = body.unwrap_or("");
+        let mut extra = String::new();
+        for (k, v) in headers {
+            extra.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        let (head, b) = resp
+            .split_once("\r\n\r\n")
+            .or_else(|| resp.split_once("\n\n"))
+            .unwrap();
+        let code: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (code, b.to_string())
+    }
+
+    #[tokio::test]
+    async fn k8s_http_shim_rbac_authn_401_and_403_enforcement() {
+        use tachyk_security::{PolicyRule, Role, RoleBinding};
+
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let rbac = RbacEngine::with_default_roles();
+        rbac.upsert_role(Role {
+            name: "team-a-dev".to_string(),
+            rules: vec![PolicyRule {
+                verbs: vec![Verb::Get, Verb::List, Verb::Watch, Verb::Put],
+                resource_prefixes: vec!["configmaps/".to_string()],
+                namespaces: vec!["team-a".to_string()],
+            }],
+        });
+        rbac.bind(RoleBinding {
+            subject: "alice".to_string(),
+            role: "team-a-dev".to_string(),
+        });
+
+        let mut tokens = HashMap::new();
+        tokens.insert("tok-admin".to_string(), "admin".to_string());
+        tokens.insert("tok-viewer".to_string(), "viewer".to_string());
+        tokens.insert("tok-alice".to_string(), "alice".to_string());
+
+        let cfg = HttpShimConfig {
+            auth: Some(HttpAuthConfig {
+                rbac,
+                bearer_tokens: tokens,
+                trust_remote_user: true,
+            }),
+            ..HttpShimConfig::default()
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener_with_config(listener, store, cfg, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // Health probes stay open even with RBAC enabled.
+        let (c, b) = http_req(addr, "GET", "/readyz", None).await;
+        assert_eq!(c, 200);
+        assert_eq!(b, "ok");
+
+        // Missing credentials -> 401 Unauthorized K8s Status JSON.
+        let (c, b) = http_req(addr, "GET", "/api/v1/namespaces/default/configmaps", None).await;
+        assert_eq!(c, 401);
+        let status: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(status["kind"], "Status");
+        assert_eq!(status["reason"], "Unauthorized");
+        assert_eq!(status["code"], 401);
+
+        // Invalid bearer token -> 401 Unauthorized.
+        let (c, _) = http_req_with_headers(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/configmaps",
+            &[("Authorization", "Bearer bad-token")],
+            None,
+        )
+        .await;
+        assert_eq!(c, 401);
+
+        // Viewer can list, but cannot create -> 403 Forbidden K8s Status JSON.
+        let (c, _) = http_req_with_headers(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/configmaps",
+            &[("Authorization", "Bearer tok-viewer")],
+            None,
+        )
+        .await;
+        assert_eq!(c, 200);
+
+        let (c, b) = http_req_with_headers(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            &[("Authorization", "Bearer tok-viewer")],
+            Some(r#"{"metadata":{"name":"denied-cm"}}"#),
+        )
+        .await;
+        assert_eq!(c, 403);
+        let status: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(status["kind"], "Status");
+        assert_eq!(status["reason"], "Forbidden");
+        assert_eq!(status["code"], 403);
+
+        // Admin can create and delete.
+        let (c, _) = http_req_with_headers(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            &[("Authorization", "Bearer tok-admin")],
+            Some(r#"{"metadata":{"name":"admin-cm"}}"#),
+        )
+        .await;
+        assert_eq!(c, 201);
+
+        // Namespace-scoped role (alice): allowed on configmaps in team-a, forbidden in team-b and on secrets.
+        let (c, _) = http_req_with_headers(
+            addr,
+            "POST",
+            "/api/v1/namespaces/team-a/configmaps",
+            &[("Authorization", "Bearer tok-alice")],
+            Some(r#"{"metadata":{"name":"a-cm"}}"#),
+        )
+        .await;
+        assert_eq!(c, 201);
+
+        let (c, _) = http_req_with_headers(
+            addr,
+            "POST",
+            "/api/v1/namespaces/team-b/configmaps",
+            &[("Authorization", "Bearer tok-alice")],
+            Some(r#"{"metadata":{"name":"b-cm"}}"#),
+        )
+        .await;
+        assert_eq!(c, 403);
+
+        let (c, _) = http_req_with_headers(
+            addr,
+            "GET",
+            "/api/v1/namespaces/team-a/secrets",
+            &[("Authorization", "Bearer tok-alice")],
+            None,
+        )
+        .await;
+        assert_eq!(c, 403);
+
+        // X-Remote-User authentication when trust_remote_user is enabled.
+        let (c, _) = http_req_with_headers(
+            addr,
+            "DELETE",
+            "/api/v1/namespaces/default/configmaps/admin-cm",
+            &[("X-Remote-User", "admin")],
+            None,
+        )
+        .await;
+        assert_eq!(c, 200);
 
         let _ = tx.send(());
         let _ = srv.await;

@@ -104,9 +104,12 @@ enum Commands {
         /// Path to non-blocking JSONL security audit log.
         #[arg(long)]
         audit_log: Option<PathBuf>,
-        /// Optional HTTP/1.1 Kubernetes API compatibility shim listen address (e.g. 127.0.0.1:6443).
+        /// Optional HTTP/1.1 + HTTP/2 Kubernetes API compatibility shim listen address (e.g. 127.0.0.1:6443).
         #[arg(long)]
         k8s_http: Option<std::net::SocketAddr>,
+        /// Optional static bearer tokens for the K8s HTTP shim in token=subject format (comma-separated).
+        #[arg(long = "k8s-token", value_delimiter = ',')]
+        k8s_tokens: Vec<String>,
         /// Optional embedded live web dashboard HTTP listen address (e.g. 127.0.0.1:8080).
         #[arg(long)]
         dashboard: Option<std::net::SocketAddr>,
@@ -367,6 +370,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             rbac,
             audit_log,
             k8s_http,
+            k8s_tokens,
             dashboard,
         } => {
             let caps = tachyk_api::probe_and_apply_process_tuning(mlock);
@@ -405,6 +409,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 Some(p) => Some(tachyk_security::AuditLogger::open(&p)?),
                 None => None,
             };
+            let k8s_rbac = rbac_eng.clone();
             let security = if tls_cfg.is_some() || rbac_eng.is_some() || audit.is_some() {
                 Some(ServerSecurity {
                     tls_config: tls_cfg,
@@ -488,11 +493,29 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(k8s_addr) = k8s_http {
                 let mut rx_k8s = stop_tx.subscribe();
                 let st_k8s = Arc::clone(&store);
+                let mut bearer_tokens = std::collections::HashMap::new();
+                for pair in &k8s_tokens {
+                    if let Some((tok, subj)) = pair.split_once('=')
+                        && !tok.trim().is_empty()
+                        && !subj.trim().is_empty()
+                    {
+                        bearer_tokens.insert(tok.trim().to_string(), subj.trim().to_string());
+                    }
+                }
+                let k8s_cfg = tachyk_compat::http_shim::HttpShimConfig {
+                    auth: k8s_rbac.map(|eng| tachyk_compat::http_shim::HttpAuthConfig {
+                        rbac: eng,
+                        trust_remote_user: bearer_tokens.is_empty(),
+                        bearer_tokens,
+                    }),
+                    ..tachyk_compat::http_shim::HttpShimConfig::default()
+                };
                 println!("tachyk k8s HTTP/JSON shim listening on http://{k8s_addr}");
                 bg_tasks.push(tokio::spawn(async move {
-                    if let Err(e) = tachyk_compat::http_shim::serve_k8s_http_shim(
+                    if let Err(e) = tachyk_compat::http_shim::serve_k8s_http_shim_with_config(
                         k8s_addr,
                         st_k8s,
+                        k8s_cfg,
                         async move {
                             let _ = rx_k8s.recv().await;
                         },

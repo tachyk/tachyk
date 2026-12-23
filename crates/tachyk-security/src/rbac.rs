@@ -159,12 +159,24 @@ impl RbacEngine {
     /// with zero heap allocations on the hot path.
     #[inline]
     pub fn authorize(&self, subject: &str, verb: Verb, key: &str) -> bool {
+        self.authorize_resource(subject, verb, key, extract_namespace(key))
+    }
+
+    /// Evaluates whether `subject` is authorized to perform `verb` on `key` with an explicit
+    /// optional namespace (used by the Kubernetes HTTP API shim).
+    #[inline]
+    pub fn authorize_resource(
+        &self,
+        subject: &str,
+        verb: Verb,
+        key: &str,
+        namespace: Option<&str>,
+    ) -> bool {
         let snap = Arc::clone(&self.compiled.read());
         let Some(rules) = snap.by_subject.get(subject) else {
             return false;
         };
-        let ns = extract_namespace(key);
-        rules.iter().any(|r| r.matches(verb, key, ns))
+        rules.iter().any(|r| r.matches(verb, key, namespace))
     }
 }
 
@@ -175,7 +187,10 @@ fn extract_namespace(key: &str) -> Option<&str> {
     let mut parts = key.split('/');
     let first = parts.next()?;
     let second = parts.next()?;
-    if matches!(first, "pods" | "services" | "deployments") {
+    if matches!(
+        first,
+        "pods" | "services" | "deployments" | "configmaps" | "secrets"
+    ) {
         if second.is_empty() {
             None
         } else {
