@@ -12,5 +12,8 @@ tachyk-wal = { path = "../tachyk-wal" }
 thiserror.workspace = true
 tokio.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
