@@ -20,6 +20,7 @@ edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+aws-lc-rs = "1"
 base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }

@@ -1,4 +1,5 @@
 pub mod admission;
+mod auth_review;
 mod controllers;
 mod crd;
 pub mod http_shim;
