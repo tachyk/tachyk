@@ -218,44 +218,37 @@ impl EndpointRegistry {
 
 /// Runs the zero-polling Watch loop on `services/` and `pods/` with initial `ListPrefix`
 /// reconciliation and automatic Watch-lag resync.
-pub async fn run_registry_sync<F>(
-    endpoint: Endpoint,
-    registry: Arc<EndpointRegistry>,
-    shutdown: F,
-) where
+pub async fn run_registry_sync<F>(endpoint: Endpoint, registry: Arc<EndpointRegistry>, shutdown: F)
+where
     F: Future<Output = ()>,
 {
     tokio::pin!(shutdown);
 
     'reconnect: loop {
         // Subscribe to BOTH watches BEFORE ListPrefix so zero events can be missed.
-        let (svc_cli, pod_cli) = match tokio::try_join!(
-            Client::connect(&endpoint),
-            Client::connect(&endpoint),
-        ) {
-            Ok(pair) => pair,
-            Err(_) => {
-                tokio::select! {
-                    biased;
-                    () = &mut shutdown => break 'reconnect,
-                    () = tokio::time::sleep(Duration::from_millis(50)) => continue 'reconnect,
+        let (svc_cli, pod_cli) =
+            match tokio::try_join!(Client::connect(&endpoint), Client::connect(&endpoint),) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    tokio::select! {
+                        biased;
+                        () = &mut shutdown => break 'reconnect,
+                        () = tokio::time::sleep(Duration::from_millis(50)) => continue 'reconnect,
+                    }
                 }
-            }
-        };
+            };
 
-        let (mut svc_stream, mut pod_stream) = match tokio::try_join!(
-            svc_cli.watch(SERVICES_PREFIX),
-            pod_cli.watch(PODS_PREFIX),
-        ) {
-            Ok(pair) => pair,
-            Err(_) => {
-                tokio::select! {
-                    biased;
-                    () = &mut shutdown => break 'reconnect,
-                    () = tokio::time::sleep(Duration::from_millis(50)) => continue 'reconnect,
+        let (mut svc_stream, mut pod_stream) =
+            match tokio::try_join!(svc_cli.watch(SERVICES_PREFIX), pod_cli.watch(PODS_PREFIX),) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    tokio::select! {
+                        biased;
+                        () = &mut shutdown => break 'reconnect,
+                        () = tokio::time::sleep(Duration::from_millis(50)) => continue 'reconnect,
+                    }
                 }
-            }
-        };
+            };
 
         // Full ListPrefix reconciliation
         if let Ok(mut list_cli) = Client::connect(&endpoint).await

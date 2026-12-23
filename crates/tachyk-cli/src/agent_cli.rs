@@ -45,9 +45,7 @@ pub async fn run_agent_command(
             res.cpu_millis,
             res.mem_mib,
             agent.active_backend().as_str(),
-            caps.oci_binary
-                .as_ref()
-                .map_or("none", |(n, _)| n.as_str()),
+            caps.oci_binary.as_ref().map_or("none", |(n, _)| n.as_str()),
             caps.linux_user_pid_ns,
             caps.cgroups_v2_mounted,
             caps.cgroups_v2_writable,
@@ -114,16 +112,16 @@ pub async fn run_bench_agent(
                         && let Some(val) = &ev.value
                         && let Ok(p) = Pod::decode(val)
                     {
-                            if p.phase == PodPhase::Succeeded {
-                                latencies_us.push(t0.elapsed().as_secs_f64() * 1e6);
-                                break;
-                            } else if p.phase == PodPhase::Failed {
-                                return Err(format!(
-                                    "pod {key} failed with exit_code={:?}",
-                                    p.runtime_status.exit_code
-                                )
-                                .into());
-                            }
+                        if p.phase == PodPhase::Succeeded {
+                            latencies_us.push(t0.elapsed().as_secs_f64() * 1e6);
+                            break;
+                        } else if p.phase == PodPhase::Failed {
+                            return Err(format!(
+                                "pod {key} failed with exit_code={:?}",
+                                p.runtime_status.exit_code
+                            )
+                            .into());
+                        }
                     }
                 }
             }
@@ -160,17 +158,17 @@ pub async fn run_bench_agent(
                         && let Some(val) = &ev.value
                         && let Ok(p) = Pod::decode(val)
                     {
-                            if p.phase == PodPhase::Succeeded {
-                                latencies_us.push(t0.elapsed().as_secs_f64() * 1e6);
-                                starts.remove(&k);
-                                done += 1;
-                            } else if p.phase == PodPhase::Failed {
-                                return Err(format!(
-                                    "pod {k} failed with exit_code={:?}",
-                                    p.runtime_status.exit_code
-                                )
-                                .into());
-                            }
+                        if p.phase == PodPhase::Succeeded {
+                            latencies_us.push(t0.elapsed().as_secs_f64() * 1e6);
+                            starts.remove(&k);
+                            done += 1;
+                        } else if p.phase == PodPhase::Failed {
+                            return Err(format!(
+                                "pod {k} failed with exit_code={:?}",
+                                p.runtime_status.exit_code
+                            )
+                            .into());
+                        }
                     }
                 }
             }

@@ -61,11 +61,10 @@ impl NodeState {
             .cpu_allocatable_millis
             .saturating_sub(self.used_cpu_millis.saturating_add(pod.cpu_millis))
             as f64;
-        let rem_mem = self
-            .spec
-            .mem_allocatable_mib
-            .saturating_sub(self.used_mem_mib.saturating_add(pod.mem_mib))
-            as f64;
+        let rem_mem =
+            self.spec
+                .mem_allocatable_mib
+                .saturating_sub(self.used_mem_mib.saturating_add(pod.mem_mib)) as f64;
         (((rem_cpu / alloc_cpu) + (rem_mem / alloc_mem)) * 5000.0) as u64
     }
 }

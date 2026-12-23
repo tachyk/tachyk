@@ -12,22 +12,22 @@ use protocol::{
     encode_get_at_rev_payload, encode_list_resp, encode_put_payload, encode_snapshot_stats,
     encode_status, encode_watch_event, encode_write_resp, read_frame, write_frame,
 };
+use rustls::pki_types::ServerName;
 use std::fmt;
 use std::fs;
 use std::future::Future;
-use std::pin::Pin;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use tachyk_security::{AuditLogger, RbacEngine, Verb, extract_cn_from_der};
 use tachyk_store::{Entry, Store, StoreStatus, WatchError, WatchEvent};
 use tachyk_wal::SnapshotStats;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use rustls::pki_types::ServerName;
-use tachyk_security::{AuditLogger, RbacEngine, Verb, extract_cn_from_der};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Endpoint {
@@ -165,7 +165,9 @@ impl Server {
                         .unwrap_or(1)
                         .clamp(2, 4);
                     for _ in 1..count {
-                        if let Ok((extra, _)) = kernel_tune::bind_tuned_tcp_listener(bound_addr, true) {
+                        if let Ok((extra, _)) =
+                            kernel_tune::bind_tuned_tcp_listener(bound_addr, true)
+                        {
                             listeners.push(extra);
                         }
                     }
@@ -291,7 +293,14 @@ async fn handle_tcp_connection(
             .unwrap_or_else(|| "unknown".to_string());
         handle_connection(tls_stream, store, write_backend, security, subject).await;
     } else {
-        handle_connection(stream, store, write_backend, security, "anonymous".to_string()).await;
+        handle_connection(
+            stream,
+            store,
+            write_backend,
+            security,
+            "anonymous".to_string(),
+        )
+        .await;
     }
 }
 
@@ -328,8 +337,7 @@ async fn handle_connection<S>(
     write_backend: Option<Arc<dyn WriteBackend>>,
     security: Option<Arc<ServerSecurity>>,
     subject: String,
-)
-where
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut payload_buf = BytesMut::with_capacity(1024);
@@ -371,8 +379,18 @@ where
                     match decode_get_at_rev_payload(&frame.payload) {
                         Ok((rev, key)) => {
                             let key_str = String::from_utf8_lossy(&key);
-                            if let Err(msg) = check_auth(security.as_ref(), &subject, Verb::Get, &key_str) {
-                                let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, msg.as_bytes(), &mut wire_buf).await;
+                            if let Err(msg) =
+                                check_auth(security.as_ref(), &subject, Verb::Get, &key_str)
+                            {
+                                let _ = write_frame(
+                                    &mut stream,
+                                    Opcode::Error,
+                                    0,
+                                    req_id,
+                                    msg.as_bytes(),
+                                    &mut wire_buf,
+                                )
+                                .await;
                                 continue;
                             }
                             store.get_at_revision(&key, rev)
@@ -393,7 +411,15 @@ where
                 } else {
                     let key_str = String::from_utf8_lossy(&frame.payload);
                     if let Err(msg) = check_auth(security.as_ref(), &subject, Verb::Get, &key_str) {
-                        let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, msg.as_bytes(), &mut wire_buf).await;
+                        let _ = write_frame(
+                            &mut stream,
+                            Opcode::Error,
+                            0,
+                            req_id,
+                            msg.as_bytes(),
+                            &mut wire_buf,
+                        )
+                        .await;
                         continue;
                     }
                     store.get(&frame.payload)
@@ -445,7 +471,15 @@ where
                 };
                 let key_str = String::from_utf8_lossy(&key);
                 if let Err(msg) = check_auth(security.as_ref(), &subject, Verb::Put, &key_str) {
-                    let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, msg.as_bytes(), &mut wire_buf).await;
+                    let _ = write_frame(
+                        &mut stream,
+                        Opcode::Error,
+                        0,
+                        req_id,
+                        msg.as_bytes(),
+                        &mut wire_buf,
+                    )
+                    .await;
                     continue;
                 }
                 let durable = (frame.flags & FLAG_DURABLE) != 0;
@@ -453,23 +487,36 @@ where
                     match wb.put(key, val, durable).await {
                         Ok((rev, drev)) => {
                             encode_write_resp(rev, drev, &mut payload_buf);
-                            if write_frame(&mut stream, Opcode::Ok, 0, req_id, &payload_buf, &mut wire_buf)
-                                .await
-                                .is_err()
+                            if write_frame(
+                                &mut stream,
+                                Opcode::Ok,
+                                0,
+                                req_id,
+                                &payload_buf,
+                                &mut wire_buf,
+                            )
+                            .await
+                            .is_err()
                             {
                                 return;
                             }
                         }
                         Err(e) => {
-                            let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, e.as_bytes(), &mut wire_buf).await;
+                            let _ = write_frame(
+                                &mut stream,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                e.as_bytes(),
+                                &mut wire_buf,
+                            )
+                            .await;
                         }
                     }
                 } else {
                     match store.put(key, val) {
                         Ok(receipt) => {
-                            if durable
-                                && let Err(e) = store.wait_durable(receipt.revision).await
-                            {
+                            if durable && let Err(e) = store.wait_durable(receipt.revision).await {
                                 let _ = write_frame(
                                     &mut stream,
                                     Opcode::Error,
@@ -481,7 +528,11 @@ where
                                 .await;
                                 return;
                             }
-                            encode_write_resp(receipt.revision, store.durable_revision(), &mut payload_buf);
+                            encode_write_resp(
+                                receipt.revision,
+                                store.durable_revision(),
+                                &mut payload_buf,
+                            );
                             if write_frame(
                                 &mut stream,
                                 Opcode::Ok,
@@ -513,90 +564,140 @@ where
             Opcode::Delete => {
                 let key_str = String::from_utf8_lossy(&frame.payload);
                 if let Err(msg) = check_auth(security.as_ref(), &subject, Verb::Delete, &key_str) {
-                    let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, msg.as_bytes(), &mut wire_buf).await;
-                    continue;
-                }
-                if let Some(wb) = &write_backend {
-                let durable = (frame.flags & FLAG_DURABLE) != 0;
-                match wb.delete(frame.payload, durable).await {
-                    Ok(Some((rev, drev))) => {
-                        encode_write_resp(rev, drev, &mut payload_buf);
-                        if write_frame(&mut stream, Opcode::Ok, 0, req_id, &payload_buf, &mut wire_buf)
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    Ok(None) => {
-                        if write_frame(&mut stream, Opcode::NotFound, 0, req_id, &[], &mut wire_buf)
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, e.as_bytes(), &mut wire_buf).await;
-                    }
-                }
-            } else { match store.delete(&frame.payload) {
-                Ok(Some(receipt)) => {
-                    if (frame.flags & FLAG_DURABLE) != 0
-                        && let Err(e) = store.wait_durable(receipt.revision).await
-                    {
-                        let _ = write_frame(
-                            &mut stream,
-                            Opcode::Error,
-                            0,
-                            req_id,
-                            e.to_string().as_bytes(),
-                            &mut wire_buf,
-                        )
-                        .await;
-                        return;
-                    }
-                    encode_write_resp(receipt.revision, store.durable_revision(), &mut payload_buf);
-                    if write_frame(
-                        &mut stream,
-                        Opcode::Ok,
-                        0,
-                        req_id,
-                        &payload_buf,
-                        &mut wire_buf,
-                    )
-                    .await
-                    .is_err()
-                    {
-                        return;
-                    }
-                }
-                Ok(None) => {
-                    if write_frame(&mut stream, Opcode::NotFound, 0, req_id, &[], &mut wire_buf)
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                Err(e) => {
                     let _ = write_frame(
                         &mut stream,
                         Opcode::Error,
                         0,
                         req_id,
-                        e.to_string().as_bytes(),
+                        msg.as_bytes(),
                         &mut wire_buf,
                     )
                     .await;
+                    continue;
                 }
-            }
-            }
+                if let Some(wb) = &write_backend {
+                    let durable = (frame.flags & FLAG_DURABLE) != 0;
+                    match wb.delete(frame.payload, durable).await {
+                        Ok(Some((rev, drev))) => {
+                            encode_write_resp(rev, drev, &mut payload_buf);
+                            if write_frame(
+                                &mut stream,
+                                Opcode::Ok,
+                                0,
+                                req_id,
+                                &payload_buf,
+                                &mut wire_buf,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Ok(None) => {
+                            if write_frame(
+                                &mut stream,
+                                Opcode::NotFound,
+                                0,
+                                req_id,
+                                &[],
+                                &mut wire_buf,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = write_frame(
+                                &mut stream,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                e.as_bytes(),
+                                &mut wire_buf,
+                            )
+                            .await;
+                        }
+                    }
+                } else {
+                    match store.delete(&frame.payload) {
+                        Ok(Some(receipt)) => {
+                            if (frame.flags & FLAG_DURABLE) != 0
+                                && let Err(e) = store.wait_durable(receipt.revision).await
+                            {
+                                let _ = write_frame(
+                                    &mut stream,
+                                    Opcode::Error,
+                                    0,
+                                    req_id,
+                                    e.to_string().as_bytes(),
+                                    &mut wire_buf,
+                                )
+                                .await;
+                                return;
+                            }
+                            encode_write_resp(
+                                receipt.revision,
+                                store.durable_revision(),
+                                &mut payload_buf,
+                            );
+                            if write_frame(
+                                &mut stream,
+                                Opcode::Ok,
+                                0,
+                                req_id,
+                                &payload_buf,
+                                &mut wire_buf,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Ok(None) => {
+                            if write_frame(
+                                &mut stream,
+                                Opcode::NotFound,
+                                0,
+                                req_id,
+                                &[],
+                                &mut wire_buf,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = write_frame(
+                                &mut stream,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                e.to_string().as_bytes(),
+                                &mut wire_buf,
+                            )
+                            .await;
+                        }
+                    }
+                }
             }
             Opcode::ListPrefix => {
                 let key_str = String::from_utf8_lossy(&frame.payload);
                 if let Err(msg) = check_auth(security.as_ref(), &subject, Verb::List, &key_str) {
-                    let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, msg.as_bytes(), &mut wire_buf).await;
+                    let _ = write_frame(
+                        &mut stream,
+                        Opcode::Error,
+                        0,
+                        req_id,
+                        msg.as_bytes(),
+                        &mut wire_buf,
+                    )
+                    .await;
                     continue;
                 }
                 let entries = store.list_prefix(&frame.payload);
@@ -618,7 +719,15 @@ where
             Opcode::Watch => {
                 let key_str = String::from_utf8_lossy(&frame.payload);
                 if let Err(msg) = check_auth(security.as_ref(), &subject, Verb::Watch, &key_str) {
-                    let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, msg.as_bytes(), &mut wire_buf).await;
+                    let _ = write_frame(
+                        &mut stream,
+                        Opcode::Error,
+                        0,
+                        req_id,
+                        msg.as_bytes(),
+                        &mut wire_buf,
+                    )
+                    .await;
                     continue;
                 }
                 // Subscribe before sending initial Ok ack so no events are missed.
@@ -669,8 +778,21 @@ where
                 }
             }
             Opcode::Snapshot => {
-                if let Err(msg) = check_auth(security.as_ref(), &subject, Verb::Cluster, "cluster/snapshot") {
-                    let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, msg.as_bytes(), &mut wire_buf).await;
+                if let Err(msg) = check_auth(
+                    security.as_ref(),
+                    &subject,
+                    Verb::Cluster,
+                    "cluster/snapshot",
+                ) {
+                    let _ = write_frame(
+                        &mut stream,
+                        Opcode::Error,
+                        0,
+                        req_id,
+                        msg.as_bytes(),
+                        &mut wire_buf,
+                    )
+                    .await;
                     continue;
                 }
                 let s = Arc::clone(&store);
@@ -717,8 +839,18 @@ where
                 }
             }
             Opcode::Status => {
-                if let Err(msg) = check_auth(security.as_ref(), &subject, Verb::Cluster, "cluster/status") {
-                    let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, msg.as_bytes(), &mut wire_buf).await;
+                if let Err(msg) =
+                    check_auth(security.as_ref(), &subject, Verb::Cluster, "cluster/status")
+                {
+                    let _ = write_frame(
+                        &mut stream,
+                        Opcode::Error,
+                        0,
+                        req_id,
+                        msg.as_bytes(),
+                        &mut wire_buf,
+                    )
+                    .await;
                     continue;
                 }
                 let st = store.status();
@@ -738,8 +870,18 @@ where
                 }
             }
             Opcode::ClusterStatus => {
-                if let Err(msg) = check_auth(security.as_ref(), &subject, Verb::Cluster, "cluster/raft") {
-                    let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, msg.as_bytes(), &mut wire_buf).await;
+                if let Err(msg) =
+                    check_auth(security.as_ref(), &subject, Verb::Cluster, "cluster/raft")
+                {
+                    let _ = write_frame(
+                        &mut stream,
+                        Opcode::Error,
+                        0,
+                        req_id,
+                        msg.as_bytes(),
+                        &mut wire_buf,
+                    )
+                    .await;
                     continue;
                 }
                 let txt = write_backend
@@ -825,8 +967,9 @@ impl Client {
         };
         let tcp = TcpStream::connect(addr).await?;
         kernel_tune::tune_tcp_stream(&tcp);
-        let sni = ServerName::try_from(server_name.to_string())
-            .map_err(|_| ApiError::InvalidEndpoint(format!("invalid TLS server name: {server_name}")))?;
+        let sni = ServerName::try_from(server_name.to_string()).map_err(|_| {
+            ApiError::InvalidEndpoint(format!("invalid TLS server name: {server_name}"))
+        })?;
         let connector = TlsConnector::from(tls_config);
         let tls = connector.connect(sni, tcp).await?;
         Ok(Self {
@@ -853,7 +996,15 @@ impl Client {
                 Ok(f)
             }
             ClientStream::Tls(s) => {
-                write_frame(s.as_mut(), opcode, flags, req_id, payload, &mut self.wire_buf).await?;
+                write_frame(
+                    s.as_mut(),
+                    opcode,
+                    flags,
+                    req_id,
+                    payload,
+                    &mut self.wire_buf,
+                )
+                .await?;
                 let f = read_frame(s.as_mut()).await?;
                 kernel_tune::set_tcp_quickack(s.get_ref().0);
                 Ok(f)
@@ -933,7 +1084,11 @@ impl Client {
         }
     }
 
-    pub async fn delete(&mut self, key: &[u8], durable: bool) -> Result<Option<(u64, u64)>, ApiError> {
+    pub async fn delete(
+        &mut self,
+        key: &[u8],
+        durable: bool,
+    ) -> Result<Option<(u64, u64)>, ApiError> {
         let flags = if durable { FLAG_DURABLE } else { 0 };
         let resp = self.roundtrip(Opcode::Delete, flags, key).await?;
         match resp.opcode {
@@ -1062,7 +1217,11 @@ mod tests {
         assert_eq!(e.value, Bytes::from_static(b"v2"));
         assert_eq!(e.version, 2);
 
-        let old = client.get_at_revision(b"pods/web-1", 1).await.unwrap().unwrap();
+        let old = client
+            .get_at_revision(b"pods/web-1", 1)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(old.value, Bytes::from_static(b"v1"));
 
         client.put(b"pods/api-1", b"ready", true).await.unwrap();
@@ -1072,7 +1231,10 @@ mod tests {
         // Watch over socket
         let watcher_client = Client::connect(&actual).await.unwrap();
         let mut watch = watcher_client.watch(b"pods/").await.unwrap();
-        client.put(b"pods/worker-1", b"running", false).await.unwrap();
+        client
+            .put(b"pods/worker-1", b"running", false)
+            .await
+            .unwrap();
         let ev = watch.recv().await.unwrap();
         assert_eq!(ev.key, Bytes::from_static(b"pods/worker-1"));
         assert_eq!(ev.value, Some(Bytes::from_static(b"running")));

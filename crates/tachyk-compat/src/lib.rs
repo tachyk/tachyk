@@ -231,7 +231,9 @@ pub fn parse_k8s_yaml(yaml: &str) -> Result<Vec<K8sResource>, CompatError> {
             .ok_or(CompatError::MissingField("apiVersion"))?;
         let kind = raw.kind.ok_or(CompatError::MissingField("kind"))?;
         let meta = raw.metadata.ok_or(CompatError::MissingField("metadata"))?;
-        let name = meta.name.ok_or(CompatError::MissingField("metadata.name"))?;
+        let name = meta
+            .name
+            .ok_or(CompatError::MissingField("metadata.name"))?;
         let namespace = meta.namespace.unwrap_or_else(|| "default".to_string());
 
         match (api_version.as_str(), kind.as_str()) {

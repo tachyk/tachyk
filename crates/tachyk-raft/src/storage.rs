@@ -146,7 +146,11 @@ impl RaftStorage {
         Ok(())
     }
 
-    pub fn append_entries(&mut self, new_entries: &[LogEntry], sync: bool) -> Result<(), RaftError> {
+    pub fn append_entries(
+        &mut self,
+        new_entries: &[LogEntry],
+        sync: bool,
+    ) -> Result<(), RaftError> {
         if new_entries.is_empty() {
             return Ok(());
         }

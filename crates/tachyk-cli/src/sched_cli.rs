@@ -6,9 +6,8 @@ use std::time::{Duration, Instant};
 use tachyk_api::{Client, Endpoint};
 use tachyk_scheduler::{
     DEPLOYMENTS_PREFIX, Deployment, NODES_PREFIX, Node, PODS_PREFIX, Pod, PodPhase, PodRuntimeSpec,
-    PodTemplate, RestartPolicy,
-    Scheduler, SchedulerConfig, Taint, TaintEffect, Toleration, deployment_key, node_key, now_ns,
-    pod_key, verify_no_overcommit,
+    PodTemplate, RestartPolicy, Scheduler, SchedulerConfig, Taint, TaintEffect, Toleration,
+    deployment_key, node_key, now_ns, pod_key, verify_no_overcommit,
 };
 use tachyk_store::{Store, StoreConfig};
 use tokio::sync::oneshot;
@@ -269,7 +268,10 @@ pub async fn run_node_cmd(
                 ready: !not_ready,
             };
             let rev = kv_put(data_dir, addr, &node_key(&name), &node.encode()).await?;
-            println!("NODE_OK name={name} cpu={cpu}m mem={mem}MiB ready={} rev={rev}", node.ready);
+            println!(
+                "NODE_OK name={name} cpu={cpu}m mem={mem}MiB ready={} rev={rev}",
+                node.ready
+            );
         }
         NodeCmd::List => {
             let entries = kv_list(data_dir, addr, NODES_PREFIX).await?;
@@ -440,7 +442,11 @@ pub async fn run_deploy_cmd(
                 if let Ok(d) = Deployment::decode(&e.value) {
                     println!(
                         "{}/{}\treplicas={}\tcpu={}m\tmem={}MiB",
-                        d.namespace, d.name, d.desired_replicas, d.template.cpu_millis, d.template.mem_mib
+                        d.namespace,
+                        d.name,
+                        d.desired_replicas,
+                        d.template.cpu_millis,
+                        d.template.mem_mib
                     );
                 }
             }
@@ -471,7 +477,13 @@ pub async fn run_bench_scheduler(
     }
 }
 
-fn print_sched_metrics(label: &str, nodes: usize, pods: usize, elapsed: Duration, mut lats_ns: Vec<u64>) {
+fn print_sched_metrics(
+    label: &str,
+    nodes: usize,
+    pods: usize,
+    elapsed: Duration,
+    mut lats_ns: Vec<u64>,
+) {
     lats_ns.sort_unstable();
     let n = lats_ns.len().max(1);
     let pct = |p: f64| -> f64 {
@@ -628,7 +640,8 @@ async fn run_remote_sched_bench(
                 taints: Vec::new(),
                 ready: true,
             };
-            cli.put(node_key(&n.name).as_bytes(), &n.encode(), false).await?;
+            cli.put(node_key(&n.name).as_bytes(), &n.encode(), false)
+                .await?;
         }
         // Flush nodes durably before starting pod burst
         let n0 = Node {
@@ -641,7 +654,8 @@ async fn run_remote_sched_bench(
             taints: Vec::new(),
             ready: true,
         };
-        cli.put(node_key(&n0.name).as_bytes(), &n0.encode(), true).await?;
+        cli.put(node_key(&n0.name).as_bytes(), &n0.encode(), true)
+            .await?;
     }
 
     // 2. Open Watch stream before submitting pods so we observe exact scheduling completion
@@ -655,7 +669,11 @@ async fn run_remote_sched_bench(
     let mut submit_tasks = Vec::with_capacity(workers);
     for wid in 0..workers {
         let start = wid * per;
-        let end = if wid + 1 == workers { pods } else { start + per };
+        let end = if wid + 1 == workers {
+            pods
+        } else {
+            start + per
+        };
         let ep = endpoint.clone();
         submit_tasks.push(tokio::spawn(async move {
             let mut cli = Client::connect(&ep).await.expect("connect");

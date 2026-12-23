@@ -293,7 +293,9 @@ fn hardening_edge_cases_large_payloads_special_keys_and_mid_file_corruption() {
         let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
         store.put("empty-value-key", Bytes::new()).unwrap();
         store.put(utf8_key, "hello-welt-привет").unwrap();
-        store.put(binary_key.clone(), vec![0x00u8, 0x01, 0x02, 0xFF]).unwrap();
+        store
+            .put(binary_key.clone(), vec![0x00u8, 0x01, 0x02, 0xFF])
+            .unwrap();
         store.put("large-4mib", big_val.clone()).unwrap();
         for i in 0..10u32 {
             store.put(format!("tail/{i}"), format!("ok-{i}")).unwrap();

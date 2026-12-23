@@ -63,7 +63,9 @@ pub enum FormatError {
     InvalidOp(u8),
     #[error("CRC32 mismatch: expected {expected:#010x}, got {actual:#010x}")]
     CrcMismatch { expected: u32, actual: u32 },
-    #[error("mid-file WAL corruption at offset {offset}: expected CRC {expected:#010x}, got {actual:#010x}")]
+    #[error(
+        "mid-file WAL corruption at offset {offset}: expected CRC {expected:#010x}, got {actual:#010x}"
+    )]
     MidFileCorruption {
         offset: u64,
         expected: u32,
@@ -137,9 +139,15 @@ fn is_valid_frame_at(data: &[u8], offset: usize) -> bool {
     }
     let payload_len =
         u32::from_le_bytes(data[offset..offset + 4].try_into().expect("slice len 4")) as usize;
-    let expected_crc =
-        u32::from_le_bytes(data[offset + 4..offset + 8].try_into().expect("slice len 4"));
-    let Some(frame_end) = offset.checked_add(8).and_then(|n| n.checked_add(payload_len)) else {
+    let expected_crc = u32::from_le_bytes(
+        data[offset + 4..offset + 8]
+            .try_into()
+            .expect("slice len 4"),
+    );
+    let Some(frame_end) = offset
+        .checked_add(8)
+        .and_then(|n| n.checked_add(payload_len))
+    else {
         return false;
     };
     if frame_end > data.len() || payload_len < 17 {
@@ -188,15 +196,21 @@ pub fn decode_wal_frames(data: &[u8]) -> Result<(Vec<WalRecord>, u64, u64), Form
 
         let payload_len =
             u32::from_le_bytes(data[offset..offset + 4].try_into().expect("slice len 4")) as usize;
-        let expected_crc =
-            u32::from_le_bytes(data[offset + 4..offset + 8].try_into().expect("slice len 4"));
+        let expected_crc = u32::from_le_bytes(
+            data[offset + 4..offset + 8]
+                .try_into()
+                .expect("slice len 4"),
+        );
 
         // Clean logical end inside a fallocate()-preallocated zero-filled WAL segment.
         if payload_len == 0 && expected_crc == 0 {
             return Ok((records, offset as u64, 0));
         }
 
-        let Some(frame_end) = offset.checked_add(8).and_then(|n| n.checked_add(payload_len)) else {
+        let Some(frame_end) = offset
+            .checked_add(8)
+            .and_then(|n| n.checked_add(payload_len))
+        else {
             return Ok((records, offset as u64, remaining as u64));
         };
 
@@ -255,7 +269,10 @@ pub fn decode_wal_frames(data: &[u8]) -> Result<(Vec<WalRecord>, u64, u64), Form
     Ok((records, offset as u64, 0))
 }
 
-pub fn encode_snapshot(snapshot_rev: u64, entries: &[SnapshotEntry]) -> Result<Vec<u8>, FormatError> {
+pub fn encode_snapshot(
+    snapshot_rev: u64,
+    entries: &[SnapshotEntry],
+) -> Result<Vec<u8>, FormatError> {
     let mut payload = Vec::new();
     for e in entries {
         let key_len = u32::try_from(e.key.len()).map_err(|_| FormatError::RecordTooLarge)?;
@@ -320,11 +337,16 @@ pub fn decode_snapshot<R: Read>(mut reader: R) -> Result<SnapshotData, FormatErr
         let create_revision = u64::from_le_bytes(payload[pos..pos + 8].try_into().expect("8"));
         let mod_revision = u64::from_le_bytes(payload[pos + 8..pos + 16].try_into().expect("8"));
         let version = u64::from_le_bytes(payload[pos + 16..pos + 24].try_into().expect("8"));
-        let key_len = u32::from_le_bytes(payload[pos + 24..pos + 28].try_into().expect("4")) as usize;
-        let val_len = u32::from_le_bytes(payload[pos + 28..pos + 32].try_into().expect("4")) as usize;
+        let key_len =
+            u32::from_le_bytes(payload[pos + 24..pos + 28].try_into().expect("4")) as usize;
+        let val_len =
+            u32::from_le_bytes(payload[pos + 28..pos + 32].try_into().expect("4")) as usize;
         pos += 32;
 
-        let Some(end) = pos.checked_add(key_len).and_then(|n| n.checked_add(val_len)) else {
+        let Some(end) = pos
+            .checked_add(key_len)
+            .and_then(|n| n.checked_add(val_len))
+        else {
             return Err(FormatError::Truncated);
         };
         if end > payload.len() {

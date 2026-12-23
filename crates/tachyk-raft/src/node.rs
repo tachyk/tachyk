@@ -151,11 +151,7 @@ impl RaftNode {
 
     /// Proposes a Put or Delete command. If this node is the Leader, commits via Raft quorum;
     /// if Follower, forwards transparently to the current Leader; if no quorum/leader, returns error.
-    pub async fn propose(
-        &self,
-        cmd: RaftCommand,
-        durable: bool,
-    ) -> Result<(u64, u64), RaftError> {
+    pub async fn propose(&self, cmd: RaftCommand, durable: bool) -> Result<(u64, u64), RaftError> {
         let (role, leader_id) = {
             let g = self.inner.lock();
             (g.role, g.leader_id)
@@ -307,7 +303,9 @@ impl RaftNode {
             } else {
                 // Reject any queued proposals that arrived while stepping down
                 while let Ok(p) = proposal_rx.try_recv() {
-                    let _ = p.resp_tx.send(Err(RaftError::NotLeader(self.inner.lock().leader_id)));
+                    let _ = p
+                        .resp_tx
+                        .send(Err(RaftError::NotLeader(self.inner.lock().leader_id)));
                 }
                 let sleep_dur = election_deadline.saturating_duration_since(Instant::now());
                 tokio::select! {
@@ -387,11 +385,20 @@ impl RaftNode {
             let req = pre_req.clone();
             let pid = p.id;
             futs.push(tokio::spawn(async move {
-                (pid, tr.send_rpc(pid, &req, Duration::from_millis(120)).await)
+                (
+                    pid,
+                    tr.send_rpc(pid, &req, Duration::from_millis(120)).await,
+                )
             }));
         }
         for f in futs {
-            if let Ok((_pid, Ok(RaftRpc::PreVoteResp { vote_granted: true, .. }))) = f.await {
+            if let Ok((
+                _pid,
+                Ok(RaftRpc::PreVoteResp {
+                    vote_granted: true, ..
+                }),
+            )) = f.await
+            {
                 pre_votes += 1;
             }
         }
@@ -433,7 +440,10 @@ impl RaftNode {
             let req = vote_req.clone();
             let pid = p.id;
             vfuts.push(tokio::spawn(async move {
-                (pid, tr.send_rpc(pid, &req, Duration::from_millis(150)).await)
+                (
+                    pid,
+                    tr.send_rpc(pid, &req, Duration::from_millis(150)).await,
+                )
             }));
         }
         for f in vfuts {
@@ -454,7 +464,10 @@ impl RaftNode {
                     g.role = Role::Follower;
                     return;
                 }
-                if vote_granted && g.role == Role::Candidate && g.storage.hard_state.current_term == term {
+                if vote_granted
+                    && g.role == Role::Candidate
+                    && g.storage.hard_state.current_term == term
+                {
                     votes += 1;
                     g.peer_last_ack.insert(pid, Instant::now());
                 }
@@ -520,7 +533,9 @@ impl RaftNode {
                 drop(g);
                 let msg = e.to_string();
                 for p in batch {
-                    let _ = p.resp_tx.send(Err(RaftError::Io(std::io::Error::other(msg.clone()))));
+                    let _ = p
+                        .resp_tx
+                        .send(Err(RaftError::Io(std::io::Error::other(msg.clone()))));
                 }
                 return;
             }
@@ -657,7 +672,10 @@ impl RaftNode {
                 if g.role != Role::Leader || g.storage.hard_state.current_term != term {
                     return None;
                 }
-                let next = *g.next_index.get(&peer_id).unwrap_or(&(g.storage.last_index() + 1));
+                let next = *g
+                    .next_index
+                    .get(&peer_id)
+                    .unwrap_or(&(g.storage.last_index() + 1));
                 let snap_idx = g.storage.snapshot_meta.last_included_index;
                 if next <= snap_idx && snap_idx > 0 {
                     // Follower is behind our compacted snapshot -> send InstallSnapshot!
@@ -877,7 +895,8 @@ impl RaftNode {
                         to_append.push(e);
                     }
                 }
-                if !to_append.is_empty() && g.storage.append_entries(&to_append, sync_wal).is_err() {
+                if !to_append.is_empty() && g.storage.append_entries(&to_append, sync_wal).is_err()
+                {
                     return RaftRpc::AppendEntriesResp {
                         term: g.storage.hard_state.current_term,
                         success: false,
@@ -929,10 +948,9 @@ impl RaftNode {
                         let _ = self.store.put(k, v);
                     }
                     let _ = self.store.snapshot();
-                    let _ = g.storage.compact_up_to(
-                        snapshot.last_included_index,
-                        snapshot.last_included_term,
-                    );
+                    let _ = g
+                        .storage
+                        .compact_up_to(snapshot.last_included_index, snapshot.last_included_term);
                     g.commit_index = g.commit_index.max(snapshot.last_included_index);
                     g.applied_index = snapshot.last_included_index;
                 }
@@ -973,12 +991,29 @@ impl RaftNode {
             let res = match entry.cmd {
                 RaftCommand::Put { key, value } => {
                     let r = self.store.put(key, value);
-                    r.map(|w| (w.revision, if durable { w.revision } else { self.store.durable_revision() }))
+                    r.map(|w| {
+                        (
+                            w.revision,
+                            if durable {
+                                w.revision
+                            } else {
+                                self.store.durable_revision()
+                            },
+                        )
+                    })
                 }
-                RaftCommand::Delete { key } => self
-                    .store
-                    .delete(&key)
-                    .map(|opt| opt.map_or((0, 0), |w| (w.revision, if durable { w.revision } else { self.store.durable_revision() }))),
+                RaftCommand::Delete { key } => self.store.delete(&key).map(|opt| {
+                    opt.map_or((0, 0), |w| {
+                        (
+                            w.revision,
+                            if durable {
+                                w.revision
+                            } else {
+                                self.store.durable_revision()
+                            },
+                        )
+                    })
+                }),
             };
             if let Ok(pair) = res {
                 g.applied_revs.insert(next, pair);

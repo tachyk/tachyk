@@ -57,7 +57,10 @@ pub fn generate_keypair_bytes(seed: [u8; 32]) -> (SigningKey, VerifyingKey) {
     (sk, vk)
 }
 
-pub fn sign_license(payload: &LicensePayload, signing_key: &SigningKey) -> Result<SignedLicense, LicenseError> {
+pub fn sign_license(
+    payload: &LicensePayload,
+    signing_key: &SigningKey,
+) -> Result<SignedLicense, LicenseError> {
     let raw = serde_json::to_vec(payload)?;
     let payload_b64 = B64.encode(&raw);
     let sig = signing_key.sign(payload_b64.as_bytes());
@@ -86,7 +89,10 @@ pub fn verify_license_with_key(
     Ok(payload)
 }
 
-pub fn verify_license_file(path: &Path, pubkey_b64: Option<&str>) -> Result<LicensePayload, LicenseError> {
+pub fn verify_license_file(
+    path: &Path,
+    pubkey_b64: Option<&str>,
+) -> Result<LicensePayload, LicenseError> {
     let raw = fs::read_to_string(path)?;
     let signed: SignedLicense = serde_json::from_str(&raw)?;
     let key_b64 = pubkey_b64.unwrap_or(DEFAULT_PUBLIC_KEY_B64);

@@ -28,10 +28,20 @@ async fn api_hardening_concurrent_multi_client_tcp_and_uds() {
     let (tx1, rx1) = oneshot::channel::<()>();
     let (tx2, rx2) = oneshot::channel::<()>();
     let h1 = tokio::spawn(async move {
-        tcp_srv.serve(async { let _ = rx1.await; }).await.unwrap();
+        tcp_srv
+            .serve(async {
+                let _ = rx1.await;
+            })
+            .await
+            .unwrap();
     });
     let h2 = tokio::spawn(async move {
-        uds_srv.serve(async { let _ = rx2.await; }).await.unwrap();
+        uds_srv
+            .serve(async {
+                let _ = rx2.await;
+            })
+            .await
+            .unwrap();
     });
 
     let mut tasks = Vec::new();
@@ -83,13 +93,20 @@ async fn api_hardening_malformed_oversized_and_abrupt_disconnects() {
 
     let (tx, rx) = oneshot::channel::<()>();
     let srv = tokio::spawn(async move {
-        server.serve(async { let _ = rx.await; }).await.unwrap();
+        server
+            .serve(async {
+                let _ = rx.await;
+            })
+            .await
+            .unwrap();
     });
 
     // 1. Abrupt disconnect mid-header (only 5 bytes sent)
     {
         let mut raw = TcpStream::connect(addr).await.unwrap();
-        raw.write_all(&[0x10, 0x00, 0x00, 0x00, 0x02]).await.unwrap();
+        raw.write_all(&[0x10, 0x00, 0x00, 0x00, 0x02])
+            .await
+            .unwrap();
         drop(raw);
     }
 
@@ -149,12 +166,19 @@ async fn api_hardening_reuseport_multi_listener_and_kernel_probe() {
 
     let dir = TempDir::new().unwrap();
     let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
-    let server = Server::bind(&Endpoint::Tcp(explicit_addr), store).await.unwrap();
+    let server = Server::bind(&Endpoint::Tcp(explicit_addr), store)
+        .await
+        .unwrap();
     let ep = server.local_endpoint().unwrap();
 
     let (tx, rx) = oneshot::channel::<()>();
     let srv = tokio::spawn(async move {
-        server.serve(async { let _ = rx.await; }).await.unwrap();
+        server
+            .serve(async {
+                let _ = rx.await;
+            })
+            .await
+            .unwrap();
     });
 
     let mut tasks = Vec::new();

@@ -145,16 +145,12 @@ fn matches_label_selector(obj: &Value, selector: &str) -> bool {
             continue;
         }
         if let Some((k, v)) = e.split_once("!=") {
-            let actual = labels
-                .and_then(|m| m.get(k.trim()))
-                .and_then(Value::as_str);
+            let actual = labels.and_then(|m| m.get(k.trim())).and_then(Value::as_str);
             if actual == Some(v.trim()) {
                 return false;
             }
         } else if let Some((k, v)) = e.split_once('=') {
-            let actual = labels
-                .and_then(|m| m.get(k.trim()))
-                .and_then(Value::as_str);
+            let actual = labels.and_then(|m| m.get(k.trim())).and_then(Value::as_str);
             if actual != Some(v.trim()) {
                 return false;
             }
@@ -343,9 +339,13 @@ async fn handle_http_conn(stream: TcpStream, store: Arc<Store>) -> std::io::Resu
     loop {
         let mut hline = String::new();
         let n = reader.read_line(&mut hline).await?;
-        if n == 0 || hline == "
-" || hline == "
-" {
+        if n == 0
+            || hline
+                == "
+" || hline
+            == "
+"
+        {
             break;
         }
         if let Some((k, v)) = hline.split_once(':')
@@ -518,7 +518,11 @@ async fn handle_http_conn(stream: TcpStream, store: Arc<Store>) -> std::io::Resu
             write_json_response(&mut stream, 200, "OK", &list).await
         }
         ("GET", Some(name)) => {
-            let ns = if meta.namespaced { route.namespace } else { None };
+            let ns = if meta.namespaced {
+                route.namespace
+            } else {
+                None
+            };
             let key = storage_key(route.group, route.plural, ns, name);
             match store.get(key.as_bytes()) {
                 Some(e) => {
@@ -582,7 +586,11 @@ async fn handle_http_conn(stream: TcpStream, store: Arc<Store>) -> std::io::Resu
                     return write_json_response(&mut stream, 400, "Bad Request", &err).await;
                 }
             };
-            let ns = if meta.namespaced { route.namespace } else { None };
+            let ns = if meta.namespaced {
+                route.namespace
+            } else {
+                None
+            };
             let key = storage_key(route.group, route.plural, ns, name);
             enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
@@ -599,7 +607,11 @@ async fn handle_http_conn(stream: TcpStream, store: Arc<Store>) -> std::io::Resu
                     return write_json_response(&mut stream, 400, "Bad Request", &err).await;
                 }
             };
-            let ns = if meta.namespaced { route.namespace } else { None };
+            let ns = if meta.namespaced {
+                route.namespace
+            } else {
+                None
+            };
             let key = storage_key(route.group, route.plural, ns, name);
             let Some(existing) = store.get(key.as_bytes()) else {
                 let err = k8s_status_error(
@@ -619,7 +631,11 @@ async fn handle_http_conn(stream: TcpStream, store: Arc<Store>) -> std::io::Resu
             write_json_response(&mut stream, 200, "OK", &obj).await
         }
         ("DELETE", Some(name)) => {
-            let ns = if meta.namespaced { route.namespace } else { None };
+            let ns = if meta.namespaced {
+                route.namespace
+            } else {
+                None
+            };
             let key = storage_key(route.group, route.plural, ns, name);
             match store.delete(key.as_bytes()) {
                 Ok(Some(_)) => {
@@ -667,14 +683,20 @@ fn enrich_object(obj: &mut Value, meta: &ResourceMeta, ns: Option<&str>, name: &
                 .or_insert_with(|| Value::String(next_uid()));
             m.entry("creationTimestamp".to_string())
                 .or_insert_with(|| Value::String(rfc3339_now()));
-            m.insert("resourceVersion".to_string(), Value::String(rev.to_string()));
+            m.insert(
+                "resourceVersion".to_string(),
+                Value::String(rev.to_string()),
+            );
         }
     }
 }
 
 fn set_resource_version(obj: &mut Value, rev: u64) {
     if let Some(m) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
-        m.insert("resourceVersion".to_string(), Value::String(rev.to_string()));
+        m.insert(
+            "resourceVersion".to_string(),
+            Value::String(rev.to_string()),
+        );
     }
 }
 
@@ -685,7 +707,12 @@ mod tests {
     use tempfile::TempDir;
     use tokio::sync::oneshot;
 
-    async fn http_req(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+    async fn http_req(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String) {
         let mut s = TcpStream::connect(addr).await.unwrap();
         let payload = body.unwrap_or("");
         let req = format!(
@@ -701,9 +728,13 @@ Connection: close
         s.write_all(req.as_bytes()).await.unwrap();
         let mut resp = String::new();
         s.read_to_string(&mut resp).await.unwrap();
-        let (head, b) = resp.split_once("
+        let (head, b) = resp
+            .split_once(
+                "
 
-").unwrap();
+",
+            )
+            .unwrap();
         let code: u16 = head
             .lines()
             .next()
@@ -744,21 +775,49 @@ Connection: close
 
         // 2. CRUD + 409 conflict + Helm v3 secret labelSelector
         let secret_body = r#"{"metadata":{"name":"sh.helm.release.v1.demo.v1","labels":{"owner":"helm","name":"demo"}},"type":"helm.sh/release.v1","data":{"release":"ZGF0YQ=="}}"#;
-        let (c, b) = http_req(addr, "POST", "/api/v1/namespaces/default/secrets", Some(secret_body)).await;
+        let (c, b) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/secrets",
+            Some(secret_body),
+        )
+        .await;
         assert_eq!(c, 201);
         assert!(b.contains("resourceVersion"));
-        let (c, _) = http_req(addr, "POST", "/api/v1/namespaces/default/secrets", Some(secret_body)).await;
+        let (c, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/secrets",
+            Some(secret_body),
+        )
+        .await;
         assert_eq!(c, 409);
 
-        let other_secret = r#"{"metadata":{"name":"plain-sec","labels":{"owner":"app"}},"data":{}}"#;
-        let (c, _) = http_req(addr, "POST", "/api/v1/namespaces/default/secrets", Some(other_secret)).await;
+        let other_secret =
+            r#"{"metadata":{"name":"plain-sec","labels":{"owner":"app"}},"data":{}}"#;
+        let (c, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/secrets",
+            Some(other_secret),
+        )
+        .await;
         assert_eq!(c, 201);
 
-        let (c, b) = http_req(addr, "GET", "/api/v1/namespaces/default/secrets?labelSelector=owner%3Dhelm", None).await;
+        let (c, b) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/secrets?labelSelector=owner%3Dhelm",
+            None,
+        )
+        .await;
         assert_eq!(c, 200);
         let list: Value = serde_json::from_str(&b).unwrap();
         assert_eq!(list["items"].as_array().unwrap().len(), 1);
-        assert_eq!(list["items"][0]["metadata"]["name"], "sh.helm.release.v1.demo.v1");
+        assert_eq!(
+            list["items"][0]["metadata"]["name"],
+            "sh.helm.release.v1.demo.v1"
+        );
 
         // 3. PATCH & DELETE
         let (c, b) = http_req(
@@ -773,12 +832,14 @@ Connection: close
 
         // 4. Watch streaming
         let mut ws = TcpStream::connect(addr).await.unwrap();
-        ws.write_all(b"GET /api/v1/namespaces/default/configmaps?watch=true HTTP/1.1
+        ws.write_all(
+            b"GET /api/v1/namespaces/default/configmaps?watch=true HTTP/1.1
 Host: localhost
 
-")
-            .await
-            .unwrap();
+",
+        )
+        .await
+        .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         let (c, _) = http_req(
             addr,
@@ -794,11 +855,26 @@ Host: localhost
             .unwrap()
             .unwrap();
         let chunk = String::from_utf8_lossy(&buf[..n]);
-        assert!(chunk.contains("watch-cm"), "watch stream must emit created configmap: {chunk}");
+        assert!(
+            chunk.contains("watch-cm"),
+            "watch stream must emit created configmap: {chunk}"
+        );
 
-        let (c, _) = http_req(addr, "DELETE", "/api/v1/namespaces/default/secrets/plain-sec", None).await;
+        let (c, _) = http_req(
+            addr,
+            "DELETE",
+            "/api/v1/namespaces/default/secrets/plain-sec",
+            None,
+        )
+        .await;
         assert_eq!(c, 200);
-        let (c, _) = http_req(addr, "GET", "/api/v1/namespaces/default/secrets/plain-sec", None).await;
+        let (c, _) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/secrets/plain-sec",
+            None,
+        )
+        .await;
         assert_eq!(c, 404);
 
         let _ = tx.send(());

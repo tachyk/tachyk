@@ -85,7 +85,8 @@ impl FederationHub {
         let mut allocs: Vec<PlacementAllocation> = Vec::with_capacity(healthy.len());
         let mut assigned = 0u32;
         for c in &healthy {
-            let share = (u64::from(total_replicas) * u64::from(c.weight) / u64::from(weight_sum)) as u32;
+            let share =
+                (u64::from(total_replicas) * u64::from(c.weight) / u64::from(weight_sum)) as u32;
             assigned += share;
             allocs.push(PlacementAllocation {
                 cluster_id: c.id.clone(),
@@ -132,7 +133,10 @@ mod tests {
         let plan = hub.plan_placement(9);
         assert_eq!(plan.len(), 2);
         let par = plan.iter().find(|p| p.cluster_id == "eu-west-1").unwrap();
-        let fra = plan.iter().find(|p| p.cluster_id == "eu-central-1").unwrap();
+        let fra = plan
+            .iter()
+            .find(|p| p.cluster_id == "eu-central-1")
+            .unwrap();
         assert_eq!(par.replicas, 6);
         assert_eq!(fra.replicas, 3);
 

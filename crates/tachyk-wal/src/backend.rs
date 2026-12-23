@@ -27,7 +27,14 @@ pub fn try_fallocate_extend(file: &File, offset: u64, len: u64) -> bool {
     {
         use std::os::fd::AsRawFd;
         // mode = 0: allocate zero-initialized blocks and update file size upfront
-        let ret = unsafe { libc::fallocate(file.as_raw_fd(), 0, offset as libc::off_t, len as libc::off_t) };
+        let ret = unsafe {
+            libc::fallocate(
+                file.as_raw_fd(),
+                0,
+                offset as libc::off_t,
+                len as libc::off_t,
+            )
+        };
         ret == 0
     }
     #[cfg(not(target_os = "linux"))]

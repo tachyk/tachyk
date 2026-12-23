@@ -54,9 +54,9 @@ impl PolicyRule {
         if !res_ok {
             return false;
         }
-        self.namespaces.iter().any(|ns| {
-            ns == "*" || namespace.is_some_and(|req_ns| req_ns == ns.as_str())
-        })
+        self.namespaces
+            .iter()
+            .any(|ns| ns == "*" || namespace.is_some_and(|req_ns| req_ns == ns.as_str()))
     }
 }
 

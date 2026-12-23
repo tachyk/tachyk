@@ -11,9 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tachyk_api::{ApiError, Client, Endpoint};
-use tachyk_scheduler::{
-    Node, PODS_PREFIX, Pod, PodPhase, RestartPolicy, node_key, now_ms,
-};
+use tachyk_scheduler::{Node, PODS_PREFIX, Pod, PodPhase, RestartPolicy, node_key, now_ms};
 use tachyk_store::WatchEventKind;
 use thiserror::Error;
 use tokio::sync::{Mutex, watch};

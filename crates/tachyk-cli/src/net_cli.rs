@@ -84,7 +84,10 @@ async fn kv_put(
         Ok(rev)
     } else {
         let store = Store::open(data_dir, StoreConfig::default())?;
-        let w = store.put(bytes::Bytes::copy_from_slice(key.as_bytes()), bytes::Bytes::copy_from_slice(val))?;
+        let w = store.put(
+            bytes::Bytes::copy_from_slice(key.as_bytes()),
+            bytes::Bytes::copy_from_slice(val),
+        )?;
         Ok(w.revision)
     }
 }
@@ -200,7 +203,12 @@ pub async fn run_svc_cmd(
                 if let Ok(svc) = Service::decode(&val) {
                     println!(
                         "{}/{}	cluster_ip={}	port={}->{}	lb={}",
-                        svc.namespace, svc.name, svc.cluster_ip, svc.port, svc.target_port, svc.lb_policy
+                        svc.namespace,
+                        svc.name,
+                        svc.cluster_ip,
+                        svc.port,
+                        svc.target_port,
+                        svc.lb_policy
                     );
                 }
             }
