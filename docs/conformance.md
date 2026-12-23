@@ -8,9 +8,9 @@ for `tachyk` and provides instructions for running the official CNCF
 
 | Suite | Command | Result |
 | --- | --- | --- |
-| Rust API Conformance Suite | `cargo test -p tachyk-compat --test conformance_suite` | **8 / 8 passed** (0 failed) |
+| Rust API Conformance Suite | `cargo test -p tachyk-compat --test conformance_suite` | **13 / 13 passed** (0 failed) |
 | Live `tachyk serve` HTTP/1.1 + HTTP/2 Suite | `./scripts/k8s-conformance-live.sh target/debug/tachyk` | **58 / 58 passed** (0 failed) |
-| `tachyk-compat` Full Crate Suite | `cargo test -p tachyk-compat` | **26 / 26 passed** (0 failed) |
+| `tachyk-compat` Full Crate Suite | `cargo test -p tachyk-compat` | **38 / 38 passed** (0 failed) |
 | CNCF `hydrophone` Full Cluster E2E | `hydrophone --kubeconfig ... --conformance` | Not executed in unprivileged build container (no `docker`/`podman`/`kubectl`/`hydrophone`) |
 
 No CNCF `hydrophone` score is claimed until a full multi-node Linux bare-metal
@@ -22,7 +22,7 @@ or VM cluster run completes with container runtime, CNI, and DNS active.
 - `GET /healthz`, `/livez`, `/readyz` (`200 ok`, exempt from RBAC)
 - `GET /version` (`major: "1"`, `minor: "38"`, `gitVersion: "v1.38.0-tachyk"`)
 - `GET /api` (`APIVersions`), `GET /api/v1` (`APIResourceList` covering all 11 core resources plus `/status` subresources)
-- `GET /apis` (`APIGroupList`), `GET /apis/{group}` (`APIGroup`), and `GET /apis/{group}/{version}` (`APIResourceList`) for `apps/v1`, `batch/v1`, `apiextensions.k8s.io/v1`, `admissionregistration.k8s.io/v1`, `networking.k8s.io/v1`, and `gateway.networking.k8s.io/v1`
+- `GET /apis` (`APIGroupList`), `GET /apis/{group}` (`APIGroup`), and `GET /apis/{group}/{version}` (`APIResourceList`) for `apps/v1`, `batch/v1`, `discovery.k8s.io/v1`, `apiextensions.k8s.io/v1`, `admissionregistration.k8s.io/v1`, `networking.k8s.io/v1`, and `gateway.networking.k8s.io/v1`
 - `GET /openapi/v2` Swagger 2.0 schema covering built-in resources and dynamically registered CRDs
 
 ### 2. Resource Lifecycle, Selectors, and Validation
@@ -65,6 +65,22 @@ or VM cluster run completes with container runtime, CNI, and DNS active.
 4. **RFC 6902 JSON Patch on `PATCH` and `PATCH /status`**: Added `application/json-patch+json` support returning `422 Unprocessable Entity` when a patch operation (such as `test`) fails.
 5. **Single-group discovery**: Added `GET /apis/{group}` returning `APIGroup` for built-in and dynamic CRD groups.
 6. **`fieldSelector` support**: Added `fieldSelector` filtering (`=`, `==`, `!=`) on collection `LIST` endpoints.
+
+### 8. Finalizers, Garbage Collection, and Namespace Lifecycle
+- `DELETE` on resources with non-empty `metadata.finalizers` sets RFC 3339 `metadata.deletionTimestamp`, returns `200 OK` with the updated object, and emits a `MODIFIED` watch event
+- `PUT` or `PATCH` clearing `metadata.finalizers` on an object with `deletionTimestamp` immediately finalizes deletion and emits `DELETED`
+- `ownerReferences` garbage collection supports `propagationPolicy` (`Background`, `Foreground`, `Orphan`) via query parameter or `DeleteOptions` body while respecting dependents' own finalizers
+- System namespaces (`default`, `kube-system`, `kube-public`, `kube-node-lease`) reject deletion with `403 Forbidden`; deleting a user namespace transitions `status.phase` to `Terminating`, purges namespaced resources (respecting finalizers), and removes the namespace once clear
+
+### 9. Pod & Service Streaming Subresources and WebSocket `v5.channel.k8s.io`
+- `GET /api/v1/namespaces/{ns}/pods/{name}/log` supporting `container`, `tailLines`, `sinceSeconds`, `timestamps`, and `follow=true` backed by `PodLogRegistry`
+- `GET` / `POST` `/pods/{name}/exec`, `/attach`, and `/portforward` with RFC 6455 HTTP/1.1 WebSocket upgrade, `Sec-WebSocket-Protocol` negotiation (`v5.channel.k8s.io`, `v4.channel.k8s.io`, `channel.k8s.io`, `portforward.k8s.io`), multiplexed stdout/stderr/error/close channels (including channel `255` per KEP-4006), and `400 BadRequest` for non-upgrade probes
+- `/services/{name}/proxy` and `/pods/{name}/proxy` (with optional subpath and query forwarding) resolving live backing endpoints and returning `503 ServiceUnavailable` when no ready endpoint exists
+
+### 10. `discovery.k8s.io/v1` `EndpointSlice`, Service Networking, and Cluster DNS
+- Deterministic `Service` `spec.clusterIP` allocation from configurable `ServiceCIDR` (default `10.96.0.0/12`), headless `clusterIP: None` handling, and `NodePort` allocation (`30000-32767`)
+- Automatic `v1/Endpoints` and `discovery.k8s.io/v1` `EndpointSlice` synchronization from `Service.spec.selector` and `Pod` mutations
+- Live synchronization into `tachyk-net` `EndpointRegistry` serving in-cluster RFC 1035 UDP DNS resolution for `<svc>.<ns>.svc.cluster.local` (both ClusterIP and headless A/SRV records)
 
 ## Running CNCF `hydrophone` on Bare Metal or a Linux VM
 

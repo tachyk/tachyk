@@ -1377,3 +1377,855 @@ async fn conformance_08_http2_h2c_multiplexed_client_compatibility() {
     let _ = stop.send(());
     let _ = handle.await;
 }
+
+#[tokio::test]
+async fn conformance_09_finalizers_and_deletion_timestamp_lifecycle() {
+    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig::default()).await;
+
+    let (st, created) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        Some("application/json"),
+        None,
+        Some(
+            r#"{"metadata":{"name":"fin-cm","finalizers":["example.com/cleanup"]},"data":{"k":"v"}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(st, 201, "create fin-cm failed: {created}");
+    let cv: Value = serde_json::from_str(&created).unwrap();
+    let rv1 = cv["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut watch = open_watch(
+        addr,
+        &format!("/api/v1/namespaces/default/configmaps?watch=true&resourceVersion={rv1}"),
+    )
+    .await;
+
+    // DELETE with active finalizer -> 200 with deletionTimestamp, object still present
+    let (st, del_resp) = http_req(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps/fin-cm",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "DELETE fin-cm failed: {del_resp}");
+    let dv: Value = serde_json::from_str(&del_resp).unwrap();
+    assert!(
+        dv["metadata"]["deletionTimestamp"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "deletionTimestamp must be set: {dv}"
+    );
+    let mod_event = read_watch_until(&mut watch, "MODIFIED").await;
+    assert!(mod_event.contains("deletionTimestamp"));
+
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps/fin-cm",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "object with finalizer must remain readable");
+
+    // Clear finalizers via PATCH -> immediately finalized and DELETED watch event emitted
+    let (st, patch_resp) = http_req(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/fin-cm",
+        Some("application/merge-patch+json"),
+        None,
+        Some(r#"{"metadata":{"finalizers":[]}}"#),
+    )
+    .await;
+    assert_eq!(st, 200, "PATCH clearing finalizers failed: {patch_resp}");
+
+    let del_event = read_watch_until(&mut watch, "DELETED").await;
+    assert!(del_event.contains("fin-cm"));
+
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps/fin-cm",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 404, "object must be removed once finalizers clear");
+
+    let _ = stop.send(());
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn conformance_10_owner_references_gc_and_propagation_policy() {
+    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig::default()).await;
+
+    // 1. Background cascade respecting dependent finalizers
+    let (st, p1) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        Some("application/json"),
+        None,
+        Some(r#"{"metadata":{"name":"gc-parent"}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let p1_uid = serde_json::from_str::<Value>(&p1).unwrap()["metadata"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        Some("application/json"),
+        None,
+        Some(&format!(
+            r#"{{"metadata":{{"name":"gc-child-plain","ownerReferences":[{{"apiVersion":"v1","kind":"ConfigMap","name":"gc-parent","uid":"{p1_uid}"}}]}}}}"#
+        )),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        Some("application/json"),
+        None,
+        Some(&format!(
+            r#"{{"metadata":{{"name":"gc-child-fin","finalizers":["example.com/hold"],"ownerReferences":[{{"apiVersion":"v1","kind":"ConfigMap","name":"gc-parent","uid":"{p1_uid}"}}]}}}}"#
+        )),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let (st, _) = http_req(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps/gc-parent?propagationPolicy=Background",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps/gc-child-plain",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 404, "unblocked dependent must be garbage collected");
+
+    let (st, held_body) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps/gc-child-fin",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        st, 200,
+        "dependent with finalizer must stay until finalized"
+    );
+    let held_val: Value = serde_json::from_str(&held_body).unwrap();
+    assert!(held_val["metadata"]["deletionTimestamp"].as_str().is_some());
+
+    // 2. Orphan propagationPolicy preserves dependents
+    let (st, p2) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        Some("application/json"),
+        None,
+        Some(r#"{"metadata":{"name":"orphan-parent"}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let p2_uid = serde_json::from_str::<Value>(&p2).unwrap()["metadata"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        Some("application/json"),
+        None,
+        Some(&format!(
+            r#"{{"metadata":{{"name":"orphan-child","ownerReferences":[{{"apiVersion":"v1","kind":"ConfigMap","name":"orphan-parent","uid":"{p2_uid}"}}]}}}}"#
+        )),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let (st, _) = http_req(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps/orphan-parent?propagationPolicy=Orphan",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps/orphan-child",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "Orphan policy must preserve dependents");
+
+    // 3. Foreground deletion retains owner until finalizer-blocked dependent clears
+    let (st, p3) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        Some("application/json"),
+        None,
+        Some(r#"{"metadata":{"name":"fg-parent"}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let p3_uid = serde_json::from_str::<Value>(&p3).unwrap()["metadata"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        Some("application/json"),
+        None,
+        Some(&format!(
+            r#"{{"metadata":{{"name":"fg-child","finalizers":["example.com/fg"],"ownerReferences":[{{"apiVersion":"v1","kind":"ConfigMap","name":"fg-parent","uid":"{p3_uid}"}}]}}}}"#
+        )),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let (st, fg_del) = http_req(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps/fg-parent?propagationPolicy=Foreground",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let fg_val: Value = serde_json::from_str(&fg_del).unwrap();
+    assert_eq!(
+        fg_val["metadata"]["finalizers"],
+        json!(["foregroundDeletion"])
+    );
+
+    let (st, _) = http_req(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/fg-child",
+        Some("application/merge-patch+json"),
+        None,
+        Some(r#"{"metadata":{"finalizers":[]}}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps/fg-parent",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        st, 404,
+        "foreground parent must finalize once dependent clears"
+    );
+
+    let _ = stop.send(());
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn conformance_11_namespace_deletion_lifecycle_and_protection() {
+    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig::default()).await;
+
+    // Protected system namespaces cannot be deleted
+    for sys_ns in ["default", "kube-system", "kube-public", "kube-node-lease"] {
+        let (st, _) = http_req(
+            addr,
+            "DELETE",
+            &format!("/api/v1/namespaces/{sys_ns}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 403, "system namespace {sys_ns} must be protected");
+    }
+
+    // Create user namespace -> Active phase
+    let (st, ns_created) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces",
+        Some("application/json"),
+        None,
+        Some(r#"{"metadata":{"name":"wave1-ns"}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+    assert_eq!(
+        serde_json::from_str::<Value>(&ns_created).unwrap()["status"]["phase"],
+        "Active"
+    );
+
+    // Populate plain ConfigMap and finalizer-protected Secret inside wave1-ns
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/wave1-ns/configmaps",
+        Some("application/json"),
+        None,
+        Some(r#"{"metadata":{"name":"cm-plain"}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/wave1-ns/secrets",
+        Some("application/json"),
+        None,
+        Some(r#"{"metadata":{"name":"sec-fin","finalizers":["example.com/ns-hold"]}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    // DELETE namespace -> Terminating, plain CM purged, finalizer Secret marked terminating
+    let (st, del_ns) = http_req(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/wave1-ns",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let ns_val: Value = serde_json::from_str(&del_ns).unwrap();
+    assert_eq!(ns_val["status"]["phase"], "Terminating");
+    assert!(ns_val["metadata"]["deletionTimestamp"].as_str().is_some());
+
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/wave1-ns/configmaps/cm-plain",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        st, 404,
+        "plain resource in terminating namespace must be purged"
+    );
+
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/wave1-ns/secrets/sec-fin",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "finalizer-blocked resource must remain");
+
+    // Clear Secret finalizer -> Secret and terminating Namespace both finalize
+    let (st, _) = http_req(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/wave1-ns/secrets/sec-fin",
+        Some("application/merge-patch+json"),
+        None,
+        Some(r#"{"metadata":{"finalizers":[]}}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let (st, _) = http_req(addr, "GET", "/api/v1/namespaces/wave1-ns", None, None, None).await;
+    assert_eq!(st, 404, "namespace must finalize once all resources clear");
+
+    let _ = stop.send(());
+    let _ = handle.await;
+}
+
+async fn read_ws_frame_client(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+    let mut hdr = [0u8; 2];
+    if stream.read_exact(&mut hdr).await.is_err() {
+        return None;
+    }
+    let opcode = hdr[0] & 0x0F;
+    let mut len = (hdr[1] & 0x7F) as usize;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        stream.read_exact(&mut ext).await.ok()?;
+        len = u16::from_be_bytes(ext) as usize;
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        stream.read_exact(&mut ext).await.ok()?;
+        len = u64::from_be_bytes(ext) as usize;
+    }
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        stream.read_exact(&mut payload).await.ok()?;
+    }
+    Some((opcode, payload))
+}
+
+async fn write_ws_masked_client_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) {
+    let mask = [0x12u8, 0x34, 0x56, 0x78];
+    let mut buf = Vec::with_capacity(6 + payload.len());
+    buf.push(0x80 | (opcode & 0x0F));
+    buf.push(0x80 | (payload.len() as u8));
+    buf.extend_from_slice(&mask);
+    for (i, &b) in payload.iter().enumerate() {
+        buf.push(b ^ mask[i & 3]);
+    }
+    stream.write_all(&buf).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+#[tokio::test]
+async fn conformance_12_pod_log_exec_v5_websocket_portforward_and_proxy() {
+    use tachyk_agent::streams::{LogStreamKind, PodLogRegistry};
+
+    let logs = PodLogRegistry::new();
+    let pod_buf = logs.get_or_create("pods/default/stream-pod").await;
+    pod_buf.push(LogStreamKind::Stdout, "line-1");
+    pod_buf.push(LogStreamKind::Stdout, "line-2");
+    pod_buf.push(LogStreamKind::Stdout, "line-3");
+
+    let cfg = HttpShimConfig {
+        log_registry: logs,
+        ..HttpShimConfig::default()
+    };
+    let (_dir, addr, stop, handle) = spawn_shim(cfg).await;
+
+    // Create Pod
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/pods",
+        Some("application/json"),
+        None,
+        Some(r#"{"metadata":{"name":"stream-pod","labels":{"app":"echo"}},"spec":{"containers":[{"name":"app","image":"busybox"}]}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    // 1. Pod /log with tailLines & timestamps + 404 for missing pod
+    let (st, log_body) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/pods/stream-pod/log?tailLines=2&timestamps=true",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let log_lines: Vec<&str> = log_body.lines().collect();
+    assert_eq!(log_lines.len(), 2, "expected 2 tailed lines: {log_body}");
+    assert!(log_lines[0].ends_with("line-2"));
+    assert!(log_lines[1].ends_with("line-3"));
+
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/pods/missing-pod/log",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 404);
+
+    // 2. Non-upgrade probe to /exec -> 400 BadRequest
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/pods/stream-pod/exec?command=echo&command=hi",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // 3. Real WebSocket v5.channel.k8s.io /exec handshake & stdout/status frames
+    let mut ws = TcpStream::connect(addr).await.unwrap();
+    let req = concat!(
+        "GET /api/v1/namespaces/default/pods/stream-pod/exec?command=echo&command=wave1-ok&stdout=true&stderr=true HTTP/1.1\r\n",
+        "Host: localhost\r\n",
+        "Upgrade: websocket\r\n",
+        "Connection: Upgrade\r\n",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        "Sec-WebSocket-Version: 13\r\n",
+        "Sec-WebSocket-Protocol: v5.channel.k8s.io, v4.channel.k8s.io\r\n",
+        "\r\n"
+    );
+    ws.write_all(req.as_bytes()).await.unwrap();
+    let mut hdr_buf = Vec::new();
+    let mut b = [0u8; 1];
+    while !hdr_buf.ends_with(b"\r\n\r\n") {
+        ws.read_exact(&mut b).await.unwrap();
+        hdr_buf.push(b[0]);
+    }
+    let hdr_str = String::from_utf8_lossy(&hdr_buf);
+    assert!(
+        hdr_str.starts_with("HTTP/1.1 101"),
+        "expected 101: {hdr_str}"
+    );
+    assert!(hdr_str.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+    assert!(
+        hdr_str
+            .to_ascii_lowercase()
+            .contains("sec-websocket-protocol: v5.channel.k8s.io")
+    );
+
+    let mut stdout_data = Vec::new();
+    let mut status_json = String::new();
+    while let Some((op, payload)) = read_ws_frame_client(&mut ws).await {
+        if op == 0x8 {
+            break;
+        }
+        if op == 0x2 && !payload.is_empty() {
+            match payload[0] {
+                1 => stdout_data.extend_from_slice(&payload[1..]),
+                3 => status_json.push_str(&String::from_utf8_lossy(&payload[1..])),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(String::from_utf8_lossy(&stdout_data).trim(), "wave1-ok");
+    let st_val: Value = serde_json::from_str(&status_json).unwrap();
+    assert_eq!(st_val["status"], "Success");
+
+    // 4. Real WebSocket /portforward to local TCP echo server
+    let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = echo_listener.accept().await {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = s.read(&mut buf).await {
+                let _ = s.write_all(&buf[..n]).await;
+            }
+        }
+    });
+
+    let mut pf = TcpStream::connect(addr).await.unwrap();
+    let pf_req = format!(
+        "GET /api/v1/namespaces/default/pods/stream-pod/portforward?ports={echo_port} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: v5.channel.k8s.io\r\n\r\n"
+    );
+    pf.write_all(pf_req.as_bytes()).await.unwrap();
+    let mut pf_hdr = Vec::new();
+    while !pf_hdr.ends_with(b"\r\n\r\n") {
+        pf.read_exact(&mut b).await.unwrap();
+        pf_hdr.push(b[0]);
+    }
+    assert!(String::from_utf8_lossy(&pf_hdr).starts_with("HTTP/1.1 101"));
+    // Read initial 2-byte port header frames on channels 0 and 1
+    let (_, p0) = read_ws_frame_client(&mut pf).await.unwrap();
+    let (_, p1) = read_ws_frame_client(&mut pf).await.unwrap();
+    assert_eq!(p0[0], 0);
+    assert_eq!(u16::from_le_bytes([p0[1], p0[2]]), echo_port);
+    assert_eq!(p1[0], 1);
+    // Send data on channel 0 and verify echo
+    let mut send_frame = vec![0u8];
+    send_frame.extend_from_slice(b"ping-pf");
+    write_ws_masked_client_frame(&mut pf, 0x2, &send_frame).await;
+    let (_, echoed) = read_ws_frame_client(&mut pf).await.unwrap();
+    assert_eq!(echoed[0], 0);
+    assert_eq!(&echoed[1..], b"ping-pf");
+    write_ws_masked_client_frame(&mut pf, 0x2, &[255, 0]).await;
+    let _ = echo_task.await;
+
+    // 5. Service /proxy forwarding + 503 when no ready endpoints exist
+    let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_port = backend_listener.local_addr().unwrap().port();
+    let backend_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = backend_listener.accept().await {
+            let mut req_buf = [0u8; 512];
+            let n = s.read(&mut req_buf).await.unwrap_or(0);
+            let req_line = String::from_utf8_lossy(&req_buf[..n])
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let body = format!("proxied:{req_line}");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    // Empty service -> 503 ServiceUnavailable
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/services",
+        Some("application/json"),
+        None,
+        Some(r#"{"metadata":{"name":"empty-svc"},"spec":{"selector":{"app":"nobody"},"ports":[{"port":80}]}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/services/empty-svc/proxy",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 503);
+
+    // Backed service -> 200 OK with forwarded path and query
+    let (st, _) = http_req(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/pods/stream-pod/status",
+        Some("application/json"),
+        None,
+        Some(r#"{"status":{"phase":"Running","podIP":"127.0.0.1"}}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/services",
+        Some("application/json"),
+        None,
+        Some(&format!(
+            r#"{{"metadata":{{"name":"proxy-svc"}},"spec":{{"selector":{{"app":"echo"}},"ports":[{{"port":{backend_port},"targetPort":{backend_port}}}]}}}}"#
+        )),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let (st, proxied) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/services/proxy-svc/proxy/hello/world?x=1",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "Service /proxy failed: {proxied}");
+    assert!(
+        proxied.contains("/hello/world?x=1"),
+        "unexpected proxy body: {proxied}"
+    );
+    let _ = backend_task.await;
+
+    let _ = stop.send(());
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn conformance_13_service_clusterip_endpointslice_and_cluster_dns() {
+    use tachyk_net::{DNS_TYPE_A, DnsServer, EndpointRegistry, build_dns_query};
+
+    let registry = EndpointRegistry::new();
+    let cfg = HttpShimConfig {
+        endpoint_registry: std::sync::Arc::clone(&registry),
+        ..HttpShimConfig::default()
+    };
+    let (_dir, addr, stop, handle) = spawn_shim(cfg).await;
+
+    // 1. discovery.k8s.io/v1 discovery & OpenAPI v2
+    let (st, disc_body) =
+        http_req(addr, "GET", "/apis/discovery.k8s.io/v1", None, None, None).await;
+    assert_eq!(st, 200);
+    assert!(disc_body.contains("endpointslices"));
+
+    let (st, oa_body) = http_req(addr, "GET", "/openapi/v2", None, None, None).await;
+    assert_eq!(st, 200);
+    assert!(oa_body.contains("/apis/discovery.k8s.io/v1/namespaces/{namespace}/endpointslices"));
+
+    // 2. Service ClusterIP, Headless, and NodePort allocation
+    let (st, s1) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/services",
+        Some("application/json"),
+        None,
+        Some(r#"{"metadata":{"name":"api-svc"},"spec":{"selector":{"app":"api"},"ports":[{"name":"http","port":80,"targetPort":8080}]}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let s1_val: Value = serde_json::from_str(&s1).unwrap();
+    assert_eq!(s1_val["spec"]["clusterIP"], "10.96.0.1");
+
+    let (st, hl) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/services",
+        Some("application/json"),
+        None,
+        Some(r#"{"metadata":{"name":"headless-svc"},"spec":{"clusterIP":"None","selector":{"app":"api"},"ports":[{"port":8080}]}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+    assert_eq!(
+        serde_json::from_str::<Value>(&hl).unwrap()["spec"]["clusterIP"],
+        "None"
+    );
+
+    let (st, np) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/services",
+        Some("application/json"),
+        None,
+        Some(r#"{"metadata":{"name":"np-svc"},"spec":{"type":"NodePort","ports":[{"port":80}]}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let np_val: Value = serde_json::from_str(&np).unwrap();
+    assert_eq!(np_val["spec"]["clusterIP"], "10.96.0.2");
+    let assigned_np = np_val["spec"]["ports"][0]["nodePort"].as_u64().unwrap();
+    assert!((30000..=32767).contains(&assigned_np));
+
+    // 3. Create matching Pod + set podIP -> auto-syncs Endpoints, EndpointSlice, and live DNS
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/pods",
+        Some("application/json"),
+        None,
+        Some(r#"{"metadata":{"name":"api-pod-1","labels":{"app":"api"}},"spec":{"containers":[{"name":"api","image":"nginx"}]}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let (st, _) = http_req(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/pods/api-pod-1/status",
+        Some("application/json"),
+        None,
+        Some(r#"{"status":{"phase":"Running","podIP":"10.244.0.15"}}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let (st, ep_body) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/endpoints/api-svc",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "Endpoints not auto-synced: {ep_body}");
+    let ep_val: Value = serde_json::from_str(&ep_body).unwrap();
+    assert_eq!(ep_val["subsets"][0]["addresses"][0]["ip"], "10.244.0.15");
+
+    let (st, slice_body) = http_req(
+        addr,
+        "GET",
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/api-svc",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "EndpointSlice not auto-synced: {slice_body}");
+    let slice_val: Value = serde_json::from_str(&slice_body).unwrap();
+    assert_eq!(slice_val["addressType"], "IPv4");
+    assert_eq!(
+        slice_val["metadata"]["labels"]["kubernetes.io/service-name"],
+        "api-svc"
+    );
+    assert_eq!(slice_val["endpoints"][0]["addresses"][0], "10.244.0.15");
+    assert_eq!(slice_val["endpoints"][0]["conditions"]["ready"], true);
+
+    // 4. Live in-cluster DNS resolution for *.svc.cluster.local
+    let dns_server = DnsServer::bind("127.0.0.1:0".parse().unwrap(), registry).unwrap();
+    let dns_addr = dns_server.local_addr();
+    let (dns_stop_tx, dns_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let dns_task = tokio::spawn(async move {
+        let _ = dns_server
+            .serve(async move {
+                let _ = dns_stop_rx.await;
+            })
+            .await;
+    });
+
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // ClusterIP lookup
+    let q1 = build_dns_query(0x1111, "api-svc.default.svc.cluster.local", DNS_TYPE_A);
+    client.send_to(&q1, dns_addr).await.unwrap();
+    let mut rbuf = [0u8; 512];
+    let (n, _) = client.recv_from(&mut rbuf).await.unwrap();
+    assert_eq!(
+        &rbuf[n - 4..n],
+        &[10, 96, 0, 1],
+        "expected ClusterIP 10.96.0.1"
+    );
+
+    // Headless lookup -> resolves to Pod IP 10.244.0.15
+    let q2 = build_dns_query(0x2222, "headless-svc.default.svc.cluster.local", DNS_TYPE_A);
+    client.send_to(&q2, dns_addr).await.unwrap();
+    let (n, _) = client.recv_from(&mut rbuf).await.unwrap();
+    assert_eq!(
+        &rbuf[n - 4..n],
+        &[10, 244, 0, 15],
+        "expected Pod IP 10.244.0.15"
+    );
+
+    let _ = dns_stop_tx.send(());
+    let _ = dns_task.await;
+    let _ = stop.send(());
+    let _ = handle.await;
+}
