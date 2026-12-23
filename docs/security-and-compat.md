@@ -30,7 +30,7 @@
 
 ## 5. Kubernetes 1.38 API Parity & YAML Apply
 
-- **Live HTTP/1.1 + HTTP/2 API shim (`--k8s-http`):** Covers core `v1`, `apps/v1`, `batch/v1`, `networking.k8s.io/v1`, `gateway.networking.k8s.io/v1`, `admissionregistration.k8s.io/v1`, dynamic CRDs (`apiextensions.k8s.io/v1`), `/status` isolation, all four `PATCH` modes including Server-Side Apply (`managedFields`), zero-copy `WatchHub` with `BOOKMARK`, `/openapi/v2`, and Prometheus `/metrics`.
+- **Live HTTP/1.1 + HTTP/2 API shim (`--k8s-http`):** Covers core `v1`, `apps/v1`, `batch/v1`, `networking.k8s.io/v1`, `gateway.networking.k8s.io/v1`, `admissionregistration.k8s.io/v1`, dynamic CRDs (`apiextensions.k8s.io/v1`), `/status` isolation, all four `PATCH` modes including Server-Side Apply (`managedFields`), zero-copy `WatchHub` with `BOOKMARK`, `/openapi/v2` and `/openapi/v3`, `apidiscovery.k8s.io/v2` Aggregated Discovery, ServiceAccount `/token` (`TokenRequest` signed JWT via `aws-lc-rs`), `SubjectAccessReview`/`SelfSubjectAccessReview`/`LocalSubjectAccessReview`, `certificates.k8s.io/v1` & `v1beta1` (`CertificateSigningRequest`, `ClusterTrustBundle`, `PodCertificateRequest`), `MutatingAdmissionPolicy` (`admissionregistration.k8s.io/v1beta1`), and Prometheus `/metrics`.
 - **Conformance suite:** 58/58 live API checks passing; see [docs/conformance.md](conformance.md) for the complete verification matrix and CNCF `hydrophone` bare-metal/VM guide.
 - **Multi-document YAML import:** `tachyk apply -f <file.yaml> [--dry-run]` parses multi-document Kubernetes manifests and resource quantities (`100m`, `128Mi`, `1Gi`) into `tachyk-store`.
 

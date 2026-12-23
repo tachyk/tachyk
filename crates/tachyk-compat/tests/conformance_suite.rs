@@ -3356,3 +3356,1039 @@ async fn conformance_18_projected_downward_api_volumes_and_env_expansion() {
         ]
     );
 }
+
+async fn http_req_with_accept(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    accept: &str,
+    body: Option<&str>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let payload = body.unwrap_or("");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nAccept: {accept}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, rest) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let body_out = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        decode_chunked(rest)
+    } else {
+        rest.to_string()
+    };
+    (status, body_out)
+}
+
+#[tokio::test]
+async fn conformance_19_token_request_subject_access_review_and_certificates() {
+    let (_dir, addr, shutdown, handle) = spawn_shim(HttpShimConfig::default()).await;
+
+    // 1. Create ServiceAccount and request a signed JWT via /token
+    let sa = json!({
+        "apiVersion": "v1",
+        "kind": "ServiceAccount",
+        "metadata": { "name": "ci-bot", "namespace": "default" }
+    });
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/serviceaccounts",
+        None,
+        None,
+        Some(&sa.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let tr = json!({
+        "apiVersion": "authentication.k8s.io/v1",
+        "kind": "TokenRequest",
+        "spec": {
+            "audiences": ["https://vault.internal"],
+            "expirationSeconds": 1800
+        }
+    });
+    let (st, body) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/serviceaccounts/ci-bot/token",
+        None,
+        None,
+        Some(&tr.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201, "TokenRequest failed: {body}");
+    let tr_resp: Value = serde_json::from_str(&body).unwrap();
+    let jwt = tr_resp["status"]["token"].as_str().unwrap();
+    let parts: Vec<&str> = jwt.split('.').collect();
+    assert_eq!(parts.len(), 3, "compact JWT must have 3 segments");
+    use base64::Engine as _;
+    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts[1])
+        .unwrap();
+    let claims: Value = serde_json::from_slice(&payload_bytes).unwrap();
+    assert_eq!(claims["sub"], "system:serviceaccount:default:ci-bot");
+    assert_eq!(claims["aud"], json!(["https://vault.internal"]));
+    assert_eq!(claims["kubernetes.io"]["namespace"], "default");
+    assert_eq!(claims["kubernetes.io"]["serviceaccount"]["name"], "ci-bot");
+    assert_eq!(
+        claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+        1800
+    );
+    assert!(
+        tr_resp["status"]["expirationTimestamp"]
+            .as_str()
+            .is_some_and(|s| s.ends_with('Z'))
+    );
+
+    // 2. SubjectAccessReview, SelfSubjectAccessReview, LocalSubjectAccessReview
+    let sar_allow = json!({
+        "apiVersion": "authorization.k8s.io/v1",
+        "kind": "SubjectAccessReview",
+        "spec": {
+            "user": "viewer",
+            "resourceAttributes": { "namespace": "default", "verb": "get", "resource": "pods" }
+        }
+    });
+    let (st, body) = http_req(
+        addr,
+        "POST",
+        "/apis/authorization.k8s.io/v1/subjectaccessreviews",
+        None,
+        None,
+        Some(&sar_allow.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let sar_v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(sar_v["status"]["allowed"], true);
+
+    let sar_deny = json!({
+        "apiVersion": "authorization.k8s.io/v1",
+        "kind": "SubjectAccessReview",
+        "spec": {
+            "user": "viewer",
+            "resourceAttributes": { "namespace": "default", "verb": "delete", "resource": "pods" }
+        }
+    });
+    let (st, body) = http_req(
+        addr,
+        "POST",
+        "/apis/authorization.k8s.io/v1/subjectaccessreviews",
+        None,
+        None,
+        Some(&sar_deny.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let sar_v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(sar_v["status"]["allowed"], false);
+    assert_eq!(sar_v["status"]["denied"], true);
+
+    let ssar = json!({
+        "apiVersion": "authorization.k8s.io/v1",
+        "kind": "SelfSubjectAccessReview",
+        "spec": {
+            "resourceAttributes": { "namespace": "default", "verb": "create", "resource": "configmaps" }
+        }
+    });
+    let (st, body) = http_req(
+        addr,
+        "POST",
+        "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+        None,
+        None,
+        Some(&ssar.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let ssar_v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(ssar_v["status"]["allowed"], true);
+
+    let lsar = json!({
+        "apiVersion": "authorization.k8s.io/v1",
+        "kind": "LocalSubjectAccessReview",
+        "spec": {
+            "user": "admin",
+            "resourceAttributes": { "namespace": "default", "verb": "list", "resource": "secrets" }
+        }
+    });
+    let (st, body) = http_req(
+        addr,
+        "POST",
+        "/apis/authorization.k8s.io/v1/namespaces/default/localsubjectaccessreviews",
+        None,
+        None,
+        Some(&lsar.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let lsar_v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(lsar_v["status"]["allowed"], true);
+
+    // 3. Certificates v1 (CSR + /approval) and v1beta1 (ClusterTrustBundle, PodCertificateRequest)
+    let csr = json!({
+        "apiVersion": "certificates.k8s.io/v1",
+        "kind": "CertificateSigningRequest",
+        "metadata": { "name": "node-csr-1" },
+        "spec": { "request": "LS0tLS1CRUdJTi0tLS0t", "signerName": "kubernetes.io/kubelet-serving" }
+    });
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/certificates.k8s.io/v1/certificatesigningrequests",
+        None,
+        None,
+        Some(&csr.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let approval = json!({
+        "status": {
+            "conditions": [{ "type": "Approved", "status": "True", "reason": "AutoApproved" }]
+        }
+    });
+    let (st, body) = http_req(
+        addr,
+        "PUT",
+        "/apis/certificates.k8s.io/v1/certificatesigningrequests/node-csr-1/approval",
+        None,
+        None,
+        Some(&approval.to_string()),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let approved_csr: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(approved_csr["status"]["conditions"][0]["type"], "Approved");
+
+    let ctb = json!({
+        "apiVersion": "certificates.k8s.io/v1beta1",
+        "kind": "ClusterTrustBundle",
+        "metadata": { "name": "corp-ca-bundle" },
+        "signerName": "example.com/serving",
+        "trustBundle": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+    });
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/certificates.k8s.io/v1beta1/clustertrustbundles",
+        None,
+        None,
+        Some(&ctb.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let pcr = json!({
+        "apiVersion": "certificates.k8s.io/v1beta1",
+        "kind": "PodCertificateRequest",
+        "metadata": { "name": "pod-cert-1", "namespace": "default" },
+        "spec": { "podName": "web-0", "signerName": "example.com/serving" }
+    });
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/certificates.k8s.io/v1beta1/namespaces/default/podcertificaterequests",
+        None,
+        None,
+        Some(&pcr.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn conformance_20_mutating_admission_policy_and_binding() {
+    let (_dir, addr, shutdown, handle) = spawn_shim(HttpShimConfig::default()).await;
+
+    // 1. Register ApplyConfiguration MutatingAdmissionPolicy + Binding for ConfigMaps
+    let map_policy = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1beta1",
+        "kind": "MutatingAdmissionPolicy",
+        "metadata": { "name": "inject-env-label" },
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "operations": ["CREATE"],
+                    "resources": ["configmaps"]
+                }]
+            },
+            "mutations": [{
+                "patchType": "ApplyConfiguration",
+                "applyConfiguration": {
+                    "expression": "Object{metadata: Object.metadata{labels: {\"injected-by\": \"map-v1beta1\"}}}"
+                }
+            }]
+        }
+    });
+    let (st, body) = http_req(
+        addr,
+        "POST",
+        "/apis/admissionregistration.k8s.io/v1beta1/mutatingadmissionpolicies",
+        None,
+        None,
+        Some(&map_policy.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201, "create MutatingAdmissionPolicy failed: {body}");
+
+    let map_binding = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1beta1",
+        "kind": "MutatingAdmissionPolicyBinding",
+        "metadata": { "name": "inject-env-label-binding" },
+        "spec": { "policyName": "inject-env-label" }
+    });
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/admissionregistration.k8s.io/v1beta1/mutatingadmissionpolicybindings",
+        None,
+        None,
+        Some(&map_binding.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    // 2. Create ConfigMap and verify mutation was applied before persistence
+    let cm = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": { "name": "mutated-cm", "namespace": "default" },
+        "data": { "k": "v" }
+    });
+    let (st, body) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        None,
+        None,
+        Some(&cm.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201, "create ConfigMap failed: {body}");
+    let created: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(created["metadata"]["labels"]["injected-by"], "map-v1beta1");
+
+    // 3. Register JSONPatch MutatingAdmissionPolicy for Pods
+    let jp_policy = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1beta1",
+        "kind": "MutatingAdmissionPolicy",
+        "metadata": { "name": "annotate-pods" },
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "operations": ["CREATE"],
+                    "resources": ["pods"]
+                }]
+            },
+            "mutations": [{
+                "patchType": "JSONPatch",
+                "jsonPatch": {
+                    "expression": "[JSONPatch{op: \"add\", path: \"/metadata/annotations\", value: {\"mesh\": \"enabled\"}}]"
+                }
+            }]
+        }
+    });
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/admissionregistration.k8s.io/v1beta1/mutatingadmissionpolicies",
+        None,
+        None,
+        Some(&jp_policy.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let pod = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": { "name": "mesh-pod", "namespace": "default" },
+        "spec": { "containers": [{ "name": "app", "image": "busybox" }] }
+    });
+    let (st, body) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/pods",
+        None,
+        None,
+        Some(&pod.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201, "create Pod failed: {body}");
+    let created_pod: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(created_pod["metadata"]["annotations"]["mesh"], "enabled");
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn conformance_21_openapi_v3_aggregated_discovery_table_dryrun_strict_and_pagination() {
+    let (_dir, addr, shutdown, handle) = spawn_shim(HttpShimConfig::default()).await;
+
+    // 1. OpenAPI v3 index and per-GV documents
+    let (st, body) = http_req(addr, "GET", "/openapi/v3", None, None, None).await;
+    assert_eq!(st, 200);
+    let idx: Value = serde_json::from_str(&body).unwrap();
+    assert!(idx["paths"]["api/v1"]["serverRelativeURL"].is_string());
+    assert!(idx["paths"]["apis/apps/v1"]["serverRelativeURL"].is_string());
+
+    let (st, body) = http_req(addr, "GET", "/openapi/v3/api/v1", None, None, None).await;
+    assert_eq!(st, 200);
+    let v3_core: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v3_core["openapi"], "3.0.0");
+    assert!(v3_core["components"]["schemas"]["io.k8s.api.core.v1.Pod"].is_object());
+
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/openapi/v3/apis/unknown.io/v9",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 404);
+
+    // 2. Aggregated Discovery v2 on /api and /apis
+    let agg_accept = "application/json;as=APIGroupDiscoveryList;v=v2;g=apidiscovery.k8s.io";
+    let (st, body) = http_req_with_accept(addr, "GET", "/api", agg_accept, None).await;
+    assert_eq!(st, 200);
+    let agg_core: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(agg_core["apiVersion"], "apidiscovery.k8s.io/v2");
+    assert_eq!(agg_core["kind"], "APIGroupDiscoveryList");
+    assert!(
+        !agg_core["items"][0]["versions"][0]["resources"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let (st, body) = http_req_with_accept(addr, "GET", "/apis", agg_accept, None).await;
+    assert_eq!(st, 200);
+    let agg_apis: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(agg_apis["kind"], "APIGroupDiscoveryList");
+    assert!(agg_apis["items"].as_array().unwrap().len() >= 5);
+
+    // 3. ?dryRun=All makes zero mutations
+    let dry_cm = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": { "name": "ephemeral-cm", "namespace": "default" },
+        "data": { "a": "1" }
+    });
+    let (st, body) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps?dryRun=All",
+        None,
+        None,
+        Some(&dry_cm.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201, "dryRun POST should return 201: {body}");
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps/ephemeral-cm",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 404, "dryRun POST must not persist object");
+
+    // 4. ?fieldValidation=Strict rejects unknown fields with 400 BadRequest
+    let bad_cm = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": { "name": "strict-cm", "namespace": "default" },
+        "unknownTopLevelField": true
+    });
+    let (st, body) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps?fieldValidation=Strict",
+        None,
+        None,
+        Some(&bad_cm.to_string()),
+    )
+    .await;
+    assert_eq!(
+        st, 400,
+        "fieldValidation=Strict must reject unknown fields: {body}"
+    );
+    let err_v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(err_v["reason"], "BadRequest");
+
+    // 5. List Pagination (?limit & ?continue) and as=Table
+    for i in 1..=5 {
+        let cm = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": { "name": format!("page-cm-{i:02}"), "namespace": "default" },
+            "data": { "idx": i.to_string() }
+        });
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            None,
+            None,
+            Some(&cm.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201);
+    }
+
+    let (st, body) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps?limit=2",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let p1: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(p1["items"].as_array().unwrap().len(), 2);
+    assert_eq!(p1["metadata"]["remainingItemCount"], 3);
+    let cont1 = p1["metadata"]["continue"].as_str().unwrap();
+
+    let (st, body) = http_req(
+        addr,
+        "GET",
+        &format!("/api/v1/namespaces/default/configmaps?limit=2&continue={cont1}"),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let p2: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(p2["items"].as_array().unwrap().len(), 2);
+    assert_eq!(p2["metadata"]["remainingItemCount"], 1);
+    let cont2 = p2["metadata"]["continue"].as_str().unwrap();
+
+    let (st, body) = http_req(
+        addr,
+        "GET",
+        &format!("/api/v1/namespaces/default/configmaps?limit=2&continue={cont2}"),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let p3: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(p3["items"].as_array().unwrap().len(), 1);
+    assert!(p3["metadata"].get("continue").is_none());
+
+    // Malformed continue token returns 410 Gone
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps?continue=bad_token!!!",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 410);
+
+    // as=Table on LIST and GET
+    let table_accept = "application/json;as=Table;g=meta.k8s.io;v=v1";
+    let (st, body) = http_req_with_accept(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps?limit=2",
+        table_accept,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let tbl: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(tbl["apiVersion"], "meta.k8s.io/v1");
+    assert_eq!(tbl["kind"], "Table");
+    assert_eq!(tbl["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(tbl["metadata"]["remainingItemCount"], 3);
+
+    let (st, body) = http_req_with_accept(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps/page-cm-01",
+        table_accept,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let single_tbl: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(single_tbl["kind"], "Table");
+    assert_eq!(single_tbl["rows"].as_array().unwrap().len(), 1);
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn conformance_22_resource_quota_and_limit_range_enforcement() {
+    let (_dir, addr, shutdown, handle) = spawn_shim(HttpShimConfig::default()).await;
+
+    // 1. Create ResourceQuota limiting configmaps to 1 and pods to 2
+    let quota = json!({
+        "apiVersion": "v1",
+        "kind": "ResourceQuota",
+        "metadata": { "name": "ns-quota", "namespace": "default" },
+        "spec": {
+            "hard": {
+                "configmaps": "1",
+                "pods": "2",
+                "requests.cpu": "1"
+            }
+        }
+    });
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/resourcequotas",
+        None,
+        None,
+        Some(&quota.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let cm1 = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": { "name": "cm-ok", "namespace": "default" }
+    });
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        None,
+        None,
+        Some(&cm1.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    // Second ConfigMap must be rejected with 403 Forbidden
+    let cm2 = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": { "name": "cm-over", "namespace": "default" }
+    });
+    let (st, body) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        None,
+        None,
+        Some(&cm2.to_string()),
+    )
+    .await;
+    assert_eq!(st, 403, "expected 403 over quota: {body}");
+
+    // Verify quota status.used reflects live count
+    let (st, body) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/resourcequotas/ns-quota",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let q_obj: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(q_obj["status"]["used"]["configmaps"], "1");
+
+    // 2. Create LimitRange with defaults + min/max bounds
+    let lr = json!({
+        "apiVersion": "v1",
+        "kind": "LimitRange",
+        "metadata": { "name": "container-limits", "namespace": "default" },
+        "spec": {
+            "limits": [{
+                "type": "Container",
+                "default": { "cpu": "500m", "memory": "256Mi" },
+                "defaultRequest": { "cpu": "250m", "memory": "128Mi" },
+                "min": { "cpu": "100m", "memory": "64Mi" },
+                "max": { "cpu": "1", "memory": "512Mi" }
+            }]
+        }
+    });
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/limitranges",
+        None,
+        None,
+        Some(&lr.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    // Pod without resources receives defaults from LimitRange
+    let pod_def = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": { "name": "pod-defaulted", "namespace": "default" },
+        "spec": { "containers": [{ "name": "app", "image": "busybox" }] }
+    });
+    let (st, body) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/pods",
+        None,
+        None,
+        Some(&pod_def.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201, "defaulted pod failed: {body}");
+    let p_obj: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        p_obj["spec"]["containers"][0]["resources"]["limits"]["cpu"],
+        "500m"
+    );
+    assert_eq!(
+        p_obj["spec"]["containers"][0]["resources"]["requests"]["cpu"],
+        "250m"
+    );
+
+    // Pod violating min bound returns 403
+    let pod_too_small = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": { "name": "pod-small", "namespace": "default" },
+        "spec": {
+            "containers": [{
+                "name": "app",
+                "image": "busybox",
+                "resources": { "requests": { "cpu": "50m" } }
+            }]
+        }
+    });
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/pods",
+        None,
+        None,
+        Some(&pod_too_small.to_string()),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // Pod violating max bound returns 403
+    let pod_too_big = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": { "name": "pod-big", "namespace": "default" },
+        "spec": {
+            "containers": [{
+                "name": "app",
+                "image": "busybox",
+                "resources": { "limits": { "memory": "1Gi" } }
+            }]
+        }
+    });
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/pods",
+        None,
+        None,
+        Some(&pod_too_big.to_string()),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn conformance_23_pdb_eviction_priority_class_and_lease() {
+    let (_dir, addr, shutdown, handle) = spawn_shim(HttpShimConfig::default()).await;
+
+    // 1. PriorityClass resolution (explicit + globalDefault + missing -> 403)
+    let pc_default = json!({
+        "apiVersion": "scheduling.k8s.io/v1",
+        "kind": "PriorityClass",
+        "metadata": { "name": "standard-default" },
+        "value": 100,
+        "globalDefault": true
+    });
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/scheduling.k8s.io/v1/priorityclasses",
+        None,
+        None,
+        Some(&pc_default.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let pc_high = json!({
+        "apiVersion": "scheduling.k8s.io/v1",
+        "kind": "PriorityClass",
+        "metadata": { "name": "mission-critical" },
+        "value": 100000
+    });
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/scheduling.k8s.io/v1/priorityclasses",
+        None,
+        None,
+        Some(&pc_high.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    // 2. Create 2 Pods matching PDB (minAvailable: 2)
+    for idx in 1..=2 {
+        let mut spec = json!({ "containers": [{ "name": "web", "image": "nginx" }] });
+        if idx == 1 {
+            spec["priorityClassName"] = json!("mission-critical");
+        }
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": format!("web-{idx}"),
+                "namespace": "default",
+                "labels": { "app": "web" }
+            },
+            "spec": spec
+        });
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            None,
+            None,
+            Some(&pod.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201);
+        let p: Value = serde_json::from_str(&body).unwrap();
+        if idx == 1 {
+            assert_eq!(p["spec"]["priority"], 100000);
+        } else {
+            assert_eq!(p["spec"]["priorityClassName"], "standard-default");
+            assert_eq!(p["spec"]["priority"], 100);
+        }
+    }
+
+    let missing_pc_pod = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": { "name": "bad-prio", "namespace": "default" },
+        "spec": {
+            "priorityClassName": "does-not-exist",
+            "containers": [{ "name": "web", "image": "nginx" }]
+        }
+    });
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/pods",
+        None,
+        None,
+        Some(&missing_pc_pod.to_string()),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // 3. Create PDB with minAvailable: 2 -> disruptionsAllowed == 0
+    let pdb = json!({
+        "apiVersion": "policy/v1",
+        "kind": "PodDisruptionBudget",
+        "metadata": { "name": "web-pdb", "namespace": "default" },
+        "spec": {
+            "minAvailable": 2,
+            "selector": { "matchLabels": { "app": "web" } }
+        }
+    });
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/policy/v1/namespaces/default/poddisruptionbudgets",
+        None,
+        None,
+        Some(&pdb.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let (st, body) = http_req(
+        addr,
+        "GET",
+        "/apis/policy/v1/namespaces/default/poddisruptionbudgets/web-pdb",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let pdb_v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(pdb_v["status"]["currentHealthy"], 2);
+    assert_eq!(pdb_v["status"]["desiredHealthy"], 2);
+    assert_eq!(pdb_v["status"]["disruptionsAllowed"], 0);
+
+    // Eviction must return 429 Too Many Requests
+    let evict = json!({
+        "apiVersion": "policy/v1",
+        "kind": "Eviction",
+        "metadata": { "name": "web-1", "namespace": "default" }
+    });
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/pods/web-1/eviction",
+        None,
+        None,
+        Some(&evict.to_string()),
+    )
+    .await;
+    assert_eq!(st, 429);
+
+    // Add 3rd pod -> disruptionsAllowed == 1 -> dryRun eviction keeps pod, real eviction deletes pod
+    let pod3 = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": "web-3",
+            "namespace": "default",
+            "labels": { "app": "web" }
+        },
+        "spec": { "containers": [{ "name": "web", "image": "nginx" }] }
+    });
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/pods",
+        None,
+        None,
+        Some(&pod3.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/pods/web-3/eviction?dryRun=All",
+        None,
+        None,
+        Some(&evict.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/pods/web-3",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "dryRun eviction must not delete pod");
+
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/pods/web-3/eviction",
+        None,
+        None,
+        Some(&evict.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/pods/web-3",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 404);
+
+    // Next eviction must again return 429
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/pods/web-1/eviction",
+        None,
+        None,
+        Some(&evict.to_string()),
+    )
+    .await;
+    assert_eq!(st, 429);
+
+    // 4. coordination.k8s.io/v1 Lease CRUD
+    let lease = json!({
+        "apiVersion": "coordination.k8s.io/v1",
+        "kind": "Lease",
+        "metadata": { "name": "controller-leader", "namespace": "default" },
+        "spec": { "holderIdentity": "node-1", "leaseDurationSeconds": 15 }
+    });
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/coordination.k8s.io/v1/namespaces/default/leases",
+        None,
+        None,
+        Some(&lease.to_string()),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let (st, body) = http_req(
+        addr,
+        "GET",
+        "/apis/coordination.k8s.io/v1/namespaces/default/leases/controller-leader",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let lease_v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(lease_v["spec"]["holderIdentity"], "node-1");
+
+    let _ = shutdown.send(());
+    let _ = handle.await;
+}

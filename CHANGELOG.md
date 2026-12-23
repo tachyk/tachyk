@@ -14,6 +14,10 @@ All notable changes are documented here. Format follows
 - `autoscaling/v1` `/scale` subresource (`GET`, `PUT`, `PATCH`), `v1/replicationcontrollers` (`rc`), `apps/v1/controllerrevisions`, and full Apps/Batch controller reconciliation loops (`Deployment` RollingUpdate/rollback, `ReplicaSet`, `ReplicationController`, `StatefulSet` ordinals/PVCs, `DaemonSet`, `Job`, and `CronJob`) in `tachyk-compat`.
 - Standalone `downwardAPI` volumes, combined `projected` volumes (`configMap`, `secret`, `downwardAPI`, `serviceAccountToken`) with atomic `..data` symlink layout, and Kubernetes `$(VAR_NAME)` / `$(LITERAL)` env and command/args expansion in `tachyk-agent`.
 - Five additional live Kubernetes 1.38 conformance tests (`conformance_14` through `conformance_18`) covering Wave 2 controllers, `/scale`, projected/downwardAPI volumes, and env expansion.
+- ServiceAccount `/token` (`authentication.k8s.io/v1` `TokenRequest`) signed compact HS256 JWT issuance via `aws-lc-rs`, `authorization.k8s.io/v1` `SubjectAccessReview`/`SelfSubjectAccessReview`/`LocalSubjectAccessReview` backed by `RbacEngine`, `certificates.k8s.io/v1` `CertificateSigningRequest` (`/approval`) & `v1beta1` `ClusterTrustBundle`/`PodCertificateRequest`, and `admissionregistration.k8s.io/v1beta1` `MutatingAdmissionPolicy` + bindings in `tachyk-compat`.
+- OpenAPI v3 (`/openapi/v3` and per-GV OpenAPI 3.0.0 schemas), `apidiscovery.k8s.io/v2` Aggregated Discovery (`APIGroupDiscoveryList`), `meta.k8s.io/v1` `Table` responses (`as=Table`), `?dryRun=All`, `?fieldValidation=Strict`, and base64url list pagination (`?limit`, `?continue`, `remainingItemCount`, `410 Gone`) in `tachyk-compat`.
+- `ResourceQuota` enforcement and live `status.used` accounting, `LimitRange` container defaulting and `min`/`max` validation, `PodDisruptionBudget` reconciliation and `/pods/{name}/eviction` (`429`/`201`), `PriorityClass` priority resolution, and `coordination.k8s.io/v1` `Lease` in `tachyk-compat`.
+- Five additional live Kubernetes 1.38 conformance tests (`conformance_19` through `conformance_23`) covering Wave 3 auth/admission, API machinery, and cluster policy resources.
 
 ## [0.3.0] - 2026-12-23
 
