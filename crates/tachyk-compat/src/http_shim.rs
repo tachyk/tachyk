@@ -180,6 +180,62 @@ fn matches_label_selector(obj: &Value, selector: &str) -> bool {
     true
 }
 
+fn lookup_dotted_field<'a>(obj: &'a Value, path: &str) -> Option<&'a str> {
+    let mut cur = obj;
+    for seg in path.split('.') {
+        cur = cur.get(seg)?;
+    }
+    cur.as_str()
+}
+
+fn matches_field_selector(obj: &Value, selector: &str) -> bool {
+    if selector.trim().is_empty() {
+        return true;
+    }
+    for expr in selector.split(',') {
+        let e = expr.trim();
+        if e.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = e.split_once("!=") {
+            if lookup_dotted_field(obj, k.trim()) == Some(v.trim()) {
+                return false;
+            }
+        } else if let Some((k, v)) = e.split_once("==") {
+            if lookup_dotted_field(obj, k.trim()) != Some(v.trim()) {
+                return false;
+            }
+        } else if let Some((k, v)) = e.split_once('=')
+            && lookup_dotted_field(obj, k.trim()) != Some(v.trim())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_resource_version_conflict(existing: &Value, incoming: &Value) -> Result<(), String> {
+    let incoming_rv = incoming
+        .get("metadata")
+        .and_then(|m| m.get("resourceVersion"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if incoming_rv.is_empty() {
+        return Ok(());
+    }
+    let existing_rv = existing
+        .get("metadata")
+        .and_then(|m| m.get("resourceVersion"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !existing_rv.is_empty() && incoming_rv != existing_rv {
+        return Err(format!(
+            "the object has been modified; please apply your changes to the latest version and try again (supplied resourceVersion={incoming_rv}, current={existing_rv})"
+        ));
+    }
+    Ok(())
+}
+
 fn split_group_version(gv: &str) -> (String, String) {
     match gv.split_once('/') {
         Some((g, v)) => (g.to_string(), v.to_string()),
@@ -364,6 +420,11 @@ impl WatchHub {
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let hub = Arc::clone(self);
         let mut watch = store.watch(K8S_PREFIX.as_bytes().to_vec());
+        let mut live_keys: std::collections::HashSet<String> = store
+            .list_prefix(K8S_PREFIX.as_bytes())
+            .into_iter()
+            .map(|e| String::from_utf8_lossy(&e.key).into_owned())
+            .collect();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -383,8 +444,13 @@ impl WatchHub {
                                 if !is_json_object(trimmed) {
                                     continue;
                                 }
+                                let event_type: &[u8] = if live_keys.insert(key_str.clone()) {
+                                    br#"{"type":"ADDED","object":"#
+                                } else {
+                                    br#"{"type":"MODIFIED","object":"#
+                                };
                                 let mut buf = Vec::with_capacity(trimmed.len() + 32);
-                                buf.extend_from_slice(br#"{"type":"MODIFIED","object":"#);
+                                buf.extend_from_slice(event_type);
                                 buf.extend_from_slice(trimmed);
                                 buf.extend_from_slice(b"}\n");
                                 let frame = Arc::new(Bytes::from(buf));
@@ -398,6 +464,7 @@ impl WatchHub {
                                 }));
                             }
                             WatchEventKind::Delete => {
+                                live_keys.remove(&key_str);
                                 let Some((meta, ns, name)) = parse_storage_key(&key_str, &crds) else {
                                     continue;
                                 };
@@ -1012,6 +1079,21 @@ async fn dispatch_request(
             }
             _ => {
                 let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+                if segs.len() == 2 && segs[0] == "apis" {
+                    let target_group = segs[1];
+                    let mut all_groups = builtin_api_groups();
+                    all_groups.extend(state.crds.api_groups());
+                    if let Some(mut grp) = all_groups
+                        .into_iter()
+                        .find(|g| g.get("name").and_then(Value::as_str) == Some(target_group))
+                    {
+                        if let Some(map) = grp.as_object_mut() {
+                            map.insert("kind".to_string(), Value::String("APIGroup".to_string()));
+                            map.insert("apiVersion".to_string(), Value::String("v1".to_string()));
+                        }
+                        return json_value_response(StatusCode::OK, &grp, version, keep_alive);
+                    }
+                }
                 if segs.len() == 3 && segs[0] == "apis" {
                     let gv = format!("{}/{}", segs[1], segs[2]);
                     if let Some(v) =
@@ -1197,6 +1279,10 @@ async fn dispatch_request(
                 };
                 let mut obj: Value =
                     serde_json::from_slice(&existing.value).unwrap_or_else(|_| json!({}));
+                if let Err(msg) = check_resource_version_conflict(&obj, &incoming) {
+                    let err = k8s_status_error(409, "Conflict", &msg);
+                    return json_value_response(StatusCode::CONFLICT, &err, version, keep_alive);
+                }
                 if let Some(root) = obj.as_object_mut() {
                     match incoming.get("status") {
                         Some(s) if !s.is_null() => {
@@ -1273,6 +1359,40 @@ async fn dispatch_request(
                         let err = k8s_status_error(status.as_u16(), reason, &msg);
                         return json_value_response(status, &err, version, keep_alive);
                     }
+                } else if patch_kind == PatchKind::JsonPatch {
+                    let Some(ops) = incoming.as_array() else {
+                        let err = k8s_status_error(
+                            400,
+                            "BadRequest",
+                            "JSON Patch payload must be an array of operations",
+                        );
+                        return json_value_response(
+                            StatusCode::BAD_REQUEST,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    };
+                    let mut candidate = obj.clone();
+                    if let Err(msg) = crate::admission::apply_json_patch(&mut candidate, ops) {
+                        let err = k8s_status_error(422, "Invalid", &msg);
+                        return json_value_response(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                    if let Some(root) = obj.as_object_mut() {
+                        match candidate.get("status") {
+                            Some(s) if !s.is_null() => {
+                                root.insert("status".to_string(), s.clone());
+                            }
+                            _ => {
+                                root.remove("status");
+                            }
+                        }
+                    }
                 } else if let Some(root) = obj.as_object_mut()
                     && let Some(status_patch) = incoming.get("status")
                 {
@@ -1287,7 +1407,7 @@ async fn dispatch_request(
                             PatchKind::StrategicMergePatch => {
                                 apply_strategic_merge_patch(target, status_patch);
                             }
-                            PatchKind::ApplyYaml | PatchKind::ApplyJson => {}
+                            PatchKind::JsonPatch | PatchKind::ApplyYaml | PatchKind::ApplyJson => {}
                         }
                     }
                 }
@@ -1309,6 +1429,7 @@ async fn dispatch_request(
         ("GET", None) => {
             let prefix = storage_prefix(&route.group, route.plural, route.namespace);
             let selector = query.get("labelSelector").map(String::as_str).unwrap_or("");
+            let field_selector = query.get("fieldSelector").map(String::as_str).unwrap_or("");
             let entries = store.list_prefix(prefix.as_bytes());
             let rev = store.status().revision;
             let approx_len = 128 + entries.iter().map(|e| e.value.len() + 1).sum::<usize>();
@@ -1321,7 +1442,7 @@ async fn dispatch_request(
             buf.extend_from_slice(rev.to_string().as_bytes());
             buf.extend_from_slice(br#""},"items":["#);
             let mut first = true;
-            if selector.is_empty() {
+            if selector.is_empty() && field_selector.is_empty() {
                 for e in &entries {
                     let raw = trim_ascii_bytes(&e.value);
                     if is_json_object(raw) {
@@ -1337,6 +1458,7 @@ async fn dispatch_request(
                     let raw = trim_ascii_bytes(&e.value);
                     if let Ok(obj) = serde_json::from_slice::<Value>(raw)
                         && matches_label_selector(&obj, selector)
+                        && matches_field_selector(&obj, field_selector)
                     {
                         if !first {
                             buf.push(b',');
@@ -1404,6 +1526,23 @@ async fn dispatch_request(
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
             }
             let ns = if meta.namespaced {
+                if let Some(url_ns) = route.namespace
+                    && let Some(body_ns) = obj
+                        .get("metadata")
+                        .and_then(|m| m.get("namespace"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    && body_ns != url_ns
+                {
+                    let err = k8s_status_error(
+                        400,
+                        "BadRequest",
+                        &format!(
+                            "the namespace of the object ({body_ns}) does not match the namespace sent on the request ({url_ns})"
+                        ),
+                    );
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
                 Some(route.namespace.unwrap_or("default"))
             } else {
                 None
@@ -1465,15 +1604,86 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
                 }
             };
+            if let Some(body_name) = obj
+                .get("metadata")
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                && body_name != name
+            {
+                let err = k8s_status_error(
+                    400,
+                    "BadRequest",
+                    &format!(
+                        "the name of the object ({body_name}) does not match the name on the URL ({name})"
+                    ),
+                );
+                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            }
             let ns = if meta.namespaced {
+                if let Some(url_ns) = route.namespace
+                    && let Some(body_ns) = obj
+                        .get("metadata")
+                        .and_then(|m| m.get("namespace"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    && body_ns != url_ns
+                {
+                    let err = k8s_status_error(
+                        400,
+                        "BadRequest",
+                        &format!(
+                            "the namespace of the object ({body_ns}) does not match the namespace sent on the request ({url_ns})"
+                        ),
+                    );
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
                 route.namespace
             } else {
                 None
             };
             let key = storage_key(&route.group, route.plural, ns, name);
-            let old_obj = store
-                .get(key.as_bytes())
-                .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok());
+            let Some(existing_entry) = store.get(key.as_bytes()) else {
+                let err = k8s_status_error(
+                    404,
+                    "NotFound",
+                    &format!("{} \"{name}\" not found", route.plural),
+                );
+                return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+            };
+            let old_obj = serde_json::from_slice::<Value>(&existing_entry.value).ok();
+            if let Some(ref old) = old_obj {
+                if let Err(msg) = check_resource_version_conflict(old, &obj) {
+                    let err = k8s_status_error(409, "Conflict", &msg);
+                    return json_value_response(StatusCode::CONFLICT, &err, version, keep_alive);
+                }
+                if let Some(old_md) = old.get("metadata").and_then(Value::as_object)
+                    && let Some(md) = obj.as_object_mut().and_then(|r| {
+                        r.entry("metadata".to_string())
+                            .or_insert_with(|| Value::Object(Map::new()))
+                            .as_object_mut()
+                    })
+                {
+                    if let Some(uid) = old_md.get("uid") {
+                        md.insert("uid".to_string(), uid.clone());
+                    }
+                    if let Some(ts) = old_md.get("creationTimestamp") {
+                        md.insert("creationTimestamp".to_string(), ts.clone());
+                    }
+                }
+                if meta.has_status
+                    && let Some(root) = obj.as_object_mut()
+                {
+                    match old.get("status") {
+                        Some(st) => {
+                            root.insert("status".to_string(), st.clone());
+                        }
+                        None => {
+                            root.remove("status");
+                        }
+                    }
+                }
+            }
             enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
             let (adm_group, adm_ver) = split_group_version(&route.group);
             let adm_req = AdmissionRequest {
@@ -1561,6 +1771,30 @@ async fn dispatch_request(
                 }
             };
             match patch_kind {
+                PatchKind::JsonPatch => {
+                    let Some(ops) = patch.as_array() else {
+                        let err = k8s_status_error(
+                            400,
+                            "BadRequest",
+                            "JSON Patch payload must be an array of operations",
+                        );
+                        return json_value_response(
+                            StatusCode::BAD_REQUEST,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    };
+                    if let Err(msg) = crate::admission::apply_json_patch(&mut obj, ops) {
+                        let err = k8s_status_error(422, "Invalid", &msg);
+                        return json_value_response(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                }
                 PatchKind::MergePatch => apply_merge_patch(&mut obj, &patch),
                 PatchKind::StrategicMergePatch => apply_strategic_merge_patch(&mut obj, &patch),
                 PatchKind::ApplyYaml | PatchKind::ApplyJson => {

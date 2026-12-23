@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PatchKind {
+    JsonPatch,
     MergePatch,
     StrategicMergePatch,
     ApplyYaml,
@@ -22,6 +23,7 @@ impl PatchKind {
             .to_ascii_lowercase();
         match mime.as_str() {
             "" | "application/json" | "application/merge-patch+json" => Ok(Self::MergePatch),
+            "application/json-patch+json" => Ok(Self::JsonPatch),
             "application/strategic-merge-patch+json" => Ok(Self::StrategicMergePatch),
             "application/apply-patch+yaml" => Ok(Self::ApplyYaml),
             "application/apply-patch+json" => Ok(Self::ApplyJson),
@@ -413,9 +415,10 @@ pub(crate) enum ApplyError {
 pub(crate) fn parse_patch_payload(kind: PatchKind, body: &[u8]) -> Result<Value, String> {
     match kind {
         PatchKind::ApplyYaml => serde_yaml::from_slice(body).map_err(|e| e.to_string()),
-        PatchKind::MergePatch | PatchKind::StrategicMergePatch | PatchKind::ApplyJson => {
-            serde_json::from_slice(body).map_err(|e| e.to_string())
-        }
+        PatchKind::JsonPatch
+        | PatchKind::MergePatch
+        | PatchKind::StrategicMergePatch
+        | PatchKind::ApplyJson => serde_json::from_slice(body).map_err(|e| e.to_string()),
     }
 }
 
