@@ -281,25 +281,51 @@ where
     Ok(())
 }
 
+#[inline]
+fn trim_ascii_bytes(b: &[u8]) -> &[u8] {
+    let start = b
+        .iter()
+        .position(|c| !c.is_ascii_whitespace())
+        .unwrap_or(b.len());
+    let end = b
+        .iter()
+        .rposition(|c| !c.is_ascii_whitespace())
+        .map_or(start, |i| i + 1);
+    &b[start..end]
+}
+
+#[inline]
+fn is_json_object(b: &[u8]) -> bool {
+    let t = trim_ascii_bytes(b);
+    t.starts_with(b"{") && t.ends_with(b"}")
+}
+
+async fn write_raw_json_response(
+    stream: &mut TcpStream,
+    status_code: u16,
+    reason: &str,
+    payload: &[u8],
+    keep_alive: bool,
+) -> std::io::Result<()> {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    let header = format!(
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(payload).await?;
+    stream.flush().await
+}
+
 async fn write_json_response(
     stream: &mut TcpStream,
     status_code: u16,
     reason: &str,
     body: &Value,
+    keep_alive: bool,
 ) -> std::io::Result<()> {
     let payload = serde_json::to_vec(body).unwrap_or_default();
-    let header = format!(
-        "HTTP/1.1 {status_code} {reason}
-Content-Type: application/json
-Content-Length: {}
-Connection: close
-
-",
-        payload.len()
-    );
-    stream.write_all(header.as_bytes()).await?;
-    stream.write_all(&payload).await?;
-    stream.flush().await
+    write_raw_json_response(stream, status_code, reason, &payload, keep_alive).await
 }
 
 async fn write_text_response(
@@ -307,14 +333,11 @@ async fn write_text_response(
     status_code: u16,
     reason: &str,
     body: &str,
+    keep_alive: bool,
 ) -> std::io::Result<()> {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     let header = format!(
-        "HTTP/1.1 {status_code} {reason}
-Content-Type: text/plain
-Content-Length: {}
-Connection: close
-
-",
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes()).await?;
@@ -323,166 +346,206 @@ Connection: close
 }
 
 async fn handle_http_conn(stream: TcpStream, store: Arc<Store>) -> std::io::Result<()> {
+    let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream);
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line).await? == 0 {
-        return Ok(());
-    }
-    let parts: Vec<&str> = req_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        return Ok(());
-    }
-    let method = parts[0].to_string();
-    let raw_target = parts[1].to_string();
+    let mut hline = String::new();
 
-    let mut content_len = 0usize;
     loop {
-        let mut hline = String::new();
-        let n = reader.read_line(&mut hline).await?;
-        if n == 0
-            || hline
-                == "
-" || hline
-            == "
-"
-        {
-            break;
+        req_line.clear();
+        if reader.read_line(&mut req_line).await? == 0 {
+            return Ok(());
         }
-        if let Some((k, v)) = hline.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_len = v.trim().parse::<usize>().unwrap_or(0);
+        let parts: Vec<&str> = req_line.split_whitespace().collect();
+        if parts.len() < 2 {
+            return Ok(());
         }
-    }
+        let method = parts[0].to_string();
+        let raw_target = parts[1].to_string();
+        let is_http_10 = parts
+            .get(2)
+            .is_some_and(|v| v.eq_ignore_ascii_case("HTTP/1.0"));
 
-    let mut body_bytes = vec![0u8; content_len.min(16 * 1024 * 1024)];
-    if !body_bytes.is_empty() {
-        reader.read_exact(&mut body_bytes).await?;
-    }
-    let mut stream = reader.into_inner();
-
-    let (path, qs) = raw_target.split_once('?').unwrap_or((&raw_target, ""));
-    let query = parse_query(qs);
-
-    // Health & Discovery endpoints
-    match (method.as_str(), path) {
-        ("GET", "/healthz" | "/livez" | "/readyz") => {
-            return write_text_response(&mut stream, 200, "OK", "ok").await;
-        }
-        ("GET", "/version") => {
-            let v = json!({
-                "major": "1",
-                "minor": "38",
-                "gitVersion": "v1.38.0-tachyk",
-                "platform": format!("linux/{}", std::env::consts::ARCH)
-            });
-            return write_json_response(&mut stream, 200, "OK", &v).await;
-        }
-        ("GET", "/api") => {
-            let v = json!({
-                "kind": "APIVersions",
-                "versions": ["v1"],
-                "serverAddressByClientCIDRs": []
-            });
-            return write_json_response(&mut stream, 200, "OK", &v).await;
-        }
-        ("GET", "/api/v1") => {
-            let v = json!({
-                "kind": "APIResourceList",
-                "groupVersion": "v1",
-                "resources": [
-                    { "name": "namespaces", "namespaced": false, "kind": "Namespace", "verbs": ["get","list","watch","create","update","patch","delete"] },
-                    { "name": "nodes", "namespaced": false, "kind": "Node", "verbs": ["get","list","watch","create","update","patch","delete"] },
-                    { "name": "pods", "namespaced": true, "kind": "Pod", "verbs": ["get","list","watch","create","update","patch","delete"] },
-                    { "name": "services", "namespaced": true, "kind": "Service", "verbs": ["get","list","watch","create","update","patch","delete"] },
-                    { "name": "configmaps", "namespaced": true, "kind": "ConfigMap", "verbs": ["get","list","watch","create","update","patch","delete"] },
-                    { "name": "secrets", "namespaced": true, "kind": "Secret", "verbs": ["get","list","watch","create","update","patch","delete"] }
-                ]
-            });
-            return write_json_response(&mut stream, 200, "OK", &v).await;
-        }
-        ("GET", "/apis") => {
-            let v = json!({
-                "kind": "APIGroupList",
-                "apiVersion": "v1",
-                "groups": [{
-                    "name": "apps",
-                    "versions": [{ "groupVersion": "apps/v1", "version": "v1" }],
-                    "preferredVersion": { "groupVersion": "apps/v1", "version": "v1" }
-                }]
-            });
-            return write_json_response(&mut stream, 200, "OK", &v).await;
-        }
-        ("GET", "/apis/apps/v1") => {
-            let v = json!({
-                "kind": "APIResourceList",
-                "apiVersion": "v1",
-                "groupVersion": "apps/v1",
-                "resources": [
-                    { "name": "deployments", "namespaced": true, "kind": "Deployment", "verbs": ["get","list","watch","create","update","patch","delete"] }
-                ]
-            });
-            return write_json_response(&mut stream, 200, "OK", &v).await;
-        }
-        ("GET", "/openapi/v2") => {
-            let v = json!({
-                "swagger": "2.0",
-                "info": { "title": "tachyk Kubernetes API Shim", "version": "v1.38.0-tachyk" },
-                "paths": {}
-            });
-            return write_json_response(&mut stream, 200, "OK", &v).await;
-        }
-        _ => {}
-    }
-
-    let Some(route) = parse_resource_route(path) else {
-        let err = k8s_status_error(404, "NotFound", &format!("path not found: {path}"));
-        return write_json_response(&mut stream, 404, "Not Found", &err).await;
-    };
-    let Some(meta) = lookup_resource(route.group, route.plural) else {
-        let err = k8s_status_error(
-            404,
-            "NotFound",
-            &format!("unsupported resource {}/{}", route.group, route.plural),
-        );
-        return write_json_response(&mut stream, 404, "Not Found", &err).await;
-    };
-
-    // Streaming Watch (GET ...?watch=true)
-    if method == "GET" && query.get("watch").is_some_and(|w| w == "true" || w == "1") {
-        let prefix = storage_prefix(route.group, route.plural, route.namespace);
-        let selector = query.get("labelSelector").cloned().unwrap_or_default();
-        let mut watch = store.watch(prefix.into_bytes());
-        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-        stream.write_all(hdr.as_bytes()).await?;
-        stream.flush().await?;
-        while let Ok(ev) = watch.recv().await {
-            let (ev_type, obj_opt) = match ev.kind {
-                WatchEventKind::Put => (
-                    "MODIFIED",
-                    ev.value
-                        .as_deref()
-                        .and_then(|raw| serde_json::from_slice::<Value>(raw).ok()),
-                ),
-                WatchEventKind::Delete => {
-                    let key_str = String::from_utf8_lossy(&ev.key);
-                    let name = key_str.rsplit('/').next().unwrap_or("");
-                    (
-                        "DELETED",
-                        Some(json!({
-                            "apiVersion": meta.api_version,
-                            "kind": meta.kind,
-                            "metadata": { "name": name }
-                        })),
-                    )
+        let mut content_len = 0usize;
+        let mut keep_alive = !is_http_10;
+        loop {
+            hline.clear();
+            let n = reader.read_line(&mut hline).await?;
+            if n == 0 || hline == "\r\n" || hline == "\n" {
+                break;
+            }
+            if let Some((k, v)) = hline.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("content-length") {
+                    content_len = val.parse::<usize>().unwrap_or(0);
+                } else if key.eq_ignore_ascii_case("connection") {
+                    if val.to_ascii_lowercase().contains("close") {
+                        keep_alive = false;
+                    } else if val.to_ascii_lowercase().contains("keep-alive") {
+                        keep_alive = true;
+                    }
                 }
-            };
-            if let Some(obj) = obj_opt
-                && (ev_type == "DELETED" || matches_label_selector(&obj, &selector))
-            {
-                let mut line = serde_json::to_vec(&json!({ "type": ev_type, "object": obj }))
-                    .unwrap_or_default();
-                line.push(b'\n');
+            }
+        }
+
+        let mut body_bytes = vec![0u8; content_len.min(16 * 1024 * 1024)];
+        if !body_bytes.is_empty() {
+            reader.read_exact(&mut body_bytes).await?;
+        }
+
+        let (path, qs) = raw_target.split_once('?').unwrap_or((&raw_target, ""));
+        let query = parse_query(qs);
+
+        // Health & Discovery endpoints
+        let mut handled_discovery = true;
+        match (method.as_str(), path) {
+            ("GET", "/healthz" | "/livez" | "/readyz") => {
+                write_text_response(reader.get_mut(), 200, "OK", "ok", keep_alive).await?;
+            }
+            ("GET", "/version") => {
+                let v = json!({
+                    "major": "1",
+                    "minor": "38",
+                    "gitVersion": "v1.38.0-tachyk",
+                    "platform": format!("linux/{}", std::env::consts::ARCH)
+                });
+                write_json_response(reader.get_mut(), 200, "OK", &v, keep_alive).await?;
+            }
+            ("GET", "/api") => {
+                let v = json!({
+                    "kind": "APIVersions",
+                    "versions": ["v1"],
+                    "serverAddressByClientCIDRs": []
+                });
+                write_json_response(reader.get_mut(), 200, "OK", &v, keep_alive).await?;
+            }
+            ("GET", "/api/v1") => {
+                let v = json!({
+                    "kind": "APIResourceList",
+                    "groupVersion": "v1",
+                    "resources": [
+                        { "name": "namespaces", "namespaced": false, "kind": "Namespace", "verbs": ["get","list","watch","create","update","patch","delete"] },
+                        { "name": "nodes", "namespaced": false, "kind": "Node", "verbs": ["get","list","watch","create","update","patch","delete"] },
+                        { "name": "pods", "namespaced": true, "kind": "Pod", "verbs": ["get","list","watch","create","update","patch","delete"] },
+                        { "name": "services", "namespaced": true, "kind": "Service", "verbs": ["get","list","watch","create","update","patch","delete"] },
+                        { "name": "configmaps", "namespaced": true, "kind": "ConfigMap", "verbs": ["get","list","watch","create","update","patch","delete"] },
+                        { "name": "secrets", "namespaced": true, "kind": "Secret", "verbs": ["get","list","watch","create","update","patch","delete"] }
+                    ]
+                });
+                write_json_response(reader.get_mut(), 200, "OK", &v, keep_alive).await?;
+            }
+            ("GET", "/apis") => {
+                let v = json!({
+                    "kind": "APIGroupList",
+                    "apiVersion": "v1",
+                    "groups": [{
+                        "name": "apps",
+                        "versions": [{ "groupVersion": "apps/v1", "version": "v1" }],
+                        "preferredVersion": { "groupVersion": "apps/v1", "version": "v1" }
+                    }]
+                });
+                write_json_response(reader.get_mut(), 200, "OK", &v, keep_alive).await?;
+            }
+            ("GET", "/apis/apps/v1") => {
+                let v = json!({
+                    "kind": "APIResourceList",
+                    "apiVersion": "v1",
+                    "groupVersion": "apps/v1",
+                    "resources": [
+                        { "name": "deployments", "namespaced": true, "kind": "Deployment", "verbs": ["get","list","watch","create","update","patch","delete"] }
+                    ]
+                });
+                write_json_response(reader.get_mut(), 200, "OK", &v, keep_alive).await?;
+            }
+            ("GET", "/openapi/v2") => {
+                let v = json!({
+                    "swagger": "2.0",
+                    "info": { "title": "tachyk Kubernetes API Shim", "version": "v1.38.0-tachyk" },
+                    "paths": {}
+                });
+                write_json_response(reader.get_mut(), 200, "OK", &v, keep_alive).await?;
+            }
+            _ => {
+                handled_discovery = false;
+            }
+        }
+        if handled_discovery {
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
+
+        let Some(route) = parse_resource_route(path) else {
+            let err = k8s_status_error(404, "NotFound", &format!("path not found: {path}"));
+            write_json_response(reader.get_mut(), 404, "Not Found", &err, keep_alive).await?;
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        };
+        let Some(meta) = lookup_resource(route.group, route.plural) else {
+            let err = k8s_status_error(
+                404,
+                "NotFound",
+                &format!("unsupported resource {}/{}", route.group, route.plural),
+            );
+            write_json_response(reader.get_mut(), 404, "Not Found", &err, keep_alive).await?;
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        };
+
+        // Streaming Watch (GET ...?watch=true) always owns the connection until close.
+        if method == "GET" && query.get("watch").is_some_and(|w| w == "true" || w == "1") {
+            let prefix = storage_prefix(route.group, route.plural, route.namespace);
+            let selector = query.get("labelSelector").cloned().unwrap_or_default();
+            let mut watch = store.watch(prefix.into_bytes());
+            let stream = reader.get_mut();
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            stream.write_all(hdr.as_bytes()).await?;
+            stream.flush().await?;
+            let mut line = Vec::with_capacity(512);
+            while let Ok(ev) = watch.recv().await {
+                line.clear();
+                match ev.kind {
+                    WatchEventKind::Put => {
+                        let Some(raw) = ev.value.as_deref() else {
+                            continue;
+                        };
+                        let trimmed = trim_ascii_bytes(raw);
+                        if !is_json_object(trimmed) {
+                            continue;
+                        }
+                        if !selector.is_empty() {
+                            let Ok(obj) = serde_json::from_slice::<Value>(trimmed) else {
+                                continue;
+                            };
+                            if !matches_label_selector(&obj, &selector) {
+                                continue;
+                            }
+                        }
+                        line.extend_from_slice(br#"{"type":"MODIFIED","object":"#);
+                        line.extend_from_slice(trimmed);
+                        line.extend_from_slice(b"}\n");
+                    }
+                    WatchEventKind::Delete => {
+                        let key_str = String::from_utf8_lossy(&ev.key);
+                        let name = key_str.rsplit('/').next().unwrap_or("");
+                        let del = json!({
+                            "type": "DELETED",
+                            "object": {
+                                "apiVersion": meta.api_version,
+                                "kind": meta.kind,
+                                "metadata": { "name": name }
+                            }
+                        });
+                        line = serde_json::to_vec(&del).unwrap_or_default();
+                        line.push(b'\n');
+                    }
+                }
                 let chunk_hdr = format!("{:x}\r\n", line.len());
                 if stream.write_all(chunk_hdr.as_bytes()).await.is_err()
                     || stream.write_all(&line).await.is_err()
@@ -492,179 +555,257 @@ async fn handle_http_conn(stream: TcpStream, store: Arc<Store>) -> std::io::Resu
                     break;
                 }
             }
+            return Ok(());
         }
-        return Ok(());
-    }
 
-    match (method.as_str(), route.name) {
-        ("GET", None) => {
-            let prefix = storage_prefix(route.group, route.plural, route.namespace);
-            let selector = query.get("labelSelector").map(String::as_str).unwrap_or("");
-            let entries = store.list_prefix(prefix.as_bytes());
-            let mut items = Vec::with_capacity(entries.len());
-            for e in entries {
-                if let Ok(obj) = serde_json::from_slice::<Value>(&e.value)
-                    && matches_label_selector(&obj, selector)
-                {
-                    items.push(obj);
+        match (method.as_str(), route.name) {
+            ("GET", None) => {
+                let prefix = storage_prefix(route.group, route.plural, route.namespace);
+                let selector = query.get("labelSelector").map(String::as_str).unwrap_or("");
+                let entries = store.list_prefix(prefix.as_bytes());
+                let rev = store.status().revision;
+                let approx_len = 128 + entries.iter().map(|e| e.value.len() + 1).sum::<usize>();
+                let mut buf = Vec::with_capacity(approx_len);
+                buf.extend_from_slice(br#"{"apiVersion":""#);
+                buf.extend_from_slice(meta.api_version.as_bytes());
+                buf.extend_from_slice(br#"","kind":""#);
+                buf.extend_from_slice(meta.list_kind.as_bytes());
+                buf.extend_from_slice(br#"","metadata":{"resourceVersion":""#);
+                buf.extend_from_slice(rev.to_string().as_bytes());
+                buf.extend_from_slice(br#""},"items":["#);
+                let mut first = true;
+                if selector.is_empty() {
+                    for e in &entries {
+                        let raw = trim_ascii_bytes(&e.value);
+                        if is_json_object(raw) {
+                            if !first {
+                                buf.push(b',');
+                            }
+                            first = false;
+                            buf.extend_from_slice(raw);
+                        }
+                    }
+                } else {
+                    for e in &entries {
+                        let raw = trim_ascii_bytes(&e.value);
+                        if let Ok(obj) = serde_json::from_slice::<Value>(raw)
+                            && matches_label_selector(&obj, selector)
+                        {
+                            if !first {
+                                buf.push(b',');
+                            }
+                            first = false;
+                            buf.extend_from_slice(raw);
+                        }
+                    }
+                }
+                buf.extend_from_slice(b"]}");
+                write_raw_json_response(reader.get_mut(), 200, "OK", &buf, keep_alive).await?;
+            }
+            ("GET", Some(name)) => {
+                let ns = if meta.namespaced {
+                    route.namespace
+                } else {
+                    None
+                };
+                let key = storage_key(route.group, route.plural, ns, name);
+                match store.get(key.as_bytes()) {
+                    Some(e) => {
+                        let raw = trim_ascii_bytes(&e.value);
+                        if is_json_object(raw) {
+                            write_raw_json_response(reader.get_mut(), 200, "OK", raw, keep_alive)
+                                .await?;
+                        } else {
+                            write_raw_json_response(
+                                reader.get_mut(),
+                                200,
+                                "OK",
+                                b"null",
+                                keep_alive,
+                            )
+                            .await?;
+                        }
+                    }
+                    None => {
+                        let err = k8s_status_error(
+                            404,
+                            "NotFound",
+                            &format!("{} \"{name}\" not found", route.plural),
+                        );
+                        write_json_response(reader.get_mut(), 404, "Not Found", &err, keep_alive)
+                            .await?;
+                    }
                 }
             }
-            let list = json!({
-                "apiVersion": meta.api_version,
-                "kind": meta.list_kind,
-                "metadata": { "resourceVersion": store.status().revision.to_string() },
-                "items": items
-            });
-            write_json_response(&mut stream, 200, "OK", &list).await
-        }
-        ("GET", Some(name)) => {
-            let ns = if meta.namespaced {
-                route.namespace
-            } else {
-                None
-            };
-            let key = storage_key(route.group, route.plural, ns, name);
-            match store.get(key.as_bytes()) {
-                Some(e) => {
-                    let obj: Value = serde_json::from_slice(&e.value).unwrap_or(Value::Null);
-                    write_json_response(&mut stream, 200, "OK", &obj).await
+            ("POST", None) => {
+                let mut obj: Value = match serde_json::from_slice(&body_bytes) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                        write_json_response(reader.get_mut(), 400, "Bad Request", &err, keep_alive)
+                            .await?;
+                        if !keep_alive {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                };
+                let name = obj
+                    .get("metadata")
+                    .and_then(|m| m.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if name.is_empty() {
+                    let err = k8s_status_error(400, "BadRequest", "metadata.name is required");
+                    write_json_response(reader.get_mut(), 400, "Bad Request", &err, keep_alive)
+                        .await?;
+                    if !keep_alive {
+                        return Ok(());
+                    }
+                    continue;
                 }
-                None => {
+                let ns = if meta.namespaced {
+                    Some(route.namespace.unwrap_or("default"))
+                } else {
+                    None
+                };
+                let key = storage_key(route.group, route.plural, ns, &name);
+                if store.get(key.as_bytes()).is_some() {
+                    let err = k8s_status_error(
+                        409,
+                        "AlreadyExists",
+                        &format!("{} \"{name}\" already exists", route.plural),
+                    );
+                    write_json_response(reader.get_mut(), 409, "Conflict", &err, keep_alive)
+                        .await?;
+                    if !keep_alive {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                enrich_object(&mut obj, &meta, ns, &name, store.status().revision + 1);
+                let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+                if let Ok(rec) = store.put(key.into_bytes(), encoded) {
+                    set_resource_version(&mut obj, rec.revision);
+                }
+                write_json_response(reader.get_mut(), 201, "Created", &obj, keep_alive).await?;
+            }
+            ("PUT", Some(name)) => {
+                let mut obj: Value = match serde_json::from_slice(&body_bytes) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                        write_json_response(reader.get_mut(), 400, "Bad Request", &err, keep_alive)
+                            .await?;
+                        if !keep_alive {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                };
+                let ns = if meta.namespaced {
+                    route.namespace
+                } else {
+                    None
+                };
+                let key = storage_key(route.group, route.plural, ns, name);
+                enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
+                let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+                if let Ok(rec) = store.put(key.into_bytes(), encoded) {
+                    set_resource_version(&mut obj, rec.revision);
+                }
+                write_json_response(reader.get_mut(), 200, "OK", &obj, keep_alive).await?;
+            }
+            ("PATCH", Some(name)) => {
+                let patch: Value = match serde_json::from_slice(&body_bytes) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                        write_json_response(reader.get_mut(), 400, "Bad Request", &err, keep_alive)
+                            .await?;
+                        if !keep_alive {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                };
+                let ns = if meta.namespaced {
+                    route.namespace
+                } else {
+                    None
+                };
+                let key = storage_key(route.group, route.plural, ns, name);
+                let Some(existing) = store.get(key.as_bytes()) else {
                     let err = k8s_status_error(
                         404,
                         "NotFound",
                         &format!("{} \"{name}\" not found", route.plural),
                     );
-                    write_json_response(&mut stream, 404, "Not Found", &err).await
+                    write_json_response(reader.get_mut(), 404, "Not Found", &err, keep_alive)
+                        .await?;
+                    if !keep_alive {
+                        return Ok(());
+                    }
+                    continue;
+                };
+                let mut obj: Value = serde_json::from_slice(&existing.value).unwrap_or(json!({}));
+                merge_json(&mut obj, &patch);
+                enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
+                let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+                if let Ok(rec) = store.put(key.into_bytes(), encoded) {
+                    set_resource_version(&mut obj, rec.revision);
                 }
+                write_json_response(reader.get_mut(), 200, "OK", &obj, keep_alive).await?;
+            }
+            ("DELETE", Some(name)) => {
+                let ns = if meta.namespaced {
+                    route.namespace
+                } else {
+                    None
+                };
+                let key = storage_key(route.group, route.plural, ns, name);
+                match store.delete(key.as_bytes()) {
+                    Ok(Some(_)) => {
+                        let status = json!({
+                            "kind": "Status",
+                            "apiVersion": "v1",
+                            "metadata": {},
+                            "status": "Success",
+                            "details": { "name": name, "kind": route.plural }
+                        });
+                        write_json_response(reader.get_mut(), 200, "OK", &status, keep_alive)
+                            .await?;
+                    }
+                    _ => {
+                        let err = k8s_status_error(
+                            404,
+                            "NotFound",
+                            &format!("{} \"{name}\" not found", route.plural),
+                        );
+                        write_json_response(reader.get_mut(), 404, "Not Found", &err, keep_alive)
+                            .await?;
+                    }
+                }
+            }
+            _ => {
+                let err = k8s_status_error(405, "MethodNotAllowed", "method not allowed");
+                write_json_response(
+                    reader.get_mut(),
+                    405,
+                    "Method Not Allowed",
+                    &err,
+                    keep_alive,
+                )
+                .await?;
             }
         }
-        ("POST", None) => {
-            let mut obj: Value = match serde_json::from_slice(&body_bytes) {
-                Ok(v) => v,
-                Err(e) => {
-                    let err = k8s_status_error(400, "BadRequest", &e.to_string());
-                    return write_json_response(&mut stream, 400, "Bad Request", &err).await;
-                }
-            };
-            let name = obj
-                .get("metadata")
-                .and_then(|m| m.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if name.is_empty() {
-                let err = k8s_status_error(400, "BadRequest", "metadata.name is required");
-                return write_json_response(&mut stream, 400, "Bad Request", &err).await;
-            }
-            let ns = if meta.namespaced {
-                Some(route.namespace.unwrap_or("default"))
-            } else {
-                None
-            };
-            let key = storage_key(route.group, route.plural, ns, &name);
-            if store.get(key.as_bytes()).is_some() {
-                let err = k8s_status_error(
-                    409,
-                    "AlreadyExists",
-                    &format!("{} \"{name}\" already exists", route.plural),
-                );
-                return write_json_response(&mut stream, 409, "Conflict", &err).await;
-            }
-            enrich_object(&mut obj, &meta, ns, &name, store.status().revision + 1);
-            let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-            if let Ok(rec) = store.put(key.into_bytes(), encoded) {
-                set_resource_version(&mut obj, rec.revision);
-            }
-            write_json_response(&mut stream, 201, "Created", &obj).await
-        }
-        ("PUT", Some(name)) => {
-            let mut obj: Value = match serde_json::from_slice(&body_bytes) {
-                Ok(v) => v,
-                Err(e) => {
-                    let err = k8s_status_error(400, "BadRequest", &e.to_string());
-                    return write_json_response(&mut stream, 400, "Bad Request", &err).await;
-                }
-            };
-            let ns = if meta.namespaced {
-                route.namespace
-            } else {
-                None
-            };
-            let key = storage_key(route.group, route.plural, ns, name);
-            enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
-            let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-            if let Ok(rec) = store.put(key.into_bytes(), encoded) {
-                set_resource_version(&mut obj, rec.revision);
-            }
-            write_json_response(&mut stream, 200, "OK", &obj).await
-        }
-        ("PATCH", Some(name)) => {
-            let patch: Value = match serde_json::from_slice(&body_bytes) {
-                Ok(v) => v,
-                Err(e) => {
-                    let err = k8s_status_error(400, "BadRequest", &e.to_string());
-                    return write_json_response(&mut stream, 400, "Bad Request", &err).await;
-                }
-            };
-            let ns = if meta.namespaced {
-                route.namespace
-            } else {
-                None
-            };
-            let key = storage_key(route.group, route.plural, ns, name);
-            let Some(existing) = store.get(key.as_bytes()) else {
-                let err = k8s_status_error(
-                    404,
-                    "NotFound",
-                    &format!("{} \"{name}\" not found", route.plural),
-                );
-                return write_json_response(&mut stream, 404, "Not Found", &err).await;
-            };
-            let mut obj: Value = serde_json::from_slice(&existing.value).unwrap_or(json!({}));
-            merge_json(&mut obj, &patch);
-            enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
-            let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-            if let Ok(rec) = store.put(key.into_bytes(), encoded) {
-                set_resource_version(&mut obj, rec.revision);
-            }
-            write_json_response(&mut stream, 200, "OK", &obj).await
-        }
-        ("DELETE", Some(name)) => {
-            let ns = if meta.namespaced {
-                route.namespace
-            } else {
-                None
-            };
-            let key = storage_key(route.group, route.plural, ns, name);
-            match store.delete(key.as_bytes()) {
-                Ok(Some(_)) => {
-                    let status = json!({
-                        "kind": "Status",
-                        "apiVersion": "v1",
-                        "metadata": {},
-                        "status": "Success",
-                        "details": { "name": name, "kind": route.plural }
-                    });
-                    write_json_response(&mut stream, 200, "OK", &status).await
-                }
-                _ => {
-                    let err = k8s_status_error(
-                        404,
-                        "NotFound",
-                        &format!("{} \"{name}\" not found", route.plural),
-                    );
-                    write_json_response(&mut stream, 404, "Not Found", &err).await
-                }
-            }
-        }
-        _ => {
-            let err = k8s_status_error(405, "MethodNotAllowed", "method not allowed");
-            write_json_response(&mut stream, 405, "Method Not Allowed", &err).await
+
+        if !keep_alive {
+            return Ok(());
         }
     }
 }
-
 fn enrich_object(obj: &mut Value, meta: &ResourceMeta, ns: Option<&str>, name: &str, rev: u64) {
     if let Some(root) = obj.as_object_mut() {
         root.entry("apiVersion".to_string())
@@ -729,11 +870,8 @@ Connection: close
         let mut resp = String::new();
         s.read_to_string(&mut resp).await.unwrap();
         let (head, b) = resp
-            .split_once(
-                "
-
-",
-            )
+            .split_once("\r\n\r\n")
+            .or_else(|| resp.split_once("\n\n"))
             .unwrap();
         let code: u16 = head
             .lines()
@@ -876,6 +1014,91 @@ Host: localhost
         )
         .await;
         assert_eq!(c, 404);
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+    #[tokio::test]
+    async fn k8s_http_shim_keep_alive_and_raw_json_passthrough() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut reader = BufReader::new(&mut stream);
+
+        async fn send_and_read(
+            reader: &mut BufReader<&mut TcpStream>,
+            req: &str,
+        ) -> (u16, String, String) {
+            reader.get_mut().write_all(req.as_bytes()).await.unwrap();
+            let mut status_line = String::new();
+            reader.read_line(&mut status_line).await.unwrap();
+            let code: u16 = status_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut cl = 0usize;
+            let mut conn = String::new();
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).await.unwrap();
+                if h == "\r\n" || h == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        cl = v.trim().parse().unwrap();
+                    } else if k.trim().eq_ignore_ascii_case("connection") {
+                        conn = v.trim().to_string();
+                    }
+                }
+            }
+            let mut body = vec![0u8; cl];
+            reader.read_exact(&mut body).await.unwrap();
+            (code, conn, String::from_utf8(body).unwrap())
+        }
+
+        let body = r#"{"metadata":{"name":"ka-cm"},"data":{"a":"1"}}"#;
+        let post_req = format!(
+            "POST /api/v1/namespaces/default/configmaps HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (code, conn, _) = send_and_read(&mut reader, &post_req).await;
+        assert_eq!(code, 201);
+        assert_eq!(conn, "keep-alive");
+
+        // Reuse the same TCP connection for GET and unfiltered LIST.
+        let (code, conn, got) = send_and_read(
+            &mut reader,
+            "GET /api/v1/namespaces/default/configmaps/ka-cm HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(conn, "keep-alive");
+        let got_v: Value = serde_json::from_str(&got).unwrap();
+        assert_eq!(got_v["metadata"]["name"], "ka-cm");
+
+        let (code, conn, list_body) = send_and_read(
+            &mut reader,
+            "GET /api/v1/namespaces/default/configmaps HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(conn, "close");
+        let list_v: Value = serde_json::from_str(&list_body).unwrap();
+        assert_eq!(list_v["items"].as_array().unwrap().len(), 1);
+        assert_eq!(list_v["items"][0]["metadata"]["name"], "ka-cm");
 
         let _ = tx.send(());
         let _ = srv.await;
