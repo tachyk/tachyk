@@ -36,8 +36,22 @@ jobs:
           name: linux-${{ matrix.arch }}
           path: "*.tar.gz"
 
+  publish:
+    needs: [build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: linux-*
+          merge-multiple: true
+      - run: sha256sum *.tar.gz > SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes *.tar.gz SHA256SUMS
+
   build-macos:
     runs-on: macos-latest
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -61,14 +75,16 @@ jobs:
           name: darwin
           path: "*.tar.gz"
 
-  publish:
-    needs: [build-linux, build-macos]
+  publish-macos:
+    needs: [publish, build-macos]
+    if: needs.publish.result == 'success' && needs.build-macos.result == 'success'
     runs-on: ubuntu-latest
+    continue-on-error: true
     steps:
       - uses: actions/download-artifact@v8
         with:
-          merge-multiple: true
-      - run: sha256sum *.tar.gz > SHA256SUMS
+          name: darwin
+      - run: sha256sum *.tar.gz > SHA256SUMS-darwin
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes *.tar.gz SHA256SUMS
+        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber *.tar.gz SHA256SUMS-darwin
