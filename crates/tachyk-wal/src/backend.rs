@@ -440,12 +440,14 @@ pub struct WalIoBackend {
 }
 
 impl WalIoBackend {
-    /// Probes the best available WAL I/O backend with default options (fixed buffers and
-    /// `IORING_SETUP_DEFER_TASKRUN` enabled, buffered I/O).
+    /// Probes the best available WAL I/O backend for general (potentially multi-threaded) callers.
+    /// Does not enable `IORING_SETUP_SINGLE_ISSUER`/`IORING_SETUP_DEFER_TASKRUN` because callers
+    /// may move the backend across worker threads; single-thread writers should use
+    /// `probe_with_kernel_options(..., enable_defer_taskrun = true, ...)`.
     pub fn probe(enable_io_uring: bool, prefer_sqpoll: bool) -> Self {
         #[cfg(target_os = "linux")]
         if enable_io_uring
-            && let Some((ring, kind, defer_taskrun)) = build_io_uring_ring(prefer_sqpoll, true)
+            && let Some((ring, kind, defer_taskrun)) = build_io_uring_ring(prefer_sqpoll, false)
         {
             let fixed_buf = Self::try_register_fixed_buf(&ring);
             return Self {
