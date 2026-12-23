@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-agent"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "flate2",
@@ -1415,7 +1415,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-api"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "libc",
@@ -1435,7 +1435,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "clap",
@@ -1457,7 +1457,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-compat"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1472,7 +1472,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-enterprise"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -1488,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-net"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "libc",
@@ -1507,7 +1507,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-raft"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -1523,7 +1523,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-scheduler"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "tachyk-store",
@@ -1534,7 +1534,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-security"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crossbeam-channel",
  "parking_lot",
@@ -1547,7 +1547,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-store"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "parking_lot",
@@ -1559,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-wal"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "crc32fast",
