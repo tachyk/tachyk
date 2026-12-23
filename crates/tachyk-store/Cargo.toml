@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 bytes.workspace = true
+hashbrown.workspace = true
 parking_lot.workspace = true
 tachyk-wal = { path = "../tachyk-wal" }
 thiserror.workspace = true
