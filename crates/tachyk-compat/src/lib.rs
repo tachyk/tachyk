@@ -8,6 +8,7 @@ mod lifecycle;
 mod networking;
 mod openapi;
 mod patch;
+mod policy_resources;
 mod resources;
 mod streaming;
 use serde::Deserialize;

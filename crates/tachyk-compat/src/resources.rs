@@ -203,6 +203,32 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         has_scale: false,
         short_names: &["pvc"],
     },
+    BuiltinResource {
+        group: "",
+        version: "v1",
+        api_version: "v1",
+        plural: "resourcequotas",
+        singular: "resourcequota",
+        kind: "ResourceQuota",
+        list_kind: "ResourceQuotaList",
+        namespaced: true,
+        has_status: true,
+        has_scale: false,
+        short_names: &["quota"],
+    },
+    BuiltinResource {
+        group: "",
+        version: "v1",
+        api_version: "v1",
+        plural: "limitranges",
+        singular: "limitrange",
+        kind: "LimitRange",
+        list_kind: "LimitRangeList",
+        namespaced: true,
+        has_status: false,
+        has_scale: false,
+        short_names: &["limits"],
+    },
     // apps/v1
     BuiltinResource {
         group: "apps",
@@ -472,6 +498,48 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         has_scale: false,
         short_names: &[],
     },
+    // policy/v1
+    BuiltinResource {
+        group: "policy",
+        version: "v1",
+        api_version: "policy/v1",
+        plural: "poddisruptionbudgets",
+        singular: "poddisruptionbudget",
+        kind: "PodDisruptionBudget",
+        list_kind: "PodDisruptionBudgetList",
+        namespaced: true,
+        has_status: true,
+        has_scale: false,
+        short_names: &["pdb"],
+    },
+    // scheduling.k8s.io/v1
+    BuiltinResource {
+        group: "scheduling.k8s.io",
+        version: "v1",
+        api_version: "scheduling.k8s.io/v1",
+        plural: "priorityclasses",
+        singular: "priorityclass",
+        kind: "PriorityClass",
+        list_kind: "PriorityClassList",
+        namespaced: false,
+        has_status: false,
+        has_scale: false,
+        short_names: &["pc"],
+    },
+    // coordination.k8s.io/v1
+    BuiltinResource {
+        group: "coordination.k8s.io",
+        version: "v1",
+        api_version: "coordination.k8s.io/v1",
+        plural: "leases",
+        singular: "lease",
+        kind: "Lease",
+        list_kind: "LeaseList",
+        namespaced: true,
+        has_status: false,
+        has_scale: false,
+        short_names: &[],
+    },
     // networking.k8s.io/v1
     BuiltinResource {
         group: "networking.k8s.io",
@@ -604,6 +672,15 @@ pub(crate) fn api_resource_entries(meta: &ResourceMeta) -> Vec<Value> {
             "namespaced": true,
             "kind": "PodProxyOptions",
             "verbs": ["create", "delete", "get", "patch", "update"]
+        }));
+        entries.push(json!({
+            "name": "pods/eviction",
+            "singularName": "",
+            "namespaced": true,
+            "group": "policy",
+            "version": "v1",
+            "kind": "Eviction",
+            "verbs": ["create"]
         }));
     }
     if meta.api_version == "v1" && meta.plural == "services" {
