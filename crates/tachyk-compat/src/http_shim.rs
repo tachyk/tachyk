@@ -7,15 +7,16 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use parking_lot::RwLock;
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
+use std::fmt::Write as _;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tachyk_security::{RbacEngine, Verb, extract_cn_from_der};
 use tachyk_store::{Store, WatchEventKind};
 use tokio::net::TcpListener;
@@ -491,9 +492,115 @@ impl Drop for ActiveStreamGuard {
     }
 }
 
+#[derive(Default)]
+struct ShimMetrics {
+    requests: parking_lot::Mutex<BTreeMap<(&'static str, &'static str, u16), u64>>,
+    duration_nanos_sum: AtomicU64,
+    duration_count: AtomicU64,
+}
+
+impl ShimMetrics {
+    fn method_label(method: &Method) -> &'static str {
+        match *method {
+            Method::GET => "GET",
+            Method::POST => "POST",
+            Method::PUT => "PUT",
+            Method::PATCH => "PATCH",
+            Method::DELETE => "DELETE",
+            Method::HEAD => "HEAD",
+            _ => "OTHER",
+        }
+    }
+
+    fn resource_label(plural: &str) -> &'static str {
+        match plural {
+            "namespaces" => "namespaces",
+            "nodes" => "nodes",
+            "pods" => "pods",
+            "services" => "services",
+            "configmaps" => "configmaps",
+            "secrets" => "secrets",
+            "deployments" => "deployments",
+            _ => "other",
+        }
+    }
+
+    fn record(
+        &self,
+        method: &Method,
+        resource: &'static str,
+        status: StatusCode,
+        elapsed: Duration,
+    ) {
+        let key = (Self::method_label(method), resource, status.as_u16());
+        *self.requests.lock().entry(key).or_insert(0) += 1;
+        let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.duration_nanos_sum.fetch_add(nanos, Ordering::Relaxed);
+        self.duration_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn render_prometheus(&self, store: &Store, hub: &WatchHub) -> String {
+        let mut out = String::with_capacity(1024);
+        out.push_str("# HELP tachyk_http_requests_total Total HTTP requests handled by the Kubernetes API shim.\n");
+        out.push_str("# TYPE tachyk_http_requests_total counter\n");
+        {
+            let guard = self.requests.lock();
+            for ((method, resource, status), count) in guard.iter() {
+                let _ = writeln!(
+                    out,
+                    "tachyk_http_requests_total{{method=\"{method}\",resource=\"{resource}\",status=\"{status}\"}} {count}"
+                );
+            }
+        }
+        let duration_secs =
+            self.duration_nanos_sum.load(Ordering::Relaxed) as f64 / 1_000_000_000.0;
+        let duration_count = self.duration_count.load(Ordering::Relaxed);
+        out.push_str(
+            "# HELP tachyk_http_request_duration_seconds HTTP request latency in seconds.\n",
+        );
+        out.push_str("# TYPE tachyk_http_request_duration_seconds summary\n");
+        let _ = writeln!(
+            out,
+            "tachyk_http_request_duration_seconds_sum {duration_secs:.9}"
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_http_request_duration_seconds_count {duration_count}"
+        );
+
+        let active_streams = hub.active_streams.load(Ordering::Relaxed);
+        let events_broadcast = hub.events_broadcast.load(Ordering::Relaxed);
+        out.push_str("# HELP tachyk_watch_active_streams Currently active watch streams.\n");
+        out.push_str("# TYPE tachyk_watch_active_streams gauge\n");
+        let _ = writeln!(out, "tachyk_watch_active_streams {active_streams}");
+        out.push_str("# HELP tachyk_watch_events_broadcast_total Total watch events broadcast to subscribers.\n");
+        out.push_str("# TYPE tachyk_watch_events_broadcast_total counter\n");
+        let _ = writeln!(
+            out,
+            "tachyk_watch_events_broadcast_total {events_broadcast}"
+        );
+
+        let st = store.status();
+        out.push_str("# HELP tachyk_store_live_keys Number of live keys in the MVCC store.\n");
+        out.push_str("# TYPE tachyk_store_live_keys gauge\n");
+        let _ = writeln!(out, "tachyk_store_live_keys {}", st.live_keys);
+        out.push_str("# HELP tachyk_store_revision Current logical MVCC revision.\n");
+        out.push_str("# TYPE tachyk_store_revision gauge\n");
+        let _ = writeln!(out, "tachyk_store_revision {}", st.revision);
+        out.push_str("# HELP tachyk_store_durable_revision Highest WAL-durable revision.\n");
+        out.push_str("# TYPE tachyk_store_durable_revision gauge\n");
+        let _ = writeln!(out, "tachyk_store_durable_revision {}", st.durable_revision);
+        out.push_str("# HELP tachyk_wal_bytes_total Total bytes persisted in the WAL.\n");
+        out.push_str("# TYPE tachyk_wal_bytes_total gauge\n");
+        let _ = writeln!(out, "tachyk_wal_bytes_total {}", st.wal_bytes);
+        out
+    }
+}
+
 struct ShimState {
     store: Arc<Store>,
     watch_hub: Arc<WatchHub>,
+    metrics: ShimMetrics,
     config: HttpShimConfig,
 }
 
@@ -594,6 +701,7 @@ where
     let state = Arc::new(ShimState {
         store,
         watch_hub,
+        metrics: ShimMetrics::default(),
         config,
     });
 
@@ -792,15 +900,54 @@ async fn handle_request(
     state: Arc<ShimState>,
     peer_subject: Option<Arc<str>>,
 ) -> Response<ShimBody> {
+    let start = Instant::now();
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let resource = classify_resource_label(&path);
+    let resp = dispatch_request(req, Arc::clone(&state), peer_subject).await;
+    state
+        .metrics
+        .record(&method, resource, resp.status(), start.elapsed());
+    resp
+}
+
+fn classify_resource_label(path: &str) -> &'static str {
+    match path {
+        "/metrics" => "metrics",
+        "/healthz" | "/livez" | "/readyz" => "health",
+        "/version" | "/api" | "/api/v1" | "/apis" | "/apis/apps/v1" | "/openapi/v2" => "discovery",
+        _ => parse_resource_route(path)
+            .map(|r| ShimMetrics::resource_label(r.plural))
+            .unwrap_or("other"),
+    }
+}
+
+async fn dispatch_request(
+    req: Request<Incoming>,
+    state: Arc<ShimState>,
+    peer_subject: Option<Arc<str>>,
+) -> Response<ShimBody> {
     let version = req.version();
     let keep_alive = wants_keep_alive(&req);
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let query = parse_query(req.uri().query().unwrap_or(""));
 
-    // Health & Discovery endpoints
+    // Health, Metrics & Discovery endpoints
     if method == Method::GET {
         match path.as_str() {
+            "/metrics" => {
+                let body = state
+                    .metrics
+                    .render_prometheus(&state.store, &state.watch_hub);
+                return text_response(
+                    StatusCode::OK,
+                    "text/plain; version=0.0.4; charset=utf-8",
+                    body,
+                    version,
+                    keep_alive,
+                );
+            }
             "/healthz" | "/livez" | "/readyz" => {
                 return text_response(
                     StatusCode::OK,
@@ -1978,6 +2125,92 @@ mod tests {
         )
         .await;
         assert_eq!(c, 200);
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn k8s_http_shim_prometheus_metrics_endpoint() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // Drive a real POST + GET to populate store and HTTP metrics.
+        let (c, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some(r#"{"metadata":{"name":"metrics-cm"},"data":{"a":"b"}}"#),
+        )
+        .await;
+        assert_eq!(c, 201);
+        let (c, _) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/configmaps/metrics-cm",
+            None,
+        )
+        .await;
+        assert_eq!(c, 200);
+
+        // Fetch /metrics and inspect headers + Prometheus exposition format.
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        let (head, body) = resp
+            .split_once("\r\n\r\n")
+            .or_else(|| resp.split_once("\n\n"))
+            .unwrap();
+        assert!(
+            head.starts_with("HTTP/1.1 200 OK"),
+            "unexpected head: {head}"
+        );
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("content-type: text/plain; version=0.0.4; charset=utf-8"),
+            "missing prometheus content-type: {head}"
+        );
+        assert!(
+            body.contains(
+                r#"tachyk_http_requests_total{method="POST",resource="configmaps",status="201"} 1"#
+            ),
+            "missing POST counter: {body}"
+        );
+        assert!(
+            body.contains(
+                r#"tachyk_http_requests_total{method="GET",resource="configmaps",status="200"} 1"#
+            ),
+            "missing GET counter: {body}"
+        );
+        assert!(
+            body.contains("tachyk_http_request_duration_seconds_sum "),
+            "{body}"
+        );
+        assert!(
+            body.contains("tachyk_http_request_duration_seconds_count 2"),
+            "{body}"
+        );
+        assert!(body.contains("tachyk_watch_active_streams 0"), "{body}");
+        assert!(
+            body.contains("tachyk_watch_events_broadcast_total 0"),
+            "{body}"
+        );
+        assert!(body.contains("tachyk_store_live_keys 1"), "{body}");
+        assert!(body.contains("tachyk_store_revision 1"), "{body}");
+        assert!(body.contains("tachyk_store_durable_revision "), "{body}");
+        assert!(body.contains("tachyk_wal_bytes_total "), "{body}");
 
         let _ = tx.send(());
         let _ = srv.await;
