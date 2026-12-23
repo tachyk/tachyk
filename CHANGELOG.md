@@ -9,6 +9,8 @@ All notable changes are documented here. Format follows
 ## [0.3.0] - 2026-12-23
 
 ### Added
+- Read-only `tachyk OS` UEFI Unified Kernel Image (UKI) and `composefs`/`EROFS` + `fs-verity` appliance pipeline (`appliance/kernel.config`, static zero-shell C PID 1 `appliance/init.c`, `appliance/composefs-build.sh`, `appliance/mkuki.sh`, TPM 2.0 PCR 7/11 manifest, and `appliance/Dockerfile`).
+- Kubernetes 1.38 API conformance test suite (`crates/tachyk-compat/tests/conformance_suite.rs`), live `tachyk serve` HTTP/1.1 + HTTP/2 verification script (`scripts/k8s-conformance-live.sh`, 58/58 checks passing), and conformance documentation (`docs/conformance.md`).
 - Admission webhooks (`ValidatingWebhookConfiguration`, `MutatingWebhookConfiguration`) and in-process Rust CEL `ValidatingAdmissionPolicy` (`admissionregistration.k8s.io/v1`) with RFC 6902 JSONPatch mutation and `403 Forbidden` Status enforcement in `tachyk-compat`.
 - `NetworkPolicy` (`networking.k8s.io/v1`) rule engine (podSelector, namespaceSelector, ipBlock with `except`, port ranges, default-deny, and `SockPolicy` integration) and Gateway API (`gateway.networking.k8s.io/v1` `GatewayClass`, `Gateway`, `HTTPRoute`) weighted router in `tachyk-net` and `tachyk-compat`.
 - Dynamic Raft cluster membership changes (`add_voter` / `remove_voter`, single-server membership change safety, persisted peer list) in `tachyk-raft` and `tachyk join` / `tachyk leave` CLI subcommands.
@@ -31,6 +33,10 @@ All notable changes are documented here. Format follows
 - Switched all 64 store shards in `tachyk-store` to `hashbrown` (`foldhash`) with a segmented prefix index and prefix-routed watch registry.
 - Added `io_uring` `WriteFixed`, `RWF_DSYNC`, and sector-aligned `O_DIRECT` write support (with automatic buffered fallback) in `tachyk-wal`.
 - Added pipelined parallel `AppendEntries` replication and monotonic leader-lease linearizable reads in `tachyk-raft`.
+
+### Fixed
+- Kubernetes 1.38 API conformance edge cases in `tachyk-compat`: distinct `ADDED`/`MODIFIED` watch events, optimistic concurrency `409 Conflict` on stale `resourceVersion` for `PUT` and `PUT /status`, UID and `creationTimestamp` preservation, RFC 6902 JSON Patch `test` operation (`422`), and `/apis/{group}` discovery endpoints.
+- Stabilized the 3-node leader `SIGKILL` failover CLI integration test on slower CI runners (`crates/tachyk-cli/tests/cli_e2e.rs`).
 
 ## [0.2.1] - 2026-12-23
 
