@@ -276,6 +276,18 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         namespaced: false,
         has_status: true,
     },
+    // discovery.k8s.io/v1
+    BuiltinResource {
+        group: "discovery.k8s.io",
+        version: "v1",
+        api_version: "discovery.k8s.io/v1",
+        plural: "endpointslices",
+        singular: "endpointslice",
+        kind: "EndpointSlice",
+        list_kind: "EndpointSliceList",
+        namespaced: true,
+        has_status: false,
+    },
     // networking.k8s.io/v1
     BuiltinResource {
         group: "networking.k8s.io",

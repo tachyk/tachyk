@@ -91,10 +91,12 @@ pub fn handle_dns_packet(query: &[u8], snap: &RegistrySnapshot, out: &mut Vec<u8
             true
         }
         DNS_TYPE_SRV => {
-            let target_fqdn = format!(
-                "{}.{}.svc.tachyk.local",
-                se.service.name, se.service.namespace
-            );
+            let domain = if qname.trim_end_matches('.').ends_with(".cluster.local") {
+                "cluster.local"
+            } else {
+                "tachyk.local"
+            };
+            let target_fqdn = format!("{}.{}.svc.{domain}", se.service.name, se.service.namespace);
             let mut target_wire = Vec::with_capacity(target_fqdn.len() + 2);
             encode_dns_name(&target_fqdn, &mut target_wire);
             let rdlen = (6 + target_wire.len()) as u16;
@@ -165,6 +167,8 @@ fn parse_qname(packet: &[u8], start: usize) -> Option<(String, usize)> {
 fn resolve_service_tuple(qname: &str) -> Option<(String, String)> {
     let parts: Vec<&str> = qname.trim_end_matches('.').split('.').collect();
     match parts.as_slice() {
+        // <svc>.<ns>.svc.cluster.local
+        [svc, ns, "svc", "cluster", "local"] => Some(((*svc).to_string(), (*ns).to_string())),
         // <svc>.<ns>.svc.tachyk.local
         [svc, ns, "svc", "tachyk", "local"] => Some(((*svc).to_string(), (*ns).to_string())),
         // <svc>.<ns>.svc

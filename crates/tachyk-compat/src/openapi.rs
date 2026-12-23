@@ -24,6 +24,7 @@ fn builtin_def_prefix(group: &str, version: &str) -> String {
         "" => format!("io.k8s.api.core.{version}"),
         "apps" => format!("io.k8s.api.apps.{version}"),
         "batch" => format!("io.k8s.api.batch.{version}"),
+        "discovery.k8s.io" => format!("io.k8s.api.discovery.{version}"),
         "apiextensions.k8s.io" => {
             format!("io.k8s.apiextensions-apiserver.pkg.apis.apiextensions.{version}")
         }
@@ -56,6 +57,17 @@ fn builtin_extra_properties(res: &BuiltinResource) -> Map<String, Value> {
                 json!({ "type": "object", "additionalProperties": { "type": "string" } }),
             );
             props.insert("immutable".to_string(), json!({ "type": "boolean" }));
+        }
+        "EndpointSlice" => {
+            props.insert("addressType".to_string(), json!({ "type": "string" }));
+            props.insert(
+                "endpoints".to_string(),
+                json!({ "type": "array", "items": { "type": "object" } }),
+            );
+            props.insert(
+                "ports".to_string(),
+                json!({ "type": "array", "items": { "type": "object" } }),
+            );
         }
         "Endpoints" => {
             props.insert(
