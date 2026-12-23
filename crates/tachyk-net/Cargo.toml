@@ -1,0 +1,22 @@
+[package]
+name = "tachyk-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+serde.workspace = true
+bytes.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+socket2.workspace = true
+tachyk-api = { path = "../tachyk-api" }
+tachyk-scheduler = { path = "../tachyk-scheduler" }
+tachyk-store = { path = "../tachyk-store" }
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tachyk-wal = { path = "../tachyk-wal" }

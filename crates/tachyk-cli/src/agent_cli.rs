@@ -1,0 +1,192 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use tachyk_agent::runtime::RuntimeMode;
+use tachyk_agent::{AgentConfig, NodeAgent};
+use tachyk_api::{Client, Endpoint};
+use tachyk_scheduler::{
+    PODS_PREFIX, Pod, PodPhase, PodRuntimeSpec, RestartPolicy, now_ns, pod_key,
+};
+use tachyk_store::WatchEventKind;
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_agent_command(
+    addr: String,
+    node: String,
+    cpu_m: Option<u64>,
+    mem_mib: Option<u64>,
+    runtime: String,
+    work_dir: Option<PathBuf>,
+    heartbeat_ms: u64,
+    durable: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let endpoint = Endpoint::parse(&addr)?;
+    let runtime_mode: RuntimeMode = runtime.parse()?;
+    let cfg = AgentConfig {
+        endpoint,
+        node_name: node,
+        cpu_millis: cpu_m,
+        mem_mib,
+        labels: BTreeMap::new(),
+        runtime_mode,
+        work_dir: work_dir.unwrap_or_else(|| std::env::temp_dir().join("tachyk-agent-pods")),
+        heartbeat_interval: Duration::from_millis(heartbeat_ms.max(250)),
+        grace_period: Duration::from_secs(2),
+        durable_status_updates: durable,
+    };
+
+    {
+        let agent = NodeAgent::new(cfg)?;
+        let caps = agent.capabilities();
+        let res = agent.host_resources();
+        println!(
+            "tachyk agent started: node={} endpoint={addr} cpu={}m mem={}MiB runtime={} (oci={} userns={} cgroups_v2={}/rw={})",
+            agent.node_name(),
+            res.cpu_millis,
+            res.mem_mib,
+            agent.active_backend().as_str(),
+            caps.oci_binary
+                .as_ref()
+                .map_or("none", |(n, _)| n.as_str()),
+            caps.linux_user_pid_ns,
+            caps.cgroups_v2_mounted,
+            caps.cgroups_v2_writable,
+        );
+        agent
+            .run(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await?;
+        Ok(())
+    }
+}
+
+fn percentile_ms(sorted_us: &[f64], p: f64) -> f64 {
+    if sorted_us.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted_us.len() as f64 - 1.0) * p).round() as usize;
+    sorted_us[idx.min(sorted_us.len() - 1)] / 1000.0
+}
+
+pub async fn run_bench_agent(
+    addr: String,
+    pods: usize,
+    sequential: bool,
+    cmd: String,
+    args: Vec<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let endpoint = Endpoint::parse(&addr)?;
+    {
+        let ns = format!("bench-{}", now_ns() % 1_000_000);
+        let mut writer = Client::connect(&endpoint).await?;
+        let watch_cli = Client::connect(&endpoint).await?;
+        let mut stream = watch_cli.watch(PODS_PREFIX).await?;
+
+        let mut latencies_us = Vec::with_capacity(pods);
+        let t_all = Instant::now();
+
+        if sequential {
+            for i in 0..pods {
+                let name = format!("seq-{i:04}");
+                let key = pod_key(&ns, &name);
+                let pod = Pod {
+                    namespace: ns.clone(),
+                    name,
+                    cpu_millis: 10,
+                    mem_mib: 16,
+                    phase: PodPhase::Pending,
+                    created_at_ns: now_ns(),
+                    runtime_spec: PodRuntimeSpec {
+                        command: vec![cmd.clone()],
+                        args: args.clone(),
+                        env: BTreeMap::new(),
+                        restart_policy: RestartPolicy::Never,
+                    },
+                    ..Pod::default()
+                };
+                let t0 = Instant::now();
+                writer.put(key.as_bytes(), &pod.encode(), false).await?;
+                loop {
+                    let ev = stream.recv().await?;
+                    if ev.kind == WatchEventKind::Put
+                        && ev.key.as_ref() == key.as_bytes()
+                        && let Some(val) = &ev.value
+                        && let Ok(p) = Pod::decode(val)
+                    {
+                            if p.phase == PodPhase::Succeeded {
+                                latencies_us.push(t0.elapsed().as_secs_f64() * 1e6);
+                                break;
+                            } else if p.phase == PodPhase::Failed {
+                                return Err(format!(
+                                    "pod {key} failed with exit_code={:?}",
+                                    p.runtime_status.exit_code
+                                )
+                                .into());
+                            }
+                    }
+                }
+            }
+        } else {
+            let mut starts = std::collections::HashMap::with_capacity(pods);
+            for i in 0..pods {
+                let name = format!("burst-{i:04}");
+                let key = pod_key(&ns, &name);
+                let pod = Pod {
+                    namespace: ns.clone(),
+                    name,
+                    cpu_millis: 10,
+                    mem_mib: 16,
+                    phase: PodPhase::Pending,
+                    created_at_ns: now_ns(),
+                    runtime_spec: PodRuntimeSpec {
+                        command: vec![cmd.clone()],
+                        args: args.clone(),
+                        env: BTreeMap::new(),
+                        restart_policy: RestartPolicy::Never,
+                    },
+                    ..Pod::default()
+                };
+                starts.insert(key.clone(), Instant::now());
+                writer.put(key.as_bytes(), &pod.encode(), false).await?;
+            }
+
+            let mut done = 0usize;
+            while done < pods {
+                let ev = stream.recv().await?;
+                if ev.kind == WatchEventKind::Put {
+                    let k = String::from_utf8_lossy(&ev.key).into_owned();
+                    if let Some(t0) = starts.get(&k)
+                        && let Some(val) = &ev.value
+                        && let Ok(p) = Pod::decode(val)
+                    {
+                            if p.phase == PodPhase::Succeeded {
+                                latencies_us.push(t0.elapsed().as_secs_f64() * 1e6);
+                                starts.remove(&k);
+                                done += 1;
+                            } else if p.phase == PodPhase::Failed {
+                                return Err(format!(
+                                    "pod {k} failed with exit_code={:?}",
+                                    p.runtime_status.exit_code
+                                )
+                                .into());
+                            }
+                    }
+                }
+            }
+        }
+
+        let elapsed = t_all.elapsed().as_secs_f64();
+        latencies_us.sort_by(|a, b| a.total_cmp(b));
+        let mode_label = if sequential { "sequential" } else { "burst" };
+        println!(
+            "tachyk_agent_{mode_label} | endpoint={addr} pods={pods} | throughput={:.1} pods/s | p50={:.2} ms | p95={:.2} ms | p99={:.2} ms | total={:.3}s",
+            pods as f64 / elapsed.max(1e-9),
+            percentile_ms(&latencies_us, 0.50),
+            percentile_ms(&latencies_us, 0.95),
+            percentile_ms(&latencies_us, 0.99),
+            elapsed
+        );
+        Ok(())
+    }
+}

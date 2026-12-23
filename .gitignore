@@ -1,0 +1,12 @@
+/target/
+**/target/
+.DS_Store
+*.wal
+*.snap
+*.profraw
+*.profdata
+*.tmp
+*.swp
+*~
+/tmp/
+.env

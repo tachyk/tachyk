@@ -1,0 +1,18 @@
+[package]
+name = "tachyk-compat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio.workspace = true
+tachyk-store = { path = "../tachyk-store" }
+serde_json.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+tachyk-net = { path = "../tachyk-net" }
+tachyk-scheduler = { path = "../tachyk-scheduler" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

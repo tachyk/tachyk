@@ -1,0 +1,761 @@
+use std::fmt;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static OCI_CONTAINER_SEQ: AtomicU64 = AtomicU64::new(1);
+use std::str::FromStr;
+use std::time::Duration;
+use tachyk_scheduler::Pod;
+use tokio::process::{Child, Command};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RuntimeMode {
+    #[default]
+    Auto,
+    Oci,
+    LinuxNs,
+    Sandbox,
+}
+
+impl FromStr for RuntimeMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "oci" => Ok(Self::Oci),
+            "linux-ns" | "linux_ns" | "ns" => Ok(Self::LinuxNs),
+            "sandbox" | "process" => Ok(Self::Sandbox),
+            other => Err(format!(
+                "unknown runtime mode '{other}' (expected: auto, oci, linux-ns, sandbox)"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for RuntimeMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Oci => f.write_str("oci"),
+            Self::LinuxNs => f.write_str("linux-ns"),
+            Self::Sandbox => f.write_str("sandbox"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeBackendKind {
+    Oci { binary: PathBuf, name: String },
+    LinuxNs { uts_ipc: bool },
+    Sandbox,
+}
+
+impl RuntimeBackendKind {
+    pub fn as_str(&self) -> String {
+        match self {
+            Self::Oci { name, .. } => format!("oci:{name}"),
+            Self::LinuxNs { uts_ipc: true } => "linux-ns(user+pid+uts+ipc)".to_string(),
+            Self::LinuxNs { uts_ipc: false } => "linux-ns(user+pid)".to_string(),
+            Self::Sandbox => "sandbox".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeCapabilities {
+    pub oci_binary: Option<(String, PathBuf)>,
+    pub linux_user_pid_ns: bool,
+    pub linux_uts_ipc_ns: bool,
+    pub cgroups_v2_mounted: bool,
+    pub cgroups_v2_writable: bool,
+    pub pdeathsig_supported: bool,
+}
+
+impl RuntimeCapabilities {
+    /// Probes host container/isolation capabilities non-fatally. Never panics or requires root.
+    pub fn probe() -> Self {
+        let oci_binary = find_in_path("crun")
+            .map(|p| ("crun".to_string(), p))
+            .or_else(|| find_in_path("runc").map(|p| ("runc".to_string(), p)));
+
+        #[cfg(target_os = "linux")]
+        let (linux_user_pid_ns, linux_uts_ipc_ns) = {
+            let pid_ok = StdCommand::new("unshare")
+                .args(["-r", "-p", "-f", "--mount-proc", "true"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            let uts_ipc_ok = if pid_ok {
+                StdCommand::new("unshare")
+                    .args(["-r", "-u", "-i", "true"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            (pid_ok, uts_ipc_ok)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (linux_user_pid_ns, linux_uts_ipc_ns) = (false, false);
+
+        #[cfg(target_os = "linux")]
+        let (cgroups_v2_mounted, cgroups_v2_writable) = probe_cgroups_v2();
+        #[cfg(not(target_os = "linux"))]
+        let (cgroups_v2_mounted, cgroups_v2_writable) = (false, false);
+
+        Self {
+            oci_binary,
+            linux_user_pid_ns,
+            linux_uts_ipc_ns,
+            cgroups_v2_mounted,
+            cgroups_v2_writable,
+            pdeathsig_supported: cfg!(target_os = "linux"),
+        }
+    }
+
+    /// Selects the strongest permitted isolation backend, degrading gracefully if a requested
+    /// backend is unavailable on this host.
+    pub fn select_backend(&self, mode: RuntimeMode) -> RuntimeBackendKind {
+        match mode {
+            RuntimeMode::Auto => {
+                if let Some((name, binary)) = &self.oci_binary {
+                    RuntimeBackendKind::Oci {
+                        binary: binary.clone(),
+                        name: name.clone(),
+                    }
+                } else if self.linux_user_pid_ns {
+                    RuntimeBackendKind::LinuxNs {
+                        uts_ipc: self.linux_uts_ipc_ns,
+                    }
+                } else {
+                    RuntimeBackendKind::Sandbox
+                }
+            }
+            RuntimeMode::Oci => {
+                if let Some((name, binary)) = &self.oci_binary {
+                    RuntimeBackendKind::Oci {
+                        binary: binary.clone(),
+                        name: name.clone(),
+                    }
+                } else if self.linux_user_pid_ns {
+                    RuntimeBackendKind::LinuxNs {
+                        uts_ipc: self.linux_uts_ipc_ns,
+                    }
+                } else {
+                    RuntimeBackendKind::Sandbox
+                }
+            }
+            RuntimeMode::LinuxNs => {
+                if self.linux_user_pid_ns {
+                    RuntimeBackendKind::LinuxNs {
+                        uts_ipc: self.linux_uts_ipc_ns,
+                    }
+                } else {
+                    RuntimeBackendKind::Sandbox
+                }
+            }
+            RuntimeMode::Sandbox => RuntimeBackendKind::Sandbox,
+        }
+    }
+}
+
+fn find_in_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn probe_cgroups_v2() -> (bool, bool) {
+    let mounted = Path::new("/sys/fs/cgroup/cgroup.controllers").exists();
+    if !mounted {
+        return (false, false);
+    }
+    let test_dir = PathBuf::from(format!("/sys/fs/cgroup/tachyk-probe-{}", std::process::id()));
+    let writable = if fs::create_dir(&test_dir).is_ok() {
+        let _ = fs::remove_dir(&test_dir);
+        true
+    } else {
+        false
+    };
+    (mounted, writable)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostResources {
+    pub cpu_millis: u64,
+    pub mem_mib: u64,
+}
+
+/// Auto-detects host CPU (millicores) and RAM (MiB) without external dependencies.
+pub fn detect_host_resources() -> HostResources {
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1) as u64;
+    let cpu_millis = cpus.saturating_mul(1000);
+
+    #[cfg(target_os = "linux")]
+    let mem_mib = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|txt| {
+            txt.lines()
+                .find(|l| l.starts_with("MemTotal:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|kb| kb.parse::<u64>().ok())
+                .map(|kb| (kb / 1024).max(256))
+        })
+        .unwrap_or(4096);
+    #[cfg(not(target_os = "linux"))]
+    let mem_mib = 4096;
+
+    HostResources {
+        cpu_millis,
+        mem_mib,
+    }
+}
+
+pub struct SpawnedPodProcess {
+    pub child: Child,
+    pub pid: u32,
+    pub pgid: i32,
+    pub workdir: PathBuf,
+    pub stdout_log: PathBuf,
+    pub stderr_log: PathBuf,
+    pub backend_name: String,
+    pub oci_cleanup: Option<(PathBuf, String)>,
+}
+
+fn sanitize_path_component(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Spawns a pod workload using the active runtime backend with isolated workdir,
+/// sanitized environment, resource limits, process-group isolation, and log capture.
+pub fn spawn_pod_process(
+    backend: &RuntimeBackendKind,
+    work_root: &Path,
+    node_name: &str,
+    pod: &Pod,
+) -> io::Result<SpawnedPodProcess> {
+    let dir_name = format!(
+        "{}_{}",
+        sanitize_path_component(&pod.namespace),
+        sanitize_path_component(&pod.name)
+    );
+    let workdir = work_root.join(&dir_name);
+    fs::create_dir_all(&workdir)?;
+
+    let stdout_log = workdir.join("stdout.log");
+    let stderr_log = workdir.join("stderr.log");
+    let stdout_file = File::create(&stdout_log)?;
+    let stderr_file = File::create(&stderr_log)?;
+
+    // Build effective argv (default to `true` if no command specified so pods finish cleanly).
+    let (program, full_args): (String, Vec<String>) = if pod.runtime_spec.command.is_empty() {
+        ("true".to_string(), Vec::new())
+    } else {
+        let prog = pod.runtime_spec.command[0].clone();
+        let mut args: Vec<String> = pod.runtime_spec.command[1..].to_vec();
+        args.extend(pod.runtime_spec.args.iter().cloned());
+        (prog, args)
+    };
+
+    let mut oci_cleanup = None;
+    let mut cmd = match backend {
+        RuntimeBackendKind::Oci { binary, .. } => {
+            let seq = OCI_CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
+            let cid = format!("tachyk-{}-{}-{seq}", dir_name, std::process::id());
+            write_oci_config(&workdir, &program, &full_args, node_name, pod)?;
+            oci_cleanup = Some((binary.clone(), cid.clone()));
+            let mut c = Command::new(binary);
+            c.args(["run", "--bundle"])
+                .arg(&workdir)
+                .arg(&cid);
+            c
+        }
+        RuntimeBackendKind::LinuxNs { uts_ipc } => {
+            let mut c = Command::new("unshare");
+            c.args(["-r", "-p", "-f", "--mount-proc"]);
+            if *uts_ipc {
+                c.args(["-u", "-i"]);
+            }
+            c.arg("--").arg(&program).args(&full_args);
+            c
+        }
+        RuntimeBackendKind::Sandbox => {
+            let mut c = Command::new(&program);
+            c.args(&full_args);
+            c
+        }
+    };
+
+    cmd.current_dir(&workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("HOME", &workdir)
+        .env("TACHYK_POD_NAME", &pod.name)
+        .env("TACHYK_POD_NAMESPACE", &pod.namespace)
+        .env("TACHYK_NODE_NAME", node_name);
+
+    for (k, v) in &pod.runtime_spec.env {
+        cmd.env(k, v);
+    }
+
+    let mem_limit_mib = pod.mem_mib;
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(move || {
+            // Create a new session & process group so stop/eviction kills the entire subtree.
+            let _ = libc::setsid();
+
+            // Ensure child dies immediately if the Node-Agent receives SIGKILL (0 orphans).
+            #[cfg(target_os = "linux")]
+            {
+                let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
+            }
+
+            // Best-effort FD soft cap (4096 or existing hard limit).
+            let mut rl_nofile = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl_nofile) == 0 {
+                let target = 4096u64.min(rl_nofile.rlim_max);
+                if target > 0 && target < rl_nofile.rlim_cur {
+                    rl_nofile.rlim_cur = target;
+                    let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &rl_nofile);
+                }
+            }
+
+            // Best-effort heap/data cap when pod specifies a memory budget (>= 256 MiB).
+            if mem_limit_mib >= 256 {
+                let bytes = mem_limit_mib.saturating_mul(1024 * 1024);
+                let mut rl_data = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::getrlimit(libc::RLIMIT_DATA, &mut rl_data) == 0 {
+                    let target = bytes.min(rl_data.rlim_max);
+                    rl_data.rlim_cur = target;
+                    let _ = libc::setrlimit(libc::RLIMIT_DATA, &rl_data);
+                }
+            }
+
+            Ok(())
+        });
+    }
+
+    let child = cmd.spawn()?;
+    let pid = child.id().unwrap_or(0);
+    let pgid = i32::try_from(pid).unwrap_or(0);
+
+    Ok(SpawnedPodProcess {
+        child,
+        pid,
+        pgid,
+        workdir,
+        stdout_log,
+        stderr_log,
+        backend_name: backend.as_str(),
+        oci_cleanup,
+    })
+}
+
+/// Host directories read-only bind-mounted when executing bare host binaries without a custom rootfs.
+const HOST_SYSTEM_DIRS: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"];
+
+#[cfg(unix)]
+fn current_euid_egid() -> (u32, u32) {
+    unsafe { (libc::geteuid(), libc::getegid()) }
+}
+
+#[cfg(not(unix))]
+fn current_euid_egid() -> (u32, u32) {
+    (0, 0)
+}
+
+/// Prepares the OCI bundle directory (`rootfs/`, `work/`, mountpoints/usrmerge symlinks)
+/// and writes a valid OCI Runtime Specification 1.0.2 `config.json` compatible with `crun` and `runc`
+/// in both root and rootless environments.
+pub fn write_oci_config(
+    workdir: &Path,
+    program: &str,
+    args: &[String],
+    node_name: &str,
+    pod: &Pod,
+) -> io::Result<()> {
+    let custom_rootfs = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_ROOTFS")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let work_mount_src = workdir.join("work");
+    fs::create_dir_all(&work_mount_src)?;
+
+    let mut host_bind_mounts: Vec<String> = Vec::new();
+    let root_path_str = if let Some(ref custom) = custom_rootfs {
+        custom.to_string_lossy().into_owned()
+    } else {
+        let rootfs = workdir.join("rootfs");
+        fs::create_dir_all(&rootfs)?;
+        // Standard virtual filesystem mountpoints
+        for sub in ["proc", "dev", "tmp", "work"] {
+            fs::create_dir_all(rootfs.join(sub))?;
+        }
+        // Populate host system directories cleanly, handling both usrmerge symlinks
+        // (e.g. Ubuntu 24.04 where /bin -> usr/bin, /lib -> usr/lib) and real directories.
+        for host_dir in HOST_SYSTEM_DIRS {
+            let host_path = Path::new(host_dir);
+            let Ok(meta) = fs::symlink_metadata(host_path) else {
+                continue;
+            };
+            let rel = host_dir.trim_start_matches('/');
+            let target_in_rootfs = rootfs.join(rel);
+            if meta.file_type().is_symlink() {
+                if let Ok(link_target) = fs::read_link(host_path) {
+                    let _ = fs::remove_file(&target_in_rootfs);
+                    #[cfg(unix)]
+                    let _ = std::os::unix::fs::symlink(&link_target, &target_in_rootfs);
+                }
+            } else if meta.is_dir() {
+                fs::create_dir_all(&target_in_rootfs)?;
+                host_bind_mounts.push((*host_dir).to_string());
+            }
+        }
+        "rootfs".to_string()
+    };
+
+    let (euid, egid) = current_euid_egid();
+    let cfg = build_oci_config_json(
+        &root_path_str,
+        &work_mount_src,
+        &host_bind_mounts,
+        program,
+        args,
+        node_name,
+        pod,
+        euid,
+        egid,
+    );
+    fs::write(workdir.join("config.json"), cfg)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_oci_config_json(
+    root_path: &str,
+    work_mount_src: &Path,
+    host_bind_mounts: &[String],
+    program: &str,
+    args: &[String],
+    node_name: &str,
+    pod: &Pod,
+    euid: u32,
+    egid: u32,
+) -> String {
+    let mut argv = Vec::with_capacity(1 + args.len());
+    argv.push(json_escape(program));
+    for a in args {
+        argv.push(json_escape(a));
+    }
+
+    let mut envs = vec![
+        json_escape("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+        json_escape("HOME=/work"),
+        json_escape(&format!("TACHYK_POD_NAME={}", pod.name)),
+        json_escape(&format!("TACHYK_POD_NAMESPACE={}", pod.namespace)),
+        json_escape(&format!("TACHYK_NODE_NAME={node_name}")),
+    ];
+    for (k, v) in &pod.runtime_spec.env {
+        if k != "TACHYK_ROOTFS" {
+            envs.push(json_escape(&format!("{k}={v}")));
+        }
+    }
+
+    let mut mounts = vec![
+        r#"    {
+      "destination": "/proc",
+      "type": "proc",
+      "source": "proc"
+    }"#
+        .to_string(),
+        r#"    {
+      "destination": "/dev",
+      "type": "tmpfs",
+      "source": "tmpfs",
+      "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]
+    }"#
+        .to_string(),
+        r#"    {
+      "destination": "/tmp",
+      "type": "tmpfs",
+      "source": "tmpfs",
+      "options": ["nosuid", "nodev", "mode=1777"]
+    }"#
+        .to_string(),
+        format!(
+            r#"    {{
+      "destination": "/work",
+      "type": "bind",
+      "source": {},
+      "options": ["rbind", "rw"]
+    }}"#,
+            json_escape(&work_mount_src.to_string_lossy())
+        ),
+    ];
+
+    for dir in host_bind_mounts {
+        let esc = json_escape(dir);
+        mounts.push(format!(
+            r#"    {{
+      "destination": {esc},
+      "type": "bind",
+      "source": {esc},
+      "options": ["rbind", "ro"]
+    }}"#
+        ));
+    }
+
+    let mut namespaces = vec![
+        r#"      { "type": "pid" }"#.to_string(),
+        r#"      { "type": "ipc" }"#.to_string(),
+        r#"      { "type": "uts" }"#.to_string(),
+        r#"      { "type": "mount" }"#.to_string(),
+    ];
+    let mappings_block = if euid != 0 {
+        namespaces.push(r#"      { "type": "user" }"#.to_string());
+        format!(
+            r#",
+    "uidMappings": [
+      {{ "containerID": 0, "hostID": {euid}, "size": 1 }}
+    ],
+    "gidMappings": [
+      {{ "containerID": 0, "hostID": {egid}, "size": 1 }}
+    ]"#
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        r#"{{
+  "ociVersion": "1.0.2",
+  "process": {{
+    "terminal": false,
+    "user": {{ "uid": 0, "gid": 0 }},
+    "args": [{}],
+    "env": [{}],
+    "cwd": "/",
+    "noNewPrivileges": true,
+    "rlimits": [
+      {{ "type": "RLIMIT_NOFILE", "hard": 4096, "soft": 4096 }}
+    ]
+  }},
+  "root": {{ "path": {}, "readonly": true }},
+  "hostname": {},
+  "mounts": [
+{}
+  ],
+  "linux": {{
+    "namespaces": [
+{}
+    ]{}
+  }}
+}}
+"#,
+        argv.join(", "),
+        envs.join(", "),
+        json_escape(root_path),
+        json_escape(&pod.name),
+        mounts.join(",
+"),
+        namespaces.join(",
+"),
+        mappings_block
+    )
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Gracefully stops an entire process group: SIGTERM -> grace_period -> SIGKILL, and reaps
+/// the child process so zero zombies or orphan subprocesses remain.
+pub async fn terminate_process_group(
+    child: &mut Child,
+    pgid: i32,
+    grace_period: Duration,
+    oci_cleanup: Option<&(PathBuf, String)>,
+) {
+    #[cfg(unix)]
+    if pgid > 0 {
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGTERM);
+        }
+    }
+
+    if tokio::time::timeout(grace_period, child.wait()).await.is_err() {
+        #[cfg(unix)]
+        if pgid > 0 {
+            unsafe {
+                let _ = libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+
+    if let Some((bin, cid)) = oci_cleanup {
+        let _ = StdCommand::new(bin)
+            .args(["delete", "-f", cid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(test)]
+mod oci_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use tachyk_scheduler::PodRuntimeSpec;
+
+    fn sample_pod(extra_env: BTreeMap<String, String>) -> Pod {
+        Pod {
+            namespace: "prod".to_string(),
+            name: "web-0".to_string(),
+            runtime_spec: PodRuntimeSpec {
+                command: vec!["/bin/true".to_string()],
+                args: Vec::new(),
+                env: extra_env,
+                ..PodRuntimeSpec::default()
+            },
+            ..Pod::default()
+        }
+    }
+
+    #[test]
+    fn oci_config_root_has_mounts_and_no_userns() {
+        let pod = sample_pod(BTreeMap::new());
+        let binds = vec!["/usr".to_string(), "/etc".to_string()];
+        let json = build_oci_config_json(
+            "rootfs",
+            Path::new("/tmp/pod/work"),
+            &binds,
+            "/bin/true",
+            &[],
+            "node-1",
+            &pod,
+            0,
+            0,
+        );
+        assert!(json.contains(r#""ociVersion": "1.0.2""#));
+        assert!(json.contains(r#""destination": "/proc""#));
+        assert!(json.contains(r#""destination": "/dev""#));
+        assert!(json.contains(r#""destination": "/tmp""#));
+        assert!(json.contains(r#""destination": "/usr""#));
+        assert!(json.contains(r#""options": ["rbind", "ro"]"#));
+        assert!(json.contains(r#""type": "RLIMIT_NOFILE""#));
+        assert!(!json.contains(r#""type": "user""#), "root OCI spec must not force userns");
+        assert!(!json.contains("uidMappings"), "root OCI spec must not emit uidMappings");
+    }
+
+    #[test]
+    fn oci_config_rootless_emits_userns_and_id_mappings() {
+        let pod = sample_pod(BTreeMap::new());
+        let json = build_oci_config_json(
+            "rootfs",
+            Path::new("/tmp/pod/work"),
+            &[],
+            "/bin/sh",
+            &["-c".to_string(), "echo ok".to_string()],
+            "node-2",
+            &pod,
+            1000,
+            1000,
+        );
+        assert!(json.contains(r#""type": "user""#));
+        assert!(json.contains(r#""containerID": 0, "hostID": 1000, "size": 1"#));
+        assert!(json.contains(r#""uidMappings""#));
+        assert!(json.contains(r#""gidMappings""#));
+        assert!(json.contains(r#""args": ["/bin/sh", "-c", "echo ok"]"#));
+    }
+
+    #[test]
+    fn write_oci_config_creates_host_rootfs_layout_and_supports_custom_rootfs() {
+        let tmp = std::env::temp_dir().join(format!("tachyk-oci-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Default host-binary bundle
+        let pod = sample_pod(BTreeMap::new());
+        write_oci_config(&tmp, "/bin/true", &[], "node-local", &pod).unwrap();
+        let cfg = fs::read_to_string(tmp.join("config.json")).unwrap();
+        assert!(tmp.join("rootfs/proc").is_dir());
+        assert!(tmp.join("rootfs/dev").is_dir());
+        assert!(tmp.join("rootfs/tmp").is_dir());
+        assert!(tmp.join("rootfs/work").is_dir());
+        assert!(cfg.contains(r#""path": "rootfs""#));
+        assert!(cfg.contains(r#""destination": "/usr""#));
+
+        // 2. Custom rootfs via TACHYK_ROOTFS
+        let custom_dir = tmp.join("custom-img");
+        fs::create_dir_all(&custom_dir).unwrap();
+        let mut env = BTreeMap::new();
+        env.insert(
+            "TACHYK_ROOTFS".to_string(),
+            custom_dir.to_string_lossy().into_owned(),
+        );
+        let pod_custom = sample_pod(env);
+        let custom_work = tmp.join("bundle-custom");
+        fs::create_dir_all(&custom_work).unwrap();
+        write_oci_config(&custom_work, "/bin/true", &[], "node-local", &pod_custom).unwrap();
+        let cfg_custom = fs::read_to_string(custom_work.join("config.json")).unwrap();
+        assert!(cfg_custom.contains(&custom_dir.to_string_lossy().into_owned()));
+        assert!(!cfg_custom.contains(r#""destination": "/usr""#));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

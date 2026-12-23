@@ -1,0 +1,350 @@
+use bytes::Bytes;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tachyk_raft::{PeerConfig, RaftCommand, RaftConfig, RaftNode, Role};
+use tachyk_store::{Store, StoreConfig};
+use tempfile::TempDir;
+use tokio::sync::oneshot;
+
+fn free_addr() -> SocketAddr {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap()
+}
+
+struct TestNode {
+    _dir: TempDir,
+    store: Arc<Store>,
+    raft: Arc<RaftNode>,
+    stop_tx: Option<oneshot::Sender<()>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl TestNode {
+    fn start(id: u64, addr: SocketAddr, peers: Vec<PeerConfig>) -> Self {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(
+            Store::open(
+                dir.path(),
+                StoreConfig {
+                    keep_history: false,
+                    ..StoreConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+        let cfg = RaftConfig {
+            node_id: id,
+            data_dir: dir.path().to_path_buf(),
+            raft_addr: addr,
+            peers,
+            heartbeat_interval_ms: 30,
+            election_timeout_min_ms: 120,
+            election_timeout_max_ms: 240,
+            max_batch_size: 128,
+        };
+        let raft = RaftNode::open(cfg, Arc::clone(&store)).unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let bg = Arc::clone(&raft);
+        let h = tokio::spawn(async move {
+            let _ = bg
+                .run(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        Self {
+            _dir: dir,
+            store,
+            raft,
+            stop_tx: Some(tx),
+            handle: Some(h),
+        }
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.await;
+        }
+    }
+}
+
+async fn wait_for_leader(nodes: &[TestNode], timeout: Duration) -> usize {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let leaders: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.raft.status().role == Role::Leader)
+            .map(|(i, _)| i)
+            .collect();
+        if leaders.len() == 1 {
+            return leaders[0];
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for single leader (saw {:?})",
+            leaders
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn raft_e2e_3node_election_replication_and_follower_forwarding() {
+    let addrs = [free_addr(), free_addr(), free_addr()];
+    let all_peers: Vec<PeerConfig> = (0..3)
+        .map(|i| PeerConfig {
+            id: (i + 1) as u64,
+            raft_addr: addrs[i],
+        })
+        .collect();
+
+    let nodes: Vec<TestNode> = (0..3)
+        .map(|i| {
+            let id = (i + 1) as u64;
+            let peers = all_peers.iter().filter(|p| p.id != id).cloned().collect();
+            TestNode::start(id, addrs[i], peers)
+        })
+        .collect();
+
+    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(3)).await;
+    let follower_idx = (leader_idx + 1) % 3;
+
+    // Concurrent writes to BOTH leader and follower (follower transparently forwards to leader!)
+    let mut tasks = Vec::new();
+    for i in 0..40usize {
+        let target = if i % 2 == 0 {
+            Arc::clone(&nodes[leader_idx].raft)
+        } else {
+            Arc::clone(&nodes[follower_idx].raft)
+        };
+        tasks.push(tokio::spawn(async move {
+            let k = Bytes::from(format!("k/{i:03}"));
+            let v = Bytes::from(format!("v/{i:03}"));
+            target
+                .propose(RaftCommand::Put { key: k, value: v }, true)
+                .await
+                .unwrap();
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+
+    // Delete a few keys
+    for i in 0..5usize {
+        nodes[leader_idx]
+            .raft
+            .propose(
+                RaftCommand::Delete {
+                    key: Bytes::from(format!("k/{i:03}")),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Wait briefly for follower commit application and verify identical state on all 3 nodes
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    for n in &nodes {
+        for i in 0..5usize {
+            assert!(
+                n.store.get(format!("k/{i:03}").as_bytes()).is_none(),
+                "node {} still has deleted key k/{i:03}",
+                n.raft.node_id()
+            );
+        }
+        for i in 5..40usize {
+            let got = n
+                .store
+                .get(format!("k/{i:03}").as_bytes())
+                .unwrap_or_else(|| panic!("node {} missing k/{i:03}", n.raft.node_id()));
+            assert_eq!(got.value, Bytes::from(format!("v/{i:03}")));
+        }
+    }
+
+    for n in nodes {
+        n.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn raft_e2e_split_brain_minority_refuses_writes_and_heals_cleanly() {
+    let addrs = [free_addr(), free_addr(), free_addr()];
+    let all_peers: Vec<PeerConfig> = (0..3)
+        .map(|i| PeerConfig {
+            id: (i + 1) as u64,
+            raft_addr: addrs[i],
+        })
+        .collect();
+
+    let nodes: Vec<TestNode> = (0..3)
+        .map(|i| {
+            let id = (i + 1) as u64;
+            let peers = all_peers.iter().filter(|p| p.id != id).cloned().collect();
+            TestNode::start(id, addrs[i], peers)
+        })
+        .collect();
+
+    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(3)).await;
+    // Isolate the current leader (1-of-3 minority!) -> remaining 2 must elect a new leader!
+    nodes[leader_idx].raft.set_isolated(true);
+
+    // Minority node MUST refuse writes (never falsely ACK!)
+    let minority_res = nodes[leader_idx]
+        .raft
+        .propose(
+            RaftCommand::Put {
+                key: Bytes::from_static(b"split/bad"),
+                value: Bytes::from_static(b"should-fail"),
+            },
+            true,
+        )
+        .await;
+    assert!(
+        minority_res.is_err(),
+        "isolated minority node must NOT commit writes!"
+    );
+
+    // Remaining 2-of-3 majority elects a new leader and commits writes cleanly
+    let majority: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let new_leader = loop {
+        if let Some(&idx) = majority
+            .iter()
+            .find(|&&i| nodes[i].raft.status().role == Role::Leader)
+        {
+            break idx;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "majority failed to elect new leader"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    for i in 0..20usize {
+        nodes[new_leader]
+            .raft
+            .propose(
+                RaftCommand::Put {
+                    key: Bytes::from(format!("maj/{i:02}")),
+                    value: Bytes::from("ok"),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Heal partition -> isolated node rejoins, steps down, catches up, and has 0 divergence!
+    nodes[leader_idx].raft.set_isolated(false);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    for n in &nodes {
+        assert!(
+            n.store.get(b"split/bad").is_none(),
+            "uncommitted minority write leaked!"
+        );
+        for i in 0..20usize {
+            assert_eq!(
+                n.store
+                    .get(format!("maj/{i:02}").as_bytes())
+                    .unwrap_or_else(|| panic!("node {} missing maj/{i:02}", n.raft.node_id()))
+                    .value,
+                Bytes::from_static(b"ok")
+            );
+        }
+    }
+
+    for n in nodes {
+        n.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn raft_e2e_install_snapshot_lagging_follower_catchup() {
+    let addrs = [free_addr(), free_addr(), free_addr()];
+    let all_peers: Vec<PeerConfig> = (0..3)
+        .map(|i| PeerConfig {
+            id: (i + 1) as u64,
+            raft_addr: addrs[i],
+        })
+        .collect();
+
+    // Start only nodes 1 and 2 initially (2-of-3 quorum)
+    let mut nodes: Vec<TestNode> = (0..2)
+        .map(|i| {
+            let id = (i + 1) as u64;
+            let peers = all_peers.iter().filter(|p| p.id != id).cloned().collect();
+            TestNode::start(id, addrs[i], peers)
+        })
+        .collect();
+
+    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(3)).await;
+    for i in 0..100usize {
+        nodes[leader_idx]
+            .raft
+            .propose(
+                RaftCommand::Put {
+                    key: Bytes::from(format!("snap/{i:03}")),
+                    value: Bytes::from(format!("val-{i:03}")),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Compact leader's Raft log -> forces InstallSnapshot when node 3 joins!
+    let compacted = nodes[leader_idx].raft.compact_log().unwrap();
+    assert!(compacted >= 100);
+
+    // Now start node 3 from a brand-new empty directory
+    let peers3 = all_peers.iter().filter(|p| p.id != 3).cloned().collect();
+    nodes.push(TestNode::start(3, addrs[2], peers3));
+
+    // Commit 10 more keys after snapshot
+    for i in 100..110usize {
+        nodes[leader_idx]
+            .raft
+            .propose(
+                RaftCommand::Put {
+                    key: Bytes::from(format!("snap/{i:03}")),
+                    value: Bytes::from(format!("val-{i:03}")),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Verify node 3 caught up completely via InstallSnapshot + AppendEntries!
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if nodes[2].store.get(b"snap/109").is_some() && nodes[2].store.get(b"snap/000").is_some() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "node 3 failed to catch up via InstallSnapshot"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    for i in 0..110usize {
+        let got = nodes[2]
+            .store
+            .get(format!("snap/{i:03}").as_bytes())
+            .unwrap();
+        assert_eq!(got.value, Bytes::from(format!("val-{i:03}")));
+    }
+
+    for n in nodes {
+        n.shutdown().await;
+    }
+}
