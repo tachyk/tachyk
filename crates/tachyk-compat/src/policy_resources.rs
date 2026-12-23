@@ -134,9 +134,13 @@ fn pod_resource_totals(pod: &Value) -> (u64, u64, u64, u64) {
 struct NamespaceUsage {
     pods: u64,
     services: u64,
+    services_nodeports: u64,
+    services_loadbalancers: u64,
     configmaps: u64,
     secrets: u64,
     pvcs: u64,
+    replicationcontrollers: u64,
+    resourcequotas: u64,
     req_cpu: u64,
     req_mem: u64,
     lim_cpu: u64,
@@ -149,6 +153,14 @@ fn compute_namespace_usage(store: &Store, ns: &str) -> NamespaceUsage {
     let pods = store.list_prefix(format!("k8s/v1/pods/{ns}/").as_bytes());
     for entry in &pods {
         if let Ok(pod) = serde_json::from_slice::<Value>(&entry.value) {
+            let phase = pod
+                .get("status")
+                .and_then(|s| s.get("phase"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if matches!(phase, "Succeeded" | "Failed") {
+                continue;
+            }
             usage.pods += 1;
             let (rc, rm, lc, lm) = pod_resource_totals(&pod);
             usage.req_cpu = usage.req_cpu.saturating_add(rc);
@@ -157,9 +169,21 @@ fn compute_namespace_usage(store: &Store, ns: &str) -> NamespaceUsage {
             usage.lim_mem = usage.lim_mem.saturating_add(lm);
         }
     }
-    usage.services = store
-        .list_prefix(format!("k8s/v1/services/{ns}/").as_bytes())
-        .len() as u64;
+    let svcs = store.list_prefix(format!("k8s/v1/services/{ns}/").as_bytes());
+    usage.services = svcs.len() as u64;
+    for entry in &svcs {
+        if let Ok(svc) = serde_json::from_slice::<Value>(&entry.value) {
+            match svc
+                .get("spec")
+                .and_then(|s| s.get("type"))
+                .and_then(Value::as_str)
+            {
+                Some("NodePort") => usage.services_nodeports += 1,
+                Some("LoadBalancer") => usage.services_loadbalancers += 1,
+                _ => {}
+            }
+        }
+    }
     usage.configmaps = store
         .list_prefix(format!("k8s/v1/configmaps/{ns}/").as_bytes())
         .len() as u64;
@@ -169,23 +193,59 @@ fn compute_namespace_usage(store: &Store, ns: &str) -> NamespaceUsage {
     usage.pvcs = store
         .list_prefix(format!("k8s/v1/persistentvolumeclaims/{ns}/").as_bytes())
         .len() as u64;
+    usage.replicationcontrollers = store
+        .list_prefix(format!("k8s/v1/replicationcontrollers/{ns}/").as_bytes())
+        .len() as u64;
+    usage.resourcequotas = store
+        .list_prefix(format!("k8s/v1/resourcequotas/{ns}/").as_bytes())
+        .len() as u64;
     usage
 }
 
-fn quota_used_value_for_key(usage: &NamespaceUsage, key: &str) -> Option<(u64, String)> {
+fn quota_used_value_for_key(
+    store: &Store,
+    ns: &str,
+    usage: &NamespaceUsage,
+    key: &str,
+) -> Option<(u64, String)> {
     match key {
         "pods" | "count/pods" => Some((usage.pods, usage.pods.to_string())),
         "services" | "count/services" => Some((usage.services, usage.services.to_string())),
+        "services.nodeports" => Some((
+            usage.services_nodeports,
+            usage.services_nodeports.to_string(),
+        )),
+        "services.loadbalancers" => Some((
+            usage.services_loadbalancers,
+            usage.services_loadbalancers.to_string(),
+        )),
         "configmaps" | "count/configmaps" => Some((usage.configmaps, usage.configmaps.to_string())),
         "secrets" | "count/secrets" => Some((usage.secrets, usage.secrets.to_string())),
         "persistentvolumeclaims" | "count/persistentvolumeclaims" => {
             Some((usage.pvcs, usage.pvcs.to_string()))
         }
+        "replicationcontrollers" | "count/replicationcontrollers" => Some((
+            usage.replicationcontrollers,
+            usage.replicationcontrollers.to_string(),
+        )),
+        "resourcequotas" | "count/resourcequotas" => {
+            Some((usage.resourcequotas, usage.resourcequotas.to_string()))
+        }
         "requests.cpu" | "cpu" => Some((usage.req_cpu, format_cpu_millicores(usage.req_cpu))),
         "requests.memory" | "memory" => Some((usage.req_mem, format_memory_bytes(usage.req_mem))),
         "limits.cpu" => Some((usage.lim_cpu, format_cpu_millicores(usage.lim_cpu))),
         "limits.memory" => Some((usage.lim_mem, format_memory_bytes(usage.lim_mem))),
-        _ => None,
+        other => {
+            if let Some(rest) = other.strip_prefix("count/") {
+                let prefix = match rest.split_once('.') {
+                    Some((plural, grp)) => format!("k8s/{grp}/v1/{plural}/{ns}/"),
+                    None => format!("k8s/v1/{rest}/{ns}/"),
+                };
+                let count = store.list_prefix(prefix.as_bytes()).len() as u64;
+                return Some((count, count.to_string()));
+            }
+            None
+        }
     }
 }
 
@@ -211,7 +271,13 @@ pub(crate) fn check_resource_quota(
 ) -> Result<(), String> {
     if !matches!(
         plural,
-        "pods" | "services" | "configmaps" | "secrets" | "persistentvolumeclaims"
+        "pods"
+            | "services"
+            | "configmaps"
+            | "secrets"
+            | "persistentvolumeclaims"
+            | "replicationcontrollers"
+            | "resourcequotas"
     ) {
         return Ok(());
     }
@@ -230,10 +296,23 @@ pub(crate) fn check_resource_quota(
             projected.lim_cpu = projected.lim_cpu.saturating_add(lc);
             projected.lim_mem = projected.lim_mem.saturating_add(lm);
         }
-        "services" => projected.services += 1,
+        "services" => {
+            projected.services += 1;
+            match incoming
+                .get("spec")
+                .and_then(|s| s.get("type"))
+                .and_then(Value::as_str)
+            {
+                Some("NodePort") => projected.services_nodeports += 1,
+                Some("LoadBalancer") => projected.services_loadbalancers += 1,
+                _ => {}
+            }
+        }
         "configmaps" => projected.configmaps += 1,
         "secrets" => projected.secrets += 1,
         "persistentvolumeclaims" => projected.pvcs += 1,
+        "replicationcontrollers" => projected.replicationcontrollers += 1,
+        "resourcequotas" => projected.resourcequotas += 1,
         _ => {}
     }
 
@@ -257,7 +336,8 @@ pub(crate) fn check_resource_quota(
             let Some(limit) = parse_hard_limit(k, hard_val) else {
                 continue;
             };
-            let Some((used_num, used_str)) = quota_used_value_for_key(&projected, k) else {
+            let Some((used_num, used_str)) = quota_used_value_for_key(store, ns, &projected, k)
+            else {
                 continue;
             };
             if used_num > limit {
@@ -291,7 +371,7 @@ pub(crate) fn reconcile_resource_quotas(store: &Store, ns: &str) {
         };
         let mut used = Map::new();
         for k in hard.keys() {
-            if let Some((_, used_str)) = quota_used_value_for_key(&usage, k) {
+            if let Some((_, used_str)) = quota_used_value_for_key(store, ns, &usage, k) {
                 used.insert(k.clone(), Value::String(used_str));
             }
         }

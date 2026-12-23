@@ -3121,6 +3121,7 @@ fn sync_after_write(
                     | "configmaps"
                     | "secrets"
                     | "persistentvolumeclaims"
+                    | "replicationcontrollers"
             )
         {
             reconcile_resource_quotas(&state.store, ns_name);
@@ -3195,7 +3196,13 @@ fn sync_after_delete(
         if group == "v1"
             && matches!(
                 plural,
-                "pods" | "services" | "configmaps" | "secrets" | "persistentvolumeclaims"
+                "resourcequotas"
+                    | "pods"
+                    | "services"
+                    | "configmaps"
+                    | "secrets"
+                    | "persistentvolumeclaims"
+                    | "replicationcontrollers"
             )
         {
             reconcile_resource_quotas(&state.store, ns_name);
@@ -5076,6 +5083,148 @@ mod tests {
             !text.contains("cm-base"),
             "must not replay rv1 object: {text}"
         );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+    #[tokio::test]
+    async fn resource_quota_status_hard_and_used_tracks_quotas_and_services_over_protobuf() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces",
+            Some(r#"{"metadata":{"name":"rq-ns"}}"#),
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        // Encode ResourceQuota with spec.hard = { resourcequotas: "2", services: "5" } in K8s Protobuf
+        fn pb_bytes(out: &mut Vec<u8>, num: u32, data: &[u8]) {
+            let mut tag = (u64::from(num) << 3) | 2;
+            loop {
+                let mut b = (tag & 0x7f) as u8;
+                tag >>= 7;
+                if tag != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if tag == 0 {
+                    break;
+                }
+            }
+            let mut len = data.len() as u64;
+            loop {
+                let mut b = (len & 0x7f) as u8;
+                len >>= 7;
+                if len != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if len == 0 {
+                    break;
+                }
+            }
+            out.extend_from_slice(data);
+        }
+        fn pb_hard_entry(k: &str, v: &str) -> Vec<u8> {
+            let mut q = Vec::new();
+            pb_bytes(&mut q, 1, v.as_bytes());
+            let mut e = Vec::new();
+            pb_bytes(&mut e, 1, k.as_bytes());
+            pb_bytes(&mut e, 2, &q);
+            e
+        }
+        let mut md = Vec::new();
+        pb_bytes(&mut md, 1, b"test-quota");
+        pb_bytes(&mut md, 3, b"rq-ns");
+        let mut spec = Vec::new();
+        pb_bytes(&mut spec, 1, &pb_hard_entry("resourcequotas", "2"));
+        pb_bytes(&mut spec, 1, &pb_hard_entry("services", "5"));
+        let mut rq_raw = Vec::new();
+        pb_bytes(&mut rq_raw, 1, &md);
+        pb_bytes(&mut rq_raw, 2, &spec);
+        let mut tm = Vec::new();
+        pb_bytes(&mut tm, 1, b"v1");
+        pb_bytes(&mut tm, 2, b"ResourceQuota");
+        let mut wire = Vec::from(&b"k8s\x00"[..]);
+        pb_bytes(&mut wire, 1, &tm);
+        pb_bytes(&mut wire, 2, &rq_raw);
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let hdr = format!(
+            "POST /api/v1/namespaces/rq-ns/resourcequotas HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/vnd.kubernetes.protobuf\r\nAccept: application/vnd.kubernetes.protobuf,application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            wire.len()
+        );
+        stream.write_all(hdr.as_bytes()).await.unwrap();
+        stream.write_all(&wire).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 201"), "{text}");
+
+        let (st, q_body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/rq-ns/resourcequotas/test-quota",
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let q: Value = serde_json::from_str(&q_body).unwrap();
+        assert_eq!(q["status"]["used"]["resourcequotas"], "1");
+        assert_eq!(q["status"]["used"]["services"], "0");
+
+        // Create a Service -> status.used.services becomes "1"
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/rq-ns/services",
+            Some(r#"{"metadata":{"name":"rq-svc"},"spec":{"ports":[{"port":80}]}}"#),
+        )
+        .await;
+        assert_eq!(st, 201);
+        let (st, q_body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/rq-ns/resourcequotas/test-quota",
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let q: Value = serde_json::from_str(&q_body).unwrap();
+        assert_eq!(q["status"]["used"]["services"], "1");
+
+        // Delete the Service -> status.used.services returns to "0"
+        let (st, _) = http_req(
+            addr,
+            "DELETE",
+            "/api/v1/namespaces/rq-ns/services/rq-svc",
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let (st, q_body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/rq-ns/resourcequotas/test-quota",
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let q: Value = serde_json::from_str(&q_body).unwrap();
+        assert_eq!(q["status"]["used"]["services"], "0");
 
         let _ = tx.send(());
         let _ = srv.await;
