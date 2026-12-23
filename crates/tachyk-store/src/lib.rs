@@ -1,5 +1,11 @@
+pub mod hugepage;
+
 use bytes::Bytes;
 use hashbrown::HashMap;
+pub use hugepage::{
+    BackingKind, HUGE_PAGE_SIZE, HUGE_PAGE_THRESHOLD, HugePageBuffer, advise_hugepage_slice,
+    advise_hugepage_vec_capacity,
+};
 use parking_lot::RwLock;
 use std::collections::BTreeSet;
 use std::ops::Bound;
@@ -655,6 +661,7 @@ impl Store {
     pub fn list_prefix(&self, prefix: &[u8]) -> Vec<Entry> {
         let (keys, already_sorted) = self.prefix_index.keys_with_prefix(prefix);
         let mut results = Vec::with_capacity(keys.len());
+        let _ = advise_hugepage_vec_capacity(&results);
         for k in &keys {
             let idx = shard_index(k);
             let shard = self.shards[idx].0.read();
@@ -693,6 +700,25 @@ impl Store {
         Ok(self.wal.flush()?)
     }
 
+    /// Stages all live entries matching `prefix` into a contiguous `HugePageBuffer`
+    /// (`len_u32 || key || len_u32 || value` records), using 2 MiB-aligned `MADV_HUGEPAGE`
+    /// mappings automatically when the estimated staging size reaches `HUGE_PAGE_THRESHOLD`.
+    pub fn stage_prefix_snapshot(&self, prefix: &[u8]) -> HugePageBuffer {
+        let entries = self.list_prefix(prefix);
+        let estimated: usize = entries
+            .iter()
+            .map(|e| 8 + e.key.len() + e.value.len())
+            .sum();
+        let mut buf = HugePageBuffer::with_capacity(estimated);
+        for e in &entries {
+            buf.extend_from_slice(&(e.key.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&e.key);
+            buf.extend_from_slice(&(e.value.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&e.value);
+        }
+        buf
+    }
+
     /// Persists an atomic point-in-time snapshot and compacts the WAL + old MVCC history.
     pub fn snapshot(&self) -> Result<SnapshotStats, StoreError> {
         // Ensure all preceding mutations are durable before snapshotting.
@@ -700,6 +726,7 @@ impl Store {
 
         let snap_rev = self.revision.0.load(Ordering::Acquire);
         let mut entries = Vec::with_capacity(self.live_keys.0.load(Ordering::Relaxed));
+        let _ = advise_hugepage_vec_capacity(&entries);
 
         for shard_lock in &self.shards {
             let shard = shard_lock.0.read();
@@ -930,6 +957,25 @@ mod tests {
                 let got = reopened.get(k.as_bytes()).expect("missing recovered key");
                 assert_eq!(got.value, Bytes::from(expected));
             }
+        }
+    }
+
+    #[test]
+    fn stage_prefix_snapshot_uses_hugepage_buffer_above_threshold() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let payload = Bytes::from(vec![0x5Au8; 64 * 1024]);
+        for i in 0..40u32 {
+            store
+                .put(format!("snap/blob/{i:03}"), payload.clone())
+                .unwrap();
+        }
+        let staged = store.stage_prefix_snapshot(b"snap/blob/");
+        assert!(staged.len() > HUGE_PAGE_THRESHOLD);
+        #[cfg(target_os = "linux")]
+        {
+            assert_ne!(staged.backing(), BackingKind::HeapVec);
+            assert!(staged.is_hugepage_aligned());
         }
     }
 }
