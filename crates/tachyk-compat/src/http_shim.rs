@@ -2,6 +2,11 @@ use crate::admission::{
     ADMISSION_BETA_GROUP_VERSION, ADMISSION_GROUP_VERSION, AdmissionDecision, AdmissionOperation,
     AdmissionRegistry, AdmissionRequest,
 };
+use crate::api_machinery::{
+    accepts_aggregated_discovery, accepts_table, build_aggregated_discovery_apis,
+    build_aggregated_discovery_core, build_table_response, decode_continue_token,
+    encode_continue_token, parse_dry_run, validate_strict_fields,
+};
 use crate::auth_review::{
     TokenSigner, build_token_request_response, evaluate_subject_access_review,
 };
@@ -21,7 +26,7 @@ use crate::networking::{
     DEFAULT_SERVICE_CIDR, ServiceNetworkAllocator, bootstrap_net_registry, on_pod_changed,
     on_pod_deleted, on_service_deleted, reconcile_service,
 };
-use crate::openapi::build_openapi_v2;
+use crate::openapi::{build_openapi_v2, build_openapi_v3_gv, build_openapi_v3_index};
 use crate::patch::{
     ApplyError, PatchKind, apply_merge_patch, apply_server_side, apply_strategic_merge_patch,
     parse_patch_payload,
@@ -1068,6 +1073,11 @@ async fn dispatch_request(
         .get(hyper::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let accept_header = req
+        .headers()
+        .get(hyper::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
 
     // Health, Metrics & Discovery endpoints
     if method == Method::GET {
@@ -1103,6 +1113,10 @@ async fn dispatch_request(
                 return json_value_response(StatusCode::OK, &v, version, keep_alive);
             }
             "/api" => {
+                if accepts_aggregated_discovery(accept_header.as_deref()) {
+                    let v = build_aggregated_discovery_core();
+                    return json_value_response(StatusCode::OK, &v, version, keep_alive);
+                }
                 let v = json!({
                     "kind": "APIVersions",
                     "versions": ["v1"],
@@ -1116,6 +1130,10 @@ async fn dispatch_request(
                 }
             }
             "/apis" => {
+                if accepts_aggregated_discovery(accept_header.as_deref()) {
+                    let v = build_aggregated_discovery_apis(&state.crds);
+                    return json_value_response(StatusCode::OK, &v, version, keep_alive);
+                }
                 let mut groups = builtin_api_groups();
                 let mut seen: std::collections::BTreeSet<String> = groups
                     .iter()
@@ -1139,7 +1157,22 @@ async fn dispatch_request(
                 let v = build_openapi_v2(&state.crds);
                 return json_value_response(StatusCode::OK, &v, version, keep_alive);
             }
+            "/openapi/v3" => {
+                let v = build_openapi_v3_index(&state.crds);
+                return json_value_response(StatusCode::OK, &v, version, keep_alive);
+            }
             _ => {
+                if let Some(gv_path) = path.strip_prefix("/openapi/v3/") {
+                    if let Some(v) = build_openapi_v3_gv(&state.crds, gv_path) {
+                        return json_value_response(StatusCode::OK, &v, version, keep_alive);
+                    }
+                    let err = k8s_status_error(
+                        404,
+                        "NotFound",
+                        &format!("openapi v3 schema not found for {gv_path}"),
+                    );
+                    return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+                }
                 let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
                 if segs.len() == 2 && segs[0] == "apis" {
                     let target_group = segs[1];
@@ -1973,19 +2006,53 @@ async fn dispatch_request(
             let prefix = storage_prefix(&route.group, route.plural, route.namespace);
             let selector = query.get("labelSelector").map(String::as_str).unwrap_or("");
             let field_selector = query.get("fieldSelector").map(String::as_str).unwrap_or("");
+            let limit: Option<usize> = match query.get("limit") {
+                Some(raw_limit) if !raw_limit.is_empty() => match raw_limit.parse::<usize>() {
+                    Ok(n) if n > 0 => Some(n),
+                    _ => {
+                        let err =
+                            k8s_status_error(400, "BadRequest", "limit must be a positive integer");
+                        return json_value_response(
+                            StatusCode::BAD_REQUEST,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                },
+                _ => None,
+            };
+            let start_offset: usize = match query.get("continue") {
+                Some(tok) if !tok.is_empty() => match decode_continue_token(tok) {
+                    Ok((_rv, off)) => off,
+                    Err(msg) => {
+                        let err = k8s_status_error(410, "Expired", &msg);
+                        return json_value_response(StatusCode::GONE, &err, version, keep_alive);
+                    }
+                },
+                _ => 0,
+            };
             let entries = store.list_prefix(prefix.as_bytes());
             let rev = store.status().revision;
-            let approx_len = 128 + entries.iter().map(|e| e.value.len() + 1).sum::<usize>();
-            let mut buf = Vec::with_capacity(approx_len);
-            buf.extend_from_slice(br#"{"apiVersion":""#);
-            buf.extend_from_slice(meta.api_version.as_bytes());
-            buf.extend_from_slice(br#"","kind":""#);
-            buf.extend_from_slice(meta.list_kind.as_bytes());
-            buf.extend_from_slice(br#"","metadata":{"resourceVersion":""#);
-            buf.extend_from_slice(rev.to_string().as_bytes());
-            buf.extend_from_slice(br#""},"items":["#);
-            let mut first = true;
-            if selector.is_empty() && field_selector.is_empty() {
+            let wants_table = accepts_table(accept_header.as_deref());
+
+            // Fast path: no pagination, no table rendering, no selectors.
+            if limit.is_none()
+                && start_offset == 0
+                && !wants_table
+                && selector.is_empty()
+                && field_selector.is_empty()
+            {
+                let approx_len = 128 + entries.iter().map(|e| e.value.len() + 1).sum::<usize>();
+                let mut buf = Vec::with_capacity(approx_len);
+                buf.extend_from_slice(br#"{"apiVersion":""#);
+                buf.extend_from_slice(meta.api_version.as_bytes());
+                buf.extend_from_slice(br#"","kind":""#);
+                buf.extend_from_slice(meta.list_kind.as_bytes());
+                buf.extend_from_slice(br#"","metadata":{"resourceVersion":""#);
+                buf.extend_from_slice(rev.to_string().as_bytes());
+                buf.extend_from_slice(br#""},"items":["#);
+                let mut first = true;
                 for e in &entries {
                     let raw = trim_ascii_bytes(&e.value);
                     if is_json_object(raw) {
@@ -1996,23 +2063,70 @@ async fn dispatch_request(
                         buf.extend_from_slice(raw);
                     }
                 }
-            } else {
-                for e in &entries {
-                    let raw = trim_ascii_bytes(&e.value);
-                    if let Ok(obj) = serde_json::from_slice::<Value>(raw)
-                        && matches_label_selector(&obj, selector)
-                        && matches_field_selector(&obj, field_selector)
-                    {
-                        if !first {
-                            buf.push(b',');
-                        }
-                        first = false;
-                        buf.extend_from_slice(raw);
-                    }
+                buf.extend_from_slice(b"]}");
+                return json_bytes_response(StatusCode::OK, Bytes::from(buf), version, keep_alive);
+            }
+
+            let mut matched: Vec<Value> = Vec::with_capacity(entries.len());
+            for e in &entries {
+                let raw = trim_ascii_bytes(&e.value);
+                if let Ok(obj) = serde_json::from_slice::<Value>(raw)
+                    && obj.is_object()
+                    && (selector.is_empty() || matches_label_selector(&obj, selector))
+                    && (field_selector.is_empty() || matches_field_selector(&obj, field_selector))
+                {
+                    matched.push(obj);
                 }
             }
-            buf.extend_from_slice(b"]}");
-            json_bytes_response(StatusCode::OK, Bytes::from(buf), version, keep_alive)
+
+            if start_offset > matched.len() {
+                let err = k8s_status_error(
+                    410,
+                    "Expired",
+                    "the continue parameter passed is beyond the end of the collection",
+                );
+                return json_value_response(StatusCode::GONE, &err, version, keep_alive);
+            }
+
+            let total = matched.len();
+            let end_offset = match limit {
+                Some(n) => (start_offset + n).min(total),
+                None => total,
+            };
+            let page = &matched[start_offset..end_offset];
+            let (next_continue, remaining_count) = if end_offset < total {
+                (
+                    Some(encode_continue_token(rev, end_offset)),
+                    Some(total - end_offset),
+                )
+            } else {
+                (None, None)
+            };
+
+            if wants_table {
+                let table =
+                    build_table_response(page, rev, next_continue.as_deref(), remaining_count);
+                return json_value_response(StatusCode::OK, &table, version, keep_alive);
+            }
+
+            let mut list_meta = Map::new();
+            list_meta.insert(
+                "resourceVersion".to_string(),
+                Value::String(rev.to_string()),
+            );
+            if let Some(tok) = next_continue {
+                list_meta.insert("continue".to_string(), Value::String(tok));
+            }
+            if let Some(rem) = remaining_count {
+                list_meta.insert("remainingItemCount".to_string(), json!(rem));
+            }
+            let list_resp = json!({
+                "apiVersion": meta.api_version,
+                "kind": meta.list_kind,
+                "metadata": Value::Object(list_meta),
+                "items": page,
+            });
+            json_value_response(StatusCode::OK, &list_resp, version, keep_alive)
         }
         ("GET", Some(name)) => {
             let ns = if meta.namespaced {
@@ -2024,6 +2138,12 @@ async fn dispatch_request(
             match store.get(key.as_bytes()) {
                 Some(e) => {
                     let raw = trim_ascii_bytes(&e.value);
+                    if accepts_table(accept_header.as_deref()) {
+                        let obj: Value = serde_json::from_slice(raw).unwrap_or_else(|_| json!({}));
+                        let table =
+                            build_table_response(&[obj], store.status().revision, None, None);
+                        return json_value_response(StatusCode::OK, &table, version, keep_alive);
+                    }
                     if is_json_object(raw) {
                         json_bytes_response(
                             StatusCode::OK,
@@ -2098,6 +2218,13 @@ async fn dispatch_request(
                     }
                 };
             }
+            let dry_run = match parse_dry_run(&query) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let err = k8s_status_error(400, "BadRequest", &msg);
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            };
             let mut obj: Value = match serde_json::from_slice(&body_bytes) {
                 Ok(v) => v,
                 Err(e) => {
@@ -2105,6 +2232,10 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
                 }
             };
+            if let Err(msg) = validate_strict_fields(&query, &obj, &meta) {
+                let err = k8s_status_error(400, "BadRequest", &msg);
+                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            }
             let name = obj
                 .get("metadata")
                 .and_then(|m| m.get("name"))
@@ -2166,6 +2297,19 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
                 }
             };
+            if route.group == "v1" && route.plural == "namespaces" {
+                let has_phase = obj
+                    .get("status")
+                    .and_then(|s| s.get("phase"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| !p.is_empty());
+                if !has_phase {
+                    set_namespace_phase(&mut obj, "Active");
+                }
+            }
+            if dry_run {
+                return json_value_response(StatusCode::CREATED, &obj, version, keep_alive);
+            }
             if (route.group == ADMISSION_GROUP_VERSION
                 || route.group == ADMISSION_BETA_GROUP_VERSION)
                 && let Err(msg) = state.admission.upsert_from_object(route.plural, &obj)
@@ -2184,16 +2328,6 @@ async fn dispatch_request(
             if route.group == "v1" && route.plural == "services" {
                 state.net_allocator.allocate_for_service(&mut obj);
             }
-            if route.group == "v1" && route.plural == "namespaces" {
-                let has_phase = obj
-                    .get("status")
-                    .and_then(|s| s.get("phase"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|p| !p.is_empty());
-                if !has_phase {
-                    set_namespace_phase(&mut obj, "Active");
-                }
-            }
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
@@ -2202,6 +2336,13 @@ async fn dispatch_request(
             json_value_response(StatusCode::CREATED, &obj, version, keep_alive)
         }
         ("PUT", Some(name)) => {
+            let dry_run = match parse_dry_run(&query) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let err = k8s_status_error(400, "BadRequest", &msg);
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            };
             let mut obj: Value = match serde_json::from_slice(&body_bytes) {
                 Ok(v) => v,
                 Err(e) => {
@@ -2209,6 +2350,10 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
                 }
             };
+            if let Err(msg) = validate_strict_fields(&query, &obj, &meta) {
+                let err = k8s_status_error(400, "BadRequest", &msg);
+                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            }
             if let Some(body_name) = obj
                 .get("metadata")
                 .and_then(|m| m.get("name"))
@@ -2312,6 +2457,10 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
                 }
             };
+            if dry_run {
+                bump_generation(&mut obj);
+                return json_value_response(StatusCode::OK, &obj, version, keep_alive);
+            }
             if (route.group == ADMISSION_GROUP_VERSION
                 || route.group == ADMISSION_BETA_GROUP_VERSION)
                 && let Err(msg) = state.admission.upsert_from_object(route.plural, &obj)
@@ -2352,6 +2501,13 @@ async fn dispatch_request(
             json_value_response(StatusCode::OK, &obj, version, keep_alive)
         }
         ("PATCH", Some(name)) => {
+            let dry_run = match parse_dry_run(&query) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let err = k8s_status_error(400, "BadRequest", &msg);
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            };
             let patch_kind = match PatchKind::from_content_type(content_type.as_deref()) {
                 Ok(k) => k,
                 Err(msg) => {
@@ -2471,6 +2627,21 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
                 }
             };
+            if let Err(msg) = validate_strict_fields(&query, &obj, &meta) {
+                let err = k8s_status_error(400, "BadRequest", &msg);
+                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            }
+            if dry_run {
+                if !created {
+                    bump_generation(&mut obj);
+                }
+                let status_code = if created {
+                    StatusCode::CREATED
+                } else {
+                    StatusCode::OK
+                };
+                return json_value_response(status_code, &obj, version, keep_alive);
+            }
             if (route.group == ADMISSION_GROUP_VERSION
                 || route.group == ADMISSION_BETA_GROUP_VERSION)
                 && let Err(msg) = state.admission.upsert_from_object(route.plural, &obj)
@@ -2521,6 +2692,13 @@ async fn dispatch_request(
             json_value_response(status_code, &obj, version, keep_alive)
         }
         ("DELETE", Some(name)) => {
+            let dry_run = match parse_dry_run(&query) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let err = k8s_status_error(400, "BadRequest", &msg);
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            };
             let policy = match PropagationPolicy::parse(&query, &body_bytes) {
                 Ok(p) => p,
                 Err(msg) => {
@@ -2553,6 +2731,20 @@ async fn dispatch_request(
             let mut obj = serde_json::from_slice::<Value>(&existing_entry.value)
                 .unwrap_or_else(|_| json!({}));
             let ts = rfc3339_now();
+            if dry_run {
+                if has_finalizers(&obj) {
+                    set_deletion_timestamp(&mut obj, &ts);
+                    return json_value_response(StatusCode::OK, &obj, version, keep_alive);
+                }
+                let status = json!({
+                    "kind": "Status",
+                    "apiVersion": "v1",
+                    "metadata": {},
+                    "status": "Success",
+                    "details": { "name": name, "kind": route.plural }
+                });
+                return json_value_response(StatusCode::OK, &status, version, keep_alive);
+            }
 
             // Namespace deletion lifecycle
             if route.group == "v1" && route.plural == "namespaces" {
