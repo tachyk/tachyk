@@ -276,6 +276,52 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         namespaced: false,
         has_status: true,
     },
+    // networking.k8s.io/v1
+    BuiltinResource {
+        group: "networking.k8s.io",
+        version: "v1",
+        api_version: "networking.k8s.io/v1",
+        plural: "networkpolicies",
+        singular: "networkpolicy",
+        kind: "NetworkPolicy",
+        list_kind: "NetworkPolicyList",
+        namespaced: true,
+        has_status: false,
+    },
+    // gateway.networking.k8s.io/v1
+    BuiltinResource {
+        group: "gateway.networking.k8s.io",
+        version: "v1",
+        api_version: "gateway.networking.k8s.io/v1",
+        plural: "gatewayclasses",
+        singular: "gatewayclass",
+        kind: "GatewayClass",
+        list_kind: "GatewayClassList",
+        namespaced: false,
+        has_status: true,
+    },
+    BuiltinResource {
+        group: "gateway.networking.k8s.io",
+        version: "v1",
+        api_version: "gateway.networking.k8s.io/v1",
+        plural: "gateways",
+        singular: "gateway",
+        kind: "Gateway",
+        list_kind: "GatewayList",
+        namespaced: true,
+        has_status: true,
+    },
+    BuiltinResource {
+        group: "gateway.networking.k8s.io",
+        version: "v1",
+        api_version: "gateway.networking.k8s.io/v1",
+        plural: "httproutes",
+        singular: "httproute",
+        kind: "HTTPRoute",
+        list_kind: "HTTPRouteList",
+        namespaced: true,
+        has_status: true,
+    },
 ];
 
 pub(crate) fn lookup_builtin_resource(group_version: &str, plural: &str) -> Option<ResourceMeta> {
