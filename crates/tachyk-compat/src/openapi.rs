@@ -10,6 +10,7 @@ struct OpenApiResource {
     list_kind: String,
     namespaced: bool,
     has_status: bool,
+    has_scale: bool,
     def_name: String,
     list_def_name: String,
     extra_properties: Map<String, Value>,
@@ -85,6 +86,13 @@ fn builtin_extra_properties(res: &BuiltinResource) -> Map<String, Value> {
                 json!({ "type": "integer", "format": "int32" }),
             );
         }
+        "ControllerRevision" => {
+            props.insert("data".to_string(), json!({ "type": "object" }));
+            props.insert(
+                "revision".to_string(),
+                json!({ "type": "integer", "format": "int64" }),
+            );
+        }
         "ServiceAccount" => {
             props.insert(
                 "secrets".to_string(),
@@ -119,6 +127,7 @@ fn from_builtin(res: &BuiltinResource) -> OpenApiResource {
         list_kind: res.list_kind.to_string(),
         namespaced: res.namespaced,
         has_status: res.has_status,
+        has_scale: res.has_scale,
         def_name: format!("{prefix}.{}", res.kind),
         list_def_name: format!("{prefix}.{}", res.list_kind),
         extra_properties: builtin_extra_properties(res),
@@ -152,6 +161,7 @@ fn from_crd(entry: &CrdEntry) -> OpenApiResource {
         list_kind: entry.list_kind.clone(),
         namespaced: entry.namespaced,
         has_status: entry.has_status,
+        has_scale: false,
         def_name: format!("{prefix}.{}", entry.kind),
         list_def_name: format!("{prefix}.{}", entry.list_kind),
         extra_properties,
@@ -367,6 +377,66 @@ fn add_resource_paths(paths: &mut Map<String, Value>, res: &OpenApiResource) {
         }),
     );
 
+    if res.has_scale {
+        let scale_ref = "#/definitions/io.k8s.api.autoscaling.v1.Scale";
+        let scale_gvk = json!({
+            "group": "autoscaling",
+            "version": "v1",
+            "kind": "Scale"
+        });
+        let mut scale_put_params = item_params.clone();
+        scale_put_params.push(json!({
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": { "$ref": scale_ref }
+        }));
+        let scale_path = format!("{item_path}/scale");
+        paths.insert(
+            scale_path,
+            json!({
+                "get": {
+                    "description": format!("read scale of the specified {}", res.kind),
+                    "produces": ["application/json"],
+                    "parameters": item_params,
+                    "responses": {
+                        "200": { "description": "OK", "schema": { "$ref": scale_ref } }
+                    },
+                    "x-kubernetes-action": "get",
+                    "x-kubernetes-group-version-kind": scale_gvk
+                },
+                "put": {
+                    "description": format!("replace scale of the specified {}", res.kind),
+                    "consumes": ["application/json"],
+                    "produces": ["application/json"],
+                    "parameters": scale_put_params,
+                    "responses": {
+                        "200": { "description": "OK", "schema": { "$ref": scale_ref } }
+                    },
+                    "x-kubernetes-action": "put",
+                    "x-kubernetes-group-version-kind": scale_gvk
+                },
+                "patch": {
+                    "description": format!("partially update scale of the specified {}", res.kind),
+                    "consumes": [
+                        "application/merge-patch+json",
+                        "application/strategic-merge-patch+json",
+                        "application/json-patch+json",
+                        "application/apply-patch+yaml",
+                        "application/apply-patch+json"
+                    ],
+                    "produces": ["application/json"],
+                    "parameters": patch_params,
+                    "responses": {
+                        "200": { "description": "OK", "schema": { "$ref": scale_ref } }
+                    },
+                    "x-kubernetes-action": "patch",
+                    "x-kubernetes-group-version-kind": scale_gvk
+                }
+            }),
+        );
+    }
+
     if res.has_status {
         let status_path = format!("{item_path}/status");
         paths.insert(
@@ -465,6 +535,36 @@ pub(crate) fn build_openapi_v2(crds: &CrdRegistry) -> Value {
                 "group": "",
                 "version": "v1",
                 "kind": "Status"
+            }]
+        }),
+    );
+    defs.insert(
+        "io.k8s.api.autoscaling.v1.Scale".to_string(),
+        json!({
+            "description": "Scale represents a scaling request for a resource.",
+            "type": "object",
+            "properties": {
+                "apiVersion": { "type": "string" },
+                "kind": { "type": "string" },
+                "metadata": { "$ref": "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta" },
+                "spec": {
+                    "type": "object",
+                    "properties": {
+                        "replicas": { "type": "integer", "format": "int32" }
+                    }
+                },
+                "status": {
+                    "type": "object",
+                    "properties": {
+                        "replicas": { "type": "integer", "format": "int32" },
+                        "selector": { "type": "string" }
+                    }
+                }
+            },
+            "x-kubernetes-group-version-kind": [{
+                "group": "autoscaling",
+                "version": "v1",
+                "kind": "Scale"
             }]
         }),
     );

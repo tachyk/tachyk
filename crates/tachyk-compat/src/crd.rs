@@ -36,6 +36,8 @@ impl CrdEntry {
             list_kind: Cow::Owned(self.list_kind.clone()),
             namespaced: self.namespaced,
             has_status: self.has_status,
+            has_scale: false,
+            short_names: &[],
         }
     }
 }
