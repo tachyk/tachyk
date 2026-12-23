@@ -1,4 +1,4 @@
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::io;
 use tachyk_store::{Entry, StoreStatus, WatchEvent, WatchEventKind};
 use tachyk_wal::{RecoveryStats, SnapshotStats};
@@ -52,6 +52,14 @@ impl Opcode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameHeader {
+    pub opcode: Opcode,
+    pub flags: u8,
+    pub request_id: u64,
+    pub payload_len: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub opcode: Opcode,
@@ -72,6 +80,63 @@ pub enum ProtocolError {
     FrameTooLarge(usize),
     #[error("malformed payload: {0}")]
     MalformedPayload(&'static str),
+}
+
+/// Inspects `buf` for a complete length-prefixed frame without copying or advancing.
+/// Validates header fields (including `MAX_FRAME_LEN`) as soon as 14 bytes are available.
+#[inline]
+pub fn try_peek_frame(buf: &[u8]) -> Result<Option<FrameHeader>, ProtocolError> {
+    if buf.len() < FRAME_HEADER_LEN {
+        return Ok(None);
+    }
+    let payload_len = u32::from_le_bytes(buf[0..4].try_into().expect("4")) as usize;
+    if payload_len > MAX_FRAME_LEN {
+        return Err(ProtocolError::FrameTooLarge(payload_len));
+    }
+    let opcode = Opcode::from_u8(buf[4])?;
+    let flags = buf[5];
+    let request_id = u64::from_le_bytes(buf[6..14].try_into().expect("8"));
+
+    if buf.len() < FRAME_HEADER_LEN + payload_len {
+        return Ok(None);
+    }
+    Ok(Some(FrameHeader {
+        opcode,
+        flags,
+        request_id,
+        payload_len,
+    }))
+}
+
+/// Reads a single frame using a persistent read buffer, avoiding per-frame allocations
+/// and cutting read syscalls when header and payload arrive together.
+pub async fn read_frame_buffered<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    read_buf: &mut BytesMut,
+) -> Result<Frame, ProtocolError> {
+    loop {
+        if let Some(hdr) = try_peek_frame(read_buf)? {
+            read_buf.advance(FRAME_HEADER_LEN);
+            let payload = if hdr.payload_len == 0 {
+                Bytes::new()
+            } else {
+                read_buf.split_to(hdr.payload_len).freeze()
+            };
+            return Ok(Frame {
+                opcode: hdr.opcode,
+                flags: hdr.flags,
+                request_id: hdr.request_id,
+                payload,
+            });
+        }
+        if read_buf.capacity() - read_buf.len() < 4096 {
+            read_buf.reserve(8192);
+        }
+        let n = reader.read_buf(read_buf).await?;
+        if n == 0 {
+            return Err(ProtocolError::Closed);
+        }
+    }
 }
 
 /// Reads a single length-prefixed frame from `reader`, enforcing `MAX_FRAME_LEN` before allocating.
@@ -107,6 +172,57 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Frame, P
     })
 }
 
+/// Appends a frame directly into `out` by reserving the 14-byte header, encoding the body
+/// in-place via `write_body`, and backpatching the payload length.
+#[inline]
+pub fn encode_frame_into<F>(
+    out: &mut BytesMut,
+    opcode: Opcode,
+    flags: u8,
+    request_id: u64,
+    write_body: F,
+) -> Result<(), ProtocolError>
+where
+    F: FnOnce(&mut BytesMut),
+{
+    let start = out.len();
+    out.reserve(FRAME_HEADER_LEN);
+    out.put_u32_le(0);
+    out.put_u8(opcode as u8);
+    out.put_u8(flags);
+    out.put_u64_le(request_id);
+    let body_start = out.len();
+    write_body(out);
+    let payload_len = out.len() - body_start;
+    if payload_len > MAX_FRAME_LEN {
+        out.truncate(start);
+        return Err(ProtocolError::FrameTooLarge(payload_len));
+    }
+    out[start..start + 4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    Ok(())
+}
+
+/// Appends a frame with a pre-existing byte slice payload into `out`.
+#[inline]
+pub fn encode_frame_bytes(
+    out: &mut BytesMut,
+    opcode: Opcode,
+    flags: u8,
+    request_id: u64,
+    payload: &[u8],
+) -> Result<(), ProtocolError> {
+    if payload.len() > MAX_FRAME_LEN {
+        return Err(ProtocolError::FrameTooLarge(payload.len()));
+    }
+    out.reserve(FRAME_HEADER_LEN + payload.len());
+    out.put_u32_le(payload.len() as u32);
+    out.put_u8(opcode as u8);
+    out.put_u8(flags);
+    out.put_u64_le(request_id);
+    out.put_slice(payload);
+    Ok(())
+}
+
 /// Encodes and writes a frame in a single write buffer to minimize syscalls.
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
@@ -116,16 +232,8 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     payload: &[u8],
     scratch: &mut BytesMut,
 ) -> Result<(), ProtocolError> {
-    if payload.len() > MAX_FRAME_LEN {
-        return Err(ProtocolError::FrameTooLarge(payload.len()));
-    }
     scratch.clear();
-    scratch.reserve(FRAME_HEADER_LEN + payload.len());
-    scratch.put_u32_le(payload.len() as u32);
-    scratch.put_u8(opcode as u8);
-    scratch.put_u8(flags);
-    scratch.put_u64_le(request_id);
-    scratch.put_slice(payload);
+    encode_frame_bytes(scratch, opcode, flags, request_id, payload)?;
     writer.write_all(scratch).await?;
     Ok(())
 }
@@ -170,11 +278,25 @@ pub fn decode_get_at_rev_payload(payload: &Bytes) -> Result<(u64, Bytes), Protoc
     Ok((rev, payload.slice(8..)))
 }
 
-pub fn encode_write_resp(revision: u64, durable_revision: u64, out: &mut BytesMut) {
-    out.clear();
+#[inline]
+pub fn decode_get_at_rev_slice(payload: &[u8]) -> Result<(u64, &[u8]), ProtocolError> {
+    if payload.len() < 8 {
+        return Err(ProtocolError::MalformedPayload("get_at_rev too short"));
+    }
+    let rev = u64::from_le_bytes(payload[0..8].try_into().expect("8"));
+    Ok((rev, &payload[8..]))
+}
+
+#[inline]
+pub fn encode_write_resp_into(revision: u64, durable_revision: u64, out: &mut BytesMut) {
     out.reserve(16);
     out.put_u64_le(revision);
     out.put_u64_le(durable_revision);
+}
+
+pub fn encode_write_resp(revision: u64, durable_revision: u64, out: &mut BytesMut) {
+    out.clear();
+    encode_write_resp_into(revision, durable_revision, out);
 }
 
 pub fn decode_write_resp(payload: &[u8]) -> Result<(u64, u64), ProtocolError> {
@@ -186,6 +308,7 @@ pub fn decode_write_resp(payload: &[u8]) -> Result<(u64, u64), ProtocolError> {
     Ok((rev, dur))
 }
 
+#[inline]
 pub fn encode_entry_into(entry: &Entry, out: &mut BytesMut) {
     out.reserve(32 + entry.key.len() + entry.value.len());
     out.put_u64_le(entry.create_revision);
@@ -226,13 +349,17 @@ pub fn decode_entry_at(payload: &Bytes, pos: &mut usize) -> Result<Entry, Protoc
     })
 }
 
-pub fn encode_list_resp(entries: &[Entry], out: &mut BytesMut) {
-    out.clear();
+pub fn encode_list_resp_into(entries: &[Entry], out: &mut BytesMut) {
     out.reserve(4 + entries.len() * 48);
     out.put_u32_le(entries.len() as u32);
     for e in entries {
         encode_entry_into(e, out);
     }
+}
+
+pub fn encode_list_resp(entries: &[Entry], out: &mut BytesMut) {
+    out.clear();
+    encode_list_resp_into(entries, out);
 }
 
 pub fn decode_list_resp(payload: &Bytes) -> Result<Vec<Entry>, ProtocolError> {
@@ -253,8 +380,7 @@ pub fn decode_list_resp(payload: &Bytes) -> Result<Vec<Entry>, ProtocolError> {
     Ok(entries)
 }
 
-pub fn encode_watch_event(ev: &WatchEvent, out: &mut BytesMut) {
-    out.clear();
+pub fn encode_watch_event_into(ev: &WatchEvent, out: &mut BytesMut) {
     let kind_byte = match ev.kind {
         WatchEventKind::Put => 1u8,
         WatchEventKind::Delete => 2u8,
@@ -267,6 +393,11 @@ pub fn encode_watch_event(ev: &WatchEvent, out: &mut BytesMut) {
     out.put_u32_le(val_slice.len() as u32);
     out.put_slice(&ev.key);
     out.put_slice(val_slice);
+}
+
+pub fn encode_watch_event(ev: &WatchEvent, out: &mut BytesMut) {
+    out.clear();
+    encode_watch_event_into(ev, out);
 }
 
 pub fn decode_watch_event(payload: &Bytes) -> Result<WatchEvent, ProtocolError> {
@@ -297,8 +428,7 @@ pub fn decode_watch_event(payload: &Bytes) -> Result<WatchEvent, ProtocolError> 
     })
 }
 
-pub fn encode_status(st: &StoreStatus, out: &mut BytesMut) {
-    out.clear();
+pub fn encode_status_into(st: &StoreStatus, out: &mut BytesMut) {
     out.reserve(88);
     out.put_u64_le(st.revision);
     out.put_u64_le(st.durable_revision);
@@ -311,6 +441,11 @@ pub fn encode_status(st: &StoreStatus, out: &mut BytesMut) {
     out.put_u64_le(st.recovery.replayed_wal_entries as u64);
     out.put_u64_le(st.recovery.truncated_tail_bytes);
     out.put_u64_le(st.recovery.recovered_max_rev);
+}
+
+pub fn encode_status(st: &StoreStatus, out: &mut BytesMut) {
+    out.clear();
+    encode_status_into(st, out);
 }
 
 pub fn decode_status(payload: &[u8]) -> Result<StoreStatus, ProtocolError> {
@@ -337,13 +472,17 @@ pub fn decode_status(payload: &[u8]) -> Result<StoreStatus, ProtocolError> {
     })
 }
 
-pub fn encode_snapshot_stats(st: &SnapshotStats, out: &mut BytesMut) {
-    out.clear();
+pub fn encode_snapshot_stats_into(st: &SnapshotStats, out: &mut BytesMut) {
     out.reserve(32);
     out.put_u64_le(st.snapshot_rev);
     out.put_u64_le(st.entry_count as u64);
     out.put_u64_le(st.snapshot_bytes);
     out.put_u64_le(st.wal_bytes_after);
+}
+
+pub fn encode_snapshot_stats(st: &SnapshotStats, out: &mut BytesMut) {
+    out.clear();
+    encode_snapshot_stats_into(st, out);
 }
 
 pub fn decode_snapshot_stats(payload: &[u8]) -> Result<SnapshotStats, ProtocolError> {
