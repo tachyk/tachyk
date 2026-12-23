@@ -5,6 +5,6 @@ pub mod rbac;
 pub use audit::AuditLogger;
 pub use certs::{
     SecurityError, build_client_tls_config, build_server_tls_config, extract_cn_from_der,
-    init_cluster_certs, issue_client_cert,
+    init_cluster_certs, install_default_crypto_provider, issue_client_cert,
 };
 pub use rbac::{PolicyRule, RbacEngine, Role, RoleBinding, Verb};
