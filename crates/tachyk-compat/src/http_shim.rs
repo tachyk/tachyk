@@ -1,4 +1,5 @@
 use crate::crd::{CRD_GROUP_VERSION, CRD_PLURAL, CrdRegistry, populate_crd_status};
+use crate::openapi::build_openapi_v2;
 use crate::patch::{
     ApplyError, PatchKind, apply_merge_patch, apply_server_side, apply_strategic_merge_patch,
     parse_patch_payload,
@@ -991,7 +992,7 @@ async fn dispatch_request(
                 return json_value_response(StatusCode::OK, &v, version, keep_alive);
             }
             "/openapi/v2" => {
-                let v = json!({ "swagger": "2.0", "info": { "title": "tachyk", "version": "0.2.1" }, "paths": {} });
+                let v = build_openapi_v2(&state.crds);
                 return json_value_response(StatusCode::OK, &v, version, keep_alive);
             }
             _ => {
