@@ -31,6 +31,10 @@ use crate::patch::{
     ApplyError, PatchKind, apply_merge_patch, apply_server_side, apply_strategic_merge_patch,
     parse_patch_payload,
 };
+use crate::policy_resources::{
+    apply_and_validate_limit_ranges, check_pod_eviction_allowed, check_resource_quota,
+    reconcile_pdbs_in_namespace, reconcile_resource_quotas, resolve_pod_priority,
+};
 use crate::resources::{
     ResourceMeta, builtin_api_groups, builtin_resource_list, lookup_builtin_resource,
 };
@@ -1373,6 +1377,78 @@ async fn dispatch_request(
             )
             .await;
         }
+        if route.group == "v1" && route.plural == "pods" && sub == "eviction" {
+            if method != Method::POST {
+                let err = k8s_status_error(405, "MethodNotAllowed", "method not allowed");
+                return json_value_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    &err,
+                    version,
+                    keep_alive,
+                );
+            }
+            let mut dry_run = match parse_dry_run(&query) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let err = k8s_status_error(400, "BadRequest", &msg);
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            };
+            if !body_bytes.is_empty()
+                && let Ok(ev_body) = serde_json::from_slice::<Value>(&body_bytes)
+                && ev_body
+                    .get("deleteOptions")
+                    .and_then(|d| d.get("dryRun"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("All")))
+            {
+                dry_run = true;
+            }
+            let (Some(ns), Some(name)) = (route.namespace, route.name) else {
+                let err = k8s_status_error(
+                    400,
+                    "BadRequest",
+                    "namespace and pod name are required for /eviction",
+                );
+                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            };
+            let key = storage_key("v1", "pods", Some(ns), name);
+            let Some(existing_entry) = store.get(key.as_bytes()) else {
+                let err = k8s_status_error(404, "NotFound", &format!("pods \"{name}\" not found"));
+                return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+            };
+            let mut pod_obj: Value =
+                serde_json::from_slice(&existing_entry.value).unwrap_or_else(|_| json!({}));
+            if let Err(msg) = check_pod_eviction_allowed(store, ns, &pod_obj) {
+                let err = k8s_status_error(429, "TooManyRequests", &msg);
+                return json_value_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &err,
+                    version,
+                    keep_alive,
+                );
+            }
+            if !dry_run {
+                let ts = rfc3339_now();
+                if has_finalizers(&pod_obj) {
+                    set_deletion_timestamp(&mut pod_obj, &ts);
+                    let encoded = serde_json::to_vec(&pod_obj).unwrap_or_default();
+                    let _ = store.put(key.into_bytes(), encoded);
+                } else {
+                    let _ = store.delete(key.as_bytes());
+                    sync_after_delete(&state, "v1", "pods", Some(ns), name, &pod_obj, &ts);
+                }
+                reconcile_pdbs_in_namespace(store, ns);
+            }
+            let status = json!({
+                "kind": "Status",
+                "apiVersion": "v1",
+                "metadata": {},
+                "status": "Success",
+                "details": { "name": name, "kind": "pods" }
+            });
+            return json_value_response(StatusCode::CREATED, &status, version, keep_alive);
+        }
         if route.group == "v1" && route.plural == "serviceaccounts" && sub == "token" {
             if method != Method::POST {
                 let err = k8s_status_error(405, "MethodNotAllowed", "method not allowed");
@@ -1852,6 +1928,7 @@ async fn dispatch_request(
                 {
                     let ts = rfc3339_now();
                     on_pod_changed(store, &state.config.endpoint_registry, ns_name, &obj, &ts);
+                    reconcile_pdbs_in_namespace(store, ns_name);
                     reconcile_on_pod_event(
                         store,
                         &state.config.endpoint_registry,
@@ -1984,6 +2061,7 @@ async fn dispatch_request(
                 {
                     let ts = rfc3339_now();
                     on_pod_changed(store, &state.config.endpoint_registry, ns_name, &obj, &ts);
+                    reconcile_pdbs_in_namespace(store, ns_name);
                     reconcile_on_pod_event(
                         store,
                         &state.config.endpoint_registry,
@@ -2297,6 +2375,25 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
                 }
             };
+            if route.group == "v1" && route.plural == "pods" {
+                if let Err(msg) = resolve_pod_priority(store, &mut obj) {
+                    let err = k8s_status_error(403, "Forbidden", &msg);
+                    return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+                }
+                if let Some(ns_name) = ns
+                    && let Err(msg) = apply_and_validate_limit_ranges(store, ns_name, &mut obj)
+                {
+                    let err = k8s_status_error(403, "Forbidden", &msg);
+                    return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+                }
+            }
+            if route.group == "v1"
+                && let Some(ns_name) = ns
+                && let Err(msg) = check_resource_quota(store, ns_name, route.plural, &obj)
+            {
+                let err = k8s_status_error(403, "Forbidden", &msg);
+                return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+            }
             if route.group == "v1" && route.plural == "namespaces" {
                 let has_phase = obj
                     .get("status")
@@ -2836,6 +2933,26 @@ fn sync_after_write(
     obj: &Value,
 ) {
     let ts = rfc3339_now();
+    if let Some(ns_name) = ns {
+        if group == "v1"
+            && matches!(
+                plural,
+                "resourcequotas"
+                    | "pods"
+                    | "services"
+                    | "configmaps"
+                    | "secrets"
+                    | "persistentvolumeclaims"
+            )
+        {
+            reconcile_resource_quotas(&state.store, ns_name);
+        }
+        if (group == "policy/v1" && plural == "poddisruptionbudgets")
+            || (group == "v1" && plural == "pods")
+        {
+            reconcile_pdbs_in_namespace(&state.store, ns_name);
+        }
+    }
     if group == "v1" && plural == "nodes" {
         reconcile_on_node_event(&state.store, &state.config.endpoint_registry, &ts);
         return;
@@ -2896,6 +3013,19 @@ fn sync_after_delete(
     obj: &Value,
     ts: &str,
 ) {
+    if let Some(ns_name) = ns {
+        if group == "v1"
+            && matches!(
+                plural,
+                "pods" | "services" | "configmaps" | "secrets" | "persistentvolumeclaims"
+            )
+        {
+            reconcile_resource_quotas(&state.store, ns_name);
+        }
+        if group == "v1" && plural == "pods" {
+            reconcile_pdbs_in_namespace(&state.store, ns_name);
+        }
+    }
     if group == "v1" && plural == "nodes" {
         reconcile_on_node_event(&state.store, &state.config.endpoint_registry, ts);
         return;
