@@ -7,15 +7,15 @@ control plane, scheduler, node agent, service networking and Raft replication.
 State lives in memory and is made durable by an async group-commit WAL on
 `io_uring`. No etcd, no external database.
 
-- Sub-millisecond reads (38 µs p50 over UDS, 8 threads)
-- Group-commit WAL with `io_uring` SQPOLL, `fdatasync` barrier per batch
-- 3-node Raft HA with quorum-lease reads and sub-second leader failover
-- OCI runtime support (`crun`, `runc`), Linux-namespace and sandbox runtimes
-- mTLS (TLS 1.3) + RBAC on every client connection
-- Kubernetes YAML compatible: `Deployment`, `Service`, `ConfigMap`, ...
-- 17.8 MiB idle RSS
+- Sub-millisecond reads (38 µs p50 over UDS, 8 threads) and 17.8 MiB idle RSS
+- Group-commit WAL with `io_uring` (`SQPOLL`, `DEFER_TASKRUN`, `RWF_DONTCACHE`, `RWF_ATOMIC`), `fdatasync` barrier per batch, `MADV_HUGEPAGE` staging buffers, and S3-compatible PITR backups
+- 3-node Raft HA with quorum-lease reads, sub-second leader failover, and dynamic `tachyk join` / `tachyk leave` membership changes
+- Kubernetes 1.38 HTTP/1.1 + HTTP/2 shim: core/`apps/v1`/`batch/v1` resources, dynamic CRDs (`apiextensions.k8s.io/v1`), Server-Side Apply, `/status`, `/openapi/v2`, admission webhooks + in-process Rust CEL, and 58/58 live API conformance checks passing
+- OCI runtime support (`crun`, `runc`) with standard volumes, CSI lifecycle, `initContainers`, probes, `logs`/`exec`/`port-forward`, `NetworkPolicy`, Gateway API, and eBPF `SOCKMAP` dataplane
+- Advanced scheduler constraints: node/pod affinities, `PreferNoSchedule` taints, topology spread, and GPU resource accounting (`nvidia.com/gpu`, `amd.com/gpu`)
+- mTLS (TLS 1.3 via `aws-lc-rs`) + K8s RBAC, Prometheus `/metrics`, Cosign/SLSA signed releases, and a read-only `tachyk OS` UKI + `composefs` appliance (`appliance/`)
 
-> Status: v0.1.0. APIs and on-disk formats may change before 1.0.
+> Status: v0.2.1 (v0.3.0 in development on `main`). APIs and on-disk formats may change before 1.0.
 
 ## CLI walkthrough
 
@@ -180,6 +180,19 @@ cargo build --release
 
 Requires Rust stable (edition 2024) and Linux ≥ 5.10 for `io_uring`;
 older kernels fall back to `pwrite` + `fdatasync`.
+
+## Documentation
+
+- [Kubernetes 1.38 API Conformance](docs/conformance.md) (58/58 live HTTP/1.1 + HTTP/2 API checks, `hydrophone` runner instructions)
+- [Store and WAL](docs/store-and-wal.md)
+- [Raft High Availability](docs/raft-ha.md)
+- [Scheduler](docs/scheduler.md)
+- [Networking](docs/networking.md)
+- [Node Agent and Runtime](docs/node-agent.md)
+- [Security and Kubernetes Compatibility](docs/security-and-compat.md)
+- [Linux Kernel Tuning](docs/kernel-tuning.md)
+- [Binary API Protocol](docs/api-protocol.md)
+- [tachyk OS Read-Only UKI Appliance](appliance/README.md)
 
 ## License
 
