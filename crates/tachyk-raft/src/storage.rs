@@ -1,8 +1,9 @@
 use crate::model::{LogEntry, NodeId, RaftError, decode_entry, encode_entry};
 use bytes::BytesMut;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use tachyk_wal::backend::{DEFAULT_PREALLOC_CHUNK_BYTES, WalIoBackend, prezero_extend};
 
 const HARD_STATE_FILE: &str = "raft_hard_state.bin";
 const META_FILE: &str = "raft_meta.bin";
@@ -24,6 +25,10 @@ pub struct SnapshotMeta {
 pub struct RaftStorage {
     dir: PathBuf,
     log_file: File,
+    io_backend: WalIoBackend,
+    write_offset: u64,
+    allocated_len: u64,
+    prealloc_chunk_bytes: u64,
     pub hard_state: HardState,
     pub snapshot_meta: SnapshotMeta,
     pub entries: Vec<LogEntry>,
@@ -52,12 +57,12 @@ impl RaftStorage {
             let len = u32::from_le_bytes(raw[pos..pos + 4].try_into().expect("4")) as usize;
             let expected_crc = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().expect("4"));
             if len == 0 || pos + 8 + len > raw.len() {
-                // Torn tail on crash -> truncate cleanly
+                // Clean pre-zeroed tail or torn tail on crash.
                 break;
             }
             let payload = &raw[pos + 8..pos + 8 + len];
             if crc32fast::hash(payload) != expected_crc {
-                // Torn/corrupted tail -> truncate cleanly
+                // Torn/corrupted tail -> truncate cleanly.
                 break;
             }
             let mut p = 0usize;
@@ -71,15 +76,28 @@ impl RaftStorage {
             }
         }
 
+        let write_offset = pos as u64;
+        let prealloc_chunk_bytes = DEFAULT_PREALLOC_CHUNK_BYTES;
         if pos < raw.len() {
-            log_file.set_len(pos as u64)?;
+            log_file.set_len(write_offset)?;
             log_file.sync_data()?;
         }
-        log_file.seek(SeekFrom::End(0))?;
+        let mut allocated_len = write_offset;
+        if prealloc_chunk_bytes > 0
+            && prezero_extend(&log_file, allocated_len, prealloc_chunk_bytes).is_ok()
+        {
+            allocated_len += prealloc_chunk_bytes;
+        }
+
+        let io_backend = WalIoBackend::probe(true, false);
 
         Ok(Self {
             dir: dir.to_path_buf(),
             log_file,
+            io_backend,
+            write_offset,
+            allocated_len,
+            prealloc_chunk_bytes,
             hard_state,
             snapshot_meta,
             entries,
@@ -165,10 +183,16 @@ impl RaftStorage {
             frame_buf.extend_from_slice(&payload_buf);
             self.entries.push(e.clone());
         }
-        self.log_file.write_all(&frame_buf)?;
-        if sync {
-            self.log_file.sync_data()?;
+        let needed = self.write_offset + frame_buf.len() as u64;
+        if self.prealloc_chunk_bytes > 0 && needed > self.allocated_len {
+            let extend = self.prealloc_chunk_bytes.max(frame_buf.len() as u64);
+            if prezero_extend(&self.log_file, self.allocated_len, extend).is_ok() {
+                self.allocated_len += extend;
+            }
         }
+        self.io_backend
+            .write_and_sync(&self.log_file, self.write_offset, &frame_buf, sync)?;
+        self.write_offset = needed;
         Ok(())
     }
 
@@ -217,9 +241,20 @@ impl RaftStorage {
             buf.extend_from_slice(&payload_buf);
         }
         self.log_file.set_len(0)?;
-        self.log_file.seek(SeekFrom::Start(0))?;
-        self.log_file.write_all(&buf)?;
-        self.log_file.sync_data()?;
+        self.io_backend
+            .write_and_sync(&self.log_file, 0, &buf, true)?;
+        self.write_offset = buf.len() as u64;
+        self.allocated_len = self.write_offset;
+        if self.prealloc_chunk_bytes > 0
+            && prezero_extend(
+                &self.log_file,
+                self.allocated_len,
+                self.prealloc_chunk_bytes,
+            )
+            .is_ok()
+        {
+            self.allocated_len += self.prealloc_chunk_bytes;
+        }
         Ok(())
     }
 }
