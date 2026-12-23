@@ -295,6 +295,27 @@ enum Commands {
         stream_mib: usize,
     },
     /// Inspect Raft HA cluster status.
+    /// Dynamically join a voting node to an existing Raft cluster.
+    Join {
+        /// Existing Raft cluster peer address (host:port) to send the join RPC to.
+        #[arg(long)]
+        peer: std::net::SocketAddr,
+        /// Unique numeric Raft node ID for the joining node.
+        #[arg(long)]
+        node_id: u64,
+        /// Raft listen address of the joining node (defaults to 127.0.0.1:<7500+node_id>).
+        #[arg(long)]
+        raft_addr: Option<std::net::SocketAddr>,
+    },
+    /// Dynamically remove a voting node from a Raft cluster.
+    Leave {
+        /// Numeric Raft node ID to remove from the cluster.
+        #[arg(long)]
+        node_id: u64,
+        /// Existing Raft cluster peer address (host:port) to send the leave RPC to.
+        #[arg(long, default_value = "127.0.0.1:7501")]
+        peer: std::net::SocketAddr,
+    },
     Cluster {
         #[command(subcommand)]
         cmd: raft_cli::ClusterCmd,
@@ -739,6 +760,60 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 stream_mib,
             )
             .await?;
+        }
+        Commands::Join {
+            peer,
+            node_id,
+            raft_addr,
+        } => {
+            let member_addr = raft_addr.unwrap_or_else(|| {
+                let port = 7500u16.saturating_add(node_id as u16);
+                std::net::SocketAddr::from(([127, 0, 0, 1], port))
+            });
+            let resp = tachyk_raft::rpc::send_one_shot_rpc(
+                peer,
+                &tachyk_raft::rpc::RaftRpc::MembershipChangeReq {
+                    add: true,
+                    node_id,
+                    raft_addr: Some(member_addr),
+                },
+                std::time::Duration::from_secs(5),
+            )
+            .await?;
+            match resp {
+                tachyk_raft::rpc::RaftRpc::MembershipChangeResp { ok: true, .. } => {
+                    println!("joined node_id={node_id} raft_addr={member_addr} via peer={peer}");
+                }
+                tachyk_raft::rpc::RaftRpc::MembershipChangeResp {
+                    ok: false, error, ..
+                } => {
+                    return Err(format!("join failed: {error}").into());
+                }
+                other => return Err(format!("unexpected raft response: {other:?}").into()),
+            }
+        }
+        Commands::Leave { node_id, peer } => {
+            let resp = tachyk_raft::rpc::send_one_shot_rpc(
+                peer,
+                &tachyk_raft::rpc::RaftRpc::MembershipChangeReq {
+                    add: false,
+                    node_id,
+                    raft_addr: None,
+                },
+                std::time::Duration::from_secs(5),
+            )
+            .await?;
+            match resp {
+                tachyk_raft::rpc::RaftRpc::MembershipChangeResp { ok: true, .. } => {
+                    println!("removed node_id={node_id} via peer={peer}");
+                }
+                tachyk_raft::rpc::RaftRpc::MembershipChangeResp {
+                    ok: false, error, ..
+                } => {
+                    return Err(format!("leave failed: {error}").into());
+                }
+                other => return Err(format!("unexpected raft response: {other:?}").into()),
+            }
         }
         Commands::Cluster { cmd } => {
             raft_cli::run_cluster_cmd(cli.addr.as_deref(), cmd).await?;

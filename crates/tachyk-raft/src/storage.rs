@@ -1,4 +1,7 @@
-use crate::model::{LogEntry, NodeId, RaftError, decode_entry, encode_entry};
+use crate::model::{
+    LogEntry, NodeId, PeerConfig, RaftError, decode_entry, encode_entry, take_slice, take_u32,
+    take_u64,
+};
 use bytes::BytesMut;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -8,6 +11,7 @@ use tachyk_wal::backend::{DEFAULT_PREALLOC_CHUNK_BYTES, WalIoBackend, prezero_ex
 const HARD_STATE_FILE: &str = "raft_hard_state.bin";
 const META_FILE: &str = "raft_meta.bin";
 const LOG_FILE: &str = "raft_log.wal";
+const PEERS_FILE: &str = "raft_peers.bin";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HardState {
@@ -32,6 +36,7 @@ pub struct RaftStorage {
     pub hard_state: HardState,
     pub snapshot_meta: SnapshotMeta,
     pub entries: Vec<LogEntry>,
+    pub persisted_peers: Option<Vec<PeerConfig>>,
 }
 
 impl RaftStorage {
@@ -39,6 +44,7 @@ impl RaftStorage {
         fs::create_dir_all(dir)?;
         let hard_state = load_hard_state(&dir.join(HARD_STATE_FILE))?;
         let snapshot_meta = load_snapshot_meta(&dir.join(META_FILE))?;
+        let persisted_peers = load_peers(&dir.join(PEERS_FILE))?;
 
         let log_path = dir.join(LOG_FILE);
         let mut log_file = OpenOptions::new()
@@ -101,6 +107,7 @@ impl RaftStorage {
             hard_state,
             snapshot_meta,
             entries,
+            persisted_peers,
         })
     }
 
@@ -229,6 +236,22 @@ impl RaftStorage {
         self.rewrite_log_file()
     }
 
+    pub fn save_peers(&mut self, peers: &[PeerConfig]) -> Result<(), RaftError> {
+        let mut buf = BytesMut::with_capacity(8 + peers.len() * 32);
+        buf.extend_from_slice(&(peers.len() as u32).to_le_bytes());
+        for p in peers {
+            buf.extend_from_slice(&p.id.to_le_bytes());
+            let s = p.raft_addr.to_string();
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        let crc = crc32fast::hash(&buf);
+        buf.extend_from_slice(&crc.to_le_bytes());
+        atomic_write(&self.dir, PEERS_FILE, &buf)?;
+        self.persisted_peers = Some(peers.to_vec());
+        Ok(())
+    }
+
     fn rewrite_log_file(&mut self) -> Result<(), RaftError> {
         let mut buf = BytesMut::with_capacity(self.entries.len() * 64);
         let mut payload_buf = BytesMut::with_capacity(128);
@@ -310,4 +333,33 @@ fn atomic_write(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), RaftErro
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+fn load_peers(path: &Path) -> Result<Option<Vec<PeerConfig>>, RaftError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let data = fs::read(path)?;
+    if data.len() < 8 {
+        return Ok(None);
+    }
+    let body_len = data.len() - 4;
+    let expected = u32::from_le_bytes(data[body_len..].try_into().expect("4"));
+    if crc32fast::hash(&data[..body_len]) != expected {
+        return Err(RaftError::Malformed("corrupted raft_peers.bin"));
+    }
+    let mut pos = 0usize;
+    let count = take_u32(&data[..body_len], &mut pos)? as usize;
+    let mut peers = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = take_u64(&data[..body_len], &mut pos)?;
+        let len = take_u32(&data[..body_len], &mut pos)? as usize;
+        let s = std::str::from_utf8(take_slice(&data[..body_len], &mut pos, len)?)
+            .map_err(|_| RaftError::Malformed("invalid persisted peer addr"))?;
+        let raft_addr = s
+            .parse()
+            .map_err(|_| RaftError::Malformed("invalid persisted peer socket addr"))?;
+        peers.push(PeerConfig { id, raft_addr });
+    }
+    Ok(Some(peers))
 }

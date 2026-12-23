@@ -64,6 +64,8 @@ struct PendingProposal {
 
 struct RaftInner {
     storage: RaftStorage,
+    peers: Vec<PeerConfig>,
+    pending_conf_change_index: Option<u64>,
     role: Role,
     leader_id: Option<NodeId>,
     commit_index: u64,
@@ -75,6 +77,18 @@ struct RaftInner {
     peer_last_ack: HashMap<NodeId, Instant>,
     /// Tracks (revision, durable_revision) returned by Store::put/delete for each applied Raft index.
     applied_revs: HashMap<u64, (u64, u64)>,
+}
+
+fn quorum_for_peers(peer_count: usize) -> usize {
+    let total = peer_count + 1;
+    (total / 2) + 1
+}
+
+impl RaftInner {
+    fn quorum_size(&self) -> usize {
+        let total = self.peers.len() + 1;
+        (total / 2) + 1
+    }
 }
 
 pub struct RaftNode {
@@ -91,14 +105,20 @@ pub struct RaftNode {
 impl RaftNode {
     pub fn open(cfg: RaftConfig, store: Arc<Store>) -> Result<Arc<Self>, RaftError> {
         let storage = RaftStorage::open(&cfg.data_dir)?;
+        let initial_peers = storage
+            .persisted_peers
+            .clone()
+            .unwrap_or_else(|| cfg.peers.clone());
         let peer_pairs: Vec<(NodeId, SocketAddr)> =
-            cfg.peers.iter().map(|p| (p.id, p.raft_addr)).collect();
+            initial_peers.iter().map(|p| (p.id, p.raft_addr)).collect();
         let transport = Arc::new(PeerTransport::new(&peer_pairs));
         let (proposal_tx, proposal_rx) = mpsc::channel(4096);
 
         let snap_idx = storage.snapshot_meta.last_included_index;
         let inner = RaftInner {
             storage,
+            peers: initial_peers,
+            pending_conf_change_index: None,
             role: Role::Follower,
             leader_id: None,
             commit_index: snap_idx,
@@ -126,6 +146,59 @@ impl RaftNode {
         self.cfg.node_id
     }
 
+    /// Returns the current active peer list (excluding self).
+    pub fn peers(&self) -> Vec<PeerConfig> {
+        self.inner.lock().peers.clone()
+    }
+
+    /// Dynamically adds a voting peer via single-server Raft membership change.
+    /// Rejects concurrent uncommitted membership changes to preserve Raft quorum safety.
+    pub async fn add_voter(
+        &self,
+        id: NodeId,
+        raft_addr: SocketAddr,
+    ) -> Result<(u64, u64), RaftError> {
+        if id == self.cfg.node_id {
+            return Err(RaftError::InvalidMembership(
+                "cannot add self as peer".to_string(),
+            ));
+        }
+        {
+            let g = self.inner.lock();
+            if g.pending_conf_change_index
+                .is_some_and(|idx| idx > g.commit_index)
+            {
+                return Err(RaftError::ConfChangeInProgress);
+            }
+            if g.peers
+                .iter()
+                .any(|p| p.id == id && p.raft_addr == raft_addr)
+            {
+                return Ok((g.applied_index, g.commit_index));
+            }
+        }
+        self.propose(RaftCommand::AddVoter { id, raft_addr }, true)
+            .await
+    }
+
+    /// Dynamically removes a voting peer via single-server Raft membership change.
+    pub async fn remove_voter(&self, id: NodeId) -> Result<(u64, u64), RaftError> {
+        {
+            let g = self.inner.lock();
+            if g.pending_conf_change_index
+                .is_some_and(|idx| idx > g.commit_index)
+            {
+                return Err(RaftError::ConfChangeInProgress);
+            }
+            if id != self.cfg.node_id && !g.peers.iter().any(|p| p.id == id) {
+                return Err(RaftError::InvalidMembership(format!(
+                    "peer node_id={id} not in cluster"
+                )));
+            }
+        }
+        self.propose(RaftCommand::RemoveVoter { id }, true).await
+    }
+
     pub fn set_isolated(&self, isolated: bool) {
         self.isolated.store(isolated, Ordering::SeqCst);
         if isolated {
@@ -142,7 +215,7 @@ impl RaftNode {
         if g.role != Role::Leader {
             return false;
         }
-        if self.cfg.peers.is_empty() {
+        if g.peers.is_empty() {
             return true;
         }
         g.lease_valid_until
@@ -160,7 +233,7 @@ impl RaftNode {
         let (role, leader_id, term, last_idx, commit_idx, lease_ok) = {
             let g = self.inner.lock();
             let ok = g.role == Role::Leader
-                && (self.cfg.peers.is_empty()
+                && (g.peers.is_empty()
                     || g.lease_valid_until
                         .is_some_and(|until| Instant::now() < until));
             (
@@ -192,8 +265,7 @@ impl RaftNode {
         let g = self.inner.lock();
         let now = Instant::now();
         let healthy_window = Duration::from_millis(self.cfg.election_timeout_max_ms * 2);
-        let peer_health = self
-            .cfg
+        let peer_health = g
             .peers
             .iter()
             .map(|p| {
@@ -454,7 +526,9 @@ impl RaftNode {
             return;
         }
         // Single-node fast path
-        if self.cfg.peers.is_empty() {
+        let peers_snapshot = self.inner.lock().peers.clone();
+        let quorum = quorum_for_peers(peers_snapshot.len());
+        if peers_snapshot.is_empty() {
             let mut g = self.inner.lock();
             let next_term = g.storage.hard_state.current_term + 1;
             let _ = g.storage.persist_hard_state(HardState {
@@ -482,8 +556,8 @@ impl RaftNode {
             last_log_term: last_term,
         };
         let mut pre_votes = 1usize; // self
-        let mut futs = Vec::with_capacity(self.cfg.peers.len());
-        for p in &self.cfg.peers {
+        let mut futs = Vec::with_capacity(peers_snapshot.len());
+        for p in &peers_snapshot {
             let tr = Arc::clone(&self.transport);
             let req = pre_req.clone();
             let pid = p.id;
@@ -505,7 +579,7 @@ impl RaftNode {
                 pre_votes += 1;
             }
         }
-        if pre_votes < self.cfg.quorum_size() {
+        if pre_votes < quorum {
             return;
         }
 
@@ -537,8 +611,8 @@ impl RaftNode {
             last_log_term: last_term,
         };
         let mut votes = 1usize;
-        let mut vfuts = Vec::with_capacity(self.cfg.peers.len());
-        for p in &self.cfg.peers {
+        let mut vfuts = Vec::with_capacity(peers_snapshot.len());
+        for p in &peers_snapshot {
             let tr = Arc::clone(&self.transport);
             let req = vote_req.clone();
             let pid = p.id;
@@ -581,16 +655,17 @@ impl RaftNode {
             let mut g = self.inner.lock();
             if g.role == Role::Candidate
                 && g.storage.hard_state.current_term == term
-                && votes >= self.cfg.quorum_size()
+                && votes >= g.quorum_size()
             {
                 g.role = Role::Leader;
                 g.leader_id = Some(self.cfg.node_id);
                 let next = g.storage.last_index() + 1;
                 let now = Instant::now();
-                for p in &self.cfg.peers {
-                    g.next_index.insert(p.id, next);
-                    g.match_index.insert(p.id, 0);
-                    g.peer_last_ack.insert(p.id, now);
+                let current_peers: Vec<NodeId> = g.peers.iter().map(|p| p.id).collect();
+                for pid in current_peers {
+                    g.next_index.insert(pid, next);
+                    g.match_index.insert(pid, 0);
+                    g.peer_last_ack.insert(pid, now);
                 }
                 true
             } else {
@@ -619,8 +694,12 @@ impl RaftNode {
         let start = g.storage.last_index() + 1;
         let mut entries = Vec::with_capacity(batch.len());
         for (i, p) in batch.iter().enumerate() {
+            let idx = start + i as u64;
+            if p.cmd.is_conf_change() {
+                g.pending_conf_change_index = Some(idx);
+            }
             entries.push(LogEntry {
-                index: start + i as u64,
+                index: idx,
                 term,
                 cmd: p.cmd.clone(),
             });
@@ -699,10 +778,9 @@ impl RaftNode {
         // Check quorum lease: step down if we lost majority ACKs for 2 * election_timeout_min
         let step_down_window = Duration::from_millis(self.cfg.election_timeout_min_ms * 2);
         let mut g = self.inner.lock();
-        if g.role == Role::Leader && !self.cfg.peers.is_empty() {
+        if g.role == Role::Leader && !g.peers.is_empty() {
             let now = Instant::now();
-            let alive_peers = self
-                .cfg
+            let alive_peers = g
                 .peers
                 .iter()
                 .filter(|p| {
@@ -711,7 +789,7 @@ impl RaftNode {
                         .is_some_and(|t| now.duration_since(*t) <= step_down_window)
                 })
                 .count();
-            if alive_peers + 1 < self.cfg.quorum_size() {
+            if alive_peers + 1 < g.quorum_size() {
                 g.role = Role::Follower;
                 g.leader_id = None;
                 g.lease_valid_until = None;
@@ -726,7 +804,8 @@ impl RaftNode {
         sync_wal: bool,
     ) -> bool {
         let round_start = Instant::now();
-        if self.cfg.peers.is_empty() {
+        let peers_snapshot = self.inner.lock().peers.clone();
+        if peers_snapshot.is_empty() {
             let mut g = self.inner.lock();
             if g.role == Role::Leader && g.storage.hard_state.current_term == term {
                 g.lease_valid_until = Some(round_start + self.cfg.effective_lease_duration());
@@ -738,11 +817,11 @@ impl RaftNode {
             }
             return false;
         }
-        let quorum = self.cfg.quorum_size();
-        let peer_count = self.cfg.peers.len();
+        let quorum = quorum_for_peers(peers_snapshot.len());
+        let peer_count = peers_snapshot.len();
         let (ack_tx, mut ack_rx) = tokio::sync::mpsc::unbounded_channel::<Option<u64>>();
 
-        for p in &self.cfg.peers {
+        for p in &peers_snapshot {
             let node = Arc::clone(self);
             let pid = p.id;
             let tx = ack_tx.clone();
@@ -787,7 +866,8 @@ impl RaftNode {
 
     async fn replicate_to_quorum_ref(&self, term: u64, target_index: u64, sync_wal: bool) -> bool {
         let round_start = Instant::now();
-        if self.cfg.peers.is_empty() {
+        let peers_snapshot = self.inner.lock().peers.clone();
+        if peers_snapshot.is_empty() {
             let mut g = self.inner.lock();
             if g.role == Role::Leader && g.storage.hard_state.current_term == term {
                 g.lease_valid_until = Some(round_start + self.cfg.effective_lease_duration());
@@ -796,7 +876,7 @@ impl RaftNode {
             return false;
         }
 
-        let quorum = self.cfg.quorum_size();
+        let quorum = quorum_for_peers(peers_snapshot.len());
         let leader_commit = self.inner.lock().commit_index;
         let prev_term = self.inner.lock().storage.term_at(target_index).unwrap_or(0);
         let req = RaftRpc::AppendEntriesReq {
@@ -809,8 +889,8 @@ impl RaftNode {
             entries: Vec::new(),
         };
 
-        let mut futs = Vec::with_capacity(self.cfg.peers.len());
-        for p in &self.cfg.peers {
+        let mut futs = Vec::with_capacity(peers_snapshot.len());
+        for p in &peers_snapshot {
             let transport = Arc::clone(&self.transport);
             let pid = p.id;
             let req_clone = req.clone();
@@ -1175,6 +1255,35 @@ impl RaftNode {
                     error: e.to_string(),
                 },
             },
+            RaftRpc::MembershipChangeReq {
+                add,
+                node_id,
+                raft_addr,
+            } => {
+                let res = if add {
+                    match raft_addr {
+                        Some(addr) => self.add_voter(node_id, addr).await,
+                        None => Err(RaftError::InvalidMembership(
+                            "raft_addr is required for add_voter".to_string(),
+                        )),
+                    }
+                } else {
+                    self.remove_voter(node_id).await
+                };
+                let leader_id = self.inner.lock().leader_id;
+                match res {
+                    Ok(_) => RaftRpc::MembershipChangeResp {
+                        ok: true,
+                        leader_id,
+                        error: String::new(),
+                    },
+                    Err(e) => RaftRpc::MembershipChangeResp {
+                        ok: false,
+                        leader_id,
+                        error: e.to_string(),
+                    },
+                }
+            }
             _ => RaftRpc::PreVoteResp {
                 term: self.inner.lock().storage.hard_state.current_term,
                 vote_granted: false,
@@ -1215,6 +1324,44 @@ impl RaftNode {
                         )
                     })
                 }),
+                RaftCommand::AddVoter { id, raft_addr } => {
+                    if id != self.cfg.node_id {
+                        if let Some(existing) = g.peers.iter_mut().find(|p| p.id == id) {
+                            existing.raft_addr = raft_addr;
+                        } else {
+                            g.peers.push(PeerConfig { id, raft_addr });
+                        }
+                        self.transport.upsert_peer(id, raft_addr);
+                        let next_idx = g.storage.last_index() + 1;
+                        g.next_index.entry(id).or_insert(next_idx);
+                        g.match_index.entry(id).or_insert(0);
+                        g.peer_last_ack.insert(id, Instant::now());
+                        let peers_copy = g.peers.clone();
+                        let _ = g.storage.save_peers(&peers_copy);
+                    }
+                    if g.pending_conf_change_index == Some(next) {
+                        g.pending_conf_change_index = None;
+                    }
+                    Ok((next, next))
+                }
+                RaftCommand::RemoveVoter { id } => {
+                    g.peers.retain(|p| p.id != id);
+                    g.next_index.remove(&id);
+                    g.match_index.remove(&id);
+                    g.peer_last_ack.remove(&id);
+                    self.transport.remove_peer(id);
+                    let peers_copy = g.peers.clone();
+                    let _ = g.storage.save_peers(&peers_copy);
+                    if id == self.cfg.node_id && g.role == Role::Leader {
+                        g.role = Role::Follower;
+                        g.leader_id = None;
+                        g.lease_valid_until = None;
+                    }
+                    if g.pending_conf_change_index == Some(next) {
+                        g.pending_conf_change_index = None;
+                    }
+                    Ok((next, next))
+                }
             };
             if let Ok(pair) = res {
                 g.applied_revs.insert(next, pair);
