@@ -39,6 +39,7 @@ At startup `RuntimeCapabilities::probe()` selects the strongest working backend 
 - **Logs (`PodLogBuffer`, `PodLogRegistry`):** Bounded ring-buffer capture of stdout and stderr (`LogStreamKind`, `LogEntry`) supporting tail, timestamp, and follow queries (`LogQuery`).
 - **Exec (`PodExecSession`, `ExecRequest`):** Runs commands inside a pod context and streams stdout/stderr chunks (`ExecOutputChunk`) plus exit code (`ExecResult`).
 - **Port-forward (`LocalPortForwarder`, `PortForwardTunnel`):** Bidirectional TCP tunneling to pod endpoints with byte/connection counters (`PortForwardStats`).
+- **Kubernetes HTTP shim integration:** `PodLogRegistry` and `PodExecSession` are wired directly into `tachyk-compat` for `/pods/{name}/log`, `/exec`, `/attach`, and `/portforward` (including K8s 1.38 WebSocket `v5.channel.k8s.io`).
 
 ## 6. Graceful Termination, CLI & Tests
 

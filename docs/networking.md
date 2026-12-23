@@ -20,7 +20,8 @@
 ## 3. In-Memory UDP DNS (`dns.rs`)
 
 - Dependency-free, strictly bounds-checked RFC 1035 wire parser and encoder (malformed/truncated packets return `FORMERR` without panicking).
-- Resolves `<service>.<namespace>.svc.tachyk.local`, `<service>.<namespace>`, and `<service>` (implicit `default` namespace).
+- Resolves `<service>.<namespace>.svc.cluster.local`, `<service>.<namespace>.svc.tachyk.local`, `<service>.<namespace>.svc`, `<service>.<namespace>`, and `<service>` (implicit `default` namespace).
+- Directly synchronized with the Kubernetes HTTP shim (`tachyk-compat`) Service `ClusterIP`/`NodePort` allocator and `Endpoints` / `discovery.k8s.io/v1` `EndpointSlice` auto-sync controller.
 - Supports `A` (ClusterIP, or all active pod IPs for headless `0.0.0.0` services) and `SRV` records over multi-listener `SO_REUSEPORT` UDP sockets.
 
 ## 4. L4 Proxy & eBPF `SOCKMAP` / `SK_MSG` Dataplane (`proxy.rs`, `sockmap.rs`, `probe.rs`)

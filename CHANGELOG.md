@@ -6,6 +6,12 @@ All notable changes are documented here. Format follows
 
 ## [Unreleased]
 
+### Added
+- Finalizer retention (`metadata.deletionTimestamp`), `ownerReferences` garbage collection (`Background`, `Foreground`, `Orphan`), and Namespace deletion lifecycle with system-namespace protection in `tachyk-compat`.
+- Pod streaming subresources (`/log`, `/exec`, `/attach`, `/portforward`) with RFC 6455 HTTP/1.1 WebSocket upgrade and Kubernetes 1.38 `v5.channel.k8s.io` / `v4.channel.k8s.io` channel multiplexing, plus Service and Pod `/proxy` forwarding in `tachyk-compat`.
+- `discovery.k8s.io/v1` `EndpointSlice` API discovery and OpenAPI v2 schema, deterministic `Service` `ClusterIP` / `NodePort` allocation, automatic `Endpoints` and `EndpointSlice` reconciliation, and live `*.svc.cluster.local` DNS / proxy synchronization in `tachyk-compat` and `tachyk-net`.
+- Five additional live Kubernetes 1.38 conformance tests (`conformance_09` through `conformance_13`) covering Wave 1 lifecycle, streaming, and service networking features.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added

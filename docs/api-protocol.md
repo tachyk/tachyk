@@ -36,6 +36,7 @@
   - `v1`: `pods`, `services`, `configmaps`, `secrets`, `namespaces`, `nodes`, `endpoints`, `events`, `serviceaccounts`, `persistentvolumes`, `persistentvolumeclaims`.
   - `apps/v1`: `deployments`, `replicasets`, `statefulsets`, `daemonsets`.
   - `batch/v1`: `jobs`, `cronjobs`.
+  - `discovery.k8s.io/v1`: `endpointslices`.
   - `networking.k8s.io/v1`: `networkpolicies`.
   - `gateway.networking.k8s.io/v1`: `gatewayclasses`, `gateways`, `httproutes`.
   - `admissionregistration.k8s.io/v1`: `validatingwebhookconfigurations`, `mutatingwebhookconfigurations`, `validatingadmissionpolicies`.
@@ -50,6 +51,12 @@
 - **Zero-copy Watch fan-out (`WatchHub`):**
   - Pre-serialized `Arc<Bytes>` watch frames shared across concurrent subscribers with distinct `ADDED` / `MODIFIED` / `DELETED` events.
   - `resourceVersion` resume replay without duplicates and `allowWatchBookmarks=true` emitting periodic `BOOKMARK` events.
+- **Finalizers, Garbage Collection & Namespace Lifecycle:**
+  - Full `metadata.finalizers` retention with `metadata.deletionTimestamp`, `ownerReferences` cascading deletion (`Background`, `Foreground`, `Orphan`), protected system namespaces, and `Terminating` namespace resource cleanup.
+- **Streaming & Proxy Subresources:**
+  - `/pods/{name}/log` (`container`, `tailLines`, `sinceSeconds`, `timestamps`, `follow`), `/pods/{name}/exec`, `/pods/{name}/attach`, and `/pods/{name}/portforward` over HTTP/1.1 WebSocket (`v5.channel.k8s.io` / `v4.channel.k8s.io`), plus `/services/{name}/proxy` and `/pods/{name}/proxy`.
+- **Service Networking & EndpointSlice Controller:**
+  - Deterministic `Service` `spec.clusterIP` allocation (`10.96.0.0/12`), headless `clusterIP: None`, `NodePort` allocation (`30000-32767`), and automatic `Endpoints` / `EndpointSlice` synchronization into `tachyk-net` `EndpointRegistry`.
 - **Admission & Policy:**
   - Mutating and validating admission webhooks (`MutatingWebhookConfiguration`, `ValidatingWebhookConfiguration`) with RFC 6902 JSON Patch mutation.
   - In-process Rust CEL evaluator (`ValidatingAdmissionPolicy`) enforcing policy expressions with standard `403 Forbidden` Status responses.

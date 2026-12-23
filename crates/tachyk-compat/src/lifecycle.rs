@@ -279,7 +279,7 @@ fn count_namespace_resources(store: &Store, ns_name: &str) -> usize {
 /// If `ns_name` is in Terminating state with no finalizers and no remaining resources,
 /// finalizes and removes the Namespace object from the store.
 pub(crate) fn try_finalize_terminating_namespace(store: &Store, ns_name: &str) {
-    let ns_key = format!("k8s/v1/namespaces/{ns_name}");
+    let ns_key = format!("k8s/v1/namespaces/_cluster/{ns_name}");
     let Some(entry) = store.get(ns_key.as_bytes()) else {
         return;
     };
