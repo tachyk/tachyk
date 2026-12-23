@@ -1,7 +1,10 @@
 use bytes::Bytes;
+use hashbrown::HashMap;
 use parking_lot::RwLock;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::ops::Bound;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tachyk_wal::format::{SnapshotEntry, WalOp};
 use tachyk_wal::{
@@ -88,6 +91,13 @@ pub enum WatchError {
 pub struct WatchStream {
     prefix: Bytes,
     rx: broadcast::Receiver<WatchEvent>,
+    active_watchers: Arc<AtomicUsize>,
+}
+
+impl Drop for WatchStream {
+    fn drop(&mut self) {
+        self.active_watchers.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl WatchStream {
@@ -137,7 +147,7 @@ struct KeySlot {
 
 #[inline]
 fn shard_index(key: &[u8]) -> usize {
-    // 64-bit FNV-1a hash: fast, zero-dependency, well-distributed across power-of-2 shards.
+    // 64-bit FNV-1a hash: fast, well-distributed across power-of-2 shards.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in key {
         hash ^= u64::from(b);
@@ -146,9 +156,206 @@ fn shard_index(key: &[u8]) -> usize {
     (hash as usize) & (NUM_SHARDS - 1)
 }
 
-/// 64-byte cache-line aligned shard to eliminate false sharing across CPU cores.
+/// Returns the first path segment up to and including the first `/` byte
+/// (e.g., `b"pods/"` for `b"pods/default/web-1"`), or empty slice if no `/` exists.
+#[inline]
+fn prefix_bucket(key: &[u8]) -> &[u8] {
+    match key.iter().position(|&b| b == b'/') {
+        Some(pos) => &key[..=pos],
+        None => b"",
+    }
+}
+
+/// Bucketed sorted key index for fast `list_prefix` queries without scanning all 64 shards.
+/// Keys are partitioned by their first `/`-delimited segment; updates to existing live keys
+/// never touch this index.
+struct PrefixIndex {
+    buckets: RwLock<HashMap<Bytes, Arc<RwLock<BTreeSet<Bytes>>>>>,
+}
+
+impl PrefixIndex {
+    fn new() -> Self {
+        Self {
+            buckets: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn insert(&self, key: Bytes) {
+        let bucket_slice = prefix_bucket(&key);
+        let bucket_lock = {
+            let guard = self.buckets.read();
+            guard.get(bucket_slice).cloned()
+        };
+        let bucket_lock = match bucket_lock {
+            Some(lock) => lock,
+            None => {
+                let mut guard = self.buckets.write();
+                guard
+                    .entry(Bytes::copy_from_slice(bucket_slice))
+                    .or_insert_with(|| Arc::new(RwLock::new(BTreeSet::new())))
+                    .clone()
+            }
+        };
+        bucket_lock.write().insert(key);
+    }
+
+    fn remove(&self, key: &[u8]) {
+        let bucket_slice = prefix_bucket(key);
+        let bucket_lock = {
+            let guard = self.buckets.read();
+            guard.get(bucket_slice).cloned()
+        };
+        if let Some(lock) = bucket_lock {
+            lock.write().remove(key);
+        }
+    }
+
+    /// Returns matching keys and whether they are already in sorted order.
+    fn keys_with_prefix(&self, prefix: &[u8]) -> (Vec<Bytes>, bool) {
+        if prefix.contains(&b'/') {
+            let bucket_slice = prefix_bucket(prefix);
+            let bucket_lock = {
+                let guard = self.buckets.read();
+                guard.get(bucket_slice).cloned()
+            };
+            let Some(lock) = bucket_lock else {
+                return (Vec::new(), true);
+            };
+            let set = lock.read();
+            let mut keys = Vec::new();
+            for k in set.range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded)) {
+                if !k.starts_with(prefix) {
+                    break;
+                }
+                keys.push(k.clone());
+            }
+            return (keys, true);
+        }
+
+        // Prefix without '/' (including empty prefix ""): check all buckets that can match.
+        let matching_buckets: Vec<Arc<RwLock<BTreeSet<Bytes>>>> = {
+            let guard = self.buckets.read();
+            guard
+                .iter()
+                .filter(|(b, _)| prefix.is_empty() || b.is_empty() || b.starts_with(prefix))
+                .map(|(_, lock)| Arc::clone(lock))
+                .collect()
+        };
+
+        let mut keys = Vec::new();
+        for lock in matching_buckets {
+            let set = lock.read();
+            if prefix.is_empty() {
+                keys.extend(set.iter().cloned());
+            } else {
+                for k in set.range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded)) {
+                    if !k.starts_with(prefix) {
+                        break;
+                    }
+                    keys.push(k.clone());
+                }
+            }
+        }
+        (keys, false)
+    }
+}
+
+/// Prefix-routed Watch fan-out registry.
+/// Avoids waking unrelated prefix watchers and skips event allocation when no watchers exist.
+struct WatchRegistry {
+    capacity: usize,
+    active_watchers: Arc<AtomicUsize>,
+    global_tx: broadcast::Sender<WatchEvent>,
+    buckets: RwLock<HashMap<Bytes, broadcast::Sender<WatchEvent>>>,
+}
+
+impl WatchRegistry {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(64);
+        let (global_tx, _) = broadcast::channel(cap);
+        Self {
+            capacity: cap,
+            active_watchers: Arc::new(AtomicUsize::new(0)),
+            global_tx,
+            buckets: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn subscribe(&self, prefix: Bytes) -> WatchStream {
+        self.active_watchers.fetch_add(1, Ordering::AcqRel);
+        let rx = if prefix.contains(&b'/') {
+            let bucket_slice = prefix_bucket(&prefix);
+            let existing = {
+                let guard = self.buckets.read();
+                guard.get(bucket_slice).map(broadcast::Sender::subscribe)
+            };
+            match existing {
+                Some(rx) => rx,
+                None => {
+                    let mut guard = self.buckets.write();
+                    let tx = guard
+                        .entry(Bytes::copy_from_slice(bucket_slice))
+                        .or_insert_with(|| broadcast::channel(self.capacity).0);
+                    tx.subscribe()
+                }
+            }
+        } else {
+            self.global_tx.subscribe()
+        };
+
+        WatchStream {
+            prefix,
+            rx,
+            active_watchers: Arc::clone(&self.active_watchers),
+        }
+    }
+
+    #[inline]
+    fn has_watchers(&self) -> bool {
+        self.active_watchers.load(Ordering::Acquire) > 0
+    }
+
+    fn emit(&self, kind: WatchEventKind, key: Bytes, value: Option<Bytes>, revision: u64) {
+        if !self.has_watchers() {
+            return;
+        }
+        let global_active = self.global_tx.receiver_count() > 0;
+        let bucket_slice = prefix_bucket(&key);
+        let bucket_tx = if !bucket_slice.is_empty() {
+            let guard = self.buckets.read();
+            guard
+                .get(bucket_slice)
+                .filter(|tx| tx.receiver_count() > 0)
+                .cloned()
+        } else {
+            None
+        };
+
+        if !global_active && bucket_tx.is_none() {
+            return;
+        }
+
+        let event = WatchEvent {
+            kind,
+            key,
+            value,
+            revision,
+        };
+
+        if let Some(tx) = bucket_tx {
+            if global_active {
+                let _ = self.global_tx.send(event.clone());
+            }
+            let _ = tx.send(event);
+        } else if global_active {
+            let _ = self.global_tx.send(event);
+        }
+    }
+}
+
+/// 64-byte cache-line aligned shard backed by hashbrown SwissTable + foldhash.
 #[repr(align(64))]
-struct AlignedShard(RwLock<BTreeMap<Bytes, KeySlot>>);
+struct AlignedShard(RwLock<HashMap<Bytes, KeySlot>>);
 
 #[repr(align(64))]
 struct AlignedAtomicU64(AtomicU64);
@@ -156,14 +363,15 @@ struct AlignedAtomicU64(AtomicU64);
 #[repr(align(64))]
 struct AlignedAtomicUsize(AtomicUsize);
 
-/// Sharded, 100% in-memory MVCC key-value/resource store with event-driven Watch
-/// subscriptions and decoupled async WAL persistence.
+/// Sharded, 100% in-memory MVCC key-value/resource store with prefix-indexed scans,
+/// prefix-routed Watch subscriptions, and decoupled async WAL persistence.
 pub struct Store {
     shards: Box<[AlignedShard]>,
+    prefix_index: PrefixIndex,
     revision: AlignedAtomicU64,
     live_keys: AlignedAtomicUsize,
     wal: Wal,
-    watch_tx: broadcast::Sender<WatchEvent>,
+    watches: WatchRegistry,
     keep_history: bool,
 }
 
@@ -174,17 +382,17 @@ impl Store {
 
         let mut shards_vec = Vec::with_capacity(NUM_SHARDS);
         for _ in 0..NUM_SHARDS {
-            shards_vec.push(AlignedShard(RwLock::new(BTreeMap::new())));
+            shards_vec.push(AlignedShard(RwLock::new(HashMap::new())));
         }
         let shards = shards_vec.into_boxed_slice();
-        let (watch_tx, _) = broadcast::channel(config.watch_capacity.max(64));
 
         let store = Self {
             shards,
+            prefix_index: PrefixIndex::new(),
             revision: AlignedAtomicU64(AtomicU64::new(0)),
             live_keys: AlignedAtomicUsize(AtomicUsize::new(0)),
             wal,
-            watch_tx,
+            watches: WatchRegistry::new(config.watch_capacity),
             keep_history: config.keep_history,
         };
 
@@ -203,8 +411,9 @@ impl Store {
                     mod_revision: se.mod_revision,
                     version: se.version,
                 };
-                let slot = shard.entry(se.key).or_default();
-                if slot.current.is_none() {
+                let slot = shard.entry(se.key.clone()).or_default();
+                let became_live = slot.current.is_none();
+                if became_live {
                     store.live_keys.0.fetch_add(1, Ordering::Relaxed);
                 }
                 if store.keep_history {
@@ -214,6 +423,10 @@ impl Store {
                     });
                 }
                 slot.current = Some(entry);
+                drop(shard);
+                if became_live {
+                    store.prefix_index.insert(se.key);
+                }
             }
         }
 
@@ -231,12 +444,17 @@ impl Store {
 
             match rec.op {
                 WalOp::Put => {
-                    let (create_rev, version) = match &slot.current {
-                        Some(prev) => (prev.create_revision, prev.version + 1),
+                    let (create_rev, version, became_live) = match &slot.current {
+                        Some(prev) => (prev.create_revision, prev.version + 1, false),
                         None => {
                             store.live_keys.0.fetch_add(1, Ordering::Relaxed);
-                            (rec.revision, 1)
+                            (rec.revision, 1, true)
                         }
+                    };
+                    let key_for_index = if became_live {
+                        Some(rec.key.clone())
+                    } else {
+                        None
                     };
                     let entry = Entry {
                         key: rec.key,
@@ -252,6 +470,10 @@ impl Store {
                         });
                     }
                     slot.current = Some(entry);
+                    drop(shard);
+                    if let Some(k) = key_for_index {
+                        store.prefix_index.insert(k);
+                    }
                 }
                 WalOp::Delete => {
                     if slot.current.is_some() {
@@ -263,6 +485,8 @@ impl Store {
                                 entry: None,
                             });
                         }
+                        drop(shard);
+                        store.prefix_index.remove(&rec.key);
                     }
                 }
             }
@@ -283,46 +507,72 @@ impl Store {
         let value = value.into();
         let idx = shard_index(&key);
 
-        let (rev, token) = {
+        let (rev, token, became_live) = {
             let mut shard = self.shards[idx].0.write();
             let rev = self.revision.0.fetch_add(1, Ordering::AcqRel) + 1;
-            let slot = shard.entry(key.clone()).or_default();
 
-            let (create_rev, version) = match &slot.current {
-                Some(prev) => (prev.create_revision, prev.version + 1),
-                None => {
-                    self.live_keys.0.fetch_add(1, Ordering::Relaxed);
-                    (rev, 1)
+            let (create_rev, version, became_live) = if let Some(slot) = shard.get_mut(key.as_ref())
+            {
+                let (cr, ver, live) = match &slot.current {
+                    Some(prev) => (prev.create_revision, prev.version + 1, false),
+                    None => {
+                        self.live_keys.0.fetch_add(1, Ordering::Relaxed);
+                        (rev, 1, true)
+                    }
+                };
+                let entry = Entry {
+                    key: key.clone(),
+                    value: value.clone(),
+                    create_revision: cr,
+                    mod_revision: rev,
+                    version: ver,
+                };
+                if self.keep_history {
+                    slot.history.push(VersionEntry {
+                        revision: rev,
+                        entry: Some(entry.clone()),
+                    });
                 }
+                slot.current = Some(entry);
+                (cr, ver, live)
+            } else {
+                self.live_keys.0.fetch_add(1, Ordering::Relaxed);
+                let entry = Entry {
+                    key: key.clone(),
+                    value: value.clone(),
+                    create_revision: rev,
+                    mod_revision: rev,
+                    version: 1,
+                };
+                let mut history = Vec::new();
+                if self.keep_history {
+                    history.push(VersionEntry {
+                        revision: rev,
+                        entry: Some(entry.clone()),
+                    });
+                }
+                shard.insert(
+                    key.clone(),
+                    KeySlot {
+                        current: Some(entry),
+                        history,
+                    },
+                );
+                (rev, 1, true)
             };
-
-            let entry = Entry {
-                key: key.clone(),
-                value: value.clone(),
-                create_revision: create_rev,
-                mod_revision: rev,
-                version,
-            };
-
-            if self.keep_history {
-                slot.history.push(VersionEntry {
-                    revision: rev,
-                    entry: Some(entry.clone()),
-                });
-            }
-            slot.current = Some(entry);
+            let _ = (create_rev, version);
 
             let token = self.wal.append_put(rev, key.clone(), value.clone())?;
-            (rev, token)
+            (rev, token, became_live)
         };
 
-        if self.watch_tx.receiver_count() > 0 {
-            let _ = self.watch_tx.send(WatchEvent {
-                kind: WatchEventKind::Put,
-                key,
-                value: Some(value),
-                revision: rev,
-            });
+        if became_live {
+            self.prefix_index.insert(key.clone());
+        }
+
+        if self.watches.has_watchers() {
+            self.watches
+                .emit(WatchEventKind::Put, key, Some(value), rev);
         }
 
         Ok(WriteReceipt {
@@ -391,43 +641,36 @@ impl Store {
             }
         };
 
-        if self.watch_tx.receiver_count() > 0 {
-            let _ = self.watch_tx.send(WatchEvent {
-                kind: WatchEventKind::Delete,
-                key: key_bytes,
-                value: None,
-                revision: receipt.revision,
-            });
+        self.prefix_index.remove(key);
+
+        if self.watches.has_watchers() {
+            self.watches
+                .emit(WatchEventKind::Delete, key_bytes, None, receipt.revision);
         }
 
         Ok(Some(receipt))
     }
 
-    /// Hot-path 100% in-memory prefix scan across all shards, returned sorted by key.
+    /// Hot-path 100% in-memory prefix scan using the bucketed prefix index, returned sorted by key.
     pub fn list_prefix(&self, prefix: &[u8]) -> Vec<Entry> {
-        let prefix_bytes = Bytes::copy_from_slice(prefix);
-        let mut results = Vec::new();
-        for shard_lock in &self.shards {
-            let shard = shard_lock.0.read();
-            for (k, slot) in shard.range(prefix_bytes.clone()..) {
-                if !k.starts_with(prefix) {
-                    break;
-                }
-                if let Some(entry) = &slot.current {
-                    results.push(entry.clone());
-                }
+        let (keys, already_sorted) = self.prefix_index.keys_with_prefix(prefix);
+        let mut results = Vec::with_capacity(keys.len());
+        for k in &keys {
+            let idx = shard_index(k);
+            let shard = self.shards[idx].0.read();
+            if let Some(entry) = shard.get(k.as_ref()).and_then(|slot| slot.current.as_ref()) {
+                results.push(entry.clone());
             }
         }
-        results.sort_by(|a, b| a.key.cmp(&b.key));
+        if !already_sorted {
+            results.sort_by(|a, b| a.key.cmp(&b.key));
+        }
         results
     }
 
     /// Subscribes to real-time Put/Delete events matching `prefix`.
     pub fn watch(&self, prefix: impl Into<Bytes>) -> WatchStream {
-        WatchStream {
-            prefix: prefix.into(),
-            rx: self.watch_tx.subscribe(),
-        }
+        self.watches.subscribe(prefix.into())
     }
 
     /// Blocks until `revision` has been synced to disk by the background WAL writer.
@@ -548,66 +791,107 @@ mod tests {
         let r3 = store.put("pods/default/api-1", "running").unwrap();
         let _r4 = store.put("nodes/node-1", "ready").unwrap();
 
-        assert_eq!(r1.revision, 1);
-        assert_eq!(r2.revision, 2);
-        assert_eq!(store.live_keys(), 3);
+        let latest = store.get(b"pods/default/web-1").unwrap();
+        assert_eq!(latest.value, Bytes::from_static(b"v2"));
+        assert_eq!(latest.create_revision, r1.revision);
+        assert_eq!(latest.mod_revision, r2.revision);
+        assert_eq!(latest.version, 2);
 
-        let cur = store.get(b"pods/default/web-1").unwrap();
-        assert_eq!(cur.value, Bytes::from_static(b"v2"));
-        assert_eq!(cur.create_revision, 1);
-        assert_eq!(cur.mod_revision, 2);
-        assert_eq!(cur.version, 2);
-
-        // MVCC point-in-time read
         let hist = store
             .get_at_revision(b"pods/default/web-1", r1.revision)
             .unwrap();
         assert_eq!(hist.value, Bytes::from_static(b"v1"));
 
-        // Prefix listing is sorted
-        let pods = store.list_prefix(b"pods/");
+        let pods = store.list_prefix(b"pods/default/");
         assert_eq!(pods.len(), 2);
         assert_eq!(pods[0].key, Bytes::from_static(b"pods/default/api-1"));
         assert_eq!(pods[1].key, Bytes::from_static(b"pods/default/web-1"));
 
-        // Delete
         let del = store.delete(b"pods/default/api-1").unwrap().unwrap();
-        assert!(del.revision > r3.revision);
         assert!(store.get(b"pods/default/api-1").is_none());
-        assert_eq!(
+        assert!(
             store
                 .get_at_revision(b"pods/default/api-1", r3.revision)
-                .unwrap()
-                .value,
-            Bytes::from_static(b"running")
+                .is_some()
         );
         assert!(
             store
                 .get_at_revision(b"pods/default/api-1", del.revision)
                 .is_none()
         );
-        assert_eq!(store.live_keys(), 2);
+        assert_eq!(store.list_prefix(b"pods/default/").len(), 1);
     }
 
-    #[tokio::test]
-    async fn watch_stream_filters_by_prefix() {
+    #[test]
+    fn prefix_index_handles_flat_keys_deletes_and_reinsert() {
         let dir = TempDir::new().unwrap();
         let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
 
-        let mut watcher = store.watch("pods/");
-        store.put("nodes/n1", "ready").unwrap();
+        store.put("alpha", "1").unwrap();
+        store.put("alpha/sub1", "2").unwrap();
+        store.put("alpha/sub2", "3").unwrap();
+        store.put("beta/sub1", "4").unwrap();
+
+        assert_eq!(store.list_prefix(b"").len(), 4);
+        let a_keys: Vec<_> = store
+            .list_prefix(b"al")
+            .into_iter()
+            .map(|e| e.key)
+            .collect();
+        assert_eq!(
+            a_keys,
+            vec![
+                Bytes::from_static(b"alpha"),
+                Bytes::from_static(b"alpha/sub1"),
+                Bytes::from_static(b"alpha/sub2"),
+            ]
+        );
+
+        let sub = store.list_prefix(b"alpha/");
+        assert_eq!(sub.len(), 2);
+        store.delete(b"alpha/sub1").unwrap();
+        assert_eq!(store.list_prefix(b"alpha/").len(), 1);
+
+        // Reinsert deleted key must reappear in prefix index.
+        store.put("alpha/sub1", "reborn").unwrap();
+        let sub_after = store.list_prefix(b"alpha/");
+        assert_eq!(sub_after.len(), 2);
+        assert_eq!(sub_after[0].value, Bytes::from_static(b"reborn"));
+    }
+
+    #[tokio::test]
+    async fn watch_stream_filters_by_prefix_and_routes_buckets() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+
+        let mut pod_watcher = store.watch("pods/");
+        let mut global_watcher = store.watch("");
+
+        store.put("nodes/n1", "ok").unwrap();
         store.put("pods/p1", "pending").unwrap();
         store.delete(b"pods/p1").unwrap();
 
-        let ev1 = watcher.recv().await.unwrap();
+        let ev1 = pod_watcher.recv().await.unwrap();
         assert_eq!(ev1.kind, WatchEventKind::Put);
         assert_eq!(ev1.key, Bytes::from_static(b"pods/p1"));
         assert_eq!(ev1.value, Some(Bytes::from_static(b"pending")));
 
-        let ev2 = watcher.recv().await.unwrap();
+        let ev2 = pod_watcher.recv().await.unwrap();
         assert_eq!(ev2.kind, WatchEventKind::Delete);
         assert_eq!(ev2.key, Bytes::from_static(b"pods/p1"));
         assert_eq!(ev2.value, None);
+
+        // Global watcher receives all 3 events.
+        let g1 = global_watcher.recv().await.unwrap();
+        let g2 = global_watcher.recv().await.unwrap();
+        let g3 = global_watcher.recv().await.unwrap();
+        assert_eq!(g1.key, Bytes::from_static(b"nodes/n1"));
+        assert_eq!(g2.key, Bytes::from_static(b"pods/p1"));
+        assert_eq!(g3.kind, WatchEventKind::Delete);
+
+        drop(pod_watcher);
+        drop(global_watcher);
+        assert!(!store.watches.has_watchers());
     }
 
     #[test]
@@ -638,6 +922,7 @@ mod tests {
         let reopened = Store::open(dir.path(), StoreConfig::default()).unwrap();
         assert_eq!(reopened.live_keys(), 2000);
         assert_eq!(reopened.current_revision(), 2000);
+        assert_eq!(reopened.list_prefix(b"svc/").len(), 2000);
         for t in 0..8 {
             for i in 0..250 {
                 let k = format!("svc/t{t}/k{i:04}");

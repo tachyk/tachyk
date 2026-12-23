@@ -27,6 +27,7 @@ crc32fast = "1"
 crossbeam-channel = "0.5"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 flate2 = "1"
+hashbrown = "0.17"
 io-uring = "0.7"
 libc = "0.2"
 mimalloc = "0.1"
