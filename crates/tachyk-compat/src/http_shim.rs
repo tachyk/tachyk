@@ -10,6 +10,9 @@ use crate::api_machinery::{
 use crate::auth_review::{
     TokenSigner, build_token_request_response, evaluate_subject_access_review,
 };
+use crate::bootstrap::{
+    bootstrap_cluster_resources, ensure_default_service_account, spawn_native_node_projector,
+};
 use crate::controllers::{
     build_scale_object, extract_scale_replicas, reconcile_on_job_deleted, reconcile_on_node_event,
     reconcile_on_pod_deleted, reconcile_on_pod_event, reconcile_on_replicaset_deleted,
@@ -834,6 +837,8 @@ where
     crds.load_from_store(&store);
     let admission = AdmissionRegistry::new();
     admission.load_from_store(&store);
+    bootstrap_cluster_resources(&store);
+    let node_proj_stop = spawn_native_node_projector(Arc::clone(&store));
     let watch_hub = WatchHub::new();
     let pump_stop = watch_hub.spawn_pump(Arc::clone(&store), Arc::clone(&crds));
     let tls_acceptor = config.tls_config.as_ref().map(|cfg| {
@@ -904,6 +909,7 @@ where
         }
     }
     let _ = pump_stop.send(());
+    let _ = node_proj_stop.send(());
     Ok(())
 }
 
@@ -2473,6 +2479,9 @@ async fn dispatch_request(
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
+            }
+            if route.group == "v1" && route.plural == "namespaces" {
+                ensure_default_service_account(store, &name);
             }
             sync_after_write(&state, &route.group, route.plural, ns, &name, &obj);
             json_value_response(StatusCode::CREATED, &obj, version, keep_alive)

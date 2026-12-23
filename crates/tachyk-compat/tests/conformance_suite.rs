@@ -2103,7 +2103,7 @@ async fn conformance_13_service_clusterip_endpointslice_and_cluster_dns() {
     .await;
     assert_eq!(st, 201);
     let s1_val: Value = serde_json::from_str(&s1).unwrap();
-    assert_eq!(s1_val["spec"]["clusterIP"], "10.96.0.1");
+    assert_eq!(s1_val["spec"]["clusterIP"], "10.96.0.2");
 
     let (st, hl) = http_req(
         addr,
@@ -2131,7 +2131,7 @@ async fn conformance_13_service_clusterip_endpointslice_and_cluster_dns() {
     .await;
     assert_eq!(st, 201);
     let np_val: Value = serde_json::from_str(&np).unwrap();
-    assert_eq!(np_val["spec"]["clusterIP"], "10.96.0.2");
+    assert_eq!(np_val["spec"]["clusterIP"], "10.96.0.3");
     let assigned_np = np_val["spec"]["ports"][0]["nodePort"].as_u64().unwrap();
     assert!((30000..=32767).contains(&assigned_np));
 
@@ -2210,8 +2210,8 @@ async fn conformance_13_service_clusterip_endpointslice_and_cluster_dns() {
     let (n, _) = client.recv_from(&mut rbuf).await.unwrap();
     assert_eq!(
         &rbuf[n - 4..n],
-        &[10, 96, 0, 1],
-        "expected ClusterIP 10.96.0.1"
+        &[10, 96, 0, 2],
+        "expected ClusterIP 10.96.0.2"
     );
 
     // Headless lookup -> resolves to Pod IP 10.244.0.15
