@@ -9,6 +9,11 @@ All notable changes are documented here. Format follows
 ## [0.3.0] - 2026-12-23
 
 ### Added
+- Admission webhooks (`ValidatingWebhookConfiguration`, `MutatingWebhookConfiguration`) and in-process Rust CEL `ValidatingAdmissionPolicy` (`admissionregistration.k8s.io/v1`) with RFC 6902 JSONPatch mutation and `403 Forbidden` Status enforcement in `tachyk-compat`.
+- `NetworkPolicy` (`networking.k8s.io/v1`) rule engine (podSelector, namespaceSelector, ipBlock with `except`, port ranges, default-deny, and `SockPolicy` integration) and Gateway API (`gateway.networking.k8s.io/v1` `GatewayClass`, `Gateway`, `HTTPRoute`) weighted router in `tachyk-net` and `tachyk-compat`.
+- Dynamic Raft cluster membership changes (`add_voter` / `remove_voter`, single-server membership change safety, persisted peer list) in `tachyk-raft` and `tachyk join` / `tachyk leave` CLI subcommands.
+- S3-compatible backup and Point-in-Time Recovery (PITR) with pure-Rust AWS SigV4 signing, local filesystem backend, CRC32 verification, `restore_to_revision` / `restore_to_timestamp` in `tachyk-wal`, and `tachyk backup` / `tachyk restore` CLI subcommands.
+- Advanced scheduler constraints in `tachyk-scheduler`: required and preferred `nodeAffinity`, `podAffinity` / `podAntiAffinity`, `PreferNoSchedule` taints, `topologySpreadConstraints` (`maxSkew`, `topologyKey`), and extended GPU resource accounting (`nvidia.com/gpu`, `amd.com/gpu`).
 - Zero-copy watch fan-out (`Arc<Bytes>`), `resourceVersion` resume replay without duplicates, `allowWatchBookmarks=true` K8s `BOOKMARK` frames, and HTTP/2 (`h2c` and TLS ALPN `h2`) multiplexing in the Kubernetes HTTP shim (`tachyk-compat`).
 - `tachyk-security` AuthN (Bearer tokens, mTLS client CN, optional `X-Remote-User`) and K8s RBAC enforcement in the HTTP shim with standard `401 Unauthorized` and `403 Forbidden` Status responses, plus `--k8s-token` wiring in `tachyk serve`.
 - Native Prometheus OpenMetrics `GET /metrics` endpoint in the Kubernetes HTTP shim exposing request counters, request duration summaries, watch stream/event gauges, store revision/key gauges, and WAL byte totals.
