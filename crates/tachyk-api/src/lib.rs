@@ -1,0 +1,1105 @@
+pub mod kernel_tune;
+pub mod protocol;
+
+pub use kernel_tune::{KernelCapabilities, probe_and_apply_process_tuning};
+pub use rustls;
+
+use bytes::BytesMut;
+use protocol::{
+    FLAG_AT_REVISION, FLAG_DURABLE, Opcode, ProtocolError, decode_entry_at,
+    decode_get_at_rev_payload, decode_list_resp, decode_put_payload, decode_snapshot_stats,
+    decode_status, decode_watch_event, decode_write_resp, encode_entry_into,
+    encode_get_at_rev_payload, encode_list_resp, encode_put_payload, encode_snapshot_stats,
+    encode_status, encode_watch_event, encode_write_resp, read_frame, write_frame,
+};
+use std::fmt;
+use std::fs;
+use std::future::Future;
+use std::pin::Pin;
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tachyk_store::{Entry, Store, StoreStatus, WatchError, WatchEvent};
+use tachyk_wal::SnapshotStats;
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use rustls::pki_types::ServerName;
+use tachyk_security::{AuditLogger, RbacEngine, Verb, extract_cn_from_der};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    Tcp(SocketAddr),
+    Unix(PathBuf),
+}
+
+impl Endpoint {
+    /// Parses `"unix:///path/to.sock"`, `"unix:/path/to.sock"`, or `"127.0.0.1:7443"`.
+    pub fn parse(s: &str) -> Result<Self, ApiError> {
+        if let Some(rest) = s.strip_prefix("unix://") {
+            if rest.is_empty() {
+                return Err(ApiError::InvalidEndpoint(s.to_string()));
+            }
+            return Ok(Self::Unix(PathBuf::from(rest)));
+        }
+        if let Some(rest) = s.strip_prefix("unix:") {
+            if rest.is_empty() {
+                return Err(ApiError::InvalidEndpoint(s.to_string()));
+            }
+            return Ok(Self::Unix(PathBuf::from(rest)));
+        }
+        let addr: SocketAddr = s
+            .parse()
+            .map_err(|_| ApiError::InvalidEndpoint(s.to_string()))?;
+        Ok(Self::Tcp(addr))
+    }
+}
+
+impl fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp(addr) => write!(f, "{addr}"),
+            Self::Unix(path) => write!(f, "unix://{}", path.display()),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ApiError {
+    #[error("invalid endpoint: {0}")]
+    InvalidEndpoint(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("protocol error: {0}")]
+    Protocol(#[from] ProtocolError),
+    #[error("server error: {0}")]
+    Server(String),
+    #[error("unexpected response opcode: {0:?}")]
+    UnexpectedOpcode(Opcode),
+}
+
+enum ListenerKind {
+    Tcp(Vec<TcpListener>),
+    Unix(UnixListener, PathBuf),
+}
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Pluggable write backend for `Server`: defaults to direct local `Store` writes,
+/// or routes through `tachyk-raft` for multi-node replicated quorum commits.
+pub trait WriteBackend: Send + Sync {
+    fn put(
+        &self,
+        key: bytes::Bytes,
+        value: bytes::Bytes,
+        durable: bool,
+    ) -> BoxFuture<'_, Result<(u64, u64), String>>;
+
+    fn delete(
+        &self,
+        key: bytes::Bytes,
+        durable: bool,
+    ) -> BoxFuture<'_, Result<Option<(u64, u64)>, String>>;
+
+    fn cluster_status(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Optional transport & authorization security settings for `Server`.
+#[derive(Clone, Default)]
+pub struct ServerSecurity {
+    pub tls_config: Option<Arc<rustls::ServerConfig>>,
+    pub rbac: Option<Arc<RbacEngine>>,
+    pub audit: Option<Arc<AuditLogger>>,
+}
+
+/// Async binary low-latency server supporting both Unix Domain Sockets and TCP (TCP_NODELAY),
+/// with optional TLS 1.3 mTLS, in-memory RBAC, and non-blocking JSONL audit logging.
+pub struct Server {
+    listener: ListenerKind,
+    store: Arc<Store>,
+    write_backend: Option<Arc<dyn WriteBackend>>,
+    security: Option<Arc<ServerSecurity>>,
+}
+
+impl Server {
+    pub async fn bind(endpoint: &Endpoint, store: Arc<Store>) -> Result<Self, ApiError> {
+        Self::bind_inner(endpoint, store, None, None).await
+    }
+
+    pub async fn bind_with_backend(
+        endpoint: &Endpoint,
+        store: Arc<Store>,
+        write_backend: Arc<dyn WriteBackend>,
+    ) -> Result<Self, ApiError> {
+        Self::bind_inner(endpoint, store, Some(write_backend), None).await
+    }
+
+    pub async fn bind_with_options(
+        endpoint: &Endpoint,
+        store: Arc<Store>,
+        write_backend: Option<Arc<dyn WriteBackend>>,
+        security: Option<ServerSecurity>,
+    ) -> Result<Self, ApiError> {
+        Self::bind_inner(endpoint, store, write_backend, security.map(Arc::new)).await
+    }
+
+    async fn bind_inner(
+        endpoint: &Endpoint,
+        store: Arc<Store>,
+        write_backend: Option<Arc<dyn WriteBackend>>,
+        security: Option<Arc<ServerSecurity>>,
+    ) -> Result<Self, ApiError> {
+        let listener = match endpoint {
+            Endpoint::Tcp(addr) => {
+                let (first, reuseport) = kernel_tune::bind_tuned_tcp_listener(*addr, true)?;
+                let bound_addr = first.local_addr()?;
+                let mut listeners = vec![first];
+                // Spawn multiple SO_REUSEPORT listeners on explicit ports for kernel-balanced accepts
+                if reuseport && addr.port() != 0 {
+                    let count = std::thread::available_parallelism()
+                        .map(std::num::NonZeroUsize::get)
+                        .unwrap_or(1)
+                        .clamp(2, 4);
+                    for _ in 1..count {
+                        if let Ok((extra, _)) = kernel_tune::bind_tuned_tcp_listener(bound_addr, true) {
+                            listeners.push(extra);
+                        }
+                    }
+                }
+                ListenerKind::Tcp(listeners)
+            }
+            Endpoint::Unix(path) => {
+                if path.exists() {
+                    let _ = fs::remove_file(path);
+                }
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                let l = UnixListener::bind(path)?;
+                ListenerKind::Unix(l, path.clone())
+            }
+        };
+        Ok(Self {
+            listener,
+            store,
+            write_backend,
+            security,
+        })
+    }
+
+    pub fn local_endpoint(&self) -> io::Result<Endpoint> {
+        match &self.listener {
+            ListenerKind::Tcp(ls) => Ok(Endpoint::Tcp(ls[0].local_addr()?)),
+            ListenerKind::Unix(_, p) => Ok(Endpoint::Unix(p.clone())),
+        }
+    }
+
+    pub async fn serve<F>(self, shutdown: F) -> Result<(), ApiError>
+    where
+        F: Future<Output = ()>,
+    {
+        match self.listener {
+            ListenerKind::Tcp(listeners) => {
+                let (stop_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+                let mut accept_tasks = Vec::with_capacity(listeners.len());
+                let tls_acceptor = self
+                    .security
+                    .as_ref()
+                    .and_then(|s| s.tls_config.as_ref())
+                    .map(|cfg| TlsAcceptor::from(Arc::clone(cfg)));
+                for listener in listeners {
+                    let store = Arc::clone(&self.store);
+                    let wb = self.write_backend.clone();
+                    let sec = self.security.clone();
+                    let acceptor = tls_acceptor.clone();
+                    let mut stop_rx = stop_tx.subscribe();
+                    accept_tasks.push(tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = stop_rx.recv() => break,
+                                res = listener.accept() => {
+                                    if let Ok((stream, _)) = res {
+                                        kernel_tune::tune_tcp_stream(&stream);
+                                        let s = Arc::clone(&store);
+                                        let b = wb.clone();
+                                        let sc = sec.clone();
+                                        let acc = acceptor.clone();
+                                        tokio::spawn(async move {
+                                            handle_tcp_connection(stream, s, b, sc, acc).await;
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }));
+                }
+                shutdown.await;
+                let _ = stop_tx.send(());
+                for t in accept_tasks {
+                    let _ = t.await;
+                }
+            }
+            ListenerKind::Unix(l, path) => {
+                tokio::pin!(shutdown);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = &mut shutdown => break,
+                        res = l.accept() => {
+                            let (stream, _) = res?;
+                            let store = Arc::clone(&self.store);
+                            let wb = self.write_backend.clone();
+                            let sec = self.security.clone();
+                            tokio::spawn(async move {
+                                handle_connection(stream, store, wb, sec, "local-uds".to_string()).await;
+                            });
+                        }
+                    }
+                }
+                let _ = fs::remove_file(&path);
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn handle_tcp_connection(
+    stream: TcpStream,
+    store: Arc<Store>,
+    write_backend: Option<Arc<dyn WriteBackend>>,
+    security: Option<Arc<ServerSecurity>>,
+    tls_acceptor: Option<TlsAcceptor>,
+) {
+    kernel_tune::tune_tcp_stream(&stream);
+    if let Some(acceptor) = tls_acceptor {
+        let Ok(tls_stream) = acceptor.accept(stream).await else {
+            return;
+        };
+        let subject = tls_stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .and_then(|cert| extract_cn_from_der(cert.as_ref()))
+            .unwrap_or_else(|| "unknown".to_string());
+        handle_connection(tls_stream, store, write_backend, security, subject).await;
+    } else {
+        handle_connection(stream, store, write_backend, security, "anonymous".to_string()).await;
+    }
+}
+
+#[inline]
+fn check_auth(
+    security: Option<&Arc<ServerSecurity>>,
+    subject: &str,
+    verb: Verb,
+    resource: &str,
+) -> Result<(), String> {
+    let Some(sec) = security else {
+        return Ok(());
+    };
+    let allowed = match &sec.rbac {
+        Some(rbac) => rbac.authorize(subject, verb, resource),
+        None => true,
+    };
+    if let Some(audit) = &sec.audit {
+        audit.record(subject, verb.as_str(), resource, allowed);
+    }
+    if allowed {
+        Ok(())
+    } else {
+        Err(format!(
+            "permission denied: subject '{subject}' cannot {} '{resource}'",
+            verb.as_str()
+        ))
+    }
+}
+
+async fn handle_connection<S>(
+    mut stream: S,
+    store: Arc<Store>,
+    write_backend: Option<Arc<dyn WriteBackend>>,
+    security: Option<Arc<ServerSecurity>>,
+    subject: String,
+)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut payload_buf = BytesMut::with_capacity(1024);
+    let mut wire_buf = BytesMut::with_capacity(1024);
+
+    loop {
+        let frame = match read_frame(&mut stream).await {
+            Ok(f) => f,
+            Err(ProtocolError::Closed) => return,
+            Err(err) => {
+                // Reject malformed / oversized frames cleanly without crashing the server.
+                let msg = err.to_string();
+                let _ = write_frame(
+                    &mut stream,
+                    Opcode::Error,
+                    0,
+                    0,
+                    msg.as_bytes(),
+                    &mut wire_buf,
+                )
+                .await;
+                let _ = stream.flush().await;
+                return;
+            }
+        };
+
+        let req_id = frame.request_id;
+        match frame.opcode {
+            Opcode::Ping => {
+                if write_frame(&mut stream, Opcode::Ok, 0, req_id, b"PONG", &mut wire_buf)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Opcode::Get => {
+                let entry = if (frame.flags & FLAG_AT_REVISION) != 0 {
+                    match decode_get_at_rev_payload(&frame.payload) {
+                        Ok((rev, key)) => {
+                            let key_str = String::from_utf8_lossy(&key);
+                            if let Err(msg) = check_auth(security.as_ref(), &subject, Verb::Get, &key_str) {
+                                let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, msg.as_bytes(), &mut wire_buf).await;
+                                continue;
+                            }
+                            store.get_at_revision(&key, rev)
+                        }
+                        Err(e) => {
+                            let _ = write_frame(
+                                &mut stream,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                e.to_string().as_bytes(),
+                                &mut wire_buf,
+                            )
+                            .await;
+                            continue;
+                        }
+                    }
+                } else {
+                    let key_str = String::from_utf8_lossy(&frame.payload);
+                    if let Err(msg) = check_auth(security.as_ref(), &subject, Verb::Get, &key_str) {
+                        let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, msg.as_bytes(), &mut wire_buf).await;
+                        continue;
+                    }
+                    store.get(&frame.payload)
+                };
+
+                match entry {
+                    Some(e) => {
+                        payload_buf.clear();
+                        encode_entry_into(&e, &mut payload_buf);
+                        if write_frame(
+                            &mut stream,
+                            Opcode::Ok,
+                            0,
+                            req_id,
+                            &payload_buf,
+                            &mut wire_buf,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    None => {
+                        if write_frame(&mut stream, Opcode::NotFound, 0, req_id, &[], &mut wire_buf)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+            Opcode::Put => {
+                let (key, val) = match decode_put_payload(&frame.payload) {
+                    Ok(kv) => kv,
+                    Err(e) => {
+                        let _ = write_frame(
+                            &mut stream,
+                            Opcode::Error,
+                            0,
+                            req_id,
+                            e.to_string().as_bytes(),
+                            &mut wire_buf,
+                        )
+                        .await;
+                        continue;
+                    }
+                };
+                let key_str = String::from_utf8_lossy(&key);
+                if let Err(msg) = check_auth(security.as_ref(), &subject, Verb::Put, &key_str) {
+                    let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, msg.as_bytes(), &mut wire_buf).await;
+                    continue;
+                }
+                let durable = (frame.flags & FLAG_DURABLE) != 0;
+                if let Some(wb) = &write_backend {
+                    match wb.put(key, val, durable).await {
+                        Ok((rev, drev)) => {
+                            encode_write_resp(rev, drev, &mut payload_buf);
+                            if write_frame(&mut stream, Opcode::Ok, 0, req_id, &payload_buf, &mut wire_buf)
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, e.as_bytes(), &mut wire_buf).await;
+                        }
+                    }
+                } else {
+                    match store.put(key, val) {
+                        Ok(receipt) => {
+                            if durable
+                                && let Err(e) = store.wait_durable(receipt.revision).await
+                            {
+                                let _ = write_frame(
+                                    &mut stream,
+                                    Opcode::Error,
+                                    0,
+                                    req_id,
+                                    e.to_string().as_bytes(),
+                                    &mut wire_buf,
+                                )
+                                .await;
+                                return;
+                            }
+                            encode_write_resp(receipt.revision, store.durable_revision(), &mut payload_buf);
+                            if write_frame(
+                                &mut stream,
+                                Opcode::Ok,
+                                0,
+                                req_id,
+                                &payload_buf,
+                                &mut wire_buf,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = write_frame(
+                                &mut stream,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                e.to_string().as_bytes(),
+                                &mut wire_buf,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            Opcode::Delete => {
+                let key_str = String::from_utf8_lossy(&frame.payload);
+                if let Err(msg) = check_auth(security.as_ref(), &subject, Verb::Delete, &key_str) {
+                    let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, msg.as_bytes(), &mut wire_buf).await;
+                    continue;
+                }
+                if let Some(wb) = &write_backend {
+                let durable = (frame.flags & FLAG_DURABLE) != 0;
+                match wb.delete(frame.payload, durable).await {
+                    Ok(Some((rev, drev))) => {
+                        encode_write_resp(rev, drev, &mut payload_buf);
+                        if write_frame(&mut stream, Opcode::Ok, 0, req_id, &payload_buf, &mut wire_buf)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(None) => {
+                        if write_frame(&mut stream, Opcode::NotFound, 0, req_id, &[], &mut wire_buf)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, e.as_bytes(), &mut wire_buf).await;
+                    }
+                }
+            } else { match store.delete(&frame.payload) {
+                Ok(Some(receipt)) => {
+                    if (frame.flags & FLAG_DURABLE) != 0
+                        && let Err(e) = store.wait_durable(receipt.revision).await
+                    {
+                        let _ = write_frame(
+                            &mut stream,
+                            Opcode::Error,
+                            0,
+                            req_id,
+                            e.to_string().as_bytes(),
+                            &mut wire_buf,
+                        )
+                        .await;
+                        return;
+                    }
+                    encode_write_resp(receipt.revision, store.durable_revision(), &mut payload_buf);
+                    if write_frame(
+                        &mut stream,
+                        Opcode::Ok,
+                        0,
+                        req_id,
+                        &payload_buf,
+                        &mut wire_buf,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return;
+                    }
+                }
+                Ok(None) => {
+                    if write_frame(&mut stream, Opcode::NotFound, 0, req_id, &[], &mut wire_buf)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = write_frame(
+                        &mut stream,
+                        Opcode::Error,
+                        0,
+                        req_id,
+                        e.to_string().as_bytes(),
+                        &mut wire_buf,
+                    )
+                    .await;
+                }
+            }
+            }
+            }
+            Opcode::ListPrefix => {
+                let key_str = String::from_utf8_lossy(&frame.payload);
+                if let Err(msg) = check_auth(security.as_ref(), &subject, Verb::List, &key_str) {
+                    let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, msg.as_bytes(), &mut wire_buf).await;
+                    continue;
+                }
+                let entries = store.list_prefix(&frame.payload);
+                encode_list_resp(&entries, &mut payload_buf);
+                if write_frame(
+                    &mut stream,
+                    Opcode::Ok,
+                    0,
+                    req_id,
+                    &payload_buf,
+                    &mut wire_buf,
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
+            }
+            Opcode::Watch => {
+                let key_str = String::from_utf8_lossy(&frame.payload);
+                if let Err(msg) = check_auth(security.as_ref(), &subject, Verb::Watch, &key_str) {
+                    let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, msg.as_bytes(), &mut wire_buf).await;
+                    continue;
+                }
+                // Subscribe before sending initial Ok ack so no events are missed.
+                let mut watch = store.watch(frame.payload);
+                if write_frame(&mut stream, Opcode::Ok, 0, req_id, &[], &mut wire_buf)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                // Stream events until client disconnects.
+                loop {
+                    match watch.recv().await {
+                        Ok(ev) => {
+                            encode_watch_event(&ev, &mut payload_buf);
+                            if write_frame(
+                                &mut stream,
+                                Opcode::WatchEvent,
+                                0,
+                                req_id,
+                                &payload_buf,
+                                &mut wire_buf,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(WatchError::Lagged(n)) => {
+                            let msg = format!("lagged:{n}");
+                            if write_frame(
+                                &mut stream,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                msg.as_bytes(),
+                                &mut wire_buf,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(WatchError::Closed) => return,
+                    }
+                }
+            }
+            Opcode::Snapshot => {
+                if let Err(msg) = check_auth(security.as_ref(), &subject, Verb::Cluster, "cluster/snapshot") {
+                    let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, msg.as_bytes(), &mut wire_buf).await;
+                    continue;
+                }
+                let s = Arc::clone(&store);
+                let snap_res = tokio::task::spawn_blocking(move || s.snapshot()).await;
+                match snap_res {
+                    Ok(Ok(stats)) => {
+                        encode_snapshot_stats(&stats, &mut payload_buf);
+                        if write_frame(
+                            &mut stream,
+                            Opcode::Ok,
+                            0,
+                            req_id,
+                            &payload_buf,
+                            &mut wire_buf,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        let _ = write_frame(
+                            &mut stream,
+                            Opcode::Error,
+                            0,
+                            req_id,
+                            e.to_string().as_bytes(),
+                            &mut wire_buf,
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        let _ = write_frame(
+                            &mut stream,
+                            Opcode::Error,
+                            0,
+                            req_id,
+                            e.to_string().as_bytes(),
+                            &mut wire_buf,
+                        )
+                        .await;
+                    }
+                }
+            }
+            Opcode::Status => {
+                if let Err(msg) = check_auth(security.as_ref(), &subject, Verb::Cluster, "cluster/status") {
+                    let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, msg.as_bytes(), &mut wire_buf).await;
+                    continue;
+                }
+                let st = store.status();
+                encode_status(&st, &mut payload_buf);
+                if write_frame(
+                    &mut stream,
+                    Opcode::Ok,
+                    0,
+                    req_id,
+                    &payload_buf,
+                    &mut wire_buf,
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
+            }
+            Opcode::ClusterStatus => {
+                if let Err(msg) = check_auth(security.as_ref(), &subject, Verb::Cluster, "cluster/raft") {
+                    let _ = write_frame(&mut stream, Opcode::Error, 0, req_id, msg.as_bytes(), &mut wire_buf).await;
+                    continue;
+                }
+                let txt = write_backend
+                    .as_ref()
+                    .and_then(|wb| wb.cluster_status())
+                    .unwrap_or_else(|| "mode=single-node".to_string());
+                if write_frame(
+                    &mut stream,
+                    Opcode::Ok,
+                    0,
+                    req_id,
+                    txt.as_bytes(),
+                    &mut wire_buf,
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
+            }
+            other => {
+                let msg = format!("unsupported request opcode: {other:?}");
+                let _ = write_frame(
+                    &mut stream,
+                    Opcode::Error,
+                    0,
+                    req_id,
+                    msg.as_bytes(),
+                    &mut wire_buf,
+                )
+                .await;
+                return;
+            }
+        }
+    }
+}
+
+enum ClientStream {
+    Tcp(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Unix(UnixStream),
+}
+
+/// Async low-latency binary client for `tachyk serve` over UDS or TCP.
+pub struct Client {
+    stream: ClientStream,
+    next_id: u64,
+    payload_buf: BytesMut,
+    wire_buf: BytesMut,
+}
+
+impl Client {
+    pub async fn connect(endpoint: &Endpoint) -> Result<Self, ApiError> {
+        let stream = match endpoint {
+            Endpoint::Tcp(addr) => {
+                let s = TcpStream::connect(addr).await?;
+                kernel_tune::tune_tcp_stream(&s);
+                ClientStream::Tcp(s)
+            }
+            Endpoint::Unix(path) => {
+                let s = UnixStream::connect(path).await?;
+                ClientStream::Unix(s)
+            }
+        };
+        Ok(Self {
+            stream,
+            next_id: 1,
+            payload_buf: BytesMut::with_capacity(512),
+            wire_buf: BytesMut::with_capacity(512),
+        })
+    }
+
+    /// Connects to a TCP endpoint using strict TLS 1.3 mTLS.
+    pub async fn connect_tls(
+        endpoint: &Endpoint,
+        tls_config: Arc<rustls::ClientConfig>,
+        server_name: &str,
+    ) -> Result<Self, ApiError> {
+        let Endpoint::Tcp(addr) = endpoint else {
+            return Err(ApiError::InvalidEndpoint(
+                "mTLS is only supported on TCP endpoints".to_string(),
+            ));
+        };
+        let tcp = TcpStream::connect(addr).await?;
+        kernel_tune::tune_tcp_stream(&tcp);
+        let sni = ServerName::try_from(server_name.to_string())
+            .map_err(|_| ApiError::InvalidEndpoint(format!("invalid TLS server name: {server_name}")))?;
+        let connector = TlsConnector::from(tls_config);
+        let tls = connector.connect(sni, tcp).await?;
+        Ok(Self {
+            stream: ClientStream::Tls(Box::new(tls)),
+            next_id: 1,
+            payload_buf: BytesMut::with_capacity(512),
+            wire_buf: BytesMut::with_capacity(512),
+        })
+    }
+
+    async fn roundtrip(
+        &mut self,
+        opcode: Opcode,
+        flags: u8,
+        payload: &[u8],
+    ) -> Result<protocol::Frame, ApiError> {
+        let req_id = self.next_id;
+        self.next_id += 1;
+        match &mut self.stream {
+            ClientStream::Tcp(s) => {
+                write_frame(s, opcode, flags, req_id, payload, &mut self.wire_buf).await?;
+                let f = read_frame(s).await?;
+                kernel_tune::set_tcp_quickack(s);
+                Ok(f)
+            }
+            ClientStream::Tls(s) => {
+                write_frame(s.as_mut(), opcode, flags, req_id, payload, &mut self.wire_buf).await?;
+                let f = read_frame(s.as_mut()).await?;
+                kernel_tune::set_tcp_quickack(s.get_ref().0);
+                Ok(f)
+            }
+            ClientStream::Unix(s) => {
+                write_frame(s, opcode, flags, req_id, payload, &mut self.wire_buf).await?;
+                Ok(read_frame(s).await?)
+            }
+        }
+    }
+
+    pub async fn ping(&mut self) -> Result<(), ApiError> {
+        let resp = self.roundtrip(Opcode::Ping, 0, &[]).await?;
+        match resp.opcode {
+            Opcode::Ok => Ok(()),
+            Opcode::Error => Err(ApiError::Server(
+                String::from_utf8_lossy(&resp.payload).into_owned(),
+            )),
+            other => Err(ApiError::UnexpectedOpcode(other)),
+        }
+    }
+
+    pub async fn get(&mut self, key: &[u8]) -> Result<Option<Entry>, ApiError> {
+        let resp = self.roundtrip(Opcode::Get, 0, key).await?;
+        match resp.opcode {
+            Opcode::Ok => {
+                let mut pos = 0;
+                Ok(Some(decode_entry_at(&resp.payload, &mut pos)?))
+            }
+            Opcode::NotFound => Ok(None),
+            Opcode::Error => Err(ApiError::Server(
+                String::from_utf8_lossy(&resp.payload).into_owned(),
+            )),
+            other => Err(ApiError::UnexpectedOpcode(other)),
+        }
+    }
+
+    pub async fn get_at_revision(
+        &mut self,
+        key: &[u8],
+        revision: u64,
+    ) -> Result<Option<Entry>, ApiError> {
+        let mut req = BytesMut::new();
+        encode_get_at_rev_payload(revision, key, &mut req);
+        let resp = self.roundtrip(Opcode::Get, FLAG_AT_REVISION, &req).await?;
+        match resp.opcode {
+            Opcode::Ok => {
+                let mut pos = 0;
+                Ok(Some(decode_entry_at(&resp.payload, &mut pos)?))
+            }
+            Opcode::NotFound => Ok(None),
+            Opcode::Error => Err(ApiError::Server(
+                String::from_utf8_lossy(&resp.payload).into_owned(),
+            )),
+            other => Err(ApiError::UnexpectedOpcode(other)),
+        }
+    }
+
+    pub async fn put(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        durable: bool,
+    ) -> Result<(u64, u64), ApiError> {
+        let mut req = std::mem::take(&mut self.payload_buf);
+        encode_put_payload(key, value, &mut req);
+        let flags = if durable { FLAG_DURABLE } else { 0 };
+        let res = self.roundtrip(Opcode::Put, flags, &req).await;
+        self.payload_buf = req;
+        let resp = res?;
+        match resp.opcode {
+            Opcode::Ok => Ok(decode_write_resp(&resp.payload)?),
+            Opcode::Error => Err(ApiError::Server(
+                String::from_utf8_lossy(&resp.payload).into_owned(),
+            )),
+            other => Err(ApiError::UnexpectedOpcode(other)),
+        }
+    }
+
+    pub async fn delete(&mut self, key: &[u8], durable: bool) -> Result<Option<(u64, u64)>, ApiError> {
+        let flags = if durable { FLAG_DURABLE } else { 0 };
+        let resp = self.roundtrip(Opcode::Delete, flags, key).await?;
+        match resp.opcode {
+            Opcode::Ok => Ok(Some(decode_write_resp(&resp.payload)?)),
+            Opcode::NotFound => Ok(None),
+            Opcode::Error => Err(ApiError::Server(
+                String::from_utf8_lossy(&resp.payload).into_owned(),
+            )),
+            other => Err(ApiError::UnexpectedOpcode(other)),
+        }
+    }
+
+    pub async fn list_prefix(&mut self, prefix: &[u8]) -> Result<Vec<Entry>, ApiError> {
+        let resp = self.roundtrip(Opcode::ListPrefix, 0, prefix).await?;
+        match resp.opcode {
+            Opcode::Ok => Ok(decode_list_resp(&resp.payload)?),
+            Opcode::Error => Err(ApiError::Server(
+                String::from_utf8_lossy(&resp.payload).into_owned(),
+            )),
+            other => Err(ApiError::UnexpectedOpcode(other)),
+        }
+    }
+
+    pub async fn snapshot(&mut self) -> Result<SnapshotStats, ApiError> {
+        let resp = self.roundtrip(Opcode::Snapshot, 0, &[]).await?;
+        match resp.opcode {
+            Opcode::Ok => Ok(decode_snapshot_stats(&resp.payload)?),
+            Opcode::Error => Err(ApiError::Server(
+                String::from_utf8_lossy(&resp.payload).into_owned(),
+            )),
+            other => Err(ApiError::UnexpectedOpcode(other)),
+        }
+    }
+
+    pub async fn cluster_status(&mut self) -> Result<String, ApiError> {
+        let resp = self.roundtrip(Opcode::ClusterStatus, 0, &[]).await?;
+        match resp.opcode {
+            Opcode::Ok => Ok(String::from_utf8_lossy(&resp.payload).into_owned()),
+            Opcode::Error => Err(ApiError::Server(
+                String::from_utf8_lossy(&resp.payload).into_owned(),
+            )),
+            other => Err(ApiError::UnexpectedOpcode(other)),
+        }
+    }
+
+    pub async fn status(&mut self) -> Result<StoreStatus, ApiError> {
+        let resp = self.roundtrip(Opcode::Status, 0, &[]).await?;
+        match resp.opcode {
+            Opcode::Ok => Ok(decode_status(&resp.payload)?),
+            Opcode::Error => Err(ApiError::Server(
+                String::from_utf8_lossy(&resp.payload).into_owned(),
+            )),
+            other => Err(ApiError::UnexpectedOpcode(other)),
+        }
+    }
+
+    /// Consumes this client connection and turns it into a streaming Watch subscription.
+    pub async fn watch(mut self, prefix: &[u8]) -> Result<RemoteWatchStream, ApiError> {
+        let resp = self.roundtrip(Opcode::Watch, 0, prefix).await?;
+        match resp.opcode {
+            Opcode::Ok => Ok(RemoteWatchStream {
+                stream: self.stream,
+            }),
+            Opcode::Error => Err(ApiError::Server(
+                String::from_utf8_lossy(&resp.payload).into_owned(),
+            )),
+            other => Err(ApiError::UnexpectedOpcode(other)),
+        }
+    }
+}
+
+pub struct RemoteWatchStream {
+    stream: ClientStream,
+}
+
+impl RemoteWatchStream {
+    pub async fn recv(&mut self) -> Result<WatchEvent, ApiError> {
+        let frame = match &mut self.stream {
+            ClientStream::Tcp(s) => read_frame(s).await?,
+            ClientStream::Tls(s) => read_frame(s.as_mut()).await?,
+            ClientStream::Unix(s) => read_frame(s).await?,
+        };
+        match frame.opcode {
+            Opcode::WatchEvent => Ok(decode_watch_event(&frame.payload)?),
+            Opcode::Error => Err(ApiError::Server(
+                String::from_utf8_lossy(&frame.payload).into_owned(),
+            )),
+            other => Err(ApiError::UnexpectedOpcode(other)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use tachyk_store::StoreConfig;
+    use tempfile::TempDir;
+    use tokio::sync::oneshot;
+
+    async fn run_roundtrip_suite(endpoint: Endpoint) {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let server = Server::bind(&endpoint, store).await.unwrap();
+        let actual = server.local_endpoint().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            server
+                .serve(async move {
+                    let _ = rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let mut client = Client::connect(&actual).await.unwrap();
+        client.ping().await.unwrap();
+
+        let (r1, _d1) = client.put(b"pods/web-1", b"v1", false).await.unwrap();
+        let (r2, d2) = client.put(b"pods/web-1", b"v2", true).await.unwrap();
+        assert_eq!(r1, 1);
+        assert_eq!(r2, 2);
+        assert!(d2 >= 2);
+
+        let e = client.get(b"pods/web-1").await.unwrap().unwrap();
+        assert_eq!(e.value, Bytes::from_static(b"v2"));
+        assert_eq!(e.version, 2);
+
+        let old = client.get_at_revision(b"pods/web-1", 1).await.unwrap().unwrap();
+        assert_eq!(old.value, Bytes::from_static(b"v1"));
+
+        client.put(b"pods/api-1", b"ready", true).await.unwrap();
+        let list = client.list_prefix(b"pods/").await.unwrap();
+        assert_eq!(list.len(), 2);
+
+        // Watch over socket
+        let watcher_client = Client::connect(&actual).await.unwrap();
+        let mut watch = watcher_client.watch(b"pods/").await.unwrap();
+        client.put(b"pods/worker-1", b"running", false).await.unwrap();
+        let ev = watch.recv().await.unwrap();
+        assert_eq!(ev.key, Bytes::from_static(b"pods/worker-1"));
+        assert_eq!(ev.value, Some(Bytes::from_static(b"running")));
+
+        let del = client.delete(b"pods/api-1", true).await.unwrap();
+        assert!(del.is_some());
+        assert!(client.get(b"pods/api-1").await.unwrap().is_none());
+
+        let snap = client.snapshot().await.unwrap();
+        assert_eq!(snap.entry_count, 2);
+
+        let st = client.status().await.unwrap();
+        assert_eq!(st.live_keys, 2);
+
+        let _ = tx.send(());
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn api_roundtrip_over_tcp() {
+        run_roundtrip_suite(Endpoint::parse("127.0.0.1:0").unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn api_roundtrip_over_uds() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("tachyk.sock");
+        run_roundtrip_suite(Endpoint::Unix(sock)).await;
+    }
+}

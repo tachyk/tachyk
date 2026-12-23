@@ -1,0 +1,429 @@
+use crate::model::{NODES_PREFIX, Node, PODS_PREFIX, Pod, PodPhase, now_ns};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::future::Future;
+use std::sync::Arc;
+use tachyk_store::{Store, WatchError, WatchEvent, WatchEventKind};
+
+#[derive(Debug, Clone, Default)]
+pub struct SchedulerConfig {
+    /// When true, awaits `store.wait_durable(last_rev).await` after each scheduling batch.
+    pub durable_bindings: bool,
+}
+
+#[derive(Debug, Clone)]
+struct NodeState {
+    spec: Node,
+    used_cpu_millis: u64,
+    used_mem_mib: u64,
+    bound_pods: HashSet<String>,
+}
+
+impl NodeState {
+    fn new(spec: Node) -> Self {
+        Self {
+            spec,
+            used_cpu_millis: 0,
+            used_mem_mib: 0,
+            bound_pods: HashSet::new(),
+        }
+    }
+
+    fn fits(&self, pod: &Pod) -> bool {
+        if !self.spec.ready {
+            return false;
+        }
+        if self.used_cpu_millis.saturating_add(pod.cpu_millis) > self.spec.cpu_allocatable_millis {
+            return false;
+        }
+        if self.used_mem_mib.saturating_add(pod.mem_mib) > self.spec.mem_allocatable_mib {
+            return false;
+        }
+        for (k, v) in &pod.node_selector {
+            if self.spec.labels.get(k) != Some(v) {
+                return false;
+            }
+        }
+        for taint in &self.spec.taints {
+            if !pod.tolerates_taint(taint) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Least-Allocated / Spread score in range [0, 10_000].
+    fn score(&self, pod: &Pod) -> u64 {
+        let alloc_cpu = self.spec.cpu_allocatable_millis.max(1) as f64;
+        let alloc_mem = self.spec.mem_allocatable_mib.max(1) as f64;
+        let rem_cpu = self
+            .spec
+            .cpu_allocatable_millis
+            .saturating_sub(self.used_cpu_millis.saturating_add(pod.cpu_millis))
+            as f64;
+        let rem_mem = self
+            .spec
+            .mem_allocatable_mib
+            .saturating_sub(self.used_mem_mib.saturating_add(pod.mem_mib))
+            as f64;
+        (((rem_cpu / alloc_cpu) + (rem_mem / alloc_mem)) * 5000.0) as u64
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+struct PendingItem {
+    priority: i32,
+    created_at_ns: u64,
+    key: String,
+}
+
+impl Ord for PendingItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Higher priority first; earlier created_at_ns first; lexicographically smaller key first.
+        self.priority
+            .cmp(&other.priority)
+            .then_with(|| other.created_at_ns.cmp(&self.created_at_ns))
+            .then_with(|| other.key.cmp(&self.key))
+    }
+}
+
+impl PartialOrd for PendingItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+struct ClusterCache {
+    nodes: HashMap<String, NodeState>,
+    pods: HashMap<String, Pod>,
+    pending_heap: BinaryHeap<PendingItem>,
+    unschedulable: HashSet<String>,
+}
+
+impl ClusterCache {
+    fn new() -> Self {
+        Self {
+            nodes: HashMap::new(),
+            pods: HashMap::new(),
+            pending_heap: BinaryHeap::new(),
+            unschedulable: HashSet::new(),
+        }
+    }
+
+    fn rebuild_from_store(&mut self, store: &Store) {
+        self.nodes.clear();
+        self.pods.clear();
+        self.pending_heap.clear();
+        self.unschedulable.clear();
+
+        for entry in store.list_prefix(NODES_PREFIX) {
+            if let Ok(node) = Node::decode(&entry.value) {
+                self.nodes.insert(node.name.clone(), NodeState::new(node));
+            }
+        }
+
+        for entry in store.list_prefix(PODS_PREFIX) {
+            if let Ok(pod) = Pod::decode(&entry.value) {
+                let key = pod.key();
+                if pod.is_bound()
+                    && let Some(node_name) = &pod.node_name
+                    && let Some(ns) = self.nodes.get_mut(node_name)
+                    && ns.bound_pods.insert(key.clone())
+                {
+                    ns.used_cpu_millis += pod.cpu_millis;
+                    ns.used_mem_mib += pod.mem_mib;
+                } else if pod.phase == PodPhase::Pending {
+                    self.pending_heap.push(PendingItem {
+                        priority: pod.priority,
+                        created_at_ns: pod.created_at_ns,
+                        key: key.clone(),
+                    });
+                }
+                self.pods.insert(key, pod);
+            }
+        }
+    }
+
+    fn wake_unschedulable(&mut self) {
+        for key in self.unschedulable.drain() {
+            if let Some(pod) = self.pods.get(&key)
+                && pod.phase == PodPhase::Pending
+            {
+                self.pending_heap.push(PendingItem {
+                    priority: pod.priority,
+                    created_at_ns: pod.created_at_ns,
+                    key,
+                });
+            }
+        }
+    }
+
+    fn release_pod_from_node(&mut self, key: &str, prev: &Pod) -> bool {
+        if prev.is_bound()
+            && let Some(old_node) = &prev.node_name
+            && let Some(ns) = self.nodes.get_mut(old_node)
+            && ns.bound_pods.remove(key)
+        {
+            ns.used_cpu_millis = ns.used_cpu_millis.saturating_sub(prev.cpu_millis);
+            ns.used_mem_mib = ns.used_mem_mib.saturating_sub(prev.mem_mib);
+            return true;
+        }
+        false
+    }
+
+    fn apply_event(&mut self, ev: WatchEvent) {
+        if ev.key.starts_with(NODES_PREFIX) {
+            let name = String::from_utf8_lossy(&ev.key[NODES_PREFIX.len()..]).into_owned();
+            match ev.kind {
+                WatchEventKind::Put => {
+                    if let Some(val) = ev.value
+                        && let Ok(node) = Node::decode(&val)
+                    {
+                        if let Some(existing) = self.nodes.get_mut(&node.name) {
+                            existing.spec = node;
+                        } else {
+                            self.nodes.insert(node.name.clone(), NodeState::new(node));
+                        }
+                        self.wake_unschedulable();
+                    }
+                }
+                WatchEventKind::Delete => {
+                    self.nodes.remove(&name);
+                }
+            }
+            return;
+        }
+
+        if ev.key.starts_with(PODS_PREFIX) {
+            let key = String::from_utf8_lossy(&ev.key).into_owned();
+            match ev.kind {
+                WatchEventKind::Put => {
+                    if let Some(val) = ev.value
+                        && let Ok(pod) = Pod::decode(&val)
+                    {
+                        let mut freed = false;
+                        if let Some(prev) = self.pods.get(&key).cloned() {
+                            let same_binding = prev.is_bound()
+                                && pod.is_bound()
+                                && prev.node_name == pod.node_name
+                                && prev.cpu_millis == pod.cpu_millis
+                                && prev.mem_mib == pod.mem_mib;
+                            if !same_binding {
+                                freed = self.release_pod_from_node(&key, &prev);
+                            }
+                        }
+
+                        if pod.is_bound()
+                            && let Some(node_name) = &pod.node_name
+                            && let Some(ns) = self.nodes.get_mut(node_name)
+                            && ns.bound_pods.insert(key.clone())
+                        {
+                            ns.used_cpu_millis += pod.cpu_millis;
+                            ns.used_mem_mib += pod.mem_mib;
+                        } else if pod.phase == PodPhase::Pending {
+                            self.unschedulable.remove(&key);
+                            self.pending_heap.push(PendingItem {
+                                priority: pod.priority,
+                                created_at_ns: pod.created_at_ns,
+                                key: key.clone(),
+                            });
+                        }
+
+                        self.pods.insert(key, pod);
+                        if freed {
+                            self.wake_unschedulable();
+                        }
+                    }
+                }
+                WatchEventKind::Delete => {
+                    self.unschedulable.remove(&key);
+                    if let Some(prev) = self.pods.remove(&key)
+                        && self.release_pod_from_node(&key, &prev)
+                    {
+                        self.wake_unschedulable();
+                    }
+                }
+            }
+        }
+    }
+
+    fn select_best_node(&self, pod: &Pod) -> Option<String> {
+        let mut best: Option<(u64, &str)> = None;
+        for ns in self.nodes.values() {
+            if !ns.fits(pod) {
+                continue;
+            }
+            let sc = ns.score(pod);
+            let name = ns.spec.name.as_str();
+            let better = match best {
+                None => true,
+                Some((best_sc, best_name)) => sc > best_sc || (sc == best_sc && name < best_name),
+            };
+            if better {
+                best = Some((sc, name));
+            }
+        }
+        best.map(|(_, name)| name.to_owned())
+    }
+}
+
+/// Event-driven, 100% in-memory scheduler with zero polling and strict zero-overcommit accounting.
+pub struct Scheduler {
+    store: Arc<Store>,
+    config: SchedulerConfig,
+}
+
+impl Scheduler {
+    pub fn new(store: Arc<Store>, config: SchedulerConfig) -> Self {
+        Self { store, config }
+    }
+
+    pub async fn run<F>(self, shutdown: F)
+    where
+        F: Future<Output = ()>,
+    {
+        // Subscribe BEFORE initial snapshot load so zero events are missed.
+        let mut watch = self.store.watch(b"".as_slice());
+        let mut cache = ClusterCache::new();
+        cache.rebuild_from_store(&self.store);
+        self.schedule_pending(&mut cache).await;
+
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut shutdown => break,
+                ev_res = watch.recv() => {
+                    let mut need_resync = false;
+                    match ev_res {
+                        Ok(ev) => cache.apply_event(ev),
+                        Err(WatchError::Lagged(_)) => need_resync = true,
+                        Err(WatchError::Closed) => break,
+                    }
+
+                    // Drain any burst events already queued before scheduling.
+                    if !need_resync {
+                        loop {
+                            match watch.try_recv() {
+                                Ok(Some(ev)) => cache.apply_event(ev),
+                                Ok(None) => break,
+                                Err(WatchError::Lagged(_)) => {
+                                    need_resync = true;
+                                    break;
+                                }
+                                Err(WatchError::Closed) => return,
+                            }
+                        }
+                    }
+
+                    if need_resync {
+                        cache.rebuild_from_store(&self.store);
+                    }
+                    self.schedule_pending(&mut cache).await;
+                }
+            }
+        }
+    }
+
+    async fn schedule_pending(&self, cache: &mut ClusterCache) {
+        let mut last_rev = 0u64;
+
+        while let Some(item) = cache.pending_heap.pop() {
+            let Some(mut pod) = cache.pods.get(&item.key).cloned() else {
+                continue;
+            };
+            if pod.phase != PodPhase::Pending {
+                continue;
+            }
+
+            if let Some(node_name) = cache.select_best_node(&pod) {
+                // Immediately reserve CPU/memory in RAM before writing binding to store.
+                if let Some(ns) = cache.nodes.get_mut(&node_name)
+                    && ns.bound_pods.insert(item.key.clone())
+                {
+                    ns.used_cpu_millis += pod.cpu_millis;
+                    ns.used_mem_mib += pod.mem_mib;
+                }
+
+                pod.phase = PodPhase::Scheduled;
+                pod.node_name = Some(node_name);
+                pod.scheduled_at_ns = now_ns();
+                let encoded = pod.encode();
+                cache.pods.insert(item.key.clone(), pod);
+
+                if let Ok(receipt) = self.store.put(item.key, encoded) {
+                    last_rev = last_rev.max(receipt.revision);
+                }
+            } else {
+                cache.unschedulable.insert(item.key);
+            }
+        }
+
+        if self.config.durable_bindings && last_rev > 0 {
+            let _ = self.store.wait_durable(last_rev).await;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ClusterUsageSummary {
+    pub node_count: usize,
+    pub scheduled_pods: usize,
+    pub pending_pods: usize,
+    pub total_used_cpu_millis: u64,
+    pub total_used_mem_mib: u64,
+}
+
+/// Independent invariant verifier: inspects the live `tachyk-store` directly and asserts
+/// 0 CPU overcommits, 0 memory overcommits, and 0 double-bindings across all nodes.
+pub fn verify_no_overcommit(store: &Store) -> Result<ClusterUsageSummary, String> {
+    let mut nodes: HashMap<String, (Node, u64, u64)> = HashMap::new();
+    for entry in store.list_prefix(NODES_PREFIX) {
+        let node = Node::decode(&entry.value).map_err(|e| format!("decode node: {e}"))?;
+        nodes.insert(node.name.clone(), (node, 0, 0));
+    }
+
+    let mut summary = ClusterUsageSummary {
+        node_count: nodes.len(),
+        ..ClusterUsageSummary::default()
+    };
+    let mut seen_pods: HashSet<String> = HashSet::new();
+
+    for entry in store.list_prefix(PODS_PREFIX) {
+        let pod = Pod::decode(&entry.value).map_err(|e| format!("decode pod: {e}"))?;
+        let key = pod.key();
+        if !seen_pods.insert(key.clone()) {
+            return Err(format!("duplicate pod detected: {key}"));
+        }
+        if pod.is_bound() {
+            let node_name = pod
+                .node_name
+                .as_ref()
+                .ok_or_else(|| format!("bound pod {key} missing node_name"))?;
+            let (node, used_cpu, used_mem) = nodes
+                .get_mut(node_name)
+                .ok_or_else(|| format!("pod {key} bound to unknown node {node_name}"))?;
+            *used_cpu += pod.cpu_millis;
+            *used_mem += pod.mem_mib;
+            if *used_cpu > node.cpu_allocatable_millis {
+                return Err(format!(
+                    "CPU overcommit on node {}: used {} > allocatable {}",
+                    node.name, *used_cpu, node.cpu_allocatable_millis
+                ));
+            }
+            if *used_mem > node.mem_allocatable_mib {
+                return Err(format!(
+                    "Memory overcommit on node {}: used {} > allocatable {}",
+                    node.name, *used_mem, node.mem_allocatable_mib
+                ));
+            }
+            summary.scheduled_pods += 1;
+            summary.total_used_cpu_millis += pod.cpu_millis;
+            summary.total_used_mem_mib += pod.mem_mib;
+        } else if pod.phase == PodPhase::Pending {
+            summary.pending_pods += 1;
+        }
+    }
+
+    Ok(summary)
+}

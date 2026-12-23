@@ -1,0 +1,23 @@
+[package]
+name = "tachyk-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+libc.workspace = true
+rustls.workspace = true
+socket2.workspace = true
+tachyk-security = { path = "../tachyk-security" }
+tachyk-store = { path = "../tachyk-store" }
+tachyk-wal = { path = "../tachyk-wal" }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+
+[dev-dependencies]
+tachyk-compat = { path = "../tachyk-compat" }
+tachyk-net = { path = "../tachyk-net" }
+tachyk-scheduler = { path = "../tachyk-scheduler" }
+tempfile.workspace = true

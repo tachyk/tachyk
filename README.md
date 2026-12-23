@@ -1,0 +1,155 @@
+# tachyk
+
+RAM-first, Kubernetes-compatible container orchestrator in Rust.
+
+A single ~7 MiB static binary (6.7 MiB measured, release + LTO) that contains the
+control plane, scheduler, node agent, service networking and Raft replication.
+State lives in memory and is made durable by an async group-commit WAL on
+`io_uring`. No etcd, no external database.
+
+- Sub-millisecond reads (38 µs p50 over UDS, 8 threads)
+- Group-commit WAL with `io_uring` SQPOLL, `fdatasync` barrier per batch
+- 3-node Raft HA with quorum-lease reads and sub-second leader failover
+- OCI runtime support (`crun`, `runc`), Linux-namespace and sandbox runtimes
+- mTLS (TLS 1.3) + RBAC on every client connection
+- Kubernetes YAML compatible: `Deployment`, `Service`, `ConfigMap`, ...
+- 17.8 MiB idle RSS
+
+> Status: v0.1.0. APIs and on-disk formats may change before 1.0.
+
+## Architecture
+
+```
+            kubectl / helm          tachyk CLI           dashboard*
+                 │ HTTP/JSON           │ binary proto        │
+                 ▼                     ▼                     ▼
+          ┌──────────────┐     ┌─────────────────────────────────┐
+          │ k8s HTTP shim│────▶│ API server (UDS / TCP / mTLS)   │
+          └──────────────┘     │   RBAC · admission · watch      │
+                               └───────────────┬─────────────────┘
+                                               │
+                 ┌─────────────────────────────┼─────────────────────┐
+                 ▼                             ▼                     ▼
+        ┌─────────────────┐          ┌──────────────────┐   ┌────────────────┐
+        │ in-memory store │◀────────▶│ Raft (3/5 nodes) │   │   scheduler    │
+        │  MVCC, watches  │          │  lease reads     │   └───────┬────────┘
+        └────────┬────────┘          └──────────────────┘           │
+                 ▼                                                  ▼
+        ┌─────────────────┐                               ┌──────────────────┐
+        │ group-commit WAL│                               │ node agent       │
+        │ io_uring SQPOLL │                               │ crun/runc · netns│
+        │ + snapshots     │                               │ OCI image pull   │
+        └─────────────────┘                               └──────────────────┘
+                                                          * enterprise module
+```
+
+Workspace crates: `tachyk-wal`, `tachyk-store`, `tachyk-api`, `tachyk-raft`,
+`tachyk-scheduler`, `tachyk-agent`, `tachyk-net`, `tachyk-security`,
+`tachyk-compat`, `tachyk-cli`.
+
+## Benchmarks
+
+Measured 2026-12-23 on a Scaleway `GP1-S` instance (`fr-par-1`):
+AMD EPYC (7402P), 8 dedicated vCPU, 31 GiB RAM, no swap, Ubuntu 24.04 LTS,
+Linux 6.8.0, 279 GiB local virtio volume (ext4). `fio` 4K write +
+`fsync=1` at QD1: 98 IOPS, p99 18.74 ms. All systems ran on the same
+instance and volume: `tachyk 0.1.0`, `etcd v3.7.5`, and
+`kube-apiserver v1.38.0` backed by local `etcd v3.7.5`.
+8 client threads, 256 B values.
+
+### Single node
+
+| System | Read (ops/s, p50) | Hot write (ops/s, p50) | Durable write, fdatasync (ops/s, p50 / p99) | Idle RSS |
+| --- | ---: | ---: | ---: | ---: |
+| tachyk UDS, io_uring SQPOLL | 197,306 (38.3 µs) | 160,473 (48.2 µs) | 1,037 (8.49 / 18.17 ms) | 17.8 MiB |
+| tachyk TCP, io_uring SQPOLL | 122,692 (61.5 µs) | 103,375 (76.6 µs) | 1,125 (8.50 / 13.87 ms) | 17.8 MiB |
+| tachyk TCP, pwrite+fdatasync | 121,159 (62.2 µs) | 115,787 (64.9 µs) | 1,074 (8.19 / 16.94 ms) | 17.8 MiB |
+| tachyk mTLS TLS 1.3 + RBAC | 93,990 (69.3 µs) | 88,284 (75.2 µs) | 1,184 (8.02 / 13.74 ms) | ~18 MiB |
+| etcd v3.7.5 (1 node) | 2,031 (3.63 ms) | — | 574 (10.38 / 138.34 ms) | 28.2 MiB |
+| kube-apiserver v1.38.0 + etcd | 184 (41.32 ms) | — | 157 (49.45 / 84.68 ms) | 228.3 MiB |
+
+### 3-node HA
+
+| Metric | tachyk Raft | etcd v3.7.5 |
+| --- | ---: | ---: |
+| Quorum-lease read | 84,719 ops/s (86.9 µs p50) | 2,003 ops/s (3.62 ms p50) |
+| Durable quorum write | 281 ops/s (p99 40.46 ms) | 284 ops/s (p99 177.12 ms) |
+| Hot-batch quorum write | 12,914 ops/s (423.9 µs p50) | — |
+| Leader SIGKILL failover | 231 ms | — |
+| Total RSS, 3 nodes | 83.7 MiB | 112.0 MiB |
+
+A second run on a fresh `GP1-S` instance with 5 consecutive leader
+`SIGKILL`s measured failover of 308–538 ms (median 338 ms), 0 lost commits.
+
+### Node agent cold start (second run, `crun 1.14.1`)
+
+| Runtime | Sequential p50 | 100-pod burst |
+| --- | ---: | ---: |
+| OCI (`crun 1.14.1`) | 15.74 ms | 110.2 pods/s (907 ms) |
+| linux-ns | 4.63 ms | 450.3 pods/s (222 ms) |
+| sandbox | 3.58 ms | 405.6 pods/s (247 ms) |
+
+Other: scheduler places 10,000 pods on 100 nodes in 79 ms; RBAC check
+297.8 ns/op; 1,000 Kubernetes manifests parsed and applied in 77.32 ms.
+
+Numbers depend heavily on storage sync latency. Run `tachyk bench` on your
+own hardware before drawing conclusions.
+
+## Quickstart
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/install.sh | sh
+```
+
+Single node:
+
+```sh
+tachyk serve --data-dir /var/lib/tachyk
+```
+
+With the Kubernetes HTTP shim, so `kubectl` and Helm work unchanged:
+
+```sh
+tachyk serve --data-dir /var/lib/tachyk --k8s-http 127.0.0.1:6443
+kubectl --server http://127.0.0.1:6443 get pods
+```
+
+Apply manifests and pull images:
+
+```sh
+tachyk apply -f deploy.yaml
+tachyk image pull docker.io/library/nginx:1.27
+```
+
+3-node Raft cluster:
+
+```sh
+tachyk serve --node-id 1 --raft-addr 10.0.0.1:7400 --peers 1=10.0.0.1:7400,2=10.0.0.2:7400,3=10.0.0.3:7400
+tachyk serve --node-id 2 --raft-addr 10.0.0.2:7400 --peers 1=10.0.0.1:7400,2=10.0.0.2:7400,3=10.0.0.3:7400
+tachyk serve --node-id 3 --raft-addr 10.0.0.3:7400 --peers 1=10.0.0.1:7400,2=10.0.0.2:7400,3=10.0.0.3:7400
+```
+
+Dashboard (enterprise):
+
+```sh
+tachyk license verify /etc/tachyk/license.json
+tachyk serve --dashboard 127.0.0.1:8080
+```
+
+## Building
+
+```sh
+cargo build --release
+./target/release/tachyk --version
+```
+
+Requires Rust stable (edition 2024) and Linux ≥ 5.10 for `io_uring`;
+older kernels fall back to `pwrite` + `fdatasync`.
+
+## License
+
+The core is licensed under the [Apache License, Version 2.0](LICENSE).
+
+Optional `tachyk-enterprise` modules (multi-cluster federation, tamper-evident
+audit log, live dashboard, commercial SLA) are distributed separately under the
+[Enterprise Addendum](LICENSE-ENTERPRISE.md). The core never requires a license key.

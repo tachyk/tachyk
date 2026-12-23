@@ -1,0 +1,19 @@
+[package]
+name = "tachyk-raft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+crc32fast.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+tachyk-api = { path = "../tachyk-api" }
+tachyk-store = { path = "../tachyk-store" }
+tachyk-wal = { path = "../tachyk-wal" }
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

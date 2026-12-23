@@ -1,0 +1,1417 @@
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+mod agent_cli;
+mod net_cli;
+mod raft_cli;
+mod sched_cli;
+mod sec_cli;
+
+use bytes::Bytes;
+use sched_cli::{DeployCmd, NodeCmd, PodCmd};
+use tachyk_scheduler::{DeploymentReconciler, ReconcilerConfig, Scheduler, SchedulerConfig};
+use clap::{Parser, Subcommand};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::Instant;
+use tachyk_api::{Client, Endpoint, Server, ServerSecurity};
+use tachyk_store::{Store, StoreConfig, WatchEventKind};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "tachyk",
+    version,
+    about = "tachyk — in-memory container orchestrator CLI (State-Store, Async WAL & Binary Low-Latency API)"
+)]
+struct Cli {
+    /// Directory storing WAL and snapshot files (used for local mode and \`serve\`).
+    #[arg(long, env = "TACHYK_DATA_DIR", default_value = "./.tachyk-data", global = true)]
+    data_dir: PathBuf,
+
+    /// Remote tachyk daemon endpoint (e.g. \`127.0.0.1:7443\` or \`unix:///tmp/tachyk.sock\`).
+    #[arg(long, env = "TACHYK_ADDR", global = true)]
+    addr: Option<String>,
+
+    /// Cluster CA PEM file for client mTLS connections.
+    #[arg(long, env = "TACHYK_TLS_CA", global = true)]
+    tls_ca: Option<PathBuf>,
+
+    /// Certificate PEM file for mTLS (server cert on `serve`, client cert on client commands).
+    #[arg(long, env = "TACHYK_TLS_CERT", global = true)]
+    tls_cert: Option<PathBuf>,
+
+    /// Private key PEM file for mTLS (server key on `serve`, client key on client commands).
+    #[arg(long, env = "TACHYK_TLS_KEY", global = true)]
+    tls_key: Option<PathBuf>,
+
+    /// TLS SNI server name (default: localhost).
+    #[arg(long, default_value = "localhost", global = true)]
+    tls_server_name: String,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Run the tachyk binary API server over TCP or Unix Domain Socket.
+    Serve {
+        /// Listen address (e.g. 127.0.0.1:7443 or unix:///tmp/tachyk.sock).
+        #[arg(long, default_value = "127.0.0.1:7443")]
+        listen: String,
+        /// Run the event-driven in-memory scheduler & deployment reconciler live.
+        #[arg(long)]
+        scheduler: bool,
+        /// Wait for fdatasync durability on every scheduler binding batch.
+        #[arg(long)]
+        durable_bindings: bool,
+        /// Disable MVCC history retention for steady-state memory benchmarks.
+        #[arg(long)]
+        no_history: bool,
+        /// Best-effort CPU core pinning for the dedicated WAL writer thread.
+        #[arg(long)]
+        pin_cores: bool,
+        /// Best-effort mlockall() to lock process memory in RAM (non-fatal fallback if unprivileged).
+        #[arg(long)]
+        mlock: bool,
+        /// Disable Linux io_uring WAL backend (forces pwrite+fdatasync for A/B testing).
+        #[arg(long)]
+        disable_io_uring: bool,
+        /// Raft node ID (enables multi-node HA Raft mode when set with --raft-addr).
+        #[arg(long)]
+        node_id: Option<u64>,
+        /// TCP listen address for Raft peer-to-peer consensus RPCs (host:port).
+        #[arg(long)]
+        raft_addr: Option<std::net::SocketAddr>,
+        /// Comma-separated Raft peers in id=host:port format (e.g. 1=127.0.0.1:7501,2=127.0.0.1:7502,3=127.0.0.1:7503).
+        #[arg(long, default_value = "")]
+        peers: String,
+
+        /// Client CA PEM file to verify mTLS client certificates.
+        #[arg(long)]
+        tls_client_ca: Option<PathBuf>,
+        /// Enable built-in in-memory RBAC enforcement (default admin + viewer roles).
+        #[arg(long)]
+        rbac: bool,
+        /// Path to non-blocking JSONL security audit log.
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
+        /// Optional HTTP/1.1 Kubernetes API compatibility shim listen address (e.g. 127.0.0.1:6443).
+        #[arg(long)]
+        k8s_http: Option<std::net::SocketAddr>,
+        /// Optional embedded live web dashboard HTTP listen address (e.g. 127.0.0.1:8080).
+        #[arg(long)]
+        dashboard: Option<std::net::SocketAddr>,
+    },
+    /// Pull and unpack OCI container images into the local content-addressed rootfs cache.
+    Image {
+        #[command(subcommand)]
+        cmd: ImageCmd,
+    },
+    /// Verify and inspect offline Ed25519 enterprise licenses.
+    License {
+        #[command(subcommand)]
+        cmd: LicenseCmd,
+    },
+    /// Generate and issue zero-dependency cluster CA, server, and client mTLS certificates.
+    Cert {
+        #[command(subcommand)]
+        cmd: sec_cli::CertCmd,
+    },
+    /// Inspect and evaluate built-in in-memory RBAC policies.
+    Rbac {
+        #[command(subcommand)]
+        cmd: sec_cli::RbacCmd,
+    },
+    /// Apply standard Kubernetes YAML manifests (v1 Pod, v1 Service, apps/v1 Deployment).
+    Apply {
+        /// Path to Kubernetes YAML file (supports multi-document --- manifests).
+        #[arg(short = 'f', long = "file")]
+        file: PathBuf,
+        /// Validate and print parsed resources without writing to the store.
+        #[arg(long)]
+        dry_run: bool,
+        /// Wait for fdatasync durability on every applied resource.
+        #[arg(long)]
+        durable: bool,
+    },
+    /// Benchmark mTLS TLS 1.3 overhead, in-memory RBAC latency, and bulk Kubernetes YAML apply.
+    BenchSecurity {
+        #[arg(long, default_value_t = 8)]
+        threads: usize,
+        #[arg(long, default_value_t = 4_000)]
+        ops_per_thread: usize,
+        #[arg(long, default_value_t = 500)]
+        durable_ops_per_thread: usize,
+        #[arg(long, default_value_t = 1_000)]
+        manifests: usize,
+    },
+    /// Manage cluster Nodes.
+    Node {
+        #[command(subcommand)]
+        cmd: NodeCmd,
+    },
+    /// Manage Pods.
+    Pod {
+        #[command(subcommand)]
+        cmd: PodCmd,
+    },
+    /// Manage Deployments.
+    Deploy {
+        #[command(subcommand)]
+        cmd: DeployCmd,
+    },
+    /// Benchmark end-to-end event-driven scheduling (local in-process or remote via --addr).
+    BenchScheduler {
+        #[arg(long, default_value_t = 100)]
+        nodes: usize,
+        #[arg(long, default_value_t = 1_000)]
+        pods: usize,
+        #[arg(long)]
+        durable: bool,
+    },
+    /// Store or update a key-value entry.
+    Put {
+        key: String,
+        value: String,
+        /// Do not explicitly wait for fdatasync before returning.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Read a key from the in-memory store (optionally at a historical MVCC revision).
+    Get {
+        key: String,
+        #[arg(long)]
+        revision: Option<u64>,
+    },
+    /// Delete a key from the store.
+    Delete {
+        key: String,
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// List keys matching an optional prefix.
+    List {
+        #[arg(default_value = "")]
+        prefix: String,
+    },
+    /// Watch real-time Put/Delete events matching an optional prefix.
+    Watch {
+        #[arg(default_value = "")]
+        prefix: String,
+        /// Stop after receiving N events (0 = stream forever).
+        #[arg(long, default_value_t = 0)]
+        count: usize,
+    },
+    /// Run the portable Node-Agent (registers node, watches scheduled pods, executes isolated workloads).
+    Agent {
+        /// Unique node name registered in tachyk serve.
+        #[arg(long)]
+        node: String,
+        /// Override auto-detected CPU capacity in millicores.
+        #[arg(long)]
+        cpu_m: Option<u64>,
+        /// Override auto-detected memory capacity in MiB.
+        #[arg(long)]
+        mem_mib: Option<u64>,
+        /// Isolation backend: auto | oci | linux-ns | sandbox.
+        #[arg(long, default_value = "auto")]
+        runtime: String,
+        /// Working directory for per-pod sandboxes and logs.
+        #[arg(long)]
+        work_dir: Option<PathBuf>,
+        /// Node heartbeat interval in milliseconds.
+        #[arg(long, default_value_t = 5000)]
+        heartbeat_ms: u64,
+        /// Persist pod status transitions durably (fdatasync) on the server.
+        #[arg(long)]
+        durable: bool,
+    },
+    /// Benchmark end-to-end Pod cold-start (Put -> Scheduled -> Agent Spawn -> Running -> Succeeded).
+    BenchAgent {
+        /// Number of pods to execute.
+        #[arg(long, default_value_t = 100)]
+        pods: usize,
+        /// Run sequentially (1 pod at a time) instead of concurrent burst.
+        #[arg(long)]
+        sequential: bool,
+        /// Workload binary to execute inside each pod.
+        #[arg(long, default_value = "/bin/true")]
+        cmd: String,
+        /// Optional arguments passed to --cmd.
+        #[arg(long = "arg")]
+        args: Vec<String>,
+    },
+    /// Manage Services and view matched Pod endpoints.
+    Svc {
+        #[command(subcommand)]
+        cmd: net_cli::SvcCmd,
+    },
+    /// Run the lean networking daemon (Watch EndpointRegistry + In-Memory UDP DNS + L4 TCP Proxy).
+    Net {
+        /// UDP bind address for the in-memory DNS server.
+        #[arg(long, default_value = "127.0.0.1:5353")]
+        dns_bind: std::net::SocketAddr,
+        /// TCP bind address for the L4 service proxy.
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        proxy_bind: std::net::SocketAddr,
+        /// Optional target service (<ns>/<name>) to route proxy traffic to.
+        #[arg(long)]
+        proxy_service: Option<String>,
+    },
+    /// Benchmark In-Memory DNS QPS, Endpoint Convergence, and L4 Proxy throughput/latency.
+    BenchNet {
+        /// Live tachyk net DNS UDP address.
+        #[arg(long, default_value = "127.0.0.1:5353")]
+        dns_addr: std::net::SocketAddr,
+        /// Live tachyk net L4 TCP proxy address.
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        proxy_addr: std::net::SocketAddr,
+        /// Number of UDP DNS queries per phase.
+        #[arg(long, default_value_t = 40_000)]
+        dns_ops: usize,
+        /// Concurrent client worker tasks.
+        #[arg(long, default_value_t = 8)]
+        threads: usize,
+        /// Number of endpoint convergence updates (Pod Put -> Watch -> DNS visible).
+        #[arg(long, default_value_t = 1_000)]
+        convergence_ops: usize,
+        /// Number of small TCP RPC roundtrips through the L4 proxy.
+        #[arg(long, default_value_t = 20_000)]
+        rpc_ops: usize,
+        /// Payload volume in MiB for the L4 proxy streaming throughput test.
+        #[arg(long, default_value_t = 256)]
+        stream_mib: usize,
+    },
+    /// Inspect Raft HA cluster status.
+    Cluster {
+        #[command(subcommand)]
+        cmd: raft_cli::ClusterCmd,
+    },
+    /// Benchmark 3-node Raft HA quorum writes and reads.
+    BenchRaft {
+        /// Comma-separated API endpoints of the Raft cluster nodes.
+        #[arg(long)]
+        addrs: String,
+        /// Number of quorum write ops for MT benchmarks.
+        #[arg(long, default_value_t = 4_000)]
+        write_ops: usize,
+        /// Number of read ops for MT read benchmark.
+        #[arg(long, default_value_t = 40_000)]
+        read_ops: usize,
+        /// Concurrent client worker tasks.
+        #[arg(long, default_value_t = 8)]
+        threads: usize,
+        /// Value payload size in bytes.
+        #[arg(long, default_value_t = 256)]
+        value_size: usize,
+    },
+    /// Show store, WAL, snapshot, and recovery status.
+    Status,
+    /// Persist an atomic snapshot and compact the WAL.
+    Snapshot,
+    /// Run reproducible latency, throughput, and RSS memory benchmarks (local or remote via --addr).
+    Bench {
+        /// Number of operations for read and hot-path write phases.
+        #[arg(long, default_value_t = 100_000)]
+        ops: usize,
+        /// Number of worker threads / concurrent connections.
+        #[arg(long, default_value_t = 8)]
+        threads: usize,
+        /// Value payload size in bytes.
+        #[arg(long, default_value_t = 256)]
+        value_size: usize,
+        /// Number of durable group-committed writes across worker threads.
+        #[arg(long, default_value_t = 4_000)]
+        durable_ops: usize,
+        /// Number of baseline synchronous unbatched fdatasync writes (local mode only).
+        #[arg(long, default_value_t = 500)]
+        baseline_ops: usize,
+    },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    if let Err(err) = rt.block_on(run(cli)) {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    match cli.command {
+        Commands::Serve {
+            listen,
+            scheduler,
+            durable_bindings,
+            no_history,
+            pin_cores,
+            mlock,
+            disable_io_uring,
+            node_id,
+            raft_addr,
+            peers,
+            tls_client_ca,
+            rbac,
+            audit_log,
+            k8s_http,
+            dashboard,
+        } => {
+            let caps = tachyk_api::probe_and_apply_process_tuning(mlock);
+            let endpoint = Endpoint::parse(&listen)?;
+            let wal_cfg = tachyk_wal::WalConfig {
+                pin_writer_core: pin_cores,
+                enable_io_uring: !disable_io_uring,
+                ..tachyk_wal::WalConfig::default()
+            };
+            let cfg = StoreConfig {
+                wal: wal_cfg,
+                keep_history: !no_history,
+                watch_capacity: 32_768,
+            };
+            let store = Arc::new(Store::open(&cli.data_dir, cfg)?);
+            let mut raft_shutdown_tx: Option<tokio::sync::oneshot::Sender<()>> = None;
+            let mut raft_handle: Option<tokio::task::JoinHandle<()>> = None;
+            let tls_cfg = match (&cli.tls_cert, &cli.tls_key, &tls_client_ca) {
+                (Some(c), Some(k), Some(ca)) => {
+                    Some(tachyk_security::build_server_tls_config(c, k, ca)?)
+                }
+                (None, None, None) => None,
+                _ => {
+                    return Err(
+                        "mTLS requires all three of --tls-cert, --tls-key, and --tls-client-ca"
+                            .into(),
+                    );
+                }
+            };
+            let rbac_eng = if rbac {
+                Some(tachyk_security::RbacEngine::with_default_roles())
+            } else {
+                None
+            };
+            let audit = match audit_log {
+                Some(p) => Some(tachyk_security::AuditLogger::open(&p)?),
+                None => None,
+            };
+            let security = if tls_cfg.is_some() || rbac_eng.is_some() || audit.is_some() {
+                Some(ServerSecurity {
+                    tls_config: tls_cfg,
+                    rbac: rbac_eng,
+                    audit,
+                })
+            } else {
+                None
+            };
+            let server = if let (Some(nid), Some(raddr)) = (node_id, raft_addr) {
+                let peer_list = raft_cli::parse_peers(&peers, nid)?;
+                let rcfg = tachyk_raft::RaftConfig {
+                    node_id: nid,
+                    data_dir: cli.data_dir.clone(),
+                    raft_addr: raddr,
+                    peers: peer_list,
+                    heartbeat_interval_ms: 40,
+                    election_timeout_min_ms: 150,
+                    election_timeout_max_ms: 300,
+                    max_batch_size: 256,
+                };
+                let raft = tachyk_raft::RaftNode::open(rcfg, Arc::clone(&store))?;
+                let (rtx, rrx) = tokio::sync::oneshot::channel::<()>();
+                let raft_bg = Arc::clone(&raft);
+                let rh = tokio::spawn(async move {
+                    let _ = raft_bg
+                        .run(async {
+                            let _ = rrx.await;
+                        })
+                        .await;
+                });
+                raft_shutdown_tx = Some(rtx);
+                raft_handle = Some(rh);
+                Server::bind_with_options(&endpoint, Arc::clone(&store), Some(raft), security).await?
+            } else {
+                Server::bind_with_options(&endpoint, Arc::clone(&store), None, security).await?
+            };
+            let bound = server.local_endpoint()?;
+            let wr = store.wal_runtime();
+            println!(
+                "tachyk serve listening on {bound} (data_dir={}, raft={:?}, scheduler={scheduler}, durable_bindings={durable_bindings}, wal={}, fallocate={}, reuseport={}, quickack={}, timerslack={}, mlock={})",
+                cli.data_dir.display(),
+                node_id,
+                wr.backend,
+                wr.fallocate_prealloc,
+                caps.reuseport,
+                caps.quickack,
+                caps.timerslack_1ns,
+                caps.mlock
+            );
+            let _ = std::io::stdout().flush();
+
+            let (stop_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+            let mut bg_tasks = Vec::new();
+            if scheduler {
+                let mut rx1 = stop_tx.subscribe();
+                bg_tasks.push(tokio::spawn(
+                    Scheduler::new(
+                        Arc::clone(&store),
+                        SchedulerConfig { durable_bindings },
+                    )
+                    .run(async move {
+                        let _ = rx1.recv().await;
+                    }),
+                ));
+                let mut rx2 = stop_tx.subscribe();
+                bg_tasks.push(tokio::spawn(
+                    DeploymentReconciler::new(
+                        Arc::clone(&store),
+                        ReconcilerConfig {
+                            durable: durable_bindings,
+                        },
+                    )
+                    .run(async move {
+                        let _ = rx2.recv().await;
+                    }),
+                ));
+            }
+
+            if let Some(k8s_addr) = k8s_http {
+                let mut rx_k8s = stop_tx.subscribe();
+                let st_k8s = Arc::clone(&store);
+                println!("tachyk k8s HTTP/JSON shim listening on http://{k8s_addr}");
+                bg_tasks.push(tokio::spawn(async move {
+                    if let Err(e) = tachyk_compat::http_shim::serve_k8s_http_shim(
+                        k8s_addr,
+                        st_k8s,
+                        async move {
+                            let _ = rx_k8s.recv().await;
+                        },
+                    )
+                    .await
+                    {
+                        eprintln!("k8s-http server error: {e}");
+                    }
+                }));
+            }
+            if let Some(dash_addr) = dashboard {
+                let mut rx_dash = stop_tx.subscribe();
+                let st_dash = Arc::clone(&store);
+                let mode_str = if node_id.is_some() {
+                    format!("raft-node-{}", node_id.unwrap_or(0))
+                } else {
+                    "single-node".to_string()
+                };
+                println!("tachyk live dashboard listening on http://{dash_addr}");
+                bg_tasks.push(tokio::spawn(async move {
+                    if let Err(e) = tachyk_enterprise::dashboard::serve_dashboard(
+                        dash_addr,
+                        st_dash,
+                        mode_str,
+                        async move {
+                            let _ = rx_dash.recv().await;
+                        },
+                    )
+                    .await
+                    {
+                        eprintln!("dashboard server error: {e}");
+                    }
+                }));
+            }
+
+            let mut rx_srv = stop_tx.subscribe();
+            let stop_tx_sig = stop_tx.clone();
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                let _ = stop_tx_sig.send(());
+            });
+
+            server
+                .serve(async move {
+                    let _ = rx_srv.recv().await;
+                })
+                .await?;
+            let _ = stop_tx.send(());
+            for t in bg_tasks {
+                let _ = t.await;
+            }
+            if let Some(tx) = raft_shutdown_tx {
+                let _ = tx.send(());
+            }
+            if let Some(h) = raft_handle {
+                let _ = h.await;
+            }
+            return Ok(());
+        }
+        Commands::Image { cmd } => match cmd {
+            ImageCmd::Pull {
+                reference,
+                cache_dir,
+            } => {
+                let dir = cache_dir.unwrap_or_else(|| cli.data_dir.join("oci-cache"));
+                let rootfs = tachyk_agent::oci_image::pull_image(&reference, &dir).await?;
+                println!("Pulled {reference} -> rootfs: {}", rootfs.display());
+            }
+        },
+        Commands::License { cmd } => match cmd {
+            LicenseCmd::Verify { file, pubkey_b64 } => {
+                let payload = tachyk_enterprise::license::verify_license_file(
+                    &file,
+                    pubkey_b64.as_deref(),
+                )?;
+                println!(
+                    "License VALID: org={} tier={:?} max_nodes={} expires_at={} features={}",
+                    payload.org,
+                    payload.tier,
+                    payload.max_nodes,
+                    payload.expires_at,
+                    payload.features.join(",")
+                );
+            }
+            LicenseCmd::Status { file, pubkey_b64 } => {
+                let path = file.unwrap_or_else(|| cli.data_dir.join("license.json"));
+                if !path.exists() {
+                    println!(
+                        "License status: Community (no license file at {})",
+                        path.display()
+                    );
+                } else {
+                    match tachyk_enterprise::license::verify_license_file(
+                        &path,
+                        pubkey_b64.as_deref(),
+                    ) {
+                        Ok(p) => println!(
+                            "License status: {:?} (org={}, max_nodes={}, expires_at={})",
+                            p.tier, p.org, p.max_nodes, p.expires_at
+                        ),
+                        Err(e) => {
+                            return Err(format!("invalid license at {}: {e}", path.display()).into());
+                        }
+                    }
+                }
+            }
+        },
+        Commands::Cert { cmd } => {
+            sec_cli::run_cert_cmd(cmd)?;
+        }
+        Commands::Rbac { cmd } => {
+            sec_cli::run_rbac_cmd(cmd)?;
+        }
+        Commands::Apply {
+            file,
+            dry_run,
+            durable,
+        } => {
+            let tls_opts = sec_cli::ClientTlsOpts {
+                ca: cli.tls_ca.clone(),
+                cert: cli.tls_cert.clone(),
+                key: cli.tls_key.clone(),
+                server_name: cli.tls_server_name.clone(),
+            };
+            sec_cli::run_apply_cmd(
+                &cli.data_dir,
+                cli.addr.as_deref(),
+                &tls_opts,
+                &file,
+                dry_run,
+                durable,
+            )
+            .await?;
+        }
+        Commands::BenchSecurity {
+            threads,
+            ops_per_thread,
+            durable_ops_per_thread,
+            manifests,
+        } => {
+            sec_cli::run_bench_security(
+                threads,
+                ops_per_thread,
+                durable_ops_per_thread,
+                manifests,
+            )
+            .await?;
+        }
+        Commands::Node { cmd } => {
+            sched_cli::run_node_cmd(&cli.data_dir, cli.addr.as_deref(), cmd).await?;
+        }
+        Commands::Pod { cmd } => {
+            sched_cli::run_pod_cmd(&cli.data_dir, cli.addr.as_deref(), cmd).await?;
+        }
+        Commands::Deploy { cmd } => {
+            sched_cli::run_deploy_cmd(&cli.data_dir, cli.addr.as_deref(), cmd).await?;
+        }
+        Commands::Agent {
+            node,
+            cpu_m,
+            mem_mib,
+            runtime,
+            work_dir,
+            heartbeat_ms,
+            durable,
+        } => {
+            let addr = cli
+                .addr
+                .ok_or("--addr <uds|tcp> is required for tachyk agent")?;
+            agent_cli::run_agent_command(
+                addr,
+                node,
+                cpu_m,
+                mem_mib,
+                runtime,
+                work_dir,
+                heartbeat_ms,
+                durable,
+            ).await?;
+        }
+        Commands::BenchAgent {
+            pods,
+            sequential,
+            cmd,
+            args,
+        } => {
+            let addr = cli
+                .addr
+                .ok_or("--addr <uds|tcp> is required for tachyk bench-agent")?;
+            agent_cli::run_bench_agent(addr, pods, sequential, cmd, args).await?;
+        }
+        Commands::Svc { cmd } => {
+            net_cli::run_svc_cmd(&cli.data_dir, cli.addr.as_deref(), cmd).await?;
+        }
+        Commands::Net {
+            dns_bind,
+            proxy_bind,
+            proxy_service,
+        } => {
+            let addr = cli
+                .addr
+                .ok_or("--addr <uds|tcp> is required for tachyk net")?;
+            net_cli::run_net_daemon(addr, dns_bind, proxy_bind, proxy_service).await?;
+        }
+        Commands::BenchNet {
+            dns_addr,
+            proxy_addr,
+            dns_ops,
+            threads,
+            convergence_ops,
+            rpc_ops,
+            stream_mib,
+        } => {
+            let addr = cli
+                .addr
+                .ok_or("--addr <uds|tcp> is required for tachyk bench-net")?;
+            net_cli::run_bench_net(
+                addr,
+                dns_addr,
+                proxy_addr,
+                dns_ops,
+                threads,
+                convergence_ops,
+                rpc_ops,
+                stream_mib,
+            )
+            .await?;
+        }
+        Commands::Cluster { cmd } => {
+            raft_cli::run_cluster_cmd(cli.addr.as_deref(), cmd).await?;
+        }
+        Commands::BenchRaft {
+            addrs,
+            write_ops,
+            read_ops,
+            threads,
+            value_size,
+        } => {
+            raft_cli::run_bench_raft(addrs, write_ops, read_ops, threads, value_size).await?;
+        }
+        Commands::BenchScheduler {
+            nodes,
+            pods,
+            durable,
+        } => {
+            sched_cli::run_bench_scheduler(cli.addr.as_deref(), nodes, pods, durable).await?;
+        }
+        Commands::Put {
+            key,
+            value,
+            no_wait,
+        } => {
+            if let Some(addr) = &cli.addr {
+                let mut client = Client::connect(&Endpoint::parse(addr)?).await?;
+                let (rev, dur) = client
+                    .put(key.as_bytes(), value.as_bytes(), !no_wait)
+                    .await?;
+                println!("OK key={key} rev={rev} durable_rev={dur}");
+            } else {
+                let store = Store::open(&cli.data_dir, StoreConfig::default())?;
+                let receipt = store.put(key.clone(), value)?;
+                if !no_wait {
+                    store.wait_durable_blocking(receipt.revision)?;
+                }
+                println!(
+                    "OK key={key} rev={} durable_rev={}",
+                    receipt.revision,
+                    store.durable_revision()
+                );
+            }
+        }
+        Commands::Get { key, revision } => {
+            let entry = if let Some(addr) = &cli.addr {
+                let mut client = Client::connect(&Endpoint::parse(addr)?).await?;
+                match revision {
+                    Some(rev) => client.get_at_revision(key.as_bytes(), rev).await?,
+                    None => client.get(key.as_bytes()).await?,
+                }
+            } else {
+                let store = Store::open(&cli.data_dir, StoreConfig::default())?;
+                match revision {
+                    Some(rev) => store.get_at_revision(key.as_bytes(), rev),
+                    None => store.get(key.as_bytes()),
+                }
+            };
+            match entry {
+                Some(e) => {
+                    let val = String::from_utf8_lossy(&e.value);
+                    println!(
+                        "{val}\n(rev={} create_rev={} version={})",
+                        e.mod_revision, e.create_revision, e.version
+                    );
+                }
+                None => {
+                    eprintln!("NOT_FOUND key={key}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        Commands::Delete { key, no_wait } => {
+            if let Some(addr) = &cli.addr {
+                let mut client = Client::connect(&Endpoint::parse(addr)?).await?;
+                match client.delete(key.as_bytes(), !no_wait).await? {
+                    Some((rev, dur)) => {
+                        println!("DELETED key={key} rev={rev} durable_rev={dur}");
+                    }
+                    None => println!("NOT_FOUND key={key}"),
+                }
+            } else {
+                let store = Store::open(&cli.data_dir, StoreConfig::default())?;
+                match store.delete(key.as_bytes())? {
+                    Some(receipt) => {
+                        if !no_wait {
+                            store.wait_durable_blocking(receipt.revision)?;
+                        }
+                        println!(
+                            "DELETED key={key} rev={} durable_rev={}",
+                            receipt.revision,
+                            store.durable_revision()
+                        );
+                    }
+                    None => println!("NOT_FOUND key={key}"),
+                }
+            }
+        }
+        Commands::List { prefix } => {
+            let entries = if let Some(addr) = &cli.addr {
+                let mut client = Client::connect(&Endpoint::parse(addr)?).await?;
+                client.list_prefix(prefix.as_bytes()).await?
+            } else {
+                let store = Store::open(&cli.data_dir, StoreConfig::default())?;
+                store.list_prefix(prefix.as_bytes())
+            };
+            for e in &entries {
+                let k = String::from_utf8_lossy(&e.key);
+                let v = String::from_utf8_lossy(&e.value);
+                println!("{k}\t{v}\t(rev={} v={})", e.mod_revision, e.version);
+            }
+            println!("--- {} entries ---", entries.len());
+        }
+        Commands::Watch { prefix, count } => {
+            let Some(addr) = &cli.addr else {
+                return Err("watch requires --addr <endpoint> to connect to a running tachyk serve".into());
+            };
+            let client = Client::connect(&Endpoint::parse(addr)?).await?;
+            let mut stream = client.watch(prefix.as_bytes()).await?;
+            let mut seen = 0usize;
+            loop {
+                let ev = stream.recv().await?;
+                let kind = match ev.kind {
+                    WatchEventKind::Put => "PUT",
+                    WatchEventKind::Delete => "DELETE",
+                };
+                let k = String::from_utf8_lossy(&ev.key);
+                let v = ev
+                    .value
+                    .as_deref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+                println!("{kind}\trev={}\t{k}\t{v}", ev.revision);
+                seen += 1;
+                if count > 0 && seen >= count {
+                    break;
+                }
+            }
+        }
+        Commands::Status => {
+            let (label, st) = if let Some(addr) = &cli.addr {
+                let mut client = Client::connect(&Endpoint::parse(addr)?).await?;
+                (addr.clone(), client.status().await?)
+            } else {
+                let store = Store::open(&cli.data_dir, StoreConfig::default())?;
+                (cli.data_dir.display().to_string(), store.status())
+            };
+            println!("target:               {label}");
+            println!("revision:             {}", st.revision);
+            println!("durable_revision:     {}", st.durable_revision);
+            println!("live_keys:            {}", st.live_keys);
+            println!("shards:               {}", st.shard_count);
+            println!("wal_bytes:            {}", st.wal_bytes);
+            println!("snapshot_revision:    {}", st.snapshot_revision);
+            println!("recovered_wal_frames: {}", st.recovery.replayed_wal_entries);
+            println!("truncated_tail_bytes: {}", st.recovery.truncated_tail_bytes);
+            let caps = tachyk_api::probe_and_apply_process_tuning(false);
+            if cli.addr.is_none() {
+                let store = Store::open(&cli.data_dir, StoreConfig::default())?;
+                let wr = store.wal_runtime();
+                println!("wal_backend:          {}", wr.backend);
+                println!("fallocate_prealloc:   {}", wr.fallocate_prealloc);
+            }
+            println!("allocator:            mimalloc");
+            println!(
+                "os_capabilities:      cpus={} reuseport={} quickack={} timerslack_1ns={} core_pinning={} thp_madvise={}",
+                caps.cpu_count,
+                caps.reuseport,
+                caps.quickack,
+                caps.timerslack_1ns,
+                caps.core_pinning,
+                caps.thp_madvise
+            );
+        }
+        Commands::Snapshot => {
+            let stats = if let Some(addr) = &cli.addr {
+                let mut client = Client::connect(&Endpoint::parse(addr)?).await?;
+                client.snapshot().await?
+            } else {
+                let store = Store::open(&cli.data_dir, StoreConfig::default())?;
+                store.snapshot()?
+            };
+            println!(
+                "SNAPSHOT rev={} entries={} snapshot_bytes={} wal_bytes_after={}",
+                stats.snapshot_rev, stats.entry_count, stats.snapshot_bytes, stats.wal_bytes_after
+            );
+        }
+        Commands::Bench {
+            ops,
+            threads,
+            value_size,
+            durable_ops,
+            baseline_ops,
+        } => {
+            if let Some(addr) = &cli.addr {
+                run_remote_bench(
+                    &Endpoint::parse(addr)?,
+                    ops,
+                    threads.max(1),
+                    value_size,
+                    durable_ops,
+                )
+                .await?;
+            } else {
+                run_local_bench(ops, threads.max(1), value_size, durable_ops, baseline_ops)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+struct BenchResult {
+    name: &'static str,
+    ops: usize,
+    elapsed_secs: f64,
+    ops_per_sec: f64,
+    p50_us: f64,
+    p95_us: f64,
+    p99_us: f64,
+}
+
+fn summarize(name: &'static str, latencies_ns: &mut [u64], elapsed_secs: f64) -> BenchResult {
+    latencies_ns.sort_unstable();
+    let n = latencies_ns.len().max(1);
+    let pct = |p: f64| -> f64 {
+        let idx = (((n - 1) as f64) * p).round() as usize;
+        latencies_ns[idx.min(n - 1)] as f64 / 1_000.0
+    };
+    BenchResult {
+        name,
+        ops: latencies_ns.len(),
+        elapsed_secs,
+        ops_per_sec: latencies_ns.len() as f64 / elapsed_secs,
+        p50_us: pct(0.50),
+        p95_us: pct(0.95),
+        p99_us: pct(0.99),
+    }
+}
+
+fn print_bench_table(results: &[BenchResult]) {
+    println!();
+    println!(
+        "{:<36} {:>10} {:>12} {:>10} {:>10} {:>10} {:>9}",
+        "Benchmark", "Ops", "Throughput", "p50 (µs)", "p95 (µs)", "p99 (µs)", "Time (s)"
+    );
+    println!("{}", "-".repeat(103));
+    for r in results {
+        println!(
+            "{:<36} {:>10} {:>10.0}/s {:>10.2} {:>10.2} {:>10.2} {:>9.3}",
+            r.name, r.ops, r.ops_per_sec, r.p50_us, r.p95_us, r.p99_us, r.elapsed_secs
+        );
+    }
+}
+
+fn read_proc_rss_kib() -> (Option<u64>, Option<u64>) {
+    let Ok(content) = fs::read_to_string("/proc/self/status") else {
+        return (None, None);
+    };
+    let mut rss = None;
+    let mut hwm = None;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            rss = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+            hwm = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        }
+    }
+    (rss, hwm)
+}
+
+async fn run_remote_bench(
+    endpoint: &Endpoint,
+    ops: usize,
+    threads: usize,
+    value_size: usize,
+    durable_ops: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!(
+        "tachyk remote bench | endpoint={endpoint} | ops={ops} | threads={threads} | value_size={value_size}B | durable_ops={durable_ops}"
+    );
+    let payload = Arc::new(vec![b'x'; value_size]);
+    let key_count = 10_000usize;
+    let keys: Arc<Vec<Bytes>> = Arc::new(
+        (0..key_count)
+            .map(|i| Bytes::from(format!("pods/default/workload-{i:06}")))
+            .collect(),
+    );
+
+    // Preload 10,000 keys over 8 connections so reads and prefix scans run against 10k live keys
+    {
+        let mut tasks = Vec::with_capacity(threads);
+        let per = key_count / threads;
+        for tid in 0..threads {
+            let start = tid * per;
+            let end = if tid + 1 == threads { key_count } else { start + per };
+            let ep = endpoint.clone();
+            let ks = Arc::clone(&keys);
+            let pl = Arc::clone(&payload);
+            tasks.push(tokio::spawn(async move {
+                let mut cli = Client::connect(&ep).await.expect("connect");
+                for k in &ks[start..end] {
+                    cli.put(k, &pl, false).await.expect("preload put");
+                }
+            }));
+        }
+        for t in tasks {
+            t.await?;
+        }
+        // One durable put to ensure preload is flushed
+        let mut c = Client::connect(endpoint).await?;
+        c.put(&keys[0], &payload, true).await?;
+    }
+
+    let mut results = Vec::new();
+
+    // 1. Remote Read 1T
+    {
+        let mut cli = Client::connect(endpoint).await?;
+        let mut lats = Vec::with_capacity(ops);
+        let t0 = Instant::now();
+        for i in 0..ops {
+            let s = Instant::now();
+            let got = cli.get(&keys[i % key_count]).await?;
+            std::hint::black_box(got);
+            lats.push(s.elapsed().as_nanos() as u64);
+        }
+        results.push(summarize("remote_read (1T)", &mut lats, t0.elapsed().as_secs_f64()));
+    }
+
+    // 2. Remote Read MT
+    {
+        let ops_per = (ops / threads).max(1);
+        let t0 = Instant::now();
+        let mut tasks = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let ep = endpoint.clone();
+            let ks = Arc::clone(&keys);
+            tasks.push(tokio::spawn(async move {
+                let mut cli = Client::connect(&ep).await.expect("connect");
+                let mut local = Vec::with_capacity(ops_per);
+                let off = tid * 997;
+                for i in 0..ops_per {
+                    let s = Instant::now();
+                    let got = cli.get(&ks[(off + i) % ks.len()]).await.expect("get");
+                    std::hint::black_box(got);
+                    local.push(s.elapsed().as_nanos() as u64);
+                }
+                local
+            }));
+        }
+        let mut all = Vec::with_capacity(ops_per * threads);
+        for t in tasks {
+            all.extend(t.await?);
+        }
+        results.push(summarize("remote_read (MT)", &mut all, t0.elapsed().as_secs_f64()));
+    }
+
+    // 3. Remote Hot-Path Write (async WAL) 1T
+    {
+        let mut cli = Client::connect(endpoint).await?;
+        let mut lats = Vec::with_capacity(ops);
+        let t0 = Instant::now();
+        for i in 0..ops {
+            let s = Instant::now();
+            cli.put(&keys[i % key_count], &payload, false).await?;
+            lats.push(s.elapsed().as_nanos() as u64);
+        }
+        results.push(summarize("remote_hot_write_async (1T)", &mut lats, t0.elapsed().as_secs_f64()));
+    }
+
+    // 4. Remote Hot-Path Write (async WAL) MT
+    {
+        let ops_per = (ops / threads).max(1);
+        let t0 = Instant::now();
+        let mut tasks = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let ep = endpoint.clone();
+            let ks = Arc::clone(&keys);
+            let pl = Arc::clone(&payload);
+            tasks.push(tokio::spawn(async move {
+                let mut cli = Client::connect(&ep).await.expect("connect");
+                let mut local = Vec::with_capacity(ops_per);
+                let off = tid * 997;
+                for i in 0..ops_per {
+                    let s = Instant::now();
+                    cli.put(&ks[(off + i) % ks.len()], &pl, false).await.expect("put");
+                    local.push(s.elapsed().as_nanos() as u64);
+                }
+                local
+            }));
+        }
+        let mut all = Vec::with_capacity(ops_per * threads);
+        for t in tasks {
+            all.extend(t.await?);
+        }
+        results.push(summarize("remote_hot_write_async (MT)", &mut all, t0.elapsed().as_secs_f64()));
+    }
+
+    // 5. Remote Durable Write (FLAG_DURABLE) 1T
+    {
+        let d1 = (durable_ops / 4).max(200);
+        let mut cli = Client::connect(endpoint).await?;
+        let mut lats = Vec::with_capacity(d1);
+        let t0 = Instant::now();
+        for i in 0..d1 {
+            let s = Instant::now();
+            cli.put(&keys[i % key_count], &payload, true).await?;
+            lats.push(s.elapsed().as_nanos() as u64);
+        }
+        results.push(summarize("remote_durable_write (1T)", &mut lats, t0.elapsed().as_secs_f64()));
+    }
+
+    // 6. Remote Durable Write (FLAG_DURABLE, group commit) MT
+    {
+        let ops_per = (durable_ops / threads).max(1);
+        let t0 = Instant::now();
+        let mut tasks = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let ep = endpoint.clone();
+            let ks = Arc::clone(&keys);
+            let pl = Arc::clone(&payload);
+            tasks.push(tokio::spawn(async move {
+                let mut cli = Client::connect(&ep).await.expect("connect");
+                let mut local = Vec::with_capacity(ops_per);
+                let off = tid * 1009;
+                for i in 0..ops_per {
+                    let s = Instant::now();
+                    cli.put(&ks[(off + i) % ks.len()], &pl, true).await.expect("durable put");
+                    local.push(s.elapsed().as_nanos() as u64);
+                }
+                local
+            }));
+        }
+        let mut all = Vec::with_capacity(ops_per * threads);
+        for t in tasks {
+            all.extend(t.await?);
+        }
+        results.push(summarize("remote_durable_write (MT)", &mut all, t0.elapsed().as_secs_f64()));
+    }
+
+    // 7. Remote Prefix Scan (100 matches / 10k keys)
+    {
+        let scans = 1_000usize;
+        let mut cli = Client::connect(endpoint).await?;
+        let mut lats = Vec::with_capacity(scans);
+        let t0 = Instant::now();
+        for _ in 0..scans {
+            let s = Instant::now();
+            let list = cli.list_prefix(b"pods/default/workload-0001").await?;
+            debug_assert_eq!(list.len(), 100);
+            std::hint::black_box(list);
+            lats.push(s.elapsed().as_nanos() as u64);
+        }
+        results.push(summarize("remote_list_prefix (100/10k)", &mut lats, t0.elapsed().as_secs_f64()));
+    }
+
+    print_bench_table(&results);
+    let mut cli = Client::connect(endpoint).await?;
+    let st = cli.status().await?;
+    println!(
+        "\nServer summary: live_keys={} revision={} durable_rev={} wal_bytes={}",
+        st.live_keys, st.revision, st.durable_revision, st.wal_bytes
+    );
+    Ok(())
+}
+
+fn run_local_bench(
+    ops: usize,
+    threads: usize,
+    value_size: usize,
+    durable_ops: usize,
+    baseline_ops: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::TempDir::new()?;
+    let payload = Bytes::from(vec![b'x'; value_size]);
+    let (rss_start, _) = read_proc_rss_kib();
+
+    println!(
+        "tachyk local bench | ops={ops} | threads={threads} | value_size={value_size}B | durable_ops={durable_ops} | baseline_ops={baseline_ops}"
+    );
+
+    let baseline_path = tmp.path().join("baseline_sync.log");
+    let baseline_res = {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&baseline_path)?;
+        let record = vec![b'b'; value_size + 48];
+        let mut lats = Vec::with_capacity(baseline_ops);
+        let t0 = Instant::now();
+        for _ in 0..baseline_ops {
+            let s = Instant::now();
+            f.write_all(&record)?;
+            f.sync_data()?;
+            lats.push(s.elapsed().as_nanos() as u64);
+        }
+        summarize("baseline_sync_fdatasync (1T)", &mut lats, t0.elapsed().as_secs_f64())
+    };
+
+    let store_dir = tmp.path().join("store");
+    let store = Arc::new(Store::open(
+        &store_dir,
+        StoreConfig {
+            keep_history: false,
+            ..StoreConfig::default()
+        },
+    )?);
+
+    let key_count = 10_000usize.min(ops.max(1));
+    let keys: Arc<Vec<Bytes>> = Arc::new(
+        (0..key_count)
+            .map(|i| Bytes::from(format!("pods/default/workload-{i:06}")))
+            .collect(),
+    );
+
+    let hot_write_1t = {
+        let mut lats = Vec::with_capacity(ops);
+        let t0 = Instant::now();
+        for i in 0..ops {
+            let k = keys[i % key_count].clone();
+            let s = Instant::now();
+            store.put(k, payload.clone())?;
+            lats.push(s.elapsed().as_nanos() as u64);
+        }
+        let elapsed = t0.elapsed().as_secs_f64();
+        store.flush()?;
+        summarize("hot_write_async_wal (1T)", &mut lats, elapsed)
+    };
+
+    let hot_write_mt = {
+        let ops_per_t = (ops / threads).max(1);
+        let t0 = Instant::now();
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let s_ref = Arc::clone(&store);
+            let k_ref = Arc::clone(&keys);
+            let p_ref = payload.clone();
+            handles.push(thread::spawn(move || {
+                let mut local = Vec::with_capacity(ops_per_t);
+                let offset = tid * 997;
+                for i in 0..ops_per_t {
+                    let k = k_ref[(offset + i) % k_ref.len()].clone();
+                    let st = Instant::now();
+                    s_ref.put(k, p_ref.clone()).expect("put");
+                    local.push(st.elapsed().as_nanos() as u64);
+                }
+                local
+            }));
+        }
+        let mut all_lats = Vec::with_capacity(ops_per_t * threads);
+        for h in handles {
+            all_lats.extend(h.join().expect("worker"));
+        }
+        let elapsed = t0.elapsed().as_secs_f64();
+        store.flush()?;
+        summarize("hot_write_async_wal (MT)", &mut all_lats, elapsed)
+    };
+
+    let read_1t = {
+        let mut lats = Vec::with_capacity(ops);
+        let t0 = Instant::now();
+        for i in 0..ops {
+            let k = &keys[i % key_count];
+            let s = Instant::now();
+            let got = store.get(k);
+            std::hint::black_box(got);
+            lats.push(s.elapsed().as_nanos() as u64);
+        }
+        summarize("in_memory_read (1T)", &mut lats, t0.elapsed().as_secs_f64())
+    };
+
+    let read_mt = {
+        let ops_per_t = (ops / threads).max(1);
+        let t0 = Instant::now();
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let s_ref = Arc::clone(&store);
+            let k_ref = Arc::clone(&keys);
+            handles.push(thread::spawn(move || {
+                let mut local = Vec::with_capacity(ops_per_t);
+                let offset = tid * 997;
+                for i in 0..ops_per_t {
+                    let k = &k_ref[(offset + i) % k_ref.len()];
+                    let st = Instant::now();
+                    let got = s_ref.get(k);
+                    std::hint::black_box(got);
+                    local.push(st.elapsed().as_nanos() as u64);
+                }
+                local
+            }));
+        }
+        let mut all_lats = Vec::with_capacity(ops_per_t * threads);
+        for h in handles {
+            all_lats.extend(h.join().expect("worker"));
+        }
+        summarize("in_memory_read (MT)", &mut all_lats, t0.elapsed().as_secs_f64())
+    };
+
+    let durable_mt = {
+        let ops_per_t = (durable_ops / threads).max(1);
+        let t0 = Instant::now();
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let s_ref = Arc::clone(&store);
+            let k_ref = Arc::clone(&keys);
+            let p_ref = payload.clone();
+            handles.push(thread::spawn(move || {
+                let mut local = Vec::with_capacity(ops_per_t);
+                let offset = tid * 1009;
+                for i in 0..ops_per_t {
+                    let k = k_ref[(offset + i) % k_ref.len()].clone();
+                    let st = Instant::now();
+                    let receipt = s_ref.put(k, p_ref.clone()).expect("put");
+                    s_ref
+                        .wait_durable_blocking(receipt.revision)
+                        .expect("wait_durable");
+                    local.push(st.elapsed().as_nanos() as u64);
+                }
+                local
+            }));
+        }
+        let mut all_lats = Vec::with_capacity(ops_per_t * threads);
+        for h in handles {
+            all_lats.extend(h.join().expect("worker"));
+        }
+        summarize("durable_group_commit_write (MT)", &mut all_lats, t0.elapsed().as_secs_f64())
+    };
+
+    let prefix_scan = {
+        let scans = 1_000usize;
+        let mut lats = Vec::with_capacity(scans);
+        let t0 = Instant::now();
+        for _ in 0..scans {
+            let s = Instant::now();
+            let list = store.list_prefix(b"pods/default/workload-0001");
+            std::hint::black_box(list);
+            lats.push(s.elapsed().as_nanos() as u64);
+        }
+        summarize("list_prefix (100 matches / 10k)", &mut lats, t0.elapsed().as_secs_f64())
+    };
+
+    let (rss_end, hwm_end) = read_proc_rss_kib();
+    let st = store.status();
+
+    print_bench_table(&[
+        baseline_res,
+        read_1t,
+        read_mt,
+        hot_write_1t,
+        hot_write_mt,
+        durable_mt,
+        prefix_scan,
+    ]);
+    println!(
+        "\nStore summary: live_keys={} revision={} durable_rev={} wal_bytes={}",
+        st.live_keys, st.revision, st.durable_revision, st.wal_bytes
+    );
+    println!(
+        "Memory (Linux /proc/self/status): VmRSS_start={} KiB | VmRSS_end={} KiB ({:.2} MiB) | VmHWM={} KiB ({:.2} MiB)",
+        rss_start.unwrap_or(0),
+        rss_end.unwrap_or(0),
+        rss_end.unwrap_or(0) as f64 / 1024.0,
+        hwm_end.unwrap_or(0),
+        hwm_end.unwrap_or(0) as f64 / 1024.0,
+    );
+    Ok(())
+}
+
+#[derive(Subcommand, Debug)]
+enum ImageCmd {
+    /// Pull an OCI image from a v2 registry and unpack its rootfs into the local cache.
+    Pull {
+        /// OCI image reference (e.g. alpine:3.20 or ghcr.io/org/app:v1).
+        reference: String,
+        /// Optional cache directory (defaults to <data-dir>/oci-cache).
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum LicenseCmd {
+    /// Verify a signed Ed25519 enterprise license JSON file offline.
+    Verify {
+        /// Path to the signed license JSON file.
+        file: PathBuf,
+        /// Optional base64-encoded 32-byte Ed25519 public key override.
+        #[arg(long)]
+        pubkey_b64: Option<String>,
+    },
+    /// Show the current cluster license tier and expiration status.
+    Status {
+        /// Optional path to the license file (defaults to <data-dir>/license.json).
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Optional base64-encoded 32-byte Ed25519 public key override.
+        #[arg(long)]
+        pubkey_b64: Option<String>,
+    },
+}

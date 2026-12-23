@@ -1,0 +1,274 @@
+use crate::model::{LogEntry, NodeId, RaftError, decode_entry, encode_entry};
+use bytes::BytesMut;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+const HARD_STATE_FILE: &str = "raft_hard_state.bin";
+const META_FILE: &str = "raft_meta.bin";
+const LOG_FILE: &str = "raft_log.wal";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HardState {
+    pub current_term: u64,
+    pub voted_for: Option<NodeId>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SnapshotMeta {
+    pub last_included_index: u64,
+    pub last_included_term: u64,
+}
+
+/// Durable Raft storage for hard-state, snapshot metadata, and CRC32-framed Raft log.
+pub struct RaftStorage {
+    dir: PathBuf,
+    log_file: File,
+    pub hard_state: HardState,
+    pub snapshot_meta: SnapshotMeta,
+    pub entries: Vec<LogEntry>,
+}
+
+impl RaftStorage {
+    pub fn open(dir: &Path) -> Result<Self, RaftError> {
+        fs::create_dir_all(dir)?;
+        let hard_state = load_hard_state(&dir.join(HARD_STATE_FILE))?;
+        let snapshot_meta = load_snapshot_meta(&dir.join(META_FILE))?;
+
+        let log_path = dir.join(LOG_FILE);
+        let mut log_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&log_path)?;
+
+        let mut raw = Vec::new();
+        log_file.read_to_end(&mut raw)?;
+
+        let mut entries = Vec::new();
+        let mut pos = 0usize;
+        while pos + 8 <= raw.len() {
+            let len = u32::from_le_bytes(raw[pos..pos + 4].try_into().expect("4")) as usize;
+            let expected_crc = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().expect("4"));
+            if len == 0 || pos + 8 + len > raw.len() {
+                // Torn tail on crash -> truncate cleanly
+                break;
+            }
+            let payload = &raw[pos + 8..pos + 8 + len];
+            if crc32fast::hash(payload) != expected_crc {
+                // Torn/corrupted tail -> truncate cleanly
+                break;
+            }
+            let mut p = 0usize;
+            if let Ok(entry) = decode_entry(payload, &mut p) {
+                if entry.index > snapshot_meta.last_included_index {
+                    entries.push(entry);
+                }
+                pos += 8 + len;
+            } else {
+                break;
+            }
+        }
+
+        if pos < raw.len() {
+            log_file.set_len(pos as u64)?;
+            log_file.sync_data()?;
+        }
+        log_file.seek(SeekFrom::End(0))?;
+
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            log_file,
+            hard_state,
+            snapshot_meta,
+            entries,
+        })
+    }
+
+    pub fn last_index(&self) -> u64 {
+        self.entries
+            .last()
+            .map_or(self.snapshot_meta.last_included_index, |e| e.index)
+    }
+
+    pub fn last_term(&self) -> u64 {
+        self.entries
+            .last()
+            .map_or(self.snapshot_meta.last_included_term, |e| e.term)
+    }
+
+    pub fn term_at(&self, index: u64) -> Option<u64> {
+        if index == 0 {
+            return Some(0);
+        }
+        if index == self.snapshot_meta.last_included_index {
+            return Some(self.snapshot_meta.last_included_term);
+        }
+        if index < self.snapshot_meta.last_included_index {
+            return None;
+        }
+        let offset = (index - self.snapshot_meta.last_included_index - 1) as usize;
+        self.entries.get(offset).map(|e| e.term)
+    }
+
+    pub fn entry_at(&self, index: u64) -> Option<&LogEntry> {
+        if index <= self.snapshot_meta.last_included_index {
+            return None;
+        }
+        let offset = (index - self.snapshot_meta.last_included_index - 1) as usize;
+        self.entries.get(offset)
+    }
+
+    pub fn entries_from(&self, start_index: u64, limit: usize) -> Vec<LogEntry> {
+        if start_index <= self.snapshot_meta.last_included_index {
+            return Vec::new();
+        }
+        let offset = (start_index - self.snapshot_meta.last_included_index - 1) as usize;
+        if offset >= self.entries.len() {
+            return Vec::new();
+        }
+        let end = (offset + limit).min(self.entries.len());
+        self.entries[offset..end].to_vec()
+    }
+
+    pub fn persist_hard_state(&mut self, hs: HardState) -> Result<(), RaftError> {
+        if self.hard_state == hs {
+            return Ok(());
+        }
+        let mut buf = [0u8; 20];
+        buf[0..8].copy_from_slice(&hs.current_term.to_le_bytes());
+        buf[8..16].copy_from_slice(&hs.voted_for.unwrap_or(0).to_le_bytes());
+        let crc = crc32fast::hash(&buf[0..16]);
+        buf[16..20].copy_from_slice(&crc.to_le_bytes());
+        atomic_write(&self.dir, HARD_STATE_FILE, &buf)?;
+        self.hard_state = hs;
+        Ok(())
+    }
+
+    pub fn append_entries(&mut self, new_entries: &[LogEntry], sync: bool) -> Result<(), RaftError> {
+        if new_entries.is_empty() {
+            return Ok(());
+        }
+        let mut frame_buf = BytesMut::with_capacity(new_entries.len() * 64);
+        let mut payload_buf = BytesMut::with_capacity(128);
+        for e in new_entries {
+            payload_buf.clear();
+            encode_entry(e, &mut payload_buf);
+            let crc = crc32fast::hash(&payload_buf);
+            frame_buf.extend_from_slice(&(payload_buf.len() as u32).to_le_bytes());
+            frame_buf.extend_from_slice(&crc.to_le_bytes());
+            frame_buf.extend_from_slice(&payload_buf);
+            self.entries.push(e.clone());
+        }
+        self.log_file.write_all(&frame_buf)?;
+        if sync {
+            self.log_file.sync_data()?;
+        }
+        Ok(())
+    }
+
+    pub fn truncate_from(&mut self, from_index: u64) -> Result<(), RaftError> {
+        if from_index <= self.snapshot_meta.last_included_index {
+            self.entries.clear();
+        } else {
+            let keep = (from_index - self.snapshot_meta.last_included_index - 1) as usize;
+            if keep < self.entries.len() {
+                self.entries.truncate(keep);
+            } else {
+                return Ok(());
+            }
+        }
+        self.rewrite_log_file()
+    }
+
+    pub fn compact_up_to(&mut self, snap_index: u64, snap_term: u64) -> Result<(), RaftError> {
+        if snap_index <= self.snapshot_meta.last_included_index {
+            return Ok(());
+        }
+        self.entries.retain(|e| e.index > snap_index);
+        let meta = SnapshotMeta {
+            last_included_index: snap_index,
+            last_included_term: snap_term,
+        };
+        let mut buf = [0u8; 20];
+        buf[0..8].copy_from_slice(&meta.last_included_index.to_le_bytes());
+        buf[8..16].copy_from_slice(&meta.last_included_term.to_le_bytes());
+        let crc = crc32fast::hash(&buf[0..16]);
+        buf[16..20].copy_from_slice(&crc.to_le_bytes());
+        atomic_write(&self.dir, META_FILE, &buf)?;
+        self.snapshot_meta = meta;
+        self.rewrite_log_file()
+    }
+
+    fn rewrite_log_file(&mut self) -> Result<(), RaftError> {
+        let mut buf = BytesMut::with_capacity(self.entries.len() * 64);
+        let mut payload_buf = BytesMut::with_capacity(128);
+        for e in &self.entries {
+            payload_buf.clear();
+            encode_entry(e, &mut payload_buf);
+            let crc = crc32fast::hash(&payload_buf);
+            buf.extend_from_slice(&(payload_buf.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&crc.to_le_bytes());
+            buf.extend_from_slice(&payload_buf);
+        }
+        self.log_file.set_len(0)?;
+        self.log_file.seek(SeekFrom::Start(0))?;
+        self.log_file.write_all(&buf)?;
+        self.log_file.sync_data()?;
+        Ok(())
+    }
+}
+
+fn load_hard_state(path: &Path) -> Result<HardState, RaftError> {
+    if !path.exists() {
+        return Ok(HardState::default());
+    }
+    let data = fs::read(path)?;
+    if data.len() != 20 {
+        return Ok(HardState::default());
+    }
+    let expected = u32::from_le_bytes(data[16..20].try_into().expect("4"));
+    if crc32fast::hash(&data[0..16]) != expected {
+        return Err(RaftError::Malformed("corrupted raft_hard_state.bin"));
+    }
+    let term = u64::from_le_bytes(data[0..8].try_into().expect("8"));
+    let voted = u64::from_le_bytes(data[8..16].try_into().expect("8"));
+    Ok(HardState {
+        current_term: term,
+        voted_for: if voted == 0 { None } else { Some(voted) },
+    })
+}
+
+fn load_snapshot_meta(path: &Path) -> Result<SnapshotMeta, RaftError> {
+    if !path.exists() {
+        return Ok(SnapshotMeta::default());
+    }
+    let data = fs::read(path)?;
+    if data.len() != 20 {
+        return Ok(SnapshotMeta::default());
+    }
+    let expected = u32::from_le_bytes(data[16..20].try_into().expect("4"));
+    if crc32fast::hash(&data[0..16]) != expected {
+        return Err(RaftError::Malformed("corrupted raft_meta.bin"));
+    }
+    Ok(SnapshotMeta {
+        last_included_index: u64::from_le_bytes(data[0..8].try_into().expect("8")),
+        last_included_term: u64::from_le_bytes(data[8..16].try_into().expect("8")),
+    })
+}
+
+fn atomic_write(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), RaftError> {
+    let tmp = dir.join(format!("{filename}.tmp"));
+    let final_path = dir.join(filename);
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, &final_path)?;
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}

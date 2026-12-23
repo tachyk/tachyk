@@ -1,0 +1,27 @@
+[package]
+name = "tachyk-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tachyk"
+path = "src/main.rs"
+
+[dependencies]
+bytes.workspace = true
+clap.workspace = true
+libc.workspace = true
+mimalloc.workspace = true
+tachyk-agent = { path = "../tachyk-agent" }
+tachyk-api = { path = "../tachyk-api" }
+tachyk-compat = { path = "../tachyk-compat" }
+tachyk-enterprise = { path = "../tachyk-enterprise" }
+tachyk-net = { path = "../tachyk-net" }
+tachyk-raft = { path = "../tachyk-raft" }
+tachyk-scheduler = { path = "../tachyk-scheduler" }
+tachyk-security = { path = "../tachyk-security" }
+tachyk-store = { path = "../tachyk-store" }
+tachyk-wal = { path = "../tachyk-wal" }
+tempfile.workspace = true
+tokio.workspace = true

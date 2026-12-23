@@ -1,0 +1,228 @@
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    KeyPair, KeyUsagePurpose, SanType,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use std::fs;
+use std::io::BufReader;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
+use std::sync::Arc;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum SecurityError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("cert generation error: {0}")]
+    Rcgen(#[from] rcgen::Error),
+    #[error("TLS config error: {0}")]
+    Rustls(#[from] rustls::Error),
+    #[error("client verifier error: {0}")]
+    Verifier(String),
+    #[error("missing private key in PEM file")]
+    MissingKey,
+    #[error("missing certificate in PEM file")]
+    MissingCert,
+}
+
+/// Generates a self-contained cluster PKI in `out_dir` with zero external `openssl` dependency:
+/// - `ca.crt` / `ca.key` (Root CA)
+/// - `server.crt` / `server.key` (SANs: localhost, 127.0.0.1, ::1, tachyk.local)
+/// - `admin.crt` / `admin.key` (CN=admin)
+/// - `viewer.crt` / `viewer.key` (CN=viewer)
+pub fn init_cluster_certs(out_dir: &Path) -> Result<(), SecurityError> {
+    fs::create_dir_all(out_dir)?;
+
+    let ca_params = build_ca_params();
+    let ca_key = KeyPair::generate()?;
+    let ca_cert = ca_params.self_signed(&ca_key)?;
+
+    fs::write(out_dir.join("ca.crt"), ca_cert.pem())?;
+    fs::write(out_dir.join("ca.key"), ca_key.serialize_pem())?;
+
+    // Server certificate
+    let mut srv_params = CertificateParams::default();
+    let mut srv_dn = DistinguishedName::new();
+    srv_dn.push(DnType::CommonName, "tachyk-server");
+    srv_params.distinguished_name = srv_dn;
+    srv_params.subject_alt_names = vec![
+        SanType::DnsName("localhost".try_into()?),
+        SanType::DnsName("tachyk.local".try_into()?),
+        SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        SanType::IpAddress(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+    ];
+    srv_params.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::KeyEncipherment,
+    ];
+    srv_params.extended_key_usages = vec![
+        ExtendedKeyUsagePurpose::ServerAuth,
+        ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    let srv_key = KeyPair::generate()?;
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key)?;
+    fs::write(out_dir.join("server.crt"), srv_cert.pem())?;
+    fs::write(out_dir.join("server.key"), srv_key.serialize_pem())?;
+
+    // Default admin & viewer client certificates
+    issue_with_ca(&ca_cert, &ca_key, "admin", Some("admin"), out_dir)?;
+    issue_with_ca(&ca_cert, &ca_key, "viewer", Some("viewer"), out_dir)?;
+    Ok(())
+}
+
+/// Issues a new client/node certificate signed by the CA in `ca_dir` (`ca.crt` + `ca.key`).
+pub fn issue_client_cert(
+    ca_dir: &Path,
+    cn: &str,
+    role: Option<&str>,
+    out_dir: &Path,
+) -> Result<(), SecurityError> {
+    fs::create_dir_all(out_dir)?;
+    let ca_key_pem = fs::read_to_string(ca_dir.join("ca.key"))?;
+    let ca_key = KeyPair::from_pem(&ca_key_pem)?;
+    let ca_cert = build_ca_params().self_signed(&ca_key)?;
+    issue_with_ca(&ca_cert, &ca_key, cn, role, out_dir)
+}
+
+fn issue_with_ca(
+    ca_cert: &rcgen::Certificate,
+    ca_key: &KeyPair,
+    cn: &str,
+    role: Option<&str>,
+    out_dir: &Path,
+) -> Result<(), SecurityError> {
+    let mut params = CertificateParams::default();
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, cn);
+    if let Some(r) = role {
+        dn.push(DnType::OrganizationalUnitName, r);
+    }
+    params.distinguished_name = dn;
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let key = KeyPair::generate()?;
+    let cert = params.signed_by(&key, ca_cert, ca_key)?;
+    fs::write(out_dir.join(format!("{cn}.crt")), cert.pem())?;
+    fs::write(out_dir.join(format!("{cn}.key")), key.serialize_pem())?;
+    Ok(())
+}
+
+fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, SecurityError> {
+    let f = fs::File::open(path)?;
+    let mut rd = BufReader::new(f);
+    let certs: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut rd).collect::<Result<_, _>>()?;
+    if certs.is_empty() {
+        return Err(SecurityError::MissingCert);
+    }
+    Ok(certs)
+}
+
+fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, SecurityError> {
+    let f = fs::File::open(path)?;
+    let mut rd = BufReader::new(f);
+    rustls_pemfile::private_key(&mut rd)?.ok_or(SecurityError::MissingKey)
+}
+
+/// Builds a strict TLS 1.3 mTLS `ServerConfig` requiring valid client certificates signed by `client_ca_path`.
+pub fn build_server_tls_config(
+    cert_path: &Path,
+    key_path: &Path,
+    client_ca_path: &Path,
+) -> Result<Arc<ServerConfig>, SecurityError> {
+    let server_certs = load_certs(cert_path)?;
+    let server_key = load_key(key_path)?;
+    let ca_certs = load_certs(client_ca_path)?;
+
+    let mut roots = RootCertStore::empty();
+    for c in ca_certs {
+        roots.add(c)?;
+    }
+
+    let provider = ring_provider();
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+        .build()
+        .map_err(|e| SecurityError::Verifier(e.to_string()))?;
+
+    let cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(server_certs, server_key)?;
+    Ok(Arc::new(cfg))
+}
+
+/// Builds a strict TLS 1.3 mTLS `ClientConfig` trusting `ca_path` and presenting `client_cert_path`/`client_key_path`.
+pub fn build_client_tls_config(
+    ca_path: &Path,
+    client_cert_path: &Path,
+    client_key_path: &Path,
+) -> Result<Arc<ClientConfig>, SecurityError> {
+    let ca_certs = load_certs(ca_path)?;
+    let client_certs = load_certs(client_cert_path)?;
+    let client_key = load_key(client_key_path)?;
+
+    let mut roots = RootCertStore::empty();
+    for c in ca_certs {
+        roots.add(c)?;
+    }
+
+    let provider = ring_provider();
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(client_certs, client_key)?;
+    Ok(Arc::new(cfg))
+}
+
+/// Extracts the Subject CommonName (OID 2.5.4.3) from a verified X.509 DER certificate.
+/// In X.509 TBS certificates, Issuer appears before Subject, so the last valid CN attribute
+/// yields the Subject CN cleanly without external ASN.1 crates.
+pub fn extract_cn_from_der(der: &[u8]) -> Option<String> {
+    // OID 2.5.4.3 (id-at-commonName) in DER: 06 03 55 04 03
+    const CN_OID: [u8; 5] = [0x06, 0x03, 0x55, 0x04, 0x03];
+    let mut found = None;
+    let mut i = 0usize;
+    while i + CN_OID.len() + 2 <= der.len() {
+        if der[i..i + CN_OID.len()] == CN_OID {
+            let tag_pos = i + CN_OID.len();
+            let tag = der[tag_pos];
+            // UTF8String (0x0C), PrintableString (0x13), IA5String (0x16), TeletexString (0x14)
+            if matches!(tag, 0x0C | 0x13 | 0x14 | 0x16) {
+                let len = der[tag_pos + 1] as usize;
+                if len < 0x80
+                    && tag_pos + 2 + len <= der.len()
+                    && let Ok(s) = std::str::from_utf8(&der[tag_pos + 2..tag_pos + 2 + len])
+                {
+                    found = Some(s.to_string());
+                }
+            }
+            i += CN_OID.len();
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
+
+fn build_ca_params() -> CertificateParams {
+    let mut ca_params = CertificateParams::default();
+    let mut ca_dn = DistinguishedName::new();
+    ca_dn.push(DnType::CommonName, "tachyk-ca");
+    ca_dn.push(DnType::OrganizationName, "tachyk");
+    ca_params.distinguished_name = ca_dn;
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    ca_params
+}
+
+#[allow(deprecated)]
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}

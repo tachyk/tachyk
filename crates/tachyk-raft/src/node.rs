@@ -1,0 +1,1026 @@
+use crate::model::{
+    ClusterStatus, LogEntry, NodeId, PeerConfig, RaftCommand, RaftError, RaftSnapshot, Role,
+};
+use crate::rpc::{PeerTransport, RaftRpc, read_rpc_frame, write_rpc_frame};
+use crate::storage::{HardState, RaftStorage};
+use bytes::Bytes;
+use parking_lot::Mutex as SyncMutex;
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tachyk_api::{BoxFuture, WriteBackend, kernel_tune};
+use tachyk_store::Store;
+use tokio::sync::{mpsc, oneshot};
+
+#[derive(Debug, Clone)]
+pub struct RaftConfig {
+    pub node_id: NodeId,
+    pub data_dir: PathBuf,
+    pub raft_addr: SocketAddr,
+    pub peers: Vec<PeerConfig>,
+    pub heartbeat_interval_ms: u64,
+    pub election_timeout_min_ms: u64,
+    pub election_timeout_max_ms: u64,
+    pub max_batch_size: usize,
+}
+
+impl RaftConfig {
+    pub fn quorum_size(&self) -> usize {
+        let total = self.peers.len() + 1;
+        (total / 2) + 1
+    }
+}
+
+struct PendingProposal {
+    cmd: RaftCommand,
+    durable: bool,
+    resp_tx: oneshot::Sender<Result<(u64, u64), RaftError>>,
+}
+
+struct RaftInner {
+    storage: RaftStorage,
+    role: Role,
+    leader_id: Option<NodeId>,
+    commit_index: u64,
+    applied_index: u64,
+    last_leader_contact: Instant,
+    next_index: HashMap<NodeId, u64>,
+    match_index: HashMap<NodeId, u64>,
+    peer_last_ack: HashMap<NodeId, Instant>,
+    /// Tracks (revision, durable_revision) returned by Store::put/delete for each applied Raft index.
+    applied_revs: HashMap<u64, (u64, u64)>,
+}
+
+pub struct RaftNode {
+    cfg: RaftConfig,
+    store: Arc<Store>,
+    inner: SyncMutex<RaftInner>,
+    transport: Arc<PeerTransport>,
+    proposal_tx: mpsc::Sender<PendingProposal>,
+    proposal_rx: tokio::sync::Mutex<Option<mpsc::Receiver<PendingProposal>>>,
+    /// Optional test hook: when true, drops all outgoing/incoming peer RPCs (simulates network partition).
+    isolated: AtomicBool,
+}
+
+impl RaftNode {
+    pub fn open(cfg: RaftConfig, store: Arc<Store>) -> Result<Arc<Self>, RaftError> {
+        let storage = RaftStorage::open(&cfg.data_dir)?;
+        let peer_pairs: Vec<(NodeId, SocketAddr)> =
+            cfg.peers.iter().map(|p| (p.id, p.raft_addr)).collect();
+        let transport = Arc::new(PeerTransport::new(&peer_pairs));
+        let (proposal_tx, proposal_rx) = mpsc::channel(4096);
+
+        let snap_idx = storage.snapshot_meta.last_included_index;
+        let inner = RaftInner {
+            storage,
+            role: Role::Follower,
+            leader_id: None,
+            commit_index: snap_idx,
+            applied_index: snap_idx,
+            last_leader_contact: Instant::now(),
+            next_index: HashMap::new(),
+            match_index: HashMap::new(),
+            peer_last_ack: HashMap::new(),
+            applied_revs: HashMap::new(),
+        };
+
+        Ok(Arc::new(Self {
+            cfg,
+            store,
+            inner: SyncMutex::new(inner),
+            transport,
+            proposal_tx,
+            proposal_rx: tokio::sync::Mutex::new(Some(proposal_rx)),
+            isolated: AtomicBool::new(false),
+        }))
+    }
+
+    pub fn node_id(&self) -> NodeId {
+        self.cfg.node_id
+    }
+
+    pub fn set_isolated(&self, isolated: bool) {
+        self.isolated.store(isolated, Ordering::SeqCst);
+    }
+
+    pub fn status(&self) -> ClusterStatus {
+        let g = self.inner.lock();
+        let now = Instant::now();
+        let healthy_window = Duration::from_millis(self.cfg.election_timeout_max_ms * 2);
+        let peer_health = self
+            .cfg
+            .peers
+            .iter()
+            .map(|p| {
+                let ok = g
+                    .peer_last_ack
+                    .get(&p.id)
+                    .is_some_and(|t| now.duration_since(*t) <= healthy_window);
+                (p.id, ok)
+            })
+            .collect();
+        ClusterStatus {
+            node_id: self.cfg.node_id,
+            role: g.role,
+            term: g.storage.hard_state.current_term,
+            leader_id: g.leader_id,
+            commit_index: g.commit_index,
+            applied_index: g.applied_index,
+            last_log_index: g.storage.last_index(),
+            snapshot_index: g.storage.snapshot_meta.last_included_index,
+            peer_health,
+        }
+    }
+
+    /// Compacts the Raft log up to `applied_index`, forcing lagging followers to catch up via
+    /// `InstallSnapshot`.
+    pub fn compact_log(&self) -> Result<u64, RaftError> {
+        let mut g = self.inner.lock();
+        let idx = g.applied_index;
+        if let Some(term) = g.storage.term_at(idx) {
+            g.storage.compact_up_to(idx, term)?;
+            Ok(idx)
+        } else {
+            Ok(g.storage.snapshot_meta.last_included_index)
+        }
+    }
+
+    /// Proposes a Put or Delete command. If this node is the Leader, commits via Raft quorum;
+    /// if Follower, forwards transparently to the current Leader; if no quorum/leader, returns error.
+    pub async fn propose(
+        &self,
+        cmd: RaftCommand,
+        durable: bool,
+    ) -> Result<(u64, u64), RaftError> {
+        let (role, leader_id) = {
+            let g = self.inner.lock();
+            (g.role, g.leader_id)
+        };
+
+        if role != Role::Leader {
+            let Some(lid) = leader_id else {
+                return Err(RaftError::NoLeader);
+            };
+            if lid == self.cfg.node_id || self.isolated.load(Ordering::SeqCst) {
+                return Err(RaftError::NoQuorum);
+            }
+            let req = RaftRpc::ForwardWriteReq { durable, cmd };
+            let resp = self
+                .transport
+                .send_rpc(lid, &req, Duration::from_millis(1500))
+                .await?;
+            return match resp {
+                RaftRpc::ForwardWriteResp {
+                    ok: true,
+                    revision,
+                    durable_revision,
+                    ..
+                } => Ok((revision, durable_revision)),
+                RaftRpc::ForwardWriteResp { error, .. } => {
+                    if error.contains("quorum") {
+                        Err(RaftError::NoQuorum)
+                    } else {
+                        Err(RaftError::NoLeader)
+                    }
+                }
+                _ => Err(RaftError::NoQuorum),
+            };
+        }
+
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.proposal_tx
+            .send(PendingProposal {
+                cmd,
+                durable,
+                resp_tx,
+            })
+            .await
+            .map_err(|_| RaftError::ShuttingDown)?;
+
+        tokio::time::timeout(Duration::from_millis(1500), resp_rx)
+            .await
+            .map_err(|_| RaftError::NoQuorum)?
+            .map_err(|_| RaftError::ShuttingDown)?
+    }
+
+    /// Runs the Raft RPC listener, election/heartbeat loop, and batched leader replication loop
+    /// until `shutdown` resolves.
+    pub async fn run<F>(self: Arc<Self>, shutdown: F) -> Result<(), RaftError>
+    where
+        F: Future<Output = ()>,
+    {
+        let (listener, _) = kernel_tune::bind_tuned_tcp_listener(self.cfg.raft_addr, false)?;
+        let (stop_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+
+        // 1. Peer RPC server task
+        let rpc_node = Arc::clone(&self);
+        let mut rpc_stop = stop_tx.subscribe();
+        let conn_stop_tx = stop_tx.clone();
+        let rpc_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = rpc_stop.recv() => break,
+                    res = listener.accept() => {
+                        if let Ok((mut stream, _)) = res {
+                            kernel_tune::tune_tcp_stream(&stream);
+                            let n = Arc::clone(&rpc_node);
+                            let mut conn_stop = conn_stop_tx.subscribe();
+                            tokio::spawn(async move {
+                                loop {
+                                    tokio::select! {
+                                        biased;
+                                        _ = conn_stop.recv() => break,
+                                        req = read_rpc_frame(&mut stream) => {
+                                            match req {
+                                                Ok(msg) => {
+                                                    if n.isolated.load(Ordering::SeqCst) {
+                                                        break;
+                                                    }
+                                                    let resp = n.handle_rpc(msg).await;
+                                                    if write_rpc_frame(&mut stream, &resp).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                                Err(_) => break,
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
+        // 2. Election + Heartbeat + Proposal Batching loop
+        let mut proposal_rx = self
+            .proposal_rx
+            .lock()
+            .await
+            .take()
+            .expect("RaftNode::run called twice");
+
+        let hb_dur = Duration::from_millis(self.cfg.heartbeat_interval_ms.max(10));
+        let mut election_deadline = Instant::now() + self.random_election_timeout();
+        let mut hb_ticker = tokio::time::interval(hb_dur);
+        hb_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        tokio::pin!(shutdown);
+
+        loop {
+            let role = self.inner.lock().role;
+            if role == Role::Leader {
+                tokio::select! {
+                    biased;
+                    () = &mut shutdown => break,
+                    Some(first) = proposal_rx.recv() => {
+                        // Coalesce concurrent proposals into one AppendEntries + group-commit fsync.
+                        let mut batch = Vec::with_capacity(self.cfg.max_batch_size.min(128));
+                        batch.push(first);
+                        while batch.len() < self.cfg.max_batch_size {
+                            match proposal_rx.try_recv() {
+                                Ok(p) => batch.push(p),
+                                Err(_) => break,
+                            }
+                        }
+                        if batch.len() == 1 {
+                            tokio::task::yield_now().await;
+                            while batch.len() < self.cfg.max_batch_size {
+                                match proposal_rx.try_recv() {
+                                    Ok(p) => batch.push(p),
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        self.process_leader_batch(batch).await;
+                    }
+                    _ = hb_ticker.tick() => {
+                        self.send_leader_heartbeats().await;
+                    }
+                }
+            } else {
+                // Reject any queued proposals that arrived while stepping down
+                while let Ok(p) = proposal_rx.try_recv() {
+                    let _ = p.resp_tx.send(Err(RaftError::NotLeader(self.inner.lock().leader_id)));
+                }
+                let sleep_dur = election_deadline.saturating_duration_since(Instant::now());
+                tokio::select! {
+                    biased;
+                    () = &mut shutdown => break,
+                    () = tokio::time::sleep(sleep_dur.max(Duration::from_millis(10))) => {
+                        let need_election = {
+                            let g = self.inner.lock();
+                            g.role != Role::Leader
+                                && g.last_leader_contact.elapsed()
+                                    >= Duration::from_millis(self.cfg.election_timeout_min_ms)
+                        };
+                        if need_election {
+                            self.run_election().await;
+                        }
+                        election_deadline = Instant::now() + self.random_election_timeout();
+                    }
+                }
+            }
+        }
+
+        let _ = stop_tx.send(());
+        let _ = rpc_task.await;
+        Ok(())
+    }
+
+    fn random_election_timeout(&self) -> Duration {
+        let min = self.cfg.election_timeout_min_ms;
+        let max = self.cfg.election_timeout_max_ms.max(min + 1);
+        let span = max - min;
+        // Deterministic-free fast entropy mixing node_id + wall nanos
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos() as u64);
+        let mix = nanos
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(self.cfg.node_id.wrapping_mul(1442695040888963407));
+        Duration::from_millis(min + (mix % span))
+    }
+
+    async fn run_election(self: &Arc<Self>) {
+        if self.isolated.load(Ordering::SeqCst) {
+            return;
+        }
+        // Single-node fast path
+        if self.cfg.peers.is_empty() {
+            let mut g = self.inner.lock();
+            let next_term = g.storage.hard_state.current_term + 1;
+            let _ = g.storage.persist_hard_state(HardState {
+                current_term: next_term,
+                voted_for: Some(self.cfg.node_id),
+            });
+            g.role = Role::Leader;
+            g.leader_id = Some(self.cfg.node_id);
+            return;
+        }
+
+        // Phase 1: Pre-Vote (does NOT bump current_term!)
+        let (next_term, last_idx, last_term) = {
+            let g = self.inner.lock();
+            (
+                g.storage.hard_state.current_term + 1,
+                g.storage.last_index(),
+                g.storage.last_term(),
+            )
+        };
+        let pre_req = RaftRpc::PreVoteReq {
+            next_term,
+            candidate_id: self.cfg.node_id,
+            last_log_index: last_idx,
+            last_log_term: last_term,
+        };
+        let mut pre_votes = 1usize; // self
+        let mut futs = Vec::with_capacity(self.cfg.peers.len());
+        for p in &self.cfg.peers {
+            let tr = Arc::clone(&self.transport);
+            let req = pre_req.clone();
+            let pid = p.id;
+            futs.push(tokio::spawn(async move {
+                (pid, tr.send_rpc(pid, &req, Duration::from_millis(120)).await)
+            }));
+        }
+        for f in futs {
+            if let Ok((_pid, Ok(RaftRpc::PreVoteResp { vote_granted: true, .. }))) = f.await {
+                pre_votes += 1;
+            }
+        }
+        if pre_votes < self.cfg.quorum_size() {
+            return;
+        }
+
+        // Phase 2: Real Election (bump term, persist voted_for=self)
+        let (term, last_idx, last_term) = {
+            let mut g = self.inner.lock();
+            if g.role == Role::Leader {
+                return;
+            }
+            let new_term = g.storage.hard_state.current_term + 1;
+            if g.storage
+                .persist_hard_state(HardState {
+                    current_term: new_term,
+                    voted_for: Some(self.cfg.node_id),
+                })
+                .is_err()
+            {
+                return;
+            }
+            g.role = Role::Candidate;
+            g.leader_id = None;
+            (new_term, g.storage.last_index(), g.storage.last_term())
+        };
+
+        let vote_req = RaftRpc::RequestVoteReq {
+            term,
+            candidate_id: self.cfg.node_id,
+            last_log_index: last_idx,
+            last_log_term: last_term,
+        };
+        let mut votes = 1usize;
+        let mut vfuts = Vec::with_capacity(self.cfg.peers.len());
+        for p in &self.cfg.peers {
+            let tr = Arc::clone(&self.transport);
+            let req = vote_req.clone();
+            let pid = p.id;
+            vfuts.push(tokio::spawn(async move {
+                (pid, tr.send_rpc(pid, &req, Duration::from_millis(150)).await)
+            }));
+        }
+        for f in vfuts {
+            if let Ok((
+                pid,
+                Ok(RaftRpc::RequestVoteResp {
+                    term: rterm,
+                    vote_granted,
+                }),
+            )) = f.await
+            {
+                let mut g = self.inner.lock();
+                if rterm > g.storage.hard_state.current_term {
+                    let _ = g.storage.persist_hard_state(HardState {
+                        current_term: rterm,
+                        voted_for: None,
+                    });
+                    g.role = Role::Follower;
+                    return;
+                }
+                if vote_granted && g.role == Role::Candidate && g.storage.hard_state.current_term == term {
+                    votes += 1;
+                    g.peer_last_ack.insert(pid, Instant::now());
+                }
+            }
+        }
+
+        let won = {
+            let mut g = self.inner.lock();
+            if g.role == Role::Candidate
+                && g.storage.hard_state.current_term == term
+                && votes >= self.cfg.quorum_size()
+            {
+                g.role = Role::Leader;
+                g.leader_id = Some(self.cfg.node_id);
+                let next = g.storage.last_index() + 1;
+                let now = Instant::now();
+                for p in &self.cfg.peers {
+                    g.next_index.insert(p.id, next);
+                    g.match_index.insert(p.id, 0);
+                    g.peer_last_ack.insert(p.id, now);
+                }
+                true
+            } else {
+                false
+            }
+        };
+
+        if won {
+            self.send_leader_heartbeats().await;
+        }
+    }
+
+    async fn process_leader_batch(self: &Arc<Self>, batch: Vec<PendingProposal>) {
+        if self.isolated.load(Ordering::SeqCst) {
+            for p in batch {
+                let _ = p.resp_tx.send(Err(RaftError::NoQuorum));
+            }
+            return;
+        }
+        let any_durable = batch.iter().any(|p| p.durable);
+        let (term, start_idx, end_idx) = {
+            let mut g = self.inner.lock();
+            if g.role != Role::Leader {
+                let lid = g.leader_id;
+                drop(g);
+                for p in batch {
+                    let _ = p.resp_tx.send(Err(RaftError::NotLeader(lid)));
+                }
+                return;
+            }
+            let term = g.storage.hard_state.current_term;
+            let start = g.storage.last_index() + 1;
+            let mut entries = Vec::with_capacity(batch.len());
+            for (i, p) in batch.iter().enumerate() {
+                entries.push(LogEntry {
+                    index: start + i as u64,
+                    term,
+                    cmd: p.cmd.clone(),
+                });
+            }
+            let end = start + entries.len() as u64 - 1;
+            if let Err(e) = g.storage.append_entries(&entries, any_durable) {
+                drop(g);
+                let msg = e.to_string();
+                for p in batch {
+                    let _ = p.resp_tx.send(Err(RaftError::Io(std::io::Error::other(msg.clone()))));
+                }
+                return;
+            }
+            (term, start, end)
+        };
+
+        // Replicate to peers in parallel until majority ACKs >= end_idx (or quorum failure)
+        let committed = self.replicate_to_quorum(term, end_idx, any_durable).await;
+        if !committed {
+            for p in batch {
+                let _ = p.resp_tx.send(Err(RaftError::NoQuorum));
+            }
+            return;
+        }
+
+        // Apply committed entries to local tachyk-store and return exact revisions
+        let results = {
+            let mut g = self.inner.lock();
+            if end_idx > g.commit_index {
+                g.commit_index = end_idx;
+            }
+            self.apply_committed_locked(&mut g, any_durable);
+            (start_idx..=end_idx)
+                .map(|idx| g.applied_revs.remove(&idx).unwrap_or((idx, idx)))
+                .collect::<Vec<_>>()
+        };
+
+        for (p, rev_pair) in batch.into_iter().zip(results) {
+            let _ = p.resp_tx.send(Ok(rev_pair));
+        }
+    }
+
+    async fn send_leader_heartbeats(self: &Arc<Self>) {
+        if self.isolated.load(Ordering::SeqCst) {
+            let mut g = self.inner.lock();
+            g.role = Role::Follower;
+            g.leader_id = None;
+            return;
+        }
+        let (term, last_idx) = {
+            let g = self.inner.lock();
+            if g.role != Role::Leader {
+                return;
+            }
+            (g.storage.hard_state.current_term, g.storage.last_index())
+        };
+        let _ = self.replicate_to_quorum(term, last_idx, false).await;
+
+        // Check quorum lease: step down if we lost majority ACKs for 2 * election_timeout_min
+        let step_down_window = Duration::from_millis(self.cfg.election_timeout_min_ms * 2);
+        let mut g = self.inner.lock();
+        if g.role == Role::Leader && !self.cfg.peers.is_empty() {
+            let now = Instant::now();
+            let alive_peers = self
+                .cfg
+                .peers
+                .iter()
+                .filter(|p| {
+                    g.peer_last_ack
+                        .get(&p.id)
+                        .is_some_and(|t| now.duration_since(*t) <= step_down_window)
+                })
+                .count();
+            if alive_peers + 1 < self.cfg.quorum_size() {
+                g.role = Role::Follower;
+                g.leader_id = None;
+            }
+        }
+    }
+
+    async fn replicate_to_quorum(
+        self: &Arc<Self>,
+        term: u64,
+        target_index: u64,
+        sync_wal: bool,
+    ) -> bool {
+        if self.cfg.peers.is_empty() {
+            return true;
+        }
+        let quorum = self.cfg.quorum_size();
+        let peer_count = self.cfg.peers.len();
+        let (ack_tx, mut ack_rx) = tokio::sync::mpsc::unbounded_channel::<Option<u64>>();
+
+        for p in &self.cfg.peers {
+            let node = Arc::clone(self);
+            let pid = p.id;
+            let tx = ack_tx.clone();
+            tokio::spawn(async move {
+                let matched = node.sync_single_peer(pid, term, sync_wal).await;
+                let _ = tx.send(matched);
+            });
+        }
+        drop(ack_tx);
+
+        // Return immediately once quorum (fastest majority) has acknowledged target_index.
+        let mut acks = 1usize; // leader itself
+        let mut completed = 0usize;
+        while completed < peer_count {
+            let Some(res) = ack_rx.recv().await else {
+                break;
+            };
+            completed += 1;
+            if let Some(matched) = res
+                && matched >= target_index
+            {
+                acks += 1;
+                if acks >= quorum {
+                    break;
+                }
+            }
+        }
+
+        let mut g = self.inner.lock();
+        if g.role != Role::Leader || g.storage.hard_state.current_term != term {
+            return false;
+        }
+        if acks >= quorum && target_index > g.commit_index {
+            g.commit_index = target_index;
+            self.apply_committed_locked(&mut g, sync_wal);
+        }
+        acks >= quorum
+    }
+
+    async fn sync_single_peer(
+        self: &Arc<Self>,
+        peer_id: NodeId,
+        term: u64,
+        sync_wal: bool,
+    ) -> Option<u64> {
+        // Retry up to 3 steps for log catch-up or snapshot install
+        for _ in 0..3 {
+            let req_opt = {
+                let g = self.inner.lock();
+                if g.role != Role::Leader || g.storage.hard_state.current_term != term {
+                    return None;
+                }
+                let next = *g.next_index.get(&peer_id).unwrap_or(&(g.storage.last_index() + 1));
+                let snap_idx = g.storage.snapshot_meta.last_included_index;
+                if next <= snap_idx && snap_idx > 0 {
+                    // Follower is behind our compacted snapshot -> send InstallSnapshot!
+                    let entries = self
+                        .store
+                        .list_prefix(b"")
+                        .into_iter()
+                        .map(|e| (e.key, e.value))
+                        .collect();
+                    Some(RaftRpc::InstallSnapshotReq {
+                        term,
+                        leader_id: self.cfg.node_id,
+                        snapshot: RaftSnapshot {
+                            last_included_index: snap_idx,
+                            last_included_term: g.storage.snapshot_meta.last_included_term,
+                            entries,
+                        },
+                    })
+                } else {
+                    let prev_idx = next.saturating_sub(1);
+                    let prev_term = g.storage.term_at(prev_idx).unwrap_or(0);
+                    let entries = g.storage.entries_from(next, 512);
+                    Some(RaftRpc::AppendEntriesReq {
+                        term,
+                        leader_id: self.cfg.node_id,
+                        prev_log_index: prev_idx,
+                        prev_log_term: prev_term,
+                        leader_commit: g.commit_index,
+                        sync_wal,
+                        entries,
+                    })
+                }
+            };
+
+            let req = req_opt?;
+            let resp = self
+                .transport
+                .send_rpc(peer_id, &req, Duration::from_millis(200))
+                .await
+                .ok()?;
+
+            match resp {
+                RaftRpc::AppendEntriesResp {
+                    term: rterm,
+                    success,
+                    match_index,
+                } => {
+                    let mut g = self.inner.lock();
+                    if rterm > g.storage.hard_state.current_term {
+                        let _ = g.storage.persist_hard_state(HardState {
+                            current_term: rterm,
+                            voted_for: None,
+                        });
+                        g.role = Role::Follower;
+                        g.leader_id = None;
+                        return None;
+                    }
+                    g.peer_last_ack.insert(peer_id, Instant::now());
+                    if success {
+                        g.match_index.insert(peer_id, match_index);
+                        g.next_index.insert(peer_id, match_index + 1);
+                        if match_index >= g.storage.last_index() {
+                            return Some(match_index);
+                        }
+                    } else {
+                        // Backtrack next_index cleanly
+                        let cur = *g.next_index.get(&peer_id).unwrap_or(&1);
+                        let backed = (match_index + 1).min(cur.saturating_sub(1)).max(1);
+                        g.next_index.insert(peer_id, backed);
+                    }
+                }
+                RaftRpc::InstallSnapshotResp {
+                    term: rterm,
+                    success,
+                } => {
+                    let mut g = self.inner.lock();
+                    if rterm > g.storage.hard_state.current_term {
+                        let _ = g.storage.persist_hard_state(HardState {
+                            current_term: rterm,
+                            voted_for: None,
+                        });
+                        g.role = Role::Follower;
+                        g.leader_id = None;
+                        return None;
+                    }
+                    g.peer_last_ack.insert(peer_id, Instant::now());
+                    if success {
+                        let sidx = g.storage.snapshot_meta.last_included_index;
+                        g.match_index.insert(peer_id, sidx);
+                        g.next_index.insert(peer_id, sidx + 1);
+                        if sidx >= g.storage.last_index() {
+                            return Some(sidx);
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        self.inner.lock().match_index.get(&peer_id).copied()
+    }
+
+    async fn handle_rpc(self: &Arc<Self>, msg: RaftRpc) -> RaftRpc {
+        match msg {
+            RaftRpc::PreVoteReq {
+                next_term,
+                last_log_index,
+                last_log_term,
+                ..
+            } => {
+                let g = self.inner.lock();
+                let cur_term = g.storage.hard_state.current_term;
+                // Do NOT grant PreVote if we have an active leader lease!
+                let leader_alive = g.leader_id.is_some()
+                    && g.last_leader_contact.elapsed()
+                        < Duration::from_millis(self.cfg.election_timeout_min_ms);
+                let up_to_date = last_log_term > g.storage.last_term()
+                    || (last_log_term == g.storage.last_term()
+                        && last_log_index >= g.storage.last_index());
+                let granted = !leader_alive && next_term > cur_term && up_to_date;
+                RaftRpc::PreVoteResp {
+                    term: cur_term,
+                    vote_granted: granted,
+                }
+            }
+            RaftRpc::RequestVoteReq {
+                term,
+                candidate_id,
+                last_log_index,
+                last_log_term,
+            } => {
+                let mut g = self.inner.lock();
+                if term > g.storage.hard_state.current_term {
+                    let _ = g.storage.persist_hard_state(HardState {
+                        current_term: term,
+                        voted_for: None,
+                    });
+                    g.role = Role::Follower;
+                    g.leader_id = None;
+                }
+                let cur_term = g.storage.hard_state.current_term;
+                let up_to_date = last_log_term > g.storage.last_term()
+                    || (last_log_term == g.storage.last_term()
+                        && last_log_index >= g.storage.last_index());
+                let can_vote = term == cur_term
+                    && up_to_date
+                    && (g.storage.hard_state.voted_for.is_none()
+                        || g.storage.hard_state.voted_for == Some(candidate_id));
+                if can_vote {
+                    let _ = g.storage.persist_hard_state(HardState {
+                        current_term: term,
+                        voted_for: Some(candidate_id),
+                    });
+                    g.last_leader_contact = Instant::now();
+                }
+                RaftRpc::RequestVoteResp {
+                    term: g.storage.hard_state.current_term,
+                    vote_granted: can_vote,
+                }
+            }
+            RaftRpc::AppendEntriesReq {
+                term,
+                leader_id,
+                prev_log_index,
+                prev_log_term,
+                leader_commit,
+                sync_wal,
+                entries,
+            } => {
+                let mut g = self.inner.lock();
+                if term < g.storage.hard_state.current_term {
+                    return RaftRpc::AppendEntriesResp {
+                        term: g.storage.hard_state.current_term,
+                        success: false,
+                        match_index: g.storage.last_index(),
+                    };
+                }
+                if term > g.storage.hard_state.current_term || g.role != Role::Follower {
+                    let voted = if term > g.storage.hard_state.current_term {
+                        None
+                    } else {
+                        g.storage.hard_state.voted_for
+                    };
+                    let _ = g.storage.persist_hard_state(HardState {
+                        current_term: term,
+                        voted_for: voted,
+                    });
+                    g.role = Role::Follower;
+                }
+                g.leader_id = Some(leader_id);
+                g.last_leader_contact = Instant::now();
+                g.peer_last_ack.insert(leader_id, Instant::now());
+
+                // Check prev_log consistency
+                let prev_ok = match g.storage.term_at(prev_log_index) {
+                    Some(t) => t == prev_log_term,
+                    None => false,
+                };
+                if !prev_ok {
+                    return RaftRpc::AppendEntriesResp {
+                        term: g.storage.hard_state.current_term,
+                        success: false,
+                        match_index: g.storage.last_index().min(prev_log_index.saturating_sub(1)),
+                    };
+                }
+
+                // Append new entries, resolving any term conflicts cleanly
+                let mut to_append = Vec::new();
+                for e in entries {
+                    if let Some(existing_term) = g.storage.term_at(e.index) {
+                        if existing_term != e.term {
+                            let _ = g.storage.truncate_from(e.index);
+                            to_append.push(e);
+                        }
+                    } else if e.index > g.storage.snapshot_meta.last_included_index {
+                        to_append.push(e);
+                    }
+                }
+                if !to_append.is_empty() && g.storage.append_entries(&to_append, sync_wal).is_err() {
+                    return RaftRpc::AppendEntriesResp {
+                        term: g.storage.hard_state.current_term,
+                        success: false,
+                        match_index: g.storage.last_index(),
+                    };
+                }
+
+                let last_idx = g.storage.last_index();
+                if leader_commit > g.commit_index {
+                    g.commit_index = leader_commit.min(last_idx);
+                    self.apply_committed_locked(&mut g, sync_wal);
+                }
+
+                RaftRpc::AppendEntriesResp {
+                    term: g.storage.hard_state.current_term,
+                    success: true,
+                    match_index: last_idx,
+                }
+            }
+            RaftRpc::InstallSnapshotReq {
+                term,
+                leader_id,
+                snapshot,
+            } => {
+                let mut g = self.inner.lock();
+                if term < g.storage.hard_state.current_term {
+                    return RaftRpc::InstallSnapshotResp {
+                        term: g.storage.hard_state.current_term,
+                        success: false,
+                    };
+                }
+                if term > g.storage.hard_state.current_term {
+                    let _ = g.storage.persist_hard_state(HardState {
+                        current_term: term,
+                        voted_for: None,
+                    });
+                }
+                g.role = Role::Follower;
+                g.leader_id = Some(leader_id);
+                g.last_leader_contact = Instant::now();
+                g.peer_last_ack.insert(leader_id, Instant::now());
+
+                if snapshot.last_included_index > g.applied_index {
+                    // Replace Store live keys cleanly with snapshot contents
+                    for existing in self.store.list_prefix(b"") {
+                        let _ = self.store.delete(&existing.key);
+                    }
+                    for (k, v) in snapshot.entries {
+                        let _ = self.store.put(k, v);
+                    }
+                    let _ = self.store.snapshot();
+                    let _ = g.storage.compact_up_to(
+                        snapshot.last_included_index,
+                        snapshot.last_included_term,
+                    );
+                    g.commit_index = g.commit_index.max(snapshot.last_included_index);
+                    g.applied_index = snapshot.last_included_index;
+                }
+
+                RaftRpc::InstallSnapshotResp {
+                    term: g.storage.hard_state.current_term,
+                    success: true,
+                }
+            }
+            RaftRpc::ForwardWriteReq { durable, cmd } => match self.propose(cmd, durable).await {
+                Ok((rev, drev)) => RaftRpc::ForwardWriteResp {
+                    ok: true,
+                    revision: rev,
+                    durable_revision: drev,
+                    error: String::new(),
+                },
+                Err(e) => RaftRpc::ForwardWriteResp {
+                    ok: false,
+                    revision: 0,
+                    durable_revision: 0,
+                    error: e.to_string(),
+                },
+            },
+            _ => RaftRpc::PreVoteResp {
+                term: self.inner.lock().storage.hard_state.current_term,
+                vote_granted: false,
+            },
+        }
+    }
+
+    fn apply_committed_locked(&self, g: &mut RaftInner, durable: bool) {
+        while g.applied_index < g.commit_index {
+            let next = g.applied_index + 1;
+            let Some(entry) = g.storage.entry_at(next).cloned() else {
+                g.applied_index = next;
+                continue;
+            };
+            let res = match entry.cmd {
+                RaftCommand::Put { key, value } => {
+                    let r = self.store.put(key, value);
+                    r.map(|w| (w.revision, if durable { w.revision } else { self.store.durable_revision() }))
+                }
+                RaftCommand::Delete { key } => self
+                    .store
+                    .delete(&key)
+                    .map(|opt| opt.map_or((0, 0), |w| (w.revision, if durable { w.revision } else { self.store.durable_revision() }))),
+            };
+            if let Ok(pair) = res {
+                g.applied_revs.insert(next, pair);
+            }
+            g.applied_index = next;
+        }
+    }
+}
+
+impl WriteBackend for RaftNode {
+    fn put(
+        &self,
+        key: Bytes,
+        value: Bytes,
+        durable: bool,
+    ) -> BoxFuture<'_, Result<(u64, u64), String>> {
+        Box::pin(async move {
+            self.propose(RaftCommand::Put { key, value }, durable)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn delete(
+        &self,
+        key: Bytes,
+        durable: bool,
+    ) -> BoxFuture<'_, Result<Option<(u64, u64)>, String>> {
+        Box::pin(async move {
+            let (rev, drev) = self
+                .propose(RaftCommand::Delete { key }, durable)
+                .await
+                .map_err(|e| e.to_string())?;
+            if rev == 0 {
+                Ok(None)
+            } else {
+                Ok(Some((rev, drev)))
+            }
+        })
+    }
+
+    fn cluster_status(&self) -> Option<String> {
+        Some(self.status().format_summary())
+    }
+}
