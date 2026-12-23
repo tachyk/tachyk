@@ -1,0 +1,449 @@
+use crate::admission::{ADMISSION_GROUP_VERSION, AdmissionRegistry};
+use crate::crd::{CRD_GROUP_VERSION, CRD_PLURAL, CrdRegistry};
+use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
+use tachyk_store::Store;
+
+pub(crate) const FOREGROUND_DELETION_FINALIZER: &str = "foregroundDeletion";
+
+const PROTECTED_NAMESPACES: &[&str] = &["default", "kube-system", "kube-public", "kube-node-lease"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PropagationPolicy {
+    Background,
+    Foreground,
+    Orphan,
+}
+
+impl PropagationPolicy {
+    pub(crate) fn parse(query: &HashMap<String, String>, body: &[u8]) -> Result<Self, String> {
+        let raw = if let Some(q) = query.get("propagationPolicy") {
+            Some(q.clone())
+        } else if !body.is_empty() {
+            serde_json::from_slice::<Value>(body).ok().and_then(|v| {
+                v.get("propagationPolicy")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+        } else {
+            None
+        };
+
+        match raw.as_deref() {
+            None | Some("") | Some("Background") => Ok(Self::Background),
+            Some("Foreground") => Ok(Self::Foreground),
+            Some("Orphan") => Ok(Self::Orphan),
+            Some(other) => Err(format!(
+                "invalid propagationPolicy '{other}' (expected Background, Foreground, or Orphan)"
+            )),
+        }
+    }
+}
+
+pub(crate) fn is_protected_namespace(name: &str) -> bool {
+    PROTECTED_NAMESPACES.contains(&name)
+}
+
+pub(crate) fn has_finalizers(obj: &Value) -> bool {
+    obj.get("metadata")
+        .and_then(|m| m.get("finalizers"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+}
+
+pub(crate) fn has_deletion_timestamp(obj: &Value) -> bool {
+    obj.get("metadata")
+        .and_then(|m| m.get("deletionTimestamp"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+}
+
+pub(crate) fn set_deletion_timestamp(obj: &mut Value, ts: &str) {
+    if let Some(root) = obj.as_object_mut() {
+        let md = root
+            .entry("metadata".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(m) = md.as_object_mut() {
+            let needs_ts = m
+                .get("deletionTimestamp")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty);
+            if needs_ts {
+                m.insert(
+                    "deletionTimestamp".to_string(),
+                    Value::String(ts.to_string()),
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn add_finalizer(obj: &mut Value, finalizer: &str) {
+    if let Some(root) = obj.as_object_mut() {
+        let md = root
+            .entry("metadata".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(m) = md.as_object_mut() {
+            let arr = m
+                .entry("finalizers".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(list) = arr.as_array_mut()
+                && !list.iter().any(|v| v.as_str() == Some(finalizer))
+            {
+                list.push(Value::String(finalizer.to_string()));
+            }
+        }
+    }
+}
+
+pub(crate) fn remove_finalizer(obj: &mut Value, finalizer: &str) {
+    if let Some(list) = obj
+        .get_mut("metadata")
+        .and_then(Value::as_object_mut)
+        .and_then(|m| m.get_mut("finalizers"))
+        .and_then(Value::as_array_mut)
+    {
+        list.retain(|v| v.as_str() != Some(finalizer));
+    }
+}
+
+pub(crate) fn set_namespace_phase(obj: &mut Value, phase: &str) {
+    if let Some(root) = obj.as_object_mut() {
+        let status = root
+            .entry("status".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(st) = status.as_object_mut() {
+            st.insert("phase".to_string(), Value::String(phase.to_string()));
+        }
+    }
+}
+
+pub(crate) fn extract_uid(obj: &Value) -> Option<String> {
+    obj.get("metadata")
+        .and_then(|m| m.get("uid"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub(crate) fn extract_owner_uids(obj: &Value) -> Vec<String> {
+    obj.get("metadata")
+        .and_then(|m| m.get("ownerReferences"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| r.get("uid").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn object_owned_by(obj: &Value, parent_uid: &str) -> bool {
+    obj.get("metadata")
+        .and_then(|m| m.get("ownerReferences"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|r| r.get("uid").and_then(Value::as_str) == Some(parent_uid))
+        })
+}
+
+fn cleanup_side_registries(key: &str, crds: &CrdRegistry, admission: &AdmissionRegistry) {
+    let Some(rest) = key.strip_prefix("k8s/") else {
+        return;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() == 4 && parts[0] == "admissionregistration.k8s.io" && parts[1] == "v1" {
+        let _ = ADMISSION_GROUP_VERSION;
+        admission.remove_by_name(parts[2], parts[3]);
+    } else if parts.len() == 4
+        && parts[0] == "apiextensions.k8s.io"
+        && parts[1] == "v1"
+        && parts[2] == CRD_PLURAL
+    {
+        let _ = CRD_GROUP_VERSION;
+        crds.remove_by_crd_name(parts[3]);
+    }
+}
+
+/// Cascade-deletes all dependent objects whose metadata.ownerReferences point to `parent_uid`.
+/// Respects dependents' own finalizers (setting deletionTimestamp instead of deleting).
+/// Returns `true` if any dependent still remains blocked on a finalizer.
+pub(crate) fn cascade_delete_dependents(
+    store: &Store,
+    crds: &CrdRegistry,
+    admission: &AdmissionRegistry,
+    parent_uid: &str,
+    ts: &str,
+) -> bool {
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+    queue.push_back(parent_uid.to_string());
+    visited.insert(parent_uid.to_string());
+
+    let mut remaining_dependents = false;
+
+    while let Some(uid) = queue.pop_front() {
+        let entries = store.list_prefix(b"k8s/");
+        for entry in entries {
+            let Ok(mut dep) = serde_json::from_slice::<Value>(&entry.value) else {
+                continue;
+            };
+            if !object_owned_by(&dep, &uid) {
+                continue;
+            }
+            let key_str = String::from_utf8_lossy(&entry.key).into_owned();
+            if has_finalizers(&dep) {
+                if !has_deletion_timestamp(&dep) {
+                    set_deletion_timestamp(&mut dep, ts);
+                    let encoded = serde_json::to_vec(&dep).unwrap_or_default();
+                    let _ = store.put(entry.key.clone(), encoded);
+                }
+                remaining_dependents = true;
+            } else {
+                if let Some(dep_uid) = extract_uid(&dep)
+                    && visited.insert(dep_uid.clone())
+                {
+                    queue.push_back(dep_uid);
+                }
+                let _ = store.delete(&entry.key);
+                cleanup_side_registries(&key_str, crds, admission);
+            }
+        }
+    }
+
+    remaining_dependents
+}
+
+/// Deletes all namespaced resources inside `ns_name`, respecting finalizers.
+/// Returns the count of resources that remain in `ns_name` due to finalizers.
+pub(crate) fn purge_namespace_resources(
+    store: &Store,
+    crds: &CrdRegistry,
+    admission: &AdmissionRegistry,
+    ns_name: &str,
+    ts: &str,
+) -> usize {
+    let entries = store.list_prefix(b"k8s/");
+    let mut remaining = 0usize;
+
+    for entry in entries {
+        let Ok(mut obj) = serde_json::from_slice::<Value>(&entry.value) else {
+            continue;
+        };
+        let is_in_ns = obj
+            .get("metadata")
+            .and_then(|m| m.get("namespace"))
+            .and_then(Value::as_str)
+            == Some(ns_name);
+        if !is_in_ns {
+            continue;
+        }
+        let key_str = String::from_utf8_lossy(&entry.key).into_owned();
+        if has_finalizers(&obj) {
+            if !has_deletion_timestamp(&obj) {
+                set_deletion_timestamp(&mut obj, ts);
+                let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+                let _ = store.put(entry.key.clone(), encoded);
+            }
+            remaining += 1;
+        } else {
+            let _ = store.delete(&entry.key);
+            cleanup_side_registries(&key_str, crds, admission);
+        }
+    }
+
+    remaining
+}
+
+fn count_namespace_resources(store: &Store, ns_name: &str) -> usize {
+    store
+        .list_prefix(b"k8s/")
+        .into_iter()
+        .filter(|entry| {
+            serde_json::from_slice::<Value>(&entry.value)
+                .ok()
+                .and_then(|v| {
+                    v.get("metadata")
+                        .and_then(|m| m.get("namespace"))
+                        .and_then(Value::as_str)
+                        .map(|n| n == ns_name)
+                })
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+/// If `ns_name` is in Terminating state with no finalizers and no remaining resources,
+/// finalizes and removes the Namespace object from the store.
+pub(crate) fn try_finalize_terminating_namespace(store: &Store, ns_name: &str) {
+    let ns_key = format!("k8s/v1/namespaces/{ns_name}");
+    let Some(entry) = store.get(ns_key.as_bytes()) else {
+        return;
+    };
+    let Ok(ns_obj) = serde_json::from_slice::<Value>(&entry.value) else {
+        return;
+    };
+    if has_deletion_timestamp(&ns_obj)
+        && !has_finalizers(&ns_obj)
+        && count_namespace_resources(store, ns_name) == 0
+    {
+        let _ = store.delete(ns_key.as_bytes());
+    }
+}
+
+fn has_any_dependent(store: &Store, owner_uid: &str) -> bool {
+    store.list_prefix(b"k8s/").into_iter().any(|entry| {
+        serde_json::from_slice::<Value>(&entry.value)
+            .ok()
+            .is_some_and(|v| object_owned_by(&v, owner_uid))
+    })
+}
+
+/// After a dependent object is finalized, checks whether any of its owners were waiting on
+/// `foregroundDeletion` and finalizes them if no dependents remain.
+pub(crate) fn try_finalize_foreground_owners(
+    store: &Store,
+    crds: &CrdRegistry,
+    admission: &AdmissionRegistry,
+    owner_uids: &[String],
+) {
+    if owner_uids.is_empty() {
+        return;
+    }
+    let entries = store.list_prefix(b"k8s/");
+    for owner_uid in owner_uids {
+        for entry in &entries {
+            let Ok(mut obj) = serde_json::from_slice::<Value>(&entry.value) else {
+                continue;
+            };
+            if extract_uid(&obj).as_deref() != Some(owner_uid.as_str()) {
+                continue;
+            }
+            if !has_deletion_timestamp(&obj) {
+                continue;
+            }
+            let has_fg = obj
+                .get("metadata")
+                .and_then(|m| m.get("finalizers"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|v| v.as_str() == Some(FOREGROUND_DELETION_FINALIZER))
+                });
+            if !has_fg {
+                continue;
+            }
+            if !has_any_dependent(store, owner_uid) {
+                remove_finalizer(&mut obj, FOREGROUND_DELETION_FINALIZER);
+                let key_str = String::from_utf8_lossy(&entry.key).into_owned();
+                if !has_finalizers(&obj) {
+                    let _ = store.delete(&entry.key);
+                    cleanup_side_registries(&key_str, crds, admission);
+                    let grand_owners = extract_owner_uids(&obj);
+                    try_finalize_foreground_owners(store, crds, admission, &grand_owners);
+                } else {
+                    let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+                    let _ = store.put(entry.key.clone(), encoded);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tachyk_store::StoreConfig;
+    use tempfile::TempDir;
+
+    #[test]
+    fn propagation_policy_parses_query_and_body() {
+        let mut q = HashMap::new();
+        assert_eq!(
+            PropagationPolicy::parse(&q, b"").unwrap(),
+            PropagationPolicy::Background
+        );
+        q.insert("propagationPolicy".to_string(), "Orphan".to_string());
+        assert_eq!(
+            PropagationPolicy::parse(&q, b"").unwrap(),
+            PropagationPolicy::Orphan
+        );
+        let empty_q = HashMap::new();
+        assert_eq!(
+            PropagationPolicy::parse(&empty_q, br#"{"propagationPolicy":"Foreground"}"#).unwrap(),
+            PropagationPolicy::Foreground
+        );
+        assert!(PropagationPolicy::parse(&empty_q, br#"{"propagationPolicy":"Invalid"}"#).is_err());
+    }
+
+    #[test]
+    fn cascade_delete_respects_finalizers_and_deletes_unblocked_dependents() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let crds = CrdRegistry::new();
+        let admission = AdmissionRegistry::new();
+
+        let dep_plain = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": "dep-plain",
+                "namespace": "default",
+                "uid": "uid-dep-1",
+                "ownerReferences": [{ "uid": "uid-parent" }]
+            }
+        });
+        let dep_fin = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": "dep-fin",
+                "namespace": "default",
+                "uid": "uid-dep-2",
+                "finalizers": ["example.com/hold"],
+                "ownerReferences": [{ "uid": "uid-parent" }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/configmaps/default/dep-plain".to_vec(),
+                serde_json::to_vec(&dep_plain).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/v1/configmaps/default/dep-fin".to_vec(),
+                serde_json::to_vec(&dep_fin).unwrap(),
+            )
+            .unwrap();
+
+        let remaining = cascade_delete_dependents(
+            &store,
+            &crds,
+            &admission,
+            "uid-parent",
+            "2026-12-23T00:00:01Z",
+        );
+        assert!(remaining);
+        assert!(store.get(b"k8s/v1/configmaps/default/dep-plain").is_none());
+        let held = store.get(b"k8s/v1/configmaps/default/dep-fin").unwrap();
+        let held_val: Value = serde_json::from_slice(&held.value).unwrap();
+        assert_eq!(
+            held_val["metadata"]["deletionTimestamp"],
+            "2026-12-23T00:00:01Z"
+        );
+    }
+
+    #[test]
+    fn protected_namespaces_are_identified() {
+        assert!(is_protected_namespace("default"));
+        assert!(is_protected_namespace("kube-system"));
+        assert!(is_protected_namespace("kube-public"));
+        assert!(is_protected_namespace("kube-node-lease"));
+        assert!(!is_protected_namespace("team-a"));
+    }
+}
