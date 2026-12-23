@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod format;
+pub mod pitr;
 
 pub use backend::{WalBackendKind, WalKernelCaps};
 

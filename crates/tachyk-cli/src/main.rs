@@ -342,6 +342,24 @@ enum Commands {
     Status,
     /// Persist an atomic snapshot and compact the WAL.
     Snapshot,
+    /// Archive snapshot and incremental WAL segments to an S3-compatible or local destination.
+    Backup {
+        /// Destination URI (e.g. s3://bucket/prefix or file:///path/to/backup).
+        #[arg(long)]
+        dest: String,
+    },
+    /// Restore a data directory from an S3-compatible or local PITR backup archive.
+    Restore {
+        /// Source backup URI (e.g. s3://bucket/prefix or file:///path/to/backup).
+        #[arg(long)]
+        src: String,
+        /// Restore up to this MVCC revision (inclusive).
+        #[arg(long, conflicts_with = "target_time")]
+        target_rev: Option<u64>,
+        /// Restore as of this RFC 3339 timestamp (e.g. 2026-12-23T15:00:00Z).
+        #[arg(long, conflicts_with = "target_rev")]
+        target_time: Option<String>,
+    },
     /// Run reproducible latency, throughput, and RSS memory benchmarks (local or remote via --addr).
     Bench {
         /// Number of operations for read and hot-path write phases.
@@ -988,6 +1006,37 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 caps.timerslack_1ns,
                 caps.core_pinning,
                 caps.thp_madvise
+            );
+        }
+        Commands::Backup { dest } => {
+            let backend = tachyk_wal::pitr::open_backend_from_uri(&dest)?;
+            let summary =
+                tachyk_wal::pitr::archive_data_dir(&cli.data_dir, backend.as_ref()).await?;
+            println!(
+                "backup complete dest={dest} snapshot_rev={:?} wal_records={} max_rev={}",
+                summary.archived_snapshot_rev,
+                summary.archived_wal_records,
+                summary.max_archived_rev
+            );
+        }
+        Commands::Restore {
+            src,
+            target_rev,
+            target_time,
+        } => {
+            let backend = tachyk_wal::pitr::open_backend_from_uri(&src)?;
+            let summary = if let Some(ts) = target_time {
+                tachyk_wal::pitr::restore_to_timestamp(backend.as_ref(), &cli.data_dir, &ts).await?
+            } else {
+                let rev = target_rev.unwrap_or(u64::MAX);
+                tachyk_wal::pitr::restore_to_revision(backend.as_ref(), &cli.data_dir, rev).await?
+            };
+            println!(
+                "restore complete src={src} data_dir={} snapshot_rev={} wal_records={} max_rev={}",
+                cli.data_dir.display(),
+                summary.restored_snapshot_rev,
+                summary.replayed_wal_records,
+                summary.restored_max_rev
             );
         }
         Commands::Snapshot => {
