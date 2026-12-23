@@ -40,6 +40,11 @@ Every candidate node passes hard filters followed by weighted scoring:
 - `SchedulerConfig::durable_bindings` switches between async WAL hot-path bindings (`false`) and `wait_durable` group-commit bindings (`true`).
 - After a hard `SIGKILL`, `Store::open` recovers all acknowledged nodes, deployments, and bindings from snapshot + WAL, and the scheduler rebuilds exact per-node usage before scheduling remaining `Pending` pods.
 
+## 4b. Workload Controller Integration
+
+- Kubernetes Apps and Batch reconciliation loops in `tachyk-compat/src/controllers.rs` materialize owned Pods for `Deployment`, `ReplicaSet`, `ReplicationController`, `StatefulSet`, `DaemonSet`, `Job`, and `CronJob` resources directly in the shared MVCC store.
+- `DaemonSet` reconciliation reacts immediately to `Node` registration and removal events while honoring `nodeSelector` constraints; `StatefulSet` materializes ordered ordinals and `volumeClaimTemplates` PVCs.
+
 ## 5. CLI & Verification
 
 - `tachyk serve --listen <addr> --scheduler [--durable-bindings] [--no-history]`

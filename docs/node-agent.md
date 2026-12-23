@@ -48,4 +48,5 @@ At startup `RuntimeCapabilities::probe()` selects the strongest working backend 
   - `tachyk agent --addr <uds|tcp> --node <name> [--cpu-m <n>] [--mem-mib <n>] [--runtime auto|sandbox|linux-ns|oci] [--work-dir <dir>] [--heartbeat-ms <ms>]`
   - `tachyk image pull <ref>`
   - `tachyk bench-agent --addr <uds|tcp> [--pods 100] [--runtime auto|sandbox|linux-ns|oci]`
-- **Tests:** `crates/tachyk-agent/tests/agent_e2e.rs` plus unit tests across `volumes.rs`, `csi.rs`, `probes.rs`, `streams.rs`, `runtime.rs`, and `oci_image.rs`.
+- **Projected & Downward API Volumes + Env Expansion:** Standalone `downwardAPI` volumes (`fieldRef` and `resourceFieldRef` with `divisor`), combined `projected` volumes (`configMap`, `secret`, `downwardAPI`, `serviceAccountToken`) using atomic `..data` symlink swaps, and `env.rs` resolving `envFrom`, `valueFrom`, and Kubernetes `$(VAR_NAME)` / `$(LITERAL)` expansion across container `env`, `command`, and `args`.
+- **Tests:** `crates/tachyk-agent/tests/agent_e2e.rs` plus unit tests across `volumes.rs`, `env.rs`, `csi.rs`, `probes.rs`, `streams.rs`, `runtime.rs`, and `oci_image.rs`.
