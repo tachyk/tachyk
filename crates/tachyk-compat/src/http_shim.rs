@@ -1,3 +1,4 @@
+use crate::crd::{CRD_GROUP_VERSION, CRD_PLURAL, CrdRegistry, populate_crd_status};
 use crate::patch::{
     ApplyError, PatchKind, apply_merge_patch, apply_server_side, apply_strategic_merge_patch,
     parse_patch_payload,
@@ -189,14 +190,21 @@ fn storage_prefix(group: &str, plural: &str, ns: Option<&str>) -> String {
 }
 
 /// Parses a store key `k8s/<group_version>/<plural>/<ns_or_cluster>/<name>` back into metadata + name.
-fn parse_storage_key(key: &str) -> Option<(ResourceMeta, &str, &str)> {
+fn lookup_resource(crds: &CrdRegistry, group_version: &str, plural: &str) -> Option<ResourceMeta> {
+    lookup_builtin_resource(group_version, plural).or_else(|| crds.lookup(group_version, plural))
+}
+
+fn parse_storage_key<'a>(
+    key: &'a str,
+    crds: &CrdRegistry,
+) -> Option<(ResourceMeta, &'a str, &'a str)> {
     let rest = key.strip_prefix(K8S_PREFIX)?;
     if let Some(tail) = rest.strip_prefix("v1/") {
         let mut parts = tail.splitn(3, '/');
         let plural = parts.next()?;
         let ns = parts.next()?;
         let name = parts.next()?;
-        let meta = lookup_builtin_resource("v1", plural)?;
+        let meta = lookup_resource(crds, "v1", plural)?;
         return Some((meta, ns, name));
     }
     let mut parts = rest.splitn(5, '/');
@@ -206,7 +214,7 @@ fn parse_storage_key(key: &str) -> Option<(ResourceMeta, &str, &str)> {
     let ns = parts.next()?;
     let name = parts.next()?;
     let gv = format!("{group}/{version}");
-    let meta = lookup_builtin_resource(&gv, plural)?;
+    let meta = lookup_resource(crds, &gv, plural)?;
     Some((meta, ns, name))
 }
 
@@ -336,7 +344,11 @@ impl WatchHub {
         }
     }
 
-    fn spawn_pump(self: &Arc<Self>, store: Arc<Store>) -> oneshot::Sender<()> {
+    fn spawn_pump(
+        self: &Arc<Self>,
+        store: Arc<Store>,
+        crds: Arc<CrdRegistry>,
+    ) -> oneshot::Sender<()> {
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let hub = Arc::clone(self);
         let mut watch = store.watch(K8S_PREFIX.as_bytes().to_vec());
@@ -374,7 +386,7 @@ impl WatchHub {
                                 }));
                             }
                             WatchEventKind::Delete => {
-                                let Some((meta, ns, name)) = parse_storage_key(&key_str) else {
+                                let Some((meta, ns, name)) = parse_storage_key(&key_str, &crds) else {
                                     continue;
                                 };
                                 let mut md = Map::new();
@@ -567,6 +579,7 @@ impl ShimMetrics {
 struct ShimState {
     store: Arc<Store>,
     watch_hub: Arc<WatchHub>,
+    crds: Arc<CrdRegistry>,
     metrics: ShimMetrics,
     config: HttpShimConfig,
 }
@@ -656,8 +669,10 @@ pub async fn serve_k8s_http_on_listener_with_config<F>(
 where
     F: Future<Output = ()>,
 {
+    let crds = CrdRegistry::new();
+    crds.load_from_store(&store);
     let watch_hub = WatchHub::new();
-    let pump_stop = watch_hub.spawn_pump(Arc::clone(&store));
+    let pump_stop = watch_hub.spawn_pump(Arc::clone(&store), Arc::clone(&crds));
     let tls_acceptor = config.tls_config.as_ref().map(|cfg| {
         let mut srv_cfg = (**cfg).clone();
         if srv_cfg.alpn_protocols.is_empty() {
@@ -668,6 +683,7 @@ where
     let state = Arc::new(ShimState {
         store,
         watch_hub,
+        crds,
         metrics: ShimMetrics::default(),
         config,
     });
@@ -882,8 +898,10 @@ fn classify_resource_label(path: &str) -> &'static str {
     match path {
         "/metrics" => "metrics",
         "/healthz" | "/livez" | "/readyz" => "health",
-        "/version" | "/api" | "/api/v1" | "/apis" | "/apis/apps/v1" | "/apis/batch/v1"
-        | "/openapi/v2" => "discovery",
+        "/version" | "/api" | "/api/v1" | "/apis" | "/openapi/v2" => "discovery",
+        p if p.starts_with("/apis/") && p.split('/').filter(|s| !s.is_empty()).count() == 3 => {
+            "discovery"
+        }
         _ => parse_resource_route(path)
             .map(|r| ShimMetrics::resource_label(r.plural))
             .unwrap_or("other"),
@@ -953,28 +971,40 @@ async fn dispatch_request(
                 }
             }
             "/apis" => {
+                let mut groups = builtin_api_groups();
+                let mut seen: std::collections::BTreeSet<String> = groups
+                    .iter()
+                    .filter_map(|g| g.get("name").and_then(Value::as_str).map(str::to_string))
+                    .collect();
+                for g in state.crds.api_groups() {
+                    if let Some(name) = g.get("name").and_then(Value::as_str)
+                        && seen.insert(name.to_string())
+                    {
+                        groups.push(g);
+                    }
+                }
                 let v = json!({
                     "kind": "APIGroupList",
                     "apiVersion": "v1",
-                    "groups": builtin_api_groups()
+                    "groups": groups
                 });
                 return json_value_response(StatusCode::OK, &v, version, keep_alive);
-            }
-            "/apis/apps/v1" => {
-                if let Some(v) = builtin_resource_list("apps/v1") {
-                    return json_value_response(StatusCode::OK, &v, version, keep_alive);
-                }
-            }
-            "/apis/batch/v1" => {
-                if let Some(v) = builtin_resource_list("batch/v1") {
-                    return json_value_response(StatusCode::OK, &v, version, keep_alive);
-                }
             }
             "/openapi/v2" => {
                 let v = json!({ "swagger": "2.0", "info": { "title": "tachyk", "version": "0.2.1" }, "paths": {} });
                 return json_value_response(StatusCode::OK, &v, version, keep_alive);
             }
-            _ => {}
+            _ => {
+                let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+                if segs.len() == 3 && segs[0] == "apis" {
+                    let gv = format!("{}/{}", segs[1], segs[2]);
+                    if let Some(v) =
+                        builtin_resource_list(&gv).or_else(|| state.crds.resource_list(&gv))
+                    {
+                        return json_value_response(StatusCode::OK, &v, version, keep_alive);
+                    }
+                }
+            }
         }
     }
 
@@ -982,7 +1012,7 @@ async fn dispatch_request(
         let err = k8s_status_error(404, "NotFound", &format!("path not found: {path}"));
         return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
     };
-    let Some(meta) = lookup_builtin_resource(&route.group, route.plural) else {
+    let Some(meta) = lookup_resource(&state.crds, &route.group, route.plural) else {
         let err = k8s_status_error(
             404,
             "NotFound",
@@ -1372,6 +1402,14 @@ async fn dispatch_request(
                 return json_value_response(StatusCode::CONFLICT, &err, version, keep_alive);
             }
             enrich_object(&mut obj, &meta, ns, &name, store.status().revision + 1);
+            if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
+                if let Err(msg) = state.crds.upsert_from_crd(&obj) {
+                    let err = k8s_status_error(400, "Invalid", &msg);
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+                let ts = rfc3339_now();
+                populate_crd_status(&mut obj, &ts);
+            }
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
@@ -1393,6 +1431,14 @@ async fn dispatch_request(
             };
             let key = storage_key(&route.group, route.plural, ns, name);
             enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
+            if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
+                if let Err(msg) = state.crds.upsert_from_crd(&obj) {
+                    let err = k8s_status_error(400, "Invalid", &msg);
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+                let ts = rfc3339_now();
+                populate_crd_status(&mut obj, &ts);
+            }
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
@@ -1468,6 +1514,14 @@ async fn dispatch_request(
                 }
             }
             enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
+            if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
+                if let Err(msg) = state.crds.upsert_from_crd(&obj) {
+                    let err = k8s_status_error(400, "Invalid", &msg);
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+                let ts = rfc3339_now();
+                populate_crd_status(&mut obj, &ts);
+            }
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
@@ -1488,6 +1542,9 @@ async fn dispatch_request(
             let key = storage_key(&route.group, route.plural, ns, name);
             match store.delete(key.as_bytes()) {
                 Ok(Some(_)) => {
+                    if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
+                        state.crds.remove_by_crd_name(name);
+                    }
                     let status = json!({
                         "kind": "Status",
                         "apiVersion": "v1",
