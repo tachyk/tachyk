@@ -6,6 +6,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-linux:
@@ -19,6 +21,10 @@ jobs:
             arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -31,27 +37,67 @@ jobs:
           mkdir "$name"
           cp target/${{ matrix.target }}/release/tachyk LICENSE NOTICE README.md "$name"/
           tar -czf "$name.tar.gz" "$name"
+      - uses: sigstore/cosign-installer@v3
+      - name: sign
+        run: |
+          for f in tachyk-*.tar.gz; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: linux-${{ matrix.arch }}
-          path: "*.tar.gz"
+          path: |
+            *.tar.gz
+            *.sigstore.json
 
   publish:
     needs: [build-linux]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           pattern: linux-*
           merge-multiple: true
-      - run: sha256sum *.tar.gz > SHA256SUMS
+          path: dist-release
+      - run: cd dist-release && sha256sum *.tar.gz > SHA256SUMS
+      - name: sbom
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: dist-release/tachyk-${{ github.ref_name }}-sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - uses: sigstore/cosign-installer@v3
+      - name: sign
+        working-directory: dist-release
+        run: |
+          for f in SHA256SUMS tachyk-*-sbom.spdx.json; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+          done
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist-release/*.tar.gz
+            dist-release/SHA256SUMS
+            dist-release/*.spdx.json
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes *.tar.gz SHA256SUMS
+        working-directory: dist-release
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes *.tar.gz SHA256SUMS *.spdx.json *.sigstore.json
 
   build-macos:
     runs-on: macos-latest
     continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -70,21 +116,44 @@ jobs:
             cp "target/${target}/release/tachyk" LICENSE NOTICE README.md "$name"/
             tar -czf "${name}.tar.gz" "$name"
           done
+      - uses: sigstore/cosign-installer@v3
+      - name: sign
+        run: |
+          for f in tachyk-*.tar.gz; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: darwin
-          path: "*.tar.gz"
+          path: |
+            *.tar.gz
+            *.sigstore.json
 
   publish-macos:
     needs: [publish, build-macos]
     if: needs.publish.result == 'success' && needs.build-macos.result == 'success'
     runs-on: ubuntu-latest
     continue-on-error: true
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v8
         with:
           name: darwin
       - run: sha256sum *.tar.gz > SHA256SUMS-darwin
+      - uses: sigstore/cosign-installer@v3
+      - name: sign
+        run: |
+          for f in SHA256SUMS-darwin; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+          done
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            *.tar.gz
+            SHA256SUMS-darwin
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber *.tar.gz SHA256SUMS-darwin
+        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber *.tar.gz SHA256SUMS-darwin *.sigstore.json
