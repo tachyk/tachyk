@@ -26,12 +26,33 @@ pub struct RaftConfig {
     pub election_timeout_min_ms: u64,
     pub election_timeout_max_ms: u64,
     pub max_batch_size: usize,
+    /// Leader lease duration in milliseconds (strictly clamped below `election_timeout_min_ms`).
+    /// Set to 0 to default to `election_timeout_min_ms / 2`.
+    pub lease_duration_ms: u64,
+    /// Maximum concurrent pipelined AppendEntries batches in flight from the leader.
+    pub max_in_flight_appends: usize,
 }
 
 impl RaftConfig {
     pub fn quorum_size(&self) -> usize {
         let total = self.peers.len() + 1;
         (total / 2) + 1
+    }
+
+    /// Returns the effective monotonic leader lease duration, guaranteed strictly smaller
+    /// than `election_timeout_min_ms` so linearizable lease reads remain safe.
+    pub fn effective_lease_duration(&self) -> Duration {
+        let max_safe = self.election_timeout_min_ms.saturating_sub(1).max(1);
+        let requested = if self.lease_duration_ms == 0 {
+            (self.election_timeout_min_ms / 2).max(1)
+        } else {
+            self.lease_duration_ms
+        };
+        Duration::from_millis(requested.min(max_safe))
+    }
+
+    pub fn effective_max_in_flight(&self) -> usize {
+        self.max_in_flight_appends.clamp(1, 32)
     }
 }
 
@@ -48,6 +69,7 @@ struct RaftInner {
     commit_index: u64,
     applied_index: u64,
     last_leader_contact: Instant,
+    lease_valid_until: Option<Instant>,
     next_index: HashMap<NodeId, u64>,
     match_index: HashMap<NodeId, u64>,
     peer_last_ack: HashMap<NodeId, Instant>,
@@ -82,6 +104,7 @@ impl RaftNode {
             commit_index: snap_idx,
             applied_index: snap_idx,
             last_leader_contact: Instant::now(),
+            lease_valid_until: None,
             next_index: HashMap::new(),
             match_index: HashMap::new(),
             peer_last_ack: HashMap::new(),
@@ -105,6 +128,64 @@ impl RaftNode {
 
     pub fn set_isolated(&self, isolated: bool) {
         self.isolated.store(isolated, Ordering::SeqCst);
+        if isolated {
+            self.inner.lock().lease_valid_until = None;
+        }
+    }
+
+    /// Returns `true` if this node is the current Leader and holds an unexpired monotonic quorum lease.
+    pub fn has_valid_lease(&self) -> bool {
+        if self.isolated.load(Ordering::SeqCst) {
+            return false;
+        }
+        let g = self.inner.lock();
+        if g.role != Role::Leader {
+            return false;
+        }
+        if self.cfg.peers.is_empty() {
+            return true;
+        }
+        g.lease_valid_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Linearizable quorum read barrier returning the safe `commit_index`.
+    /// Fast path: when the leader holds a valid monotonic lease (< election_timeout_min),
+    /// completes immediately with zero network round-trips.
+    /// Slow path: confirms quorum leadership via a parallel heartbeat round to renew the lease.
+    pub async fn linearizable_read(&self) -> Result<u64, RaftError> {
+        if self.isolated.load(Ordering::SeqCst) {
+            return Err(RaftError::NoQuorum);
+        }
+        let (role, leader_id, term, last_idx, commit_idx, lease_ok) = {
+            let g = self.inner.lock();
+            let ok = g.role == Role::Leader
+                && (self.cfg.peers.is_empty()
+                    || g.lease_valid_until
+                        .is_some_and(|until| Instant::now() < until));
+            (
+                g.role,
+                g.leader_id,
+                g.storage.hard_state.current_term,
+                g.storage.last_index(),
+                g.commit_index,
+                ok,
+            )
+        };
+
+        if role != Role::Leader {
+            return Err(RaftError::NotLeader(leader_id));
+        }
+        if lease_ok {
+            return Ok(commit_idx);
+        }
+
+        // Slow path: confirm leadership with quorum to renew the monotonic lease.
+        let committed = self.replicate_to_quorum_ref(term, last_idx, false).await;
+        if !committed {
+            return Err(RaftError::NoQuorum);
+        }
+        Ok(self.inner.lock().commit_index)
     }
 
     pub fn status(&self) -> ClusterStatus {
@@ -263,6 +344,9 @@ impl RaftNode {
             .expect("RaftNode::run called twice");
 
         let hb_dur = Duration::from_millis(self.cfg.heartbeat_interval_ms.max(10));
+        let in_flight_sem = Arc::new(tokio::sync::Semaphore::new(
+            self.cfg.effective_max_in_flight(),
+        ));
         let mut election_deadline = Instant::now() + self.random_election_timeout();
         let mut hb_ticker = tokio::time::interval(hb_dur);
         hb_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -294,7 +378,26 @@ impl RaftNode {
                                 }
                             }
                         }
-                        self.process_leader_batch(batch).await;
+                        // Append locally in strict log order, then pipeline peer replication concurrently.
+                        if let Some((term, start_idx, end_idx, any_durable)) =
+                            self.append_leader_batch_local(&batch)
+                        {
+                            let permit = in_flight_sem.clone().acquire_owned().await.ok();
+                            let node = Arc::clone(&self);
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                node.replicate_and_complete_batch(
+                                    batch,
+                                    term,
+                                    start_idx,
+                                    end_idx,
+                                    any_durable,
+                                )
+                                .await;
+                            });
+                        } else {
+                            self.reject_leader_batch(batch);
+                        }
                     }
                     _ = hb_ticker.tick() => {
                         self.send_leader_heartbeats().await;
@@ -500,49 +603,57 @@ impl RaftNode {
         }
     }
 
-    async fn process_leader_batch(self: &Arc<Self>, batch: Vec<PendingProposal>) {
+    fn append_leader_batch_local(
+        &self,
+        batch: &[PendingProposal],
+    ) -> Option<(u64, u64, u64, bool)> {
+        if self.isolated.load(Ordering::SeqCst) {
+            return None;
+        }
+        let any_durable = batch.iter().any(|p| p.durable);
+        let mut g = self.inner.lock();
+        if g.role != Role::Leader {
+            return None;
+        }
+        let term = g.storage.hard_state.current_term;
+        let start = g.storage.last_index() + 1;
+        let mut entries = Vec::with_capacity(batch.len());
+        for (i, p) in batch.iter().enumerate() {
+            entries.push(LogEntry {
+                index: start + i as u64,
+                term,
+                cmd: p.cmd.clone(),
+            });
+        }
+        let end = start + entries.len() as u64 - 1;
+        if g.storage.append_entries(&entries, any_durable).is_err() {
+            return None;
+        }
+        Some((term, start, end, any_durable))
+    }
+
+    fn reject_leader_batch(&self, batch: Vec<PendingProposal>) {
         if self.isolated.load(Ordering::SeqCst) {
             for p in batch {
                 let _ = p.resp_tx.send(Err(RaftError::NoQuorum));
             }
             return;
         }
-        let any_durable = batch.iter().any(|p| p.durable);
-        let (term, start_idx, end_idx) = {
-            let mut g = self.inner.lock();
-            if g.role != Role::Leader {
-                let lid = g.leader_id;
-                drop(g);
-                for p in batch {
-                    let _ = p.resp_tx.send(Err(RaftError::NotLeader(lid)));
-                }
-                return;
-            }
-            let term = g.storage.hard_state.current_term;
-            let start = g.storage.last_index() + 1;
-            let mut entries = Vec::with_capacity(batch.len());
-            for (i, p) in batch.iter().enumerate() {
-                entries.push(LogEntry {
-                    index: start + i as u64,
-                    term,
-                    cmd: p.cmd.clone(),
-                });
-            }
-            let end = start + entries.len() as u64 - 1;
-            if let Err(e) = g.storage.append_entries(&entries, any_durable) {
-                drop(g);
-                let msg = e.to_string();
-                for p in batch {
-                    let _ = p
-                        .resp_tx
-                        .send(Err(RaftError::Io(std::io::Error::other(msg.clone()))));
-                }
-                return;
-            }
-            (term, start, end)
-        };
+        let lid = self.inner.lock().leader_id;
+        for p in batch {
+            let _ = p.resp_tx.send(Err(RaftError::NotLeader(lid)));
+        }
+    }
 
-        // Replicate to peers in parallel until majority ACKs >= end_idx (or quorum failure)
+    async fn replicate_and_complete_batch(
+        self: &Arc<Self>,
+        batch: Vec<PendingProposal>,
+        term: u64,
+        start_idx: u64,
+        end_idx: u64,
+        any_durable: bool,
+    ) {
+        // Replicate to peers in parallel until majority ACKs >= end_idx (or quorum failure).
         let committed = self.replicate_to_quorum(term, end_idx, any_durable).await;
         if !committed {
             for p in batch {
@@ -551,7 +662,7 @@ impl RaftNode {
             return;
         }
 
-        // Apply committed entries to local tachyk-store and return exact revisions
+        // Apply committed entries to local tachyk-store and return exact revisions.
         let results = {
             let mut g = self.inner.lock();
             if end_idx > g.commit_index {
@@ -573,6 +684,7 @@ impl RaftNode {
             let mut g = self.inner.lock();
             g.role = Role::Follower;
             g.leader_id = None;
+            g.lease_valid_until = None;
             return;
         }
         let (term, last_idx) = {
@@ -602,6 +714,7 @@ impl RaftNode {
             if alive_peers + 1 < self.cfg.quorum_size() {
                 g.role = Role::Follower;
                 g.leader_id = None;
+                g.lease_valid_until = None;
             }
         }
     }
@@ -612,8 +725,18 @@ impl RaftNode {
         target_index: u64,
         sync_wal: bool,
     ) -> bool {
+        let round_start = Instant::now();
         if self.cfg.peers.is_empty() {
-            return true;
+            let mut g = self.inner.lock();
+            if g.role == Role::Leader && g.storage.hard_state.current_term == term {
+                g.lease_valid_until = Some(round_start + self.cfg.effective_lease_duration());
+                if target_index > g.commit_index {
+                    g.commit_index = target_index;
+                    self.apply_committed_locked(&mut g, sync_wal);
+                }
+                return true;
+            }
+            return false;
         }
         let quorum = self.cfg.quorum_size();
         let peer_count = self.cfg.peers.len();
@@ -652,9 +775,85 @@ impl RaftNode {
         if g.role != Role::Leader || g.storage.hard_state.current_term != term {
             return false;
         }
-        if acks >= quorum && target_index > g.commit_index {
-            g.commit_index = target_index;
-            self.apply_committed_locked(&mut g, sync_wal);
+        if acks >= quorum {
+            g.lease_valid_until = Some(round_start + self.cfg.effective_lease_duration());
+            if target_index > g.commit_index {
+                g.commit_index = target_index;
+                self.apply_committed_locked(&mut g, sync_wal);
+            }
+        }
+        acks >= quorum
+    }
+
+    async fn replicate_to_quorum_ref(&self, term: u64, target_index: u64, sync_wal: bool) -> bool {
+        let round_start = Instant::now();
+        if self.cfg.peers.is_empty() {
+            let mut g = self.inner.lock();
+            if g.role == Role::Leader && g.storage.hard_state.current_term == term {
+                g.lease_valid_until = Some(round_start + self.cfg.effective_lease_duration());
+                return true;
+            }
+            return false;
+        }
+
+        let quorum = self.cfg.quorum_size();
+        let leader_commit = self.inner.lock().commit_index;
+        let prev_term = self.inner.lock().storage.term_at(target_index).unwrap_or(0);
+        let req = RaftRpc::AppendEntriesReq {
+            term,
+            leader_id: self.cfg.node_id,
+            prev_log_index: target_index,
+            prev_log_term: prev_term,
+            leader_commit,
+            sync_wal,
+            entries: Vec::new(),
+        };
+
+        let mut futs = Vec::with_capacity(self.cfg.peers.len());
+        for p in &self.cfg.peers {
+            let transport = Arc::clone(&self.transport);
+            let pid = p.id;
+            let req_clone = req.clone();
+            futs.push(async move {
+                let res = transport
+                    .send_rpc(pid, &req_clone, Duration::from_millis(200))
+                    .await;
+                (pid, res)
+            });
+        }
+
+        let mut acks = 1usize;
+        for (pid, res) in futures_util_join_all(futs).await {
+            if let Ok(RaftRpc::AppendEntriesResp {
+                term: rterm,
+                success,
+                ..
+            }) = res
+            {
+                let mut g = self.inner.lock();
+                if rterm > g.storage.hard_state.current_term {
+                    let _ = g.storage.persist_hard_state(HardState {
+                        current_term: rterm,
+                        voted_for: None,
+                    });
+                    g.role = Role::Follower;
+                    g.leader_id = None;
+                    g.lease_valid_until = None;
+                    return false;
+                }
+                g.peer_last_ack.insert(pid, Instant::now());
+                if success {
+                    acks += 1;
+                }
+            }
+        }
+
+        let mut g = self.inner.lock();
+        if g.role != Role::Leader || g.storage.hard_state.current_term != term {
+            return false;
+        }
+        if acks >= quorum {
+            g.lease_valid_until = Some(round_start + self.cfg.effective_lease_duration());
         }
         acks >= quorum
     }
@@ -731,6 +930,7 @@ impl RaftNode {
                         });
                         g.role = Role::Follower;
                         g.leader_id = None;
+                        g.lease_valid_until = None;
                         return None;
                     }
                     g.peer_last_ack.insert(peer_id, Instant::now());
@@ -759,6 +959,7 @@ impl RaftNode {
                         });
                         g.role = Role::Follower;
                         g.leader_id = None;
+                        g.lease_valid_until = None;
                         return None;
                     }
                     g.peer_last_ack.insert(peer_id, Instant::now());
@@ -1058,4 +1259,22 @@ impl WriteBackend for RaftNode {
     fn cluster_status(&self) -> Option<String> {
         Some(self.status().format_summary())
     }
+}
+
+async fn futures_util_join_all<F, T>(futs: Vec<F>) -> Vec<T>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let mut set = tokio::task::JoinSet::new();
+    for f in futs {
+        set.spawn(f);
+    }
+    let mut out = Vec::with_capacity(set.len());
+    while let Some(res) = set.join_next().await {
+        if let Ok(v) = res {
+            out.push(v);
+        }
+    }
+    out
 }

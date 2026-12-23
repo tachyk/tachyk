@@ -42,6 +42,8 @@ impl TestNode {
             election_timeout_min_ms: 120,
             election_timeout_max_ms: 240,
             max_batch_size: 128,
+            lease_duration_ms: 60,
+            max_in_flight_appends: 4,
         };
         let raft = RaftNode::open(cfg, Arc::clone(&store)).unwrap();
         let (tx, rx) = oneshot::channel::<()>();
@@ -344,6 +346,82 @@ async fn raft_e2e_install_snapshot_lagging_follower_catchup() {
         assert_eq!(got.value, Bytes::from(format!("val-{i:03}")));
     }
 
+    for n in nodes {
+        n.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn leader_lease_read_fast_path_and_pipelined_parallel_appends() {
+    // Verify lease duration is strictly clamped below election_timeout_min_ms.
+    let mut probe_cfg = RaftConfig {
+        node_id: 99,
+        data_dir: std::env::temp_dir(),
+        raft_addr: "127.0.0.1:0".parse().unwrap(),
+        peers: Vec::new(),
+        heartbeat_interval_ms: 30,
+        election_timeout_min_ms: 120,
+        election_timeout_max_ms: 240,
+        max_batch_size: 64,
+        lease_duration_ms: 500, // intentionally exceeds election_timeout_min_ms
+        max_in_flight_appends: 4,
+    };
+    assert!(probe_cfg.effective_lease_duration() < Duration::from_millis(120));
+    probe_cfg.lease_duration_ms = 0;
+    assert_eq!(
+        probe_cfg.effective_lease_duration(),
+        Duration::from_millis(60)
+    );
+
+    let addrs = [free_addr(), free_addr(), free_addr()];
+    let all_peers: Vec<PeerConfig> = (0..3)
+        .map(|i| PeerConfig {
+            id: (i + 1) as u64,
+            raft_addr: addrs[i],
+        })
+        .collect();
+
+    let nodes: Vec<TestNode> = (0..3)
+        .map(|i| {
+            let id = (i + 1) as u64;
+            let peers = all_peers.iter().filter(|p| p.id != id).cloned().collect();
+            TestNode::start(id, addrs[i], peers)
+        })
+        .collect();
+
+    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(3)).await;
+    let leader = Arc::clone(&nodes[leader_idx].raft);
+
+    // Fire 32 concurrent proposals to exercise pipelined parallel AppendEntries fan-out.
+    let mut handles = Vec::new();
+    for i in 0..32u64 {
+        let l = Arc::clone(&leader);
+        handles.push(tokio::spawn(async move {
+            l.propose(
+                RaftCommand::Put {
+                    key: Bytes::from(format!("pipe/k{i:03}")),
+                    value: Bytes::from(format!("v{i:03}")),
+                },
+                false,
+            )
+            .await
+        }));
+    }
+    for h in handles {
+        h.await.unwrap().expect("pipelined proposal failed");
+    }
+
+    // Leader must hold a valid monotonic lease after quorum commits and serve 0-RTT linearizable reads.
+    assert!(leader.has_valid_lease());
+    let read_idx = leader.linearizable_read().await.expect("lease read failed");
+    assert!(read_idx >= 32);
+
+    // Isolating the leader immediately invalidates its lease.
+    leader.set_isolated(true);
+    assert!(!leader.has_valid_lease());
+    assert!(leader.linearizable_read().await.is_err());
+
+    leader.set_isolated(false);
     for n in nodes {
         n.shutdown().await;
     }
