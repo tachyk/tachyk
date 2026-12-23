@@ -6,6 +6,8 @@ All notable changes are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
 ### Added
 - Zero-copy watch fan-out (`Arc<Bytes>`), `resourceVersion` resume replay without duplicates, `allowWatchBookmarks=true` K8s `BOOKMARK` frames, and HTTP/2 (`h2c` and TLS ALPN `h2`) multiplexing in the Kubernetes HTTP shim (`tachyk-compat`).
 - `tachyk-security` AuthN (Bearer tokens, mTLS client CN, optional `X-Remote-User`) and K8s RBAC enforcement in the HTTP shim with standard `401 Unauthorized` and `403 Forbidden` Status responses, plus `--k8s-token` wiring in `tachyk serve`.
