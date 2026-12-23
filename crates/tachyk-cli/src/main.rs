@@ -425,6 +425,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     election_timeout_min_ms: 150,
                     election_timeout_max_ms: 300,
                     max_batch_size: 256,
+                    lease_duration_ms: 75,
+                    max_in_flight_appends: 4,
                 };
                 let raft = tachyk_raft::RaftNode::open(rcfg, Arc::clone(&store))?;
                 let (rtx, rrx) = tokio::sync::oneshot::channel::<()>();
