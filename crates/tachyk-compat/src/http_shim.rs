@@ -38,6 +38,7 @@ use crate::policy_resources::{
     apply_and_validate_limit_ranges, check_pod_eviction_allowed, check_resource_quota,
     reconcile_pdbs_in_namespace, reconcile_resource_quotas, resolve_pod_priority,
 };
+use crate::protobuf::decode_request_body;
 use crate::resources::{
     ResourceMeta, builtin_api_groups, builtin_resource_list, lookup_builtin_resource,
 };
@@ -1446,7 +1447,12 @@ async fn dispatch_request(
                 }
             };
             if !body_bytes.is_empty()
-                && let Ok(ev_body) = serde_json::from_slice::<Value>(&body_bytes)
+                && let Ok(ev_body) = decode_request_body(
+                    content_type.as_deref(),
+                    &body_bytes,
+                    "policy/v1",
+                    "Eviction",
+                )
                 && ev_body
                     .get("deleteOptions")
                     .and_then(|d| d.get("dryRun"))
@@ -1534,7 +1540,12 @@ async fn dispatch_request(
                 .and_then(|m| m.get("uid"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let req_body: Value = match serde_json::from_slice(&body_bytes) {
+            let req_body: Value = match decode_request_body(
+                content_type.as_deref(),
+                &body_bytes,
+                "authentication.k8s.io/v1",
+                "TokenRequest",
+            ) {
                 Ok(v) => v,
                 Err(e) => {
                     let err = k8s_status_error(400, "BadRequest", &e.to_string());
@@ -1583,7 +1594,12 @@ async fn dispatch_request(
                     }
                 },
                 "PUT" | "PATCH" => {
-                    let incoming: Value = match serde_json::from_slice(&body_bytes) {
+                    let incoming: Value = match decode_request_body(
+                        content_type.as_deref(),
+                        &body_bytes,
+                        &meta.api_version,
+                        &meta.kind,
+                    ) {
                         Ok(v) => v,
                         Err(e) => {
                             let err = k8s_status_error(400, "BadRequest", &e.to_string());
@@ -1666,7 +1682,12 @@ async fn dispatch_request(
                     }
                 },
                 "PUT" => {
-                    let incoming: Value = match serde_json::from_slice(&body_bytes) {
+                    let incoming: Value = match decode_request_body(
+                        content_type.as_deref(),
+                        &body_bytes,
+                        &meta.api_version,
+                        &meta.kind,
+                    ) {
                         Ok(v) => v,
                         Err(e) => {
                             let err = k8s_status_error(400, "BadRequest", &e.to_string());
@@ -1932,7 +1953,12 @@ async fn dispatch_request(
                 }
             },
             "PUT" => {
-                let incoming: Value = match serde_json::from_slice(&body_bytes) {
+                let incoming: Value = match decode_request_body(
+                    content_type.as_deref(),
+                    &body_bytes,
+                    &meta.api_version,
+                    &meta.kind,
+                ) {
                     Ok(v) => v,
                     Err(e) => {
                         let err = k8s_status_error(400, "BadRequest", &e.to_string());
@@ -2308,7 +2334,12 @@ async fn dispatch_request(
                         | "localsubjectaccessreviews"
                 )
             {
-                let review_body: Value = match serde_json::from_slice(&body_bytes) {
+                let review_body: Value = match decode_request_body(
+                    content_type.as_deref(),
+                    &body_bytes,
+                    &meta.api_version,
+                    &meta.kind,
+                ) {
                     Ok(v) => v,
                     Err(e) => {
                         let err = k8s_status_error(400, "BadRequest", &e.to_string());
@@ -2354,7 +2385,12 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
                 }
             };
-            let mut obj: Value = match serde_json::from_slice(&body_bytes) {
+            let mut obj: Value = match decode_request_body(
+                content_type.as_deref(),
+                &body_bytes,
+                &meta.api_version,
+                &meta.kind,
+            ) {
                 Ok(v) => v,
                 Err(e) => {
                     let err = k8s_status_error(400, "BadRequest", &e.to_string());
@@ -2494,7 +2530,12 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
                 }
             };
-            let mut obj: Value = match serde_json::from_slice(&body_bytes) {
+            let mut obj: Value = match decode_request_body(
+                content_type.as_deref(),
+                &body_bytes,
+                &meta.api_version,
+                &meta.kind,
+            ) {
                 Ok(v) => v,
                 Err(e) => {
                     let err = k8s_status_error(400, "BadRequest", &e.to_string());
@@ -4373,6 +4414,58 @@ mod tests {
         assert_eq!(st, 200);
         assert_eq!(ct, "application/json");
         assert_eq!(v["kind"], "APIVersions");
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+    #[tokio::test]
+    async fn protobuf_namespace_create_and_auto_default_service_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let captured = b"k8s\x00\n\x0f\n\x02v1\x12\tNamespace\x12#\n\x1b\n\x0bconformance\x12\x00\x1a\x00\"\x00*\x002\x008\x00B\x00\x12\x00\x1a\x02\n\x00\x1a\x00\"\x00";
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let header = format!(
+            "POST /api/v1/namespaces HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/vnd.kubernetes.protobuf\r\nAccept: application/vnd.kubernetes.protobuf,application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            captured.len()
+        );
+        stream.write_all(header.as_bytes()).await.unwrap();
+        stream.write_all(captured).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        assert!(
+            head.starts_with("HTTP/1.1 201"),
+            "unexpected response: {head}\n{body}"
+        );
+        let created: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(created["kind"], "Namespace");
+        assert_eq!(created["metadata"]["name"], "conformance");
+        assert_eq!(created["status"]["phase"], "Active");
+
+        // Verify auto-created default ServiceAccount in the new namespace.
+        let (st, sa_body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/conformance/serviceaccounts/default",
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "{sa_body}");
+        let sa: Value = serde_json::from_str(&sa_body).unwrap();
+        assert_eq!(sa["kind"], "ServiceAccount");
+        assert_eq!(sa["metadata"]["name"], "default");
+        assert_eq!(sa["metadata"]["namespace"], "conformance");
 
         let _ = tx.send(());
         let _ = srv.await;

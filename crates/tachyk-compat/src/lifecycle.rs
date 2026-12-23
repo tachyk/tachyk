@@ -1,5 +1,6 @@
 use crate::admission::{ADMISSION_GROUP_VERSION, AdmissionRegistry};
 use crate::crd::{CRD_GROUP_VERSION, CRD_PLURAL, CrdRegistry};
+use crate::protobuf::decode_request_body;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use tachyk_store::Store;
@@ -20,11 +21,13 @@ impl PropagationPolicy {
         let raw = if let Some(q) = query.get("propagationPolicy") {
             Some(q.clone())
         } else if !body.is_empty() {
-            serde_json::from_slice::<Value>(body).ok().and_then(|v| {
-                v.get("propagationPolicy")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
+            decode_request_body(None, body, "meta.k8s.io/v1", "DeleteOptions")
+                .ok()
+                .and_then(|v| {
+                    v.get("propagationPolicy")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
         } else {
             None
         };
