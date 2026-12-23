@@ -1,5 +1,7 @@
+pub mod csi;
 pub mod oci_image;
 pub mod runtime;
+pub mod volumes;
 
 use crate::runtime::{
     HostResources, RuntimeBackendKind, RuntimeCapabilities, RuntimeMode, detect_host_resources,
