@@ -73,6 +73,7 @@ pub struct RuntimeCapabilities {
     pub cgroups_v2_mounted: bool,
     pub cgroups_v2_writable: bool,
     pub pdeathsig_supported: bool,
+    pub overlayfs_supported: bool,
 }
 
 impl RuntimeCapabilities {
@@ -112,6 +113,8 @@ impl RuntimeCapabilities {
         #[cfg(not(target_os = "linux"))]
         let (cgroups_v2_mounted, cgroups_v2_writable) = (false, false);
 
+        let overlayfs_supported = probe_overlayfs_supported();
+
         Self {
             oci_binary,
             linux_user_pid_ns,
@@ -119,6 +122,7 @@ impl RuntimeCapabilities {
             cgroups_v2_mounted,
             cgroups_v2_writable,
             pdeathsig_supported: cfg!(target_os = "linux"),
+            overlayfs_supported,
         }
     }
 
@@ -240,6 +244,7 @@ pub struct SpawnedPodProcess {
     pub stderr_log: PathBuf,
     pub backend_name: String,
     pub oci_cleanup: Option<(PathBuf, String)>,
+    pub overlay_merged: Option<PathBuf>,
 }
 
 fn sanitize_path_component(s: &str) -> String {
@@ -286,11 +291,17 @@ pub fn spawn_pod_process(
     };
 
     let mut oci_cleanup = None;
+    let mut overlay_merged = None;
     let mut cmd = match backend {
         RuntimeBackendKind::Oci { binary, .. } => {
             let seq = OCI_CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
             let cid = format!("tachyk-{}-{}-{seq}", dir_name, std::process::id());
-            write_oci_config(&workdir, &program, &full_args, node_name, pod)?;
+            let prepared = write_oci_config_with_template(
+                work_root, &workdir, &program, &full_args, node_name, pod,
+            )?;
+            if prepared.mounted_overlay {
+                overlay_merged = Some(prepared.root_path);
+            }
             oci_cleanup = Some((binary.clone(), cid.clone()));
             let mut c = Command::new(binary);
             c.args(["run", "--bundle"]).arg(&workdir).arg(&cid);
@@ -387,6 +398,7 @@ pub fn spawn_pod_process(
         stderr_log,
         backend_name: backend.as_str(),
         oci_cleanup,
+        overlay_merged,
     })
 }
 
@@ -401,6 +413,216 @@ fn current_euid_egid() -> (u32, u32) {
 #[cfg(not(unix))]
 fn current_euid_egid() -> (u32, u32) {
     (0, 0)
+}
+
+/// Probes whether the Linux kernel exposes the `overlay` filesystem driver.
+pub fn probe_overlayfs_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string("/proc/filesystems")
+            .map(|s| {
+                s.lines()
+                    .any(|l| l.ends_with("\toverlay") || l.trim() == "overlay")
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Shared read-only rootfs skeleton prepared once per `work_root` so OCI pod starts
+/// avoid repeating directory/symlink creation syscalls on every cold start.
+#[derive(Debug, Clone)]
+pub struct SharedRootfsTemplate {
+    pub rootfs_dir: PathBuf,
+    pub host_bind_mounts: Vec<String>,
+}
+
+/// Result of preparing a pod rootfs via Linux `overlayfs` (or zero-copy fallback).
+#[derive(Debug, Clone)]
+pub struct OverlayRootfs {
+    pub root_path: PathBuf,
+    pub mounted_overlay: bool,
+}
+
+/// Formats the Linux `overlayfs` mount data string (`lowerdir=...,upperdir=...,workdir=...`).
+pub fn build_overlay_mount_options(lowerdir: &Path, upperdir: &Path, workdir: &Path) -> String {
+    format!(
+        "lowerdir={},upperdir={},workdir={}",
+        lowerdir.display(),
+        upperdir.display(),
+        workdir.display()
+    )
+}
+
+/// Prepares (or reuses) a shared read-only rootfs skeleton in `template_dir` containing
+/// virtual filesystem mountpoints and host usrmerge symlinks.
+pub fn prepare_shared_rootfs_template(template_dir: &Path) -> io::Result<SharedRootfsTemplate> {
+    let marker = template_dir.join(".tachyk_template_ready");
+    let mut host_bind_mounts = Vec::new();
+
+    if marker.exists() {
+        for host_dir in HOST_SYSTEM_DIRS {
+            let host_path = Path::new(host_dir);
+            if let Ok(meta) = fs::symlink_metadata(host_path)
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+            {
+                host_bind_mounts.push((*host_dir).to_string());
+            }
+        }
+        return Ok(SharedRootfsTemplate {
+            rootfs_dir: template_dir.to_path_buf(),
+            host_bind_mounts,
+        });
+    }
+
+    fs::create_dir_all(template_dir)?;
+    for sub in ["proc", "dev", "tmp", "work"] {
+        fs::create_dir_all(template_dir.join(sub))?;
+    }
+    for host_dir in HOST_SYSTEM_DIRS {
+        let host_path = Path::new(host_dir);
+        let Ok(meta) = fs::symlink_metadata(host_path) else {
+            continue;
+        };
+        let rel = host_dir.trim_start_matches('/');
+        let target = template_dir.join(rel);
+        if meta.file_type().is_symlink() {
+            if let Ok(link_target) = fs::read_link(host_path) {
+                let _ = fs::remove_file(&target);
+                #[cfg(unix)]
+                let _ = std::os::unix::fs::symlink(&link_target, &target);
+            }
+        } else if meta.is_dir() {
+            fs::create_dir_all(&target)?;
+            host_bind_mounts.push((*host_dir).to_string());
+        }
+    }
+    let _ = File::create(&marker);
+    Ok(SharedRootfsTemplate {
+        rootfs_dir: template_dir.to_path_buf(),
+        host_bind_mounts,
+    })
+}
+
+/// Mounts a per-pod Linux `overlayfs` on top of a shared read-only `lowerdir`,
+/// giving each pod an isolated copy-on-write rootfs without copying files.
+/// Falls back cleanly to `lowerdir` when running unprivileged or on non-Linux hosts.
+pub fn prepare_overlay_rootfs(lowerdir: &Path, pod_workdir: &Path) -> io::Result<OverlayRootfs> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+
+        let overlay_root = pod_workdir.join("overlay");
+        let upper = overlay_root.join("upper");
+        let work = overlay_root.join("work");
+        let merged = overlay_root.join("merged");
+        fs::create_dir_all(&upper)?;
+        fs::create_dir_all(&work)?;
+        fs::create_dir_all(&merged)?;
+
+        let opts = build_overlay_mount_options(lowerdir, &upper, &work);
+        if let (Ok(c_src), Ok(c_tgt), Ok(c_fs), Ok(c_opts)) = (
+            CString::new("overlay"),
+            CString::new(merged.to_string_lossy().as_bytes()),
+            CString::new("overlay"),
+            CString::new(opts.as_bytes()),
+        ) {
+            let ret = unsafe {
+                libc::mount(
+                    c_src.as_ptr(),
+                    c_tgt.as_ptr(),
+                    c_fs.as_ptr(),
+                    0,
+                    c_opts.as_ptr().cast(),
+                )
+            };
+            if ret == 0 {
+                return Ok(OverlayRootfs {
+                    root_path: merged,
+                    mounted_overlay: true,
+                });
+            }
+        }
+        Ok(OverlayRootfs {
+            root_path: lowerdir.to_path_buf(),
+            mounted_overlay: false,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pod_workdir;
+        Ok(OverlayRootfs {
+            root_path: lowerdir.to_path_buf(),
+            mounted_overlay: false,
+        })
+    }
+}
+
+/// Detaches a per-pod `overlayfs` mount on Linux; no-op on non-Linux platforms.
+pub fn unmount_overlay_rootfs(merged: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        if let Ok(c_tgt) = CString::new(merged.to_string_lossy().as_bytes()) {
+            unsafe {
+                let _ = libc::umount2(c_tgt.as_ptr(), libc::MNT_DETACH);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = merged;
+}
+
+/// Prepares an OCI bundle using a shared read-only rootfs template and Linux `overlayfs`
+/// (falling back cleanly to zero-copy template bind-mounts when unprivileged or on non-Linux).
+pub fn write_oci_config_with_template(
+    work_root: &Path,
+    workdir: &Path,
+    program: &str,
+    args: &[String],
+    node_name: &str,
+    pod: &Pod,
+) -> io::Result<OverlayRootfs> {
+    let custom_rootfs = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_ROOTFS")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let work_mount_src = workdir.join("work");
+    fs::create_dir_all(&work_mount_src)?;
+
+    let (overlay, host_bind_mounts) = if let Some(ref custom) = custom_rootfs {
+        let ov = prepare_overlay_rootfs(custom, workdir)?;
+        (ov, Vec::new())
+    } else {
+        let template_dir = work_root.join(".rootfs-template");
+        let tpl = prepare_shared_rootfs_template(&template_dir)?;
+        let ov = prepare_overlay_rootfs(&tpl.rootfs_dir, workdir)?;
+        (ov, tpl.host_bind_mounts)
+    };
+
+    let (euid, egid) = current_euid_egid();
+    let root_path_str = overlay.root_path.to_string_lossy().into_owned();
+    let config_json = build_oci_config_json(
+        &root_path_str,
+        &work_mount_src,
+        &host_bind_mounts,
+        program,
+        args,
+        node_name,
+        pod,
+        euid,
+        egid,
+    );
+    fs::write(workdir.join("config.json"), config_json)?;
+    Ok(overlay)
 }
 
 /// Prepares the OCI bundle directory (`rootfs/`, `work/`, mountpoints/usrmerge symlinks)
@@ -769,6 +991,46 @@ mod oci_tests {
         let cfg_custom = fs::read_to_string(custom_work.join("config.json")).unwrap();
         assert!(cfg_custom.contains(&custom_dir.to_string_lossy().into_owned()));
         assert!(!cfg_custom.contains(r#""destination": "/usr""#));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn shared_rootfs_template_and_overlayfs_builder_fallback_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("tachyk-overlay-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let tpl_dir = tmp.join(".rootfs-template");
+        let tpl1 = prepare_shared_rootfs_template(&tpl_dir).unwrap();
+        assert!(tpl1.rootfs_dir.join("proc").is_dir());
+        assert!(tpl1.rootfs_dir.join(".tachyk_template_ready").exists());
+
+        // Second call reuses the cached template without recreating it.
+        let tpl2 = prepare_shared_rootfs_template(&tpl_dir).unwrap();
+        assert_eq!(tpl1.rootfs_dir, tpl2.rootfs_dir);
+
+        let opts = build_overlay_mount_options(
+            Path::new("/lower"),
+            Path::new("/upper"),
+            Path::new("/work"),
+        );
+        assert_eq!(opts, "lowerdir=/lower,upperdir=/upper,workdir=/work");
+
+        // Prepare per-pod overlay (mounts if privileged on Linux, otherwise falls back cleanly).
+        let pod_work = tmp.join("pod-a");
+        fs::create_dir_all(&pod_work).unwrap();
+        let pod = sample_pod(BTreeMap::new());
+        let ov =
+            write_oci_config_with_template(&tmp, &pod_work, "/bin/true", &[], "node-overlay", &pod)
+                .unwrap();
+        assert!(pod_work.join("config.json").exists());
+        if ov.mounted_overlay {
+            assert!(ov.root_path.ends_with("overlay/merged"));
+            unmount_overlay_rootfs(&ov.root_path);
+        } else {
+            assert_eq!(ov.root_path, tpl_dir);
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

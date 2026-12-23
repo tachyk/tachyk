@@ -3,7 +3,7 @@ pub mod runtime;
 
 use crate::runtime::{
     HostResources, RuntimeBackendKind, RuntimeCapabilities, RuntimeMode, detect_host_resources,
-    spawn_pod_process, terminate_process_group,
+    spawn_pod_process, terminate_process_group, unmount_overlay_rootfs,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -414,6 +414,7 @@ impl NodeAgent {
             let mut child = spawned.child;
             let pgid = spawned.pgid;
             let oci_cleanup = spawned.oci_cleanup;
+            let overlay_merged = spawned.overlay_merged;
 
             // Transition -> Running
             pod.phase = PodPhase::Running;
@@ -432,6 +433,9 @@ impl NodeAgent {
                         self.cfg.grace_period,
                         oci_cleanup.as_ref(),
                     ).await;
+                    if let Some(ref merged) = overlay_merged {
+                        unmount_overlay_rootfs(merged);
+                    }
                     return;
                 }
                 res = child.wait() => res,
@@ -451,6 +455,9 @@ impl NodeAgent {
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .status();
+            }
+            if let Some(ref merged) = overlay_merged {
+                unmount_overlay_rootfs(merged);
             }
 
             let should_restart = match pod.runtime_spec.restart_policy {
