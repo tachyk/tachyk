@@ -1,18 +1,53 @@
+use bytes::Bytes;
+use http::{HeaderValue, Method, Request, Response, StatusCode, Version};
+use http_body_util::BodyExt;
+use hyper::body::{Frame, Incoming};
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
+use parking_lot::RwLock;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tachyk_store::{Store, WatchEventKind};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio_rustls::TlsAcceptor;
 
 static UID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const K8S_PREFIX: &str = "k8s/";
+const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+const WATCH_BROADCAST_CAPACITY: usize = 4096;
+const WATCH_HISTORY_CAPACITY: usize = 4096;
+const WATCH_CLIENT_CHANNEL_CAPACITY: usize = 512;
 
+/// Runtime configuration for the Kubernetes HTTP/JSON compatibility shim.
+#[derive(Clone)]
+pub struct HttpShimConfig {
+    /// Interval between periodic K8s BOOKMARK watch frames when `allowWatchBookmarks=true`.
+    pub bookmark_interval: Duration,
+    /// Optional rustls ServerConfig for HTTPS (h2 + http/1.1 via ALPN).
+    pub tls_config: Option<Arc<rustls::ServerConfig>>,
+}
+
+impl Default for HttpShimConfig {
+    fn default() -> Self {
+        Self {
+            bookmark_interval: Duration::from_secs(5),
+            tls_config: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct ResourceMeta {
     api_version: &'static str,
     kind: &'static str,
@@ -190,6 +225,28 @@ fn storage_prefix(group: &str, plural: &str, ns: Option<&str>) -> String {
     }
 }
 
+/// Parses a store key `k8s/<group>/<plural>/<ns_or_cluster>/<name>` back into metadata + name.
+fn parse_storage_key(key: &str) -> Option<(ResourceMeta, &str, &str)> {
+    let rest = key.strip_prefix(K8S_PREFIX)?;
+    if let Some(tail) = rest.strip_prefix("v1/") {
+        let mut parts = tail.splitn(3, '/');
+        let plural = parts.next()?;
+        let ns = parts.next()?;
+        let name = parts.next()?;
+        let meta = lookup_resource("v1", plural)?;
+        return Some((meta, ns, name));
+    }
+    if let Some(tail) = rest.strip_prefix("apps/v1/") {
+        let mut parts = tail.splitn(3, '/');
+        let plural = parts.next()?;
+        let ns = parts.next()?;
+        let name = parts.next()?;
+        let meta = lookup_resource("apps/v1", plural)?;
+        return Some((meta, ns, name));
+    }
+    None
+}
+
 struct ParsedRoute<'a> {
     group: &'a str,
     plural: &'a str,
@@ -241,7 +298,219 @@ fn parse_group_tail<'a>(group: &'a str, tail: &[&'a str]) -> Option<ParsedRoute<
     }
 }
 
-/// Starts the Kubernetes HTTP/1.1 JSON compatibility shim backed directly by `tachyk_store::Store`.
+/// Pre-serialized watch event shared zero-copy across all matching watchers.
+struct BroadcastWatchEvent {
+    key: String,
+    revision: u64,
+    is_delete: bool,
+    frame: Arc<Bytes>,
+    raw_object: Option<Bytes>,
+}
+
+struct WatchHub {
+    tx: broadcast::Sender<Arc<BroadcastWatchEvent>>,
+    history: RwLock<VecDeque<Arc<BroadcastWatchEvent>>>,
+    active_streams: AtomicUsize,
+    events_broadcast: AtomicU64,
+}
+
+impl WatchHub {
+    fn new() -> Arc<Self> {
+        let (tx, _) = broadcast::channel(WATCH_BROADCAST_CAPACITY);
+        Arc::new(Self {
+            tx,
+            history: RwLock::new(VecDeque::with_capacity(256)),
+            active_streams: AtomicUsize::new(0),
+            events_broadcast: AtomicU64::new(0),
+        })
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<Arc<BroadcastWatchEvent>> {
+        self.tx.subscribe()
+    }
+
+    fn recent_deletes_after(&self, prefix: &str, min_rev: u64) -> Vec<Arc<BroadcastWatchEvent>> {
+        let guard = self.history.read();
+        guard
+            .iter()
+            .filter(|ev| ev.is_delete && ev.revision > min_rev && ev.key.starts_with(prefix))
+            .cloned()
+            .collect()
+    }
+
+    fn publish(&self, ev: Arc<BroadcastWatchEvent>) {
+        {
+            let mut guard = self.history.write();
+            if guard.len() >= WATCH_HISTORY_CAPACITY {
+                guard.pop_front();
+            }
+            guard.push_back(Arc::clone(&ev));
+        }
+        let receivers = self.tx.send(ev).unwrap_or(0);
+        if receivers > 0 {
+            self.events_broadcast
+                .fetch_add(receivers as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn spawn_pump(self: &Arc<Self>, store: Arc<Store>) -> oneshot::Sender<()> {
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let hub = Arc::clone(self);
+        let mut watch = store.watch(K8S_PREFIX.as_bytes().to_vec());
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => break,
+                    res = watch.recv() => {
+                        let Ok(ev) = res else {
+                            continue;
+                        };
+                        let key_str = String::from_utf8_lossy(&ev.key).into_owned();
+                        match ev.kind {
+                            WatchEventKind::Put => {
+                                let Some(raw_bytes) = ev.value else {
+                                    continue;
+                                };
+                                let trimmed = trim_ascii_bytes(&raw_bytes);
+                                if !is_json_object(trimmed) {
+                                    continue;
+                                }
+                                let mut buf = Vec::with_capacity(trimmed.len() + 32);
+                                buf.extend_from_slice(br#"{"type":"MODIFIED","object":"#);
+                                buf.extend_from_slice(trimmed);
+                                buf.extend_from_slice(b"}\n");
+                                let frame = Arc::new(Bytes::from(buf));
+                                let raw_obj = Bytes::copy_from_slice(trimmed);
+                                hub.publish(Arc::new(BroadcastWatchEvent {
+                                    key: key_str,
+                                    revision: ev.revision,
+                                    is_delete: false,
+                                    frame,
+                                    raw_object: Some(raw_obj),
+                                }));
+                            }
+                            WatchEventKind::Delete => {
+                                let Some((meta, ns, name)) = parse_storage_key(&key_str) else {
+                                    continue;
+                                };
+                                let mut md = Map::new();
+                                md.insert("name".to_string(), Value::String(name.to_string()));
+                                if meta.namespaced && ns != "_cluster" {
+                                    md.insert("namespace".to_string(), Value::String(ns.to_string()));
+                                }
+                                md.insert(
+                                    "resourceVersion".to_string(),
+                                    Value::String(ev.revision.to_string()),
+                                );
+                                let del = json!({
+                                    "type": "DELETED",
+                                    "object": {
+                                        "apiVersion": meta.api_version,
+                                        "kind": meta.kind,
+                                        "metadata": md,
+                                    }
+                                });
+                                let mut buf = serde_json::to_vec(&del).unwrap_or_default();
+                                buf.push(b'\n');
+                                let frame = Arc::new(Bytes::from(buf));
+                                hub.publish(Arc::new(BroadcastWatchEvent {
+                                    key: key_str,
+                                    revision: ev.revision,
+                                    is_delete: true,
+                                    frame,
+                                    raw_object: None,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        stop_tx
+    }
+}
+
+fn build_bookmark_frame(meta: &ResourceMeta, rev: u64) -> Bytes {
+    let bm = json!({
+        "type": "BOOKMARK",
+        "object": {
+            "apiVersion": meta.api_version,
+            "kind": meta.kind,
+            "metadata": {
+                "resourceVersion": rev.to_string(),
+            }
+        }
+    });
+    let mut buf = serde_json::to_vec(&bm).unwrap_or_default();
+    buf.push(b'\n');
+    Bytes::from(buf)
+}
+
+fn build_added_frame(raw_obj: &[u8]) -> Bytes {
+    let mut buf = Vec::with_capacity(raw_obj.len() + 30);
+    buf.extend_from_slice(br#"{"type":"ADDED","object":"#);
+    buf.extend_from_slice(raw_obj);
+    buf.extend_from_slice(b"}\n");
+    Bytes::from(buf)
+}
+
+struct ActiveStreamGuard {
+    hub: Arc<WatchHub>,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.hub.active_streams.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct ShimState {
+    store: Arc<Store>,
+    watch_hub: Arc<WatchHub>,
+    config: HttpShimConfig,
+}
+
+enum ShimBody {
+    Full(Option<Bytes>),
+    Stream(mpsc::Receiver<Bytes>),
+}
+
+impl hyper::body::Body for ShimBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            Self::Full(opt) => Poll::Ready(opt.take().map(|b| Ok(Frame::data(b)))),
+            Self::Stream(rx) => match rx.poll_recv(cx) {
+                Poll::Ready(Some(b)) => Poll::Ready(Some(Ok(Frame::data(b)))),
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Full(opt) => opt.is_none(),
+            Self::Stream(_) => false,
+        }
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        match self {
+            Self::Full(Some(b)) => hyper::body::SizeHint::with_exact(b.len() as u64),
+            Self::Full(None) => hyper::body::SizeHint::with_exact(0),
+            Self::Stream(_) => hyper::body::SizeHint::default(),
+        }
+    }
+}
+
+/// Starts the Kubernetes HTTP/1.1 + HTTP/2 JSON compatibility shim backed directly by `tachyk_store::Store`.
 pub async fn serve_k8s_http_shim<F>(
     bind_addr: SocketAddr,
     store: Arc<Store>,
@@ -250,8 +519,20 @@ pub async fn serve_k8s_http_shim<F>(
 where
     F: Future<Output = ()>,
 {
+    serve_k8s_http_shim_with_config(bind_addr, store, HttpShimConfig::default(), shutdown).await
+}
+
+pub async fn serve_k8s_http_shim_with_config<F>(
+    bind_addr: SocketAddr,
+    store: Arc<Store>,
+    config: HttpShimConfig,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()>,
+{
     let listener = TcpListener::bind(bind_addr).await?;
-    serve_k8s_http_on_listener(listener, store, shutdown).await
+    serve_k8s_http_on_listener_with_config(listener, store, config, shutdown).await
 }
 
 pub async fn serve_k8s_http_on_listener<F>(
@@ -262,6 +543,34 @@ pub async fn serve_k8s_http_on_listener<F>(
 where
     F: Future<Output = ()>,
 {
+    serve_k8s_http_on_listener_with_config(listener, store, HttpShimConfig::default(), shutdown)
+        .await
+}
+
+pub async fn serve_k8s_http_on_listener_with_config<F>(
+    listener: TcpListener,
+    store: Arc<Store>,
+    config: HttpShimConfig,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()>,
+{
+    let watch_hub = WatchHub::new();
+    let pump_stop = watch_hub.spawn_pump(Arc::clone(&store));
+    let tls_acceptor = config.tls_config.as_ref().map(|cfg| {
+        let mut srv_cfg = (**cfg).clone();
+        if srv_cfg.alpn_protocols.is_empty() {
+            srv_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        }
+        TlsAcceptor::from(Arc::new(srv_cfg))
+    });
+    let state = Arc::new(ShimState {
+        store,
+        watch_hub,
+        config,
+    });
+
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
@@ -270,14 +579,27 @@ where
             res = listener.accept() => {
                 if let Ok((stream, _)) = res {
                     let _ = stream.set_nodelay(true);
-                    let st = Arc::clone(&store);
+                    let st = Arc::clone(&state);
+                    let acceptor = tls_acceptor.clone();
                     tokio::spawn(async move {
-                        let _ = handle_http_conn(stream, st).await;
+                        let builder = AutoConnBuilder::new(TokioExecutor::new());
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let st = Arc::clone(&st);
+                            async move { Ok::<_, Infallible>(handle_request(req, st).await) }
+                        });
+                        if let Some(acc) = acceptor {
+                            if let Ok(tls_stream) = acc.accept(stream).await {
+                                let _ = builder.serve_connection(TokioIo::new(tls_stream), svc).await;
+                            }
+                        } else {
+                            let _ = builder.serve_connection(TokioIo::new(stream), svc).await;
+                        }
                     });
                 }
             }
         }
     }
+    let _ = pump_stop.send(());
     Ok(())
 }
 
@@ -300,127 +622,119 @@ fn is_json_object(b: &[u8]) -> bool {
     t.starts_with(b"{") && t.ends_with(b"}")
 }
 
-async fn write_raw_json_response(
-    stream: &mut TcpStream,
-    status_code: u16,
-    reason: &str,
-    payload: &[u8],
+fn build_response(
+    status: StatusCode,
+    content_type: &'static str,
+    body: ShimBody,
+    version: Version,
     keep_alive: bool,
-) -> std::io::Result<()> {
-    let conn = if keep_alive { "keep-alive" } else { "close" };
-    let header = format!(
-        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
-        payload.len()
-    );
-    stream.write_all(header.as_bytes()).await?;
-    stream.write_all(payload).await?;
-    stream.flush().await
+) -> Response<ShimBody> {
+    let mut builder = Response::builder()
+        .status(status)
+        .header("content-type", content_type);
+    if version == Version::HTTP_11 {
+        let conn = if keep_alive { "keep-alive" } else { "close" };
+        builder = builder.header("connection", HeaderValue::from_static(conn));
+    }
+    builder.body(body).unwrap()
 }
 
-async fn write_json_response(
-    stream: &mut TcpStream,
-    status_code: u16,
-    reason: &str,
+fn json_bytes_response(
+    status: StatusCode,
+    payload: Bytes,
+    version: Version,
+    keep_alive: bool,
+) -> Response<ShimBody> {
+    build_response(
+        status,
+        "application/json",
+        ShimBody::Full(Some(payload)),
+        version,
+        keep_alive,
+    )
+}
+
+fn json_value_response(
+    status: StatusCode,
     body: &Value,
+    version: Version,
     keep_alive: bool,
-) -> std::io::Result<()> {
-    let payload = serde_json::to_vec(body).unwrap_or_default();
-    write_raw_json_response(stream, status_code, reason, &payload, keep_alive).await
+) -> Response<ShimBody> {
+    let payload = Bytes::from(serde_json::to_vec(body).unwrap_or_default());
+    json_bytes_response(status, payload, version, keep_alive)
 }
 
-async fn write_text_response(
-    stream: &mut TcpStream,
-    status_code: u16,
-    reason: &str,
-    body: &str,
+fn text_response(
+    status: StatusCode,
+    content_type: &'static str,
+    body: String,
+    version: Version,
     keep_alive: bool,
-) -> std::io::Result<()> {
-    let conn = if keep_alive { "keep-alive" } else { "close" };
-    let header = format!(
-        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(header.as_bytes()).await?;
-    stream.write_all(body.as_bytes()).await?;
-    stream.flush().await
+) -> Response<ShimBody> {
+    build_response(
+        status,
+        content_type,
+        ShimBody::Full(Some(Bytes::from(body))),
+        version,
+        keep_alive,
+    )
 }
 
-async fn handle_http_conn(stream: TcpStream, store: Arc<Store>) -> std::io::Result<()> {
-    let _ = stream.set_nodelay(true);
-    let mut reader = BufReader::new(stream);
-    let mut req_line = String::new();
-    let mut hline = String::new();
-
-    loop {
-        req_line.clear();
-        if reader.read_line(&mut req_line).await? == 0 {
-            return Ok(());
+fn wants_keep_alive(req: &Request<Incoming>) -> bool {
+    let is_http_10 = req.version() == Version::HTTP_10;
+    let mut keep_alive = !is_http_10;
+    if let Some(val) = req
+        .headers()
+        .get("connection")
+        .and_then(|v| v.to_str().ok())
+    {
+        let lower = val.to_ascii_lowercase();
+        if lower.contains("close") {
+            keep_alive = false;
+        } else if lower.contains("keep-alive") {
+            keep_alive = true;
         }
-        let parts: Vec<&str> = req_line.split_whitespace().collect();
-        if parts.len() < 2 {
-            return Ok(());
-        }
-        let method = parts[0].to_string();
-        let raw_target = parts[1].to_string();
-        let is_http_10 = parts
-            .get(2)
-            .is_some_and(|v| v.eq_ignore_ascii_case("HTTP/1.0"));
+    }
+    keep_alive
+}
 
-        let mut content_len = 0usize;
-        let mut keep_alive = !is_http_10;
-        loop {
-            hline.clear();
-            let n = reader.read_line(&mut hline).await?;
-            if n == 0 || hline == "\r\n" || hline == "\n" {
-                break;
+async fn handle_request(req: Request<Incoming>, state: Arc<ShimState>) -> Response<ShimBody> {
+    let version = req.version();
+    let keep_alive = wants_keep_alive(&req);
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let query = parse_query(req.uri().query().unwrap_or(""));
+
+    // Health & Discovery endpoints
+    if method == Method::GET {
+        match path.as_str() {
+            "/healthz" | "/livez" | "/readyz" => {
+                return text_response(
+                    StatusCode::OK,
+                    "text/plain",
+                    "ok".to_string(),
+                    version,
+                    keep_alive,
+                );
             }
-            if let Some((k, v)) = hline.split_once(':') {
-                let key = k.trim();
-                let val = v.trim();
-                if key.eq_ignore_ascii_case("content-length") {
-                    content_len = val.parse::<usize>().unwrap_or(0);
-                } else if key.eq_ignore_ascii_case("connection") {
-                    if val.to_ascii_lowercase().contains("close") {
-                        keep_alive = false;
-                    } else if val.to_ascii_lowercase().contains("keep-alive") {
-                        keep_alive = true;
-                    }
-                }
-            }
-        }
-
-        let mut body_bytes = vec![0u8; content_len.min(16 * 1024 * 1024)];
-        if !body_bytes.is_empty() {
-            reader.read_exact(&mut body_bytes).await?;
-        }
-
-        let (path, qs) = raw_target.split_once('?').unwrap_or((&raw_target, ""));
-        let query = parse_query(qs);
-
-        // Health & Discovery endpoints
-        let mut handled_discovery = true;
-        match (method.as_str(), path) {
-            ("GET", "/healthz" | "/livez" | "/readyz") => {
-                write_text_response(reader.get_mut(), 200, "OK", "ok", keep_alive).await?;
-            }
-            ("GET", "/version") => {
+            "/version" => {
                 let v = json!({
                     "major": "1",
                     "minor": "38",
                     "gitVersion": "v1.38.0-tachyk",
                     "platform": format!("linux/{}", std::env::consts::ARCH)
                 });
-                write_json_response(reader.get_mut(), 200, "OK", &v, keep_alive).await?;
+                return json_value_response(StatusCode::OK, &v, version, keep_alive);
             }
-            ("GET", "/api") => {
+            "/api" => {
                 let v = json!({
                     "kind": "APIVersions",
                     "versions": ["v1"],
                     "serverAddressByClientCIDRs": []
                 });
-                write_json_response(reader.get_mut(), 200, "OK", &v, keep_alive).await?;
+                return json_value_response(StatusCode::OK, &v, version, keep_alive);
             }
-            ("GET", "/api/v1") => {
+            "/api/v1" => {
                 let v = json!({
                     "kind": "APIResourceList",
                     "groupVersion": "v1",
@@ -433,9 +747,9 @@ async fn handle_http_conn(stream: TcpStream, store: Arc<Store>) -> std::io::Resu
                         { "name": "secrets", "namespaced": true, "kind": "Secret", "verbs": ["get","list","watch","create","update","patch","delete"] }
                     ]
                 });
-                write_json_response(reader.get_mut(), 200, "OK", &v, keep_alive).await?;
+                return json_value_response(StatusCode::OK, &v, version, keep_alive);
             }
-            ("GET", "/apis") => {
+            "/apis" => {
                 let v = json!({
                     "kind": "APIGroupList",
                     "apiVersion": "v1",
@@ -445,9 +759,9 @@ async fn handle_http_conn(stream: TcpStream, store: Arc<Store>) -> std::io::Resu
                         "preferredVersion": { "groupVersion": "apps/v1", "version": "v1" }
                     }]
                 });
-                write_json_response(reader.get_mut(), 200, "OK", &v, keep_alive).await?;
+                return json_value_response(StatusCode::OK, &v, version, keep_alive);
             }
-            ("GET", "/apis/apps/v1") => {
+            "/apis/apps/v1" => {
                 let v = json!({
                     "kind": "APIResourceList",
                     "apiVersion": "v1",
@@ -456,356 +770,410 @@ async fn handle_http_conn(stream: TcpStream, store: Arc<Store>) -> std::io::Resu
                         { "name": "deployments", "namespaced": true, "kind": "Deployment", "verbs": ["get","list","watch","create","update","patch","delete"] }
                     ]
                 });
-                write_json_response(reader.get_mut(), 200, "OK", &v, keep_alive).await?;
+                return json_value_response(StatusCode::OK, &v, version, keep_alive);
             }
-            ("GET", "/openapi/v2") => {
-                let v = json!({
-                    "swagger": "2.0",
-                    "info": { "title": "tachyk Kubernetes API Shim", "version": "v1.38.0-tachyk" },
-                    "paths": {}
-                });
-                write_json_response(reader.get_mut(), 200, "OK", &v, keep_alive).await?;
+            "/openapi/v2" => {
+                let v = json!({ "swagger": "2.0", "info": { "title": "tachyk", "version": "0.2.1" }, "paths": {} });
+                return json_value_response(StatusCode::OK, &v, version, keep_alive);
             }
-            _ => {
-                handled_discovery = false;
-            }
+            _ => {}
         }
-        if handled_discovery {
-            if !keep_alive {
-                return Ok(());
+    }
+
+    let Some(route) = parse_resource_route(&path) else {
+        let err = k8s_status_error(404, "NotFound", &format!("path not found: {path}"));
+        return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+    };
+    let Some(meta) = lookup_resource(route.group, route.plural) else {
+        let err = k8s_status_error(
+            404,
+            "NotFound",
+            &format!("unsupported resource {}/{}", route.group, route.plural),
+        );
+        return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+    };
+
+    // Streaming Watch (GET ...?watch=true) with zero-copy broadcast fan-out,
+    // resourceVersion resume, and optional K8s BOOKMARK frames.
+    if method == Method::GET && query.get("watch").is_some_and(|w| w == "true" || w == "1") {
+        let prefix = storage_prefix(route.group, route.plural, route.namespace);
+        let selector = query.get("labelSelector").cloned().unwrap_or_default();
+        let requested_rv = query
+            .get("resourceVersion")
+            .and_then(|s| s.parse::<u64>().ok());
+        let allow_bookmarks = query
+            .get("allowWatchBookmarks")
+            .is_some_and(|v| v == "true" || v == "1");
+        return start_watch_stream(
+            Arc::clone(&state),
+            meta,
+            prefix,
+            selector,
+            requested_rv,
+            allow_bookmarks,
+            version,
+        );
+    }
+
+    // Collect request body (bounded to MAX_REQUEST_BODY_BYTES).
+    let body_bytes = match req.into_body().collect().await {
+        Ok(collected) => {
+            let b = collected.to_bytes();
+            if b.len() > MAX_REQUEST_BODY_BYTES {
+                let err = k8s_status_error(413, "RequestEntityTooLarge", "request body too large");
+                return json_value_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &err,
+                    version,
+                    keep_alive,
+                );
             }
-            continue;
+            b
         }
+        Err(e) => {
+            let err = k8s_status_error(400, "BadRequest", &e.to_string());
+            return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+        }
+    };
 
-        let Some(route) = parse_resource_route(path) else {
-            let err = k8s_status_error(404, "NotFound", &format!("path not found: {path}"));
-            write_json_response(reader.get_mut(), 404, "Not Found", &err, keep_alive).await?;
-            if !keep_alive {
-                return Ok(());
-            }
-            continue;
-        };
-        let Some(meta) = lookup_resource(route.group, route.plural) else {
-            let err = k8s_status_error(
-                404,
-                "NotFound",
-                &format!("unsupported resource {}/{}", route.group, route.plural),
-            );
-            write_json_response(reader.get_mut(), 404, "Not Found", &err, keep_alive).await?;
-            if !keep_alive {
-                return Ok(());
-            }
-            continue;
-        };
-
-        // Streaming Watch (GET ...?watch=true) always owns the connection until close.
-        if method == "GET" && query.get("watch").is_some_and(|w| w == "true" || w == "1") {
+    let store = &state.store;
+    match (method.as_str(), route.name) {
+        ("GET", None) => {
             let prefix = storage_prefix(route.group, route.plural, route.namespace);
-            let selector = query.get("labelSelector").cloned().unwrap_or_default();
-            let mut watch = store.watch(prefix.into_bytes());
-            let stream = reader.get_mut();
-            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-            stream.write_all(hdr.as_bytes()).await?;
-            stream.flush().await?;
-            let mut line = Vec::with_capacity(512);
-            while let Ok(ev) = watch.recv().await {
-                line.clear();
-                match ev.kind {
-                    WatchEventKind::Put => {
-                        let Some(raw) = ev.value.as_deref() else {
-                            continue;
-                        };
-                        let trimmed = trim_ascii_bytes(raw);
-                        if !is_json_object(trimmed) {
-                            continue;
+            let selector = query.get("labelSelector").map(String::as_str).unwrap_or("");
+            let entries = store.list_prefix(prefix.as_bytes());
+            let rev = store.status().revision;
+            let approx_len = 128 + entries.iter().map(|e| e.value.len() + 1).sum::<usize>();
+            let mut buf = Vec::with_capacity(approx_len);
+            buf.extend_from_slice(br#"{"apiVersion":""#);
+            buf.extend_from_slice(meta.api_version.as_bytes());
+            buf.extend_from_slice(br#"","kind":""#);
+            buf.extend_from_slice(meta.list_kind.as_bytes());
+            buf.extend_from_slice(br#"","metadata":{"resourceVersion":""#);
+            buf.extend_from_slice(rev.to_string().as_bytes());
+            buf.extend_from_slice(br#""},"items":["#);
+            let mut first = true;
+            if selector.is_empty() {
+                for e in &entries {
+                    let raw = trim_ascii_bytes(&e.value);
+                    if is_json_object(raw) {
+                        if !first {
+                            buf.push(b',');
                         }
-                        if !selector.is_empty() {
-                            let Ok(obj) = serde_json::from_slice::<Value>(trimmed) else {
-                                continue;
-                            };
-                            if !matches_label_selector(&obj, &selector) {
-                                continue;
-                            }
-                        }
-                        line.extend_from_slice(br#"{"type":"MODIFIED","object":"#);
-                        line.extend_from_slice(trimmed);
-                        line.extend_from_slice(b"}\n");
-                    }
-                    WatchEventKind::Delete => {
-                        let key_str = String::from_utf8_lossy(&ev.key);
-                        let name = key_str.rsplit('/').next().unwrap_or("");
-                        let del = json!({
-                            "type": "DELETED",
-                            "object": {
-                                "apiVersion": meta.api_version,
-                                "kind": meta.kind,
-                                "metadata": { "name": name }
-                            }
-                        });
-                        line = serde_json::to_vec(&del).unwrap_or_default();
-                        line.push(b'\n');
+                        first = false;
+                        buf.extend_from_slice(raw);
                     }
                 }
-                let chunk_hdr = format!("{:x}\r\n", line.len());
-                if stream.write_all(chunk_hdr.as_bytes()).await.is_err()
-                    || stream.write_all(&line).await.is_err()
-                    || stream.write_all(b"\r\n").await.is_err()
-                    || stream.flush().await.is_err()
-                {
-                    break;
+            } else {
+                for e in &entries {
+                    let raw = trim_ascii_bytes(&e.value);
+                    if let Ok(obj) = serde_json::from_slice::<Value>(raw)
+                        && matches_label_selector(&obj, selector)
+                    {
+                        if !first {
+                            buf.push(b',');
+                        }
+                        first = false;
+                        buf.extend_from_slice(raw);
+                    }
                 }
             }
-            return Ok(());
+            buf.extend_from_slice(b"]}");
+            json_bytes_response(StatusCode::OK, Bytes::from(buf), version, keep_alive)
         }
-
-        match (method.as_str(), route.name) {
-            ("GET", None) => {
-                let prefix = storage_prefix(route.group, route.plural, route.namespace);
-                let selector = query.get("labelSelector").map(String::as_str).unwrap_or("");
-                let entries = store.list_prefix(prefix.as_bytes());
-                let rev = store.status().revision;
-                let approx_len = 128 + entries.iter().map(|e| e.value.len() + 1).sum::<usize>();
-                let mut buf = Vec::with_capacity(approx_len);
-                buf.extend_from_slice(br#"{"apiVersion":""#);
-                buf.extend_from_slice(meta.api_version.as_bytes());
-                buf.extend_from_slice(br#"","kind":""#);
-                buf.extend_from_slice(meta.list_kind.as_bytes());
-                buf.extend_from_slice(br#"","metadata":{"resourceVersion":""#);
-                buf.extend_from_slice(rev.to_string().as_bytes());
-                buf.extend_from_slice(br#""},"items":["#);
-                let mut first = true;
-                if selector.is_empty() {
-                    for e in &entries {
-                        let raw = trim_ascii_bytes(&e.value);
-                        if is_json_object(raw) {
-                            if !first {
-                                buf.push(b',');
-                            }
-                            first = false;
-                            buf.extend_from_slice(raw);
-                        }
-                    }
-                } else {
-                    for e in &entries {
-                        let raw = trim_ascii_bytes(&e.value);
-                        if let Ok(obj) = serde_json::from_slice::<Value>(raw)
-                            && matches_label_selector(&obj, selector)
-                        {
-                            if !first {
-                                buf.push(b',');
-                            }
-                            first = false;
-                            buf.extend_from_slice(raw);
-                        }
+        ("GET", Some(name)) => {
+            let ns = if meta.namespaced {
+                route.namespace
+            } else {
+                None
+            };
+            let key = storage_key(route.group, route.plural, ns, name);
+            match store.get(key.as_bytes()) {
+                Some(e) => {
+                    let raw = trim_ascii_bytes(&e.value);
+                    if is_json_object(raw) {
+                        json_bytes_response(
+                            StatusCode::OK,
+                            Bytes::copy_from_slice(raw),
+                            version,
+                            keep_alive,
+                        )
+                    } else {
+                        json_bytes_response(
+                            StatusCode::OK,
+                            Bytes::from_static(b"null"),
+                            version,
+                            keep_alive,
+                        )
                     }
                 }
-                buf.extend_from_slice(b"]}");
-                write_raw_json_response(reader.get_mut(), 200, "OK", &buf, keep_alive).await?;
-            }
-            ("GET", Some(name)) => {
-                let ns = if meta.namespaced {
-                    route.namespace
-                } else {
-                    None
-                };
-                let key = storage_key(route.group, route.plural, ns, name);
-                match store.get(key.as_bytes()) {
-                    Some(e) => {
-                        let raw = trim_ascii_bytes(&e.value);
-                        if is_json_object(raw) {
-                            write_raw_json_response(reader.get_mut(), 200, "OK", raw, keep_alive)
-                                .await?;
-                        } else {
-                            write_raw_json_response(
-                                reader.get_mut(),
-                                200,
-                                "OK",
-                                b"null",
-                                keep_alive,
-                            )
-                            .await?;
-                        }
-                    }
-                    None => {
-                        let err = k8s_status_error(
-                            404,
-                            "NotFound",
-                            &format!("{} \"{name}\" not found", route.plural),
-                        );
-                        write_json_response(reader.get_mut(), 404, "Not Found", &err, keep_alive)
-                            .await?;
-                    }
-                }
-            }
-            ("POST", None) => {
-                let mut obj: Value = match serde_json::from_slice(&body_bytes) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let err = k8s_status_error(400, "BadRequest", &e.to_string());
-                        write_json_response(reader.get_mut(), 400, "Bad Request", &err, keep_alive)
-                            .await?;
-                        if !keep_alive {
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                };
-                let name = obj
-                    .get("metadata")
-                    .and_then(|m| m.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if name.is_empty() {
-                    let err = k8s_status_error(400, "BadRequest", "metadata.name is required");
-                    write_json_response(reader.get_mut(), 400, "Bad Request", &err, keep_alive)
-                        .await?;
-                    if !keep_alive {
-                        return Ok(());
-                    }
-                    continue;
-                }
-                let ns = if meta.namespaced {
-                    Some(route.namespace.unwrap_or("default"))
-                } else {
-                    None
-                };
-                let key = storage_key(route.group, route.plural, ns, &name);
-                if store.get(key.as_bytes()).is_some() {
-                    let err = k8s_status_error(
-                        409,
-                        "AlreadyExists",
-                        &format!("{} \"{name}\" already exists", route.plural),
-                    );
-                    write_json_response(reader.get_mut(), 409, "Conflict", &err, keep_alive)
-                        .await?;
-                    if !keep_alive {
-                        return Ok(());
-                    }
-                    continue;
-                }
-                enrich_object(&mut obj, &meta, ns, &name, store.status().revision + 1);
-                let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-                if let Ok(rec) = store.put(key.into_bytes(), encoded) {
-                    set_resource_version(&mut obj, rec.revision);
-                }
-                write_json_response(reader.get_mut(), 201, "Created", &obj, keep_alive).await?;
-            }
-            ("PUT", Some(name)) => {
-                let mut obj: Value = match serde_json::from_slice(&body_bytes) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let err = k8s_status_error(400, "BadRequest", &e.to_string());
-                        write_json_response(reader.get_mut(), 400, "Bad Request", &err, keep_alive)
-                            .await?;
-                        if !keep_alive {
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                };
-                let ns = if meta.namespaced {
-                    route.namespace
-                } else {
-                    None
-                };
-                let key = storage_key(route.group, route.plural, ns, name);
-                enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
-                let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-                if let Ok(rec) = store.put(key.into_bytes(), encoded) {
-                    set_resource_version(&mut obj, rec.revision);
-                }
-                write_json_response(reader.get_mut(), 200, "OK", &obj, keep_alive).await?;
-            }
-            ("PATCH", Some(name)) => {
-                let patch: Value = match serde_json::from_slice(&body_bytes) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let err = k8s_status_error(400, "BadRequest", &e.to_string());
-                        write_json_response(reader.get_mut(), 400, "Bad Request", &err, keep_alive)
-                            .await?;
-                        if !keep_alive {
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                };
-                let ns = if meta.namespaced {
-                    route.namespace
-                } else {
-                    None
-                };
-                let key = storage_key(route.group, route.plural, ns, name);
-                let Some(existing) = store.get(key.as_bytes()) else {
+                None => {
                     let err = k8s_status_error(
                         404,
                         "NotFound",
                         &format!("{} \"{name}\" not found", route.plural),
                     );
-                    write_json_response(reader.get_mut(), 404, "Not Found", &err, keep_alive)
-                        .await?;
-                    if !keep_alive {
-                        return Ok(());
-                    }
-                    continue;
-                };
-                let mut obj: Value = serde_json::from_slice(&existing.value).unwrap_or(json!({}));
-                merge_json(&mut obj, &patch);
-                enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
-                let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-                if let Ok(rec) = store.put(key.into_bytes(), encoded) {
-                    set_resource_version(&mut obj, rec.revision);
+                    json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive)
                 }
-                write_json_response(reader.get_mut(), 200, "OK", &obj, keep_alive).await?;
-            }
-            ("DELETE", Some(name)) => {
-                let ns = if meta.namespaced {
-                    route.namespace
-                } else {
-                    None
-                };
-                let key = storage_key(route.group, route.plural, ns, name);
-                match store.delete(key.as_bytes()) {
-                    Ok(Some(_)) => {
-                        let status = json!({
-                            "kind": "Status",
-                            "apiVersion": "v1",
-                            "metadata": {},
-                            "status": "Success",
-                            "details": { "name": name, "kind": route.plural }
-                        });
-                        write_json_response(reader.get_mut(), 200, "OK", &status, keep_alive)
-                            .await?;
-                    }
-                    _ => {
-                        let err = k8s_status_error(
-                            404,
-                            "NotFound",
-                            &format!("{} \"{name}\" not found", route.plural),
-                        );
-                        write_json_response(reader.get_mut(), 404, "Not Found", &err, keep_alive)
-                            .await?;
-                    }
-                }
-            }
-            _ => {
-                let err = k8s_status_error(405, "MethodNotAllowed", "method not allowed");
-                write_json_response(
-                    reader.get_mut(),
-                    405,
-                    "Method Not Allowed",
-                    &err,
-                    keep_alive,
-                )
-                .await?;
             }
         }
-
-        if !keep_alive {
-            return Ok(());
+        ("POST", None) => {
+            let mut obj: Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            };
+            let name = obj
+                .get("metadata")
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() {
+                let err = k8s_status_error(400, "BadRequest", "metadata.name is required");
+                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            }
+            let ns = if meta.namespaced {
+                Some(route.namespace.unwrap_or("default"))
+            } else {
+                None
+            };
+            let key = storage_key(route.group, route.plural, ns, &name);
+            if store.get(key.as_bytes()).is_some() {
+                let err = k8s_status_error(
+                    409,
+                    "AlreadyExists",
+                    &format!("{} \"{name}\" already exists", route.plural),
+                );
+                return json_value_response(StatusCode::CONFLICT, &err, version, keep_alive);
+            }
+            enrich_object(&mut obj, &meta, ns, &name, store.status().revision + 1);
+            let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+            if let Ok(rec) = store.put(key.into_bytes(), encoded) {
+                set_resource_version(&mut obj, rec.revision);
+            }
+            json_value_response(StatusCode::CREATED, &obj, version, keep_alive)
+        }
+        ("PUT", Some(name)) => {
+            let mut obj: Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            };
+            let ns = if meta.namespaced {
+                route.namespace
+            } else {
+                None
+            };
+            let key = storage_key(route.group, route.plural, ns, name);
+            enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
+            let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+            if let Ok(rec) = store.put(key.into_bytes(), encoded) {
+                set_resource_version(&mut obj, rec.revision);
+            }
+            json_value_response(StatusCode::OK, &obj, version, keep_alive)
+        }
+        ("PATCH", Some(name)) => {
+            let patch: Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            };
+            let ns = if meta.namespaced {
+                route.namespace
+            } else {
+                None
+            };
+            let key = storage_key(route.group, route.plural, ns, name);
+            let Some(existing) = store.get(key.as_bytes()) else {
+                let err = k8s_status_error(
+                    404,
+                    "NotFound",
+                    &format!("{} \"{name}\" not found", route.plural),
+                );
+                return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+            };
+            let mut obj: Value = serde_json::from_slice(&existing.value).unwrap_or(json!({}));
+            merge_json(&mut obj, &patch);
+            enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
+            let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+            if let Ok(rec) = store.put(key.into_bytes(), encoded) {
+                set_resource_version(&mut obj, rec.revision);
+            }
+            json_value_response(StatusCode::OK, &obj, version, keep_alive)
+        }
+        ("DELETE", Some(name)) => {
+            let ns = if meta.namespaced {
+                route.namespace
+            } else {
+                None
+            };
+            let key = storage_key(route.group, route.plural, ns, name);
+            match store.delete(key.as_bytes()) {
+                Ok(Some(_)) => {
+                    let status = json!({
+                        "kind": "Status",
+                        "apiVersion": "v1",
+                        "metadata": {},
+                        "status": "Success",
+                        "details": { "name": name, "kind": route.plural }
+                    });
+                    json_value_response(StatusCode::OK, &status, version, keep_alive)
+                }
+                _ => {
+                    let err = k8s_status_error(
+                        404,
+                        "NotFound",
+                        &format!("{} \"{name}\" not found", route.plural),
+                    );
+                    json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive)
+                }
+            }
+        }
+        _ => {
+            let err = k8s_status_error(405, "MethodNotAllowed", "method not allowed");
+            json_value_response(StatusCode::METHOD_NOT_ALLOWED, &err, version, keep_alive)
         }
     }
 }
+
+fn start_watch_stream(
+    state: Arc<ShimState>,
+    meta: ResourceMeta,
+    prefix: String,
+    selector: String,
+    requested_rv: Option<u64>,
+    allow_bookmarks: bool,
+    version: Version,
+) -> Response<ShimBody> {
+    // Subscribe BEFORE collecting replay state so no concurrent writes are missed.
+    let mut rx = state.watch_hub.subscribe();
+    let (tx, body_rx) = mpsc::channel::<Bytes>(WATCH_CLIENT_CHANNEL_CAPACITY);
+
+    state
+        .watch_hub
+        .active_streams
+        .fetch_add(1, Ordering::Relaxed);
+    let bookmark_interval = state.config.bookmark_interval;
+
+    tokio::spawn(async move {
+        let _guard = ActiveStreamGuard {
+            hub: Arc::clone(&state.watch_hub),
+        };
+        let mut last_sent_rev: u64 = requested_rv.unwrap_or(0);
+
+        // 1. Optional resourceVersion resume replay without duplicates.
+        if let Some(min_rev) = requested_rv {
+            let mut replay_items: Vec<(u64, Bytes)> = Vec::new();
+            let entries = state.store.list_prefix(prefix.as_bytes());
+            for entry in entries {
+                if entry.mod_revision <= min_rev {
+                    continue;
+                }
+                let raw = trim_ascii_bytes(&entry.value);
+                if !is_json_object(raw) {
+                    continue;
+                }
+                if !selector.is_empty() {
+                    let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
+                        continue;
+                    };
+                    if !matches_label_selector(&obj, &selector) {
+                        continue;
+                    }
+                }
+                replay_items.push((entry.mod_revision, build_added_frame(raw)));
+            }
+            for del_ev in state.watch_hub.recent_deletes_after(&prefix, min_rev) {
+                replay_items.push((del_ev.revision, Bytes::clone(&del_ev.frame)));
+            }
+            replay_items.sort_by_key(|(rev, _)| *rev);
+            for (rev, frame) in replay_items {
+                if rev <= last_sent_rev {
+                    continue;
+                }
+                if tx.send(frame).await.is_err() {
+                    return;
+                }
+                last_sent_rev = rev;
+            }
+            let current_rev = state.store.current_revision();
+            if current_rev > last_sent_rev {
+                last_sent_rev = current_rev;
+            }
+            if allow_bookmarks {
+                let bm = build_bookmark_frame(&meta, last_sent_rev);
+                if tx.send(bm).await.is_err() {
+                    return;
+                }
+            }
+        }
+
+        // 2. Live zero-copy broadcast loop + optional periodic BOOKMARK frames.
+        let mut ticker = tokio::time::interval(bookmark_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await; // consume immediate initial tick
+
+        loop {
+            tokio::select! {
+                ev_res = rx.recv() => {
+                    match ev_res {
+                        Ok(ev) => {
+                            if !ev.key.starts_with(&prefix) {
+                                continue;
+                            }
+                            if requested_rv.is_some() && ev.revision <= last_sent_rev {
+                                continue;
+                            }
+                            if !selector.is_empty()
+                                && let Some(raw) = ev.raw_object.as_ref()
+                            {
+                                let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
+                                    continue;
+                                };
+                                if !matches_label_selector(&obj, &selector) {
+                                    continue;
+                                }
+                            }
+                            // Zero-copy Bytes clone from the shared Arc<Bytes> frame.
+                            if tx.send(Bytes::clone(&ev.frame)).await.is_err() {
+                                break;
+                            }
+                            if ev.revision > last_sent_rev {
+                                last_sent_rev = ev.revision;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = ticker.tick(), if allow_bookmarks => {
+                    let rev = state.store.current_revision().max(last_sent_rev);
+                    let bm = build_bookmark_frame(&meta, rev);
+                    if tx.send(bm).await.is_err() {
+                        break;
+                    }
+                    last_sent_rev = rev;
+                }
+            }
+        }
+    });
+
+    build_response(
+        StatusCode::OK,
+        "application/json",
+        ShimBody::Stream(body_rx),
+        version,
+        false,
+    )
+}
+
 fn enrich_object(obj: &mut Value, meta: &ResourceMeta, ns: Option<&str>, name: &str, rev: u64) {
     if let Some(root) = obj.as_object_mut() {
         root.entry("apiVersion".to_string())
@@ -844,9 +1212,11 @@ fn set_resource_version(obj: &mut Value, rev: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::Full;
     use tachyk_store::StoreConfig;
     use tempfile::TempDir;
-    use tokio::sync::oneshot;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpStream;
 
     async fn http_req(
         addr: SocketAddr,
@@ -857,13 +1227,7 @@ mod tests {
         let mut s = TcpStream::connect(addr).await.unwrap();
         let payload = body.unwrap_or("");
         let req = format!(
-            "{method} {path} HTTP/1.1
-Host: localhost
-Content-Type: application/json
-Content-Length: {}
-Connection: close
-
-{payload}",
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
             payload.len()
         );
         s.write_all(req.as_bytes()).await.unwrap();
@@ -971,14 +1335,11 @@ Connection: close
         // 4. Watch streaming
         let mut ws = TcpStream::connect(addr).await.unwrap();
         ws.write_all(
-            b"GET /api/v1/namespaces/default/configmaps?watch=true HTTP/1.1
-Host: localhost
-
-",
+            b"GET /api/v1/namespaces/default/configmaps?watch=true HTTP/1.1\r\nHost: localhost\r\n\r\n",
         )
         .await
         .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
         let (c, _) = http_req(
             addr,
             "POST",
@@ -987,15 +1348,22 @@ Host: localhost
         )
         .await;
         assert_eq!(c, 201);
-        let mut buf = [0u8; 1024];
-        let n = tokio::time::timeout(std::time::Duration::from_secs(2), ws.read(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        let chunk = String::from_utf8_lossy(&buf[..n]);
+        let mut buf = [0u8; 2048];
+        let mut collected = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !collected.contains("watch-cm") && tokio::time::Instant::now() < deadline {
+            let n = tokio::time::timeout(Duration::from_millis(500), ws.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
         assert!(
-            chunk.contains("watch-cm"),
-            "watch stream must emit created configmap: {chunk}"
+            collected.contains("watch-cm"),
+            "watch stream must emit created configmap: {collected}"
         );
 
         let (c, _) = http_req(
@@ -1018,6 +1386,7 @@ Host: localhost
         let _ = tx.send(());
         let _ = srv.await;
     }
+
     #[tokio::test]
     async fn k8s_http_shim_keep_alive_and_raw_json_passthrough() {
         let tmp = TempDir::new().unwrap();
@@ -1099,6 +1468,192 @@ Host: localhost
         let list_v: Value = serde_json::from_str(&list_body).unwrap();
         assert_eq!(list_v["items"].as_array().unwrap().len(), 1);
         assert_eq!(list_v["items"][0]["metadata"]["name"], "ka-cm");
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn k8s_http_shim_watch_fanout_resource_version_resume_and_bookmarks() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let cfg = HttpShimConfig {
+            bookmark_interval: Duration::from_millis(80),
+            ..HttpShimConfig::default()
+        };
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener_with_config(listener, store, cfg, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // Create two configmaps; record resourceVersion of the first.
+        let (c, b1) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some(r#"{"metadata":{"name":"cm-old"},"data":{"k":"1"}}"#),
+        )
+        .await;
+        assert_eq!(c, 201);
+        let v1: Value = serde_json::from_str(&b1).unwrap();
+        let rv1 = v1["metadata"]["resourceVersion"].as_str().unwrap();
+
+        let (c, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some(r#"{"metadata":{"name":"cm-newer"},"data":{"k":"2"}}"#),
+        )
+        .await;
+        assert_eq!(c, 201);
+
+        // Open two concurrent watchers resuming from rv1 with allowWatchBookmarks=true.
+        let mut w1 = TcpStream::connect(addr).await.unwrap();
+        let mut w2 = TcpStream::connect(addr).await.unwrap();
+        let watch_req = format!(
+            "GET /api/v1/namespaces/default/configmaps?watch=true&resourceVersion={rv1}&allowWatchBookmarks=true HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        );
+        w1.write_all(watch_req.as_bytes()).await.unwrap();
+        w2.write_all(watch_req.as_bytes()).await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Now trigger a live mutation broadcast to both watchers.
+        let (c, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some(r#"{"metadata":{"name":"cm-live"},"data":{"k":"3"}}"#),
+        )
+        .await;
+        assert_eq!(c, 201);
+
+        async fn read_until(s: &mut TcpStream, needle: &str) -> String {
+            let mut out = String::new();
+            let mut buf = [0u8; 4096];
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !out.contains(needle) && tokio::time::Instant::now() < deadline {
+                if let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(400), s.read(&mut buf)).await
+                {
+                    if n == 0 {
+                        break;
+                    }
+                    out.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+            }
+            out
+        }
+
+        let (out1, out2) = tokio::join!(
+            read_until(&mut w1, "cm-live"),
+            read_until(&mut w2, "cm-live")
+        );
+        for out in [&out1, &out2] {
+            assert!(
+                !out.contains("cm-old"),
+                "must not replay objects at or before rv1: {out}"
+            );
+            assert!(out.contains("cm-newer"), "must replay newer object: {out}");
+            assert!(
+                out.contains(r#""type":"BOOKMARK""#),
+                "must emit BOOKMARK frame: {out}"
+            );
+            assert!(
+                out.contains("cm-live"),
+                "must broadcast live event to all watchers: {out}"
+            );
+            assert_eq!(
+                out.matches("cm-newer").count(),
+                1,
+                "must not duplicate replayed objects: {out}"
+            );
+        }
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn k8s_http_shim_http2_multiplexed_requests_and_watch() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        // Stream 1: open a long-lived HTTP/2 watch stream with bookmarks.
+        let watch_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/namespaces/default/configmaps?watch=true&resourceVersion=0&allowWatchBookmarks=true")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let watch_resp = sender.send_request(watch_req).await.unwrap();
+        assert_eq!(watch_resp.version(), Version::HTTP_2);
+        assert_eq!(watch_resp.status(), StatusCode::OK);
+        let mut watch_body = watch_resp.into_body();
+
+        // Stream 2: multiplex a POST over the exact same HTTP/2 connection.
+        let post_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/namespaces/default/configmaps")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(
+                br#"{"metadata":{"name":"h2-cm"},"data":{"proto":"h2"}}"#,
+            )))
+            .unwrap();
+        let post_resp = sender.send_request(post_req).await.unwrap();
+        assert_eq!(post_resp.version(), Version::HTTP_2);
+        assert_eq!(post_resp.status(), StatusCode::CREATED);
+
+        // Stream 3: multiplex a GET over the exact same HTTP/2 connection.
+        let get_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/namespaces/default/configmaps/h2-cm")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let get_resp = sender.send_request(get_req).await.unwrap();
+        assert_eq!(get_resp.version(), Version::HTTP_2);
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_bytes = get_resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(std::str::from_utf8(&get_bytes).unwrap().contains("h2-cm"));
+
+        // Verify the multiplexed HTTP/2 watch stream receives both BOOKMARK and h2-cm.
+        let mut watch_text = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while (!watch_text.contains("h2-cm") || !watch_text.contains("BOOKMARK"))
+            && tokio::time::Instant::now() < deadline
+        {
+            if let Ok(Some(Ok(frame))) =
+                tokio::time::timeout(Duration::from_millis(500), watch_body.frame()).await
+                && let Some(data) = frame.data_ref()
+            {
+                watch_text.push_str(&String::from_utf8_lossy(data));
+            }
+        }
+        assert!(
+            watch_text.contains("BOOKMARK") && watch_text.contains("h2-cm"),
+            "h2 watch stream must emit BOOKMARK and h2-cm: {watch_text}"
+        );
 
         let _ = tx.send(());
         let _ = srv.await;
