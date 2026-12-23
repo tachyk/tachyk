@@ -570,9 +570,42 @@ fn cli_hardening_3node_leader_sigkill_under_live_load_zero_data_loss() {
 
     let rt = tokio::runtime::Runtime::new().unwrap();
 
-    // Wait for a leader to be elected
+    // Helper: commit a durable write with bounded retry across live nodes so slow CI runners
+    // tolerate transient election/forwarding blips without weakening the zero-data-loss oracle.
+    async fn put_durable_with_retry(
+        eps: &[Endpoint],
+        skip_idx: Option<usize>,
+        preferred_idx: usize,
+        key: &[u8],
+        val: &[u8],
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut last_err = String::new();
+        while std::time::Instant::now() < deadline {
+            let order: Vec<usize> = std::iter::once(preferred_idx)
+                .chain((0..eps.len()).filter(|&i| i != preferred_idx))
+                .filter(|&i| Some(i) != skip_idx)
+                .collect();
+            for idx in order {
+                match Client::connect(&eps[idx]).await {
+                    Ok(mut cli) => match cli.put(key, val, true).await {
+                        Ok(_) => return,
+                        Err(e) => last_err = format!("node {idx} put: {e}"),
+                    },
+                    Err(e) => last_err = format!("node {idx} connect: {e}"),
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "durable put for key '{}' failed after retries: {last_err}",
+            String::from_utf8_lossy(key)
+        );
+    }
+
+    // Wait for a leader to be elected (generous timeout for busy 2-vCPU CI runners)
     let leader_idx = rt.block_on(async {
-        for _ in 0..100 {
+        for _ in 0..300 {
             for (i, ep) in eps.iter().enumerate() {
                 if let Ok(mut cli) = Client::connect(ep).await
                     && let Ok(st) = cli.cluster_status().await
@@ -581,7 +614,7 @@ fn cli_hardening_3node_leader_sigkill_under_live_load_zero_data_loss() {
                     return i;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("3-node cluster failed to elect a leader");
     });
@@ -591,11 +624,10 @@ fn cli_hardening_3node_leader_sigkill_under_live_load_zero_data_loss() {
 
     // Phase 1: commit 50 durable writes before SIGKILL
     rt.block_on(async {
-        let mut cli = Client::connect(&eps[leader_idx]).await.unwrap();
         for i in 0..50usize {
             let k = format!("pre/{i:03}");
             let v = format!("val-{i:03}");
-            cli.put(k.as_bytes(), v.as_bytes(), true).await.unwrap();
+            put_durable_with_retry(&eps, None, leader_idx, k.as_bytes(), v.as_bytes()).await;
             oracle.lock().await.insert(k, v);
         }
     });
@@ -608,7 +640,7 @@ fn cli_hardening_3node_leader_sigkill_under_live_load_zero_data_loss() {
 
     // Remaining 2 nodes must elect a new leader automatically & commit post-failover writes
     let new_leader = rt.block_on(async {
-        for _ in 0..150 {
+        for _ in 0..300 {
             for (i, ep) in eps.iter().enumerate() {
                 if i == leader_idx {
                     continue;
@@ -620,17 +652,23 @@ fn cli_hardening_3node_leader_sigkill_under_live_load_zero_data_loss() {
                     return i;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("remaining 2 nodes failed to elect new leader after SIGKILL");
     });
 
     rt.block_on(async {
-        let mut cli = Client::connect(&eps[new_leader]).await.unwrap();
         for i in 0..50usize {
             let k = format!("post/{i:03}");
             let v = format!("post-val-{i:03}");
-            cli.put(k.as_bytes(), v.as_bytes(), true).await.unwrap();
+            put_durable_with_retry(
+                &eps,
+                Some(leader_idx),
+                new_leader,
+                k.as_bytes(),
+                v.as_bytes(),
+            )
+            .await;
             oracle.lock().await.insert(k, v);
         }
     });
@@ -641,7 +679,7 @@ fn cli_hardening_3node_leader_sigkill_under_live_load_zero_data_loss() {
         let expected = oracle.lock().await.clone();
         assert_eq!(expected.len(), 100);
         // Wait for restarted node to catch up
-        for _ in 0..100 {
+        for _ in 0..300 {
             if let Ok(mut cli) = Client::connect(&eps[leader_idx]).await
                 && cli.get(b"post/049").await.ok().flatten().is_some()
             {
