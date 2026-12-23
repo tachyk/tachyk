@@ -1,6 +1,6 @@
 #!/bin/sh
 # tachyk installer
-#   curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/install.sh | sh
+#   curl -fsSL https://tachyk.dev/install.sh | sh
 # Env: TACHYK_VERSION (default: latest), TACHYK_REPO, TACHYK_INSTALL_DIR
 set -eu
 
@@ -12,16 +12,25 @@ need() { command -v "$1" >/dev/null 2>&1 || err "missing required command: $1"; 
 
 need curl; need tar; need uname
 
-[ "$(uname -s)" = "Linux" ] || err "unsupported OS: $(uname -s) (Linux only)"
+case "$(uname -s)" in
+  Linux)  OS=linux ;;
+  Darwin) OS=darwin ;;
+  *) err "unsupported OS: $(uname -s) (supported: Linux, Darwin)" ;;
+esac
+
 case "$(uname -m)" in
-  x86_64|amd64) ARCH=x86_64 ;;
+  x86_64|amd64)  ARCH=x86_64 ;;
   aarch64|arm64) ARCH=aarch64 ;;
   *) err "unsupported architecture: $(uname -m)" ;;
 esac
 
-if command -v sha256sum >/dev/null 2>&1; then SHA="sha256sum"
-elif command -v shasum >/dev/null 2>&1; then SHA="shasum -a 256"
-else err "need sha256sum or shasum"; fi
+if command -v sha256sum >/dev/null 2>&1; then
+  SHA="sha256sum"
+elif command -v shasum >/dev/null 2>&1; then
+  SHA="shasum -a 256"
+else
+  err "need sha256sum or shasum"
+fi
 
 if [ "$VERSION" = "latest" ]; then
   VERSION=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
@@ -33,7 +42,7 @@ if [ -n "${TACHYK_INSTALL_DIR:-}" ]; then DIR="$TACHYK_INSTALL_DIR"
 elif [ "$(id -u)" -eq 0 ]; then DIR=/usr/local/bin
 else DIR="$HOME/.local/bin"; fi
 
-NAME="tachyk-$VERSION-linux-$ARCH"
+NAME="tachyk-$VERSION-$OS-$ARCH"
 BASE="https://github.com/$REPO/releases/download/$VERSION"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT INT TERM

@@ -4,6 +4,12 @@ All notable changes are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [0.1.1] - 2026-12-23
+
+### Added
+- Prebuilt macOS release archives (`darwin-aarch64` and `darwin-x86_64`) alongside Linux (`linux-x86_64` and `linux-aarch64`).
+- `install.sh` support for macOS (`Darwin`) and `shasum -a 256` verification.
+
 ## [0.1.0] - 2026-12-23
 
 First public release.
