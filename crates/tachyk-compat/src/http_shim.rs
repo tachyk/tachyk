@@ -4655,4 +4655,192 @@ mod tests {
         let _ = tx.send(());
         let _ = srv.await;
     }
+    #[tokio::test]
+    async fn rbac_v1_crud_protobuf_discovery_and_all_categories() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // 1. Legacy discovery: /apis/rbac.authorization.k8s.io/v1 & categories: ["all"] on /api/v1
+        let (st, rbac_list) =
+            http_req(addr, "GET", "/apis/rbac.authorization.k8s.io/v1", None).await;
+        assert_eq!(st, 200, "{rbac_list}");
+        let rbac_v: Value = serde_json::from_str(&rbac_list).unwrap();
+        let rbac_names: Vec<&str> = rbac_v["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["name"].as_str())
+            .collect();
+        for expected in [
+            "clusterroles",
+            "clusterrolebindings",
+            "roles",
+            "rolebindings",
+        ] {
+            assert!(
+                rbac_names.contains(&expected),
+                "missing {expected} in {rbac_names:?}"
+            );
+        }
+
+        let (st, core_list) = http_req(addr, "GET", "/api/v1", None).await;
+        assert_eq!(st, 200);
+        let core_v: Value = serde_json::from_str(&core_list).unwrap();
+        let pods_entry = core_v["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "pods")
+            .unwrap();
+        assert_eq!(pods_entry["categories"], json!(["all"]));
+
+        // 2. Aggregated Discovery v2 includes rbac.authorization.k8s.io and categories: ["all"]
+        let (st, agg_apis) = http_req_with_headers(
+            addr,
+            "GET",
+            "/apis",
+            &[(
+                "Accept",
+                "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList",
+            )],
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let agg_v: Value = serde_json::from_str(&agg_apis).unwrap();
+        assert!(
+            agg_v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g["metadata"]["name"] == "rbac.authorization.k8s.io"),
+            "rbac.authorization.k8s.io missing from aggregated /apis"
+        );
+        let apps_group = agg_v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["metadata"]["name"] == "apps")
+            .unwrap();
+        let dep_entry = apps_group["versions"][0]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["resource"] == "deployments")
+            .unwrap();
+        assert_eq!(dep_entry["categories"], json!(["all"]));
+
+        // 3. JSON CRUD for ClusterRole, ClusterRoleBinding, Role, RoleBinding
+        let (st, cr_body) = http_req(
+            addr,
+            "POST",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+            Some(r#"{"metadata":{"name":"conformance-role"},"rules":[{"apiGroups":["*"],"resources":["*"],"verbs":["*"]}]}"#),
+        )
+        .await;
+        assert_eq!(st, 201, "{cr_body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&cr_body).unwrap()["kind"],
+            "ClusterRole"
+        );
+
+        let (st, role_body) = http_req(
+            addr,
+            "POST",
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles",
+            Some(r#"{"metadata":{"name":"ns-reader"},"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["get","list"]}]}"#),
+        )
+        .await;
+        assert_eq!(st, 201, "{role_body}");
+
+        let (st, rb_body) = http_req(
+            addr,
+            "POST",
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/default/rolebindings",
+            Some(r#"{"metadata":{"name":"ns-reader-binding"},"subjects":[{"kind":"ServiceAccount","name":"default","namespace":"default"}],"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"ns-reader"}}"#),
+        )
+        .await;
+        assert_eq!(st, 201, "{rb_body}");
+
+        // 4. Protobuf POST /apis/rbac.authorization.k8s.io/v1/clusterrolebindings
+        fn pb_field(out: &mut Vec<u8>, num: u32, data: &[u8]) {
+            let mut tag = (u64::from(num) << 3) | 2;
+            loop {
+                let mut b = (tag & 0x7f) as u8;
+                tag >>= 7;
+                if tag != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if tag == 0 {
+                    break;
+                }
+            }
+            let mut len = data.len() as u64;
+            loop {
+                let mut b = (len & 0x7f) as u8;
+                len >>= 7;
+                if len != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if len == 0 {
+                    break;
+                }
+            }
+            out.extend_from_slice(data);
+        }
+        let mut md = Vec::new();
+        pb_field(&mut md, 1, b"conformance-crb");
+        let mut subj = Vec::new();
+        pb_field(&mut subj, 1, b"ServiceAccount");
+        pb_field(&mut subj, 3, b"conformance-sa");
+        pb_field(&mut subj, 4, b"conformance");
+        let mut rref = Vec::new();
+        pb_field(&mut rref, 1, b"rbac.authorization.k8s.io");
+        pb_field(&mut rref, 2, b"ClusterRole");
+        pb_field(&mut rref, 3, b"conformance-role");
+        let mut crb_raw = Vec::new();
+        pb_field(&mut crb_raw, 1, &md);
+        pb_field(&mut crb_raw, 2, &subj);
+        pb_field(&mut crb_raw, 3, &rref);
+        let mut tm = Vec::new();
+        pb_field(&mut tm, 1, b"rbac.authorization.k8s.io/v1");
+        pb_field(&mut tm, 2, b"ClusterRoleBinding");
+        let mut wire = Vec::from(&b"k8s\x00"[..]);
+        pb_field(&mut wire, 1, &tm);
+        pb_field(&mut wire, 2, &crb_raw);
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let hdr = format!(
+            "POST /apis/rbac.authorization.k8s.io/v1/clusterrolebindings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/vnd.kubernetes.protobuf\r\nAccept: application/vnd.kubernetes.protobuf,application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            wire.len()
+        );
+        stream.write_all(hdr.as_bytes()).await.unwrap();
+        stream.write_all(&wire).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        assert!(
+            head.starts_with("HTTP/1.1 201"),
+            "unexpected: {head}\n{body}"
+        );
+        let crb: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(crb["kind"], "ClusterRoleBinding");
+        assert_eq!(crb["metadata"]["name"], "conformance-crb");
+        assert_eq!(crb["roleRef"]["name"], "conformance-role");
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
 }

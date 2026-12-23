@@ -1,5 +1,7 @@
 use crate::crd::CrdRegistry;
-use crate::resources::{BUILTIN_RESOURCES, ResourceMeta, api_resource_entries};
+use crate::resources::{
+    BUILTIN_RESOURCES, ResourceMeta, api_resource_entries, resource_categories,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
@@ -115,6 +117,12 @@ fn build_discovery_resources_for_gv(
             && let Some(m) = res_obj.as_object_mut()
         {
             m.insert("shortNames".to_string(), json!(meta.short_names));
+        }
+        let categories = resource_categories(&meta.api_version, &meta.plural);
+        if !categories.is_empty()
+            && let Some(m) = res_obj.as_object_mut()
+        {
+            m.insert("categories".to_string(), json!(categories));
         }
         if !subresources.is_empty()
             && let Some(m) = res_obj.as_object_mut()
