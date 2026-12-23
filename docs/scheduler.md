@@ -45,6 +45,8 @@ Every candidate node passes hard filters followed by weighted scoring:
 - Kubernetes Apps and Batch reconciliation loops in `tachyk-compat/src/controllers.rs` materialize owned Pods for `Deployment`, `ReplicaSet`, `ReplicationController`, `StatefulSet`, `DaemonSet`, `Job`, and `CronJob` resources directly in the shared MVCC store.
 - `DaemonSet` reconciliation reacts immediately to `Node` registration and removal events while honoring `nodeSelector` constraints; `StatefulSet` materializes ordered ordinals and `volumeClaimTemplates` PVCs.
 
+- Cluster policy and scheduling enforcement in `tachyk-compat/src/policy_resources.rs`: `ResourceQuota` live usage tracking and `403` admission checks, `LimitRange` container defaults and `min`/`max` validation, `PodDisruptionBudget` status calculation with `/pods/{name}/eviction` (`429` when `disruptionsAllowed == 0`), `PriorityClass` priority resolution (`spec.priorityClassName` and `globalDefault`), and `coordination.k8s.io/v1` `Lease`.
+
 ## 5. CLI & Verification
 
 - `tachyk serve --listen <addr> --scheduler [--durable-bindings] [--no-history]`

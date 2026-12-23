@@ -97,6 +97,15 @@ or VM cluster run completes with container runtime, CNI, and DNS active.
 - Combined `projected` volumes merging ordered `configMap`, `secret`, `downwardAPI`, and `serviceAccountToken` sources with atomic `..data` symlink swapping, `defaultMode`, per-item `mode`, and `optional: true` handling
 - Container `envFrom` (`configMapRef`, `secretRef`, `prefix`), `env.valueFrom`, and Kubernetes `$(VAR_NAME)` / `$(ESCAPED)` expansion across environment variables, `command`, and `args`
 
+### Wave 3: K8s 1.37 / 1.38 Auth & Admission, API Machinery, and Cluster Policy (`conformance_19` - `conformance_23`)
+
+- **ServiceAccount `TokenRequest` (`POST /api/v1/namespaces/{ns}/serviceaccounts/{name}/token`)**: Issues compact `aws-lc-rs` HS256-signed JWTs with `iss`, `sub`, `aud`, `iat`, `nbf`, `exp`, and `kubernetes.io` claims plus `status.expirationTimestamp`.
+- **Authorization Reviews (`authorization.k8s.io/v1`)**: Evaluates `SubjectAccessReview`, `SelfSubjectAccessReview`, and `LocalSubjectAccessReview` directly against `tachyk-security::rbac::RbacEngine`.
+- **Certificates (`certificates.k8s.io/v1` & `v1beta1`)**: `CertificateSigningRequest` (with `/approval` and `/status`), `ClusterTrustBundle`, and `PodCertificateRequest`.
+- **`MutatingAdmissionPolicy` (`admissionregistration.k8s.io/v1beta1`)**: In-process CEL `ApplyConfiguration` and `JSONPatch` mutations with `MutatingAdmissionPolicyBinding` scoping.
+- **API Machinery Parity**: `/openapi/v3` index and per-group-version OpenAPI 3.0.0 documents, `apidiscovery.k8s.io/v2` Aggregated Discovery (`APIGroupDiscoveryList`), `meta.k8s.io/v1` `Table` rendering (`as=Table`), `?dryRun=All`, `?fieldValidation=Strict` (`400 BadRequest`), and base64url list pagination (`?limit` / `?continue` / `remainingItemCount` / `410 Gone`).
+- **Cluster Policy & Scheduling**: `ResourceQuota` live `status.used` tracking and `403` enforcement, `LimitRange` container defaulting and `min`/`max` bounds, `PodDisruptionBudget` status reconciliation and `/pods/{name}/eviction` (`429 Too Many Requests` when `disruptionsAllowed == 0`), `PriorityClass` priority resolution (including `globalDefault`), and `coordination.k8s.io/v1` `Lease`.
+
 ## Running CNCF `hydrophone` on Bare Metal or a Linux VM
 
 To run the official Kubernetes Conformance suite (`hydrophone`) against a
@@ -131,5 +140,5 @@ ls -la ./conformance-results
 
 ## Verified Today vs. Remaining Full-Cluster Requirements
 
-- **Verified today**: Kubernetes 1.38 API server wire protocol, discovery, OpenAPI v2, resource CRUD across core/apps/batch/networking/gateway/admission/CRDs, all four PATCH media types, SSA `managedFields`, `/status` isolation, optimistic concurrency, watch/resume/bookmarks, RBAC, CEL + webhook admission, Prometheus metrics, and HTTP/2 (`h2c`).
+- **Verified today**: Kubernetes 1.38 API server wire protocol, discovery, OpenAPI v2 & v3, Aggregated Discovery, `as=Table`, `?dryRun=All`, `?fieldValidation=Strict`, list pagination, resource CRUD across core/apps/batch/networking/gateway/admission/certificates/policy/scheduling/coordination/CRDs, all four PATCH media types, SSA `managedFields`, `/status` isolation, optimistic concurrency, watch/resume/bookmarks, RBAC, CEL + webhook admission, Prometheus metrics, and HTTP/2 (`h2c`).
 - **Requires full bare-metal/VM cluster (`hydrophone`)**: Multi-node kubelet pod sandbox execution, OCI image pulling and container lifecycle, CNI pod-to-pod and Service ClusterIP/NodePort data-plane routing, CoreDNS service discovery, CSI volume attachment, and full CNCF `[Conformance]` e2e pod workloads.
