@@ -4,6 +4,14 @@ All notable changes are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [0.2.0] - 2026-12-23
+
+### Changed
+- Buffered connection reads, zero-allocation slice parsing, single-copy response encoding, pipelined response coalescing, gated auth key conversion, and Linux `TCP_QUICKACK` re-arming in `tachyk-api`.
+- Pre-zeroed fixed-size WAL segments in `tachyk-wal` and shared `WalIoBackend` (`io_uring` / `pwrite+fdatasync`) with pre-zeroed log segments in `tachyk-raft`.
+- Raw JSON pass-through for `GET`, `LIST`, and `WATCH` plus HTTP/1.1 keep-alive support in the Kubernetes HTTP shim (`tachyk-compat`).
+- Enabled fat LTO, `panic = "abort"`, and symbol stripping in the release profile.
+- Switched macOS release builds to `macos-latest`.
 ## [0.1.1] - 2026-12-23
 
 ### Added
