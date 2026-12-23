@@ -48,5 +48,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
+panic = "abort"
+strip = "symbols"
