@@ -173,6 +173,80 @@ fn write_bytes_field(out: &mut Vec<u8>, field_num: u32, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
+fn decode_resource_quota(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut hard = Map::new();
+                let mut scopes = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => {
+                            let (k, q) = read_map_string_quantity(sr.read_bytes()?)?;
+                            hard.insert(k, Value::String(q));
+                        }
+                        (2, 2) => {
+                            let s = sr.read_string()?;
+                            if !s.is_empty() {
+                                scopes.push(Value::String(s));
+                            }
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                let mut spec = Map::new();
+                if !hard.is_empty() {
+                    spec.insert("hard".to_string(), Value::Object(hard));
+                }
+                if !scopes.is_empty() {
+                    spec.insert("scopes".to_string(), Value::Array(scopes));
+                }
+                if !spec.is_empty() {
+                    root.insert("spec".to_string(), Value::Object(spec));
+                }
+            }
+            (3, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut hard = Map::new();
+                let mut used = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => {
+                            let (k, q) = read_map_string_quantity(sr.read_bytes()?)?;
+                            hard.insert(k, Value::String(q));
+                        }
+                        (2, 2) => {
+                            let (k, q) = read_map_string_quantity(sr.read_bytes()?)?;
+                            used.insert(k, Value::String(q));
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                let mut status = Map::new();
+                if !hard.is_empty() {
+                    status.insert("hard".to_string(), Value::Object(hard));
+                }
+                if !used.is_empty() {
+                    status.insert("used".to_string(), Value::Object(used));
+                }
+                if !status.is_empty() {
+                    root.insert("status".to_string(), Value::Object(status));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn write_varint_field(out: &mut Vec<u8>, field_num: u32, val: u64) {
     write_varint(out, u64::from(field_num) << 3);
@@ -274,6 +348,7 @@ pub(crate) fn decode_k8s_protobuf(
         "TokenRequest" => decode_token_request(raw, &mut root)?,
         "Lease" => decode_lease(raw, &mut root)?,
         "Event" => decode_event(raw, &mut root)?,
+        "ResourceQuota" => decode_resource_quota(raw, &mut root)?,
         _ => decode_generic_metadata_only(raw, &mut root)?,
     }
 
