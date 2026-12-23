@@ -1573,6 +1573,7 @@ dependencies = [
 name = "tachyk-compat"
 version = "0.3.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "http",
  "http-body-util",
@@ -1692,6 +1693,10 @@ dependencies = [
  "io-uring",
  "libc",
  "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
