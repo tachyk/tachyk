@@ -11,6 +11,13 @@ All notable changes are documented here. Format follows
 - `tachyk-security` AuthN (Bearer tokens, mTLS client CN, optional `X-Remote-User`) and K8s RBAC enforcement in the HTTP shim with standard `401 Unauthorized` and `403 Forbidden` Status responses, plus `--k8s-token` wiring in `tachyk serve`.
 - Native Prometheus OpenMetrics `GET /metrics` endpoint in the Kubernetes HTTP shim exposing request counters, request duration summaries, watch stream/event gauges, store revision/key gauges, and WAL byte totals.
 - Shared read-only rootfs template preparation and Linux `overlayfs` mount builder in `tachyk-agent`.
+- Standard volume mounts (`emptyDir`, `hostPath`, `configMap`, `secret`, `projected`, `downwardAPI`), CSI driver lifecycle, `initContainers`, HTTP/TCP/Exec pod probes, and `logs`/`exec`/`port-forward` streaming backends in `tachyk-agent`.
+- Core Kubernetes 1.38 API parity in `tachyk-compat`: full CRUD/List/Watch and discovery for `v1` (`pods`, `services`, `configmaps`, `secrets`, `namespaces`, `nodes`, `endpoints`, `events`, `serviceaccounts`, `persistentvolumes`, `persistentvolumeclaims`), `apps/v1` (`deployments`, `replicasets`, `statefulsets`, `daemonsets`), and `batch/v1` (`jobs`, `cronjobs`), plus isolated `/status` subresource handling.
+- RFC 7386 JSON Merge Patch (`application/merge-patch+json`), Kubernetes Strategic Merge Patch (`application/strategic-merge-patch+json`), and Server-Side Apply (`application/apply-patch+yaml` and `application/apply-patch+json`) with `metadata.managedFields` ownership tracking, `409 Conflict` detection, `force=true` takeover, and pruning in `tachyk-compat`.
+- Dynamic `CustomResourceDefinition` registry (`apiextensions.k8s.io/v1`) with live `/apis` discovery, namespaced and cluster-scoped custom resource CRUD/Patch/List/Watch, and `/status` subresources in `tachyk-compat`.
+- Full Swagger 2.0 `GET /openapi/v2` discovery document covering built-in core, `apps/v1`, `batch/v1`, `apiextensions.k8s.io/v1`, and dynamically registered CRD schemas in `tachyk-compat`.
+- eBPF `SOCKMAP`/`SK_MSG` zero-copy dataplane with userspace fallback in `tachyk-net`, `MADV_HUGEPAGE` staging buffers in `tachyk-store`, and `io_uring` `IORING_SETUP_DEFER_TASKRUN`/`RWF_DONTCACHE`/`RWF_ATOMIC` probes in `tachyk-wal`.
+- Release artifact signing with Cosign keyless OIDC, SLSA provenance attestations, SPDX SBOM generation, and optional Apple Developer ID codesigning and notarization in the release workflow.
 
 ### Changed
 - Switched `rustls` and `tokio-rustls` crypto provider from `ring` to `aws-lc-rs` across the workspace.
