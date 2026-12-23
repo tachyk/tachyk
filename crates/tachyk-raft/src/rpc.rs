@@ -3,8 +3,10 @@ use crate::model::{
     take_u8, take_u32, take_u64,
 };
 use bytes::{BufMut, Bytes, BytesMut};
+use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tachyk_api::kernel_tune;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -66,6 +68,16 @@ pub enum RaftRpc {
         ok: bool,
         revision: u64,
         durable_revision: u64,
+        error: String,
+    },
+    MembershipChangeReq {
+        add: bool,
+        node_id: NodeId,
+        raft_addr: Option<SocketAddr>,
+    },
+    MembershipChangeResp {
+        ok: bool,
+        leader_id: Option<NodeId>,
         error: String,
     },
 }
@@ -178,6 +190,17 @@ pub fn encode_rpc(msg: &RaftRpc) -> Bytes {
                     out.put_u32_le(key.len() as u32);
                     out.put_slice(key);
                 }
+                RaftCommand::AddVoter { id, raft_addr } => {
+                    out.put_u8(3);
+                    out.put_u64_le(*id);
+                    let s = raft_addr.to_string();
+                    out.put_u32_le(s.len() as u32);
+                    out.put_slice(s.as_bytes());
+                }
+                RaftCommand::RemoveVoter { id } => {
+                    out.put_u8(4);
+                    out.put_u64_le(*id);
+                }
             }
         }
         RaftRpc::ForwardWriteResp {
@@ -190,6 +213,29 @@ pub fn encode_rpc(msg: &RaftRpc) -> Bytes {
             out.put_u8(u8::from(*ok));
             out.put_u64_le(*revision);
             out.put_u64_le(*durable_revision);
+            out.put_u32_le(error.len() as u32);
+            out.put_slice(error.as_bytes());
+        }
+        RaftRpc::MembershipChangeReq {
+            add,
+            node_id,
+            raft_addr,
+        } => {
+            out.put_u8(11);
+            out.put_u8(u8::from(*add));
+            out.put_u64_le(*node_id);
+            let s = raft_addr.map(|a| a.to_string()).unwrap_or_default();
+            out.put_u32_le(s.len() as u32);
+            out.put_slice(s.as_bytes());
+        }
+        RaftRpc::MembershipChangeResp {
+            ok,
+            leader_id,
+            error,
+        } => {
+            out.put_u8(12);
+            out.put_u8(u8::from(*ok));
+            out.put_u64_le(leader_id.unwrap_or(0));
             out.put_u32_le(error.len() as u32);
             out.put_slice(error.as_bytes());
         }
@@ -294,6 +340,20 @@ pub fn decode_rpc(data: &[u8]) -> Result<RaftRpc, RaftError> {
                     let key = Bytes::copy_from_slice(take_slice(data, &mut pos, klen)?);
                     RaftCommand::Delete { key }
                 }
+                3 => {
+                    let id = take_u64(data, &mut pos)?;
+                    let alen = take_u32(data, &mut pos)? as usize;
+                    let s = std::str::from_utf8(take_slice(data, &mut pos, alen)?)
+                        .map_err(|_| RaftError::Malformed("invalid forward peer addr"))?;
+                    let raft_addr = s
+                        .parse()
+                        .map_err(|_| RaftError::Malformed("invalid forward socket addr"))?;
+                    RaftCommand::AddVoter { id, raft_addr }
+                }
+                4 => {
+                    let id = take_u64(data, &mut pos)?;
+                    RaftCommand::RemoveVoter { id }
+                }
                 _ => return Err(RaftError::Malformed("unknown forward cmd")),
             };
             Ok(RaftRpc::ForwardWriteReq { durable, cmd })
@@ -308,6 +368,37 @@ pub fn decode_rpc(data: &[u8]) -> Result<RaftRpc, RaftError> {
                 ok,
                 revision,
                 durable_revision,
+                error,
+            })
+        }
+        11 => {
+            let add = take_u8(data, &mut pos)? != 0;
+            let node_id = take_u64(data, &mut pos)?;
+            let alen = take_u32(data, &mut pos)? as usize;
+            let raft_addr = if alen == 0 {
+                None
+            } else {
+                let s = std::str::from_utf8(take_slice(data, &mut pos, alen)?)
+                    .map_err(|_| RaftError::Malformed("invalid membership addr"))?;
+                Some(
+                    s.parse()
+                        .map_err(|_| RaftError::Malformed("invalid membership socket addr"))?,
+                )
+            };
+            Ok(RaftRpc::MembershipChangeReq {
+                add,
+                node_id,
+                raft_addr,
+            })
+        }
+        12 => {
+            let ok = take_u8(data, &mut pos)? != 0;
+            let lid = take_u64(data, &mut pos)?;
+            let elen = take_u32(data, &mut pos)? as usize;
+            let error = String::from_utf8_lossy(take_slice(data, &mut pos, elen)?).into_owned();
+            Ok(RaftRpc::MembershipChangeResp {
+                ok,
+                leader_id: if lid == 0 { None } else { Some(lid) },
                 error,
             })
         }
@@ -334,18 +425,50 @@ pub async fn write_rpc_frame(stream: &mut TcpStream, msg: &RaftRpc) -> Result<()
     Ok(())
 }
 
-/// Persistent per-peer TCP connection pool with fast timeouts & automatic reconnect.
+/// Sends a single RPC to an arbitrary Raft peer address (used by CLI membership commands).
+pub async fn send_one_shot_rpc(
+    addr: SocketAddr,
+    msg: &RaftRpc,
+    timeout: Duration,
+) -> Result<RaftRpc, RaftError> {
+    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
+        .await
+        .map_err(|_| RaftError::NoQuorum)??;
+    kernel_tune::tune_tcp_stream(&stream);
+    tokio::time::timeout(timeout, async {
+        write_rpc_frame(&mut stream, msg).await?;
+        read_rpc_frame(&mut stream).await
+    })
+    .await
+    .map_err(|_| RaftError::NoQuorum)?
+}
+
+/// Persistent per-peer TCP connection pool with fast timeouts, automatic reconnect,
+/// and dynamic membership updates.
+type PeerConnMap = HashMap<NodeId, (SocketAddr, Arc<Mutex<Option<TcpStream>>>)>;
+
 pub struct PeerTransport {
-    conns: HashMap<NodeId, (SocketAddr, Mutex<Option<TcpStream>>)>,
+    conns: RwLock<PeerConnMap>,
 }
 
 impl PeerTransport {
     pub fn new(peers: &[(NodeId, SocketAddr)]) -> Self {
         let mut conns = HashMap::with_capacity(peers.len());
         for (id, addr) in peers {
-            conns.insert(*id, (*addr, Mutex::new(None)));
+            conns.insert(*id, (*addr, Arc::new(Mutex::new(None))));
         }
-        Self { conns }
+        Self {
+            conns: RwLock::new(conns),
+        }
+    }
+
+    pub fn upsert_peer(&self, id: NodeId, addr: SocketAddr) {
+        let mut guard = self.conns.write();
+        guard.insert(id, (addr, Arc::new(Mutex::new(None))));
+    }
+
+    pub fn remove_peer(&self, id: NodeId) {
+        self.conns.write().remove(&id);
     }
 
     pub async fn send_rpc(
@@ -354,7 +477,12 @@ impl PeerTransport {
         msg: &RaftRpc,
         timeout: Duration,
     ) -> Result<RaftRpc, RaftError> {
-        let Some((addr, lock)) = self.conns.get(&peer_id) else {
+        let Some((addr, lock)) = self
+            .conns
+            .read()
+            .get(&peer_id)
+            .map(|(a, m)| (*a, Arc::clone(m)))
+        else {
             return Err(RaftError::NoQuorum);
         };
         let mut guard = lock.lock().await;
@@ -373,7 +501,7 @@ impl PeerTransport {
         }
 
         // Reconnect once
-        let mut stream = tokio::time::timeout(timeout, TcpStream::connect(*addr))
+        let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
             .await
             .map_err(|_| RaftError::NoQuorum)??;
         kernel_tune::tune_tcp_stream(&stream);

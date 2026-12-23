@@ -32,6 +32,14 @@ pub struct PeerConfig {
 pub enum RaftCommand {
     Put { key: Bytes, value: Bytes },
     Delete { key: Bytes },
+    AddVoter { id: NodeId, raft_addr: SocketAddr },
+    RemoveVoter { id: NodeId },
+}
+
+impl RaftCommand {
+    pub fn is_conf_change(&self) -> bool {
+        matches!(self, Self::AddVoter { .. } | Self::RemoveVoter { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +108,10 @@ pub enum RaftError {
     ShuttingDown,
     #[error("malformed raft frame: {0}")]
     Malformed(&'static str),
+    #[error("membership change already in progress")]
+    ConfChangeInProgress,
+    #[error("invalid membership change: {0}")]
+    InvalidMembership(String),
 }
 
 // --- Compact binary encoding helpers ---
@@ -120,6 +132,17 @@ pub fn encode_entry(e: &LogEntry, out: &mut BytesMut) {
             out.put_u32_le(key.len() as u32);
             out.put_slice(key);
         }
+        RaftCommand::AddVoter { id, raft_addr } => {
+            out.put_u8(3);
+            out.put_u64_le(*id);
+            let addr_str = raft_addr.to_string();
+            out.put_u32_le(addr_str.len() as u32);
+            out.put_slice(addr_str.as_bytes());
+        }
+        RaftCommand::RemoveVoter { id } => {
+            out.put_u8(4);
+            out.put_u64_le(*id);
+        }
     }
 }
 
@@ -139,6 +162,20 @@ pub fn decode_entry(data: &[u8], pos: &mut usize) -> Result<LogEntry, RaftError>
             let klen = take_u32(data, pos)? as usize;
             let key = Bytes::copy_from_slice(take_slice(data, pos, klen)?);
             RaftCommand::Delete { key }
+        }
+        3 => {
+            let id = take_u64(data, pos)?;
+            let alen = take_u32(data, pos)? as usize;
+            let addr_str = std::str::from_utf8(take_slice(data, pos, alen)?)
+                .map_err(|_| RaftError::Malformed("invalid peer addr utf8"))?;
+            let raft_addr: SocketAddr = addr_str
+                .parse()
+                .map_err(|_| RaftError::Malformed("invalid peer socket addr"))?;
+            RaftCommand::AddVoter { id, raft_addr }
+        }
+        4 => {
+            let id = take_u64(data, pos)?;
+            RaftCommand::RemoveVoter { id }
         }
         _ => return Err(RaftError::Malformed("unknown command kind")),
     };
