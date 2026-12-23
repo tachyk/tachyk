@@ -3,6 +3,12 @@ use crate::admission::{
     AdmissionRequest,
 };
 use crate::crd::{CRD_GROUP_VERSION, CRD_PLURAL, CrdRegistry, populate_crd_status};
+use crate::lifecycle::{
+    FOREGROUND_DELETION_FINALIZER, PropagationPolicy, add_finalizer, cascade_delete_dependents,
+    extract_owner_uids, extract_uid, has_deletion_timestamp, has_finalizers,
+    is_protected_namespace, purge_namespace_resources, set_deletion_timestamp, set_namespace_phase,
+    try_finalize_foreground_owners, try_finalize_terminating_namespace,
+};
 use crate::openapi::build_openapi_v2;
 use crate::patch::{
     ApplyError, PatchKind, apply_merge_patch, apply_server_side, apply_strategic_merge_patch,
@@ -1590,6 +1596,16 @@ async fn dispatch_request(
                 let ts = rfc3339_now();
                 populate_crd_status(&mut obj, &ts);
             }
+            if route.group == "v1" && route.plural == "namespaces" {
+                let has_phase = obj
+                    .get("status")
+                    .and_then(|s| s.get("phase"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| !p.is_empty());
+                if !has_phase {
+                    set_namespace_phase(&mut obj, "Active");
+                }
+            }
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
@@ -1670,6 +1686,9 @@ async fn dispatch_request(
                     if let Some(ts) = old_md.get("creationTimestamp") {
                         md.insert("creationTimestamp".to_string(), ts.clone());
                     }
+                    if let Some(dts) = old_md.get("deletionTimestamp") {
+                        md.insert("deletionTimestamp".to_string(), dts.clone());
+                    }
                 }
                 if meta.has_status
                     && let Some(root) = obj.as_object_mut()
@@ -1717,6 +1736,22 @@ async fn dispatch_request(
                 }
                 let ts = rfc3339_now();
                 populate_crd_status(&mut obj, &ts);
+            }
+            if has_deletion_timestamp(&obj) && !has_finalizers(&obj) {
+                let ts = rfc3339_now();
+                let finalized = finalize_object_deletion(
+                    &state,
+                    &route.group,
+                    route.plural,
+                    ns,
+                    name,
+                    &key,
+                    &mut obj,
+                    &ts,
+                );
+                if finalized {
+                    return json_value_response(StatusCode::OK, &obj, version, keep_alive);
+                }
             }
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
@@ -1858,6 +1893,22 @@ async fn dispatch_request(
                 let ts = rfc3339_now();
                 populate_crd_status(&mut obj, &ts);
             }
+            if !created && has_deletion_timestamp(&obj) && !has_finalizers(&obj) {
+                let ts = rfc3339_now();
+                let finalized = finalize_object_deletion(
+                    &state,
+                    &route.group,
+                    route.plural,
+                    ns,
+                    name,
+                    &key,
+                    &mut obj,
+                    &ts,
+                );
+                if finalized {
+                    return json_value_response(StatusCode::OK, &obj, version, keep_alive);
+                }
+            }
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
@@ -1870,44 +1921,155 @@ async fn dispatch_request(
             json_value_response(status_code, &obj, version, keep_alive)
         }
         ("DELETE", Some(name)) => {
+            let policy = match PropagationPolicy::parse(&query, &body_bytes) {
+                Ok(p) => p,
+                Err(msg) => {
+                    let err = k8s_status_error(400, "BadRequest", &msg);
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            };
+            if route.group == "v1" && route.plural == "namespaces" && is_protected_namespace(name) {
+                let err = k8s_status_error(
+                    403,
+                    "Forbidden",
+                    &format!("namespace \"{name}\" may not be deleted"),
+                );
+                return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+            }
             let ns = if meta.namespaced {
                 route.namespace
             } else {
                 None
             };
             let key = storage_key(&route.group, route.plural, ns, name);
-            match store.delete(key.as_bytes()) {
-                Ok(Some(_)) => {
-                    if route.group == ADMISSION_GROUP_VERSION {
-                        state.admission.remove_by_name(route.plural, name);
+            let Some(existing_entry) = store.get(key.as_bytes()) else {
+                let err = k8s_status_error(
+                    404,
+                    "NotFound",
+                    &format!("{} \"{name}\" not found", route.plural),
+                );
+                return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+            };
+            let mut obj = serde_json::from_slice::<Value>(&existing_entry.value)
+                .unwrap_or_else(|_| json!({}));
+            let ts = rfc3339_now();
+
+            // Namespace deletion lifecycle
+            if route.group == "v1" && route.plural == "namespaces" {
+                set_deletion_timestamp(&mut obj, &ts);
+                set_namespace_phase(&mut obj, "Terminating");
+                let remaining =
+                    purge_namespace_resources(store, &state.crds, &state.admission, name, &ts);
+                if has_finalizers(&obj) || remaining > 0 {
+                    let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+                    if let Ok(rec) = store.put(key.into_bytes(), encoded) {
+                        set_resource_version(&mut obj, rec.revision);
                     }
-                    if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
-                        state.crds.remove_by_crd_name(name);
-                    }
-                    let status = json!({
-                        "kind": "Status",
-                        "apiVersion": "v1",
-                        "metadata": {},
-                        "status": "Success",
-                        "details": { "name": name, "kind": route.plural }
-                    });
-                    json_value_response(StatusCode::OK, &status, version, keep_alive)
+                    return json_value_response(StatusCode::OK, &obj, version, keep_alive);
                 }
-                _ => {
-                    let err = k8s_status_error(
-                        404,
-                        "NotFound",
-                        &format!("{} \"{name}\" not found", route.plural),
-                    );
-                    json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive)
+                let _ = store.delete(key.as_bytes());
+                let status = json!({
+                    "kind": "Status",
+                    "apiVersion": "v1",
+                    "metadata": {},
+                    "status": "Success",
+                    "details": { "name": name, "kind": route.plural }
+                });
+                return json_value_response(StatusCode::OK, &status, version, keep_alive);
+            }
+
+            // Foreground deletion: cascade dependents first; if any dependent remains held by
+            // finalizers, retain the owner with the foregroundDeletion finalizer.
+            if policy == PropagationPolicy::Foreground
+                && let Some(uid) = extract_uid(&obj)
+            {
+                let has_remaining_deps =
+                    cascade_delete_dependents(store, &state.crds, &state.admission, &uid, &ts);
+                if has_remaining_deps {
+                    add_finalizer(&mut obj, FOREGROUND_DELETION_FINALIZER);
                 }
             }
+
+            if has_finalizers(&obj) {
+                set_deletion_timestamp(&mut obj, &ts);
+                let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+                if let Ok(rec) = store.put(key.into_bytes(), encoded) {
+                    set_resource_version(&mut obj, rec.revision);
+                }
+                return json_value_response(StatusCode::OK, &obj, version, keep_alive);
+            }
+
+            let owner_uids = extract_owner_uids(&obj);
+            let deleted_uid = extract_uid(&obj);
+            let _ = store.delete(key.as_bytes());
+            if route.group == ADMISSION_GROUP_VERSION {
+                state.admission.remove_by_name(route.plural, name);
+            }
+            if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
+                state.crds.remove_by_crd_name(name);
+            }
+            if policy != PropagationPolicy::Orphan
+                && let Some(uid) = deleted_uid
+            {
+                cascade_delete_dependents(store, &state.crds, &state.admission, &uid, &ts);
+            }
+            if let Some(ns_name) = ns {
+                try_finalize_terminating_namespace(store, ns_name);
+            }
+            try_finalize_foreground_owners(store, &state.crds, &state.admission, &owner_uids);
+            let status = json!({
+                "kind": "Status",
+                "apiVersion": "v1",
+                "metadata": {},
+                "status": "Success",
+                "details": { "name": name, "kind": route.plural }
+            });
+            json_value_response(StatusCode::OK, &status, version, keep_alive)
         }
         _ => {
             let err = k8s_status_error(405, "MethodNotAllowed", "method not allowed");
             json_value_response(StatusCode::METHOD_NOT_ALLOWED, &err, version, keep_alive)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_object_deletion(
+    state: &ShimState,
+    group: &str,
+    plural: &str,
+    ns: Option<&str>,
+    name: &str,
+    key: &str,
+    obj: &mut Value,
+    ts: &str,
+) -> bool {
+    let store = &state.store;
+    if group == "v1" && plural == "namespaces" {
+        let remaining = purge_namespace_resources(store, &state.crds, &state.admission, name, ts);
+        if remaining > 0 {
+            return false;
+        }
+        let _ = store.delete(key.as_bytes());
+        return true;
+    }
+    let owner_uids = extract_owner_uids(obj);
+    let deleted_uid = extract_uid(obj);
+    let _ = store.delete(key.as_bytes());
+    if group == ADMISSION_GROUP_VERSION {
+        state.admission.remove_by_name(plural, name);
+    }
+    if group == CRD_GROUP_VERSION && plural == CRD_PLURAL {
+        state.crds.remove_by_crd_name(name);
+    }
+    if let Some(uid) = deleted_uid {
+        cascade_delete_dependents(store, &state.crds, &state.admission, &uid, ts);
+    }
+    if let Some(ns_name) = ns {
+        try_finalize_terminating_namespace(store, ns_name);
+    }
+    try_finalize_foreground_owners(store, &state.crds, &state.admission, &owner_uids);
+    true
 }
 
 fn start_watch_stream(

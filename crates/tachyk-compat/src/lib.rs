@@ -1,6 +1,7 @@
 pub mod admission;
 mod crd;
 pub mod http_shim;
+mod lifecycle;
 mod openapi;
 mod patch;
 mod resources;
