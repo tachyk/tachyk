@@ -2,7 +2,10 @@ pub mod csi;
 pub mod oci_image;
 pub mod probes;
 pub mod runtime;
+pub mod streams;
 pub mod volumes;
+
+use crate::streams::PodLogRegistry;
 
 use crate::probes::{
     InitContainerSpec, PodProbeConfig, PodReadinessRegistry, ProbeRunner, run_init_containers,
@@ -75,6 +78,7 @@ pub struct NodeAgent {
     running: Mutex<HashMap<String, RunningPodEntry>>,
     status_client: Mutex<Option<Client>>,
     readiness: Arc<PodReadinessRegistry>,
+    logs: Arc<PodLogRegistry>,
 }
 
 impl NodeAgent {
@@ -95,6 +99,7 @@ impl NodeAgent {
             running: Mutex::new(HashMap::new()),
             status_client: Mutex::new(None),
             readiness: PodReadinessRegistry::new(),
+            logs: PodLogRegistry::new(),
         }))
     }
 
@@ -116,6 +121,10 @@ impl NodeAgent {
 
     pub fn readiness_registry(&self) -> Arc<PodReadinessRegistry> {
         Arc::clone(&self.readiness)
+    }
+
+    pub fn log_registry(&self) -> Arc<PodLogRegistry> {
+        Arc::clone(&self.logs)
     }
 
     fn build_node_object(&self) -> Node {
