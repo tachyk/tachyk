@@ -5,6 +5,7 @@ mod lifecycle;
 mod openapi;
 mod patch;
 mod resources;
+mod streaming;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;

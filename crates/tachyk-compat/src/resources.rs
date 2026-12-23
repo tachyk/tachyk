@@ -348,6 +348,52 @@ pub(crate) fn api_resource_entries(meta: &ResourceMeta) -> Vec<Value> {
             "verbs": ["get", "patch", "update"]
         }));
     }
+    if meta.api_version == "v1" && meta.plural == "pods" {
+        entries.push(json!({
+            "name": "pods/log",
+            "singularName": "",
+            "namespaced": true,
+            "kind": "Pod",
+            "verbs": ["get"]
+        }));
+        entries.push(json!({
+            "name": "pods/exec",
+            "singularName": "",
+            "namespaced": true,
+            "kind": "PodExecOptions",
+            "verbs": ["create", "get"]
+        }));
+        entries.push(json!({
+            "name": "pods/attach",
+            "singularName": "",
+            "namespaced": true,
+            "kind": "PodAttachOptions",
+            "verbs": ["create", "get"]
+        }));
+        entries.push(json!({
+            "name": "pods/portforward",
+            "singularName": "",
+            "namespaced": true,
+            "kind": "PodPortForwardOptions",
+            "verbs": ["create", "get"]
+        }));
+        entries.push(json!({
+            "name": "pods/proxy",
+            "singularName": "",
+            "namespaced": true,
+            "kind": "PodProxyOptions",
+            "verbs": ["create", "delete", "get", "patch", "update"]
+        }));
+    }
+    if meta.api_version == "v1" && meta.plural == "services" {
+        entries.push(json!({
+            "name": "services/proxy",
+            "singularName": "",
+            "namespaced": true,
+            "kind": "ServiceProxyOptions",
+            "verbs": ["create", "delete", "get", "patch", "update"]
+        }));
+    }
     entries
 }
 

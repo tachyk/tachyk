@@ -16,6 +16,7 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
+tachyk-agent = { path = "../tachyk-agent" }
 tachyk-net = { path = "../tachyk-net" }
 tachyk-scheduler = { path = "../tachyk-scheduler" }
 tachyk-security = { path = "../tachyk-security" }
