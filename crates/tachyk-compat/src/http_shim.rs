@@ -1,3 +1,6 @@
+use crate::resources::{
+    ResourceMeta, builtin_api_groups, builtin_resource_list, lookup_builtin_resource,
+};
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Response, StatusCode, Version};
 use http_body_util::BodyExt;
@@ -71,62 +74,6 @@ impl Default for HttpShimConfig {
             tls_config: None,
             auth: None,
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ResourceMeta {
-    api_version: &'static str,
-    kind: &'static str,
-    list_kind: &'static str,
-    namespaced: bool,
-}
-
-fn lookup_resource(group: &str, plural: &str) -> Option<ResourceMeta> {
-    match (group, plural) {
-        ("v1", "namespaces") => Some(ResourceMeta {
-            api_version: "v1",
-            kind: "Namespace",
-            list_kind: "NamespaceList",
-            namespaced: false,
-        }),
-        ("v1", "nodes") => Some(ResourceMeta {
-            api_version: "v1",
-            kind: "Node",
-            list_kind: "NodeList",
-            namespaced: false,
-        }),
-        ("v1", "pods") => Some(ResourceMeta {
-            api_version: "v1",
-            kind: "Pod",
-            list_kind: "PodList",
-            namespaced: true,
-        }),
-        ("v1", "services") => Some(ResourceMeta {
-            api_version: "v1",
-            kind: "Service",
-            list_kind: "ServiceList",
-            namespaced: true,
-        }),
-        ("v1", "configmaps") => Some(ResourceMeta {
-            api_version: "v1",
-            kind: "ConfigMap",
-            list_kind: "ConfigMapList",
-            namespaced: true,
-        }),
-        ("v1", "secrets") => Some(ResourceMeta {
-            api_version: "v1",
-            kind: "Secret",
-            list_kind: "SecretList",
-            namespaced: true,
-        }),
-        ("apps/v1", "deployments") => Some(ResourceMeta {
-            api_version: "apps/v1",
-            kind: "Deployment",
-            list_kind: "DeploymentList",
-            namespaced: true,
-        }),
-        _ => None,
     }
 }
 
@@ -252,7 +199,7 @@ fn storage_prefix(group: &str, plural: &str, ns: Option<&str>) -> String {
     }
 }
 
-/// Parses a store key `k8s/<group>/<plural>/<ns_or_cluster>/<name>` back into metadata + name.
+/// Parses a store key `k8s/<group_version>/<plural>/<ns_or_cluster>/<name>` back into metadata + name.
 fn parse_storage_key(key: &str) -> Option<(ResourceMeta, &str, &str)> {
     let rest = key.strip_prefix(K8S_PREFIX)?;
     if let Some(tail) = rest.strip_prefix("v1/") {
@@ -260,25 +207,26 @@ fn parse_storage_key(key: &str) -> Option<(ResourceMeta, &str, &str)> {
         let plural = parts.next()?;
         let ns = parts.next()?;
         let name = parts.next()?;
-        let meta = lookup_resource("v1", plural)?;
+        let meta = lookup_builtin_resource("v1", plural)?;
         return Some((meta, ns, name));
     }
-    if let Some(tail) = rest.strip_prefix("apps/v1/") {
-        let mut parts = tail.splitn(3, '/');
-        let plural = parts.next()?;
-        let ns = parts.next()?;
-        let name = parts.next()?;
-        let meta = lookup_resource("apps/v1", plural)?;
-        return Some((meta, ns, name));
-    }
-    None
+    let mut parts = rest.splitn(5, '/');
+    let group = parts.next()?;
+    let version = parts.next()?;
+    let plural = parts.next()?;
+    let ns = parts.next()?;
+    let name = parts.next()?;
+    let gv = format!("{group}/{version}");
+    let meta = lookup_builtin_resource(&gv, plural)?;
+    Some((meta, ns, name))
 }
 
 struct ParsedRoute<'a> {
-    group: &'a str,
+    group: String,
     plural: &'a str,
     namespace: Option<&'a str>,
     name: Option<&'a str>,
+    subresource: Option<&'a str>,
 }
 
 fn parse_resource_route(path: &str) -> Option<ParsedRoute<'_>> {
@@ -287,39 +235,58 @@ fn parse_resource_route(path: &str) -> Option<ParsedRoute<'_>> {
         return None;
     }
     if segs[0] == "api" && segs[1] == "v1" {
-        return parse_group_tail("v1", &segs[2..]);
+        return parse_group_tail("v1".to_string(), &segs[2..]);
     }
-    if segs[0] == "apis" && segs.len() >= 4 && segs[1] == "apps" && segs[2] == "v1" {
-        return parse_group_tail("apps/v1", &segs[3..]);
+    if segs[0] == "apis" && segs.len() >= 4 {
+        let gv = format!("{}/{}", segs[1], segs[2]);
+        return parse_group_tail(gv, &segs[3..]);
     }
     None
 }
 
-fn parse_group_tail<'a>(group: &'a str, tail: &[&'a str]) -> Option<ParsedRoute<'a>> {
+fn parse_group_tail<'a>(group: String, tail: &[&'a str]) -> Option<ParsedRoute<'a>> {
     match tail {
         ["namespaces", ns, plural] => Some(ParsedRoute {
             group,
             plural,
             namespace: Some(ns),
             name: None,
+            subresource: None,
         }),
         ["namespaces", ns, plural, name] => Some(ParsedRoute {
             group,
             plural,
             namespace: Some(ns),
             name: Some(name),
+            subresource: None,
+        }),
+        ["namespaces", ns, plural, name, sub] => Some(ParsedRoute {
+            group,
+            plural,
+            namespace: Some(ns),
+            name: Some(name),
+            subresource: Some(sub),
         }),
         [plural] => Some(ParsedRoute {
             group,
             plural,
             namespace: None,
             name: None,
+            subresource: None,
         }),
         [plural, name] => Some(ParsedRoute {
             group,
             plural,
             namespace: None,
             name: Some(name),
+            subresource: None,
+        }),
+        [plural, name, sub] => Some(ParsedRoute {
+            group,
+            plural,
+            namespace: None,
+            name: Some(name),
+            subresource: Some(sub),
         }),
         _ => None,
     }
@@ -520,7 +487,18 @@ impl ShimMetrics {
             "services" => "services",
             "configmaps" => "configmaps",
             "secrets" => "secrets",
+            "endpoints" => "endpoints",
+            "events" => "events",
+            "serviceaccounts" => "serviceaccounts",
+            "persistentvolumes" => "persistentvolumes",
+            "persistentvolumeclaims" => "persistentvolumeclaims",
             "deployments" => "deployments",
+            "replicasets" => "replicasets",
+            "statefulsets" => "statefulsets",
+            "daemonsets" => "daemonsets",
+            "jobs" => "jobs",
+            "cronjobs" => "cronjobs",
+            "customresourcedefinitions" => "customresourcedefinitions",
             _ => "other",
         }
     }
@@ -915,7 +893,8 @@ fn classify_resource_label(path: &str) -> &'static str {
     match path {
         "/metrics" => "metrics",
         "/healthz" | "/livez" | "/readyz" => "health",
-        "/version" | "/api" | "/api/v1" | "/apis" | "/apis/apps/v1" | "/openapi/v2" => "discovery",
+        "/version" | "/api" | "/api/v1" | "/apis" | "/apis/apps/v1" | "/apis/batch/v1"
+        | "/openapi/v2" => "discovery",
         _ => parse_resource_route(path)
             .map(|r| ShimMetrics::resource_label(r.plural))
             .unwrap_or("other"),
@@ -975,42 +954,27 @@ async fn dispatch_request(
                 return json_value_response(StatusCode::OK, &v, version, keep_alive);
             }
             "/api/v1" => {
-                let v = json!({
-                    "kind": "APIResourceList",
-                    "groupVersion": "v1",
-                    "resources": [
-                        { "name": "namespaces", "namespaced": false, "kind": "Namespace", "verbs": ["get","list","watch","create","update","patch","delete"] },
-                        { "name": "nodes", "namespaced": false, "kind": "Node", "verbs": ["get","list","watch","create","update","patch","delete"] },
-                        { "name": "pods", "namespaced": true, "kind": "Pod", "verbs": ["get","list","watch","create","update","patch","delete"] },
-                        { "name": "services", "namespaced": true, "kind": "Service", "verbs": ["get","list","watch","create","update","patch","delete"] },
-                        { "name": "configmaps", "namespaced": true, "kind": "ConfigMap", "verbs": ["get","list","watch","create","update","patch","delete"] },
-                        { "name": "secrets", "namespaced": true, "kind": "Secret", "verbs": ["get","list","watch","create","update","patch","delete"] }
-                    ]
-                });
-                return json_value_response(StatusCode::OK, &v, version, keep_alive);
+                if let Some(v) = builtin_resource_list("v1") {
+                    return json_value_response(StatusCode::OK, &v, version, keep_alive);
+                }
             }
             "/apis" => {
                 let v = json!({
                     "kind": "APIGroupList",
                     "apiVersion": "v1",
-                    "groups": [{
-                        "name": "apps",
-                        "versions": [{ "groupVersion": "apps/v1", "version": "v1" }],
-                        "preferredVersion": { "groupVersion": "apps/v1", "version": "v1" }
-                    }]
+                    "groups": builtin_api_groups()
                 });
                 return json_value_response(StatusCode::OK, &v, version, keep_alive);
             }
             "/apis/apps/v1" => {
-                let v = json!({
-                    "kind": "APIResourceList",
-                    "apiVersion": "v1",
-                    "groupVersion": "apps/v1",
-                    "resources": [
-                        { "name": "deployments", "namespaced": true, "kind": "Deployment", "verbs": ["get","list","watch","create","update","patch","delete"] }
-                    ]
-                });
-                return json_value_response(StatusCode::OK, &v, version, keep_alive);
+                if let Some(v) = builtin_resource_list("apps/v1") {
+                    return json_value_response(StatusCode::OK, &v, version, keep_alive);
+                }
+            }
+            "/apis/batch/v1" => {
+                if let Some(v) = builtin_resource_list("batch/v1") {
+                    return json_value_response(StatusCode::OK, &v, version, keep_alive);
+                }
             }
             "/openapi/v2" => {
                 let v = json!({ "swagger": "2.0", "info": { "title": "tachyk", "version": "0.2.1" }, "paths": {} });
@@ -1024,7 +988,7 @@ async fn dispatch_request(
         let err = k8s_status_error(404, "NotFound", &format!("path not found: {path}"));
         return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
     };
-    let Some(meta) = lookup_resource(route.group, route.plural) else {
+    let Some(meta) = lookup_builtin_resource(&route.group, route.plural) else {
         let err = k8s_status_error(
             404,
             "NotFound",
@@ -1081,7 +1045,7 @@ async fn dispatch_request(
     // Streaming Watch (GET ...?watch=true) with zero-copy broadcast fan-out,
     // resourceVersion resume, and optional K8s BOOKMARK frames.
     if is_watch {
-        let prefix = storage_prefix(route.group, route.plural, route.namespace);
+        let prefix = storage_prefix(&route.group, route.plural, route.namespace);
         let selector = query.get("labelSelector").cloned().unwrap_or_default();
         let requested_rv = query
             .get("resourceVersion")
@@ -1122,9 +1086,115 @@ async fn dispatch_request(
     };
 
     let store = &state.store;
+    if let Some(sub) = route.subresource {
+        if sub != "status" || !meta.has_status {
+            let err = k8s_status_error(
+                404,
+                "NotFound",
+                &format!("subresource {sub} not found for {}", route.plural),
+            );
+            return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+        }
+        let Some(name) = route.name else {
+            let err = k8s_status_error(400, "BadRequest", "resource name is required for /status");
+            return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+        };
+        let ns = if meta.namespaced {
+            route.namespace
+        } else {
+            None
+        };
+        let key = storage_key(&route.group, route.plural, ns, name);
+        return match method.as_str() {
+            "GET" => match store.get(key.as_bytes()) {
+                Some(e) => {
+                    let raw = trim_ascii_bytes(&e.value);
+                    if is_json_object(raw) {
+                        json_bytes_response(
+                            StatusCode::OK,
+                            Bytes::copy_from_slice(raw),
+                            version,
+                            keep_alive,
+                        )
+                    } else {
+                        json_bytes_response(
+                            StatusCode::OK,
+                            Bytes::from_static(b"null"),
+                            version,
+                            keep_alive,
+                        )
+                    }
+                }
+                None => {
+                    let err = k8s_status_error(
+                        404,
+                        "NotFound",
+                        &format!("{} \"{name}\" not found", route.plural),
+                    );
+                    json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive)
+                }
+            },
+            "PUT" | "PATCH" => {
+                let incoming: Value = match serde_json::from_slice(&body_bytes) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                        return json_value_response(
+                            StatusCode::BAD_REQUEST,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                };
+                let Some(existing) = store.get(key.as_bytes()) else {
+                    let err = k8s_status_error(
+                        404,
+                        "NotFound",
+                        &format!("{} \"{name}\" not found", route.plural),
+                    );
+                    return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+                };
+                let mut obj: Value =
+                    serde_json::from_slice(&existing.value).unwrap_or_else(|_| json!({}));
+                if let Some(root) = obj.as_object_mut() {
+                    if method == Method::PUT {
+                        match incoming.get("status") {
+                            Some(s) if !s.is_null() => {
+                                root.insert("status".to_string(), s.clone());
+                            }
+                            _ => {
+                                root.remove("status");
+                            }
+                        }
+                    } else if let Some(status_patch) = incoming.get("status") {
+                        if status_patch.is_null() {
+                            root.remove("status");
+                        } else {
+                            let target = root
+                                .entry("status".to_string())
+                                .or_insert_with(|| Value::Object(Map::new()));
+                            merge_json(target, status_patch);
+                        }
+                    }
+                }
+                set_resource_version(&mut obj, store.status().revision + 1);
+                let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+                if let Ok(rec) = store.put(key.into_bytes(), encoded) {
+                    set_resource_version(&mut obj, rec.revision);
+                }
+                json_value_response(StatusCode::OK, &obj, version, keep_alive)
+            }
+            _ => {
+                let err = k8s_status_error(405, "MethodNotAllowed", "method not allowed");
+                json_value_response(StatusCode::METHOD_NOT_ALLOWED, &err, version, keep_alive)
+            }
+        };
+    }
+
     match (method.as_str(), route.name) {
         ("GET", None) => {
-            let prefix = storage_prefix(route.group, route.plural, route.namespace);
+            let prefix = storage_prefix(&route.group, route.plural, route.namespace);
             let selector = query.get("labelSelector").map(String::as_str).unwrap_or("");
             let entries = store.list_prefix(prefix.as_bytes());
             let rev = store.status().revision;
@@ -1172,7 +1242,7 @@ async fn dispatch_request(
             } else {
                 None
             };
-            let key = storage_key(route.group, route.plural, ns, name);
+            let key = storage_key(&route.group, route.plural, ns, name);
             match store.get(key.as_bytes()) {
                 Some(e) => {
                     let raw = trim_ascii_bytes(&e.value);
@@ -1225,7 +1295,7 @@ async fn dispatch_request(
             } else {
                 None
             };
-            let key = storage_key(route.group, route.plural, ns, &name);
+            let key = storage_key(&route.group, route.plural, ns, &name);
             if store.get(key.as_bytes()).is_some() {
                 let err = k8s_status_error(
                     409,
@@ -1254,7 +1324,7 @@ async fn dispatch_request(
             } else {
                 None
             };
-            let key = storage_key(route.group, route.plural, ns, name);
+            let key = storage_key(&route.group, route.plural, ns, name);
             enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
@@ -1275,7 +1345,7 @@ async fn dispatch_request(
             } else {
                 None
             };
-            let key = storage_key(route.group, route.plural, ns, name);
+            let key = storage_key(&route.group, route.plural, ns, name);
             let Some(existing) = store.get(key.as_bytes()) else {
                 let err = k8s_status_error(
                     404,
@@ -1299,7 +1369,7 @@ async fn dispatch_request(
             } else {
                 None
             };
-            let key = storage_key(route.group, route.plural, ns, name);
+            let key = storage_key(&route.group, route.plural, ns, name);
             match store.delete(key.as_bytes()) {
                 Ok(Some(_)) => {
                     let status = json!({
