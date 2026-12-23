@@ -75,4 +75,5 @@
 ## 5. Verification & Conformance
 
 - Frame codec, CRUD, MVCC `get_at_revision`, watch, abrupt disconnect, oversized frame rejection, and `SIGKILL` durability tests in `tachyk-api`.
-- 58/58 live HTTP/1.1 + HTTP/2 Kubernetes 1.38 API conformance checks in `scripts/k8s-conformance-live.sh` and `crates/tachyk-compat/tests/conformance_suite.rs`. See [docs/conformance.md](conformance.md) for the full test matrix and CNCF `hydrophone` instructions.
+- Built-in Apps & Batch controller reconciliation loops (`Deployment`, `ReplicaSet`, `ReplicationController`, `StatefulSet`, `DaemonSet`, `Job`, `CronJob`), `ControllerRevision` snapshots, and `autoscaling/v1` `/scale` subresources (`GET`, `PUT`, `PATCH`) in `tachyk-compat/src/controllers.rs`.
+- 18/18 Rust API conformance tests (`crates/tachyk-compat/tests/conformance_suite.rs`) and 58/58 live HTTP/1.1 + HTTP/2 Kubernetes 1.38 checks (`scripts/k8s-conformance-live.sh`). See [docs/conformance.md](conformance.md) for the full test matrix and CNCF `hydrophone` instructions.

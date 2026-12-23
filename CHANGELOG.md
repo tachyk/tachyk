@@ -11,6 +11,9 @@ All notable changes are documented here. Format follows
 - Pod streaming subresources (`/log`, `/exec`, `/attach`, `/portforward`) with RFC 6455 HTTP/1.1 WebSocket upgrade and Kubernetes 1.38 `v5.channel.k8s.io` / `v4.channel.k8s.io` channel multiplexing, plus Service and Pod `/proxy` forwarding in `tachyk-compat`.
 - `discovery.k8s.io/v1` `EndpointSlice` API discovery and OpenAPI v2 schema, deterministic `Service` `ClusterIP` / `NodePort` allocation, automatic `Endpoints` and `EndpointSlice` reconciliation, and live `*.svc.cluster.local` DNS / proxy synchronization in `tachyk-compat` and `tachyk-net`.
 - Five additional live Kubernetes 1.38 conformance tests (`conformance_09` through `conformance_13`) covering Wave 1 lifecycle, streaming, and service networking features.
+- `autoscaling/v1` `/scale` subresource (`GET`, `PUT`, `PATCH`), `v1/replicationcontrollers` (`rc`), `apps/v1/controllerrevisions`, and full Apps/Batch controller reconciliation loops (`Deployment` RollingUpdate/rollback, `ReplicaSet`, `ReplicationController`, `StatefulSet` ordinals/PVCs, `DaemonSet`, `Job`, and `CronJob`) in `tachyk-compat`.
+- Standalone `downwardAPI` volumes, combined `projected` volumes (`configMap`, `secret`, `downwardAPI`, `serviceAccountToken`) with atomic `..data` symlink layout, and Kubernetes `$(VAR_NAME)` / `$(LITERAL)` env and command/args expansion in `tachyk-agent`.
+- Five additional live Kubernetes 1.38 conformance tests (`conformance_14` through `conformance_18`) covering Wave 2 controllers, `/scale`, projected/downwardAPI volumes, and env expansion.
 
 ## [0.3.0] - 2026-12-23
 

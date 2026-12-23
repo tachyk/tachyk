@@ -2229,3 +2229,1130 @@ async fn conformance_13_service_clusterip_endpointslice_and_cluster_dns() {
     let _ = stop.send(());
     let _ = handle.await;
 }
+
+// ---------------------------------------------------------------------------
+// 14. Deployment RollingUpdate, Revision Rollback, /scale, and Cascade Delete
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn conformance_14_deployment_rolling_update_rollback_scale_and_cascade_delete() {
+    let (_tmp, addr, _tx, _handle) = spawn_shim(HttpShimConfig::default()).await;
+
+    // 1. Discovery and OpenAPI v2 advertise /scale, ReplicationController, and ControllerRevision.
+    let (st, v1_res) = http_req(addr, "GET", "/api/v1", None, None, None).await;
+    assert_eq!(st, 200);
+    let v1_json: Value = serde_json::from_str(&v1_res).unwrap();
+    let v1_names: Vec<&str> = v1_json["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["name"].as_str())
+        .collect();
+    assert!(v1_names.contains(&"replicationcontrollers"));
+    assert!(v1_names.contains(&"replicationcontrollers/scale"));
+
+    let (st, apps_res) = http_req(addr, "GET", "/apis/apps/v1", None, None, None).await;
+    assert_eq!(st, 200);
+    let apps_json: Value = serde_json::from_str(&apps_res).unwrap();
+    let apps_names: Vec<&str> = apps_json["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["name"].as_str())
+        .collect();
+    assert!(apps_names.contains(&"deployments/scale"));
+    assert!(apps_names.contains(&"replicasets/scale"));
+    assert!(apps_names.contains(&"statefulsets/scale"));
+    assert!(apps_names.contains(&"controllerrevisions"));
+
+    // 2. Create Deployment (replicas=2, image=nginx:1.25).
+    let dep_v1 = json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": { "name": "web-roll", "namespace": "default" },
+        "spec": {
+            "replicas": 2,
+            "selector": { "matchLabels": { "app": "web-roll" } },
+            "strategy": {
+                "type": "RollingUpdate",
+                "rollingUpdate": { "maxSurge": "25%", "maxUnavailable": "25%" }
+            },
+            "template": {
+                "metadata": { "labels": { "app": "web-roll" } },
+                "spec": {
+                    "containers": [{ "name": "web", "image": "nginx:1.25" }]
+                }
+            }
+        }
+    })
+    .to_string();
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/apps/v1/namespaces/default/deployments",
+        Some("application/json"),
+        None,
+        Some(&dep_v1),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let (st, dep_get) = http_req(
+        addr,
+        "GET",
+        "/apis/apps/v1/namespaces/default/deployments/web-roll",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let dep_val: Value = serde_json::from_str(&dep_get).unwrap();
+    assert_eq!(dep_val["status"]["replicas"], 2);
+    assert_eq!(dep_val["status"]["readyReplicas"], 2);
+    assert_eq!(dep_val["status"]["availableReplicas"], 2);
+    assert_eq!(
+        dep_val["metadata"]["annotations"]["deployment.kubernetes.io/revision"],
+        "1"
+    );
+
+    // Verify 1 owned ReplicaSet and 2 owned Pods materialized.
+    let (st, rs_list) = http_req(
+        addr,
+        "GET",
+        "/apis/apps/v1/namespaces/default/replicasets?labelSelector=app%3Dweb-roll",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let rs_items = serde_json::from_str::<Value>(&rs_list).unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(rs_items.len(), 1);
+    let rs1_name = rs_items[0]["metadata"]["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        rs_items[0]["metadata"]["annotations"]["deployment.kubernetes.io/revision"],
+        "1"
+    );
+
+    let (st, pod_list) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/pods?labelSelector=app%3Dweb-roll",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let pods_v1 = serde_json::from_str::<Value>(&pod_list).unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(pods_v1.len(), 2);
+    assert_eq!(pods_v1[0]["spec"]["containers"][0]["image"], "nginx:1.25");
+
+    // 3. Rolling update to nginx:1.26 -> creates revision 2 RS and scales down revision 1 RS.
+    let patch_v2 = json!({
+        "spec": {
+            "template": {
+                "metadata": { "labels": { "app": "web-roll" } },
+                "spec": {
+                    "containers": [{ "name": "web", "image": "nginx:1.26" }]
+                }
+            }
+        }
+    })
+    .to_string();
+    let (st, _) = http_req(
+        addr,
+        "PATCH",
+        "/apis/apps/v1/namespaces/default/deployments/web-roll",
+        Some("application/merge-patch+json"),
+        None,
+        Some(&patch_v2),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let (st, rs_list2) = http_req(
+        addr,
+        "GET",
+        "/apis/apps/v1/namespaces/default/replicasets?labelSelector=app%3Dweb-roll",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let rs_items2 = serde_json::from_str::<Value>(&rs_list2).unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(rs_items2.len(), 2, "old RS must be retained at 0 replicas");
+    let old_rs = rs_items2
+        .iter()
+        .find(|r| r["metadata"]["name"] == rs1_name)
+        .unwrap();
+    let new_rs = rs_items2
+        .iter()
+        .find(|r| r["metadata"]["name"] != rs1_name)
+        .unwrap();
+    assert_eq!(old_rs["spec"]["replicas"], 0);
+    assert_eq!(new_rs["spec"]["replicas"], 2);
+    assert_eq!(
+        new_rs["metadata"]["annotations"]["deployment.kubernetes.io/revision"],
+        "2"
+    );
+
+    // 4. Revision rollback back to nginx:1.25 reuses original RS and bumps revision to 3.
+    let rollback_v1 = json!({
+        "spec": {
+            "template": {
+                "metadata": { "labels": { "app": "web-roll" } },
+                "spec": {
+                    "containers": [{ "name": "web", "image": "nginx:1.25" }]
+                }
+            }
+        }
+    })
+    .to_string();
+    let (st, _) = http_req(
+        addr,
+        "PATCH",
+        "/apis/apps/v1/namespaces/default/deployments/web-roll",
+        Some("application/merge-patch+json"),
+        None,
+        Some(&rollback_v1),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, dep_rb) = http_req(
+        addr,
+        "GET",
+        "/apis/apps/v1/namespaces/default/deployments/web-roll",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&dep_rb).unwrap()["metadata"]["annotations"]["deployment.kubernetes.io/revision"],
+        "3"
+    );
+
+    // 5. /scale GET, PUT, PATCH, and validation error.
+    let (st, sc_get) = http_req(
+        addr,
+        "GET",
+        "/apis/apps/v1/namespaces/default/deployments/web-roll/scale",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let sc_val: Value = serde_json::from_str(&sc_get).unwrap();
+    assert_eq!(sc_val["apiVersion"], "autoscaling/v1");
+    assert_eq!(sc_val["kind"], "Scale");
+    assert_eq!(sc_val["spec"]["replicas"], 2);
+    assert_eq!(sc_val["status"]["replicas"], 2);
+    assert_eq!(sc_val["status"]["selector"], "app=web-roll");
+
+    let (st, sc_put) = http_req(
+        addr,
+        "PUT",
+        "/apis/apps/v1/namespaces/default/deployments/web-roll/scale",
+        Some("application/json"),
+        None,
+        Some(r#"{"apiVersion":"autoscaling/v1","kind":"Scale","spec":{"replicas":3}}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&sc_put).unwrap()["status"]["replicas"],
+        3
+    );
+
+    let (st, sc_patch) = http_req(
+        addr,
+        "PATCH",
+        "/apis/apps/v1/namespaces/default/deployments/web-roll/scale",
+        Some("application/merge-patch+json"),
+        None,
+        Some(r#"{"spec":{"replicas":1}}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&sc_patch).unwrap()["status"]["replicas"],
+        1
+    );
+
+    let (st, _) = http_req(
+        addr,
+        "PUT",
+        "/apis/apps/v1/namespaces/default/deployments/web-roll/scale",
+        Some("application/json"),
+        None,
+        Some(r#"{"spec":{"replicas":-2}}"#),
+    )
+    .await;
+    assert_eq!(st, 422);
+
+    // 6. Cascade delete removes owned ReplicaSets and Pods.
+    let (st, _) = http_req(
+        addr,
+        "DELETE",
+        "/apis/apps/v1/namespaces/default/deployments/web-roll",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, rs_after) = http_req(
+        addr,
+        "GET",
+        "/apis/apps/v1/namespaces/default/replicasets?labelSelector=app%3Dweb-roll",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&rs_after).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let (st, pods_after) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/pods?labelSelector=app%3Dweb-roll",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&pods_after).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 15. StatefulSet Ordered Ordinals, ControllerRevision, PVCs, Reverse Scale-Down
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn conformance_15_statefulset_ordinals_controllerrevision_pvc_and_reverse_scaledown() {
+    let (_tmp, addr, _tx, _handle) = spawn_shim(HttpShimConfig::default()).await;
+
+    let sts = json!({
+        "apiVersion": "apps/v1",
+        "kind": "StatefulSet",
+        "metadata": { "name": "pg", "namespace": "default" },
+        "spec": {
+            "serviceName": "pg-headless",
+            "replicas": 2,
+            "selector": { "matchLabels": { "app": "pg" } },
+            "template": {
+                "metadata": { "labels": { "app": "pg" } },
+                "spec": {
+                    "containers": [{ "name": "pg", "image": "postgres:17" }]
+                }
+            },
+            "volumeClaimTemplates": [{
+                "metadata": { "name": "data" },
+                "spec": {
+                    "accessModes": ["ReadWriteOnce"],
+                    "resources": { "requests": { "storage": "10Gi" } }
+                }
+            }]
+        }
+    })
+    .to_string();
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/apps/v1/namespaces/default/statefulsets",
+        Some("application/json"),
+        None,
+        Some(&sts),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    // Verify pg-0 and pg-1 Pods with statefulset.kubernetes.io/pod-name label.
+    for ord in 0..2 {
+        let pname = format!("pg-{ord}");
+        let (st, pbody) = http_req(
+            addr,
+            "GET",
+            &format!("/api/v1/namespaces/default/pods/{pname}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "missing ordinal pod {pname}");
+        let pval: Value = serde_json::from_str(&pbody).unwrap();
+        assert_eq!(
+            pval["metadata"]["labels"]["statefulset.kubernetes.io/pod-name"],
+            pname
+        );
+        assert_eq!(pval["spec"]["hostname"], pname);
+        assert_eq!(pval["spec"]["subdomain"], "pg-headless");
+
+        // Verify volumeClaimTemplate materialized PVC data-pg-{ord}.
+        let pvc_name = format!("data-pg-{ord}");
+        let (st, pvc_body) = http_req(
+            addr,
+            "GET",
+            &format!("/api/v1/namespaces/default/persistentvolumeclaims/{pvc_name}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "missing PVC {pvc_name}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&pvc_body).unwrap()["status"]["phase"],
+            "Bound"
+        );
+    }
+
+    // Verify ControllerRevision snapshot exists.
+    let (st, rev_list) = http_req(
+        addr,
+        "GET",
+        "/apis/apps/v1/namespaces/default/controllerrevisions",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let revs = serde_json::from_str::<Value>(&rev_list).unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(revs.len(), 1);
+    assert_eq!(revs[0]["revision"], 1);
+
+    // Scale up to 3 via /scale, then scale down to 1 (reverse ordinal order deletes pg-2 and pg-1).
+    let (st, sc3) = http_req(
+        addr,
+        "PUT",
+        "/apis/apps/v1/namespaces/default/statefulsets/pg/scale",
+        Some("application/json"),
+        None,
+        Some(r#"{"spec":{"replicas":3}}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&sc3).unwrap()["status"]["replicas"],
+        3
+    );
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/pods/pg-2",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let (st, sc1) = http_req(
+        addr,
+        "PATCH",
+        "/apis/apps/v1/namespaces/default/statefulsets/pg/scale",
+        Some("application/merge-patch+json"),
+        None,
+        Some(r#"{"spec":{"replicas":1}}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&sc1).unwrap()["status"]["replicas"],
+        1
+    );
+
+    let (st0, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/pods/pg-0",
+        None,
+        None,
+        None,
+    )
+    .await;
+    let (st1, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/pods/pg-1",
+        None,
+        None,
+        None,
+    )
+    .await;
+    let (st2, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/pods/pg-2",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st0, 200);
+    assert_eq!(st1, 404);
+    assert_eq!(st2, 404);
+}
+
+// ---------------------------------------------------------------------------
+// 16. DaemonSet Per-Node Scheduling & ReplicationController /scale
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn conformance_16_daemonset_per_node_scheduling_and_replicationcontroller_scale() {
+    let (_tmp, addr, _tx, _handle) = spawn_shim(HttpShimConfig::default()).await;
+
+    // Register 3 nodes: 2 workers + 1 edge.
+    for (name, role) in [
+        ("node-a", "worker"),
+        ("node-b", "worker"),
+        ("node-c", "edge"),
+    ] {
+        let node = json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": { "name": name, "labels": { "role": role } }
+        })
+        .to_string();
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/nodes",
+            Some("application/json"),
+            None,
+            Some(&node),
+        )
+        .await;
+        assert_eq!(st, 201);
+    }
+
+    // Create DaemonSet targeting role=worker.
+    let ds = json!({
+        "apiVersion": "apps/v1",
+        "kind": "DaemonSet",
+        "metadata": { "name": "log-agent", "namespace": "default" },
+        "spec": {
+            "selector": { "matchLabels": { "app": "log-agent" } },
+            "template": {
+                "metadata": { "labels": { "app": "log-agent" } },
+                "spec": {
+                    "nodeSelector": { "role": "worker" },
+                    "containers": [{ "name": "agent", "image": "fluent-bit:3" }]
+                }
+            }
+        }
+    })
+    .to_string();
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/apps/v1/namespaces/default/daemonsets",
+        Some("application/json"),
+        None,
+        Some(&ds),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let (st, ds_get) = http_req(
+        addr,
+        "GET",
+        "/apis/apps/v1/namespaces/default/daemonsets/log-agent",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let ds_val: Value = serde_json::from_str(&ds_get).unwrap();
+    assert_eq!(ds_val["status"]["desiredNumberScheduled"], 2);
+    assert_eq!(ds_val["status"]["currentNumberScheduled"], 2);
+    assert_eq!(ds_val["status"]["numberReady"], 2);
+
+    // Delete node-b -> DaemonSet automatically reconciles down to 1 Pod on node-a.
+    let (st, _) = http_req(addr, "DELETE", "/api/v1/nodes/node-b", None, None, None).await;
+    assert_eq!(st, 200);
+    let (st, ds_after) = http_req(
+        addr,
+        "GET",
+        "/apis/apps/v1/namespaces/default/daemonsets/log-agent",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&ds_after).unwrap()["status"]["desiredNumberScheduled"],
+        1
+    );
+
+    // ReplicationController CRUD + /scale.
+    let rc = json!({
+        "apiVersion": "v1",
+        "kind": "ReplicationController",
+        "metadata": { "name": "legacy-rc", "namespace": "default" },
+        "spec": {
+            "replicas": 2,
+            "selector": { "app": "legacy" },
+            "template": {
+                "metadata": { "labels": { "app": "legacy" } },
+                "spec": { "containers": [{ "name": "c", "image": "busybox:1.36" }] }
+            }
+        }
+    })
+    .to_string();
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/replicationcontrollers",
+        Some("application/json"),
+        None,
+        Some(&rc),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let (st, rc_scale) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/replicationcontrollers/legacy-rc/scale",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let rcs: Value = serde_json::from_str(&rc_scale).unwrap();
+    assert_eq!(rcs["status"]["replicas"], 2);
+    assert_eq!(rcs["status"]["selector"], "app=legacy");
+
+    let (st, rc_scaled) = http_req(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/replicationcontrollers/legacy-rc/scale",
+        Some("application/json"),
+        None,
+        Some(r#"{"spec":{"replicas":3}}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&rc_scaled).unwrap()["status"]["replicas"],
+        3
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 17. Job Completions/Parallelism & CronJob ConcurrencyPolicy
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn conformance_17_job_completions_parallelism_and_cronjob_concurrency_policies() {
+    let (_tmp, addr, _tx, _handle) = spawn_shim(HttpShimConfig::default()).await;
+
+    let job = json!({
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": { "name": "batch-calc", "namespace": "default" },
+        "spec": {
+            "completions": 2,
+            "parallelism": 1,
+            "backoffLimit": 1,
+            "template": {
+                "metadata": { "labels": { "job": "batch-calc" } },
+                "spec": {
+                    "restartPolicy": "Never",
+                    "containers": [{ "name": "worker", "image": "busybox:1.36" }]
+                }
+            }
+        }
+    })
+    .to_string();
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/batch/v1/namespaces/default/jobs",
+        Some("application/json"),
+        None,
+        Some(&job),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    // Parallelism=1 -> 1 active Pod initially.
+    let (st, j1) = http_req(
+        addr,
+        "GET",
+        "/apis/batch/v1/namespaces/default/jobs/batch-calc",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let j1v: Value = serde_json::from_str(&j1).unwrap();
+    assert_eq!(j1v["status"]["active"], 1);
+    assert_eq!(j1v["status"]["succeeded"], 0);
+
+    // Complete first Pod -> controller spawns second Pod.
+    let (st, plist) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/pods?labelSelector=job-name%3Dbatch-calc",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let pod1 = serde_json::from_str::<Value>(&plist).unwrap()["items"][0]["metadata"]["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _) = http_req(
+        addr,
+        "PATCH",
+        &format!("/api/v1/namespaces/default/pods/{pod1}/status"),
+        Some("application/merge-patch+json"),
+        None,
+        Some(r#"{"status":{"phase":"Succeeded"}}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let (st, j2) = http_req(
+        addr,
+        "GET",
+        "/apis/batch/v1/namespaces/default/jobs/batch-calc",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let j2v: Value = serde_json::from_str(&j2).unwrap();
+    assert_eq!(j2v["status"]["succeeded"], 1);
+    assert_eq!(j2v["status"]["active"], 1);
+
+    // Complete second Pod -> Job reaches Complete condition.
+    let (st, plist2) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/pods?labelSelector=job-name%3Dbatch-calc",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let pod2 = serde_json::from_str::<Value>(&plist2).unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["metadata"]["name"] != pod1)
+        .unwrap()["metadata"]["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _) = http_req(
+        addr,
+        "PATCH",
+        &format!("/api/v1/namespaces/default/pods/{pod2}/status"),
+        Some("application/merge-patch+json"),
+        None,
+        Some(r#"{"status":{"phase":"Succeeded"}}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let (st, j3) = http_req(
+        addr,
+        "GET",
+        "/apis/batch/v1/namespaces/default/jobs/batch-calc",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let j3v: Value = serde_json::from_str(&j3).unwrap();
+    assert_eq!(j3v["status"]["succeeded"], 2);
+    assert_eq!(j3v["status"]["active"], 0);
+    assert!(j3v["status"]["completionTime"].as_str().is_some());
+    assert_eq!(j3v["status"]["conditions"][0]["type"], "Complete");
+    assert_eq!(j3v["status"]["conditions"][0]["status"], "True");
+
+    // CronJob with ConcurrencyPolicy=Forbid spawns 1 Job and forbids concurrent second Job.
+    let cj = json!({
+        "apiVersion": "batch/v1",
+        "kind": "CronJob",
+        "metadata": { "name": "nightly", "namespace": "default" },
+        "spec": {
+            "schedule": "*/5 * * * *",
+            "concurrencyPolicy": "Forbid",
+            "jobTemplate": {
+                "spec": {
+                    "template": {
+                        "spec": { "containers": [{ "name": "run", "image": "busybox:1.36" }] }
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/batch/v1/namespaces/default/cronjobs",
+        Some("application/json"),
+        None,
+        Some(&cj),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let (st, cj_get) = http_req(
+        addr,
+        "GET",
+        "/apis/batch/v1/namespaces/default/cronjobs/nightly",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let cjv: Value = serde_json::from_str(&cj_get).unwrap();
+    assert!(cjv["status"]["lastScheduleTime"].as_str().is_some());
+    assert_eq!(cjv["status"]["active"].as_array().unwrap().len(), 1);
+    let first_job_name = cjv["status"]["active"][0]["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Patching CronJob with Forbid still keeps only 1 active Job.
+    let (st, _) = http_req(
+        addr,
+        "PATCH",
+        "/apis/batch/v1/namespaces/default/cronjobs/nightly",
+        Some("application/merge-patch+json"),
+        None,
+        Some(r#"{"metadata":{"labels":{"check":"forbid"}}}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, cj_get2) = http_req(
+        addr,
+        "GET",
+        "/apis/batch/v1/namespaces/default/cronjobs/nightly",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let cjv2: Value = serde_json::from_str(&cj_get2).unwrap();
+    assert_eq!(cjv2["status"]["active"].as_array().unwrap().len(), 1);
+    assert_eq!(cjv2["status"]["active"][0]["name"], first_job_name);
+
+    // Switching concurrencyPolicy to Replace spawns a replacement Job.
+    let (st, _) = http_req(
+        addr,
+        "PATCH",
+        "/apis/batch/v1/namespaces/default/cronjobs/nightly",
+        Some("application/merge-patch+json"),
+        None,
+        Some(r#"{"spec":{"concurrencyPolicy":"Replace"}}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, cj_get3) = http_req(
+        addr,
+        "GET",
+        "/apis/batch/v1/namespaces/default/cronjobs/nightly",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let cjv3: Value = serde_json::from_str(&cj_get3).unwrap();
+    assert_eq!(cjv3["status"]["active"].as_array().unwrap().len(), 1);
+    assert_ne!(cjv3["status"]["active"][0]["name"], first_job_name);
+}
+
+// ---------------------------------------------------------------------------
+// 18. Projected Volumes, Downward API Volumes, and $(VAR) Env/Args Expansion
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn conformance_18_projected_downward_api_volumes_and_env_expansion() {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use tachyk_agent::env::{
+        ContainerResources, EnvFromEntry, EnvFromSource, EnvLookupData, EnvVarSource, EnvVarSpec,
+        PodDownwardContext, expand_command_and_args, resolve_container_env,
+    };
+    use tachyk_agent::volumes::{
+        DownwardApiVolumeFile, DownwardApiVolumeSource, KeyToPath, ProjectedVolumeSource,
+        ResourceFieldRef, VolumeMount, VolumeMounter, VolumeProjection, VolumeSource, VolumeSpec,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let mounter = VolumeMounter::new(tmp.path().to_path_buf());
+
+    let mut labels = BTreeMap::new();
+    labels.insert("app".to_string(), "checkout".to_string());
+    let mut annotations = BTreeMap::new();
+    annotations.insert("release".to_string(), "v0.3.0".to_string());
+    let mut containers = BTreeMap::new();
+    containers.insert(
+        "app".to_string(),
+        ContainerResources {
+            limits_cpu_millis: Some(1000),
+            limits_memory_bytes: Some(512 * 1024 * 1024),
+            requests_cpu_millis: Some(250),
+            requests_memory_bytes: Some(128 * 1024 * 1024),
+        },
+    );
+    let ctx = PodDownwardContext {
+        name: "checkout-0".to_string(),
+        namespace: "shop".to_string(),
+        uid: "uid-shop-0".to_string(),
+        labels,
+        annotations,
+        node_name: "worker-1".to_string(),
+        service_account_name: "checkout-sa".to_string(),
+        pod_ip: "10.244.1.42".to_string(),
+        host_ip: "10.0.0.11".to_string(),
+        containers,
+    };
+
+    // 1. Standalone downwardAPI volume.
+    let dw_spec = VolumeSpec {
+        name: "dw".to_string(),
+        source: VolumeSource::DownwardApi(DownwardApiVolumeSource {
+            default_mode: 0o644,
+            context: ctx.clone(),
+            items: vec![
+                DownwardApiVolumeFile {
+                    path: "pod_ip".to_string(),
+                    field_ref: Some("status.podIP".to_string()),
+                    resource_field_ref: None,
+                    mode: None,
+                },
+                DownwardApiVolumeFile {
+                    path: "label_app".to_string(),
+                    field_ref: Some("metadata.labels['app']".to_string()),
+                    resource_field_ref: None,
+                    mode: None,
+                },
+                DownwardApiVolumeFile {
+                    path: "mem_req_mi".to_string(),
+                    field_ref: None,
+                    resource_field_ref: Some(ResourceFieldRef {
+                        container_name: Some("app".to_string()),
+                        resource: "requests.memory".to_string(),
+                        divisor: Some("1Mi".to_string()),
+                    }),
+                    mode: None,
+                },
+            ],
+        }),
+    };
+    let dw_mount = VolumeMount {
+        name: "dw".to_string(),
+        mount_path: PathBuf::from("/etc/dw"),
+        sub_path: None,
+        read_only: true,
+    };
+    let dw_prep = mounter
+        .prepare_volume("uid-shop-0", &dw_spec, &dw_mount)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dw_prep.host_path.join("pod_ip")).unwrap(),
+        "10.244.1.42"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dw_prep.host_path.join("label_app")).unwrap(),
+        "checkout"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dw_prep.host_path.join("mem_req_mi")).unwrap(),
+        "128"
+    );
+
+    // 2. Combined projected volume (ConfigMap + Secret + DownwardAPI + ServiceAccountToken).
+    let mut cm = BTreeMap::new();
+    cm.insert(
+        "settings.toml".to_string(),
+        "workers = 4
+"
+        .to_string(),
+    );
+    let mut sec = BTreeMap::new();
+    sec.insert("tls.key".to_string(), b"PRIVATE-KEY-DATA".to_vec());
+    let proj_spec = VolumeSpec {
+        name: "combined".to_string(),
+        source: VolumeSource::Projected(ProjectedVolumeSource {
+            default_mode: 0o644,
+            sources: vec![
+                VolumeProjection::ConfigMap {
+                    name: "app-cfg".to_string(),
+                    items: vec![KeyToPath {
+                        key: "settings.toml".to_string(),
+                        path: "settings.toml".to_string(),
+                        mode: None,
+                    }],
+                    optional: false,
+                    data: cm.clone(),
+                },
+                VolumeProjection::Secret {
+                    name: "app-sec".to_string(),
+                    items: vec![KeyToPath {
+                        key: "tls.key".to_string(),
+                        path: "tls/tls.key".to_string(),
+                        mode: Some(0o400),
+                    }],
+                    optional: false,
+                    data: sec.clone(),
+                },
+                VolumeProjection::DownwardApi {
+                    items: vec![DownwardApiVolumeFile {
+                        path: "ns".to_string(),
+                        field_ref: Some("metadata.namespace".to_string()),
+                        resource_field_ref: None,
+                        mode: None,
+                    }],
+                    context: ctx.clone(),
+                },
+                VolumeProjection::ServiceAccountToken {
+                    audience: Some("https://kubernetes.default.svc".to_string()),
+                    expiration_seconds: Some(3600),
+                    path: "sa/token".to_string(),
+                    token: "jwt-sa-token-xyz".to_string(),
+                },
+            ],
+        }),
+    };
+    let proj_mount = VolumeMount {
+        name: "combined".to_string(),
+        mount_path: PathBuf::from("/var/run/combined"),
+        sub_path: None,
+        read_only: true,
+    };
+    let proj_prep = mounter
+        .prepare_volume("uid-shop-0", &proj_spec, &proj_mount)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(proj_prep.host_path.join("settings.toml")).unwrap(),
+        "workers = 4
+"
+    );
+    assert_eq!(
+        std::fs::read(proj_prep.host_path.join("tls/tls.key")).unwrap(),
+        b"PRIVATE-KEY-DATA"
+    );
+    assert_eq!(
+        std::fs::read_to_string(proj_prep.host_path.join("ns")).unwrap(),
+        "shop"
+    );
+    assert_eq!(
+        std::fs::read_to_string(proj_prep.host_path.join("sa/token")).unwrap(),
+        "jwt-sa-token-xyz"
+    );
+
+    // 3. $(VAR) and $$(LITERAL) env & command/args expansion.
+    let mut lookup = EnvLookupData::default();
+    let mut env_cm = BTreeMap::new();
+    env_cm.insert("REGION".to_string(), "eu-central".to_string());
+    lookup.configmaps.insert("env-cm".to_string(), env_cm);
+    lookup.secrets.insert("app-sec".to_string(), sec);
+
+    let env_from = vec![EnvFromEntry {
+        prefix: Some("APP_".to_string()),
+        source: EnvFromSource::ConfigMapRef {
+            name: "env-cm".to_string(),
+            optional: false,
+        },
+    }];
+    let env_vars = vec![
+        EnvVarSpec {
+            name: "POD_NS".to_string(),
+            value: None,
+            value_from: Some(EnvVarSource::FieldRef {
+                field_path: "metadata.namespace".to_string(),
+            }),
+        },
+        EnvVarSpec {
+            name: "CPU_LIM".to_string(),
+            value: None,
+            value_from: Some(EnvVarSource::ResourceFieldRef {
+                container_name: Some("app".to_string()),
+                resource: "limits.cpu".to_string(),
+                divisor: Some("1m".to_string()),
+            }),
+        },
+        EnvVarSpec {
+            name: "ENDPOINT".to_string(),
+            value: Some(
+                "https://$(POD_NS).$(APP_REGION).svc/cpu=$(CPU_LIM)&raw=$$(POD_NS)".to_string(),
+            ),
+            value_from: None,
+        },
+    ];
+    let resolved = resolve_container_env(&env_from, &env_vars, &ctx, Some("app"), &lookup).unwrap();
+    assert_eq!(
+        resolved["ENDPOINT"],
+        "https://shop.eu-central.svc/cpu=1000&raw=$(POD_NS)"
+    );
+    let (cmd, args) = expand_command_and_args(
+        &["/usr/local/bin/srv".to_string()],
+        &[
+            "--endpoint=$(ENDPOINT)".to_string(),
+            "--lit=$$(CPU_LIM)".to_string(),
+        ],
+        &resolved,
+    );
+    assert_eq!(cmd, vec!["/usr/local/bin/srv"]);
+    assert_eq!(
+        args,
+        vec![
+            "--endpoint=https://shop.eu-central.svc/cpu=1000&raw=$(POD_NS)",
+            "--lit=$(CPU_LIM)"
+        ]
+    );
+}

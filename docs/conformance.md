@@ -8,9 +8,9 @@ for `tachyk` and provides instructions for running the official CNCF
 
 | Suite | Command | Result |
 | --- | --- | --- |
-| Rust API Conformance Suite | `cargo test -p tachyk-compat --test conformance_suite` | **13 / 13 passed** (0 failed) |
+| Rust API Conformance Suite | `cargo test -p tachyk-compat --test conformance_suite` | **18 / 18 passed** (0 failed) |
 | Live `tachyk serve` HTTP/1.1 + HTTP/2 Suite | `./scripts/k8s-conformance-live.sh target/debug/tachyk` | **58 / 58 passed** (0 failed) |
-| `tachyk-compat` Full Crate Suite | `cargo test -p tachyk-compat` | **38 / 38 passed** (0 failed) |
+| `tachyk-compat` Full Crate Suite | `cargo test -p tachyk-compat` | **46 / 46 passed** (0 failed) |
 | CNCF `hydrophone` Full Cluster E2E | `hydrophone --kubeconfig ... --conformance` | Not executed in unprivileged build container (no `docker`/`podman`/`kubectl`/`hydrophone`) |
 
 No CNCF `hydrophone` score is claimed until a full multi-node Linux bare-metal
@@ -21,7 +21,7 @@ or VM cluster run completes with container runtime, CNI, and DNS active.
 ### 1. Health, Discovery, and OpenAPI v2
 - `GET /healthz`, `/livez`, `/readyz` (`200 ok`, exempt from RBAC)
 - `GET /version` (`major: "1"`, `minor: "38"`, `gitVersion: "v1.38.0-tachyk"`)
-- `GET /api` (`APIVersions`), `GET /api/v1` (`APIResourceList` covering all 11 core resources plus `/status` subresources)
+- `GET /api` (`APIVersions`), `GET /api/v1` (`APIResourceList` covering core resources including `ReplicationController` plus `/status` and `/scale` subresources)
 - `GET /apis` (`APIGroupList`), `GET /apis/{group}` (`APIGroup`), and `GET /apis/{group}/{version}` (`APIResourceList`) for `apps/v1`, `batch/v1`, `discovery.k8s.io/v1`, `apiextensions.k8s.io/v1`, `admissionregistration.k8s.io/v1`, `networking.k8s.io/v1`, and `gateway.networking.k8s.io/v1`
 - `GET /openapi/v2` Swagger 2.0 schema covering built-in resources and dynamically registered CRDs
 
@@ -81,6 +81,21 @@ or VM cluster run completes with container runtime, CNI, and DNS active.
 - Deterministic `Service` `spec.clusterIP` allocation from configurable `ServiceCIDR` (default `10.96.0.0/12`), headless `clusterIP: None` handling, and `NodePort` allocation (`30000-32767`)
 - Automatic `v1/Endpoints` and `discovery.k8s.io/v1` `EndpointSlice` synchronization from `Service.spec.selector` and `Pod` mutations
 - Live synchronization into `tachyk-net` `EndpointRegistry` serving in-cluster RFC 1035 UDP DNS resolution for `<svc>.<ns>.svc.cluster.local` (both ClusterIP and headless A/SRV records)
+
+### 11. Apps & Batch Controllers, `/scale` Subresource, and `ControllerRevision`
+- `autoscaling/v1` `Scale` subresource (`GET`, `PUT`, `PATCH`) on `deployments`, `replicasets`, `statefulsets`, and `replicationcontrollers`, advertised in discovery and `/openapi/v2`
+- `v1/replicationcontrollers` (shortName `rc`) and `apps/v1/controllerrevisions` registered in discovery, OpenAPI v2, and store persistence
+- Deterministic controller reconciliation loops in `tachyk-compat/src/controllers.rs`:
+  - `ReplicaSet` and `ReplicationController` replica convergence, owned Pod creation/deletion with `ownerReferences`, and `status.replicas` / `readyReplicas` / `availableReplicas` / `observedGeneration`
+  - `Deployment` managed `ReplicaSet`s with `pod-template-hash` and `deployment.kubernetes.io/revision`, RollingUpdate (`maxSurge` / `maxUnavailable`) and Recreate rollouts, revision rollback, and `Available` / `Progressing` conditions
+  - `StatefulSet` ordered ordinal Pods (`<name>-0`, `<name>-1`, ...), `ControllerRevision` snapshots, `volumeClaimTemplates` PVC materialization, and reverse-ordinal scale-down
+  - `DaemonSet` per-node Pod scheduling honoring `nodeSelector` with automatic node-add/node-delete reconciliation
+  - `Job` (`completions`, `parallelism`, `backoffLimit`, `activeDeadlineSeconds`, `Complete`/`Failed` conditions) and `CronJob` (`Allow` / `Forbid` / `Replace` concurrency policies, `status.lastScheduleTime`, `status.active`)
+
+### 12. Projected Volumes, Downward API Volumes, and Pod `$(VAR)` Env Expansion
+- Standalone `downwardAPI` volumes rendering `fieldRef` (`metadata.name`, `metadata.namespace`, `metadata.uid`, `metadata.labels`, `metadata.annotations`, indexed label/annotation keys, `spec.nodeName`, `spec.serviceAccountName`, `status.podIP`, `status.hostIP`) and `resourceFieldRef` (`limits`/`requests` CPU and memory with `divisor` scaling)
+- Combined `projected` volumes merging ordered `configMap`, `secret`, `downwardAPI`, and `serviceAccountToken` sources with atomic `..data` symlink swapping, `defaultMode`, per-item `mode`, and `optional: true` handling
+- Container `envFrom` (`configMapRef`, `secretRef`, `prefix`), `env.valueFrom`, and Kubernetes `$(VAR_NAME)` / `$(ESCAPED)` expansion across environment variables, `command`, and `args`
 
 ## Running CNCF `hydrophone` on Bare Metal or a Linux VM
 
