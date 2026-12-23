@@ -468,13 +468,26 @@ impl WatchHub {
         self.tx.subscribe()
     }
 
-    fn recent_deletes_after(&self, prefix: &str, min_rev: u64) -> Vec<Arc<BroadcastWatchEvent>> {
+    /// Returns all buffered watch events (`ADDED`, `MODIFIED`, `DELETED`) under `prefix`
+    /// with `revision > min_rev` in strictly increasing revision order.
+    /// Returns `Err(oldest_rev)` when the ring buffer has wrapped past `min_rev` (HTTP 410 Expired).
+    fn events_after(
+        &self,
+        prefix: &str,
+        min_rev: u64,
+    ) -> Result<Vec<Arc<BroadcastWatchEvent>>, u64> {
         let guard = self.history.read();
-        guard
+        if guard.len() >= WATCH_HISTORY_CAPACITY
+            && let Some(oldest) = guard.front()
+            && oldest.revision > min_rev.saturating_add(1)
+        {
+            return Err(oldest.revision);
+        }
+        Ok(guard
             .iter()
-            .filter(|ev| ev.is_delete && ev.revision > min_rev && ev.key.starts_with(prefix))
+            .filter(|ev| ev.revision > min_rev && ev.key.starts_with(prefix))
             .cloned()
-            .collect()
+            .collect())
     }
 
     fn publish(&self, ev: Arc<BroadcastWatchEvent>) {
@@ -557,13 +570,16 @@ impl WatchHub {
                                     "resourceVersion".to_string(),
                                     Value::String(ev.revision.to_string()),
                                 );
+                                let del_obj = json!({
+                                    "apiVersion": meta.api_version,
+                                    "kind": meta.kind,
+                                    "metadata": md,
+                                });
+                                let raw_del =
+                                    Bytes::from(serde_json::to_vec(&del_obj).unwrap_or_default());
                                 let del = json!({
                                     "type": "DELETED",
-                                    "object": {
-                                        "apiVersion": meta.api_version,
-                                        "kind": meta.kind,
-                                        "metadata": md,
-                                    }
+                                    "object": del_obj,
                                 });
                                 let mut buf = serde_json::to_vec(&del).unwrap_or_default();
                                 buf.push(b'\n');
@@ -573,7 +589,7 @@ impl WatchHub {
                                     revision: ev.revision,
                                     is_delete: true,
                                     frame,
-                                    raw_object: None,
+                                    raw_object: Some(raw_del),
                                 }));
                             }
                         }
@@ -626,6 +642,49 @@ fn build_added_frame(raw_obj: &[u8]) -> Bytes {
     buf.extend_from_slice(raw_obj);
     buf.extend_from_slice(b"}\n");
     Bytes::from(buf)
+}
+
+fn build_expired_error_frame(min_rev: u64, oldest_rev: u64) -> Bytes {
+    let err = json!({
+        "type": "ERROR",
+        "object": {
+            "apiVersion": "v1",
+            "kind": "Status",
+            "metadata": {},
+            "status": "Failure",
+            "message": format!("too old resource version: {min_rev} ({oldest_rev})"),
+            "reason": "Expired",
+            "code": 410
+        }
+    });
+    let mut buf = serde_json::to_vec(&err).unwrap_or_default();
+    buf.push(b'\n');
+    Bytes::from(buf)
+}
+
+fn watch_event_matches_filters(
+    ev: &BroadcastWatchEvent,
+    selector: &str,
+    field_selector: &str,
+) -> bool {
+    let Some(raw) = ev.raw_object.as_ref() else {
+        return true;
+    };
+    let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
+        return false;
+    };
+    if !field_selector.is_empty() && !matches_field_selector(&obj, field_selector) {
+        return false;
+    }
+    if !selector.is_empty() {
+        if ev.is_delete && obj.get("metadata").and_then(|m| m.get("labels")).is_none() {
+            return true;
+        }
+        if !matches_label_selector(&obj, selector) {
+            return false;
+        }
+    }
+    true
 }
 
 struct ActiveStreamGuard {
@@ -3308,51 +3367,102 @@ fn start_watch_stream(
                 return;
             }
         } else if let Some(min_rev) = requested_rv {
-            let mut replay_items: Vec<(u64, Bytes)> = Vec::new();
-            let entries = state.store.list_prefix(prefix.as_bytes());
-            for entry in entries {
-                if entry.mod_revision <= min_rev {
-                    continue;
-                }
-                let raw = trim_ascii_bytes(&entry.value);
-                if !is_json_object(raw) {
-                    continue;
-                }
-                if has_filters {
-                    let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
-                        continue;
-                    };
-                    if (!selector.is_empty() && !matches_label_selector(&obj, &selector))
-                        || (!field_selector.is_empty()
-                            && !matches_field_selector(&obj, &field_selector))
-                    {
+            if min_rev == 0 {
+                // resourceVersion=0: emit current matching objects as ADDED frames.
+                let mut replay_items: Vec<(u64, Bytes)> = Vec::new();
+                for entry in state.store.list_prefix(prefix.as_bytes()) {
+                    let raw = trim_ascii_bytes(&entry.value);
+                    if !is_json_object(raw) {
                         continue;
                     }
+                    if has_filters {
+                        let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
+                            continue;
+                        };
+                        if (!selector.is_empty() && !matches_label_selector(&obj, &selector))
+                            || (!field_selector.is_empty()
+                                && !matches_field_selector(&obj, &field_selector))
+                        {
+                            continue;
+                        }
+                    }
+                    replay_items.push((entry.mod_revision, build_added_frame(raw)));
                 }
-                replay_items.push((entry.mod_revision, build_added_frame(raw)));
-            }
-            for del_ev in state.watch_hub.recent_deletes_after(&prefix, min_rev) {
-                replay_items.push((del_ev.revision, Bytes::clone(&del_ev.frame)));
-            }
-            replay_items.sort_by_key(|(rev, _)| *rev);
-            for (rev, frame) in replay_items {
-                if rev <= last_sent_rev {
-                    continue;
+                replay_items.sort_by_key(|(rev, _)| *rev);
+                for (rev, frame) in replay_items {
+                    if tx.send(frame).await.is_err() {
+                        return;
+                    }
+                    if rev > last_sent_rev {
+                        last_sent_rev = rev;
+                    }
                 }
-                if tx.send(frame).await.is_err() {
-                    return;
+            } else {
+                // resourceVersion=N (N > 0): replay exact ADDED/MODIFIED/DELETED history from WatchHub.
+                let hist_events = match state.watch_hub.events_after(&prefix, min_rev) {
+                    Ok(evs) => evs,
+                    Err(oldest_rev) => {
+                        let _ = tx
+                            .send(build_expired_error_frame(min_rev, oldest_rev))
+                            .await;
+                        return;
+                    }
+                };
+                for ev in hist_events {
+                    if ev.revision <= last_sent_rev {
+                        continue;
+                    }
+                    if has_filters && !watch_event_matches_filters(&ev, &selector, &field_selector)
+                    {
+                        last_sent_rev = ev.revision;
+                        continue;
+                    }
+                    if tx.send(Bytes::clone(&ev.frame)).await.is_err() {
+                        return;
+                    }
+                    last_sent_rev = ev.revision;
                 }
-                last_sent_rev = rev;
-            }
-            let current_rev = state.store.current_revision();
-            if current_rev > last_sent_rev {
-                last_sent_rev = current_rev;
+                // Close any microsecond race between store.put() and WatchHub::spawn_pump.
+                let mut unpumped: Vec<(u64, Bytes)> = Vec::new();
+                for entry in state.store.list_prefix(prefix.as_bytes()) {
+                    if entry.mod_revision <= last_sent_rev {
+                        continue;
+                    }
+                    let raw = trim_ascii_bytes(&entry.value);
+                    if !is_json_object(raw) {
+                        continue;
+                    }
+                    if has_filters {
+                        let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
+                            continue;
+                        };
+                        if (!selector.is_empty() && !matches_label_selector(&obj, &selector))
+                            || (!field_selector.is_empty()
+                                && !matches_field_selector(&obj, &field_selector))
+                        {
+                            continue;
+                        }
+                    }
+                    unpumped.push((entry.mod_revision, build_added_frame(raw)));
+                }
+                unpumped.sort_by_key(|(rev, _)| *rev);
+                for (rev, frame) in unpumped {
+                    if rev <= last_sent_rev {
+                        continue;
+                    }
+                    if tx.send(frame).await.is_err() {
+                        return;
+                    }
+                    last_sent_rev = rev;
+                }
             }
             if allow_bookmarks {
-                let bm = build_bookmark_frame(&meta, last_sent_rev);
+                let bm_rev = state.store.current_revision().max(last_sent_rev);
+                let bm = build_bookmark_frame(&meta, bm_rev);
                 if tx.send(bm).await.is_err() {
                     return;
                 }
+                last_sent_rev = bm_rev;
             }
         }
 
@@ -3375,17 +3485,9 @@ fn start_watch_stream(
                                 continue;
                             }
                             if has_filters
-                                && let Some(raw) = ev.raw_object.as_ref()
+                                && !watch_event_matches_filters(&ev, &selector, &field_selector)
                             {
-                                let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
-                                    continue;
-                                };
-                                if (!selector.is_empty() && !matches_label_selector(&obj, &selector))
-                                    || (!field_selector.is_empty()
-                                        && !matches_field_selector(&obj, &field_selector))
-                                {
-                                    continue;
-                                }
+                                continue;
                             }
                             // Zero-copy Bytes clone from the shared Arc<Bytes> frame.
                             if tx.send(Bytes::clone(&ev.frame)).await.is_err() {
@@ -4860,5 +4962,122 @@ mod tests {
         assert!((1..=12).contains(&month));
         assert!((1..=31).contains(&day));
         assert!(hour <= 23 && min <= 59 && sec <= 59);
+    }
+    #[tokio::test]
+    async fn watch_restart_replays_added_modified_deleted_since_last_rv() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // (a) Create ConfigMap 1 and capture rv1
+        let (st, b1) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some(r#"{"metadata":{"name":"cm-base"}}"#),
+        )
+        .await;
+        assert_eq!(st, 201);
+        let rv1 = serde_json::from_str::<Value>(&b1).unwrap()["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // (b) While disconnected: create cm-2 (ADDED), modify cm-2 (MODIFIED), delete cm-2 (DELETED)
+        let (st, b2) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some(r#"{"metadata":{"name":"cm-2"},"data":{"v":"1"}}"#),
+        )
+        .await;
+        assert_eq!(st, 201);
+        let rv2 = serde_json::from_str::<Value>(&b2).unwrap()["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (st, _) = http_req(
+            addr,
+            "PUT",
+            "/api/v1/namespaces/default/configmaps/cm-2",
+            Some(&format!(
+                r#"{{"metadata":{{"name":"cm-2","resourceVersion":"{rv2}"}},"data":{{"v":"2"}}}}"#
+            )),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let (st, _) = http_req(
+            addr,
+            "DELETE",
+            "/api/v1/namespaces/default/configmaps/cm-2",
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // (c) Restart watch at resourceVersion=rv1 -> must replay ADDED, MODIFIED, DELETED in order, then live ADDED
+        let mut watch = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /api/v1/namespaces/default/configmaps?watch=true&resourceVersion={rv1} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        );
+        watch.write_all(req.as_bytes()).await.unwrap();
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut posted_live = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), watch.read(&mut tmp)).await {
+                Ok(Ok(n)) if n > 0 => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    let text = String::from_utf8_lossy(&buf);
+                    if !posted_live && text.contains(r#""type":"DELETED""#) {
+                        posted_live = true;
+                        let (st, _) = http_req(
+                            addr,
+                            "POST",
+                            "/api/v1/namespaces/default/configmaps",
+                            Some(r#"{"metadata":{"name":"cm-live"}}"#),
+                        )
+                        .await;
+                        assert_eq!(st, 201);
+                    }
+                    if text.contains("cm-live") {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let text = String::from_utf8_lossy(&buf);
+        let i_add = text.find(r#""type":"ADDED""#).expect("missing ADDED cm-2");
+        let i_mod = text
+            .find(r#""type":"MODIFIED""#)
+            .expect("missing MODIFIED cm-2");
+        let i_del = text
+            .find(r#""type":"DELETED""#)
+            .expect("missing DELETED cm-2");
+        let i_live = text.find("cm-live").expect("missing live ADDED cm-live");
+        assert!(
+            i_add < i_mod && i_mod < i_del && i_del < i_live,
+            "wrong order: {text}"
+        );
+        assert!(
+            !text.contains("cm-base"),
+            "must not replay rv1 object: {text}"
+        );
+
+        let _ = tx.send(());
+        let _ = srv.await;
     }
 }
