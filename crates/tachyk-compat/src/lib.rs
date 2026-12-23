@@ -1,4 +1,5 @@
 pub mod http_shim;
+mod resources;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
