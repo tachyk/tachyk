@@ -28,6 +28,10 @@ crossbeam-channel = "0.5"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 flate2 = "1"
 hashbrown = "0.17"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio", "http1", "http2"] }
 io-uring = "0.7"
 libc = "0.2"
 mimalloc = "0.1"
