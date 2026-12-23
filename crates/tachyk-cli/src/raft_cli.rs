@@ -10,7 +10,10 @@ pub enum ClusterCmd {
     Status,
 }
 
-pub fn parse_peers(spec: &str, self_id: u64) -> Result<Vec<PeerConfig>, Box<dyn std::error::Error>> {
+pub fn parse_peers(
+    spec: &str,
+    self_id: u64,
+) -> Result<Vec<PeerConfig>, Box<dyn std::error::Error>> {
     let mut out = Vec::new();
     for item in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let Some((id_s, addr_s)) = item.split_once('=') else {
@@ -78,7 +81,10 @@ pub async fn run_bench_raft(
             break;
         }
     }
-    println!("tachyk bench-raft | leader={leader_ep} nodes={} write_ops={write_ops} read_ops={read_ops} threads={threads} value_size={value_size}B", endpoints.len());
+    println!(
+        "tachyk bench-raft | leader={leader_ep} nodes={} write_ops={write_ops} read_ops={read_ops} threads={threads} value_size={value_size}B",
+        endpoints.len()
+    );
 
     let val = vec![b'r'; value_size];
 
@@ -106,7 +112,10 @@ pub async fn run_bench_raft(
     }
 
     // 2. MT Durable Quorum Write (Group-Commit) & MT Hot-Batch Quorum Write
-    for (label, durable) in [("raft_durable_write_mt", true), ("raft_hot_write_mt", false)] {
+    for (label, durable) in [
+        ("raft_durable_write_mt", true),
+        ("raft_hot_write_mt", false),
+    ] {
         let per = (write_ops / threads).max(1);
         let t_all = Instant::now();
         let mut tasks = Vec::with_capacity(threads);

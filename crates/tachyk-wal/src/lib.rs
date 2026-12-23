@@ -185,7 +185,10 @@ pub struct Wal {
 impl Wal {
     /// Opens or creates a WAL directory, replays any existing snapshot + valid WAL frames,
     /// truncates any torn tail left by an abrupt crash, and starts the background writer.
-    pub fn open(dir: impl AsRef<Path>, config: WalConfig) -> Result<(Self, RecoveredState), WalError> {
+    pub fn open(
+        dir: impl AsRef<Path>,
+        config: WalConfig,
+    ) -> Result<(Self, RecoveredState), WalError> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
 
@@ -272,7 +275,9 @@ impl Wal {
 
         let mut allocated_len = file.metadata()?.len();
         let mut fallocate_prealloc = false;
-        if config.prealloc_chunk_bytes > 0 && allocated_len < valid_offset + config.prealloc_chunk_bytes / 4 {
+        if config.prealloc_chunk_bytes > 0
+            && allocated_len < valid_offset + config.prealloc_chunk_bytes / 4
+        {
             let extend_by = config.prealloc_chunk_bytes;
             if backend::try_fallocate_extend(&file, allocated_len, extend_by) {
                 allocated_len += extend_by;
@@ -602,7 +607,8 @@ fn run_writer_loop(
                     allocated_len += extend;
                 }
             }
-            let write_res = io_backend.write_and_sync(&file, wal_bytes, &encode_buf, config.sync_on_commit);
+            let write_res =
+                io_backend.write_and_sync(&file, wal_bytes, &encode_buf, config.sync_on_commit);
 
             match write_res {
                 Ok(()) => {
@@ -656,7 +662,11 @@ fn run_writer_loop(
                     wal_bytes = stats.wal_bytes_after;
                     allocated_len = wal_bytes;
                     if config.prealloc_chunk_bytes > 0
-                        && backend::try_fallocate_extend(&file, allocated_len, config.prealloc_chunk_bytes)
+                        && backend::try_fallocate_extend(
+                            &file,
+                            allocated_len,
+                            config.prealloc_chunk_bytes,
+                        )
                     {
                         allocated_len += config.prealloc_chunk_bytes;
                     }
@@ -722,10 +732,7 @@ fn perform_snapshot_and_compact(
     fs::rename(&wal_tmp, &wal_final)?;
     sync_dir(dir)?;
 
-    let mut new_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&wal_final)?;
+    let mut new_file = OpenOptions::new().read(true).write(true).open(&wal_final)?;
     new_file.seek(SeekFrom::End(0))?;
 
     let stats = SnapshotStats {
@@ -767,7 +774,10 @@ mod tests {
         assert_eq!(recovered.stats.truncated_tail_bytes, 0);
         assert_eq!(recovered.stats.recovered_max_rev, 50);
         assert_eq!(recovered.wal_records[0].key, Bytes::from_static(b"key/1"));
-        assert_eq!(recovered.wal_records[49].value, Bytes::from_static(b"val/50"));
+        assert_eq!(
+            recovered.wal_records[49].value,
+            Bytes::from_static(b"val/50")
+        );
     }
 
     #[test]
@@ -929,7 +939,10 @@ mod tests {
             let (wal, _) = Wal::open(dir.path(), WalConfig::default()).unwrap();
             let info = wal.runtime_info();
             #[cfg(target_os = "linux")]
-            assert!(info.fallocate_prealloc, "expected fallocate prealloc on Linux ext4");
+            assert!(
+                info.fallocate_prealloc,
+                "expected fallocate prealloc on Linux ext4"
+            );
             for rev in 1..=30u64 {
                 wal.append_put(rev, Bytes::from(format!("pre/{rev}")), Bytes::from("ok"))
                     .unwrap();
@@ -951,8 +964,12 @@ mod tests {
         assert_eq!(recovered.stats.recovered_max_rev, 30);
 
         // Appending more records after zero-tail recovery must work seamlessly
-        wal2.append_put(31, Bytes::from_static(b"pre/31"), Bytes::from_static(b"after"))
-            .unwrap();
+        wal2.append_put(
+            31,
+            Bytes::from_static(b"pre/31"),
+            Bytes::from_static(b"after"),
+        )
+        .unwrap();
         wal2.flush().unwrap();
         drop(wal2);
 

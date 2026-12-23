@@ -68,7 +68,9 @@ async fn scheduler_filter_score_selectors_taints_priority_and_unschedulable_wake
         value: "gpu".into(),
         effect: TaintEffect::NoSchedule,
     });
-    store.put(node_key(&node_gpu.name), node_gpu.encode()).unwrap();
+    store
+        .put(node_key(&node_gpu.name), node_gpu.encode())
+        .unwrap();
 
     // Node B & C: general purpose, 2000m CPU, 4096 MiB each
     let node_b = make_node("node-b", 2000, 4096, true);
@@ -206,7 +208,9 @@ async fn deployment_reconciler_scale_self_heal_and_node_failover() {
     // 3. Mark node-1 NotReady -> all pods on node-1 must be evicted and rescheduled onto node-2!
     let mut n1_down = n1.clone();
     n1_down.ready = false;
-    store.put(node_key(&n1_down.name), n1_down.encode()).unwrap();
+    store
+        .put(node_key(&n1_down.name), n1_down.encode())
+        .unwrap();
 
     assert!(
         wait_until(Duration::from_secs(3), || {

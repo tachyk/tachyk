@@ -36,7 +36,13 @@ impl DeploymentReconciler {
         let mut nodes: HashMap<String, Node> = HashMap::new();
         let mut next_seq: u64 = 1;
 
-        resync_all(&self.store, &mut deployments, &mut pods, &mut nodes, &mut next_seq);
+        resync_all(
+            &self.store,
+            &mut deployments,
+            &mut pods,
+            &mut nodes,
+            &mut next_seq,
+        );
         self.reconcile_all(&deployments, &mut pods, &nodes, &mut next_seq)
             .await;
 
@@ -166,10 +172,9 @@ impl DeploymentReconciler {
                     None => true,
                     Some(node) => {
                         !node.ready
-                            || node
-                                .taints
-                                .iter()
-                                .any(|t| t.effect == TaintEffect::NoExecute && !pod.tolerates_taint(t))
+                            || node.taints.iter().any(|t| {
+                                t.effect == TaintEffect::NoExecute && !pod.tolerates_taint(t)
+                            })
                     }
                 };
                 if unhealthy {

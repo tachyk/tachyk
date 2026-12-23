@@ -147,11 +147,7 @@ pub fn decode_put_payload(payload: &Bytes) -> Result<(Bytes, Bytes), ProtocolErr
     }
     let klen = u32::from_le_bytes(payload[0..4].try_into().expect("4")) as usize;
     let vlen = u32::from_le_bytes(payload[4..8].try_into().expect("4")) as usize;
-    if 8usize
-        .checked_add(klen)
-        .and_then(|n| n.checked_add(vlen))
-        != Some(payload.len())
-    {
+    if 8usize.checked_add(klen).and_then(|n| n.checked_add(vlen)) != Some(payload.len()) {
         return Err(ProtocolError::MalformedPayload("put lengths mismatch"));
     }
     let key = payload.slice(8..8 + klen);
@@ -250,7 +246,9 @@ pub fn decode_list_resp(payload: &Bytes) -> Result<Vec<Entry>, ProtocolError> {
         entries.push(decode_entry_at(payload, &mut pos)?);
     }
     if pos != payload.len() {
-        return Err(ProtocolError::MalformedPayload("trailing bytes in list resp"));
+        return Err(ProtocolError::MalformedPayload(
+            "trailing bytes in list resp",
+        ));
     }
     Ok(entries)
 }
@@ -283,11 +281,7 @@ pub fn decode_watch_event(payload: &Bytes) -> Result<WatchEvent, ProtocolError> 
     let revision = u64::from_le_bytes(payload[1..9].try_into().expect("8"));
     let klen = u32::from_le_bytes(payload[9..13].try_into().expect("4")) as usize;
     let vlen = u32::from_le_bytes(payload[13..17].try_into().expect("4")) as usize;
-    if 17usize
-        .checked_add(klen)
-        .and_then(|n| n.checked_add(vlen))
-        != Some(payload.len())
-    {
+    if 17usize.checked_add(klen).and_then(|n| n.checked_add(vlen)) != Some(payload.len()) {
         return Err(ProtocolError::MalformedPayload("watch event len mismatch"));
     }
     let key = payload.slice(17..17 + klen);
@@ -321,7 +315,9 @@ pub fn encode_status(st: &StoreStatus, out: &mut BytesMut) {
 
 pub fn decode_status(payload: &[u8]) -> Result<StoreStatus, ProtocolError> {
     if payload.len() != 88 {
-        return Err(ProtocolError::MalformedPayload("status payload != 88 bytes"));
+        return Err(ProtocolError::MalformedPayload(
+            "status payload != 88 bytes",
+        ));
     }
     let u = |i: usize| u64::from_le_bytes(payload[i * 8..(i + 1) * 8].try_into().expect("8"));
     Ok(StoreStatus {
@@ -352,7 +348,9 @@ pub fn encode_snapshot_stats(st: &SnapshotStats, out: &mut BytesMut) {
 
 pub fn decode_snapshot_stats(payload: &[u8]) -> Result<SnapshotStats, ProtocolError> {
     if payload.len() != 32 {
-        return Err(ProtocolError::MalformedPayload("snapshot stats != 32 bytes"));
+        return Err(ProtocolError::MalformedPayload(
+            "snapshot stats != 32 bytes",
+        ));
     }
     let u = |i: usize| u64::from_le_bytes(payload[i * 8..(i + 1) * 8].try_into().expect("8"));
     Ok(SnapshotStats {

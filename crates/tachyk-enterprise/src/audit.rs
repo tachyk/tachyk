@@ -124,7 +124,10 @@ impl TamperEvidentAuditLog {
             prev_hash: tip.clone(),
             hash: hash.clone(),
         };
-        let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
         let line = serde_json::to_string(&rec).map_err(|e| AuditChainError::Json(0, e))?;
         writeln!(file, "{line}")?;
         file.flush()?;
@@ -184,8 +187,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("chain.ndjson");
         let log = TamperEvidentAuditLog::open(&path).unwrap();
-        log.append("admin", "put", "pods/prod/api", "allow").unwrap();
-        log.append("viewer", "delete", "pods/prod/api", "deny").unwrap();
+        log.append("admin", "put", "pods/prod/api", "allow")
+            .unwrap();
+        log.append("viewer", "delete", "pods/prod/api", "deny")
+            .unwrap();
         log.append("admin", "snapshot", "cluster", "allow").unwrap();
 
         assert_eq!(verify_chain(&path).unwrap(), 3);

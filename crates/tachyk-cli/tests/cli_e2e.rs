@@ -22,7 +22,11 @@ fn cli_end_to_end_put_get_list_delete_status() {
     };
 
     let out = run(&["put", "pods/web-1", "running"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(String::from_utf8_lossy(&out.stdout).contains("OK key=pods/web-1 rev=1"));
 
     let out = run(&["put", "pods/api-1", "ready"]);
@@ -157,7 +161,9 @@ async fn cli_sigkill_serve_under_durable_client_writes_zero_data_loss() {
             .get(k.as_bytes())
             .await
             .unwrap()
-            .unwrap_or_else(|| panic!("durably acked key {k} (rev {ack_rev}) lost after server SIGKILL!"));
+            .unwrap_or_else(|| {
+                panic!("durably acked key {k} (rev {ack_rev}) lost after server SIGKILL!")
+            });
         assert!(
             got.mod_revision >= *ack_rev,
             "key {k} regressed from {ack_rev} to {}",
@@ -216,7 +222,13 @@ async fn cli_hardening_repeated_sigkill_mid_scheduling_zero_overcommit() {
         let mut srv = Command::new(bin)
             .arg("--data-dir")
             .arg(&data_dir)
-            .args(["serve", "--listen", &listen_arg, "--scheduler", "--durable-bindings"])
+            .args([
+                "serve",
+                "--listen",
+                &listen_arg,
+                "--scheduler",
+                "--durable-bindings",
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -278,7 +290,13 @@ async fn cli_hardening_repeated_sigkill_mid_scheduling_zero_overcommit() {
     let mut final_srv = Command::new(bin)
         .arg("--data-dir")
         .arg(&data_dir)
-        .args(["serve", "--listen", &listen_arg, "--scheduler", "--durable-bindings"])
+        .args([
+            "serve",
+            "--listen",
+            &listen_arg,
+            "--scheduler",
+            "--durable-bindings",
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -539,7 +557,11 @@ fn cli_hardening_3node_leader_sigkill_under_live_load_zero_data_loss() {
             .unwrap()
     };
 
-    let mut procs = vec![Some(spawn_node(0)), Some(spawn_node(1)), Some(spawn_node(2))];
+    let mut procs = vec![
+        Some(spawn_node(0)),
+        Some(spawn_node(1)),
+        Some(spawn_node(2)),
+    ];
     let eps: Vec<Endpoint> = api_ports
         .iter()
         .map(|p| Endpoint::Tcp(format!("127.0.0.1:{p}").parse().unwrap()))

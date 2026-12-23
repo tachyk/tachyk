@@ -218,14 +218,14 @@ async fn get_with_auth(
             .and_then(|h| h.to_str().ok())
         && let Some(new_tok) = fetch_bearer_token(client, www).await?
     {
-            *token = Some(new_tok);
-            let retry = build(token).send().await?;
-            if !retry.status().is_success() {
-                return Err(ImageError::RegistryStatus(
-                    retry.status().as_u16(),
-                    retry.text().await.unwrap_or_default(),
-                ));
-            }
+        *token = Some(new_tok);
+        let retry = build(token).send().await?;
+        if !retry.status().is_success() {
+            return Err(ImageError::RegistryStatus(
+                retry.status().as_u16(),
+                retry.text().await.unwrap_or_default(),
+            ));
+        }
         return Ok(retry);
     }
     if !resp.status().is_success() {
@@ -246,13 +246,12 @@ pub async fn pull_image(image_ref: &str, cache_dir: &Path) -> Result<PathBuf, Im
     fs::create_dir_all(&blobs_dir)?;
     fs::create_dir_all(&rootfs_base)?;
 
-    let scheme = if parsed.registry.starts_with("localhost")
-        || parsed.registry.starts_with("127.0.0.1")
-    {
-        "http"
-    } else {
-        "https"
-    };
+    let scheme =
+        if parsed.registry.starts_with("localhost") || parsed.registry.starts_with("127.0.0.1") {
+            "http"
+        } else {
+            "https"
+        };
     let accept_manifest = concat!(
         "application/vnd.oci.image.index.v1+json, ",
         "application/vnd.docker.distribution.manifest.list.v2+json, ",
@@ -281,7 +280,8 @@ pub async fn pull_image(image_ref: &str, cache_dir: &Path) -> Result<PathBuf, Im
             .into_iter()
             .find(|d| {
                 d.platform.as_ref().is_some_and(|p| {
-                    p.os.as_deref() == Some("linux") && p.architecture.as_deref() == Some(target_arch)
+                    p.os.as_deref() == Some("linux")
+                        && p.architecture.as_deref() == Some(target_arch)
                 })
             })
             .ok_or_else(|| {
@@ -474,7 +474,10 @@ mod tests {
             b.into_inner().unwrap().finish().unwrap();
         }
         unpack_layer_tar(&l1, &rootfs, true).unwrap();
-        assert_eq!(fs::read_to_string(rootfs.join("etc/keep.txt")).unwrap(), "hello");
+        assert_eq!(
+            fs::read_to_string(rootfs.join("etc/keep.txt")).unwrap(),
+            "hello"
+        );
         assert!(rootfs.join("etc/old.txt").exists());
 
         // Layer 2: whiteout etc/old.txt

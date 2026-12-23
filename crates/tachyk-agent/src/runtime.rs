@@ -185,7 +185,10 @@ fn probe_cgroups_v2() -> (bool, bool) {
     if !mounted {
         return (false, false);
     }
-    let test_dir = PathBuf::from(format!("/sys/fs/cgroup/tachyk-probe-{}", std::process::id()));
+    let test_dir = PathBuf::from(format!(
+        "/sys/fs/cgroup/tachyk-probe-{}",
+        std::process::id()
+    ));
     let writable = if fs::create_dir(&test_dir).is_ok() {
         let _ = fs::remove_dir(&test_dir);
         true
@@ -290,9 +293,7 @@ pub fn spawn_pod_process(
             write_oci_config(&workdir, &program, &full_args, node_name, pod)?;
             oci_cleanup = Some((binary.clone(), cid.clone()));
             let mut c = Command::new(binary);
-            c.args(["run", "--bundle"])
-                .arg(&workdir)
-                .arg(&cid);
+            c.args(["run", "--bundle"]).arg(&workdir).arg(&cid);
             c
         }
         RuntimeBackendKind::LinuxNs { uts_ipc } => {
@@ -596,10 +597,14 @@ pub fn build_oci_config_json(
         envs.join(", "),
         json_escape(root_path),
         json_escape(&pod.name),
-        mounts.join(",
-"),
-        namespaces.join(",
-"),
+        mounts.join(
+            ",
+"
+        ),
+        namespaces.join(
+            ",
+"
+        ),
         mappings_block
     )
 }
@@ -636,7 +641,10 @@ pub async fn terminate_process_group(
         }
     }
 
-    if tokio::time::timeout(grace_period, child.wait()).await.is_err() {
+    if tokio::time::timeout(grace_period, child.wait())
+        .await
+        .is_err()
+    {
         #[cfg(unix)]
         if pgid > 0 {
             unsafe {
@@ -698,8 +706,14 @@ mod oci_tests {
         assert!(json.contains(r#""destination": "/usr""#));
         assert!(json.contains(r#""options": ["rbind", "ro"]"#));
         assert!(json.contains(r#""type": "RLIMIT_NOFILE""#));
-        assert!(!json.contains(r#""type": "user""#), "root OCI spec must not force userns");
-        assert!(!json.contains("uidMappings"), "root OCI spec must not emit uidMappings");
+        assert!(
+            !json.contains(r#""type": "user""#),
+            "root OCI spec must not force userns"
+        );
+        assert!(
+            !json.contains("uidMappings"),
+            "root OCI spec must not emit uidMappings"
+        );
     }
 
     #[test]

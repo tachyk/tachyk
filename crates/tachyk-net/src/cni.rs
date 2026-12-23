@@ -231,12 +231,18 @@ pub fn setup_pod_network(
 ) -> Result<Ipv4Addr, CniError> {
     let cfg = build_bridge_cni_config("tachyk-net", "tachyk0", ipam);
     if cni_bin_dir.join(&cfg.plugin_type).is_file()
-        && let Ok(Some(res)) =
-            invoke_cni_plugin(cni_bin_dir, CniCommand::Add, container_id, netns_path, "eth0", &cfg)
-            && let Some(first) = res.ips.first()
-            && let Some(ip_str) = first.address.split('/').next()
-            && let Ok(ip) = ip_str.parse::<Ipv4Addr>()
-        {
+        && let Ok(Some(res)) = invoke_cni_plugin(
+            cni_bin_dir,
+            CniCommand::Add,
+            container_id,
+            netns_path,
+            "eth0",
+            &cfg,
+        )
+        && let Some(first) = res.ips.first()
+        && let Some(ip_str) = first.address.split('/').next()
+        && let Ok(ip) = ip_str.parse::<Ipv4Addr>()
+    {
         return Ok(ip);
     }
     ipam.allocate(container_id)
@@ -259,7 +265,10 @@ mod tests {
         // Idempotent re-allocation for same container
         assert_eq!(small.allocate("pod-a").unwrap(), ip1);
         // Exhausted for new container
-        assert!(matches!(small.allocate("pod-b"), Err(CniError::SubnetExhausted)));
+        assert!(matches!(
+            small.allocate("pod-b"),
+            Err(CniError::SubnetExhausted)
+        ));
         // Release frees slot
         assert_eq!(small.release("pod-a"), Some(ip1));
         assert_eq!(small.allocate("pod-b").unwrap(), ip1);

@@ -8,9 +8,8 @@ mod sched_cli;
 mod sec_cli;
 
 use bytes::Bytes;
-use sched_cli::{DeployCmd, NodeCmd, PodCmd};
-use tachyk_scheduler::{DeploymentReconciler, ReconcilerConfig, Scheduler, SchedulerConfig};
 use clap::{Parser, Subcommand};
+use sched_cli::{DeployCmd, NodeCmd, PodCmd};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -18,6 +17,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 use tachyk_api::{Client, Endpoint, Server, ServerSecurity};
+use tachyk_scheduler::{DeploymentReconciler, ReconcilerConfig, Scheduler, SchedulerConfig};
 use tachyk_store::{Store, StoreConfig, WatchEventKind};
 
 #[derive(Parser, Debug)]
@@ -28,7 +28,12 @@ use tachyk_store::{Store, StoreConfig, WatchEventKind};
 )]
 struct Cli {
     /// Directory storing WAL and snapshot files (used for local mode and \`serve\`).
-    #[arg(long, env = "TACHYK_DATA_DIR", default_value = "./.tachyk-data", global = true)]
+    #[arg(
+        long,
+        env = "TACHYK_DATA_DIR",
+        default_value = "./.tachyk-data",
+        global = true
+    )]
     data_dir: PathBuf,
 
     /// Remote tachyk daemon endpoint (e.g. \`127.0.0.1:7443\` or \`unix:///tmp/tachyk.sock\`).
@@ -433,7 +438,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 });
                 raft_shutdown_tx = Some(rtx);
                 raft_handle = Some(rh);
-                Server::bind_with_options(&endpoint, Arc::clone(&store), Some(raft), security).await?
+                Server::bind_with_options(&endpoint, Arc::clone(&store), Some(raft), security)
+                    .await?
             } else {
                 Server::bind_with_options(&endpoint, Arc::clone(&store), None, security).await?
             };
@@ -457,13 +463,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if scheduler {
                 let mut rx1 = stop_tx.subscribe();
                 bg_tasks.push(tokio::spawn(
-                    Scheduler::new(
-                        Arc::clone(&store),
-                        SchedulerConfig { durable_bindings },
-                    )
-                    .run(async move {
-                        let _ = rx1.recv().await;
-                    }),
+                    Scheduler::new(Arc::clone(&store), SchedulerConfig { durable_bindings }).run(
+                        async move {
+                            let _ = rx1.recv().await;
+                        },
+                    ),
                 ));
                 let mut rx2 = stop_tx.subscribe();
                 bg_tasks.push(tokio::spawn(
@@ -558,10 +562,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         },
         Commands::License { cmd } => match cmd {
             LicenseCmd::Verify { file, pubkey_b64 } => {
-                let payload = tachyk_enterprise::license::verify_license_file(
-                    &file,
-                    pubkey_b64.as_deref(),
-                )?;
+                let payload =
+                    tachyk_enterprise::license::verify_license_file(&file, pubkey_b64.as_deref())?;
                 println!(
                     "License VALID: org={} tier={:?} max_nodes={} expires_at={} features={}",
                     payload.org,
@@ -588,7 +590,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                             p.tier, p.org, p.max_nodes, p.expires_at
                         ),
                         Err(e) => {
-                            return Err(format!("invalid license at {}: {e}", path.display()).into());
+                            return Err(
+                                format!("invalid license at {}: {e}", path.display()).into()
+                            );
                         }
                     }
                 }
@@ -627,13 +631,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             durable_ops_per_thread,
             manifests,
         } => {
-            sec_cli::run_bench_security(
-                threads,
-                ops_per_thread,
-                durable_ops_per_thread,
-                manifests,
-            )
-            .await?;
+            sec_cli::run_bench_security(threads, ops_per_thread, durable_ops_per_thread, manifests)
+                .await?;
         }
         Commands::Node { cmd } => {
             sched_cli::run_node_cmd(&cli.data_dir, cli.addr.as_deref(), cmd).await?;
@@ -665,7 +664,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 work_dir,
                 heartbeat_ms,
                 durable,
-            ).await?;
+            )
+            .await?;
         }
         Commands::BenchAgent {
             pods,
@@ -829,7 +829,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Watch { prefix, count } => {
             let Some(addr) = &cli.addr else {
-                return Err("watch requires --addr <endpoint> to connect to a running tachyk serve".into());
+                return Err(
+                    "watch requires --addr <endpoint> to connect to a running tachyk serve".into(),
+                );
             };
             let client = Client::connect(&Endpoint::parse(addr)?).await?;
             let mut stream = client.watch(prefix.as_bytes()).await?;
@@ -1008,7 +1010,11 @@ async fn run_remote_bench(
         let per = key_count / threads;
         for tid in 0..threads {
             let start = tid * per;
-            let end = if tid + 1 == threads { key_count } else { start + per };
+            let end = if tid + 1 == threads {
+                key_count
+            } else {
+                start + per
+            };
             let ep = endpoint.clone();
             let ks = Arc::clone(&keys);
             let pl = Arc::clone(&payload);
@@ -1040,7 +1046,11 @@ async fn run_remote_bench(
             std::hint::black_box(got);
             lats.push(s.elapsed().as_nanos() as u64);
         }
-        results.push(summarize("remote_read (1T)", &mut lats, t0.elapsed().as_secs_f64()));
+        results.push(summarize(
+            "remote_read (1T)",
+            &mut lats,
+            t0.elapsed().as_secs_f64(),
+        ));
     }
 
     // 2. Remote Read MT
@@ -1068,7 +1078,11 @@ async fn run_remote_bench(
         for t in tasks {
             all.extend(t.await?);
         }
-        results.push(summarize("remote_read (MT)", &mut all, t0.elapsed().as_secs_f64()));
+        results.push(summarize(
+            "remote_read (MT)",
+            &mut all,
+            t0.elapsed().as_secs_f64(),
+        ));
     }
 
     // 3. Remote Hot-Path Write (async WAL) 1T
@@ -1081,7 +1095,11 @@ async fn run_remote_bench(
             cli.put(&keys[i % key_count], &payload, false).await?;
             lats.push(s.elapsed().as_nanos() as u64);
         }
-        results.push(summarize("remote_hot_write_async (1T)", &mut lats, t0.elapsed().as_secs_f64()));
+        results.push(summarize(
+            "remote_hot_write_async (1T)",
+            &mut lats,
+            t0.elapsed().as_secs_f64(),
+        ));
     }
 
     // 4. Remote Hot-Path Write (async WAL) MT
@@ -1099,7 +1117,9 @@ async fn run_remote_bench(
                 let off = tid * 997;
                 for i in 0..ops_per {
                     let s = Instant::now();
-                    cli.put(&ks[(off + i) % ks.len()], &pl, false).await.expect("put");
+                    cli.put(&ks[(off + i) % ks.len()], &pl, false)
+                        .await
+                        .expect("put");
                     local.push(s.elapsed().as_nanos() as u64);
                 }
                 local
@@ -1109,7 +1129,11 @@ async fn run_remote_bench(
         for t in tasks {
             all.extend(t.await?);
         }
-        results.push(summarize("remote_hot_write_async (MT)", &mut all, t0.elapsed().as_secs_f64()));
+        results.push(summarize(
+            "remote_hot_write_async (MT)",
+            &mut all,
+            t0.elapsed().as_secs_f64(),
+        ));
     }
 
     // 5. Remote Durable Write (FLAG_DURABLE) 1T
@@ -1123,7 +1147,11 @@ async fn run_remote_bench(
             cli.put(&keys[i % key_count], &payload, true).await?;
             lats.push(s.elapsed().as_nanos() as u64);
         }
-        results.push(summarize("remote_durable_write (1T)", &mut lats, t0.elapsed().as_secs_f64()));
+        results.push(summarize(
+            "remote_durable_write (1T)",
+            &mut lats,
+            t0.elapsed().as_secs_f64(),
+        ));
     }
 
     // 6. Remote Durable Write (FLAG_DURABLE, group commit) MT
@@ -1141,7 +1169,9 @@ async fn run_remote_bench(
                 let off = tid * 1009;
                 for i in 0..ops_per {
                     let s = Instant::now();
-                    cli.put(&ks[(off + i) % ks.len()], &pl, true).await.expect("durable put");
+                    cli.put(&ks[(off + i) % ks.len()], &pl, true)
+                        .await
+                        .expect("durable put");
                     local.push(s.elapsed().as_nanos() as u64);
                 }
                 local
@@ -1151,7 +1181,11 @@ async fn run_remote_bench(
         for t in tasks {
             all.extend(t.await?);
         }
-        results.push(summarize("remote_durable_write (MT)", &mut all, t0.elapsed().as_secs_f64()));
+        results.push(summarize(
+            "remote_durable_write (MT)",
+            &mut all,
+            t0.elapsed().as_secs_f64(),
+        ));
     }
 
     // 7. Remote Prefix Scan (100 matches / 10k keys)
@@ -1167,7 +1201,11 @@ async fn run_remote_bench(
             std::hint::black_box(list);
             lats.push(s.elapsed().as_nanos() as u64);
         }
-        results.push(summarize("remote_list_prefix (100/10k)", &mut lats, t0.elapsed().as_secs_f64()));
+        results.push(summarize(
+            "remote_list_prefix (100/10k)",
+            &mut lats,
+            t0.elapsed().as_secs_f64(),
+        ));
     }
 
     print_bench_table(&results);
@@ -1211,7 +1249,11 @@ fn run_local_bench(
             f.sync_data()?;
             lats.push(s.elapsed().as_nanos() as u64);
         }
-        summarize("baseline_sync_fdatasync (1T)", &mut lats, t0.elapsed().as_secs_f64())
+        summarize(
+            "baseline_sync_fdatasync (1T)",
+            &mut lats,
+            t0.elapsed().as_secs_f64(),
+        )
     };
 
     let store_dir = tmp.path().join("store");
@@ -1310,7 +1352,11 @@ fn run_local_bench(
         for h in handles {
             all_lats.extend(h.join().expect("worker"));
         }
-        summarize("in_memory_read (MT)", &mut all_lats, t0.elapsed().as_secs_f64())
+        summarize(
+            "in_memory_read (MT)",
+            &mut all_lats,
+            t0.elapsed().as_secs_f64(),
+        )
     };
 
     let durable_mt = {
@@ -1340,7 +1386,11 @@ fn run_local_bench(
         for h in handles {
             all_lats.extend(h.join().expect("worker"));
         }
-        summarize("durable_group_commit_write (MT)", &mut all_lats, t0.elapsed().as_secs_f64())
+        summarize(
+            "durable_group_commit_write (MT)",
+            &mut all_lats,
+            t0.elapsed().as_secs_f64(),
+        )
     };
 
     let prefix_scan = {
@@ -1353,7 +1403,11 @@ fn run_local_bench(
             std::hint::black_box(list);
             lats.push(s.elapsed().as_nanos() as u64);
         }
-        summarize("list_prefix (100 matches / 10k)", &mut lats, t0.elapsed().as_secs_f64())
+        summarize(
+            "list_prefix (100 matches / 10k)",
+            &mut lats,
+            t0.elapsed().as_secs_f64(),
+        )
     };
 
     let (rss_end, hwm_end) = read_proc_rss_kib();

@@ -5,8 +5,8 @@ use tachyk_api::{ApiError, Client, Endpoint, Server, ServerSecurity};
 use tachyk_compat::{K8sResource, parse_k8s_yaml};
 use tachyk_net::Service;
 use tachyk_scheduler::{
-    DeploymentReconciler, Node, Pod, PodPhase, ReconcilerConfig, Scheduler, node_key,
-    SchedulerConfig,
+    DeploymentReconciler, Node, Pod, PodPhase, ReconcilerConfig, Scheduler, SchedulerConfig,
+    node_key,
 };
 use tachyk_security::{
     AuditLogger, PolicyRule, RbacEngine, Role, RoleBinding, Verb, build_client_tls_config,
@@ -65,7 +65,10 @@ async fn mtls_tls13_handshake_accepts_valid_and_rejects_untrusted() {
         .await
         .unwrap();
     client.ping().await.unwrap();
-    client.put(b"pods/default/tls-ok", b"yes", true).await.unwrap();
+    client
+        .put(b"pods/default/tls-ok", b"yes", true)
+        .await
+        .unwrap();
     let got = client.get(b"pods/default/tls-ok").await.unwrap().unwrap();
     assert_eq!(got.value.as_ref(), b"yes");
 
@@ -180,7 +183,13 @@ async fn rbac_enforcement_matrix_and_audit_log() {
     let mut viewer = Client::connect_tls(&ep, viewer_tls.clone(), "localhost")
         .await
         .unwrap();
-    assert!(viewer.get(b"pods/team-a/shared-pod").await.unwrap().is_some());
+    assert!(
+        viewer
+            .get(b"pods/team-a/shared-pod")
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(viewer.list_prefix(b"pods/").await.unwrap().len(), 2);
     let viewer_put = viewer.put(b"pods/team-a/bad", b"x", false).await;
     assert!(

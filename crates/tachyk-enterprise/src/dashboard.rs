@@ -134,8 +134,14 @@ async fn handle_dash_conn(
 
     match path {
         "/" | "/index.html" => {
-            write_resp(&mut stream, 200, "OK", "text/html; charset=utf-8", DASHBOARD_HTML.as_bytes())
-                .await
+            write_resp(
+                &mut stream,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                DASHBOARD_HTML.as_bytes(),
+            )
+            .await
         }
         "/api/metrics" => {
             let st = store.status();
@@ -185,16 +191,19 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
         store.put(b"nodes/n1".to_vec(), b"ready".to_vec()).unwrap();
-        store.put(b"pods/default/p1".to_vec(), b"run".to_vec()).unwrap();
+        store
+            .put(b"pods/default/p1".to_vec(), b"run".to_vec())
+            .unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = oneshot::channel::<()>();
         let srv = tokio::spawn(async move {
-            let _ = serve_dashboard_on_listener(listener, store, "single-node".to_string(), async {
-                let _ = rx.await;
-            })
-            .await;
+            let _ =
+                serve_dashboard_on_listener(listener, store, "single-node".to_string(), async {
+                    let _ = rx.await;
+                })
+                .await;
         });
 
         for (path, needle) in [
@@ -203,15 +212,23 @@ mod tests {
             ("/api/cluster", r#""nodes":1"#),
         ] {
             let mut s = TcpStream::connect(addr).await.unwrap();
-            s.write_all(format!("GET {path} HTTP/1.1
+            s.write_all(
+                format!(
+                    "GET {path} HTTP/1.1
 Host: localhost
 
-").as_bytes())
-                .await
-                .unwrap();
+"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
             let mut resp = String::new();
             s.read_to_string(&mut resp).await.unwrap();
-            assert!(resp.contains("200 OK"), "unexpected response for {path}: {resp}");
+            assert!(
+                resp.contains("200 OK"),
+                "unexpected response for {path}: {resp}"
+            );
             assert!(resp.contains(needle), "missing '{needle}' in {resp}");
         }
 

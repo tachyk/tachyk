@@ -63,12 +63,7 @@ async fn start_control_plane(
     (dir, bound, stop_tx, srv_handle)
 }
 
-async fn wait_for_pod_phase(
-    ep: &Endpoint,
-    key: &str,
-    want: PodPhase,
-    timeout: Duration,
-) -> Pod {
+async fn wait_for_pod_phase(ep: &Endpoint, key: &str, want: PodPhase, timeout: Duration) -> Pod {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut cli = Client::connect(ep).await.unwrap();
     loop {
@@ -293,7 +288,10 @@ async fn agent_e2e_pod_deletion_stops_long_running_process_cleanly() {
     cli.put(key.as_bytes(), &pod.encode(), false).await.unwrap();
 
     let running = wait_for_pod_phase(&ep, &key, PodPhase::Running, Duration::from_secs(5)).await;
-    let pid = running.runtime_status.pid.expect("running pod must have pid");
+    let pid = running
+        .runtime_status
+        .pid
+        .expect("running pod must have pid");
     assert!(pid > 0);
 
     // Delete pod -> agent must terminate process group cleanly

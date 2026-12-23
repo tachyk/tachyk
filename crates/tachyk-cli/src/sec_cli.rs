@@ -126,8 +126,12 @@ pub fn run_rbac_cmd(cmd: RbacCmd) -> Result<(), Box<dyn std::error::Error>> {
         }
         RbacCmd::Roles => {
             println!("Built-in RBAC roles:");
-            println!("  admin  -> verbs=[*] prefixes=[*] namespaces=[*] (bound to subject 'admin')");
-            println!("  viewer -> verbs=[get,list,watch,cluster] prefixes=[*] namespaces=[*] (bound to subject 'viewer')");
+            println!(
+                "  admin  -> verbs=[*] prefixes=[*] namespaces=[*] (bound to subject 'admin')"
+            );
+            println!(
+                "  viewer -> verbs=[get,list,watch,cluster] prefixes=[*] namespaces=[*] (bound to subject 'viewer')"
+            );
         }
     }
     Ok(())
@@ -147,7 +151,10 @@ pub async fn run_apply_cmd(
         for r in &resources {
             println!("[dry-run] {} -> {}", r.kind_name(), r.store_key());
         }
-        println!("dry-run parsed {} Kubernetes resources cleanly", resources.len());
+        println!(
+            "dry-run parsed {} Kubernetes resources cleanly",
+            resources.len()
+        );
         return Ok(());
     }
 
@@ -264,8 +271,7 @@ async fn bench_endpoint_mode(
     // 2. Hot Write 8T
     let hot_m = run_worker_phase(&actual, client_tls.clone(), threads, ops_per_thread, 1).await?;
     // 3. Durable Write 8T
-    let dur_m =
-        run_worker_phase(&actual, client_tls, threads, durable_ops_per_thread, 2).await?;
+    let dur_m = run_worker_phase(&actual, client_tls, threads, durable_ops_per_thread, 2).await?;
 
     let _ = tx.send(());
     let _ = srv.await;
@@ -464,7 +470,8 @@ pub async fn run_bench_security(
 
     let apply_dir = TempDir::new()?;
     let apply_store = Arc::new(Store::open(apply_dir.path(), StoreConfig::default())?);
-    let apply_srv = Server::bind(&Endpoint::parse("127.0.0.1:0")?, Arc::clone(&apply_store)).await?;
+    let apply_srv =
+        Server::bind(&Endpoint::parse("127.0.0.1:0")?, Arc::clone(&apply_store)).await?;
     let apply_ep = apply_srv.local_endpoint()?;
     let (atx, arx) = oneshot::channel::<()>();
     let srv_h = tokio::spawn(async move {

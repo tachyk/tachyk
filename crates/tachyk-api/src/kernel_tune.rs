@@ -129,7 +129,10 @@ pub fn set_tcp_quickack(stream: &TcpStream) {
 
 /// Creates a tuned TCP listener with SO_REUSEADDR, best-effort SO_REUSEPORT, TCP_NODELAY,
 /// and 512 KiB send/receive buffers. Returns `(TcpListener, reuseport_active)`.
-pub fn bind_tuned_tcp_listener(addr: SocketAddr, enable_reuseport: bool) -> io::Result<(TcpListener, bool)> {
+pub fn bind_tuned_tcp_listener(
+    addr: SocketAddr,
+    enable_reuseport: bool,
+) -> io::Result<(TcpListener, bool)> {
     let domain = if addr.is_ipv6() {
         Domain::IPV6
     } else {

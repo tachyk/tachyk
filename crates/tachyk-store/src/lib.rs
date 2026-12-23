@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tachyk_wal::format::{SnapshotEntry, WalOp};
-use tachyk_wal::{DurabilityToken, RecoveryStats, SnapshotStats, Wal, WalConfig, WalError, WalRuntimeInfo};
+use tachyk_wal::{
+    DurabilityToken, RecoveryStats, SnapshotStats, Wal, WalConfig, WalError, WalRuntimeInfo,
+};
 use thiserror::Error;
 use tokio::sync::broadcast;
 
@@ -349,7 +351,9 @@ impl Store {
                 .filter(|e| e.mod_revision <= target_revision)
                 .cloned();
         }
-        let pos = slot.history.partition_point(|v| v.revision <= target_revision);
+        let pos = slot
+            .history
+            .partition_point(|v| v.revision <= target_revision);
         if pos == 0 {
             return None;
         }
@@ -577,7 +581,11 @@ mod tests {
                 .value,
             Bytes::from_static(b"running")
         );
-        assert!(store.get_at_revision(b"pods/default/api-1", del.revision).is_none());
+        assert!(
+            store
+                .get_at_revision(b"pods/default/api-1", del.revision)
+                .is_none()
+        );
         assert_eq!(store.live_keys(), 2);
     }
 
