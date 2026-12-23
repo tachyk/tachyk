@@ -10,6 +10,7 @@ mod networking;
 mod openapi;
 mod patch;
 mod policy_resources;
+mod protobuf;
 mod resources;
 mod streaming;
 use serde::Deserialize;
