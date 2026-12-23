@@ -1,0 +1,1379 @@
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+use std::time::Duration;
+use tachyk_compat::http_shim::{
+    HttpAuthConfig, HttpShimConfig, serve_k8s_http_on_listener_with_config,
+};
+use tachyk_net::{
+    EndpointIdentity, GatewayRouter, HttpBackendRef, HttpPathMatch, HttpRoute, HttpRouteMatch,
+    HttpRouteRule, LabelSelector, NetworkPolicy, NetworkPolicyEngine, NetworkPolicyIngressRule,
+    NetworkPolicyPeer, NetworkPolicyPort, PathMatchType, PolicyDirection, PolicyProtocol,
+    PolicyVerdict, RouteRequest,
+};
+use tachyk_security::{RbacEngine, RoleBinding};
+use tachyk_store::{Store, StoreConfig};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+async fn spawn_shim(
+    cfg: HttpShimConfig,
+) -> (
+    TempDir,
+    SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = serve_k8s_http_on_listener_with_config(listener, store, cfg, async move {
+            let _ = rx.await;
+        })
+        .await;
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    (dir, addr, tx, handle)
+}
+
+async fn http_req(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    content_type: Option<&str>,
+    auth_header: Option<&str>,
+    body: Option<&str>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let payload = body.unwrap_or("");
+    let ct = content_type.unwrap_or("application/json");
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    if let Some(auth) = auth_header {
+        req.push_str(&format!("Authorization: {auth}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(payload);
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, rest) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let body_out = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        decode_chunked(rest)
+    } else {
+        rest.to_string()
+    };
+    (status, body_out)
+}
+
+fn decode_chunked(mut s: &str) -> String {
+    let mut out = String::new();
+    while let Some((len_hex, rest)) = s.split_once("\r\n") {
+        let len = usize::from_str_radix(len_hex.trim(), 16).unwrap_or(0);
+        if len == 0 {
+            break;
+        }
+        if rest.len() < len {
+            out.push_str(rest);
+            break;
+        }
+        out.push_str(&rest[..len]);
+        s = rest.get(len + 2..).unwrap_or("");
+    }
+    out
+}
+
+async fn open_watch(addr: SocketAddr, path: &str) -> BufReader<TcpStream> {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1
+
+"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let mut status_ok = false;
+    loop {
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        if line.contains("200 OK") {
+            status_ok = true;
+        }
+        if line == "\r\n" || line.is_empty() {
+            break;
+        }
+    }
+    assert!(status_ok, "watch stream must return 200 OK for {path}");
+    reader
+}
+
+async fn read_watch_until(reader: &mut BufReader<TcpStream>, needle: &str) -> String {
+    let mut acc = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let mut line = String::new();
+        match tokio::time::timeout(Duration::from_millis(500), reader.read_line(&mut line)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(_)) => {
+                acc.push_str(&line);
+                if acc.contains(needle) {
+                    return acc;
+                }
+            }
+            _ => continue,
+        }
+    }
+    acc
+}
+
+#[tokio::test]
+async fn conformance_01_api_discovery_health_and_openapi_v2() {
+    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig::default()).await;
+
+    // Health endpoints
+    for ep in ["/healthz", "/livez", "/readyz"] {
+        let (st, body) = http_req(addr, "GET", ep, None, None, None).await;
+        assert_eq!(st, 200, "{ep} must return 200");
+        assert_eq!(body.trim(), "ok");
+    }
+
+    // /version
+    let (st, body) = http_req(addr, "GET", "/version", None, None, None).await;
+    assert_eq!(st, 200);
+    let ver: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(ver["major"], "1");
+    assert_eq!(ver["minor"], "38");
+    assert!(ver["gitVersion"].as_str().unwrap().starts_with("v1.38."));
+
+    // /api and /api/v1
+    let (st, body) = http_req(addr, "GET", "/api", None, None, None).await;
+    assert_eq!(st, 200);
+    let api: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(api["kind"], "APIVersions");
+    assert_eq!(api["versions"], json!(["v1"]));
+
+    let (st, body) = http_req(addr, "GET", "/api/v1", None, None, None).await;
+    assert_eq!(st, 200);
+    let v1: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v1["kind"], "APIResourceList");
+    assert_eq!(v1["groupVersion"], "v1");
+    let v1_names: Vec<&str> = v1["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["name"].as_str())
+        .collect();
+    for expected in [
+        "pods",
+        "pods/status",
+        "services",
+        "configmaps",
+        "secrets",
+        "namespaces",
+        "nodes",
+        "endpoints",
+        "events",
+        "serviceaccounts",
+        "persistentvolumes",
+        "persistentvolumeclaims",
+    ] {
+        assert!(
+            v1_names.contains(&expected),
+            "missing /api/v1 resource {expected}"
+        );
+    }
+
+    // /apis + single-group /apis/{group} + /apis/{group}/{version}
+    let (st, body) = http_req(addr, "GET", "/apis", None, None, None).await;
+    assert_eq!(st, 200);
+    let apis: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(apis["kind"], "APIGroupList");
+
+    for (group, version) in [
+        ("apps", "v1"),
+        ("batch", "v1"),
+        ("apiextensions.k8s.io", "v1"),
+        ("admissionregistration.k8s.io", "v1"),
+        ("networking.k8s.io", "v1"),
+        ("gateway.networking.k8s.io", "v1"),
+    ] {
+        let (st, gbody) = http_req(addr, "GET", &format!("/apis/{group}"), None, None, None).await;
+        assert_eq!(st, 200, "/apis/{group} must return 200");
+        let grp: Value = serde_json::from_str(&gbody).unwrap();
+        assert_eq!(grp["kind"], "APIGroup");
+        assert_eq!(grp["name"], group);
+
+        let (st, gvbody) = http_req(
+            addr,
+            "GET",
+            &format!("/apis/{group}/{version}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "/apis/{group}/{version} must return 200");
+        let rl: Value = serde_json::from_str(&gvbody).unwrap();
+        assert_eq!(rl["kind"], "APIResourceList");
+        assert_eq!(rl["groupVersion"], format!("{group}/{version}"));
+    }
+
+    // /openapi/v2
+    let (st, body) = http_req(addr, "GET", "/openapi/v2", None, None, None).await;
+    assert_eq!(st, 200);
+    let doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc["swagger"], "2.0");
+    assert!(
+        doc["paths"]
+            .as_object()
+            .unwrap()
+            .contains_key("/api/v1/namespaces/{namespace}/pods")
+    );
+    assert!(
+        doc["definitions"]
+            .as_object()
+            .unwrap()
+            .contains_key("io.k8s.api.core.v1.Pod")
+    );
+
+    let _ = stop.send(());
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn conformance_02_resource_lifecycle_selectors_and_validation() {
+    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig::default()).await;
+
+    // Lifecycle matrix across core, apps, batch resources
+    let cases = [
+        ("/api/v1/namespaces/default/pods", "pod-a", "Pod"),
+        ("/api/v1/namespaces/default/configmaps", "cm-a", "ConfigMap"),
+        ("/api/v1/namespaces/default/secrets", "sec-a", "Secret"),
+        ("/api/v1/namespaces/default/services", "svc-a", "Service"),
+        ("/api/v1/namespaces/default/endpoints", "ep-a", "Endpoints"),
+        ("/api/v1/namespaces/default/events", "ev-a", "Event"),
+        (
+            "/api/v1/namespaces/default/serviceaccounts",
+            "sa-a",
+            "ServiceAccount",
+        ),
+        (
+            "/api/v1/namespaces/default/persistentvolumeclaims",
+            "pvc-a",
+            "PersistentVolumeClaim",
+        ),
+        ("/api/v1/namespaces", "ns-a", "Namespace"),
+        ("/api/v1/nodes", "node-a", "Node"),
+        ("/api/v1/persistentvolumes", "pv-a", "PersistentVolume"),
+        (
+            "/apis/apps/v1/namespaces/default/deployments",
+            "dep-a",
+            "Deployment",
+        ),
+        (
+            "/apis/apps/v1/namespaces/default/replicasets",
+            "rs-a",
+            "ReplicaSet",
+        ),
+        (
+            "/apis/apps/v1/namespaces/default/statefulsets",
+            "sts-a",
+            "StatefulSet",
+        ),
+        (
+            "/apis/apps/v1/namespaces/default/daemonsets",
+            "ds-a",
+            "DaemonSet",
+        ),
+        ("/apis/batch/v1/namespaces/default/jobs", "job-a", "Job"),
+        (
+            "/apis/batch/v1/namespaces/default/cronjobs",
+            "cj-a",
+            "CronJob",
+        ),
+    ];
+
+    for (collection, name, expected_kind) in cases {
+        let manifest = json!({
+            "metadata": {
+                "name": name,
+                "labels": { "suite": "conformance", "tier": "core" }
+            },
+            "spec": { "replicas": 1 }
+        })
+        .to_string();
+
+        // POST -> 201
+        let (st, created) = http_req(addr, "POST", collection, None, None, Some(&manifest)).await;
+        assert_eq!(st, 201, "POST {collection} failed: {created}");
+        let cval: Value = serde_json::from_str(&created).unwrap();
+        assert_eq!(cval["kind"], expected_kind);
+        assert_eq!(cval["metadata"]["name"], name);
+        let uid = cval["metadata"]["uid"].as_str().unwrap().to_string();
+        let rv1 = cval["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Duplicate POST -> 409 AlreadyExists
+        let (st, dup) = http_req(addr, "POST", collection, None, None, Some(&manifest)).await;
+        assert_eq!(
+            st, 409,
+            "duplicate POST {collection} must return 409: {dup}"
+        );
+
+        // GET item -> 200
+        let item_path = format!("{collection}/{name}");
+        let (st, got) = http_req(addr, "GET", &item_path, None, None, None).await;
+        assert_eq!(st, 200);
+        let gval: Value = serde_json::from_str(&got).unwrap();
+        assert_eq!(gval["metadata"]["uid"], uid);
+
+        // LIST with labelSelector and fieldSelector
+        let (st, listed) = http_req(
+            addr,
+            "GET",
+            &format!(
+                "{collection}?labelSelector=suite=conformance&fieldSelector=metadata.name={name}"
+            ),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let lval: Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(lval["items"].as_array().unwrap().len(), 1);
+
+        // PUT with matching resourceVersion -> 200 + UID preserved
+        let updated_manifest = json!({
+            "metadata": {
+                "name": name,
+                "resourceVersion": rv1,
+                "labels": { "suite": "conformance", "tier": "updated" }
+            },
+            "spec": { "replicas": 2 }
+        })
+        .to_string();
+        let (st, put_resp) =
+            http_req(addr, "PUT", &item_path, None, None, Some(&updated_manifest)).await;
+        assert_eq!(st, 200, "PUT {item_path} failed: {put_resp}");
+        let pval: Value = serde_json::from_str(&put_resp).unwrap();
+        assert_eq!(
+            pval["metadata"]["uid"], uid,
+            "PUT must preserve metadata.uid"
+        );
+        assert_eq!(pval["spec"]["replicas"], 2);
+
+        // DELETE -> 200, second DELETE -> 404
+        let (st, del_resp) = http_req(addr, "DELETE", &item_path, None, None, None).await;
+        assert_eq!(st, 200);
+        let dval: Value = serde_json::from_str(&del_resp).unwrap();
+        assert_eq!(dval["status"], "Success");
+
+        let (st, _) = http_req(addr, "DELETE", &item_path, None, None, None).await;
+        assert_eq!(st, 404);
+    }
+
+    // Validation edge cases:
+    // 1. PUT on non-existent resource -> 404
+    let (st, _) = http_req(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/configmaps/does-not-exist",
+        None,
+        None,
+        Some(r#"{"metadata":{"name":"does-not-exist"}}"#),
+    )
+    .await;
+    assert_eq!(st, 404);
+
+    // 2. POST with namespace mismatch -> 400
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/ns-one/configmaps",
+        None,
+        None,
+        Some(r#"{"metadata":{"name":"bad-ns","namespace":"ns-two"}}"#),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // 3. PUT with name mismatch -> 400
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        None,
+        None,
+        Some(r#"{"metadata":{"name":"good-name"}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let (st, _) = http_req(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/configmaps/good-name",
+        None,
+        None,
+        Some(r#"{"metadata":{"name":"wrong-name"}}"#),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // 4. Unknown path -> 404, invalid method -> 405
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/apis/nonexistent.io/v1/things",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 404);
+    let (st, _) = http_req(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 405);
+
+    let _ = stop.send(());
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn conformance_03_optimistic_concurrency_rv_monotonicity_and_watch() {
+    let cfg = HttpShimConfig {
+        bookmark_interval: Duration::from_millis(80),
+        ..HttpShimConfig::default()
+    };
+    let (_dir, addr, stop, handle) = spawn_shim(cfg).await;
+
+    // Create pod
+    let pod = json!({
+        "metadata": { "name": "watch-pod", "labels": { "app": "watcher" } },
+        "spec": { "containers": [{ "name": "app", "image": "busybox:1.36" }] }
+    })
+    .to_string();
+    let (st, body) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/pods",
+        None,
+        None,
+        Some(&pod),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let v1: Value = serde_json::from_str(&body).unwrap();
+    let rv1: u64 = v1["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Update pod -> rv2 > rv1
+    let pod_v2 = json!({
+        "metadata": {
+            "name": "watch-pod",
+            "resourceVersion": rv1.to_string(),
+            "labels": { "app": "watcher", "rev": "2" }
+        },
+        "spec": { "containers": [{ "name": "app", "image": "busybox:1.37" }] }
+    })
+    .to_string();
+    let (st, body) = http_req(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/pods/watch-pod",
+        None,
+        None,
+        Some(&pod_v2),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let v2: Value = serde_json::from_str(&body).unwrap();
+    let rv2: u64 = v2["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(rv2 > rv1, "resourceVersion must be strictly monotonic");
+
+    // Stale PUT with rv1 -> 409 Conflict
+    let (st, conflict_body) = http_req(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/pods/watch-pod",
+        None,
+        None,
+        Some(&pod_v2),
+    )
+    .await;
+    assert_eq!(
+        st, 409,
+        "stale resourceVersion PUT must return 409: {conflict_body}"
+    );
+    let cerr: Value = serde_json::from_str(&conflict_body).unwrap();
+    assert_eq!(cerr["reason"], "Conflict");
+
+    // Stale PUT /status with rv1 -> 409 Conflict
+    let stale_status = json!({
+        "metadata": { "resourceVersion": rv1.to_string() },
+        "status": { "phase": "Running" }
+    })
+    .to_string();
+    let (st, _) = http_req(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/pods/watch-pod/status",
+        None,
+        None,
+        Some(&stale_status),
+    )
+    .await;
+    assert_eq!(st, 409);
+
+    // Valid PUT /status with rv2 -> 200, rv3 > rv2
+    let fresh_status = json!({
+        "metadata": { "resourceVersion": rv2.to_string() },
+        "status": { "phase": "Running" }
+    })
+    .to_string();
+    let (st, sbody) = http_req(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/pods/watch-pod/status",
+        None,
+        None,
+        Some(&fresh_status),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let v3: Value = serde_json::from_str(&sbody).unwrap();
+    let rv3: u64 = v3["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(rv3 > rv2);
+
+    // Watch with resourceVersion resume + allowWatchBookmarks=true
+    let mut watch = open_watch(
+        addr,
+        &format!(
+            "/api/v1/namespaces/default/pods?watch=true&resourceVersion={rv3}&allowWatchBookmarks=true"
+        ),
+    )
+    .await;
+
+    // Trigger ADDED and DELETED events after rv3
+    let pod2 = json!({
+        "metadata": { "name": "watch-pod-2" },
+        "spec": { "containers": [{ "name": "c", "image": "alpine:3.20" }] }
+    })
+    .to_string();
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/pods",
+        None,
+        None,
+        Some(&pod2),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let added_chunk = read_watch_until(&mut watch, "watch-pod-2").await;
+    assert!(
+        added_chunk.contains("ADDED"),
+        "expected ADDED event: {added_chunk}"
+    );
+    assert!(
+        !added_chunk.contains("\"watch-pod\""),
+        "resume from rv3 must not replay older watch-pod: {added_chunk}"
+    );
+
+    let (st, _) = http_req(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/pods/watch-pod-2",
+        Some("application/merge-patch+json"),
+        None,
+        Some(r#"{"metadata":{"labels":{"patched":"true"}}}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let modified_chunk = read_watch_until(&mut watch, "MODIFIED").await;
+    assert!(
+        modified_chunk.contains("MODIFIED"),
+        "expected MODIFIED event: {modified_chunk}"
+    );
+
+    let (st, _) = http_req(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/pods/watch-pod-2",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let deleted_chunk = read_watch_until(&mut watch, "DELETED").await;
+    assert!(
+        deleted_chunk.contains("DELETED"),
+        "expected DELETED event: {deleted_chunk}"
+    );
+
+    let bookmark_chunk = read_watch_until(&mut watch, "BOOKMARK").await;
+    assert!(
+        bookmark_chunk.contains("BOOKMARK"),
+        "expected BOOKMARK frame: {bookmark_chunk}"
+    );
+
+    let _ = stop.send(());
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn conformance_04_status_isolation_patches_and_ssa_conflicts() {
+    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig::default()).await;
+
+    let dep = json!({
+        "metadata": { "name": "api-srv", "labels": { "app": "api" } },
+        "spec": {
+            "replicas": 2,
+            "template": {
+                "spec": {
+                    "containers": [
+                        { "name": "web", "image": "nginx:1.25", "env": [{ "name": "LOG", "value": "info" }] }
+                    ]
+                }
+            }
+        }
+    })
+    .to_string();
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/apps/v1/namespaces/default/deployments",
+        None,
+        None,
+        Some(&dep),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    // 1. PUT /status sets status while ignoring spec changes
+    let (st, sresp) = http_req(
+        addr,
+        "PUT",
+        "/apis/apps/v1/namespaces/default/deployments/api-srv/status",
+        None,
+        None,
+        Some(r#"{"spec":{"replicas":999},"status":{"readyReplicas":2,"availableReplicas":2}}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let sval: Value = serde_json::from_str(&sresp).unwrap();
+    assert_eq!(sval["spec"]["replicas"], 2);
+    assert_eq!(sval["status"]["readyReplicas"], 2);
+
+    // 2. Main-resource PUT preserves existing .status even if client tries to overwrite or omit it
+    let (st, mresp) = http_req(
+        addr,
+        "PUT",
+        "/apis/apps/v1/namespaces/default/deployments/api-srv",
+        None,
+        None,
+        Some(r#"{"metadata":{"name":"api-srv","labels":{"app":"api"}},"spec":{"replicas":3},"status":{"readyReplicas":0}}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let mval: Value = serde_json::from_str(&mresp).unwrap();
+    assert_eq!(mval["spec"]["replicas"], 3);
+    assert_eq!(
+        mval["status"]["readyReplicas"], 2,
+        "main PUT must preserve .status"
+    );
+
+    // 3. RFC 6902 JSON Patch (application/json-patch+json) on main resource & failing test op -> 422
+    let jp_ok = json!([
+        { "op": "test", "path": "/spec/replicas", "value": 3 },
+        { "op": "replace", "path": "/spec/replicas", "value": 4 },
+        { "op": "add", "path": "/metadata/labels/patched", "value": "json-patch" }
+    ])
+    .to_string();
+    let (st, jresp) = http_req(
+        addr,
+        "PATCH",
+        "/apis/apps/v1/namespaces/default/deployments/api-srv",
+        Some("application/json-patch+json"),
+        None,
+        Some(&jp_ok),
+    )
+    .await;
+    assert_eq!(st, 200, "RFC 6902 JSON Patch failed: {jresp}");
+    let jval: Value = serde_json::from_str(&jresp).unwrap();
+    assert_eq!(jval["spec"]["replicas"], 4);
+    assert_eq!(jval["metadata"]["labels"]["patched"], "json-patch");
+
+    let jp_fail = json!([
+        { "op": "test", "path": "/spec/replicas", "value": 99 }
+    ])
+    .to_string();
+    let (st, _) = http_req(
+        addr,
+        "PATCH",
+        "/apis/apps/v1/namespaces/default/deployments/api-srv",
+        Some("application/json-patch+json"),
+        None,
+        Some(&jp_fail),
+    )
+    .await;
+    assert_eq!(st, 422, "failing JSON Patch test op must return 422");
+
+    // 4. JSON Patch on /status preserves spec
+    let jp_status = json!([
+        { "op": "replace", "path": "/status/readyReplicas", "value": 4 },
+        { "op": "replace", "path": "/spec/replicas", "value": 0 }
+    ])
+    .to_string();
+    let (st, jsresp) = http_req(
+        addr,
+        "PATCH",
+        "/apis/apps/v1/namespaces/default/deployments/api-srv/status",
+        Some("application/json-patch+json"),
+        None,
+        Some(&jp_status),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let jsval: Value = serde_json::from_str(&jsresp).unwrap();
+    assert_eq!(jsval["status"]["readyReplicas"], 4);
+    assert_eq!(
+        jsval["spec"]["replicas"], 4,
+        "PATCH /status must not modify .spec"
+    );
+
+    // 5. Server-Side Apply ownership, 409 Conflict, and force=true
+    let ssa_mgr_a = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": { "name": "ssa-cm" },
+        "data": { "mode": "prod", "region": "eu-central" }
+    })
+    .to_string();
+    let (st, ssa_resp) = http_req(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/ssa-cm?fieldManager=platform-cli",
+        Some("application/apply-patch+json"),
+        None,
+        Some(&ssa_mgr_a),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let ssa_val: Value = serde_json::from_str(&ssa_resp).unwrap();
+    assert!(ssa_val["metadata"]["managedFields"].is_array());
+
+    // Conflicting manager without force -> 409
+    let ssa_mgr_b = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": { "name": "ssa-cm" },
+        "data": { "mode": "staging" }
+    })
+    .to_string();
+    let (st, _) = http_req(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/ssa-cm?fieldManager=gitops-agent",
+        Some("application/apply-patch+json"),
+        None,
+        Some(&ssa_mgr_b),
+    )
+    .await;
+    assert_eq!(st, 409, "SSA cross-manager conflict must return 409");
+
+    // Same change with force=true -> 200
+    let (st, forced_resp) = http_req(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/ssa-cm?fieldManager=gitops-agent&force=true",
+        Some("application/apply-patch+json"),
+        None,
+        Some(&ssa_mgr_b),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let fval: Value = serde_json::from_str(&forced_resp).unwrap();
+    assert_eq!(fval["data"]["mode"], "staging");
+    assert_eq!(fval["data"]["region"], "eu-central");
+
+    let _ = stop.send(());
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn conformance_05_dynamic_crd_discovery_crud_and_openapi() {
+    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig::default()).await;
+
+    let crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": { "name": "testwidgets.conformance.example.io" },
+        "spec": {
+            "group": "conformance.example.io",
+            "scope": "Namespaced",
+            "names": {
+                "plural": "testwidgets",
+                "singular": "testwidget",
+                "kind": "TestWidget",
+                "listKind": "TestWidgetList"
+            },
+            "versions": [{
+                "name": "v1",
+                "served": true,
+                "storage": true,
+                "subresources": { "status": {} }
+            }]
+        }
+    })
+    .to_string();
+
+    let (st, created) = http_req(
+        addr,
+        "POST",
+        "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+        None,
+        None,
+        Some(&crd),
+    )
+    .await;
+    assert_eq!(st, 201, "CRD creation failed: {created}");
+
+    // Single-group discovery for dynamic CRD group
+    let (st, gbody) = http_req(
+        addr,
+        "GET",
+        "/apis/conformance.example.io",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let gval: Value = serde_json::from_str(&gbody).unwrap();
+    assert_eq!(gval["kind"], "APIGroup");
+    assert_eq!(gval["name"], "conformance.example.io");
+
+    // Create CR instance + update /status + verify /openapi/v2 includes it
+    let cr = json!({
+        "metadata": { "name": "w1" },
+        "spec": { "size": "large" }
+    })
+    .to_string();
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/conformance.example.io/v1/namespaces/default/testwidgets",
+        None,
+        None,
+        Some(&cr),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let (st, sresp) = http_req(
+        addr,
+        "PUT",
+        "/apis/conformance.example.io/v1/namespaces/default/testwidgets/w1/status",
+        None,
+        None,
+        Some(r#"{"spec":{"size":"tiny"},"status":{"ready":true}}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let sval: Value = serde_json::from_str(&sresp).unwrap();
+    assert_eq!(sval["spec"]["size"], "large");
+    assert_eq!(sval["status"]["ready"], true);
+
+    let (st, oapi) = http_req(addr, "GET", "/openapi/v2", None, None, None).await;
+    assert_eq!(st, 200);
+    assert!(oapi.contains("/apis/conformance.example.io/v1/namespaces/{namespace}/testwidgets"));
+
+    let _ = stop.send(());
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn conformance_06_rbac_cel_admission_and_webhooks() {
+    // 1. RBAC 401/403 enforcement
+    let rbac = RbacEngine::with_default_roles();
+    rbac.bind(RoleBinding {
+        subject: "alice".to_string(),
+        role: "viewer".to_string(),
+    });
+    rbac.bind(RoleBinding {
+        subject: "bob".to_string(),
+        role: "admin".to_string(),
+    });
+
+    let mut tokens = HashMap::new();
+    tokens.insert("tok-viewer".to_string(), "alice".to_string());
+    tokens.insert("tok-admin".to_string(), "bob".to_string());
+
+    let cfg = HttpShimConfig {
+        auth: Some(HttpAuthConfig::with_tokens(rbac, tokens)),
+        ..HttpShimConfig::default()
+    };
+    let (_dir, addr, stop, handle) = spawn_shim(cfg).await;
+
+    // Missing token -> 401
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/pods",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 401);
+
+    // Viewer GET -> 200, POST -> 403
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/pods",
+        None,
+        Some("Bearer tok-viewer"),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/pods",
+        None,
+        Some("Bearer tok-viewer"),
+        Some(r#"{"metadata":{"name":"blocked"}}"#),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // Admin registers a CEL ValidatingAdmissionPolicy requiring metadata.labels.env == 'prod'
+    let vap = json!({
+        "metadata": { "name": "require-prod-label" },
+        "spec": {
+            "matchConstraints": {
+                "resourceRules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "operations": ["CREATE"],
+                    "resources": ["configmaps"]
+                }]
+            },
+            "validations": [{
+                "expression": "has(object.metadata.labels) && object.metadata.labels.env == 'prod'",
+                "message": "configmaps must carry label env=prod"
+            }]
+        }
+    })
+    .to_string();
+    let (st, vresp) = http_req(
+        addr,
+        "POST",
+        "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies",
+        None,
+        Some("Bearer tok-admin"),
+        Some(&vap),
+    )
+    .await;
+    assert_eq!(st, 201, "VAP creation failed: {vresp}");
+
+    // Spawn local mutating webhook server that injects label mutated=yes
+    let wh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wh_addr = wh_listener.local_addr().unwrap();
+    let wh_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = wh_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                    let review: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
+                    let uid = review["request"]["uid"].as_str().unwrap_or("u1");
+                    let patch = json!([
+                        { "op": "add", "path": "/metadata/labels/mutated", "value": "yes" }
+                    ]);
+                    let patch_b64 = base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        patch.to_string(),
+                    );
+                    let resp_body = json!({
+                        "apiVersion": "admission.k8s.io/v1",
+                        "kind": "AdmissionReview",
+                        "response": {
+                            "uid": uid,
+                            "allowed": true,
+                            "patchType": "JSONPatch",
+                            "patch": patch_b64
+                        }
+                    })
+                    .to_string();
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from(resp_body)))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let mwc = json!({
+        "metadata": { "name": "inject-mutated-label" },
+        "webhooks": [{
+            "name": "mutate.conformance.local",
+            "clientConfig": { "url": format!("http://{wh_addr}/mutate") },
+            "rules": [{
+                "apiGroups": [""],
+                "apiVersions": ["v1"],
+                "operations": ["CREATE"],
+                "resources": ["configmaps"]
+            }],
+            "failurePolicy": "Fail"
+        }]
+    })
+    .to_string();
+    let (st, mresp) = http_req(
+        addr,
+        "POST",
+        "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations",
+        None,
+        Some("Bearer tok-admin"),
+        Some(&mwc),
+    )
+    .await;
+    assert_eq!(st, 201, "MWC creation failed: {mresp}");
+
+    // Non-compliant ConfigMap -> denied by CEL (403)
+    let (st, deny_resp) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        None,
+        Some("Bearer tok-admin"),
+        Some(r#"{"metadata":{"name":"bad-cm","labels":{"env":"dev"}}}"#),
+    )
+    .await;
+    assert_eq!(
+        st, 403,
+        "CEL policy must deny non-prod configmap: {deny_resp}"
+    );
+    assert!(deny_resp.contains("env=prod"));
+
+    // Compliant ConfigMap -> mutated by webhook + allowed by CEL (201)
+    let (st, allow_resp) = http_req(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        None,
+        Some("Bearer tok-admin"),
+        Some(r#"{"metadata":{"name":"good-cm","labels":{"env":"prod"}}}"#),
+    )
+    .await;
+    assert_eq!(
+        st, 201,
+        "compliant configmap should be allowed: {allow_resp}"
+    );
+    let aval: Value = serde_json::from_str(&allow_resp).unwrap();
+    assert_eq!(aval["metadata"]["labels"]["mutated"], "yes");
+
+    wh_task.abort();
+    let _ = stop.send(());
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn conformance_07_networkpolicy_gateway_api_and_prometheus_metrics() {
+    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig::default()).await;
+
+    // NetworkPolicy CRUD
+    let np = json!({
+        "metadata": { "name": "allow-web" },
+        "spec": {
+            "podSelector": { "matchLabels": { "app": "api" } },
+            "policyTypes": ["Ingress"]
+        }
+    })
+    .to_string();
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/networking.k8s.io/v1/namespaces/default/networkpolicies",
+        None,
+        None,
+        Some(&np),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    // Evaluate NetworkPolicyEngine directly
+    let mut engine = NetworkPolicyEngine::new(vec![]);
+    engine.upsert(NetworkPolicy {
+        name: "allow-web".to_string(),
+        namespace: "default".to_string(),
+        pod_selector: LabelSelector {
+            match_labels: BTreeMap::from([("app".to_string(), "api".to_string())]),
+            match_expressions: vec![],
+        },
+        policy_types: vec![PolicyDirection::Ingress],
+        ingress: vec![NetworkPolicyIngressRule {
+            from: vec![NetworkPolicyPeer {
+                pod_selector: Some(LabelSelector {
+                    match_labels: BTreeMap::from([("role".to_string(), "frontend".to_string())]),
+                    match_expressions: vec![],
+                }),
+                namespace_selector: None,
+                ip_block: None,
+            }],
+            ports: vec![NetworkPolicyPort {
+                protocol: PolicyProtocol::Tcp,
+                port: Some(8080),
+                end_port: None,
+            }],
+        }],
+        egress: vec![],
+    });
+    let api_pod = EndpointIdentity {
+        ip: IpAddr::V4(Ipv4Addr::new(10, 42, 0, 10)),
+        namespace: Some("default".to_string()),
+        namespace_labels: BTreeMap::new(),
+        pod_labels: BTreeMap::from([("app".to_string(), "api".to_string())]),
+    };
+    let fe_pod = EndpointIdentity {
+        ip: IpAddr::V4(Ipv4Addr::new(10, 42, 0, 11)),
+        namespace: Some("default".to_string()),
+        namespace_labels: BTreeMap::new(),
+        pod_labels: BTreeMap::from([("role".to_string(), "frontend".to_string())]),
+    };
+    let rogue_pod = EndpointIdentity {
+        ip: IpAddr::V4(Ipv4Addr::new(10, 42, 0, 12)),
+        namespace: Some("default".to_string()),
+        namespace_labels: BTreeMap::new(),
+        pod_labels: BTreeMap::from([("role".to_string(), "rogue".to_string())]),
+    };
+    assert_eq!(
+        engine.evaluate(
+            PolicyDirection::Ingress,
+            &fe_pod,
+            &api_pod,
+            PolicyProtocol::Tcp,
+            8080
+        ),
+        PolicyVerdict::Allow
+    );
+    assert_eq!(
+        engine.evaluate(
+            PolicyDirection::Ingress,
+            &rogue_pod,
+            &api_pod,
+            PolicyProtocol::Tcp,
+            8080
+        ),
+        PolicyVerdict::Deny
+    );
+
+    // Gateway API CRUD (GatewayClass, Gateway, HTTPRoute)
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/gateway.networking.k8s.io/v1/gatewayclasses",
+        None,
+        None,
+        Some(r#"{"metadata":{"name":"tachyk-gw"},"spec":{"controllerName":"tachyk.dev/gateway"}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/gateway.networking.k8s.io/v1/namespaces/default/gateways",
+        None,
+        None,
+        Some(r#"{"metadata":{"name":"edge-gw"},"spec":{"gatewayClassName":"tachyk-gw"}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/gateway.networking.k8s.io/v1/namespaces/default/httproutes",
+        None,
+        None,
+        Some(r#"{"metadata":{"name":"api-route"},"spec":{"hostnames":["api.tachyk.dev"]}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    // GatewayRouter path + host matching
+    let mut router = GatewayRouter::new();
+    router.upsert_route(HttpRoute {
+        name: "api-route".to_string(),
+        namespace: "default".to_string(),
+        parent_refs: vec![],
+        hostnames: vec!["api.tachyk.dev".to_string()],
+        rules: vec![HttpRouteRule {
+            matches: vec![HttpRouteMatch {
+                path: Some(HttpPathMatch {
+                    match_type: PathMatchType::PathPrefix,
+                    value: "/v1/".to_string(),
+                }),
+                headers: vec![],
+                method: None,
+            }],
+            backend_refs: vec![HttpBackendRef {
+                name: "api-svc".to_string(),
+                namespace: None,
+                port: 8080,
+                weight: 100,
+            }],
+        }],
+    });
+    let empty_hdrs = BTreeMap::new();
+    let matched = router.resolve(&RouteRequest {
+        host: "api.tachyk.dev",
+        path: "/v1/orders",
+        method: "GET",
+        headers: &empty_hdrs,
+    });
+    assert_eq!(
+        matched.map(|b| (b.service_name, b.port)),
+        Some(("api-svc".to_string(), 8080))
+    );
+    assert!(
+        router
+            .resolve(&RouteRequest {
+                host: "other.tachyk.dev",
+                path: "/v1/orders",
+                method: "GET",
+                headers: &empty_hdrs,
+            })
+            .is_none()
+    );
+
+    // Prometheus /metrics
+    let (st, metrics) = http_req(addr, "GET", "/metrics", None, None, None).await;
+    assert_eq!(st, 200);
+    assert!(metrics.contains("tachyk_http_requests_total"));
+    assert!(metrics.contains("tachyk_store_revision"));
+    assert!(metrics.contains("tachyk_watch_active_streams"));
+
+    let _ = stop.send(());
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn conformance_08_http2_h2c_multiplexed_client_compatibility() {
+    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig::default()).await;
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+        .await
+        .unwrap();
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // Send 4 concurrent multiplexed requests over a single HTTP/2 connection
+    let f1 = sender.send_request(
+        Request::builder()
+            .method(Method::GET)
+            .uri("http://127.0.0.1/version")
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    );
+    let f2 = sender.send_request(
+        Request::builder()
+            .method(Method::GET)
+            .uri("http://127.0.0.1/apis/apps")
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    );
+    let f3 = sender.send_request(
+        Request::builder()
+            .method(Method::POST)
+            .uri("http://127.0.0.1/api/v1/namespaces/default/configmaps")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(
+                br#"{"metadata":{"name":"h2-cm"},"data":{"proto":"h2c"}}"#,
+            )))
+            .unwrap(),
+    );
+    let f4 = sender.send_request(
+        Request::builder()
+            .method(Method::GET)
+            .uri("http://127.0.0.1/openapi/v2")
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    );
+
+    let (r1, r2, r3, r4) = tokio::try_join!(f1, f2, f3, f4).unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(r3.status(), StatusCode::CREATED);
+    assert_eq!(r4.status(), StatusCode::OK);
+
+    let b3 = r3.into_body().collect().await.unwrap().to_bytes();
+    let v3: Value = serde_json::from_slice(&b3).unwrap();
+    assert_eq!(v3["data"]["proto"], "h2c");
+
+    conn_task.abort();
+    let _ = stop.send(());
+    let _ = handle.await;
+}

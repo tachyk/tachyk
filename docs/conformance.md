@@ -1,0 +1,104 @@
+# Kubernetes 1.38 API Conformance
+
+This document records the measured Kubernetes 1.38 API conformance verification
+for `tachyk` and provides instructions for running the official CNCF
+`hydrophone` conformance suite on a bare-metal or Linux VM cluster.
+
+## Verification Summary
+
+| Suite | Command | Result |
+| --- | --- | --- |
+| Rust API Conformance Suite | `cargo test -p tachyk-compat --test conformance_suite` | **8 / 8 passed** (0 failed) |
+| Live `tachyk serve` HTTP/1.1 + HTTP/2 Suite | `./scripts/k8s-conformance-live.sh target/debug/tachyk` | **58 / 58 passed** (0 failed) |
+| `tachyk-compat` Full Crate Suite | `cargo test -p tachyk-compat` | **26 / 26 passed** (0 failed) |
+| CNCF `hydrophone` Full Cluster E2E | `hydrophone --kubeconfig ... --conformance` | Not executed in unprivileged build container (no `docker`/`podman`/`kubectl`/`hydrophone`) |
+
+No CNCF `hydrophone` score is claimed until a full multi-node Linux bare-metal
+or VM cluster run completes with container runtime, CNI, and DNS active.
+
+## Measured Test Categories
+
+### 1. Health, Discovery, and OpenAPI v2
+- `GET /healthz`, `/livez`, `/readyz` (`200 ok`, exempt from RBAC)
+- `GET /version` (`major: "1"`, `minor: "38"`, `gitVersion: "v1.38.0-tachyk"`)
+- `GET /api` (`APIVersions`), `GET /api/v1` (`APIResourceList` covering all 11 core resources plus `/status` subresources)
+- `GET /apis` (`APIGroupList`), `GET /apis/{group}` (`APIGroup`), and `GET /apis/{group}/{version}` (`APIResourceList`) for `apps/v1`, `batch/v1`, `apiextensions.k8s.io/v1`, `admissionregistration.k8s.io/v1`, `networking.k8s.io/v1`, and `gateway.networking.k8s.io/v1`
+- `GET /openapi/v2` Swagger 2.0 schema covering built-in resources and dynamically registered CRDs
+
+### 2. Resource Lifecycle, Selectors, and Validation
+- Full `POST` (`201`), `GET` (`200`), `LIST` (`200`), `PUT` (`200`), `PATCH` (`200`/`201`), and `DELETE` (`200`, repeat `404`) lifecycle across 17 built-in core, `apps/v1`, and `batch/v1` resources
+- `labelSelector` and `fieldSelector` (`=`, `==`, `!=`) filtering on `LIST`
+- Error semantics: duplicate `POST` -> `409 AlreadyExists`, `PUT` on missing object -> `404 NotFound`, `POST`/`PUT` namespace mismatch -> `400 BadRequest`, `PUT` name mismatch -> `400 BadRequest`, unknown path -> `404 NotFound`, unsupported method -> `405 MethodNotAllowed`
+
+### 3. Optimistic Concurrency, Watch Streaming, and Bookmarks
+- Strictly monotonic `metadata.resourceVersion` across `POST`, `PUT`, `PATCH`, `PUT /status`, and `DELETE`
+- Stale `metadata.resourceVersion` on `PUT` and `PUT /status` returns `409 Conflict`
+- `PUT` preserves `metadata.uid` and `metadata.creationTimestamp`
+- Streaming watch (`?watch=true`) emits distinct `ADDED`, `MODIFIED`, and `DELETED` JSON frames
+- `resourceVersion` resume avoids replaying older objects; `allowWatchBookmarks=true` emits periodic `BOOKMARK` frames
+
+### 4. `/status` Subresource Isolation and All 4 PATCH Content Types
+- `PUT /status` and `PATCH /status` update only `.status` while preserving `.spec` and `.metadata.labels`
+- Main-resource `PUT` preserves existing `.status` when the resource enables the `/status` subresource
+- `application/merge-patch+json` (RFC 7386)
+- `application/strategic-merge-patch+json` (Kubernetes list merge keys)
+- `application/json-patch+json` (RFC 6902 `add`, `replace`, `remove`, `test`; failed `test` returns `422 Unprocessable Entity`)
+- `application/apply-patch+json` and `application/apply-patch+yaml` (Server-Side Apply with `metadata.managedFields`, cross-manager `409 Conflict`, and `force=true` ownership transfer)
+
+### 5. Dynamic CRDs, RBAC, CEL Admission, and Webhooks
+- Dynamic `CustomResourceDefinition` registration updates `/apis`, `/apis/{group}`, `/apis/{group}/{version}`, `/openapi/v2`, CRUD, `/status`, and watch streams live
+- AuthN and RBAC: missing/invalid token -> `401 Unauthorized`, read-only `viewer` -> `200` on `GET` and `403 Forbidden` on `POST`, `admin` -> `201 Created`
+- In-process Rust CEL `ValidatingAdmissionPolicy` allow/deny enforcement
+- External `MutatingWebhookConfiguration` RFC 6902 JSONPatch mutation on `POST`
+
+### 6. Networking, Metrics, and HTTP/2 (`h2c`)
+- `networking.k8s.io/v1` `NetworkPolicy` CRUD and `NetworkPolicyEngine` default-deny / label-based ingress evaluation
+- `gateway.networking.k8s.io/v1` `GatewayClass`, `Gateway`, and `HTTPRoute` CRUD and `GatewayRouter` host/path resolution
+- Prometheus `GET /metrics` exposing `tachyk_http_requests_total`, `tachyk_store_revision`, and `tachyk_watch_active_streams`
+- Concurrent multiplexed HTTP/2 (`h2c`) client compatibility verified with both `hyper` HTTP/2 and `curl --http2-prior-knowledge`
+
+## API Edge Cases Fixed During Verification
+
+1. **Watch `ADDED` vs `MODIFIED` classification**: `WatchHub::spawn_pump` previously emitted `MODIFIED` for all store puts; it now tracks live keys and emits `ADDED` for newly created objects and `MODIFIED` for updates.
+2. **Optimistic concurrency and `PUT` semantics**: `PUT` on missing resources now returns `404 NotFound`; stale `metadata.resourceVersion` on `PUT` and `PUT /status` returns `409 Conflict`; main-resource `PUT` preserves `metadata.uid`, `metadata.creationTimestamp`, and existing `.status`.
+3. **Name and namespace mismatch validation**: `POST` and `PUT` reject body `metadata.name` or `metadata.namespace` values that disagree with the request URL with `400 BadRequest`.
+4. **RFC 6902 JSON Patch on `PATCH` and `PATCH /status`**: Added `application/json-patch+json` support returning `422 Unprocessable Entity` when a patch operation (such as `test`) fails.
+5. **Single-group discovery**: Added `GET /apis/{group}` returning `APIGroup` for built-in and dynamic CRD groups.
+6. **`fieldSelector` support**: Added `fieldSelector` filtering (`=`, `==`, `!=`) on collection `LIST` endpoints.
+
+## Running CNCF `hydrophone` on Bare Metal or a Linux VM
+
+To run the official Kubernetes Conformance suite (`hydrophone`) against a
+multi-node Linux `tachyk` cluster with worker nodes, container runtime, CNI, and
+cluster DNS:
+
+```bash
+# 1. Start tachyk control plane with the Kubernetes API shim enabled
+tachyk --data-dir /var/lib/tachyk serve \
+  --listen 0.0.0.0:7443 \
+  --k8s-http 0.0.0.0:6443 \
+  --scheduler \
+  --rbac \
+  --k8s-token "<admin-token>=admin"
+
+# 2. Point KUBECONFIG at the cluster
+export KUBECONFIG=/etc/tachyk/admin.kubeconfig
+kubectl get --raw /version
+
+# 3. Install hydrophone (https://github.com/kubernetes-sigs/hydrophone)
+go install sigs.k8s.io/hydrophone@latest
+
+# 4. Run the full CNCF conformance suite
+hydrophone \
+  --kubeconfig "$KUBECONFIG" \
+  --conformance \
+  --output-dir ./conformance-results
+
+# 5. Inspect results (e2e.log and junit_01.xml)
+ls -la ./conformance-results
+```
+
+## Verified Today vs. Remaining Full-Cluster Requirements
+
+- **Verified today**: Kubernetes 1.38 API server wire protocol, discovery, OpenAPI v2, resource CRUD across core/apps/batch/networking/gateway/admission/CRDs, all four PATCH media types, SSA `managedFields`, `/status` isolation, optimistic concurrency, watch/resume/bookmarks, RBAC, CEL + webhook admission, Prometheus metrics, and HTTP/2 (`h2c`).
+- **Requires full bare-metal/VM cluster (`hydrophone`)**: Multi-node kubelet pod sandbox execution, OCI image pulling and container lifecycle, CNI pod-to-pod and Service ClusterIP/NodePort data-plane routing, CoreDNS service discovery, CSI volume attachment, and full CNCF `[Conformance]` e2e pod workloads.
