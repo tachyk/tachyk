@@ -26,6 +26,7 @@ fn builtin_def_prefix(group: &str, version: &str) -> String {
         "apps" => format!("io.k8s.api.apps.{version}"),
         "batch" => format!("io.k8s.api.batch.{version}"),
         "discovery.k8s.io" => format!("io.k8s.api.discovery.{version}"),
+        "rbac.authorization.k8s.io" => format!("io.k8s.api.rbac.{version}"),
         "apiextensions.k8s.io" => {
             format!("io.k8s.apiextensions-apiserver.pkg.apis.apiextensions.{version}")
         }
@@ -36,6 +37,19 @@ fn builtin_def_prefix(group: &str, version: &str) -> String {
 fn builtin_extra_properties(res: &BuiltinResource) -> Map<String, Value> {
     let mut props = Map::new();
     match res.kind {
+        "Role" | "ClusterRole" => {
+            props.insert(
+                "rules".to_string(),
+                json!({ "type": "array", "items": { "type": "object" } }),
+            );
+        }
+        "RoleBinding" | "ClusterRoleBinding" => {
+            props.insert(
+                "subjects".to_string(),
+                json!({ "type": "array", "items": { "type": "object" } }),
+            );
+            props.insert("roleRef".to_string(), json!({ "type": "object" }));
+        }
         "ConfigMap" => {
             props.insert(
                 "data".to_string(),

@@ -594,6 +594,59 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         has_scale: false,
         short_names: &[],
     },
+    // rbac.authorization.k8s.io/v1
+    BuiltinResource {
+        group: "rbac.authorization.k8s.io",
+        version: "v1",
+        api_version: "rbac.authorization.k8s.io/v1",
+        plural: "clusterroles",
+        singular: "clusterrole",
+        kind: "ClusterRole",
+        list_kind: "ClusterRoleList",
+        namespaced: false,
+        has_status: false,
+        has_scale: false,
+        short_names: &[],
+    },
+    BuiltinResource {
+        group: "rbac.authorization.k8s.io",
+        version: "v1",
+        api_version: "rbac.authorization.k8s.io/v1",
+        plural: "clusterrolebindings",
+        singular: "clusterrolebinding",
+        kind: "ClusterRoleBinding",
+        list_kind: "ClusterRoleBindingList",
+        namespaced: false,
+        has_status: false,
+        has_scale: false,
+        short_names: &[],
+    },
+    BuiltinResource {
+        group: "rbac.authorization.k8s.io",
+        version: "v1",
+        api_version: "rbac.authorization.k8s.io/v1",
+        plural: "roles",
+        singular: "role",
+        kind: "Role",
+        list_kind: "RoleList",
+        namespaced: true,
+        has_status: false,
+        has_scale: false,
+        short_names: &[],
+    },
+    BuiltinResource {
+        group: "rbac.authorization.k8s.io",
+        version: "v1",
+        api_version: "rbac.authorization.k8s.io/v1",
+        plural: "rolebindings",
+        singular: "rolebinding",
+        kind: "RoleBinding",
+        list_kind: "RoleBindingList",
+        namespaced: true,
+        has_status: false,
+        has_scale: false,
+        short_names: &[],
+    },
 ];
 
 pub(crate) fn lookup_builtin_resource(group_version: &str, plural: &str) -> Option<ResourceMeta> {
@@ -601,6 +654,16 @@ pub(crate) fn lookup_builtin_resource(group_version: &str, plural: &str) -> Opti
         .iter()
         .find(|r| r.api_version == group_version && r.plural == plural)
         .map(|r| r.to_meta())
+}
+
+pub(crate) fn resource_categories(api_version: &str, plural: &str) -> &'static [&'static str] {
+    match (api_version, plural) {
+        ("v1", "pods" | "services" | "replicationcontrollers")
+        | ("apps/v1", "deployments" | "daemonsets" | "replicasets" | "statefulsets")
+        | ("batch/v1", "jobs" | "cronjobs")
+        | ("autoscaling/v2" | "autoscaling/v1", "horizontalpodautoscalers") => &["all"],
+        _ => &[],
+    }
 }
 
 pub(crate) fn api_resource_entries(meta: &ResourceMeta) -> Vec<Value> {
@@ -615,6 +678,12 @@ pub(crate) fn api_resource_entries(meta: &ResourceMeta) -> Vec<Value> {
         && let Some(obj) = main.as_object_mut()
     {
         obj.insert("shortNames".to_string(), json!(meta.short_names));
+    }
+    let categories = resource_categories(&meta.api_version, &meta.plural);
+    if !categories.is_empty()
+        && let Some(obj) = main.as_object_mut()
+    {
+        obj.insert("categories".to_string(), json!(categories));
     }
     let mut entries = vec![main];
     if meta.has_status {
