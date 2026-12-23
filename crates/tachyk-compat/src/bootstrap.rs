@@ -1,0 +1,601 @@
+//! Cluster bootstrap resources, default ServiceAccount creation, and native
+//! `tachyk-agent` Node projection into the Kubernetes HTTP shim store.
+
+use serde_json::{Map, Value, json};
+use std::sync::Arc;
+use tachyk_scheduler::{NODES_PREFIX, Node, TaintEffect};
+use tachyk_store::{Store, WatchEventKind};
+use tokio::sync::oneshot;
+
+const SYSTEM_NAMESPACES: &[&str] = &["default", "kube-system", "kube-public", "kube-node-lease"];
+const KUBERNETES_SERVICE_CLUSTER_IP: &str = "10.96.0.1";
+
+fn now_rfc3339() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    // Howard Hinnant civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+fn synthetic_uid(seed: &str) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for b in seed.as_bytes() {
+        h1 ^= u64::from(*b);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x0100_0000_01b3) ^ u64::from(*b);
+    }
+    format!(
+        "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
+        (h1 >> 32) as u32,
+        ((h1 >> 16) & 0xffff) as u16,
+        (h1 & 0x0fff) as u16,
+        ((h2 >> 48) & 0x0fff) as u16,
+        h2 & 0xffff_ffff_ffff
+    )
+}
+
+fn put_if_missing(store: &Store, key: &str, mut obj: Value) {
+    if store.get(key.as_bytes()).is_some() {
+        return;
+    }
+    let next_rv = store.current_revision() + 1;
+    if let Some(md) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
+        md.insert(
+            "resourceVersion".to_string(),
+            Value::String(next_rv.to_string()),
+        );
+    }
+    if let Ok(encoded) = serde_json::to_vec(&obj) {
+        let _ = store.put(key.as_bytes().to_vec(), encoded);
+    }
+}
+
+/// Ensures the `default` `v1/ServiceAccount` exists in `namespace`. Idempotent.
+pub(crate) fn ensure_default_service_account(store: &Store, namespace: &str) {
+    let key = format!("k8s/v1/serviceaccounts/{namespace}/default");
+    if store.get(key.as_bytes()).is_some() {
+        return;
+    }
+    let ts = now_rfc3339();
+    let obj = json!({
+        "apiVersion": "v1",
+        "kind": "ServiceAccount",
+        "metadata": {
+            "name": "default",
+            "namespace": namespace,
+            "uid": synthetic_uid(&format!("sa:{namespace}:default")),
+            "creationTimestamp": ts,
+        }
+    });
+    put_if_missing(store, &key, obj);
+}
+
+/// Idempotently bootstraps system namespaces, their `default` ServiceAccounts, and
+/// the `default/kubernetes` API server Service (+ Endpoints and EndpointSlice).
+pub(crate) fn bootstrap_cluster_resources(store: &Store) {
+    let ts = now_rfc3339();
+
+    for &ns in SYSTEM_NAMESPACES {
+        let ns_key = format!("k8s/v1/namespaces/_cluster/{ns}");
+        let ns_obj = json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": ns,
+                "uid": synthetic_uid(&format!("ns:{ns}")),
+                "creationTimestamp": ts,
+                "labels": {
+                    "kubernetes.io/metadata.name": ns,
+                }
+            },
+            "spec": {
+                "finalizers": ["kubernetes"]
+            },
+            "status": {
+                "phase": "Active"
+            }
+        });
+        put_if_missing(store, &ns_key, ns_obj);
+        ensure_default_service_account(store, ns);
+    }
+
+    // Bootstrap default/kubernetes Service (10.96.0.1:443 -> 6443)
+    let svc_key = "k8s/v1/services/default/kubernetes";
+    let svc_obj = json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {
+            "name": "kubernetes",
+            "namespace": "default",
+            "uid": synthetic_uid("svc:default:kubernetes"),
+            "creationTimestamp": ts,
+            "labels": {
+                "component": "apiserver",
+                "provider": "kubernetes"
+            }
+        },
+        "spec": {
+            "clusterIP": KUBERNETES_SERVICE_CLUSTER_IP,
+            "clusterIPs": [KUBERNETES_SERVICE_CLUSTER_IP],
+            "ipFamilies": ["IPv4"],
+            "ipFamilyPolicy": "SingleStack",
+            "internalTrafficPolicy": "Cluster",
+            "sessionAffinity": "None",
+            "type": "ClusterIP",
+            "ports": [{
+                "name": "https",
+                "port": 443,
+                "protocol": "TCP",
+                "targetPort": 6443
+            }]
+        },
+        "status": {
+            "loadBalancer": {}
+        }
+    });
+    put_if_missing(store, svc_key, svc_obj);
+
+    let ep_key = "k8s/v1/endpoints/default/kubernetes";
+    let ep_obj = json!({
+        "apiVersion": "v1",
+        "kind": "Endpoints",
+        "metadata": {
+            "name": "kubernetes",
+            "namespace": "default",
+            "uid": synthetic_uid("ep:default:kubernetes"),
+            "creationTimestamp": ts,
+        },
+        "subsets": [{
+            "addresses": [{ "ip": "127.0.0.1" }],
+            "ports": [{
+                "name": "https",
+                "port": 6443,
+                "protocol": "TCP"
+            }]
+        }]
+    });
+    put_if_missing(store, ep_key, ep_obj);
+
+    let eps_key = "k8s/discovery.k8s.io/v1/endpointslices/default/kubernetes";
+    let eps_obj = json!({
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSlice",
+        "metadata": {
+            "name": "kubernetes",
+            "namespace": "default",
+            "uid": synthetic_uid("eps:default:kubernetes"),
+            "creationTimestamp": ts,
+            "labels": {
+                "kubernetes.io/service-name": "kubernetes"
+            }
+        },
+        "addressType": "IPv4",
+        "endpoints": [{
+            "addresses": ["127.0.0.1"],
+            "conditions": { "ready": true }
+        }],
+        "ports": [{
+            "name": "https",
+            "port": 6443,
+            "protocol": "TCP"
+        }]
+    });
+    put_if_missing(store, eps_key, eps_obj);
+}
+
+fn format_cpu_quantity(millis: u64) -> String {
+    if millis == 0 {
+        "1".to_string()
+    } else if millis.is_multiple_of(1000) {
+        (millis / 1000).to_string()
+    } else {
+        format!("{millis}m")
+    }
+}
+
+fn format_mem_quantity(mib: u64) -> String {
+    let eff = if mib == 0 { 1024 } else { mib };
+    format!("{}Ki", eff.saturating_mul(1024))
+}
+
+fn taint_effect_str(eff: TaintEffect) -> &'static str {
+    match eff {
+        TaintEffect::NoSchedule => "NoSchedule",
+        TaintEffect::NoExecute => "NoExecute",
+        TaintEffect::PreferNoSchedule => "PreferNoSchedule",
+    }
+}
+
+/// Projects a native `tachyk-agent` binary `Node` into `k8s/v1/nodes/_cluster/<name>`.
+/// Avoids redundant store writes on unchanged heartbeats.
+pub(crate) fn project_native_node(store: &Store, node: &Node) {
+    let key = format!("k8s/v1/nodes/_cluster/{}", node.name);
+    let ready_str = if node.ready { "True" } else { "False" };
+    let cpu_cap = format_cpu_quantity(node.cpu_capacity_millis);
+    let mem_cap = format_mem_quantity(node.mem_capacity_mib);
+    let cpu_alloc = format_cpu_quantity(node.cpu_allocatable_millis);
+    let mem_alloc = format_mem_quantity(node.mem_allocatable_mib);
+
+    let mut projected_labels = Map::new();
+    for (k, v) in &node.labels {
+        if k == "tachyk.io/heartbeat-ms" {
+            continue;
+        }
+        projected_labels.insert(k.clone(), Value::String(v.clone()));
+    }
+    projected_labels
+        .entry("kubernetes.io/hostname".to_string())
+        .or_insert_with(|| Value::String(node.name.clone()));
+    projected_labels
+        .entry("kubernetes.io/os".to_string())
+        .or_insert_with(|| Value::String("linux".to_string()));
+    projected_labels
+        .entry("kubernetes.io/arch".to_string())
+        .or_insert_with(|| Value::String(std::env::consts::ARCH.to_string()));
+
+    let existing: Option<Value> = store
+        .get(key.as_bytes())
+        .and_then(|e| serde_json::from_slice(&e.value).ok());
+
+    if let Some(ref ex) = existing {
+        let same_ready = ex
+            .get("status")
+            .and_then(|s| s.get("conditions"))
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|c| c.get("type").and_then(Value::as_str) == Some("Ready"))
+            })
+            .and_then(|c| c.get("status"))
+            .and_then(Value::as_str)
+            == Some(ready_str);
+        let same_cap = ex
+            .get("status")
+            .and_then(|s| s.get("capacity"))
+            .and_then(|c| c.get("cpu"))
+            .and_then(Value::as_str)
+            == Some(cpu_cap.as_str())
+            && ex
+                .get("status")
+                .and_then(|s| s.get("capacity"))
+                .and_then(|c| c.get("memory"))
+                .and_then(Value::as_str)
+                == Some(mem_cap.as_str());
+        let same_labels = ex
+            .get("metadata")
+            .and_then(|m| m.get("labels"))
+            .and_then(Value::as_object)
+            .is_some_and(|ex_lbls| {
+                projected_labels
+                    .iter()
+                    .all(|(k, v)| ex_lbls.get(k) == Some(v))
+            });
+        if same_ready && same_cap && same_labels {
+            return;
+        }
+    }
+
+    let ts = now_rfc3339();
+    let uid = existing
+        .as_ref()
+        .and_then(|e| e.get("metadata"))
+        .and_then(|m| m.get("uid"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| synthetic_uid(&format!("node:{}", node.name)));
+    let creation_ts = existing
+        .as_ref()
+        .and_then(|e| e.get("metadata"))
+        .and_then(|m| m.get("creationTimestamp"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| ts.clone());
+    let unschedulable = existing
+        .as_ref()
+        .and_then(|e| e.get("spec"))
+        .and_then(|s| s.get("unschedulable"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    // Preserve any user-added labels/annotations on an existing K8s Node.
+    if let Some(ex_labels) = existing
+        .as_ref()
+        .and_then(|e| e.get("metadata"))
+        .and_then(|m| m.get("labels"))
+        .and_then(Value::as_object)
+    {
+        for (k, v) in ex_labels {
+            projected_labels
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+    }
+
+    let mut metadata = Map::new();
+    metadata.insert("name".to_string(), Value::String(node.name.clone()));
+    metadata.insert("uid".to_string(), Value::String(uid));
+    metadata.insert("creationTimestamp".to_string(), Value::String(creation_ts));
+    metadata.insert(
+        "resourceVersion".to_string(),
+        Value::String((store.current_revision() + 1).to_string()),
+    );
+    metadata.insert("labels".to_string(), Value::Object(projected_labels));
+    if let Some(ex_ann) = existing
+        .as_ref()
+        .and_then(|e| e.get("metadata"))
+        .and_then(|m| m.get("annotations"))
+        .cloned()
+    {
+        metadata.insert("annotations".to_string(), ex_ann);
+    }
+
+    let mut spec = Map::new();
+    spec.insert("unschedulable".to_string(), Value::Bool(unschedulable));
+    if !node.taints.is_empty() {
+        let taints: Vec<Value> = node
+            .taints
+            .iter()
+            .map(|t| {
+                json!({
+                    "key": t.key,
+                    "value": t.value,
+                    "effect": taint_effect_str(t.effect),
+                })
+            })
+            .collect();
+        spec.insert("taints".to_string(), Value::Array(taints));
+    }
+
+    let mut capacity = Map::new();
+    capacity.insert("cpu".to_string(), Value::String(cpu_cap));
+    capacity.insert("memory".to_string(), Value::String(mem_cap));
+    capacity.insert("pods".to_string(), Value::String("110".to_string()));
+
+    let mut allocatable = Map::new();
+    allocatable.insert("cpu".to_string(), Value::String(cpu_alloc));
+    allocatable.insert("memory".to_string(), Value::String(mem_alloc));
+    allocatable.insert("pods".to_string(), Value::String("110".to_string()));
+    for (k, v) in &node.extended_allocatable {
+        capacity.insert(k.clone(), Value::String(v.to_string()));
+        allocatable.insert(k.clone(), Value::String(v.to_string()));
+    }
+
+    let obj = json!({
+        "apiVersion": "v1",
+        "kind": "Node",
+        "metadata": Value::Object(metadata),
+        "spec": Value::Object(spec),
+        "status": {
+            "capacity": Value::Object(capacity),
+            "allocatable": Value::Object(allocatable),
+            "conditions": [
+                {
+                    "type": "MemoryPressure",
+                    "status": "False",
+                    "reason": "KubeletHasSufficientMemory",
+                    "message": "tachyk-agent has sufficient memory available",
+                    "lastHeartbeatTime": ts,
+                    "lastTransitionTime": ts,
+                },
+                {
+                    "type": "DiskPressure",
+                    "status": "False",
+                    "reason": "KubeletHasNoDiskPressure",
+                    "message": "tachyk-agent has no disk pressure",
+                    "lastHeartbeatTime": ts,
+                    "lastTransitionTime": ts,
+                },
+                {
+                    "type": "PIDPressure",
+                    "status": "False",
+                    "reason": "KubeletHasSufficientPID",
+                    "message": "tachyk-agent has sufficient PID available",
+                    "lastHeartbeatTime": ts,
+                    "lastTransitionTime": ts,
+                },
+                {
+                    "type": "Ready",
+                    "status": ready_str,
+                    "reason": if node.ready { "KubeletReady" } else { "KubeletNotReady" },
+                    "message": if node.ready {
+                        "tachyk-agent is posting ready status"
+                    } else {
+                        "tachyk-agent is not ready"
+                    },
+                    "lastHeartbeatTime": ts,
+                    "lastTransitionTime": ts,
+                }
+            ],
+            "addresses": [
+                { "type": "InternalIP", "address": "127.0.0.1" },
+                { "type": "Hostname", "address": node.name },
+            ],
+            "nodeInfo": {
+                "kubeletVersion": "v1.38.0-tachyk",
+                "operatingSystem": "linux",
+                "architecture": std::env::consts::ARCH,
+                "containerRuntimeVersion": "tachyk-oci://crun",
+                "osImage": "Linux",
+                "kernelVersion": "6.8.0",
+            }
+        }
+    });
+
+    if let Ok(encoded) = serde_json::to_vec(&obj) {
+        let _ = store.put(key.into_bytes(), encoded);
+    }
+}
+
+/// Projects all currently registered native `nodes/` entries and spawns a background
+/// watcher that projects subsequent `tachyk-agent` registrations and removals into
+/// `k8s/v1/nodes/_cluster/<name>`.
+pub(crate) fn spawn_native_node_projector(store: Arc<Store>) -> oneshot::Sender<()> {
+    for entry in store.list_prefix(NODES_PREFIX) {
+        if let Ok(node) = Node::decode(&entry.value) {
+            project_native_node(&store, &node);
+        }
+    }
+
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let mut watch = store.watch(NODES_PREFIX.to_vec());
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop_rx => break,
+                res = watch.recv() => {
+                    let Ok(ev) = res else {
+                        continue;
+                    };
+                    match ev.kind {
+                        WatchEventKind::Put => {
+                            if let Some(raw) = ev.value
+                                && let Ok(node) = Node::decode(&raw)
+                            {
+                                project_native_node(&store, &node);
+                            }
+                        }
+                        WatchEventKind::Delete => {
+                            if let Some(name_bytes) = ev.key.strip_prefix(NODES_PREFIX) {
+                                let name = String::from_utf8_lossy(name_bytes);
+                                let k8s_key = format!("k8s/v1/nodes/_cluster/{name}");
+                                let _ = store.delete(k8s_key.as_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    stop_tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use tachyk_scheduler::node_key;
+    use tachyk_store::StoreConfig;
+
+    #[test]
+    fn bootstrap_creates_system_namespaces_default_sa_and_kubernetes_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        bootstrap_cluster_resources(&store);
+
+        for ns in SYSTEM_NAMESPACES {
+            let ns_entry = store.get(format!("k8s/v1/namespaces/_cluster/{ns}").as_bytes());
+            assert!(ns_entry.is_some(), "missing system namespace {ns}");
+            let sa_entry = store.get(format!("k8s/v1/serviceaccounts/{ns}/default").as_bytes());
+            assert!(sa_entry.is_some(), "missing default ServiceAccount in {ns}");
+        }
+
+        let svc_entry = store
+            .get(b"k8s/v1/services/default/kubernetes")
+            .expect("missing default/kubernetes Service");
+        let svc: Value = serde_json::from_slice(&svc_entry.value).unwrap();
+        assert_eq!(svc["spec"]["clusterIP"], "10.96.0.1");
+        assert_eq!(svc["spec"]["ports"][0]["port"], 443);
+
+        assert!(store.get(b"k8s/v1/endpoints/default/kubernetes").is_some());
+        assert!(
+            store
+                .get(b"k8s/discovery.k8s.io/v1/endpointslices/default/kubernetes")
+                .is_some()
+        );
+
+        // Idempotent second call must not change revision.
+        let rev_before = store.current_revision();
+        bootstrap_cluster_resources(&store);
+        assert_eq!(store.current_revision(), rev_before);
+    }
+
+    #[tokio::test]
+    async fn native_node_projector_syncs_agent_node_and_dedups_heartbeats() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let stop = spawn_native_node_projector(Arc::clone(&store));
+
+        let mut labels = BTreeMap::new();
+        labels.insert(
+            "kubernetes.io/hostname".to_string(),
+            "tachyk-node-1".to_string(),
+        );
+        labels.insert("tachyk.io/heartbeat-ms".to_string(), "1000".to_string());
+        let node = Node {
+            name: "tachyk-node-1".to_string(),
+            cpu_capacity_millis: 4000,
+            mem_capacity_mib: 8192,
+            cpu_allocatable_millis: 4000,
+            mem_allocatable_mib: 8192,
+            labels,
+            taints: Vec::new(),
+            ready: true,
+            extended_allocatable: BTreeMap::new(),
+        };
+        store
+            .put(node_key(&node.name).into_bytes(), node.encode().to_vec())
+            .unwrap();
+
+        let mut found = None;
+        for _ in 0..40 {
+            if let Some(e) = store.get(b"k8s/v1/nodes/_cluster/tachyk-node-1") {
+                found = Some(e);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        let entry = found.expect("native node was not projected into k8s/v1/nodes");
+        let k8s_node: Value = serde_json::from_slice(&entry.value).unwrap();
+        assert_eq!(k8s_node["kind"], "Node");
+        assert_eq!(k8s_node["metadata"]["name"], "tachyk-node-1");
+        assert_eq!(k8s_node["spec"]["unschedulable"], false);
+        assert_eq!(k8s_node["status"]["capacity"]["cpu"], "4");
+        assert_eq!(
+            k8s_node["status"]["nodeInfo"]["kubeletVersion"],
+            "v1.38.0-tachyk"
+        );
+        let ready = k8s_node["status"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == "Ready")
+            .unwrap();
+        assert_eq!(ready["status"], "True");
+
+        // Heartbeat with only heartbeat-ms changed must not rewrite k8s node.
+        let mod_rev_before = entry.mod_revision;
+        let mut hb_node = node.clone();
+        hb_node
+            .labels
+            .insert("tachyk.io/heartbeat-ms".to_string(), "2000".to_string());
+        store
+            .put(
+                node_key(&hb_node.name).into_bytes(),
+                hb_node.encode().to_vec(),
+            )
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let entry_after = store.get(b"k8s/v1/nodes/_cluster/tachyk-node-1").unwrap();
+        assert_eq!(entry_after.mod_revision, mod_rev_before);
+
+        let _ = stop.send(());
+    }
+}

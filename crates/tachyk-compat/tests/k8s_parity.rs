@@ -236,7 +236,13 @@ async fn core_apps_and_batch_resources_discovery_crud_list_and_watch() {
         assert_eq!(st, 200);
         let list_val: Value = serde_json::from_str(&listed).unwrap();
         assert_eq!(list_val["kind"], list_kind);
-        assert_eq!(list_val["items"].as_array().unwrap().len(), 1);
+        assert!(
+            list_val["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["metadata"]["name"] == name)
+        );
 
         let item_path = format!("{col_path}/{name}");
         let (st, _) = http_req(addr, "GET", &item_path, None, None).await;
