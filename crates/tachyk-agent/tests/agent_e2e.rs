@@ -110,7 +110,7 @@ async fn agent_e2e_pod_lifecycle_env_and_log_capture() {
         node_name: "node-a".to_string(),
         cpu_millis: Some(4000),
         mem_mib: Some(4096),
-        runtime_mode: RuntimeMode::Auto,
+        runtime_mode: RuntimeMode::Sandbox,
         work_dir: work.path().to_path_buf(),
         heartbeat_interval: Duration::from_secs(1),
         grace_period: Duration::from_secs(1),
