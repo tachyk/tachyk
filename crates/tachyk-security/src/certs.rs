@@ -28,11 +28,6 @@ pub enum SecurityError {
     MissingCert,
 }
 
-/// Generates a self-contained cluster PKI in `out_dir` with zero external `openssl` dependency:
-/// - `ca.crt` / `ca.key` (Root CA)
-/// - `server.crt` / `server.key` (SANs: localhost, 127.0.0.1, ::1, tachyk.local)
-/// - `admin.crt` / `admin.key` (CN=admin)
-/// - `viewer.crt` / `viewer.key` (CN=viewer)
 /// Generates a standalone self-signed cluster Root CA certificate in PEM format.
 pub fn generate_root_ca_pem() -> Result<String, SecurityError> {
     let ca_params = build_ca_params();
@@ -41,6 +36,11 @@ pub fn generate_root_ca_pem() -> Result<String, SecurityError> {
     Ok(ca_cert.pem())
 }
 
+/// Generates a self-contained cluster PKI in `out_dir` with zero external `openssl` dependency:
+/// - `ca.crt` / `ca.key` (Root CA)
+/// - `server.crt` / `server.key` (SANs: localhost, 127.0.0.1, ::1, tachyk.local)
+/// - `admin.crt` / `admin.key` (CN=admin)
+/// - `viewer.crt` / `viewer.key` (CN=viewer)
 pub fn init_cluster_certs(out_dir: &Path) -> Result<(), SecurityError> {
     fs::create_dir_all(out_dir)?;
 
