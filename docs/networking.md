@@ -1,60 +1,56 @@
-# Module Spec: Service Discovery, In-Memory DNS & Lean L4 Pod Networking (`tachyk-net`)
+# Service Discovery, DNS, Policy, Gateway API & eBPF Dataplane (`tachyk-net`)
 
-## 1. Goal & Target Metrics
-- **Scope:** Event-driven service discovery (`Service` -> `EndpointTable`), a fast dependency-free in-memory UDP DNS server (RFC 1035) and a portable L4 TCP service proxy / load balancer with kernel capability probing (eBPF/netfilter vs. rootless userspace fallback).
-- **Target latency (p50 / p99):**
-  - In-memory DNS (UDP): p50 < 100 µs, p99 < 250 µs.
-  - Service endpoint convergence (`Pod Running Put -> Watch -> EndpointTable & DNS visible`): p50 < 1 ms, p99 < 5 ms.
-  - L4 service proxy RPC: p50 < 200 µs over loopback.
-- **Target throughput:**
-  - In-memory DNS: > 50,000 QPS (8T UDP, `SO_REUSEPORT`).
-  - L4 proxy streaming: > 500 MiB/s over loopback.
-- **Memory budget (RAM):** `tachyk net` process steady-state `VmRSS` < 35 MiB.
+## 1. Overview & Target Metrics
 
-## 2. Hot Path (In-Memory & Lock-Free Reads)
-- **Data structures & memory layout:**
-  - `Service` is stored under `services/<namespace>/<name>` with a compact binary codec (`cluster_ip: Ipv4Addr`, `port: u16`, `target_port: u16`, `selector: BTreeMap<String, String>`, `lb_policy: RoundRobin | LeastConn`).
-  - `EndpointRegistry` holds an atomically swappable snapshot `Arc<RegistrySnapshot>` behind a `parking_lot::RwLock`. Reads on the DNS and proxy hot path only clone the `Arc` (O(1), 0 allocations on the data path).
-  - Each `ServiceEndpoints` entry has a 64-byte cache-line-aligned `AlignedAtomicUsize` counter for `RoundRobin` and per-endpoint `AlignedAtomicUsize` counters for `LeastConn` (avoids false sharing across CPU cores).
-- **Event-driven watch convergence (no polling):**
-  - Two dedicated `Watch` streams on `services/` and `pods/` (subscribed before the initial `ListPrefix`) update in-memory state on every `Put`/`Delete`.
-  - Only pods in `PodPhase::Running` with a valid `pod_ip` and a matching `selector` (all `selector` labels match `pod.labels`) become active endpoints.
-  - On `WatchError::Lagged` or a dropped connection: immediate reconnect + full `ListPrefix` resync (no endpoint drift).
+`tachyk-net` provides event-driven service discovery, an in-memory RFC 1035 UDP DNS server, an L4 TCP proxy, an eBPF `SOCKMAP`/`SK_MSG` zero-copy dataplane with userspace fallback, a Kubernetes `NetworkPolicy` rule engine, a Gateway API weighted HTTP router, and CNI/IPAM pod network plumbing.
 
-## 3. In-Memory DNS (UDP, RFC 1035)
-- Dependency-free RFC 1035 wire parser & encoder (strictly bounds-checked, 0 panics on malformed/truncated packets -> `FORMERR`).
-- Resolution rules:
-  - `<service>.<namespace>.svc.tachyk.local`
-  - `<service>.<namespace>`
-  - `<service>` (implicit namespace `default`)
-- Record types:
-  - `A` (type 1): returns `cluster_ip` (or all active pod IPs for a headless service `0.0.0.0`).
-  - `SRV` (type 33): returns port + target hostname (`<service>.<namespace>.svc.tachyk.local`).
-  - Unknown services -> `NXDOMAIN`; other QTYPEs on an existing service -> `NOERROR` (0 answers).
-- Multi-listener `SO_REUSEPORT` UDP sockets for linear multi-core scaling.
+- **Target latency:**
+  - In-memory UDP DNS: p50 < 100 µs, p99 < 250 µs
+  - Service endpoint convergence (`Pod Running -> Watch -> EndpointRegistry & DNS`): p50 < 1 ms, p99 < 5 ms
+  - L4 service proxy RPC: p50 < 200 µs over loopback
+- **Memory budget:** Steady-state `tachyk net` process `VmRSS` < 35 MiB.
 
-## 4. Lean L4 Proxy & Portable Kernel Capability Probing
-- `NetCapabilities::probe()` checks at startup, non-fatal:
-  - `CAP_BPF` / `CAP_NET_ADMIN` (from `/proc/self/status` `CapEff`)
-  - `bpf()` syscall availability (`SYS_bpf`, degrades on `EPERM`/`ENOSYS`)
-  - `SO_REUSEPORT` (TCP & UDP), `TCP_QUICKACK`, Linux `splice(2)` availability
-- **Graceful fallback (rootless / container):**
-  - On unprivileged hosts `tachyk net` drops to the `userspace-l4` data path: multi-listener `SO_REUSEPORT` TCP accept loops, `TCP_NODELAY`, `TCP_QUICKACK`, 512 KiB socket buffers, lock-free endpoint selection (`RoundRobin` / `LeastConn`), backend crash failover at connect time and `copy_bidirectional`.
+## 2. Event-Driven Service Discovery (`registry.rs`, `model.rs`)
 
-## 5. Interfaces & CLI (`tachyk`)
-- **New crate `crates/tachyk-net`:** `model`, `probe`, `registry`, `dns`, `proxy`.
-- **CLI commands:**
-  - `tachyk svc create|get|list|delete|endpoints ...`
-  - `tachyk net --addr <uds|tcp> --dns-bind <ip:port> --proxy-bind <ip:port> [--proxy-service <ns/name>]`
-  - `tachyk bench-net --addr <uds|tcp> --dns-addr <ip:port> --proxy-addr <ip:port> ...`
-  - `tachyk pod create ... [--label K=V]... [--pod-ip <ip>] [--pod-port <port>]`
+- `Service` objects under `services/<namespace>/<name>` carry `cluster_ip: Ipv4Addr`, `port: u16`, `target_port: u16`, `selector: BTreeMap<String, String>`, and `lb_policy: RoundRobin | LeastConn`.
+- `EndpointRegistry` maintains an atomically swappable `Arc<RegistrySnapshot>` behind `parking_lot::RwLock`; hot-path DNS and proxy reads clone only the `Arc` (O(1), zero allocations).
+- Per-service `RoundRobin` and per-endpoint `LeastConn` counters are 64-byte cache-line aligned to prevent false sharing.
+- Two dedicated `Watch` streams on `services/` and `pods/` converge active endpoints only for pods in `PodPhase::Running` with a valid `pod_ip` matching all selector labels, with automatic full `ListPrefix` resync on `WatchError::Lagged` or reconnect.
 
-## 6. Tests & Acceptance Criteria
-- **E2E & hardening tests (`crates/tachyk-net/tests/net_e2e.rs`):**
-  1. Label selector matching & sub-millisecond endpoint convergence (`Pending -> Running -> Failed/Deleted`).
-  2. Live UDP DNS (`A`, `SRV`, `NXDOMAIN`, malformed packet resilience, concurrent burst).
-  3. Live L4 TCP proxy across several real backends: `RoundRobin` & `LeastConn`, backend crash failover, clean shutdown (0 leaked sockets/tasks).
-  4. Watch lag resync recovery without endpoint drift.
-  5. Kernel capability probe without panics under unprivileged rights.
-- **Required checks:** `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (100% passing), `ps aux` (0 leftover processes).
-- **Benchmark:** Real release-build measurements (DNS 1T/8T QPS & latency, endpoint convergence over 1,000 updates, L4 proxy RPC + streaming MiB/s, `VmRSS`) in `./benchmarks/2026-12-23-networking.md`.
+## 3. In-Memory UDP DNS (`dns.rs`)
+
+- Dependency-free, strictly bounds-checked RFC 1035 wire parser and encoder (malformed/truncated packets return `FORMERR` without panicking).
+- Resolves `<service>.<namespace>.svc.tachyk.local`, `<service>.<namespace>`, and `<service>` (implicit `default` namespace).
+- Supports `A` (ClusterIP, or all active pod IPs for headless `0.0.0.0` services) and `SRV` records over multi-listener `SO_REUSEPORT` UDP sockets.
+
+## 4. L4 Proxy & eBPF `SOCKMAP` / `SK_MSG` Dataplane (`proxy.rs`, `sockmap.rs`, `probe.rs`)
+
+- **Capability probing (`NetCapabilities::probe`):** Checks `CAP_BPF` / `CAP_NET_ADMIN`, `SYS_bpf`, `SO_REUSEPORT`, `TCP_QUICKACK`, and Linux `splice(2)` non-fatally at startup.
+- **eBPF `SOCKMAP` / `SK_MSG` (`SockmapDataplane`):**
+  - Registers pod-to-pod socket tuples (`SockKey`) with per-tuple `SockPolicy` (`Redirect { peer }`, `UserspaceFallback`, or `Drop`).
+  - When `CAP_BPF` and `SYS_bpf` are available, `SockmapMode::EbpfSockhash` builds and attaches an `SK_MSG` redirect program (`build_sk_msg_redirect_program`) over a `SOCKHASH` map for kernel-level zero-copy socket redirection.
+  - On unprivileged hosts or containers, automatically operates in `SockmapMode::UserspaceFallback` alongside `L4ProxyServer` (multi-listener `SO_REUSEPORT` TCP accept loops, `TCP_NODELAY`, `TCP_QUICKACK`, 512 KiB buffers, lock-free `RoundRobin`/`LeastConn`, backend crash failover).
+
+## 5. `NetworkPolicy` Engine (`policy.rs`)
+
+- Evaluates Kubernetes `networking.k8s.io/v1` `NetworkPolicy` rules (`NetworkPolicyEngine`) for `Ingress` and `Egress` traffic (`PolicyDirection`, `PolicyProtocol` TCP/UDP/SCTP).
+- Supports `podSelector` (`matchLabels` and `matchExpressions`), `namespaceSelector`, `ipBlock` CIDR matching with `except` exclusions (`cidr_contains`), port numbers and port ranges (`endPort`), and Kubernetes default-deny semantics when a policy selects a pod.
+- Produces `PolicyVerdict` decisions that integrate directly with `SockPolicy` (`Redirect` vs. `Drop`) in `SockmapDataplane`.
+- Exposed via `tachyk-compat` discovery and CRUD under `/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies`.
+
+## 6. Gateway API Router (`gateway.rs`)
+
+- Implements Kubernetes `gateway.networking.k8s.io/v1` routing semantics in `GatewayRouter` across `GatewayClass`, `Gateway` (`GatewayListener`), and `HttpRoute` (`ParentReference`, `HttpRouteRule`).
+- Supports hostname matching, `PathMatchType` (`Exact`, `PathPrefix`, `RegularExpression`), `HttpHeaderMatch`, and weighted backend selection (`HttpBackendRef` weights -> `ResolvedBackend`).
+- Exposed via `tachyk-compat` discovery and CRUD under `/apis/gateway.networking.k8s.io/v1/` (`gatewayclasses`, `gateways`, `httproutes`).
+
+## 7. CNI & IPAM (`cni.rs`)
+
+- `IpamAllocator` manages deterministic pod subnet IP allocation and release; `build_bridge_cni_config`, `invoke_cni_plugin`, and `setup_pod_network` interface with standard CNI plugins (`ADD`/`DEL`/`CHECK`).
+
+## 8. CLI Commands & Tests
+
+- `tachyk svc create|get|list|delete|endpoints ...`
+- `tachyk net --addr <uds|tcp> --dns-bind <ip:port> --proxy-bind <ip:port> [--proxy-service <ns/name>]`
+- `tachyk bench-net --addr <uds|tcp> --dns-addr <ip:port> --proxy-addr <ip:port> ...`
+- Verified by unit and E2E tests in `crates/tachyk-net/src/` and `crates/tachyk-net/tests/net_e2e.rs`.

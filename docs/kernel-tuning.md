@@ -1,62 +1,44 @@
-# Module Spec: Portable OS/Kernel Tuning Pass (`kernel-tuning`)
+# Linux Kernel Tuning & Appliance Hardening (`kernel-tuning`)
 
-> **Status:** Cross-cutting OS/kernel optimization pass (`tachyk-wal`, `tachyk-store`, `tachyk-api`, `tachyk-cli`)
-> **Date:** 2026-12-23
+## 1. Scope & Portability Principle
 
----
+Every Linux kernel optimization in `tachyk` is probed at runtime (`KernelCapabilities`, `WalKernelCaps`, `NetCapabilities`) and degrades gracefully to a portable fallback in unprivileged containers, seccomp sandboxes, older Linux kernels, or macOS without panicking. `tachyk status` reports which optimizations are active.
 
-## 1. Goal & Target Metrics
+## 2. Memory & CPU Hot Path
 
-- **Scope:**
-  Get the most out of the Linux kernel **without** losing portability. Every optimization is probed at runtime (`RuntimeCapabilities`) and falls back silently, without crashing, to the default path in unprivileged containers, seccomp sandboxes or other OS versions.
-- **Target metrics (before vs. after on the same hardware):**
-  - **Durable writes (1T & 8T):** higher ops/s and lower p50/p99 from `fallocate` preallocation (no inode size metadata updates on `fdatasync`) + `io_uring` linked SQEs (`Write` + `Fsync(DATASYNC)`).
-  - **Multi-thread reads & hot writes:** less lock/allocator contention from `mimalloc` + 64-byte cache line padding (`#[repr(align(64))]`) for hot shards and atomics.
-  - **Over-socket TCP latency & throughput:** lower tail latency and scalable accept via multi-listener `SO_REUSEPORT`, `TCP_NODELAY`, `TCP_QUICKACK`, tuned socket buffers (512 KiB) and `PR_SET_TIMERSLACK = 1`.
-  - **Visibility:** `tachyk status` reports every active or fallen-back kernel feature.
+- **Global allocator (`mimalloc`):** Configured as `#[global_allocator]` in `tachyk-cli` for thread-local free lists without `glibc` arena contention.
+- **64-byte cache-line alignment (`#[repr(align(64))]`):** Each of the 64 `Store` shards and hot atomics (`revision`, `live_keys`, `durable_rev`, `wal_bytes`) sit on dedicated 64-byte cache lines to eliminate false sharing.
+- **2 MiB hugepage buffers (`HugePageBuffer`):** `tachyk-store/src/hugepage.rs` provides 2 MiB-aligned (`HUGE_PAGE_SIZE = 2 MiB`) anonymous mmap staging buffers backed by `MADV_HUGEPAGE` (THP) for large snapshot and bulk allocations, plus `advise_hugepage_vec_capacity` / `advise_hugepage_slice` helpers with automatic fallback to standard pages when unavailable.
+- **OS runtime tuning (`tachyk-api/src/kernel_tune.rs`):**
+  - `PR_SET_TIMERSLACK = 1` (1 ns wakeup precision instead of 50 µs default).
+  - Optional WAL writer core pinning (`sched_setaffinity`, `--pin-cores`) when `num_cpus >= 2`.
+  - Best-effort `--mlock` (`mlockall`) that logs and continues when `CAP_IPC_LOCK` is absent.
 
----
+## 3. Storage & WAL I/O (`tachyk-wal/src/backend.rs`)
 
-## 2. Hot Path (In-Memory & Network)
+- **Preallocated, pre-zeroed WAL segments:** `try_fallocate_extend` reserves chunks via `fallocate` (default 8 MiB on release Linux builds) and `prezero_extend` keeps segment size fixed so `fdatasync` avoids inode-size metadata flushes. Recovery treats a zero frame header at the logical tail as clean EOF while still catching real torn tails and mid-file CRC32 corruption.
+- **`io_uring` backend (`WalBackendKind`):**
+  - Probes `IoUringSqpoll` (`IORING_SETUP_SQPOLL`), then `IoUring` with `IORING_SETUP_DEFER_TASKRUN` (Linux 6.1+, reduces cross-CPU task work IPIs), and falls back to `PwriteFdatasync`.
+  - Uses pre-registered 1 MiB page-aligned fixed buffers (`AlignedBuffer`, `FIXED_BUF_BYTES = 1 MiB`) with `IORING_OP_WRITE_FIXED` and linked `IORING_OP_FSYNC` (`IORING_FSYNC_DATASYNC`) SQEs in a single `io_uring_enter` syscall.
+  - Supports sector-aligned `O_DIRECT` (`DIRECT_IO_ALIGN = 4096`) and `RWF_DSYNC` with automatic buffered fallback when the filesystem rejects direct I/O.
+- **Modern Linux write flags (`WalKernelCaps`):**
+  - `RWF_DONTCACHE` (`0x0080`, Linux 6.14+): probed via `probe_rwf_dontcache` to keep sequential WAL writes from polluting the kernel page cache.
+  - `RWF_ATOMIC` (`0x0040`, Linux 6.11+): probed via `statx` `STATX_WRITE_ATOMIC` (`probe_rwf_atomic`) recording `atomic_unit_min` / `atomic_unit_max` for hardware-assisted untorn writes when supported by the block device and filesystem.
+  - Every flag in `WalKernelCaps` (`defer_taskrun`, `rwf_dontcache`, `rwf_atomic`, `atomic_unit_min`, `atomic_unit_max`) falls back cleanly on older kernels or virtualized storage.
 
-- **Global allocator (`mimalloc`):**
-  - Set as `#[global_allocator]` in `tachyk-cli`. No config, portable, thread-local free lists without `glibc` arena contention.
-- **64-byte cache line alignment (`#[repr(align(64))]`):**
-  - Each of the 64 `Store` shards (`AlignedShard`) and the hot atomics (`revision`, `live_keys`, `durable_rev`, `wal_bytes`) sit on their own 64-byte cache lines to avoid false sharing between CPU cores.
-- **Network fast path (`tachyk-api`):**
-  - Multi-listener `SO_REUSEPORT` for TCP (via `socket2`; the kernel spreads incoming connections across several accept tasks without locks).
-  - `TCP_NODELAY = true`, `SO_SNDBUF`/`SO_RCVBUF = 512 KiB` and periodically re-applied `TCP_QUICKACK` on Linux (removes 40 ms delayed-ACK stalls).
-- **OS runtime tuning (`kernel_tune`):**
-  - `PR_SET_TIMERSLACK = 1` (1 ns instead of the default 50 µs slack, for precise wakeups).
-  - Best-effort core pinning (`sched_setaffinity`) of the dedicated WAL writer thread to the last CPU core (when `num_cpus >= 2`, configurable via `--pin-cores`).
-  - Best-effort `MADV_HUGEPAGE` / optional `--mlock` (`mlockall`); does not abort when `CAP_IPC_LOCK` is missing.
+## 4. Network Fast Path & eBPF `SOCKMAP`
 
----
+- **Socket tuning (`tachyk-api`, `tachyk-net`):** Multi-listener `SO_REUSEPORT` accept loops, `TCP_NODELAY = true`, 512 KiB `SO_SNDBUF`/`SO_RCVBUF`, and periodic Linux `TCP_QUICKACK` re-arming to prevent 40 ms delayed-ACK stalls.
+- **eBPF `SOCKMAP` / `SK_MSG` (`tachyk-net/src/sockmap.rs`):** Probes `CAP_BPF`/`CAP_NET_ADMIN` and `SYS_bpf`; when available, loads an `SK_MSG` redirect program (`build_sk_msg_redirect_program`) backed by a `SOCKHASH` map (`SockmapMode::EbpfSockhash`) for zero-copy pod-to-pod socket redirection. On unprivileged hosts or containers, automatically degrades to `SockmapMode::UserspaceFallback`.
 
-## 3. Durability Path (`fallocate` + `io_uring` with Fallback)
+## 5. Read-Only UKI / `composefs` Kernel Hardening (`appliance/`)
 
-- **Preallocated WAL segments (`fallocate`):**
-  - On creation/rotation and when nearing the segment end, `tachyk-wal` reserves 16 MiB blocks via `libc::fallocate(fd, 0, offset, 16 MiB)` (zero-initialized blocks on `ext4`/`xfs`, falls back to plain append when unsupported).
-  - Since the file size is preallocated, `fdatasync()` on commit does **not** have to flush inode size metadata, only the written data blocks.
-  - **Recovery guarantee for the preallocated zero tail:** `decode_wal_frames` treats a zero frame header (`payload_len == 0 && crc == 0`) at the logical end as the clean end of the written region (0 truncation errors), but still detects real torn tails (non-zero partial frames) and **mid-file CRC corruption** (bit flip followed by a valid frame → explicit error).
-- **`io_uring` WAL backend (Linux):**
-  - Probes `io_uring` at startup (first with `IORING_SETUP_SQPOLL` if permitted, then plain `io_uring`, then falls back to `pwrite` + `fdatasync`).
-  - Writes each group-commit batch as a **linked SQE pair** (`IORING_OP_WRITE` with `IOSQE_IO_LINK` + `IORING_OP_FSYNC` with `IORING_FSYNC_DATASYNC`) in a **single `io_uring_enter` syscall**.
+For dedicated bare-metal or VM nodes, `tachyk OS` (`appliance/`) pairs these performance features with a hardened monolithic Linux 6.12+ kernel configuration:
+- `appliance/kernel.config`: enables `io_uring`, `MADV_HUGEPAGE`, eBPF `SOCKMAP`, `EROFS`, `composefs`, and `fs-verity` while disabling loadable kernel modules, `kexec`, and `/dev/mem`, and enabling `lockdown=confidentiality` with LSM stack `landlock,lockdown,yama,integrity,bpf`.
+- `appliance/sysctl-hardening.conf`: strict runtime kernel sysctls applied directly by the static C PID 1 (`appliance/init.c`, including `vm.memfd_noexec=2`) before `tachyk` starts.
+- See [appliance/README.md](../appliance/README.md) for UKI build, QEMU/OVMF boot, and TPM 2.0 PCR 7/11 attestation details.
 
----
+## 6. CLI Flags & Inspection
 
-## 4. Interfaces & CLI (`tachyk`)
-
-- `tachyk_wal::WalBackendKind`: `IoUringSqpoll | IoUring | PwriteFdatasync`
-- `tachyk_wal::WalRuntimeInfo`: `backend`, `fallocate_prealloc`, `pinned_core`
-- `tachyk_api::KernelCapabilities`: probe results for `io_uring`, `sqpoll`, `fallocate`, `reuseport`, `quickack`, `timerslack`, `core_pinning`, `mlock`
-- `tachyk serve`: new optional flags `--pin-cores`, `--mlock`, `--disable-io-uring` (for A/B benchmarks)
-- `tachyk status`: shows the active WAL engine, `fallocate` state and OS/kernel capabilities, local and remote.
-
----
-
-## 5. Tests & Acceptance Criteria
-
-- Unit/integration tests for `fallocate` preallocation + zero-tail recovery + mid-file CRC errors + `io_uring` backend + `SO_REUSEPORT` multi-listener + `kernel_tune` probe.
-- The existing 27 tests, including the 25× `SIGKILL` load test and the `tachyk serve --scheduler` `SIGKILL` tests, now pass **directly on the new `fallocate` + `io_uring` backend**.
-- Reproducible before/after benchmark on the same hardware in `./benchmarks/2026-12-23-kernel-turbo.md`.
+- `tachyk serve [--pin-cores] [--mlock] [--disable-io-uring]`
+- `tachyk status`: displays active `WalBackendKind`, `fallocate` state, `WalKernelCaps`, and `KernelCapabilities`.

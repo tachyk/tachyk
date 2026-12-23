@@ -1,49 +1,45 @@
-# Module Spec: Security (mTLS, In-Memory RBAC & Audit) & Kubernetes YAML Import (`tachyk-security`, `tachyk-compat`)
+# Security, Admission Control & Kubernetes 1.38 Compatibility (`tachyk-security`, `tachyk-compat`)
 
-## 1. Goal & Target Metrics
-- **Scope:** Dependency-free mTLS (TLS 1.3 via `rustls` + built-in CA/certificate generator via `rcgen`), lock-free in-memory RBAC & non-blocking JSONL audit logging on the API hot path, and a multi-document Kubernetes YAML importer (`tachyk apply -f`) for `v1` Pod, `v1` Service and `apps/v1` Deployment.
-- **Target latency (p50 / p99):**
-  - In-memory RBAC evaluation (100 rules): < 500 ns/op (lock-free, zero allocation on the hot path).
-  - mTLS TLS 1.3 overhead vs. plaintext TCP: small and measurable (record encryption only, no extra processes or syscalls).
-- **Target throughput:**
-  - Bulk Kubernetes YAML `apply` (1,000 manifests into a live `tachyk serve`): > 5,000 manifests/s.
-- **Memory budget (RAM):** `tachyk-security` + `tachyk-compat` additional RSS < 5 MiB.
+## 1. Overview & Target Metrics
 
-## 2. Hot Path (mTLS TLS 1.3 & Lock-Free In-Memory RBAC)
-- **Built-in CA & certificate lifecycle (`tachyk cert`):**
-  - `tachyk cert init --out <dir>`: creates a root CA (`ca.crt`, `ca.key`), a server certificate (`server.crt`, `server.key` with SANs `localhost`, `127.0.0.1`, `::1`) and default client certificates (`admin`, `viewer`), with no external `openssl`.
-  - `tachyk cert issue --ca-dir <dir> --cn <subject> [--role <role>] --out <dir>`: signs new client/node certificates with the cluster CA.
-- **mTLS TLS 1.3 (`rustls` + `ring`):**
-  - Enforces TLS 1.3 (`&rustls::version::TLS13`) and strict client certificate verification (`WebPkiClientVerifier`) against `--tls-client-ca`.
-  - Extracts the verified subject identity (`CN`) from the verified X.509 DER client certificate during the handshake.
-  - Plaintext mode (UDS & TCP without `--tls-cert`) stays the default and 100% backward compatible.
-- **Sub-microsecond in-memory RBAC (`RbacEngine`):**
-  - Stores precompiled `Role`/`RoleBinding` rules per subject in an atomically swappable `Arc<CompiledRbac>` behind a `parking_lot::RwLock`.
-  - Verbs: `Get`, `List`, `Watch`, `Put`, `Delete`, `Cluster`, `All`.
-  - Checks resource prefixes (e.g. `pods/`, `services/`, `*`) and namespaces (taken from `<kind>/<namespace>/<name>`) without heap allocations.
-- **Non-blocking JSONL audit log (`AuditLogger`):**
-  - Sends structured audit events (`ts_ms`, `subject`, `verb`, `resource`, `decision`) over a bounded `crossbeam-channel` to a dedicated background writer thread (never blocks the async hot path).
+`tachyk-security` and `tachyk-compat` provide transport security, authentication, lock-free RBAC, non-blocking audit logging, Kubernetes admission control (webhooks + in-process Rust CEL), release supply-chain verification, and Kubernetes 1.38 API compatibility.
 
-## 3. Kubernetes YAML Import (`tachyk-compat`)
-- Multi-document YAML parser (`---` separated) using `serde` + `serde_yaml`:
-  - `v1` `Pod`: `metadata.{name,namespace,labels}`, `spec.containers[0].{command,args,env,ports,resources.requests}`, `spec.restartPolicy`, `spec.nodeSelector`.
-  - `v1` `Service`: `metadata.{name,namespace}`, `spec.{clusterIP,selector,ports[0].{port,targetPort}}`.
-  - `apps/v1` `Deployment`: `metadata.{name,namespace}`, `spec.{replicas,template.spec.containers[0].resources.requests}`.
-- Parser for Kubernetes resource quantities (`100m`, `0.5`, `2`, `128Mi`, `1Gi`).
-- Idempotent upsert via `tachyk apply -f <file.yaml> [--dry-run]`.
+- **Target latency:** In-memory RBAC evaluation (100 rules) < 500 ns/op (lock-free, zero heap allocation on the hot path).
+- **Target throughput:** Bulk Kubernetes YAML `apply` (1,000 manifests) > 5,000 manifests/s.
+- **Memory budget:** Combined `tachyk-security` + `tachyk-compat` RSS overhead < 5 MiB.
 
-## 4. Interfaces & CLI (`tachyk`)
-- `tachyk cert init --out <dir>`
-- `tachyk cert issue --ca-dir <dir> --cn <subject> [--role <role>] --out <dir>`
-- `tachyk serve ... [--tls-cert <p> --tls-key <p> --tls-client-ca <p>] [--rbac] [--audit-log <p>]`
-- `tachyk --tls-ca <p> --tls-cert <p> --tls-key <p> --addr <host:port> <cmd>`
-- `tachyk apply -f <file.yaml> [--dry-run]`
-- `tachyk bench-security ...`
+## 2. Transport Security & Built-In PKI (`tachyk-security/src/certs.rs`)
 
-## 5. Tests & Acceptance Criteria
-- **E2E & hardening tests:**
-  1. Live mTLS TLS 1.3 handshake: a valid CA-signed client certificate is accepted; foreign/self-signed/wrong-CA certificates are rejected.
-  2. RBAC enforcement matrix: `viewer` may `Get`/`List`/`Watch` and gets an explicit permission error on `Put`/`Delete`; a namespace-scoped role is allowed in `team-a` and denied in `team-b`; `admin` is allowed everywhere; JSONL audit log entries verified.
-  3. Multi-document Kubernetes YAML `apply` deploys a real `Deployment` + `Service` + `Pod` onto a live `tachyk serve --scheduler`.
-- **Required checks:** `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (100% passing), `ps aux` (0 leftover processes).
-- **Benchmark:** Real release-build measurements (mTLS TLS 1.3 vs. plaintext TCP 8T, RBAC ns/op over 100 rules + live mTLS+RBAC vs. mTLS only, bulk apply of 1,000 K8s YAML manifests) in `./benchmarks/2026-12-23-security-and-compat.md`.
+- **mTLS TLS 1.3 (`rustls` + `aws-lc-rs`):** Enforces TLS 1.3 with strict `WebPkiClientVerifier` against `--tls-client-ca`, extracting the verified client `CN` from the X.509 certificate during the handshake. Plaintext UDS/TCP remains available when `--tls-cert` is omitted.
+- **Built-in CA and certificate issuance (`rcgen`, no external `openssl`):**
+  - `tachyk cert init --out <dir>`: generates cluster CA (`ca.crt`, `ca.key`), server cert (`server.crt`, `server.key`), and default client certs (`admin`, `viewer`).
+  - `tachyk cert issue --ca-dir <dir> --cn <subject> [--role <role>] --out <dir>`: signs client/node certificates with the cluster CA.
+
+## 3. Authentication, RBAC & Audit Logging (`rbac.rs`, `audit.rs`, `http_shim.rs`)
+
+- **HTTP Shim AuthN (`HttpAuthConfig`):** Supports static Bearer tokens (`--k8s-token <token=user>`), mTLS client certificate `CN`, and optional `X-Remote-User` proxy identity. Unauthenticated requests return standard Kubernetes `401 Unauthorized` `Status` payloads.
+- **Sub-microsecond in-memory RBAC (`RbacEngine`, `--rbac`):**
+  - Precompiled `Role`/`RoleBinding` rules stored in an atomically swappable `Arc<CompiledRbac>` behind `parking_lot::RwLock`.
+  - Evaluates verbs (`Get`, `List`, `Watch`, `Put`, `Delete`, `Cluster`, `All`), resource prefixes, and namespaces without heap allocation; denied HTTP requests return standard Kubernetes `403 Forbidden` `Status` payloads.
+- **Non-blocking JSONL audit log (`AuditLogger`, `--audit-log <path>`):** Ships structured `(ts_ms, subject, verb, resource, decision)` records over a bounded `crossbeam-channel` to a background writer thread.
+
+## 4. Admission Webhooks & In-Process CEL (`tachyk-compat/src/admission.rs`)
+
+- **Webhook admission:** Supports `MutatingWebhookConfiguration` and `ValidatingWebhookConfiguration` (`admissionregistration.k8s.io/v1`) with operation/group/version/resource matching (`RuleWithOperations`), HTTP webhook invocation, RFC 6902 JSON Patch mutation (`apply_json_patch`), and admission denial enforcement.
+- **In-process Rust CEL (`ValidatingAdmissionPolicy`):** Built-in CEL parser and evaluator (`parse_cel`, `eval_cel`, `CelEnv`) evaluates `PolicyValidation` expressions directly inside `tachyk-compat` with zero external process hops, rejecting non-compliant mutations with `403 Forbidden` `Status` responses.
+
+## 5. Kubernetes 1.38 API Parity & YAML Apply
+
+- **Live HTTP/1.1 + HTTP/2 API shim (`--k8s-http`):** Covers core `v1`, `apps/v1`, `batch/v1`, `networking.k8s.io/v1`, `gateway.networking.k8s.io/v1`, `admissionregistration.k8s.io/v1`, dynamic CRDs (`apiextensions.k8s.io/v1`), `/status` isolation, all four `PATCH` modes including Server-Side Apply (`managedFields`), zero-copy `WatchHub` with `BOOKMARK`, `/openapi/v2`, and Prometheus `/metrics`.
+- **Conformance suite:** 58/58 live API checks passing; see [docs/conformance.md](conformance.md) for the complete verification matrix and CNCF `hydrophone` bare-metal/VM guide.
+- **Multi-document YAML import:** `tachyk apply -f <file.yaml> [--dry-run]` parses multi-document Kubernetes manifests and resource quantities (`100m`, `128Mi`, `1Gi`) into `tachyk-store`.
+
+## 6. Supply Chain & Immutable Appliance Posture
+
+- **Signed releases:** Every release tarball, `SHA256SUMS`, `SHA256SUMS-darwin`, and SPDX SBOM (`tachyk-<tag>-sbom.spdx.json`) is signed with Sigstore Cosign keyless OIDC and ships with GitHub SLSA build provenance attestations (plus optional Apple Developer ID notarization for macOS). See [SECURITY.md](../SECURITY.md) for verification commands.
+- **Read-only UKI appliance:** For hardened immutable node deployments, see [appliance/README.md](../appliance/README.md) (`tachyk OS` UEFI Secure Boot UKI + `EROFS`/`composefs`/`fs-verity` + TPM 2.0 PCR 7/11).
+
+## 7. CLI Flags
+
+- `tachyk serve ... [--tls-cert <p> --tls-key <p> --tls-client-ca <p>] [--k8s-http <addr>] [--rbac] [--k8s-token <token=user>] [--audit-log <p>]`
+- `tachyk cert init|issue ...`, `tachyk apply -f <file.yaml> [--dry-run]`, `tachyk bench-security ...`
