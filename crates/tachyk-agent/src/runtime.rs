@@ -280,14 +280,38 @@ pub fn spawn_pod_process(
     let stdout_file = File::create(&stdout_log)?;
     let stderr_file = File::create(&stderr_log)?;
 
-    // Build effective argv (default to `true` if no command specified so pods finish cleanly).
-    let (program, full_args): (String, Vec<String>) = if pod.runtime_spec.command.is_empty() {
-        ("true".to_string(), Vec::new())
-    } else {
+    // Load optional OCI image config (Entrypoint/Cmd/Env/WorkingDir) when using a pulled rootfs.
+    let img_cfg = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_ROOTFS")
+        .filter(|s| !s.is_empty())
+        .and_then(|p| crate::oci_image::read_image_config(Path::new(p)));
+
+    // Build effective argv following Kubernetes command/args vs OCI Entrypoint/Cmd semantics.
+    let (program, full_args): (String, Vec<String>) = if !pod.runtime_spec.command.is_empty() {
         let prog = pod.runtime_spec.command[0].clone();
         let mut args: Vec<String> = pod.runtime_spec.command[1..].to_vec();
         args.extend(pod.runtime_spec.args.iter().cloned());
         (prog, args)
+    } else if let Some(ref cfg) = img_cfg {
+        let mut combined = cfg.entrypoint.clone();
+        if !pod.runtime_spec.args.is_empty() {
+            combined.extend(pod.runtime_spec.args.iter().cloned());
+        } else {
+            combined.extend(cfg.cmd.iter().cloned());
+        }
+        if combined.is_empty() {
+            ("true".to_string(), Vec::new())
+        } else {
+            let prog = combined.remove(0);
+            (prog, combined)
+        }
+    } else if !pod.runtime_spec.args.is_empty() {
+        let prog = pod.runtime_spec.args[0].clone();
+        (prog, pod.runtime_spec.args[1..].to_vec())
+    } else {
+        ("true".to_string(), Vec::new())
     };
 
     let mut oci_cleanup = None;
@@ -711,6 +735,13 @@ pub fn build_oci_config_json(
         argv.push(json_escape(a));
     }
 
+    let img_cfg = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_ROOTFS")
+        .filter(|s| !s.is_empty())
+        .and_then(|p| crate::oci_image::read_image_config(Path::new(p)));
+
     let mut envs = vec![
         json_escape("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
         json_escape("HOME=/work"),
@@ -718,11 +749,25 @@ pub fn build_oci_config_json(
         json_escape(&format!("TACHYK_POD_NAMESPACE={}", pod.namespace)),
         json_escape(&format!("TACHYK_NODE_NAME={node_name}")),
     ];
+    if let Some(ref cfg) = img_cfg {
+        for kv in &cfg.env {
+            let key = kv.split_once('=').map_or(kv.as_str(), |(k, _)| k);
+            if !pod.runtime_spec.env.contains_key(key) {
+                envs.push(json_escape(kv));
+            }
+        }
+    }
     for (k, v) in &pod.runtime_spec.env {
         if k != "TACHYK_ROOTFS" {
             envs.push(json_escape(&format!("{k}={v}")));
         }
     }
+    let cwd = img_cfg
+        .as_ref()
+        .map(|c| c.working_dir.as_str())
+        .filter(|d| !d.is_empty())
+        .unwrap_or("/");
+    let root_readonly = !pod.runtime_spec.env.contains_key("TACHYK_ROOTFS");
 
     let mut mounts = vec![
         r#"    {
@@ -797,13 +842,13 @@ pub fn build_oci_config_json(
     "user": {{ "uid": 0, "gid": 0 }},
     "args": [{}],
     "env": [{}],
-    "cwd": "/",
+    "cwd": {},
     "noNewPrivileges": true,
     "rlimits": [
       {{ "type": "RLIMIT_NOFILE", "hard": 4096, "soft": 4096 }}
     ]
   }},
-  "root": {{ "path": {}, "readonly": true }},
+  "root": {{ "path": {}, "readonly": {} }},
   "hostname": {},
   "mounts": [
 {}
@@ -817,7 +862,9 @@ pub fn build_oci_config_json(
 "#,
         argv.join(", "),
         envs.join(", "),
+        json_escape(cwd),
         json_escape(root_path),
+        root_readonly,
         json_escape(&pod.name),
         mounts.join(
             ",

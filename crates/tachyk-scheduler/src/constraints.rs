@@ -415,7 +415,9 @@ pub(crate) type PodSchedulingExt = (
     Vec<TopologySpreadConstraint>,
 );
 
-pub(crate) fn decode_pod_scheduling_ext(data: &[u8]) -> Result<PodSchedulingExt, ModelError> {
+pub(crate) fn decode_pod_scheduling_ext(
+    data: &[u8],
+) -> Result<(PodSchedulingExt, usize), ModelError> {
     let mut r = ExtReader::new(data);
     let extended_resources = r.u64_map()?;
     let node_affinity = match r.u8()? {
@@ -499,10 +501,13 @@ pub(crate) fn decode_pod_scheduling_ext(data: &[u8]) -> Result<PodSchedulingExt,
         });
     }
     Ok((
-        extended_resources,
-        node_affinity,
-        pod_affinity,
-        pod_anti_affinity,
-        topology_spread,
+        (
+            extended_resources,
+            node_affinity,
+            pod_affinity,
+            pod_anti_affinity,
+            topology_spread,
+        ),
+        r.pos,
     ))
 }

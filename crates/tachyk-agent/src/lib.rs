@@ -394,6 +394,8 @@ impl NodeAgent {
             // Transition -> Starting
             pod.phase = PodPhase::Starting;
             pod.runtime_status.runtime_backend = Some(self.backend.as_str());
+            pod.runtime_status.reason = None;
+            pod.runtime_status.message = None;
             self.report_pod_status(&key, &pod).await;
 
             // Auto-pull OCI image into content-addressed rootfs cache when TACHYK_IMAGE is specified.
@@ -407,9 +409,15 @@ impl NodeAgent {
                             .env
                             .insert("TACHYK_ROOTFS".to_string(), rootfs.display().to_string());
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        let msg = format!("failed to pull/unpack image {image_ref}: {err}");
+                        eprintln!(
+                            "tachyk-agent [ERROR] pod={key} stage=image_pull image={image_ref} error={err}"
+                        );
                         pod.phase = PodPhase::Failed;
                         pod.runtime_status.exit_code = Some(-1);
+                        pod.runtime_status.reason = Some("ImagePullError".to_string());
+                        pod.runtime_status.message = Some(msg);
                         pod.runtime_status.finished_at_ms = now_ms();
                         self.report_pod_status(&key, &pod).await;
                         return;
@@ -421,17 +429,20 @@ impl NodeAgent {
             if let Some(init_json) = pod.runtime_spec.env.get("TACHYK_INIT_CONTAINERS_JSON")
                 && let Ok(init_specs) = serde_json::from_str::<Vec<InitContainerSpec>>(init_json)
                 && !init_specs.is_empty()
-                && run_init_containers(
+                && let Err(err) = run_init_containers(
                     &init_specs,
                     pod.runtime_spec.restart_policy,
                     3,
                     &mut cancel_rx,
                 )
                 .await
-                .is_err()
             {
+                let msg = format!("init container failed: {err}");
+                eprintln!("tachyk-agent [ERROR] pod={key} stage=init_container error={err}");
                 pod.phase = PodPhase::Failed;
                 pod.runtime_status.exit_code = Some(-1);
+                pod.runtime_status.reason = Some("InitContainerError".to_string());
+                pod.runtime_status.message = Some(msg);
                 pod.runtime_status.finished_at_ms = now_ms();
                 self.report_pod_status(&key, &pod).await;
                 self.readiness.remove(&key).await;
@@ -446,9 +457,19 @@ impl NodeAgent {
                 &pod,
             ) {
                 Ok(s) => s,
-                Err(_) => {
+                Err(err) => {
+                    let msg = format!(
+                        "failed to spawn container on backend {}: {err}",
+                        self.backend.as_str()
+                    );
+                    eprintln!(
+                        "tachyk-agent [ERROR] pod={key} stage=spawn backend={} error={err}",
+                        self.backend.as_str()
+                    );
                     pod.phase = PodPhase::Failed;
                     pod.runtime_status.exit_code = Some(-1);
+                    pod.runtime_status.reason = Some("CreateContainerError".to_string());
+                    pod.runtime_status.message = Some(msg);
                     pod.runtime_status.finished_at_ms = now_ms();
                     self.report_pod_status(&key, &pod).await;
                     return;
@@ -459,6 +480,7 @@ impl NodeAgent {
             let pgid = spawned.pgid;
             let oci_cleanup = spawned.oci_cleanup;
             let overlay_merged = spawned.overlay_merged;
+            let stderr_log = spawned.stderr_log;
 
             // Start configured pod probes and register live readiness state.
             let probe_cfg: PodProbeConfig = pod
@@ -540,13 +562,40 @@ impl NodeAgent {
             self.readiness.remove(&key).await;
             let _ = liveness_killed;
 
-            let exit_code = match exit_status {
-                Ok(st) => st.code().unwrap_or(-1),
-                Err(_) => -1,
+            let (exit_code, wait_err) = match exit_status {
+                Ok(st) => (st.code().unwrap_or(-1), None),
+                Err(err) => (-1, Some(err.to_string())),
             };
             pod.runtime_status.exit_code = Some(exit_code);
             pod.runtime_status.finished_at_ms = now_ms();
             pod.runtime_status.pid = None;
+            if exit_code == 0 {
+                pod.runtime_status.reason = Some("Completed".to_string());
+                pod.runtime_status.message = None;
+            } else {
+                let stderr_tail = std::fs::read_to_string(&stderr_log)
+                    .ok()
+                    .map(|s| {
+                        let trimmed = s.trim();
+                        if trimmed.len() > 512 {
+                            trimmed[trimmed.len() - 512..].to_string()
+                        } else {
+                            trimmed.to_string()
+                        }
+                    })
+                    .filter(|s| !s.is_empty());
+                let diag = match (wait_err, stderr_tail) {
+                    (Some(we), Some(se)) => format!("{we}; stderr: {se}"),
+                    (Some(we), None) => we,
+                    (None, Some(se)) => se,
+                    (None, None) => format!("container exited with code {exit_code}"),
+                };
+                eprintln!(
+                    "tachyk-agent [ERROR] pod={key} stage=exit exit_code={exit_code} message={diag}"
+                );
+                pod.runtime_status.reason = Some("Error".to_string());
+                pod.runtime_status.message = Some(diag);
+            }
 
             if let Some((bin, cid)) = &oci_cleanup {
                 let _ = std::process::Command::new(bin)

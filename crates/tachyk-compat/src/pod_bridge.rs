@@ -390,7 +390,20 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) {
         .and_then(Value::as_str)
         == Some(ready_str);
 
-    if old_phase == target_phase && old_ready && new_status.contains_key("containerStatuses") {
+    let existing_term_msg = new_status
+        .get("containerStatuses")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|cs| cs.get("state"))
+        .and_then(|st| st.get("terminated"))
+        .and_then(|t| t.get("message"))
+        .and_then(Value::as_str);
+    let target_msg = native.runtime_status.message.as_deref();
+    if old_phase == target_phase
+        && old_ready
+        && new_status.contains_key("containerStatuses")
+        && existing_term_msg == target_msg
+    {
         return;
     }
 
@@ -448,13 +461,28 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) {
                         "finishedAt": ts,
                     }
                 }),
-                PodPhase::Failed => json!({
-                    "terminated": {
-                        "exitCode": native.runtime_status.exit_code.unwrap_or(1),
-                        "reason": "Error",
-                        "finishedAt": ts,
+                PodPhase::Failed => {
+                    let mut term = Map::new();
+                    term.insert(
+                        "exitCode".to_string(),
+                        json!(native.runtime_status.exit_code.unwrap_or(1)),
+                    );
+                    term.insert(
+                        "reason".to_string(),
+                        Value::String(
+                            native
+                                .runtime_status
+                                .reason
+                                .clone()
+                                .unwrap_or_else(|| "Error".to_string()),
+                        ),
+                    );
+                    if let Some(ref msg) = native.runtime_status.message {
+                        term.insert("message".to_string(), Value::String(msg.clone()));
                     }
-                }),
+                    term.insert("finishedAt".to_string(), Value::String(ts.clone()));
+                    json!({ "terminated": Value::Object(term) })
+                }
                 _ => json!({ "waiting": { "reason": "ContainerCreating" } }),
             };
             c_statuses.push(json!({
