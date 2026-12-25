@@ -9,6 +9,7 @@ mod lifecycle;
 mod networking;
 mod openapi;
 mod patch;
+mod pod_bridge;
 mod policy_resources;
 mod protobuf;
 mod resources;

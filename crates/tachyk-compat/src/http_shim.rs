@@ -35,6 +35,10 @@ use crate::patch::{
     ApplyError, PatchKind, apply_merge_patch, apply_server_side, apply_strategic_merge_patch,
     parse_patch_payload,
 };
+use crate::pod_bridge::{
+    delete_bridged_native_pod, list_pods_for_node_proxy, schedule_and_bridge_k8s_pod,
+    schedule_pending_pods, spawn_native_pod_status_projector,
+};
 use crate::policy_resources::{
     apply_and_validate_limit_ranges, check_pod_eviction_allowed, check_resource_quota,
     reconcile_pdbs_in_namespace, reconcile_resource_quotas, resolve_pod_priority,
@@ -432,6 +436,14 @@ fn parse_group_tail<'a>(group: String, tail: &[&'a str]) -> Option<ParsedRoute<'
             name: Some(name),
             subresource: Some(sub),
             subpath: None,
+        }),
+        [plural, name, "proxy", rest @ ..] if !rest.is_empty() => Some(ParsedRoute {
+            group,
+            plural,
+            namespace: None,
+            name: Some(name),
+            subresource: Some("proxy"),
+            subpath: Some(rest.join("/")),
         }),
         _ => None,
     }
@@ -916,6 +928,7 @@ where
     admission.load_from_store(&store);
     bootstrap_cluster_resources(&store);
     let node_proj_stop = spawn_native_node_projector(Arc::clone(&store));
+    let pod_proj_stop = spawn_native_pod_status_projector(Arc::clone(&store));
     let watch_hub = WatchHub::new();
     let pump_stop = watch_hub.spawn_pump(Arc::clone(&store), Arc::clone(&crds));
     let tls_acceptor = config.tls_config.as_ref().map(|cfg| {
@@ -987,6 +1000,7 @@ where
     }
     let _ = pump_stop.send(());
     let _ = node_proj_stop.send(());
+    let _ = pod_proj_stop.send(());
     Ok(())
 }
 
@@ -1492,6 +1506,16 @@ async fn dispatch_request(
 
     let store = &state.store;
     if let Some(sub) = route.subresource {
+        if sub == "proxy"
+            && route.group == "v1"
+            && route.plural == "nodes"
+            && method == Method::GET
+            && let Some(raw_node) = route.name
+            && route.subpath.as_deref() == Some("pods")
+        {
+            let v = list_pods_for_node_proxy(store, raw_node);
+            return json_value_response(StatusCode::OK, &v, version, keep_alive);
+        }
         if sub == "proxy"
             && route.group == "v1"
             && (route.plural == "services" || route.plural == "pods")
@@ -3133,6 +3157,7 @@ fn sync_after_write(
         }
     }
     if group == "v1" && plural == "nodes" {
+        schedule_pending_pods(&state.store);
         reconcile_on_node_event(&state.store, &state.config.endpoint_registry, &ts);
         return;
     }
@@ -3151,6 +3176,7 @@ fn sync_after_write(
             );
         }
         ("v1", "pods") => {
+            schedule_and_bridge_k8s_pod(&state.store, ns_name, name, obj);
             on_pod_changed(
                 &state.store,
                 &state.config.endpoint_registry,
@@ -3230,6 +3256,7 @@ fn sync_after_delete(
             );
         }
         ("v1", "pods") => {
+            delete_bridged_native_pod(&state.store, ns_name, name);
             on_pod_deleted(
                 &state.store,
                 &state.config.endpoint_registry,
@@ -5225,6 +5252,138 @@ mod tests {
         assert_eq!(st, 200);
         let q: Value = serde_json::from_str(&q_body).unwrap();
         assert_eq!(q["status"]["used"]["services"], "0");
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+    #[tokio::test]
+    async fn k8s_pod_bridges_to_node_scheduling_native_status_and_kubelet_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let store_for_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_for_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // 1. Register a Ready native node via store (simulating tachyk agent)
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert(
+            "kubernetes.io/hostname".to_string(),
+            "tachyk-node-1".to_string(),
+        );
+        let node = tachyk_scheduler::Node {
+            name: "tachyk-node-1".to_string(),
+            cpu_capacity_millis: 4000,
+            mem_capacity_mib: 8192,
+            cpu_allocatable_millis: 4000,
+            mem_allocatable_mib: 8192,
+            labels,
+            taints: Vec::new(),
+            ready: true,
+            extended_allocatable: std::collections::BTreeMap::new(),
+        };
+        store
+            .put(
+                tachyk_scheduler::node_key(&node.name).into_bytes(),
+                node.encode().to_vec(),
+            )
+            .unwrap();
+        for _ in 0..40 {
+            if store.get(b"k8s/v1/nodes/_cluster/tachyk-node-1").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 2. Create K8s Pod without spec.nodeName -> must auto-bind to tachyk-node-1 & bridge to native pods/
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(r#"{"metadata":{"name":"bridge-pod"},"spec":{"containers":[{"name":"app","image":"busybox","command":["sleep","5"]}]}}"#),
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        let (st, got) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/bridge-pod",
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let pod_v: Value = serde_json::from_str(&got).unwrap();
+        assert_eq!(pod_v["spec"]["nodeName"], "tachyk-node-1");
+        assert_eq!(pod_v["status"]["phase"], "Pending");
+        assert!(
+            pod_v["status"]["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["type"] == "PodScheduled" && c["status"] == "True")
+        );
+
+        // 3. Simulate tachyk-agent transitioning native pod to Running -> projects back to K8s Pod
+        let nkey = tachyk_scheduler::pod_key("default", "bridge-pod");
+        let n_entry = store
+            .get(nkey.as_bytes())
+            .expect("missing bridged native pod");
+        let mut native_pod = tachyk_scheduler::Pod::decode(&n_entry.value).unwrap();
+        assert_eq!(native_pod.node_name.as_deref(), Some("tachyk-node-1"));
+        native_pod.phase = tachyk_scheduler::PodPhase::Running;
+        native_pod.pod_ip = Some("10.244.0.9".to_string());
+        store
+            .put(nkey.into_bytes(), native_pod.encode().to_vec())
+            .unwrap();
+
+        let mut running_ok = false;
+        for _ in 0..40 {
+            let (_, body) = http_req(
+                addr,
+                "GET",
+                "/api/v1/namespaces/default/pods/bridge-pod",
+                None,
+            )
+            .await;
+            let pv: Value = serde_json::from_str(&body).unwrap();
+            if pv["status"]["phase"] == "Running" {
+                assert_eq!(pv["status"]["podIP"], "10.244.0.9");
+                assert_eq!(pv["status"]["containerStatuses"][0]["ready"], true);
+                running_ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            running_ok,
+            "native Running status did not project back to K8s Pod"
+        );
+
+        // 4. Verify kubelet proxy endpoint /api/v1/nodes/tachyk-node-1:10250/proxy/pods
+        let (st, proxy_body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/nodes/tachyk-node-1:10250/proxy/pods",
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "{proxy_body}");
+        let plist: Value = serde_json::from_str(&proxy_body).unwrap();
+        assert_eq!(plist["kind"], "PodList");
+        assert!(
+            plist["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["metadata"]["name"] == "bridge-pod")
+        );
 
         let _ = tx.send(());
         let _ = srv.await;
