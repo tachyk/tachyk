@@ -482,6 +482,9 @@ pub(crate) fn project_native_node(store: &Store, node: &Node) {
     if let Ok(encoded) = serde_json::to_vec(&obj) {
         let _ = store.put(key.into_bytes(), encoded);
     }
+    if node.ready {
+        crate::pod_bridge::schedule_pending_pods(store);
+    }
 }
 
 /// Projects all currently registered native `nodes/` entries and spawns a background
