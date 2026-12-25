@@ -13,6 +13,8 @@ struct OpenApiResource {
     has_scale: bool,
     def_name: String,
     list_def_name: String,
+    description: Option<String>,
+    required: Vec<String>,
     extra_properties: Map<String, Value>,
 }
 
@@ -144,6 +146,8 @@ fn from_builtin(res: &BuiltinResource) -> OpenApiResource {
         has_scale: res.has_scale,
         def_name: format!("{prefix}.{}", res.kind),
         list_def_name: format!("{prefix}.{}", res.list_kind),
+        description: None,
+        required: Vec::new(),
         extra_properties: builtin_extra_properties(res),
     }
 }
@@ -151,6 +155,24 @@ fn from_builtin(res: &BuiltinResource) -> OpenApiResource {
 fn from_crd(entry: &CrdEntry) -> OpenApiResource {
     let prefix = format!("{}.{}", reverse_group(&entry.group), entry.version);
     let mut extra_properties = Map::new();
+    let description = entry
+        .schema
+        .as_ref()
+        .and_then(|s| s.get("description"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let required: Vec<String> = entry
+        .schema
+        .as_ref()
+        .and_then(|s| s.get("required"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     if let Some(schema) = &entry.schema
         && let Some(props) = schema.get("properties").and_then(Value::as_object)
     {
@@ -178,6 +200,8 @@ fn from_crd(entry: &CrdEntry) -> OpenApiResource {
         has_scale: false,
         def_name: format!("{prefix}.{}", entry.kind),
         list_def_name: format!("{prefix}.{}", entry.list_kind),
+        description,
+        required,
         extra_properties,
     }
 }
@@ -193,19 +217,28 @@ fn add_resource_definitions(defs: &mut Map<String, Value>, res: &OpenApiResource
     for (k, v) in &res.extra_properties {
         props.insert(k.clone(), v.clone());
     }
-    defs.insert(
-        res.def_name.clone(),
-        json!({
-            "description": format!("{} represents a Kubernetes {} resource.", res.kind, res.kind),
-            "type": "object",
-            "properties": props,
-            "x-kubernetes-group-version-kind": [{
-                "group": res.group,
-                "version": res.version,
-                "kind": res.kind
-            }]
-        }),
+    let desc = res.description.clone().unwrap_or_else(|| {
+        format!(
+            "{} represents a Kubernetes {} resource.",
+            res.kind, res.kind
+        )
+    });
+    let mut def_obj = Map::new();
+    def_obj.insert("description".to_string(), Value::String(desc));
+    def_obj.insert("type".to_string(), Value::String("object".to_string()));
+    if !res.required.is_empty() {
+        def_obj.insert("required".to_string(), json!(res.required));
+    }
+    def_obj.insert("properties".to_string(), Value::Object(props));
+    def_obj.insert(
+        "x-kubernetes-group-version-kind".to_string(),
+        json!([{
+            "group": res.group,
+            "version": res.version,
+            "kind": res.kind
+        }]),
     );
+    defs.insert(res.def_name.clone(), Value::Object(def_obj));
     defs.insert(
         res.list_def_name.clone(),
         json!({
