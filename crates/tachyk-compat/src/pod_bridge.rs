@@ -79,14 +79,14 @@ fn select_ready_node_for_pod(store: &Store, pod: &Value) -> Option<String> {
 fn upsert_condition(conditions: &mut Vec<Value>, cond_type: &str, status: &str, ts: &str) {
     for c in conditions.iter_mut() {
         if c.get("type").and_then(Value::as_str) == Some(cond_type) {
-            if let Some(m) = c.as_object_mut() {
-                if m.get("status").and_then(Value::as_str) != Some(status) {
-                    m.insert("status".to_string(), Value::String(status.to_string()));
-                    m.insert(
-                        "lastTransitionTime".to_string(),
-                        Value::String(ts.to_string()),
-                    );
-                }
+            if let Some(m) = c.as_object_mut()
+                && m.get("status").and_then(Value::as_str) != Some(status)
+            {
+                m.insert("status".to_string(), Value::String(status.to_string()));
+                m.insert(
+                    "lastTransitionTime".to_string(),
+                    Value::String(ts.to_string()),
+                );
             }
             return;
         }
