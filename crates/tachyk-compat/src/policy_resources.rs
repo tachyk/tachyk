@@ -147,6 +147,32 @@ struct NamespaceUsage {
     lim_mem: u64,
 }
 
+fn service_quota_increments(svc: &Value) -> (u64, u64) {
+    let spec = svc.get("spec");
+    let svc_type = spec
+        .and_then(|s| s.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("ClusterIP");
+    let port_count = spec
+        .and_then(|s| s.get("ports"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.len() as u64)
+        .unwrap_or(0)
+        .max(1);
+    match svc_type {
+        "NodePort" => (port_count, 0),
+        "LoadBalancer" => {
+            let alloc_np = spec
+                .and_then(|s| s.get("allocateLoadBalancerNodePorts"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let np = if alloc_np { port_count } else { 0 };
+            (np, 1)
+        }
+        _ => (0, 0),
+    }
+}
+
 fn compute_namespace_usage(store: &Store, ns: &str) -> NamespaceUsage {
     let mut usage = NamespaceUsage::default();
 
@@ -173,15 +199,9 @@ fn compute_namespace_usage(store: &Store, ns: &str) -> NamespaceUsage {
     usage.services = svcs.len() as u64;
     for entry in &svcs {
         if let Ok(svc) = serde_json::from_slice::<Value>(&entry.value) {
-            match svc
-                .get("spec")
-                .and_then(|s| s.get("type"))
-                .and_then(Value::as_str)
-            {
-                Some("NodePort") => usage.services_nodeports += 1,
-                Some("LoadBalancer") => usage.services_loadbalancers += 1,
-                _ => {}
-            }
+            let (np, lb) = service_quota_increments(&svc);
+            usage.services_nodeports = usage.services_nodeports.saturating_add(np);
+            usage.services_loadbalancers = usage.services_loadbalancers.saturating_add(lb);
         }
     }
     usage.configmaps = store
@@ -266,55 +286,63 @@ fn parse_hard_limit(key: &str, raw: &Value) -> Option<u64> {
 pub(crate) fn check_resource_quota(
     store: &Store,
     ns: &str,
+    group: &str,
     plural: &str,
     incoming: &Value,
 ) -> Result<(), String> {
-    if !matches!(
-        plural,
-        "pods"
-            | "services"
-            | "configmaps"
-            | "secrets"
-            | "persistentvolumeclaims"
-            | "replicationcontrollers"
-            | "resourcequotas"
-    ) {
-        return Ok(());
-    }
     let quotas = store.list_prefix(format!("k8s/v1/resourcequotas/{ns}/").as_bytes());
     if quotas.is_empty() {
         return Ok(());
     }
 
-    let mut projected = compute_namespace_usage(store, ns);
-    match plural {
-        "pods" => {
-            projected.pods += 1;
-            let (rc, rm, lc, lm) = pod_resource_totals(incoming);
-            projected.req_cpu = projected.req_cpu.saturating_add(rc);
-            projected.req_mem = projected.req_mem.saturating_add(rm);
-            projected.lim_cpu = projected.lim_cpu.saturating_add(lc);
-            projected.lim_mem = projected.lim_mem.saturating_add(lm);
-        }
-        "services" => {
-            projected.services += 1;
-            match incoming
-                .get("spec")
-                .and_then(|s| s.get("type"))
-                .and_then(Value::as_str)
-            {
-                Some("NodePort") => projected.services_nodeports += 1,
-                Some("LoadBalancer") => projected.services_loadbalancers += 1,
-                _ => {}
+    let current = compute_namespace_usage(store, ns);
+    let mut projected = NamespaceUsage {
+        pods: current.pods,
+        services: current.services,
+        services_nodeports: current.services_nodeports,
+        services_loadbalancers: current.services_loadbalancers,
+        configmaps: current.configmaps,
+        secrets: current.secrets,
+        pvcs: current.pvcs,
+        replicationcontrollers: current.replicationcontrollers,
+        resourcequotas: current.resourcequotas,
+        req_cpu: current.req_cpu,
+        req_mem: current.req_mem,
+        lim_cpu: current.lim_cpu,
+        lim_mem: current.lim_mem,
+    };
+    if group == "v1" {
+        match plural {
+            "pods" => {
+                projected.pods += 1;
+                let (rc, rm, lc, lm) = pod_resource_totals(incoming);
+                projected.req_cpu = projected.req_cpu.saturating_add(rc);
+                projected.req_mem = projected.req_mem.saturating_add(rm);
+                projected.lim_cpu = projected.lim_cpu.saturating_add(lc);
+                projected.lim_mem = projected.lim_mem.saturating_add(lm);
             }
+            "services" => {
+                projected.services += 1;
+                let (np, lb) = service_quota_increments(incoming);
+                projected.services_nodeports = projected.services_nodeports.saturating_add(np);
+                projected.services_loadbalancers =
+                    projected.services_loadbalancers.saturating_add(lb);
+            }
+            "configmaps" => projected.configmaps += 1,
+            "secrets" => projected.secrets += 1,
+            "persistentvolumeclaims" => projected.pvcs += 1,
+            "replicationcontrollers" => projected.replicationcontrollers += 1,
+            "resourcequotas" => projected.resourcequotas += 1,
+            _ => {}
         }
-        "configmaps" => projected.configmaps += 1,
-        "secrets" => projected.secrets += 1,
-        "persistentvolumeclaims" => projected.pvcs += 1,
-        "replicationcontrollers" => projected.replicationcontrollers += 1,
-        "resourcequotas" => projected.resourcequotas += 1,
-        _ => {}
     }
+
+    let count_key = if group == "v1" {
+        format!("count/{plural}")
+    } else {
+        let api_group = group.split_once('/').map_or(group, |(g, _)| g);
+        format!("count/{plural}.{api_group}")
+    };
 
     for entry in &quotas {
         let Ok(quota) = serde_json::from_slice::<Value>(&entry.value) else {
@@ -336,13 +364,30 @@ pub(crate) fn check_resource_quota(
             let Some(limit) = parse_hard_limit(k, hard_val) else {
                 continue;
             };
-            let Some((used_num, used_str)) = quota_used_value_for_key(store, ns, &projected, k)
-            else {
-                continue;
+            let (cur_num, proj_num, used_str) = if k == &count_key && group != "v1" {
+                let Some((c, _)) = quota_used_value_for_key(store, ns, &current, k) else {
+                    continue;
+                };
+                let p = c.saturating_add(1);
+                (c, p, p.to_string())
+            } else {
+                let Some((c, _)) = quota_used_value_for_key(store, ns, &current, k) else {
+                    continue;
+                };
+                let Some((p, p_str)) = quota_used_value_for_key(store, ns, &projected, k) else {
+                    continue;
+                };
+                (c, p, p_str)
             };
-            if used_num > limit {
+            // Only reject if this request actually increases consumption of resource k past limit.
+            if proj_num > cur_num && proj_num > limit {
+                let req_delta = proj_num - cur_num;
+                let hard_str = hard_val
+                    .as_str()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| hard_val.to_string());
                 return Err(format!(
-                    "exceeded quota: {quota_name}, requested: {k} would reach {used_str}, limited: {k}={hard_val}"
+                    "exceeded quota: {quota_name}, requested: {k}={req_delta}, used: {k}={cur_num}, limited: {k}={hard_str} (would reach {used_str})"
                 ));
             }
         }
@@ -821,5 +866,82 @@ mod tests {
         assert_eq!(parse_cpu_millicores("0.5"), Some(500));
         assert_eq!(parse_memory_bytes("128Mi"), Some(128 * 1024 * 1024));
         assert_eq!(parse_memory_bytes("1Gi"), Some(1024 * 1024 * 1024));
+    }
+
+    #[test]
+    fn resource_quota_enforces_loadbalancer_nodeport_consumption() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let ns = "rq-svc";
+
+        let quota = json!({
+            "apiVersion": "v1",
+            "kind": "ResourceQuota",
+            "metadata": { "name": "test-quota", "namespace": ns },
+            "spec": {
+                "hard": {
+                    "services": "5",
+                    "services.nodeports": "1",
+                    "services.loadbalancers": "1"
+                }
+            }
+        });
+        store
+            .put(
+                format!("k8s/v1/resourcequotas/{ns}/test-quota").into_bytes(),
+                serde_json::to_vec(&quota).unwrap(),
+            )
+            .unwrap();
+
+        // 1. ClusterIP service succeeds
+        let cluster_ip = json!({
+            "metadata": { "name": "svc-cip", "namespace": ns },
+            "spec": { "type": "ClusterIP", "ports": [{ "port": 80 }] }
+        });
+        assert!(check_resource_quota(&store, ns, "v1", "services", &cluster_ip).is_ok());
+        store
+            .put(
+                format!("k8s/v1/services/{ns}/svc-cip").into_bytes(),
+                serde_json::to_vec(&cluster_ip).unwrap(),
+            )
+            .unwrap();
+
+        // 2. NodePort service succeeds (uses 1/1 services.nodeports)
+        let node_port = json!({
+            "metadata": { "name": "svc-np", "namespace": ns },
+            "spec": { "type": "NodePort", "ports": [{ "port": 80 }] }
+        });
+        assert!(check_resource_quota(&store, ns, "v1", "services", &node_port).is_ok());
+        store
+            .put(
+                format!("k8s/v1/services/{ns}/svc-np").into_bytes(),
+                serde_json::to_vec(&node_port).unwrap(),
+            )
+            .unwrap();
+
+        // 3. LoadBalancer service with NodePort (default allocateLoadBalancerNodePorts=true) MUST be rejected
+        let lb_with_np = json!({
+            "metadata": { "name": "svc-lb-np", "namespace": ns },
+            "spec": {
+                "type": "LoadBalancer",
+                "allocateLoadBalancerNodePorts": true,
+                "ports": [{ "port": 80 }]
+            }
+        });
+        let err = check_resource_quota(&store, ns, "v1", "services", &lb_with_np)
+            .expect_err("LoadBalancer with NodePort must exceed services.nodeports quota");
+        assert!(err.contains("exceeded quota: test-quota"));
+        assert!(err.contains("services.nodeports"));
+
+        // 4. LoadBalancer service with allocateLoadBalancerNodePorts=false succeeds (uses 1/1 services.loadbalancers)
+        let lb_no_np = json!({
+            "metadata": { "name": "svc-lb-no-np", "namespace": ns },
+            "spec": {
+                "type": "LoadBalancer",
+                "allocateLoadBalancerNodePorts": false,
+                "ports": [{ "port": 80 }]
+            }
+        });
+        assert!(check_resource_quota(&store, ns, "v1", "services", &lb_no_np).is_ok());
     }
 }
