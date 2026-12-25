@@ -201,6 +201,43 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn split_selector_terms(selector: &str) -> Vec<&str> {
+    let mut terms = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in selector.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                terms.push(&selector[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= selector.len() {
+        terms.push(&selector[start..]);
+    }
+    terms
+}
+
+fn parse_set_selector<'a>(expr: &'a str, op: &str) -> Option<(&'a str, Vec<&'a str>)> {
+    let idx = expr.find(op)?;
+    let key = expr[..idx].trim();
+    if key.is_empty() {
+        return None;
+    }
+    let rest = expr[idx + op.len()..].trim();
+    let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
+    let values = inner
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .collect();
+    Some((key, values))
+}
+
 fn matches_label_selector(obj: &Value, selector: &str) -> bool {
     if selector.trim().is_empty() {
         return true;
@@ -209,19 +246,39 @@ fn matches_label_selector(obj: &Value, selector: &str) -> bool {
         .get("metadata")
         .and_then(|m| m.get("labels"))
         .and_then(Value::as_object);
-    for expr in selector.split(',') {
-        let e = expr.trim();
+    for raw_expr in split_selector_terms(selector) {
+        let e = raw_expr.trim();
         if e.is_empty() {
             continue;
         }
-        if let Some((k, v)) = e.split_once("!=") {
+        if let Some((k, vals)) = parse_set_selector(e, " notin ") {
+            let actual = labels.and_then(|m| m.get(k)).and_then(Value::as_str);
+            if actual.is_some_and(|a| vals.contains(&a)) {
+                return false;
+            }
+        } else if let Some((k, vals)) = parse_set_selector(e, " in ") {
+            let actual = labels.and_then(|m| m.get(k)).and_then(Value::as_str);
+            if !actual.is_some_and(|a| vals.contains(&a)) {
+                return false;
+            }
+        } else if let Some((k, v)) = e.split_once("!=") {
             let actual = labels.and_then(|m| m.get(k.trim())).and_then(Value::as_str);
             if actual == Some(v.trim()) {
+                return false;
+            }
+        } else if let Some((k, v)) = e.split_once("==") {
+            let actual = labels.and_then(|m| m.get(k.trim())).and_then(Value::as_str);
+            if actual != Some(v.trim()) {
                 return false;
             }
         } else if let Some((k, v)) = e.split_once('=') {
             let actual = labels.and_then(|m| m.get(k.trim())).and_then(Value::as_str);
             if actual != Some(v.trim()) {
+                return false;
+            }
+        } else if let Some(k) = e.strip_prefix('!') {
+            let key = k.trim();
+            if labels.is_some_and(|m| m.contains_key(key)) {
                 return false;
             }
         } else if labels.is_none_or(|m| !m.contains_key(e)) {
@@ -549,17 +606,34 @@ impl WatchHub {
                                 if !is_json_object(trimmed) {
                                     continue;
                                 }
+                                // Keep emitted metadata.resourceVersion strictly aligned with ev.revision.
+                                let synced_bytes: std::borrow::Cow<'_, [u8]> =
+                                    if let Ok(mut parsed) = serde_json::from_slice::<Value>(trimmed)
+                                        && parsed
+                                            .get("metadata")
+                                            .and_then(|m| m.get("resourceVersion"))
+                                            .and_then(Value::as_str)
+                                            .and_then(|s| s.parse::<u64>().ok())
+                                            != Some(ev.revision)
+                                    {
+                                        set_resource_version(&mut parsed, ev.revision);
+                                        serde_json::to_vec(&parsed)
+                                            .map(std::borrow::Cow::Owned)
+                                            .unwrap_or(std::borrow::Cow::Borrowed(trimmed))
+                                    } else {
+                                        std::borrow::Cow::Borrowed(trimmed)
+                                    };
                                 let event_type: &[u8] = if live_keys.insert(key_str.clone()) {
                                     br#"{"type":"ADDED","object":"#
                                 } else {
                                     br#"{"type":"MODIFIED","object":"#
                                 };
-                                let mut buf = Vec::with_capacity(trimmed.len() + 32);
+                                let mut buf = Vec::with_capacity(synced_bytes.len() + 32);
                                 buf.extend_from_slice(event_type);
-                                buf.extend_from_slice(trimmed);
+                                buf.extend_from_slice(&synced_bytes);
                                 buf.extend_from_slice(b"}\n");
                                 let frame = Arc::new(Bytes::from(buf));
-                                let raw_obj = Bytes::copy_from_slice(trimmed);
+                                let raw_obj = Bytes::copy_from_slice(&synced_bytes);
                                 hub.publish(Arc::new(BroadcastWatchEvent {
                                     key: key_str,
                                     revision: ev.revision,
@@ -1422,6 +1496,10 @@ async fn dispatch_request(
         let send_initial_events = query
             .get("sendInitialEvents")
             .is_some_and(|v| v == "true" || v == "1");
+        let timeout_seconds = query
+            .get("timeoutSeconds")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&s| s > 0);
         return start_watch_stream(
             Arc::clone(&state),
             meta,
@@ -1431,6 +1509,7 @@ async fn dispatch_request(
             requested_rv,
             allow_bookmarks,
             send_initial_events,
+            timeout_seconds,
             version,
         );
     }
@@ -3338,6 +3417,7 @@ fn start_watch_stream(
     requested_rv: Option<u64>,
     allow_bookmarks: bool,
     send_initial_events: bool,
+    timeout_seconds: Option<u64>,
     version: Version,
 ) -> Response<ShimBody> {
     // Subscribe BEFORE collecting replay state so no concurrent writes are missed.
@@ -3500,13 +3580,24 @@ fn start_watch_stream(
             }
         }
 
-        // 2. Live zero-copy broadcast loop + optional periodic BOOKMARK frames.
+        // 2. Live zero-copy broadcast loop + optional periodic BOOKMARK frames + timeoutSeconds.
         let mut ticker = tokio::time::interval(bookmark_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await; // consume immediate initial tick
+        let deadline = timeout_seconds
+            .map(|s| tokio::time::Instant::now() + std::time::Duration::from_secs(s));
 
         loop {
             tokio::select! {
+                () = async {
+                    if let Some(dl) = deadline {
+                        tokio::time::sleep_until(dl).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    break;
+                }
                 ev_res = rx.recv() => {
                     match ev_res {
                         Ok(ev) => {
@@ -5383,6 +5474,190 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|p| p["metadata"]["name"] == "bridge-pod")
+        );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn watch_closed_set_based_selector_resume_from_last_rv() {
+        // Verify set-based and equality label selector semantics directly.
+        let cm_match = json!({
+            "metadata": {
+                "name": "e2e-watch-test-watch-closed",
+                "labels": {
+                    "watch-this-configmap": "watch-closed-and-restarted",
+                    "tier": "backend"
+                }
+            }
+        });
+        assert!(matches_label_selector(
+            &cm_match,
+            "watch-this-configmap in (watch-closed-and-restarted)"
+        ));
+        assert!(matches_label_selector(
+            &cm_match,
+            "watch-this-configmap in (a, watch-closed-and-restarted), tier==backend, !excluded"
+        ));
+        assert!(!matches_label_selector(
+            &cm_match,
+            "watch-this-configmap notin (watch-closed-and-restarted)"
+        ));
+        assert!(!matches_label_selector(&cm_match, "!tier"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let store_for_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_for_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // 1. Open watch #1 with set-based labelSelector (exact K8s watch.go query)
+        let mut w1 = TcpStream::connect(addr).await.unwrap();
+        w1.write_all(
+            b"GET /api/v1/namespaces/default/configmaps?watch=true&labelSelector=watch-this-configmap+in+%28watch-closed-and-restarted%29 HTTP/1.1\r\nHost: localhost\r\nAccept: application/vnd.kubernetes.protobuf,application/json\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 2. Create ConfigMap and update it once
+        let (st_c, body_c) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some(
+                r#"{"metadata":{"name":"e2e-watch-test-watch-closed","labels":{"watch-this-configmap":"watch-closed-and-restarted"}}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(st_c, 201);
+        let created: Value = serde_json::from_str(&body_c).unwrap();
+        let mut updated1 = created.clone();
+        updated1["data"] = json!({"mutation": "1"});
+        let (st_u1, body_u1) = http_req(
+            addr,
+            "PUT",
+            "/api/v1/namespaces/default/configmaps/e2e-watch-test-watch-closed",
+            Some(&updated1.to_string()),
+        )
+        .await;
+        assert_eq!(st_u1, 200);
+
+        // 3. Read ADDED + MODIFIED from watch #1 and close it
+        let mut acc1 = String::new();
+        let mut buf = [0u8; 4096];
+        for _ in 0..20 {
+            let n = tokio::time::timeout(Duration::from_millis(500), w1.read(&mut buf))
+                .await
+                .expect("watch #1 timed out waiting for ADDED/MODIFIED")
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            acc1.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if acc1.contains("\"type\":\"ADDED\"") && acc1.contains("\"mutation\":\"1\"") {
+                break;
+            }
+        }
+        assert!(acc1.contains("\"type\":\"ADDED\""), "missing ADDED: {acc1}");
+        assert!(
+            acc1.contains("\"type\":\"MODIFIED\"") && acc1.contains("\"mutation\":\"1\""),
+            "missing MODIFIED #1: {acc1}"
+        );
+
+        // Extract last observed resourceVersion from the MODIFIED event
+        let mut last_rv = String::new();
+        for line in acc1.lines() {
+            if line.starts_with('{')
+                && let Ok(ev) = serde_json::from_str::<Value>(line)
+                && ev["type"] == "MODIFIED"
+            {
+                last_rv = ev["object"]["metadata"]["resourceVersion"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+            }
+        }
+        assert!(!last_rv.is_empty(), "expected non-empty last_rv in {acc1}");
+        drop(w1);
+
+        // 4. While disconnected: update ConfigMap a second time AND create a second matching ConfigMap
+        let mut updated2: Value = serde_json::from_str(&body_u1).unwrap();
+        updated2["data"] = json!({"mutation": "2"});
+        let (st_u2, _) = http_req(
+            addr,
+            "PUT",
+            "/api/v1/namespaces/default/configmaps/e2e-watch-test-watch-closed",
+            Some(&updated2.to_string()),
+        )
+        .await;
+        assert_eq!(st_u2, 200);
+
+        let (st_c2, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some(
+                r#"{"metadata":{"name":"e2e-watch-test-missed-cm","labels":{"watch-this-configmap":"watch-closed-and-restarted"}}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(st_c2, 201);
+
+        // 5. Resume watch #2 from last_rv and delete the first ConfigMap
+        let mut w2 = TcpStream::connect(addr).await.unwrap();
+        let req2 = format!(
+            "GET /api/v1/namespaces/default/configmaps?watch=true&resourceVersion={last_rv}&labelSelector=watch-this-configmap+in+%28watch-closed-and-restarted%29 HTTP/1.1\r\nHost: localhost\r\nAccept: application/vnd.kubernetes.protobuf,application/json\r\n\r\n"
+        );
+        w2.write_all(req2.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let (st_d, _) = http_req(
+            addr,
+            "DELETE",
+            "/api/v1/namespaces/default/configmaps/e2e-watch-test-watch-closed",
+            None,
+        )
+        .await;
+        assert_eq!(st_d, 200);
+
+        // 6. Verify MODIFIED (#2), missed ADDED (second CM), and DELETED all arrive
+        let mut acc2 = String::new();
+        for _ in 0..20 {
+            let n = tokio::time::timeout(Duration::from_millis(500), w2.read(&mut buf))
+                .await
+                .expect("watch #2 timed out waiting for resumed events")
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            acc2.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if acc2.contains("\"mutation\":\"2\"")
+                && acc2.contains("e2e-watch-test-missed-cm")
+                && acc2.contains("\"type\":\"DELETED\"")
+            {
+                break;
+            }
+        }
+        assert!(
+            acc2.contains("\"mutation\":\"2\""),
+            "missing MODIFIED #2: {acc2}"
+        );
+        assert!(
+            acc2.contains("e2e-watch-test-missed-cm") && acc2.contains("\"type\":\"ADDED\""),
+            "missing missed ADDED: {acc2}"
+        );
+        assert!(
+            acc2.contains("\"type\":\"DELETED\""),
+            "missing DELETED: {acc2}"
         );
 
         let _ = tx.send(());
