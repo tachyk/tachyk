@@ -258,24 +258,85 @@ impl CrdRegistry {
 }
 
 pub(crate) fn populate_crd_status(crd: &mut Value, timestamp: &str) {
-    let accepted_names = crd
+    let mut accepted_names = crd
         .get("spec")
         .and_then(|s| s.get("names"))
+        .and_then(Value::as_object)
         .cloned()
-        .unwrap_or_else(|| json!({}));
+        .unwrap_or_default();
+    if let Some(kind) = accepted_names
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+    {
+        if accepted_names
+            .get("singular")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            accepted_names.insert(
+                "singular".to_string(),
+                Value::String(kind.to_ascii_lowercase()),
+            );
+        }
+        if accepted_names
+            .get("listKind")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            accepted_names.insert("listKind".to_string(), Value::String(format!("{kind}List")));
+        }
+    }
+
+    let mut stored_versions: Vec<String> = Vec::new();
+    let mut first_served: Option<String> = None;
+    if let Some(versions) = crd
+        .get("spec")
+        .and_then(|s| s.get("versions"))
+        .and_then(Value::as_array)
+    {
+        for v in versions {
+            let Some(vname) = v
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if first_served.is_none() && v.get("served").and_then(Value::as_bool).unwrap_or(true) {
+                first_served = Some(vname.to_string());
+            }
+            if v.get("storage").and_then(Value::as_bool).unwrap_or(false)
+                && !stored_versions.iter().any(|s| s == vname)
+            {
+                stored_versions.push(vname.to_string());
+            }
+        }
+    }
+    if stored_versions.is_empty()
+        && let Some(first) = first_served
+    {
+        stored_versions.push(first);
+    }
+
     let Some(root) = crd.as_object_mut() else {
         return;
     };
-    let status = root
-        .entry("status".to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
-    let Some(st_obj) = status.as_object_mut() else {
+    if !root.get("status").is_some_and(Value::is_object) {
+        root.insert("status".to_string(), Value::Object(Map::new()));
+    }
+    let Some(st_obj) = root.get_mut("status").and_then(Value::as_object_mut) else {
         return;
     };
-    st_obj
-        .entry("acceptedNames".to_string())
-        .or_insert(accepted_names);
-    st_obj.entry("conditions".to_string()).or_insert_with(|| {
+    // Always overwrite acceptedNames, storedVersions, and conditions so client-go's
+    // zero-value JSON ("conditions": null, "acceptedNames": {"plural": ""}) never masks status.
+    st_obj.insert("acceptedNames".to_string(), Value::Object(accepted_names));
+    st_obj.insert(
+        "storedVersions".to_string(),
+        Value::Array(stored_versions.into_iter().map(Value::String).collect()),
+    );
+    st_obj.insert(
+        "conditions".to_string(),
         json!([
             {
                 "type": "NamesAccepted",
@@ -291,6 +352,6 @@ pub(crate) fn populate_crd_status(crd: &mut Value, timestamp: &str) {
                 "reason": "InitialNamesAccepted",
                 "message": "the initial names have been accepted"
             }
-        ])
-    });
+        ]),
+    );
 }

@@ -5865,4 +5865,186 @@ mod tests {
         let _ = tx.send(());
         let _ = srv.await;
     }
+
+    #[tokio::test]
+    async fn crd_populates_established_status_over_null_fields_and_updates_openapi_on_version_rename()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let store_for_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_for_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // 1. Create multi-version CRD with client-go's zero-value status (conditions: null)
+        let crd_body = json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": { "name": "widgets.multi-ver.example.com" },
+            "spec": {
+                "group": "multi-ver.example.com",
+                "names": {
+                    "plural": "widgets",
+                    "singular": "widget",
+                    "kind": "Widget",
+                    "listKind": "WidgetList"
+                },
+                "scope": "Namespaced",
+                "versions": [
+                    {
+                        "name": "v2",
+                        "served": true,
+                        "storage": true,
+                        "schema": {
+                            "openAPIV3Schema": {
+                                "description": "Widget CRD for Testing",
+                                "type": "object",
+                                "properties": {
+                                    "spec": {
+                                        "type": "object",
+                                        "properties": {
+                                            "color": { "type": "string" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "name": "v3",
+                        "served": true,
+                        "storage": false,
+                        "schema": {
+                            "openAPIV3Schema": {
+                                "description": "Widget CRD for Testing",
+                                "type": "object",
+                                "properties": {
+                                    "spec": {
+                                        "type": "object",
+                                        "properties": {
+                                            "color": { "type": "string" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ]
+            },
+            "status": {
+                "conditions": null,
+                "acceptedNames": { "plural": "", "kind": "" },
+                "storedVersions": null
+            }
+        });
+
+        let (st, created_body) = http_req(
+            addr,
+            "POST",
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            Some(&crd_body.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201, "CRD create failed: {created_body}");
+        let created: Value = serde_json::from_str(&created_body).unwrap();
+        let conds = created["status"]["conditions"].as_array().unwrap();
+        assert!(
+            conds.iter().any(|c| c["type"] == "NamesAccepted"
+                && c["status"] == "True"
+                && c["reason"] == "NoConflicts"),
+            "missing NamesAccepted=True: {created_body}"
+        );
+        assert!(
+            conds.iter().any(|c| c["type"] == "Established"
+                && c["status"] == "True"
+                && c["reason"] == "InitialNamesAccepted"),
+            "missing Established=True: {created_body}"
+        );
+        assert_eq!(created["status"]["acceptedNames"]["plural"], "widgets");
+        assert_eq!(created["status"]["acceptedNames"]["kind"], "Widget");
+        assert_eq!(created["status"]["storedVersions"], json!(["v2"]));
+
+        // 2. Dynamic resource CRUD works immediately on v2 and v3
+        let (st_disc, disc_body) =
+            http_req(addr, "GET", "/apis/multi-ver.example.com/v2", None).await;
+        assert_eq!(st_disc, 200, "discovery v2 failed: {disc_body}");
+        let (st_cr, cr_body) = http_req(
+            addr,
+            "POST",
+            "/apis/multi-ver.example.com/v2/namespaces/default/widgets",
+            Some(r#"{"apiVersion":"multi-ver.example.com/v2","kind":"Widget","metadata":{"name":"w1"},"spec":{"color":"blue"}}"#),
+        )
+        .await;
+        assert_eq!(st_cr, 201, "CR create failed: {cr_body}");
+
+        // 3. OpenAPI v2 and v3 expose v2 and v3 definitions with CRD schema description
+        let (st_v2, oa2_body) = http_req(addr, "GET", "/openapi/v2", None).await;
+        assert_eq!(st_v2, 200);
+        let oa2: Value = serde_json::from_str(&oa2_body).unwrap();
+        assert_eq!(
+            oa2["definitions"]["com.example.multi-ver.v2.Widget"]["description"],
+            "Widget CRD for Testing"
+        );
+        assert!(oa2["definitions"]["com.example.multi-ver.v3.Widget"].is_object());
+
+        let (st_v3, oa3_body) = http_req(addr, "GET", "/openapi/v3", None).await;
+        assert_eq!(st_v3, 200);
+        let oa3: Value = serde_json::from_str(&oa3_body).unwrap();
+        assert!(oa3["paths"]["apis/multi-ver.example.com/v3"].is_object());
+
+        // 4. Rename v3 -> v4 via RFC 6902 JSON Patch (exact K8s crd_publish_openapi.go patch)
+        let patch_body = r#"[{"op":"test","path":"/spec/versions/1/name","value":"v3"},{"op":"replace","path":"/spec/versions/1/name","value":"v4"}]"#;
+        let mut s_patch = TcpStream::connect(addr).await.unwrap();
+        let hdr = format!(
+            "PATCH /apis/apiextensions.k8s.io/v1/customresourcedefinitions/widgets.multi-ver.example.com HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json-patch+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            patch_body.len(),
+            patch_body
+        );
+        s_patch.write_all(hdr.as_bytes()).await.unwrap();
+        let mut patch_resp = Vec::new();
+        s_patch.read_to_end(&mut patch_resp).await.unwrap();
+        let patch_resp_str = String::from_utf8_lossy(&patch_resp);
+        assert!(
+            patch_resp_str.starts_with("HTTP/1.1 200"),
+            "CRD version rename PATCH failed: {patch_resp_str}"
+        );
+
+        // 5. Verify OpenAPI v2 and v3 now serve v4 and v2, and removed v3
+        let (_, oa2_after_body) = http_req(addr, "GET", "/openapi/v2", None).await;
+        let oa2_after: Value = serde_json::from_str(&oa2_after_body).unwrap();
+        assert!(oa2_after["definitions"]["com.example.multi-ver.v4.Widget"].is_object());
+        assert!(oa2_after["definitions"]["com.example.multi-ver.v2.Widget"].is_object());
+        assert!(
+            oa2_after["definitions"]
+                .get("com.example.multi-ver.v3.Widget")
+                .is_none()
+        );
+
+        let (_, oa3_after_body) = http_req(addr, "GET", "/openapi/v3", None).await;
+        let oa3_after: Value = serde_json::from_str(&oa3_after_body).unwrap();
+        assert!(oa3_after["paths"]["apis/multi-ver.example.com/v4"].is_object());
+        assert!(
+            oa3_after["paths"]
+                .get("apis/multi-ver.example.com/v3")
+                .is_none()
+        );
+
+        let (st_v4_gv, _) = http_req(
+            addr,
+            "GET",
+            "/openapi/v3/apis/multi-ver.example.com/v4",
+            None,
+        )
+        .await;
+        assert_eq!(st_v4_gv, 200);
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
 }
