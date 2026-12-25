@@ -2659,9 +2659,9 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
                 }
             }
-            if route.group == "v1"
-                && let Some(ns_name) = ns
-                && let Err(msg) = check_resource_quota(store, ns_name, route.plural, &obj)
+            if let Some(ns_name) = ns
+                && let Err(msg) =
+                    check_resource_quota(store, ns_name, &route.group, route.plural, &obj)
             {
                 let err = k8s_status_error(403, "Forbidden", &msg);
                 return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
