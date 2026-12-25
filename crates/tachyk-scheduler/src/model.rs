@@ -173,6 +173,8 @@ pub struct PodRuntimeStatus {
     pub started_at_ms: u64,
     pub finished_at_ms: u64,
     pub runtime_backend: Option<String>,
+    pub reason: Option<String>,
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -470,7 +472,10 @@ impl Pod {
         out.put_u64_le(self.created_at_ns);
         out.put_u64_le(self.scheduled_at_ns);
         // Optional backwards-compatible runtime & scheduling extension blocks
-        let has_sched_ext = !self.extended_resources.is_empty()
+        let has_status_diag =
+            self.runtime_status.reason.is_some() || self.runtime_status.message.is_some();
+        let has_sched_ext = has_status_diag
+            || !self.extended_resources.is_empty()
             || self.node_affinity.is_some()
             || self.pod_affinity.is_some()
             || self.pod_anti_affinity.is_some()
@@ -532,6 +537,10 @@ impl Pod {
                         self.pod_anti_affinity.as_ref(),
                         &self.topology_spread_constraints,
                     );
+                    if has_status_diag {
+                        put_opt_str(&mut out, self.runtime_status.reason.as_deref());
+                        put_opt_str(&mut out, self.runtime_status.message.as_deref());
+                    }
                 }
             }
         }
@@ -586,29 +595,47 @@ impl Pod {
             let started_at_ms = c.u64()?;
             let finished_at_ms = c.u64()?;
             let runtime_backend = c.opt_string()?;
-            let (labels, pod_ip, pod_port, sched_ext) = if c.remaining() > 0 {
-                let labels = c.map()?;
-                let pod_ip = c.opt_string()?;
-                let pod_port = match c.u8()? {
-                    0 => None,
-                    1 => Some(c.u16()?),
-                    _ => return Err(ModelError::Malformed("invalid pod_port tag")),
-                };
-                let sched_ext = if c.remaining() > 0 {
-                    let tail = c.take(c.remaining())?;
-                    decode_pod_scheduling_ext(tail)?
+            let (labels, pod_ip, pod_port, sched_ext, status_reason, status_message) =
+                if c.remaining() > 0 {
+                    let labels = c.map()?;
+                    let pod_ip = c.opt_string()?;
+                    let pod_port = match c.u8()? {
+                        0 => None,
+                        1 => Some(c.u16()?),
+                        _ => return Err(ModelError::Malformed("invalid pod_port tag")),
+                    };
+                    let (sched_ext, status_reason, status_message) = if c.remaining() > 0 {
+                        let tail = c.take(c.remaining())?;
+                        let (ext, consumed) = decode_pod_scheduling_ext(tail)?;
+                        if consumed < tail.len() {
+                            let mut diag = ByteReader::new(&tail[consumed..]);
+                            let reason = diag.opt_string()?;
+                            let message = diag.opt_string()?;
+                            (ext, reason, message)
+                        } else {
+                            (ext, None, None)
+                        }
+                    } else {
+                        ((BTreeMap::new(), None, None, None, Vec::new()), None, None)
+                    };
+                    (
+                        labels,
+                        pod_ip,
+                        pod_port,
+                        sched_ext,
+                        status_reason,
+                        status_message,
+                    )
                 } else {
-                    (BTreeMap::new(), None, None, None, Vec::new())
+                    (
+                        BTreeMap::new(),
+                        None,
+                        None,
+                        (BTreeMap::new(), None, None, None, Vec::new()),
+                        None,
+                        None,
+                    )
                 };
-                (labels, pod_ip, pod_port, sched_ext)
-            } else {
-                (
-                    BTreeMap::new(),
-                    None,
-                    None,
-                    (BTreeMap::new(), None, None, None, Vec::new()),
-                )
-            };
             (
                 PodRuntimeSpec {
                     command,
@@ -623,6 +650,8 @@ impl Pod {
                     started_at_ms,
                     finished_at_ms,
                     runtime_backend,
+                    reason: status_reason,
+                    message: status_message,
                 },
                 labels,
                 pod_ip,
