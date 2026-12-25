@@ -1870,8 +1870,8 @@ async fn dispatch_request(
                     let incoming: Value = match decode_request_body(
                         content_type.as_deref(),
                         &body_bytes,
-                        &meta.api_version,
-                        &meta.kind,
+                        "autoscaling/v1",
+                        "Scale",
                     ) {
                         Ok(v) => v,
                         Err(e) => {
@@ -5659,6 +5659,208 @@ mod tests {
             acc2.contains("\"type\":\"DELETED\""),
             "missing DELETED: {acc2}"
         );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn protobuf_deployment_reconciles_replicaset_and_scale_subresource() {
+        fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        fn pb_bytes(out: &mut Vec<u8>, field: u32, data: &[u8]) {
+            pb_varint(out, ((field as u64) << 3) | 2);
+            pb_varint(out, data.len() as u64);
+            out.extend_from_slice(data);
+        }
+        fn pb_int(out: &mut Vec<u8>, field: u32, val: i64) {
+            pb_varint(out, (field as u64) << 3);
+            pb_varint(out, val as u64);
+        }
+        fn pb_kv(k: &str, v: &str) -> Vec<u8> {
+            let mut m = Vec::new();
+            pb_bytes(&mut m, 1, k.as_bytes());
+            pb_bytes(&mut m, 2, v.as_bytes());
+            m
+        }
+        fn wrap_k8s_pb(api_version: &str, kind: &str, raw: &[u8]) -> Vec<u8> {
+            let mut tm = Vec::new();
+            pb_bytes(&mut tm, 1, api_version.as_bytes());
+            pb_bytes(&mut tm, 2, kind.as_bytes());
+            let mut out = b"k8s\x00".to_vec();
+            pb_bytes(&mut out, 1, &tm);
+            pb_bytes(&mut out, 2, raw);
+            out
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let store_for_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_for_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // Build Protobuf apps/v1 Deployment with replicas=2, selector app=web, container agnhost
+        let mut dep_meta = Vec::new();
+        pb_bytes(&mut dep_meta, 1, b"test-new-deployment");
+        let mut selector = Vec::new();
+        pb_bytes(&mut selector, 1, &pb_kv("app", "web"));
+        let mut tmpl_meta = Vec::new();
+        pb_bytes(&mut tmpl_meta, 11, &pb_kv("app", "web"));
+        let mut container = Vec::new();
+        pb_bytes(&mut container, 1, b"web");
+        pb_bytes(
+            &mut container,
+            2,
+            b"registry.k8s.io/e2e-test-images/agnhost:2.68.0",
+        );
+        let mut pod_spec = Vec::new();
+        pb_bytes(&mut pod_spec, 2, &container);
+        let mut tmpl = Vec::new();
+        pb_bytes(&mut tmpl, 1, &tmpl_meta);
+        pb_bytes(&mut tmpl, 2, &pod_spec);
+        let mut dep_spec = Vec::new();
+        pb_int(&mut dep_spec, 1, 2);
+        pb_bytes(&mut dep_spec, 2, &selector);
+        pb_bytes(&mut dep_spec, 3, &tmpl);
+        let mut dep_raw = Vec::new();
+        pb_bytes(&mut dep_raw, 1, &dep_meta);
+        pb_bytes(&mut dep_raw, 2, &dep_spec);
+        let dep_pb = wrap_k8s_pb("apps/v1", "Deployment", &dep_raw);
+
+        // 1. POST Deployment over Protobuf
+        let mut s1 = TcpStream::connect(addr).await.unwrap();
+        let hdr1 = format!(
+            "POST /apis/apps/v1/namespaces/default/deployments HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/vnd.kubernetes.protobuf\r\nAccept: application/vnd.kubernetes.protobuf,application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            dep_pb.len()
+        );
+        s1.write_all(hdr1.as_bytes()).await.unwrap();
+        s1.write_all(&dep_pb).await.unwrap();
+        let mut resp1 = Vec::new();
+        s1.read_to_end(&mut resp1).await.unwrap();
+        let resp1_str = String::from_utf8_lossy(&resp1);
+        assert!(
+            resp1_str.starts_with("HTTP/1.1 201"),
+            "unexpected create resp: {resp1_str}"
+        );
+
+        // 2. Verify owned ReplicaSet was created with replicas=2 and pod-template-hash
+        let (st_rs, body_rs) = http_req(
+            addr,
+            "GET",
+            "/apis/apps/v1/namespaces/default/replicasets",
+            None,
+        )
+        .await;
+        assert_eq!(st_rs, 200);
+        let rs_list: Value = serde_json::from_str(&body_rs).unwrap();
+        let rs_items = rs_list["items"].as_array().unwrap();
+        assert_eq!(
+            rs_items.len(),
+            1,
+            "expected 1 owned ReplicaSet, got: {body_rs}"
+        );
+        assert_eq!(rs_items[0]["spec"]["replicas"], 2);
+        assert_eq!(
+            rs_items[0]["metadata"]["ownerReferences"][0]["name"],
+            "test-new-deployment"
+        );
+        assert!(
+            rs_items[0]["metadata"]["labels"]["pod-template-hash"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+
+        // 3. GET /scale -> replicas=2
+        let (st_gs, body_gs) = http_req(
+            addr,
+            "GET",
+            "/apis/apps/v1/namespaces/default/deployments/test-new-deployment/scale",
+            None,
+        )
+        .await;
+        assert_eq!(st_gs, 200);
+        let scale_v: Value = serde_json::from_str(&body_gs).unwrap();
+        assert_eq!(scale_v["spec"]["replicas"], 2);
+
+        // 4. PUT /scale over Protobuf -> replicas=3
+        let mut scale_meta = Vec::new();
+        pb_bytes(&mut scale_meta, 1, b"test-new-deployment");
+        let mut scale_spec = Vec::new();
+        pb_int(&mut scale_spec, 1, 3);
+        let mut scale_raw = Vec::new();
+        pb_bytes(&mut scale_raw, 1, &scale_meta);
+        pb_bytes(&mut scale_raw, 2, &scale_spec);
+        let scale_pb = wrap_k8s_pb("autoscaling/v1", "Scale", &scale_raw);
+
+        let mut s2 = TcpStream::connect(addr).await.unwrap();
+        let hdr2 = format!(
+            "PUT /apis/apps/v1/namespaces/default/deployments/test-new-deployment/scale HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/vnd.kubernetes.protobuf\r\nAccept: application/vnd.kubernetes.protobuf,application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            scale_pb.len()
+        );
+        s2.write_all(hdr2.as_bytes()).await.unwrap();
+        s2.write_all(&scale_pb).await.unwrap();
+        let mut resp2 = Vec::new();
+        s2.read_to_end(&mut resp2).await.unwrap();
+        let resp2_str = String::from_utf8_lossy(&resp2);
+        assert!(
+            resp2_str.starts_with("HTTP/1.1 200"),
+            "unexpected scale PUT resp: {resp2_str}"
+        );
+
+        let (_, body_rs2) = http_req(
+            addr,
+            "GET",
+            "/apis/apps/v1/namespaces/default/replicasets",
+            None,
+        )
+        .await;
+        let rs_list2: Value = serde_json::from_str(&body_rs2).unwrap();
+        assert_eq!(rs_list2["items"][0]["spec"]["replicas"], 3);
+
+        // 5. PATCH /scale -> replicas=1
+        let mut s3 = TcpStream::connect(addr).await.unwrap();
+        let patch_body = r#"{"spec":{"replicas":1}}"#;
+        let hdr3 = format!(
+            "PATCH /apis/apps/v1/namespaces/default/deployments/test-new-deployment/scale HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/merge-patch+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            patch_body.len(),
+            patch_body
+        );
+        s3.write_all(hdr3.as_bytes()).await.unwrap();
+        let mut resp3 = Vec::new();
+        s3.read_to_end(&mut resp3).await.unwrap();
+        let resp3_str = String::from_utf8_lossy(&resp3);
+        assert!(
+            resp3_str.starts_with("HTTP/1.1 200"),
+            "unexpected scale PATCH resp: {resp3_str}"
+        );
+
+        let (_, body_rs3) = http_req(
+            addr,
+            "GET",
+            "/apis/apps/v1/namespaces/default/replicasets",
+            None,
+        )
+        .await;
+        let rs_list3: Value = serde_json::from_str(&body_rs3).unwrap();
+        assert_eq!(rs_list3["items"][0]["spec"]["replicas"], 1);
 
         let _ = tx.send(());
         let _ = srv.await;
