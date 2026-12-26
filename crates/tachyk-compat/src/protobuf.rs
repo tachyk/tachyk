@@ -363,6 +363,13 @@ pub(crate) fn decode_k8s_protobuf(
         "ReplicaSet" => decode_replicaset(raw, &mut root)?,
         "Scale" => decode_scale(raw, &mut root)?,
         "CustomResourceDefinition" => decode_custom_resource_definition(raw, &mut root)?,
+        "MutatingAdmissionPolicy" => decode_mutating_admission_policy(raw, &mut root)?,
+        "MutatingAdmissionPolicyBinding" => {
+            decode_mutating_admission_policy_binding(raw, &mut root)?
+        }
+        "ValidatingWebhookConfiguration" | "MutatingWebhookConfiguration" => {
+            decode_webhook_configuration(raw, &mut root)?
+        }
         _ => decode_generic_metadata_only(raw, &mut root)?,
     }
 
@@ -2836,6 +2843,441 @@ fn decode_event(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String>
             (9, 2) => insert_non_empty(root, "type", r.read_string()?),
             _ => r.skip_field(wt)?,
         }
+    }
+    Ok(())
+}
+
+fn decode_admission_rule(buf: &[u8]) -> Result<Map<String, Value>, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    let mut api_groups = Vec::new();
+    let mut api_versions = Vec::new();
+    let mut resources = Vec::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => api_groups.push(Value::String(r.read_string()?)),
+            (2, 2) => api_versions.push(Value::String(r.read_string()?)),
+            (3, 2) => resources.push(Value::String(r.read_string()?)),
+            (4, 2) => insert_non_empty(&mut m, "scope", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    if !api_groups.is_empty() {
+        m.insert("apiGroups".to_string(), Value::Array(api_groups));
+    }
+    if !api_versions.is_empty() {
+        m.insert("apiVersions".to_string(), Value::Array(api_versions));
+    }
+    if !resources.is_empty() {
+        m.insert("resources".to_string(), Value::Array(resources));
+    }
+    Ok(m)
+}
+
+fn decode_rule_with_operations(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    let mut ops = Vec::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => ops.push(Value::String(r.read_string()?)),
+            (2, 2) => {
+                for (k, v) in decode_admission_rule(r.read_bytes()?)? {
+                    m.insert(k, v);
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    if !ops.is_empty() {
+        m.insert("operations".to_string(), Value::Array(ops));
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_named_rule_with_operations(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    let mut resource_names = Vec::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => resource_names.push(Value::String(r.read_string()?)),
+            (2, 2) => {
+                if let Value::Object(rwo) = decode_rule_with_operations(r.read_bytes()?)? {
+                    for (k, v) in rwo {
+                        m.insert(k, v);
+                    }
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    if !resource_names.is_empty() {
+        m.insert("resourceNames".to_string(), Value::Array(resource_names));
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_match_resources(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    let mut resource_rules = Vec::new();
+    let mut exclude_rules = Vec::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                let sel = decode_label_selector(r.read_bytes()?)?;
+                if sel.as_object().is_some_and(|o| !o.is_empty()) {
+                    m.insert("namespaceSelector".to_string(), sel);
+                }
+            }
+            (2, 2) => {
+                let sel = decode_label_selector(r.read_bytes()?)?;
+                if sel.as_object().is_some_and(|o| !o.is_empty()) {
+                    m.insert("objectSelector".to_string(), sel);
+                }
+            }
+            (3, 2) => resource_rules.push(decode_named_rule_with_operations(r.read_bytes()?)?),
+            (4, 2) => exclude_rules.push(decode_named_rule_with_operations(r.read_bytes()?)?),
+            (5, 2) => insert_non_empty(&mut m, "matchPolicy", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    if !resource_rules.is_empty() {
+        m.insert("resourceRules".to_string(), Value::Array(resource_rules));
+    }
+    if !exclude_rules.is_empty() {
+        m.insert(
+            "excludeResourceRules".to_string(),
+            Value::Array(exclude_rules),
+        );
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_mutating_admission_policy(
+    raw: &[u8],
+    root: &mut Map<String, Value>,
+) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                let mut mutations = Vec::new();
+                let mut variables = Vec::new();
+                let mut match_conditions = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => {
+                            let mut pr = PbReader::new(sr.read_bytes()?);
+                            let mut pk = Map::new();
+                            while !pr.is_eof() {
+                                let (pf, pwt) = pr.read_tag()?;
+                                match (pf, pwt) {
+                                    (1, 2) => {
+                                        insert_non_empty(&mut pk, "apiVersion", pr.read_string()?)
+                                    }
+                                    (2, 2) => insert_non_empty(&mut pk, "kind", pr.read_string()?),
+                                    _ => pr.skip_field(pwt)?,
+                                }
+                            }
+                            if !pk.is_empty() {
+                                spec.insert("paramKind".to_string(), Value::Object(pk));
+                            }
+                        }
+                        (2, 2) => {
+                            let mc = decode_match_resources(sr.read_bytes()?)?;
+                            if mc.as_object().is_some_and(|o| !o.is_empty()) {
+                                spec.insert("matchConstraints".to_string(), mc);
+                            }
+                        }
+                        (3, 2) => {
+                            let mut vr = PbReader::new(sr.read_bytes()?);
+                            let mut vm = Map::new();
+                            while !vr.is_eof() {
+                                let (vf, vwt) = vr.read_tag()?;
+                                match (vf, vwt) {
+                                    (1, 2) => insert_non_empty(&mut vm, "name", vr.read_string()?),
+                                    (2, 2) => {
+                                        insert_non_empty(&mut vm, "expression", vr.read_string()?)
+                                    }
+                                    _ => vr.skip_field(vwt)?,
+                                }
+                            }
+                            if !vm.is_empty() {
+                                variables.push(Value::Object(vm));
+                            }
+                        }
+                        (4, 2) => {
+                            let mut mr = PbReader::new(sr.read_bytes()?);
+                            let mut mm = Map::new();
+                            while !mr.is_eof() {
+                                let (mf, mwt) = mr.read_tag()?;
+                                match (mf, mwt) {
+                                    (1, 2) => {
+                                        insert_non_empty(&mut mm, "patchType", mr.read_string()?)
+                                    }
+                                    (2, 2) => {
+                                        let mut ar = PbReader::new(mr.read_bytes()?);
+                                        let mut am = Map::new();
+                                        while !ar.is_eof() {
+                                            let (af, awt) = ar.read_tag()?;
+                                            if af == 1 && awt == 2 {
+                                                insert_non_empty(
+                                                    &mut am,
+                                                    "expression",
+                                                    ar.read_string()?,
+                                                );
+                                            } else {
+                                                ar.skip_field(awt)?;
+                                            }
+                                        }
+                                        if !am.is_empty() {
+                                            mm.insert(
+                                                "applyConfiguration".to_string(),
+                                                Value::Object(am),
+                                            );
+                                        }
+                                    }
+                                    (3, 2) => {
+                                        let mut jr = PbReader::new(mr.read_bytes()?);
+                                        let mut jm = Map::new();
+                                        while !jr.is_eof() {
+                                            let (jf, jwt) = jr.read_tag()?;
+                                            if jf == 1 && jwt == 2 {
+                                                insert_non_empty(
+                                                    &mut jm,
+                                                    "expression",
+                                                    jr.read_string()?,
+                                                );
+                                            } else {
+                                                jr.skip_field(jwt)?;
+                                            }
+                                        }
+                                        if !jm.is_empty() {
+                                            mm.insert("jsonPatch".to_string(), Value::Object(jm));
+                                        }
+                                    }
+                                    _ => mr.skip_field(mwt)?,
+                                }
+                            }
+                            if !mm.is_empty() {
+                                mutations.push(Value::Object(mm));
+                            }
+                        }
+                        (5, 2) => insert_non_empty(&mut spec, "failurePolicy", sr.read_string()?),
+                        (6, 2) => {
+                            let mut cr = PbReader::new(sr.read_bytes()?);
+                            let mut cm = Map::new();
+                            while !cr.is_eof() {
+                                let (cf, cwt) = cr.read_tag()?;
+                                match (cf, cwt) {
+                                    (1, 2) => insert_non_empty(&mut cm, "name", cr.read_string()?),
+                                    (2, 2) => {
+                                        insert_non_empty(&mut cm, "expression", cr.read_string()?)
+                                    }
+                                    _ => cr.skip_field(cwt)?,
+                                }
+                            }
+                            if !cm.is_empty() {
+                                match_conditions.push(Value::Object(cm));
+                            }
+                        }
+                        (7, 2) => {
+                            insert_non_empty(&mut spec, "reinvocationPolicy", sr.read_string()?)
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !variables.is_empty() {
+                    spec.insert("variables".to_string(), Value::Array(variables));
+                }
+                if !mutations.is_empty() {
+                    spec.insert("mutations".to_string(), Value::Array(mutations));
+                }
+                if !match_conditions.is_empty() {
+                    spec.insert(
+                        "matchConditions".to_string(),
+                        Value::Array(match_conditions),
+                    );
+                }
+                if !spec.is_empty() {
+                    root.insert("spec".to_string(), Value::Object(spec));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_mutating_admission_policy_binding(
+    raw: &[u8],
+    root: &mut Map<String, Value>,
+) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => insert_non_empty(&mut spec, "policyName", sr.read_string()?),
+                        (3, 2) => {
+                            let mr = decode_match_resources(sr.read_bytes()?)?;
+                            if mr.as_object().is_some_and(|o| !o.is_empty()) {
+                                spec.insert("matchResources".to_string(), mr);
+                            }
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !spec.is_empty() {
+                    root.insert("spec".to_string(), Value::Object(spec));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_webhook_configuration(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    let mut webhooks = Vec::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut wr = PbReader::new(r.read_bytes()?);
+                let mut wm = Map::new();
+                let mut rules = Vec::new();
+                let mut review_versions = Vec::new();
+                while !wr.is_eof() {
+                    let (wf, wwt) = wr.read_tag()?;
+                    match (wf, wwt) {
+                        (1, 2) => insert_non_empty(&mut wm, "name", wr.read_string()?),
+                        (2, 2) => {
+                            let mut cr = PbReader::new(wr.read_bytes()?);
+                            let mut cc = Map::new();
+                            while !cr.is_eof() {
+                                let (cf, cwt) = cr.read_tag()?;
+                                match (cf, cwt) {
+                                    (1, 2) => insert_non_empty(&mut cc, "url", cr.read_string()?),
+                                    (2, 2) => {
+                                        let mut svr = PbReader::new(cr.read_bytes()?);
+                                        let mut svm = Map::new();
+                                        while !svr.is_eof() {
+                                            let (svf, svwt) = svr.read_tag()?;
+                                            match (svf, svwt) {
+                                                (1, 2) => insert_non_empty(
+                                                    &mut svm,
+                                                    "namespace",
+                                                    svr.read_string()?,
+                                                ),
+                                                (2, 2) => insert_non_empty(
+                                                    &mut svm,
+                                                    "name",
+                                                    svr.read_string()?,
+                                                ),
+                                                (3, 2) => insert_non_empty(
+                                                    &mut svm,
+                                                    "path",
+                                                    svr.read_string()?,
+                                                ),
+                                                (4, 0) => {
+                                                    svm.insert(
+                                                        "port".to_string(),
+                                                        json!(svr.read_varint()? as i32),
+                                                    );
+                                                }
+                                                _ => svr.skip_field(svwt)?,
+                                            }
+                                        }
+                                        if !svm.is_empty() {
+                                            cc.insert("service".to_string(), Value::Object(svm));
+                                        }
+                                    }
+                                    (3, 2) => {
+                                        let ca = cr.read_bytes()?;
+                                        if !ca.is_empty() {
+                                            cc.insert(
+                                                "caBundle".to_string(),
+                                                Value::String(BASE64_STD.encode(ca)),
+                                            );
+                                        }
+                                    }
+                                    _ => cr.skip_field(cwt)?,
+                                }
+                            }
+                            if !cc.is_empty() {
+                                wm.insert("clientConfig".to_string(), Value::Object(cc));
+                            }
+                        }
+                        (3, 2) => rules.push(decode_rule_with_operations(wr.read_bytes()?)?),
+                        (4, 2) => insert_non_empty(&mut wm, "failurePolicy", wr.read_string()?),
+                        (5, 2) => {
+                            let sel = decode_label_selector(wr.read_bytes()?)?;
+                            if sel.as_object().is_some_and(|o| !o.is_empty()) {
+                                wm.insert("namespaceSelector".to_string(), sel);
+                            }
+                        }
+                        (6, 2) => insert_non_empty(&mut wm, "sideEffects", wr.read_string()?),
+                        (7, 0) => {
+                            wm.insert(
+                                "timeoutSeconds".to_string(),
+                                json!(wr.read_varint()? as i32),
+                            );
+                        }
+                        (8, 2) => review_versions.push(Value::String(wr.read_string()?)),
+                        (9, 2) => insert_non_empty(&mut wm, "matchPolicy", wr.read_string()?),
+                        (10, 2) => {
+                            let sel = decode_label_selector(wr.read_bytes()?)?;
+                            if sel.as_object().is_some_and(|o| !o.is_empty()) {
+                                wm.insert("objectSelector".to_string(), sel);
+                            }
+                        }
+                        _ => wr.skip_field(wwt)?,
+                    }
+                }
+                if !rules.is_empty() {
+                    wm.insert("rules".to_string(), Value::Array(rules));
+                }
+                if !review_versions.is_empty() {
+                    wm.insert(
+                        "admissionReviewVersions".to_string(),
+                        Value::Array(review_versions),
+                    );
+                }
+                if !wm.is_empty() {
+                    webhooks.push(Value::Object(wm));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    if !webhooks.is_empty() {
+        root.insert("webhooks".to_string(), Value::Array(webhooks));
     }
     Ok(())
 }

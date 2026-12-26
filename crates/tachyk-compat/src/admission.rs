@@ -289,6 +289,14 @@ impl AdmissionRegistry {
             ),
             (
                 MUTATING_POLICY_PLURAL,
+                format!("k8s/{ADMISSION_GROUP_VERSION}/{MUTATING_POLICY_PLURAL}/"),
+            ),
+            (
+                MUTATING_POLICY_BINDING_PLURAL,
+                format!("k8s/{ADMISSION_GROUP_VERSION}/{MUTATING_POLICY_BINDING_PLURAL}/"),
+            ),
+            (
+                MUTATING_POLICY_PLURAL,
                 format!("k8s/{ADMISSION_BETA_GROUP_VERSION}/{MUTATING_POLICY_PLURAL}/"),
             ),
             (
