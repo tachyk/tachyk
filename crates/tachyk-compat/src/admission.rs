@@ -23,6 +23,7 @@ pub const ADMISSION_GROUP_VERSION: &str = "admissionregistration.k8s.io/v1";
 pub const VALIDATING_WEBHOOK_PLURAL: &str = "validatingwebhookconfigurations";
 pub const MUTATING_WEBHOOK_PLURAL: &str = "mutatingwebhookconfigurations";
 pub const VALIDATING_POLICY_PLURAL: &str = "validatingadmissionpolicies";
+pub const VALIDATING_POLICY_BINDING_PLURAL: &str = "validatingadmissionpolicybindings";
 pub const ADMISSION_BETA_GROUP_VERSION: &str = "admissionregistration.k8s.io/v1beta1";
 pub const MUTATING_POLICY_PLURAL: &str = "mutatingadmissionpolicies";
 pub const MUTATING_POLICY_BINDING_PLURAL: &str = "mutatingadmissionpolicybindings";
@@ -68,6 +69,62 @@ pub enum AdmissionDecision {
     Deny { message: String },
 }
 
+fn value_matches_label_selector(labels: &Map<String, Value>, selector: &Value) -> bool {
+    let Some(sel_obj) = selector.as_object() else {
+        return true;
+    };
+    if sel_obj.is_empty() {
+        return true;
+    }
+    if let Some(ml) = sel_obj.get("matchLabels").and_then(Value::as_object) {
+        for (k, v) in ml {
+            if labels.get(k).and_then(Value::as_str) != v.as_str() {
+                return false;
+            }
+        }
+    }
+    if let Some(exprs) = sel_obj.get("matchExpressions").and_then(Value::as_array) {
+        for expr in exprs {
+            let Some(key) = expr.get("key").and_then(Value::as_str) else {
+                continue;
+            };
+            let op = expr.get("operator").and_then(Value::as_str).unwrap_or("");
+            let vals: Vec<&str> = expr
+                .get("values")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let actual = labels.get(key).and_then(Value::as_str);
+            let ok = match op {
+                "In" => actual.is_some_and(|v| vals.contains(&v)),
+                "NotIn" => actual.is_none_or(|v| !vals.contains(&v)),
+                "Exists" => actual.is_some(),
+                "DoesNotExist" => actual.is_none(),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn selector_is_non_empty(sel: Option<&Value>) -> bool {
+    let Some(obj) = sel.and_then(Value::as_object) else {
+        return false;
+    };
+    let has_ml = obj
+        .get("matchLabels")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty());
+    let has_me = obj
+        .get("matchExpressions")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    has_ml || has_me
+}
+
 /// Rule matching Kubernetes resource operations for webhooks and policies.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,10 +154,18 @@ impl RuleWithOperations {
                 .iter()
                 .any(|o| o == "*" || o.eq_ignore_ascii_case(req.operation.as_str()));
         let res_ok = self.resources.is_empty()
-            || self
-                .resources
-                .iter()
-                .any(|r| r == "*" || r == &req.resource);
+            || self.resources.iter().any(|r| {
+                if r == "*" || r == "*/*" || r == &req.resource {
+                    return true;
+                }
+                if let Some((base, sub)) = r.split_once('/')
+                    && sub == "*"
+                    && (base == "*" || base == req.resource)
+                {
+                    return true;
+                }
+                false
+            });
         group_ok && version_ok && op_ok && res_ok
     }
 }
@@ -134,6 +199,22 @@ pub struct WebhookConfig {
     pub timeout_seconds: Option<u64>,
     #[serde(default)]
     pub admission_review_versions: Vec<String>,
+    pub namespace_selector: Option<Value>,
+    pub object_selector: Option<Value>,
+    pub side_effects: Option<String>,
+    pub match_policy: Option<String>,
+    pub reinvocation_policy: Option<String>,
+    #[serde(default)]
+    pub match_conditions: Vec<WebhookMatchCondition>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookMatchCondition {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub expression: String,
 }
 
 impl WebhookConfig {
@@ -143,8 +224,77 @@ impl WebhookConfig {
             .is_some_and(|p| p.eq_ignore_ascii_case("Ignore"))
     }
 
-    fn matches(&self, req: &AdmissionRequest) -> bool {
-        !self.rules.is_empty() && self.rules.iter().any(|r| r.matches(req))
+    fn matches_with_store(&self, req: &AdmissionRequest, store: Option<&Store>) -> bool {
+        if self.rules.is_empty() || !self.rules.iter().any(|r| r.matches(req)) {
+            return false;
+        }
+        // Check namespaceSelector if configured and non-empty.
+        if selector_is_non_empty(self.namespace_selector.as_ref()) {
+            let Some(sel) = self.namespace_selector.as_ref() else {
+                return false;
+            };
+            let Some(ns_name) = req.namespace.as_deref().filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            let mut ns_labels = Map::new();
+            ns_labels.insert(
+                "kubernetes.io/metadata.name".to_string(),
+                Value::String(ns_name.to_string()),
+            );
+            if let Some(st) = store {
+                let ns_key = format!("k8s/v1/namespaces/_cluster/{ns_name}");
+                if let Some(entry) = st.get(ns_key.as_bytes())
+                    && let Ok(ns_obj) = serde_json::from_slice::<Value>(&entry.value)
+                    && let Some(lbls) = ns_obj
+                        .get("metadata")
+                        .and_then(|m| m.get("labels"))
+                        .and_then(Value::as_object)
+                {
+                    for (k, v) in lbls {
+                        ns_labels.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            if !value_matches_label_selector(&ns_labels, sel) {
+                return false;
+            }
+        }
+        // Check objectSelector if configured and non-empty.
+        if selector_is_non_empty(self.object_selector.as_ref()) {
+            let Some(sel) = self.object_selector.as_ref() else {
+                return false;
+            };
+            let target_obj = if req.operation == AdmissionOperation::Delete {
+                req.old_object.as_ref().unwrap_or(&req.object)
+            } else {
+                &req.object
+            };
+            let empty_map = Map::new();
+            let obj_labels = target_obj
+                .get("metadata")
+                .and_then(|m| m.get("labels"))
+                .and_then(Value::as_object)
+                .unwrap_or(&empty_map);
+            if !value_matches_label_selector(obj_labels, sel) {
+                return false;
+            }
+        }
+        if !self.match_conditions.is_empty() {
+            let env = CelEnv::from_request(req);
+            for mc in &self.match_conditions {
+                match eval_cel(&mc.expression, &env) {
+                    Ok(CelValue::Bool(true)) => {}
+                    Ok(CelValue::Bool(false)) => return false,
+                    _ => {
+                        if !self.fail_open() {
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
@@ -181,6 +331,13 @@ pub struct MatchConstraints {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PolicyVariable {
+    pub name: String,
+    pub expression: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ValidatingAdmissionPolicy {
     pub name: String,
     #[serde(default)]
@@ -189,6 +346,91 @@ pub struct ValidatingAdmissionPolicy {
     pub match_constraints: MatchConstraints,
     #[serde(default)]
     pub validations: Vec<PolicyValidation>,
+    #[serde(default)]
+    pub variables: Vec<PolicyVariable>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidatingAdmissionPolicyBinding {
+    pub name: String,
+    pub policy_name: String,
+    #[serde(default)]
+    pub validation_actions: Vec<String>,
+    #[serde(default)]
+    pub namespace_selector: Option<Value>,
+    #[serde(default)]
+    pub object_selector: Option<Value>,
+    #[serde(default)]
+    pub match_constraints: MatchConstraints,
+}
+
+impl ValidatingAdmissionPolicyBinding {
+    fn denies(&self) -> bool {
+        self.validation_actions.is_empty()
+            || self
+                .validation_actions
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("Deny"))
+    }
+
+    fn matches(&self, req: &AdmissionRequest, store: Option<&Store>) -> bool {
+        if !self.match_constraints.resource_rules.is_empty()
+            && !self
+                .match_constraints
+                .resource_rules
+                .iter()
+                .any(|r| r.matches(req))
+        {
+            return false;
+        }
+        if selector_is_non_empty(self.namespace_selector.as_ref()) {
+            let Some(sel) = self.namespace_selector.as_ref() else {
+                return false;
+            };
+            let Some(ns_name) = req.namespace.as_deref().filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            let mut ns_labels = Map::new();
+            ns_labels.insert(
+                "kubernetes.io/metadata.name".to_string(),
+                Value::String(ns_name.to_string()),
+            );
+            if let Some(st) = store {
+                let ns_key = format!("k8s/v1/namespaces/_cluster/{ns_name}");
+                if let Some(entry) = st.get(ns_key.as_bytes())
+                    && let Ok(ns_obj) = serde_json::from_slice::<Value>(&entry.value)
+                    && let Some(lbls) = ns_obj
+                        .get("metadata")
+                        .and_then(|m| m.get("labels"))
+                        .and_then(Value::as_object)
+                {
+                    for (k, v) in lbls {
+                        ns_labels.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            if !value_matches_label_selector(&ns_labels, sel) {
+                return false;
+            }
+        }
+        if selector_is_non_empty(self.object_selector.as_ref()) {
+            let Some(sel) = self.object_selector.as_ref() else {
+                return false;
+            };
+            let obj_labels = req
+                .object
+                .get("metadata")
+                .and_then(|m| m.get("labels"))
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if !value_matches_label_selector(&obj_labels, sel) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 impl ValidatingAdmissionPolicy {
@@ -276,6 +518,7 @@ pub struct AdmissionRegistry {
     validating_webhooks: RwLock<BTreeMap<String, ValidatingWebhookConfiguration>>,
     mutating_webhooks: RwLock<BTreeMap<String, MutatingWebhookConfiguration>>,
     validating_policies: RwLock<BTreeMap<String, ValidatingAdmissionPolicy>>,
+    validating_bindings: RwLock<BTreeMap<String, ValidatingAdmissionPolicyBinding>>,
     mutating_policies: RwLock<BTreeMap<String, MutatingAdmissionPolicy>>,
     mutating_bindings: RwLock<BTreeMap<String, MutatingAdmissionPolicyBinding>>,
 }
@@ -299,6 +542,10 @@ impl AdmissionRegistry {
             (
                 VALIDATING_POLICY_PLURAL,
                 format!("k8s/{ADMISSION_GROUP_VERSION}/{VALIDATING_POLICY_PLURAL}/"),
+            ),
+            (
+                VALIDATING_POLICY_BINDING_PLURAL,
+                format!("k8s/{ADMISSION_GROUP_VERSION}/{VALIDATING_POLICY_BINDING_PLURAL}/"),
             ),
             (
                 MUTATING_POLICY_PLURAL,
@@ -358,6 +605,11 @@ impl AdmissionRegistry {
                 self.validating_policies.write().insert(name, policy);
                 Ok(())
             }
+            VALIDATING_POLICY_BINDING_PLURAL => {
+                let binding = parse_validating_policy_binding(&name, obj)?;
+                self.validating_bindings.write().insert(name, binding);
+                Ok(())
+            }
             MUTATING_POLICY_PLURAL => {
                 let policy = parse_mutating_policy(&name, obj)?;
                 self.mutating_policies.write().insert(name, policy);
@@ -383,6 +635,9 @@ impl AdmissionRegistry {
             }
             VALIDATING_POLICY_PLURAL => {
                 self.validating_policies.write().remove(name);
+            }
+            VALIDATING_POLICY_BINDING_PLURAL => {
+                self.validating_bindings.write().remove(name);
             }
             MUTATING_POLICY_PLURAL => {
                 self.mutating_policies.write().remove(name);
@@ -419,7 +674,7 @@ impl AdmissionRegistry {
             guard
                 .values()
                 .flat_map(|cfg| cfg.webhooks.iter())
-                .filter(|w| w.matches(&req))
+                .filter(|w| w.matches_with_store(&req, store))
                 .cloned()
                 .collect()
         };
@@ -505,7 +760,7 @@ impl AdmissionRegistry {
             guard
                 .values()
                 .flat_map(|cfg| cfg.webhooks.iter())
-                .filter(|w| w.matches(&req))
+                .filter(|w| w.matches_with_store(&req, store))
                 .cloned()
                 .collect()
         };
@@ -537,16 +792,52 @@ impl AdmissionRegistry {
         // Phase 3: ValidatingAdmissionPolicy (in-process CEL)
         let policies: Vec<ValidatingAdmissionPolicy> = {
             let guard = self.validating_policies.read();
+            let bindings_guard = self.validating_bindings.read();
             guard
                 .values()
-                .filter(|p| p.matches(&req))
+                .filter(|p| {
+                    if !p.matches(&req) {
+                        return false;
+                    }
+                    let bound: Vec<&ValidatingAdmissionPolicyBinding> = bindings_guard
+                        .values()
+                        .filter(|b| b.policy_name == p.name)
+                        .collect();
+                    if bound.is_empty() {
+                        true
+                    } else {
+                        bound.iter().any(|b| b.denies() && b.matches(&req, store))
+                    }
+                })
                 .cloned()
                 .collect()
         };
 
         if !policies.is_empty() {
-            let env = CelEnv::from_request(&req);
             for policy in &policies {
+                let mut env = CelEnv::from_request(&req);
+                if !policy.variables.is_empty() {
+                    let mut var_map = BTreeMap::new();
+                    for v in &policy.variables {
+                        env.bind("variables", CelValue::Map(var_map.clone()));
+                        match eval_cel(&v.expression, &env) {
+                            Ok(val) => {
+                                var_map.insert(v.name.clone(), val);
+                            }
+                            Err(e) => {
+                                if !policy.fail_open() {
+                                    return AdmissionDecision::Deny {
+                                        message: format!(
+                                            "ValidatingAdmissionPolicy '{}' CEL variable '{}' evaluation error: {e}",
+                                            policy.name, v.name
+                                        ),
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    env.bind("variables", CelValue::Map(var_map));
+                }
                 for rule in &policy.validations {
                     match eval_cel(&rule.expression, &env) {
                         Ok(CelValue::Bool(true)) => {}
@@ -601,6 +892,113 @@ impl AdmissionRegistry {
     }
 }
 
+fn validate_match_condition_expression(
+    webhook_name: &str,
+    mc_name: &str,
+    expr: &str,
+) -> Result<(), String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "webhook '{webhook_name}': matchCondition '{mc_name}' expression must be non-empty"
+        ));
+    }
+    // Check balanced delimiters and quotes.
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    for ch in trimmed.chars() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if (in_single || in_double) && ch == '\\' {
+            escape = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if in_single || in_double {
+            continue;
+        }
+        match ch {
+            '(' => paren += 1,
+            ')' => {
+                paren -= 1;
+                if paren < 0 {
+                    return Err(format!(
+                        "webhook '{webhook_name}': matchCondition '{mc_name}' has unbalanced ')'"
+                    ));
+                }
+            }
+            '[' => bracket += 1,
+            ']' => {
+                bracket -= 1;
+                if bracket < 0 {
+                    return Err(format!(
+                        "webhook '{webhook_name}': matchCondition '{mc_name}' has unbalanced ']'"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_single || in_double || paren != 0 || bracket != 0 {
+        return Err(format!(
+            "webhook '{webhook_name}': matchCondition '{mc_name}' has syntax error in expression"
+        ));
+    }
+    // Reject obvious non-boolean literals (e.g. integer or string literal as entire expression).
+    if trimmed.parse::<i64>().is_ok()
+        || (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        return Err(format!(
+            "webhook '{webhook_name}': matchCondition '{mc_name}' expression must evaluate to bool"
+        ));
+    }
+    // Reject unknown root variables (allowed CEL roots: object, oldObject, request, authorizer, params, namespaceObject, true, false, has, size, int, string, bool).
+    let first_ident: String = trimmed
+        .trim_start_matches(['!', '(', ' '])
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    const ALLOWED_ROOTS: &[&str] = &[
+        "object",
+        "oldObject",
+        "request",
+        "authorizer",
+        "params",
+        "namespaceObject",
+        "true",
+        "false",
+        "has",
+        "size",
+        "int",
+        "uint",
+        "double",
+        "string",
+        "bool",
+        "bytes",
+        "duration",
+        "timestamp",
+    ];
+    if !first_ident.is_empty() && !ALLOWED_ROOTS.contains(&first_ident.as_str()) {
+        return Err(format!(
+            "webhook '{webhook_name}': matchCondition '{mc_name}' references undeclared identifier '{first_ident}'"
+        ));
+    }
+    Ok(())
+}
+
 fn parse_webhooks(obj: &Value) -> Result<Vec<WebhookConfig>, String> {
     let Some(arr) = obj.get("webhooks").and_then(Value::as_array) else {
         return Ok(Vec::new());
@@ -611,6 +1009,88 @@ fn parse_webhooks(obj: &Value) -> Result<Vec<WebhookConfig>, String> {
             .map_err(|e| format!("invalid webhook entry: {e}"))?;
         if cfg.name.is_empty() {
             return Err("webhook.name is required".to_string());
+        }
+        if cfg.client_config.url.is_some() && cfg.client_config.service.is_some() {
+            return Err(format!(
+                "webhook '{}': clientConfig.url and clientConfig.service are mutually exclusive",
+                cfg.name
+            ));
+        }
+        if cfg.client_config.url.is_none() && cfg.client_config.service.is_none() {
+            return Err(format!(
+                "webhook '{}': clientConfig must specify either url or service",
+                cfg.name
+            ));
+        }
+        if let Some(ref fp) = cfg.failure_policy
+            && !matches!(fp.as_str(), "Fail" | "Ignore")
+        {
+            return Err(format!(
+                "webhook '{}': invalid failurePolicy '{fp}' (expected Fail or Ignore)",
+                cfg.name
+            ));
+        }
+        if let Some(ref mp) = cfg.match_policy
+            && !matches!(mp.as_str(), "Exact" | "Equivalent")
+        {
+            return Err(format!(
+                "webhook '{}': invalid matchPolicy '{mp}' (expected Exact or Equivalent)",
+                cfg.name
+            ));
+        }
+        if let Some(ref se) = cfg.side_effects
+            && !matches!(se.as_str(), "None" | "NoneOnDryRun")
+        {
+            return Err(format!(
+                "webhook '{}': invalid sideEffects '{se}' (must be None or NoneOnDryRun in v1)",
+                cfg.name
+            ));
+        }
+        if let Some(t) = cfg.timeout_seconds
+            && !(1..=30).contains(&t)
+        {
+            return Err(format!(
+                "webhook '{}': timeoutSeconds {t} must be between 1 and 30",
+                cfg.name
+            ));
+        }
+        if let Some(ref rp) = cfg.reinvocation_policy
+            && !matches!(rp.as_str(), "Never" | "IfNeeded")
+        {
+            return Err(format!(
+                "webhook '{}': invalid reinvocationPolicy '{rp}' (expected Never or IfNeeded)",
+                cfg.name
+            ));
+        }
+        if cfg.match_conditions.len() > 64 {
+            return Err(format!(
+                "webhook '{}': matchConditions may contain at most 64 entries",
+                cfg.name
+            ));
+        }
+        let mut seen_mc = std::collections::HashSet::new();
+        for mc in &cfg.match_conditions {
+            if mc.name.trim().is_empty()
+                || mc.name.contains(char::is_whitespace)
+                || !seen_mc.insert(mc.name.clone())
+            {
+                return Err(format!(
+                    "webhook '{}': invalid or duplicate matchCondition name '{}'",
+                    cfg.name, mc.name
+                ));
+            }
+            validate_match_condition_expression(&cfg.name, &mc.name, &mc.expression)?;
+        }
+        if !cfg.admission_review_versions.is_empty()
+            && !cfg
+                .admission_review_versions
+                .iter()
+                .any(|v| v == "v1" || v == "v1beta1")
+        {
+            return Err(format!(
+                "webhook '{}': admissionReviewVersions must include v1 or v1beta1",
+                cfg.name
+            ));
         }
         out.push(cfg);
     }
@@ -782,6 +1262,13 @@ fn parse_validating_policy(name: &str, obj: &Value) -> Result<ValidatingAdmissio
             parse_cel(me).map_err(|e| format!("invalid CEL messageExpression '{}': {e}", me))?;
         }
     }
+    let variables: Vec<PolicyVariable> = spec
+        .get("variables")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| format!("invalid spec.variables: {e}"))?
+        .unwrap_or_default();
     let failure_policy = spec
         .get("failurePolicy")
         .and_then(Value::as_str)
@@ -791,6 +1278,48 @@ fn parse_validating_policy(name: &str, obj: &Value) -> Result<ValidatingAdmissio
         failure_policy,
         match_constraints,
         validations,
+        variables,
+    })
+}
+
+fn parse_validating_policy_binding(
+    name: &str,
+    obj: &Value,
+) -> Result<ValidatingAdmissionPolicyBinding, String> {
+    let spec = obj
+        .get("spec")
+        .ok_or_else(|| "ValidatingAdmissionPolicyBinding requires spec".to_string())?;
+    let policy_name = spec
+        .get("policyName")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let validation_actions: Vec<String> = spec
+        .get("validationActions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mr = spec.get("matchResources");
+    let namespace_selector = mr.and_then(|m| m.get("namespaceSelector")).cloned();
+    let object_selector = mr.and_then(|m| m.get("objectSelector")).cloned();
+    let match_constraints: MatchConstraints = mr
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .unwrap_or_default()
+        .unwrap_or_default();
+    Ok(ValidatingAdmissionPolicyBinding {
+        name: name.to_string(),
+        policy_name,
+        validation_actions,
+        namespace_selector,
+        object_selector,
+        match_constraints,
     })
 }
 
@@ -1084,21 +1613,58 @@ async fn call_webhook(
         "admission.k8s.io/v1"
     };
 
+    let (base_resource, sub_resource) = match req.resource.split_once('/') {
+        Some((r, s)) => (r, s),
+        None => (req.resource.as_str(), ""),
+    };
+    let obj_kind = req
+        .object
+        .get("kind")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            req.old_object
+                .as_ref()
+                .and_then(|o| o.get("kind"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
     let review = json!({
         "apiVersion": api_version,
         "kind": "AdmissionReview",
         "request": {
             "uid": req.uid,
+            "kind": {
+                "group": req.group,
+                "version": req.version,
+                "kind": obj_kind
+            },
             "resource": {
                 "group": req.group,
                 "version": req.version,
-                "resource": req.resource
+                "resource": base_resource
             },
+            "subResource": sub_resource,
+            "requestKind": {
+                "group": req.group,
+                "version": req.version,
+                "kind": obj_kind
+            },
+            "requestResource": {
+                "group": req.group,
+                "version": req.version,
+                "resource": base_resource
+            },
+            "requestSubResource": sub_resource,
             "name": req.name,
             "namespace": req.namespace.as_deref().unwrap_or(""),
             "operation": req.operation.as_str(),
+            "userInfo": {
+                "username": "system:admin",
+                "groups": ["system:masters", "system:authenticated"]
+            },
             "object": req.object,
-            "oldObject": req.old_object
+            "oldObject": req.old_object,
+            "dryRun": false
         }
     });
     let body = serde_json::to_vec(&review).map_err(|e| e.to_string())?;
@@ -2954,5 +3520,245 @@ mod tests {
             }
         }
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn webhook_namespace_and_object_selectors_filter_requests() {
+        let dir = std::env::temp_dir().join(format!(
+            "tachyk-adm-sel-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir, tachyk_store::StoreConfig::default()).unwrap();
+        let ns_a = json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": { "name": "ns-a", "labels": { "env": "prod" } }
+        });
+        let ns_b = json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": { "name": "ns-b", "labels": { "env": "dev" } }
+        });
+        store
+            .put(
+                b"k8s/v1/namespaces/_cluster/ns-a".to_vec(),
+                serde_json::to_vec(&ns_a).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/v1/namespaces/_cluster/ns-b".to_vec(),
+                serde_json::to_vec(&ns_b).unwrap(),
+            )
+            .unwrap();
+
+        let wh = WebhookConfig {
+            name: "filter.example.com".to_string(),
+            rules: vec![RuleWithOperations {
+                api_groups: vec!["".to_string()],
+                api_versions: vec!["v1".to_string()],
+                operations: vec!["CREATE".to_string()],
+                resources: vec!["configmaps".to_string()],
+            }],
+            client_config: WebhookClientConfig {
+                url: Some("https://127.0.0.1:8443/mutate".to_string()),
+                service: None,
+                ca_bundle: None,
+            },
+            namespace_selector: Some(json!({ "matchLabels": { "env": "prod" } })),
+            object_selector: Some(json!({
+                "matchExpressions": [{ "key": "skip-me", "operator": "DoesNotExist" }]
+            })),
+            ..WebhookConfig::default()
+        };
+
+        let matching_req = AdmissionRequest {
+            uid: "u1".to_string(),
+            operation: AdmissionOperation::Create,
+            group: "".to_string(),
+            version: "v1".to_string(),
+            resource: "configmaps".to_string(),
+            namespace: Some("ns-a".to_string()),
+            name: "cm1".to_string(),
+            object: json!({ "metadata": { "name": "cm1", "labels": { "app": "ok" } } }),
+            old_object: None,
+        };
+        assert!(wh.matches_with_store(&matching_req, Some(&store)));
+
+        // Wrong namespace label -> skipped
+        let wrong_ns = AdmissionRequest {
+            namespace: Some("ns-b".to_string()),
+            ..matching_req.clone()
+        };
+        assert!(!wh.matches_with_store(&wrong_ns, Some(&store)));
+
+        // Matching objectSelector exclusion ('skip-me') -> skipped
+        let skipped_obj = AdmissionRequest {
+            object: json!({ "metadata": { "name": "cm2", "labels": { "skip-me": "true" } } }),
+            ..matching_req
+        };
+        assert!(!wh.matches_with_store(&skipped_obj, Some(&store)));
+    }
+
+    #[test]
+    fn webhook_configuration_validation_rejects_invalid_fields() {
+        let invalid_side_effects = json!({
+            "webhooks": [{
+                "name": "bad.example.com",
+                "sideEffects": "Some",
+                "clientConfig": { "url": "https://127.0.0.1:8443/v" }
+            }]
+        });
+        assert!(parse_webhooks(&invalid_side_effects).is_err());
+
+        let invalid_timeout = json!({
+            "webhooks": [{
+                "name": "bad.example.com",
+                "timeoutSeconds": 0,
+                "clientConfig": { "url": "https://127.0.0.1:8443/v" }
+            }]
+        });
+        assert!(parse_webhooks(&invalid_timeout).is_err());
+
+        let both_url_and_svc = json!({
+            "webhooks": [{
+                "name": "bad.example.com",
+                "clientConfig": {
+                    "url": "https://127.0.0.1:8443/v",
+                    "service": { "namespace": "default", "name": "wh" }
+                }
+            }]
+        });
+        assert!(parse_webhooks(&both_url_and_svc).is_err());
+
+        let valid = json!({
+            "webhooks": [{
+                "name": "ok.example.com",
+                "sideEffects": "None",
+                "failurePolicy": "Fail",
+                "matchPolicy": "Equivalent",
+                "timeoutSeconds": 10,
+                "admissionReviewVersions": ["v1"],
+                "clientConfig": { "url": "https://127.0.0.1:8443/v" }
+            }]
+        });
+        assert!(parse_webhooks(&valid).is_ok());
+    }
+
+    #[test]
+    fn webhook_validation_rejects_invalid_match_conditions() {
+        let reg = AdmissionRegistry::new();
+        let bad_syntax = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": { "name": "bad-mc" },
+            "webhooks": [{
+                "name": "w.example.com",
+                "clientConfig": { "url": "https://127.0.0.1:443/validate" },
+                "rules": [{ "apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["configmaps"] }],
+                "admissionReviewVersions": ["v1"],
+                "sideEffects": "None",
+                "matchConditions": [{ "name": "bad", "expression": "undeclaredVar == 1" }]
+            }]
+        });
+        assert!(
+            reg.upsert_from_object(VALIDATING_WEBHOOK_PLURAL, &bad_syntax)
+                .is_err()
+        );
+
+        let bad_non_bool = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "MutatingWebhookConfiguration",
+            "metadata": { "name": "bad-mc-2" },
+            "webhooks": [{
+                "name": "m.example.com",
+                "clientConfig": { "url": "https://127.0.0.1:443/mutate" },
+                "rules": [{ "apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["configmaps"] }],
+                "admissionReviewVersions": ["v1"],
+                "sideEffects": "None",
+                "matchConditions": [{ "name": "bad", "expression": "123" }]
+            }]
+        });
+        assert!(
+            reg.upsert_from_object(MUTATING_WEBHOOK_PLURAL, &bad_non_bool)
+                .is_err()
+        );
+
+        let good_mc = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": { "name": "good-mc" },
+            "webhooks": [{
+                "name": "w.example.com",
+                "clientConfig": { "url": "https://127.0.0.1:443/validate" },
+                "rules": [{ "apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["configmaps"] }],
+                "admissionReviewVersions": ["v1"],
+                "sideEffects": "None",
+                "matchConditions": [{ "name": "skip-system", "expression": "object.metadata.namespace != 'kube-system'" }]
+            }]
+        });
+        assert!(
+            reg.upsert_from_object(VALIDATING_WEBHOOK_PLURAL, &good_mc)
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn validating_admission_policy_supports_variables_and_binding_actions() {
+        let reg = AdmissionRegistry::new();
+        let policy = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicy",
+            "metadata": { "name": "var-policy" },
+            "spec": {
+                "matchConstraints": {
+                    "resourceRules": [{
+                        "apiGroups": [""],
+                        "apiVersions": ["v1"],
+                        "operations": ["CREATE"],
+                        "resources": ["pods"]
+                    }]
+                },
+                "variables": [{
+                    "name": "podName",
+                    "expression": "object.metadata.name"
+                }],
+                "validations": [{
+                    "expression": "variables.podName != 'blocked'",
+                    "message": "blocked name"
+                }]
+            }
+        });
+        reg.upsert_from_object(VALIDATING_POLICY_PLURAL, &policy)
+            .unwrap();
+        let binding = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "metadata": { "name": "var-binding" },
+            "spec": {
+                "policyName": "var-policy",
+                "validationActions": ["Deny"]
+            }
+        });
+        reg.upsert_from_object(VALIDATING_POLICY_BINDING_PLURAL, &binding)
+            .unwrap();
+
+        let mut req = sample_pod_request(AdmissionOperation::Create);
+        req.object["metadata"]["name"] = json!("blocked");
+        assert!(matches!(
+            reg.admit(req).await,
+            AdmissionDecision::Deny { .. }
+        ));
+
+        let mut ok_req = sample_pod_request(AdmissionOperation::Create);
+        ok_req.object["metadata"]["name"] = json!("allowed");
+        assert!(matches!(
+            reg.admit(ok_req).await,
+            AdmissionDecision::Allow { .. }
+        ));
     }
 }

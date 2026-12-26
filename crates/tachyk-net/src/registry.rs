@@ -29,6 +29,15 @@ impl ServiceEndpoints {
     /// Selects a healthy backend index & target according to `lb_policy`, optionally skipping
     /// a failed index during connect failover.
     pub fn pick_backend(&self, skip_mask: u64) -> Option<(usize, EndpointTarget)> {
+        self.pick_backend_for_client(None, skip_mask)
+    }
+
+    /// Selects a healthy backend, honoring `LbPolicy::ClientIp` session affinity when `peer_ip` is provided.
+    pub fn pick_backend_for_client(
+        &self,
+        peer_ip: Option<IpAddr>,
+        skip_mask: u64,
+    ) -> Option<(usize, EndpointTarget)> {
         let len = self.endpoints.len();
         if len == 0 {
             return None;
@@ -60,6 +69,20 @@ impl ServiceEndpoints {
                 }
                 best.map(|(idx, _)| (idx, self.endpoints[idx].clone()))
             }
+            LbPolicy::ClientIp => {
+                let start = match peer_ip {
+                    Some(ip) => fnv1a_ip(ip) % len,
+                    None => self.rr_index.fetch_add(1) % len,
+                };
+                for offset in 0..len {
+                    let idx = (start + offset) % len;
+                    if idx < 64 && (skip_mask & (1u64 << idx)) != 0 {
+                        continue;
+                    }
+                    return Some((idx, self.endpoints[idx].clone()));
+                }
+                None
+            }
         }
     }
 }
@@ -68,6 +91,7 @@ impl ServiceEndpoints {
 pub struct RegistrySnapshot {
     pub by_name: HashMap<(String, String), Arc<ServiceEndpoints>>,
     pub by_port: HashMap<u16, Arc<ServiceEndpoints>>,
+    pub external_names: HashMap<(String, String), String>,
 }
 
 impl RegistrySnapshot {
@@ -84,11 +108,18 @@ impl RegistrySnapshot {
     pub fn first_service(&self) -> Option<Arc<ServiceEndpoints>> {
         self.by_name.values().next().cloned()
     }
+
+    pub fn get_external_name(&self, namespace: &str, name: &str) -> Option<&str> {
+        self.external_names
+            .get(&(namespace.to_string(), name.to_string()))
+            .map(String::as_str)
+    }
 }
 
 struct RegistryState {
     services: HashMap<String, Service>,
     pods: HashMap<String, Pod>,
+    external_names: HashMap<(String, String), String>,
 }
 
 /// Lock-free read / atomic-swap endpoint registry fed by zero-polling Watch streams.
@@ -106,6 +137,7 @@ impl EndpointRegistry {
             state: RwLock::new(RegistryState {
                 services: HashMap::new(),
                 pods: HashMap::new(),
+                external_names: HashMap::new(),
             }),
             gen_tx,
         })
@@ -142,6 +174,23 @@ impl EndpointRegistry {
     pub fn remove_service(&self, key: &str) {
         let mut st = self.state.write();
         if st.services.remove(key).is_some() {
+            self.rebuild_locked(&st);
+        }
+    }
+
+    pub fn upsert_external_name(&self, namespace: String, name: String, target: String) {
+        let mut st = self.state.write();
+        st.external_names.insert((namespace, name), target);
+        self.rebuild_locked(&st);
+    }
+
+    pub fn remove_external_name(&self, namespace: &str, name: &str) {
+        let mut st = self.state.write();
+        if st
+            .external_names
+            .remove(&(namespace.to_string(), name.to_string()))
+            .is_some()
+        {
             self.rebuild_locked(&st);
         }
     }
@@ -209,7 +258,11 @@ impl EndpointRegistry {
             by_name.insert((svc.namespace.clone(), svc.name.clone()), se);
         }
 
-        let new_snap = Arc::new(RegistrySnapshot { by_name, by_port });
+        let new_snap = Arc::new(RegistrySnapshot {
+            by_name,
+            by_port,
+            external_names: st.external_names.clone(),
+        });
         *self.snapshot.write() = new_snap;
         let next_gen = self.gen_tx.borrow().wrapping_add(1);
         let _ = self.gen_tx.send(next_gen);
@@ -325,4 +378,24 @@ where
             }
         }
     }
+}
+
+#[inline]
+fn fnv1a_ip(ip: IpAddr) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    match ip {
+        IpAddr::V4(v4) => {
+            for b in v4.octets() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        IpAddr::V6(v6) => {
+            for b in v6.octets() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    h as usize
 }

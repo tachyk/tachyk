@@ -7,6 +7,7 @@ use std::sync::Arc;
 use tokio::net::UdpSocket;
 
 pub const DNS_TYPE_A: u16 = 1;
+pub const DNS_TYPE_CNAME: u16 = 5;
 pub const DNS_TYPE_SRV: u16 = 33;
 pub const DNS_CLASS_IN: u16 = 1;
 
@@ -53,11 +54,51 @@ pub fn handle_dns_packet(query: &[u8], snap: &RegistrySnapshot, out: &mut Vec<u8
         return true;
     }
 
-    let Some((svc_name, namespace)) = resolve_service_tuple(&qname) else {
+    // Handle Kubernetes pod IP DNS: <a-b-c-d>.<ns>.pod.(cluster|tachyk).local
+    if let Some(pod_ip) = resolve_pod_ip_query(&qname) {
+        if qtype == DNS_TYPE_A {
+            write_header(out, id, 0x8400 | rd | RCODE_NOERROR, 1, 1);
+            out.extend_from_slice(question_slice);
+            out.extend_from_slice(&[0xC0, 0x0C]);
+            out.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+            out.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+            out.extend_from_slice(&DEFAULT_TTL_SECS.to_be_bytes());
+            out.extend_from_slice(&4u16.to_be_bytes());
+            out.extend_from_slice(&pod_ip.octets());
+        } else {
+            write_header(out, id, 0x8400 | rd | RCODE_NOERROR, 1, 0);
+            out.extend_from_slice(question_slice);
+        }
+        return true;
+    }
+
+    let Some((svc_name, namespace, pod_hostname)) = resolve_service_tuple(&qname) else {
         write_header(out, id, 0x8400 | rd | RCODE_NXDOMAIN, 1, 0);
         out.extend_from_slice(question_slice);
         return true;
     };
+
+    // ExternalName services resolve to CNAME records for A and CNAME queries.
+    if pod_hostname.is_none()
+        && let Some(ext_target) = snap.get_external_name(&namespace, &svc_name)
+    {
+        if qtype == DNS_TYPE_A || qtype == DNS_TYPE_CNAME {
+            let mut target_wire = Vec::with_capacity(ext_target.len() + 2);
+            encode_dns_name(ext_target, &mut target_wire);
+            write_header(out, id, 0x8400 | rd | RCODE_NOERROR, 1, 1);
+            out.extend_from_slice(question_slice);
+            out.extend_from_slice(&[0xC0, 0x0C]);
+            out.extend_from_slice(&DNS_TYPE_CNAME.to_be_bytes());
+            out.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+            out.extend_from_slice(&DEFAULT_TTL_SECS.to_be_bytes());
+            out.extend_from_slice(&(target_wire.len() as u16).to_be_bytes());
+            out.extend_from_slice(&target_wire);
+        } else {
+            write_header(out, id, 0x8400 | rd | RCODE_NOERROR, 1, 0);
+            out.extend_from_slice(question_slice);
+        }
+        return true;
+    }
 
     let Some(se) = snap.get_service(&namespace, &svc_name) else {
         write_header(out, id, 0x8400 | rd | RCODE_NXDOMAIN, 1, 0);
@@ -68,13 +109,29 @@ pub fn handle_dns_packet(query: &[u8], snap: &RegistrySnapshot, out: &mut Vec<u8
     match qtype {
         DNS_TYPE_A => {
             let mut ips: Vec<Ipv4Addr> = Vec::new();
-            if se.service.is_headless() {
+            if let Some(ref host) = pod_hostname {
+                if se.service.is_headless() {
+                    let expected_suffix = format!("/{host}");
+                    for ep in &se.endpoints {
+                        if ep.pod_key.ends_with(&expected_suffix)
+                            && let IpAddr::V4(v4) = ep.addr.ip()
+                        {
+                            ips.push(v4);
+                        }
+                    }
+                }
+                if ips.is_empty() {
+                    write_header(out, id, 0x8400 | rd | RCODE_NXDOMAIN, 1, 0);
+                    out.extend_from_slice(question_slice);
+                    return true;
+                }
+            } else if se.service.is_headless() {
                 for ep in &se.endpoints {
                     if let IpAddr::V4(v4) = ep.addr.ip() {
                         ips.push(v4);
                     }
                 }
-            } else {
+            } else if !se.service.cluster_ip.is_unspecified() {
                 ips.push(se.service.cluster_ip);
             }
             write_header(out, id, 0x8400 | rd | RCODE_NOERROR, 1, ips.len() as u16);
@@ -164,19 +221,50 @@ fn parse_qname(packet: &[u8], start: usize) -> Option<(String, usize)> {
     Some((labels.join("."), pos))
 }
 
-fn resolve_service_tuple(qname: &str) -> Option<(String, String)> {
+fn resolve_pod_ip_query(qname: &str) -> Option<Ipv4Addr> {
+    let parts: Vec<&str> = qname.trim_end_matches('.').split('.').collect();
+    let dashed = match parts.as_slice() {
+        [ip, _ns, "pod", "cluster", "local"]
+        | [ip, _ns, "pod", "tachyk", "local"]
+        | [ip, _ns, "pod"] => *ip,
+        _ => return None,
+    };
+    let octets: Vec<u8> = dashed
+        .split('-')
+        .map(|s| s.parse::<u8>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if octets.len() == 4 {
+        Some(Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]))
+    } else {
+        None
+    }
+}
+
+fn resolve_service_tuple(qname: &str) -> Option<(String, String, Option<String>)> {
     let parts: Vec<&str> = qname.trim_end_matches('.').split('.').collect();
     match parts.as_slice() {
-        // <svc>.<ns>.svc.cluster.local
-        [svc, ns, "svc", "cluster", "local"] => Some(((*svc).to_string(), (*ns).to_string())),
-        // <svc>.<ns>.svc.tachyk.local
-        [svc, ns, "svc", "tachyk", "local"] => Some(((*svc).to_string(), (*ns).to_string())),
+        // _<port>._<proto>.<svc>.<ns>.svc.(cluster|tachyk).local
+        [port, proto, svc, ns, "svc", "cluster" | "tachyk", "local"]
+            if port.starts_with('_') && proto.starts_with('_') =>
+        {
+            Some(((*svc).to_string(), (*ns).to_string(), None))
+        }
+        // <hostname>.<svc>.<ns>.svc.(cluster|tachyk).local (headless pod DNS)
+        [host, svc, ns, "svc", "cluster" | "tachyk", "local"] => Some((
+            (*svc).to_string(),
+            (*ns).to_string(),
+            Some((*host).to_string()),
+        )),
+        // <svc>.<ns>.svc.(cluster|tachyk).local
+        [svc, ns, "svc", "cluster" | "tachyk", "local"] => {
+            Some(((*svc).to_string(), (*ns).to_string(), None))
+        }
         // <svc>.<ns>.svc
-        [svc, ns, "svc"] => Some(((*svc).to_string(), (*ns).to_string())),
+        [svc, ns, "svc"] => Some(((*svc).to_string(), (*ns).to_string(), None)),
         // <svc>.<ns>
-        [svc, ns] => Some(((*svc).to_string(), (*ns).to_string())),
+        [svc, ns] => Some(((*svc).to_string(), (*ns).to_string(), None)),
         // <svc> (default namespace)
-        [svc] if !svc.is_empty() => Some(((*svc).to_string(), "default".to_string())),
+        [svc] if !svc.is_empty() => Some(((*svc).to_string(), "default".to_string(), None)),
         _ => None,
     }
 }

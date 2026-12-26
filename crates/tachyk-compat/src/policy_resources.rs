@@ -173,7 +173,58 @@ fn service_quota_increments(svc: &Value) -> (u64, u64) {
     }
 }
 
-fn compute_namespace_usage(store: &Store, ns: &str) -> NamespaceUsage {
+fn pod_matches_quota_scope(pod: &Value, scope: &str) -> bool {
+    let active_deadline = pod
+        .get("spec")
+        .and_then(|s| s.get("activeDeadlineSeconds"))
+        .and_then(Value::as_i64);
+    match scope {
+        "Terminating" => active_deadline.is_some(),
+        "NotTerminating" => active_deadline.is_none(),
+        "BestEffort" => {
+            let (rc, rm, lc, lm) = pod_resource_totals(pod);
+            rc == 0 && rm == 0 && lc == 0 && lm == 0
+        }
+        "NotBestEffort" => {
+            let (rc, rm, lc, lm) = pod_resource_totals(pod);
+            rc > 0 || rm > 0 || lc > 0 || lm > 0
+        }
+        _ => true,
+    }
+}
+
+fn pod_matches_quota_scopes(pod: &Value, quota: &Value) -> bool {
+    let Some(spec) = quota.get("spec") else {
+        return true;
+    };
+    if let Some(scopes) = spec.get("scopes").and_then(Value::as_array) {
+        for s in scopes {
+            if let Some(name) = s.as_str()
+                && !pod_matches_quota_scope(pod, name)
+            {
+                return false;
+            }
+        }
+    }
+    if let Some(exprs) = spec
+        .get("scopeSelector")
+        .and_then(|ss| ss.get("matchExpressions"))
+        .and_then(Value::as_array)
+    {
+        for expr in exprs {
+            let scope_name = expr.get("scopeName").and_then(Value::as_str).unwrap_or("");
+            let op = expr.get("operator").and_then(Value::as_str).unwrap_or("");
+            match op {
+                "Exists" if !pod_matches_quota_scope(pod, scope_name) => return false,
+                "DoesNotExist" if pod_matches_quota_scope(pod, scope_name) => return false,
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+fn compute_namespace_usage(store: &Store, ns: &str, quota: Option<&Value>) -> NamespaceUsage {
     let mut usage = NamespaceUsage::default();
 
     let pods = store.list_prefix(format!("k8s/v1/pods/{ns}/").as_bytes());
@@ -185,6 +236,11 @@ fn compute_namespace_usage(store: &Store, ns: &str) -> NamespaceUsage {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if matches!(phase, "Succeeded" | "Failed") {
+                continue;
+            }
+            if let Some(q) = quota
+                && !pod_matches_quota_scopes(&pod, q)
+            {
                 continue;
             }
             usage.pods += 1;
@@ -295,48 +351,6 @@ pub(crate) fn check_resource_quota(
         return Ok(());
     }
 
-    let current = compute_namespace_usage(store, ns);
-    let mut projected = NamespaceUsage {
-        pods: current.pods,
-        services: current.services,
-        services_nodeports: current.services_nodeports,
-        services_loadbalancers: current.services_loadbalancers,
-        configmaps: current.configmaps,
-        secrets: current.secrets,
-        pvcs: current.pvcs,
-        replicationcontrollers: current.replicationcontrollers,
-        resourcequotas: current.resourcequotas,
-        req_cpu: current.req_cpu,
-        req_mem: current.req_mem,
-        lim_cpu: current.lim_cpu,
-        lim_mem: current.lim_mem,
-    };
-    if group == "v1" {
-        match plural {
-            "pods" => {
-                projected.pods += 1;
-                let (rc, rm, lc, lm) = pod_resource_totals(incoming);
-                projected.req_cpu = projected.req_cpu.saturating_add(rc);
-                projected.req_mem = projected.req_mem.saturating_add(rm);
-                projected.lim_cpu = projected.lim_cpu.saturating_add(lc);
-                projected.lim_mem = projected.lim_mem.saturating_add(lm);
-            }
-            "services" => {
-                projected.services += 1;
-                let (np, lb) = service_quota_increments(incoming);
-                projected.services_nodeports = projected.services_nodeports.saturating_add(np);
-                projected.services_loadbalancers =
-                    projected.services_loadbalancers.saturating_add(lb);
-            }
-            "configmaps" => projected.configmaps += 1,
-            "secrets" => projected.secrets += 1,
-            "persistentvolumeclaims" => projected.pvcs += 1,
-            "replicationcontrollers" => projected.replicationcontrollers += 1,
-            "resourcequotas" => projected.resourcequotas += 1,
-            _ => {}
-        }
-    }
-
     let count_key = if group == "v1" {
         format!("count/{plural}")
     } else {
@@ -348,6 +362,49 @@ pub(crate) fn check_resource_quota(
         let Ok(quota) = serde_json::from_slice::<Value>(&entry.value) else {
             continue;
         };
+        let current = compute_namespace_usage(store, ns, Some(&quota));
+        let mut projected = NamespaceUsage {
+            pods: current.pods,
+            services: current.services,
+            services_nodeports: current.services_nodeports,
+            services_loadbalancers: current.services_loadbalancers,
+            configmaps: current.configmaps,
+            secrets: current.secrets,
+            pvcs: current.pvcs,
+            replicationcontrollers: current.replicationcontrollers,
+            resourcequotas: current.resourcequotas,
+            req_cpu: current.req_cpu,
+            req_mem: current.req_mem,
+            lim_cpu: current.lim_cpu,
+            lim_mem: current.lim_mem,
+        };
+        if group == "v1" {
+            match plural {
+                "pods" => {
+                    if pod_matches_quota_scopes(incoming, &quota) {
+                        projected.pods += 1;
+                        let (rc, rm, lc, lm) = pod_resource_totals(incoming);
+                        projected.req_cpu = projected.req_cpu.saturating_add(rc);
+                        projected.req_mem = projected.req_mem.saturating_add(rm);
+                        projected.lim_cpu = projected.lim_cpu.saturating_add(lc);
+                        projected.lim_mem = projected.lim_mem.saturating_add(lm);
+                    }
+                }
+                "services" => {
+                    projected.services += 1;
+                    let (np, lb) = service_quota_increments(incoming);
+                    projected.services_nodeports = projected.services_nodeports.saturating_add(np);
+                    projected.services_loadbalancers =
+                        projected.services_loadbalancers.saturating_add(lb);
+                }
+                "configmaps" => projected.configmaps += 1,
+                "secrets" => projected.secrets += 1,
+                "persistentvolumeclaims" => projected.pvcs += 1,
+                "replicationcontrollers" => projected.replicationcontrollers += 1,
+                "resourcequotas" => projected.resourcequotas += 1,
+                _ => {}
+            }
+        }
         let quota_name = quota
             .get("metadata")
             .and_then(|m| m.get("name"))
@@ -401,11 +458,11 @@ pub(crate) fn reconcile_resource_quotas(store: &Store, ns: &str) {
     if quotas.is_empty() {
         return;
     }
-    let usage = compute_namespace_usage(store, ns);
     for entry in quotas {
         let Ok(mut quota) = serde_json::from_slice::<Value>(&entry.value) else {
             continue;
         };
+        let usage = compute_namespace_usage(store, ns, Some(&quota));
         let Some(hard) = quota
             .get("spec")
             .and_then(|s| s.get("hard"))
@@ -943,5 +1000,55 @@ mod tests {
             }
         });
         assert!(check_resource_quota(&store, ns, "v1", "services", &lb_no_np).is_ok());
+    }
+
+    #[test]
+    fn resource_quota_terminating_scope_excludes_non_terminating_pods() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let ns = "rq-term";
+        let quota = json!({
+            "apiVersion": "v1",
+            "kind": "ResourceQuota",
+            "metadata": { "name": "quota-terminating", "namespace": ns },
+            "spec": {
+                "scopes": ["Terminating"],
+                "hard": { "pods": "5", "requests.cpu": "1" }
+            }
+        });
+        store
+            .put(
+                format!("k8s/v1/resourcequotas/{ns}/quota-terminating").into_bytes(),
+                serde_json::to_vec(&quota).unwrap(),
+            )
+            .unwrap();
+        let non_term_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "p1", "namespace": ns },
+            "spec": {
+                "containers": [{
+                    "name": "c",
+                    "image": "busybox",
+                    "resources": { "requests": { "cpu": "500m" } }
+                }]
+            }
+        });
+        store
+            .put(
+                format!("k8s/v1/pods/{ns}/p1").into_bytes(),
+                serde_json::to_vec(&non_term_pod).unwrap(),
+            )
+            .unwrap();
+        reconcile_resource_quotas(&store, ns);
+        let stored: Value = serde_json::from_slice(
+            &store
+                .get(format!("k8s/v1/resourcequotas/{ns}/quota-terminating").as_bytes())
+                .unwrap()
+                .value,
+        )
+        .unwrap();
+        assert_eq!(stored["status"]["used"]["pods"], "0");
+        assert_eq!(stored["status"]["used"]["requests.cpu"], "0");
     }
 }

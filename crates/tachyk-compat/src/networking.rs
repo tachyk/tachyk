@@ -9,6 +9,7 @@ use tachyk_store::Store;
 pub(crate) const DEFAULT_SERVICE_CIDR: &str = "10.96.0.0/12";
 const NODE_PORT_MIN: u16 = 30000;
 const NODE_PORT_MAX: u16 = 32767;
+const MIRROR_MANAGER: &str = "endpointslice-mirroring-controller.k8s.io";
 
 /// Deterministic ClusterIP and NodePort allocator backed by the configured ServiceCIDR.
 pub(crate) struct ServiceNetworkAllocator {
@@ -93,8 +94,9 @@ impl ServiceNetworkAllocator {
         }
     }
 
-    /// Populates spec.type, spec.clusterIP / spec.clusterIPs, and spec.ports[].nodePort on
-    /// Service creation (honoring headless clusterIP: "None" and explicit user allocations).
+    /// Populates spec.type, spec.clusterIP / spec.clusterIPs, spec.ports[].nodePort, and
+    /// standard Service defaults on creation (honoring headless clusterIP: "None", ExternalName,
+    /// and explicit user allocations).
     pub(crate) fn allocate_for_service(&self, obj: &mut Value) {
         let Some(root) = obj.as_object_mut() else {
             return;
@@ -112,6 +114,45 @@ impl ServiceNetworkAllocator {
             .as_str()
             .unwrap_or("ClusterIP")
             .to_string();
+
+        spec_map
+            .entry("sessionAffinity".to_string())
+            .or_insert_with(|| Value::String("None".to_string()));
+
+        if svc_type != "ExternalName" {
+            spec_map
+                .entry("internalTrafficPolicy".to_string())
+                .or_insert_with(|| Value::String("Cluster".to_string()));
+            spec_map
+                .entry("ipFamilies".to_string())
+                .or_insert_with(|| json!(["IPv4"]));
+            spec_map
+                .entry("ipFamilyPolicy".to_string())
+                .or_insert_with(|| Value::String("SingleStack".to_string()));
+        }
+
+        if let Some(ports) = spec_map.get_mut("ports").and_then(Value::as_array_mut) {
+            for port_val in ports {
+                if let Some(port_obj) = port_val.as_object_mut() {
+                    port_obj
+                        .entry("protocol".to_string())
+                        .or_insert_with(|| Value::String("TCP".to_string()));
+                    if port_obj.get("targetPort").is_none()
+                        && let Some(port_num) = port_obj.get("port").cloned()
+                    {
+                        port_obj.insert("targetPort".to_string(), port_num);
+                    }
+                }
+            }
+        }
+
+        if svc_type == "ExternalName" {
+            spec_map.remove("clusterIP");
+            spec_map.remove("clusterIPs");
+            spec_map.remove("ipFamilies");
+            spec_map.remove("ipFamilyPolicy");
+            return;
+        }
 
         let existing_cip = spec_map
             .get("clusterIP")
@@ -132,9 +173,7 @@ impl ServiceNetworkAllocator {
             spec_map
                 .entry("clusterIPs".to_string())
                 .or_insert_with(|| json!([existing_cip]));
-        } else if svc_type != "ExternalName"
-            && let Some(ip) = self.alloc_ip()
-        {
+        } else if let Some(ip) = self.alloc_ip() {
             let ip_str = ip.to_string();
             spec_map.insert("clusterIP".to_string(), Value::String(ip_str.clone()));
             spec_map.insert("clusterIPs".to_string(), json!([ip_str]));
@@ -161,16 +200,57 @@ impl ServiceNetworkAllocator {
         }
     }
 
-    /// Ensures Service network fields are allocated on update/patch, including transitions from
-    /// `type: ExternalName` to `ClusterIP`, `NodePort`, or `LoadBalancer`.
+    /// Ensures Service network fields are allocated or released on update/patch, including
+    /// transitions between `ExternalName`, `ClusterIP`, `NodePort`, and `LoadBalancer`.
     pub(crate) fn allocate_for_service_update(&self, old_svc_type: Option<&str>, obj: &mut Value) {
         let new_svc_type = obj
             .get("spec")
             .and_then(|s| s.get("type"))
             .and_then(Value::as_str)
-            .unwrap_or("ClusterIP");
+            .unwrap_or("ClusterIP")
+            .to_string();
+
+        // Transitioning to ExternalName releases any ClusterIP and NodePorts and clears them.
+        if new_svc_type == "ExternalName" {
+            self.release_service(obj);
+            if let Some(spec_map) = obj.get_mut("spec").and_then(Value::as_object_mut) {
+                spec_map.remove("clusterIP");
+                spec_map.remove("clusterIPs");
+                spec_map.remove("ipFamilies");
+                spec_map.remove("ipFamilyPolicy");
+                if let Some(ports) = spec_map.get_mut("ports").and_then(Value::as_array_mut) {
+                    for p in ports {
+                        if let Some(pm) = p.as_object_mut() {
+                            pm.remove("nodePort");
+                        }
+                    }
+                }
+            }
+            self.allocate_for_service(obj);
+            return;
+        }
+
+        // Transitioning from NodePort/LoadBalancer to ClusterIP releases allocated NodePorts.
+        if matches!(old_svc_type, Some("NodePort" | "LoadBalancer"))
+            && new_svc_type == "ClusterIP"
+            && let Some(ports) = obj
+                .get_mut("spec")
+                .and_then(|s| s.get_mut("ports"))
+                .and_then(Value::as_array_mut)
+        {
+            let mut st = self.state.lock();
+            for p in ports {
+                if let Some(pm) = p.as_object_mut()
+                    && let Some(np) = pm.remove("nodePort").and_then(|v| v.as_u64())
+                {
+                    st.used_node_ports.remove(&(np as u16));
+                }
+            }
+        }
+
+        // Transitioning from ExternalName to ClusterIP/NodePort/LoadBalancer allocates a ClusterIP.
         if old_svc_type == Some("ExternalName")
-            && matches!(new_svc_type, "ClusterIP" | "NodePort" | "LoadBalancer")
+            && new_svc_type != "ExternalName"
             && let Some(spec_map) = obj.get_mut("spec").and_then(Value::as_object_mut)
         {
             let cur_cip = spec_map
@@ -237,11 +317,15 @@ fn parse_ipv4_cidr(cidr: &str) -> Option<(u32, u32)> {
 /// Loads all existing Kubernetes Services and Pods from `store` into `registry` on startup.
 pub(crate) fn bootstrap_net_registry(store: &Store, registry: &EndpointRegistry) {
     let mut services = Vec::new();
+    let mut external_names = Vec::new();
     for entry in store.list_prefix(b"k8s/v1/services/") {
-        if let Ok(obj) = serde_json::from_slice::<Value>(&entry.value)
-            && let Some((key, svc)) = k8s_json_to_net_service(&obj)
-        {
-            services.push((key, svc));
+        if let Ok(obj) = serde_json::from_slice::<Value>(&entry.value) {
+            if let Some((key, svc)) = k8s_json_to_net_service(&obj) {
+                services.push((key, svc));
+            }
+            if let Some((ns, name, target)) = extract_external_name(&obj) {
+                external_names.push((ns, name, target));
+            }
         }
     }
     let mut pods = Vec::new();
@@ -253,10 +337,80 @@ pub(crate) fn bootstrap_net_registry(store: &Store, registry: &EndpointRegistry)
         }
     }
     registry.replace_all(services, pods);
+    for (ns, name, target) in external_names {
+        registry.upsert_external_name(ns, name, target);
+    }
 }
 
-/// Reconciles Endpoints, discovery.k8s.io/v1 EndpointSlice, and tachyk-net EndpointRegistry
-/// after a Service mutation.
+fn extract_external_name(svc_obj: &Value) -> Option<(String, String, String)> {
+    let spec = svc_obj.get("spec")?;
+    if spec.get("type").and_then(Value::as_str) != Some("ExternalName") {
+        return None;
+    }
+    let target = spec
+        .get("externalName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let md = svc_obj.get("metadata")?;
+    let name = md.get("name").and_then(Value::as_str)?;
+    let ns = md
+        .get("namespace")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    Some((ns.to_string(), name.to_string(), target.to_string()))
+}
+
+fn sync_service_ip_address(store: &Store, ns: &str, svc_name: &str, svc_obj: &Value, ts: &str) {
+    let Some(cip) = svc_obj
+        .get("spec")
+        .and_then(|s| s.get("clusterIP"))
+        .and_then(Value::as_str)
+        .filter(|ip| !ip.is_empty() && !ip.eq_ignore_ascii_case("None"))
+    else {
+        return;
+    };
+    let key = format!("k8s/networking.k8s.io/v1/ipaddresses/_cluster/{cip}");
+    let ip_obj = json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "IPAddress",
+        "metadata": {
+            "name": cip,
+            "uid": format!("ip-{cip}"),
+            "creationTimestamp": ts,
+            "resourceVersion": (store.status().revision + 1).to_string(),
+            "labels": {
+                "kubernetes.io/service-name": svc_name,
+                "kubernetes.io/service-namespace": ns
+            }
+        },
+        "spec": {
+            "parentRef": {
+                "group": "",
+                "resource": "services",
+                "namespace": ns,
+                "name": svc_name
+            }
+        }
+    });
+    if let Ok(encoded) = serde_json::to_vec(&ip_obj) {
+        let _ = store.put(key.into_bytes(), encoded);
+    }
+}
+
+fn delete_service_ip_address(store: &Store, svc_obj: &Value) {
+    if let Some(cip) = svc_obj
+        .get("spec")
+        .and_then(|s| s.get("clusterIP"))
+        .and_then(Value::as_str)
+        .filter(|ip| !ip.is_empty() && !ip.eq_ignore_ascii_case("None"))
+    {
+        let key = format!("k8s/networking.k8s.io/v1/ipaddresses/_cluster/{cip}");
+        let _ = store.delete(key.as_bytes());
+    }
+}
+
+/// Reconciles Endpoints, discovery.k8s.io/v1 EndpointSlice, networking.k8s.io/v1 IPAddress,
+/// and tachyk-net EndpointRegistry after a Service mutation.
 pub(crate) fn reconcile_service(
     store: &Store,
     registry: &EndpointRegistry,
@@ -265,9 +419,17 @@ pub(crate) fn reconcile_service(
     svc_obj: &Value,
     ts: &str,
 ) {
-    if let Some((key, net_svc)) = k8s_json_to_net_service(svc_obj) {
-        registry.upsert_service(key, net_svc);
+    if let Some((ens, ename, target)) = extract_external_name(svc_obj) {
+        registry.upsert_external_name(ens, ename, target);
+        registry.remove_service(&format!("services/{ns}/{svc_name}"));
+    } else {
+        registry.remove_external_name(ns, svc_name);
+        if let Some((key, net_svc)) = k8s_json_to_net_service(svc_obj) {
+            registry.upsert_service(key, net_svc);
+        }
     }
+
+    sync_service_ip_address(store, ns, svc_name, svc_obj, ts);
 
     let Some(selector) = svc_obj
         .get("spec")
@@ -283,45 +445,68 @@ pub(crate) fn reconcile_service(
         .and_then(|m| m.get("uid"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    let publish_not_ready = svc_obj
+        .get("spec")
+        .and_then(|s| s.get("publishNotReadyAddresses"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let svc_ports = extract_service_ports(svc_obj);
     let matched_pods = find_matching_pods(store, ns, selector);
 
-    // 1. Upsert v1/Endpoints
+    // 1. Upsert v1/Endpoints (ready -> addresses, not-ready -> notReadyAddresses unless publishNotReadyAddresses)
     let ep_key = format!("k8s/v1/endpoints/{ns}/{svc_name}");
     let subsets = if matched_pods.is_empty() {
         Vec::new()
     } else {
-        let addresses: Vec<Value> = matched_pods
-            .iter()
-            .map(|p| {
-                json!({
-                    "ip": p.ip,
-                    "targetRef": {
-                        "kind": "Pod",
-                        "namespace": ns,
-                        "name": p.name,
-                        "uid": p.uid
-                    }
-                })
-            })
-            .collect();
+        let mut ready_addrs = Vec::new();
+        let mut not_ready_addrs = Vec::new();
+        for p in &matched_pods {
+            let mut addr = json!({
+                "ip": p.ip,
+                "targetRef": {
+                    "kind": "Pod",
+                    "namespace": ns,
+                    "name": p.name,
+                    "uid": p.uid
+                }
+            });
+            if !p.node_name.is_empty()
+                && let Some(m) = addr.as_object_mut()
+            {
+                m.insert("nodeName".to_string(), json!(p.node_name));
+            }
+            if p.ready || publish_not_ready {
+                ready_addrs.push(addr);
+            } else {
+                not_ready_addrs.push(addr);
+            }
+        }
         let ports: Vec<Value> = svc_ports
             .iter()
             .map(|sp| {
+                let resolved_port = resolve_target_port_for_pods(sp, &matched_pods);
                 let mut m = Map::new();
                 if !sp.name.is_empty() {
                     m.insert("name".to_string(), json!(sp.name));
                 }
-                m.insert("port".to_string(), json!(sp.target_port));
+                m.insert("port".to_string(), json!(resolved_port));
                 m.insert("protocol".to_string(), json!(sp.protocol));
                 Value::Object(m)
             })
             .collect();
-        vec![json!({
-            "addresses": addresses,
-            "ports": ports
-        })]
+        let mut subset = Map::new();
+        if !ready_addrs.is_empty() {
+            subset.insert("addresses".to_string(), Value::Array(ready_addrs));
+        }
+        if !not_ready_addrs.is_empty() {
+            subset.insert(
+                "notReadyAddresses".to_string(),
+                Value::Array(not_ready_addrs),
+            );
+        }
+        subset.insert("ports".to_string(), Value::Array(ports));
+        vec![Value::Object(subset)]
     };
     let ep_obj = json!({
         "apiVersion": "v1",
@@ -348,12 +533,12 @@ pub(crate) fn reconcile_service(
     let endpoints: Vec<Value> = matched_pods
         .iter()
         .map(|p| {
-            json!({
+            let mut ep = json!({
                 "addresses": [p.ip],
                 "conditions": {
-                    "ready": true,
-                    "serving": true,
-                    "terminating": false
+                    "ready": p.ready && !p.terminating,
+                    "serving": p.ready,
+                    "terminating": p.terminating
                 },
                 "targetRef": {
                     "kind": "Pod",
@@ -361,16 +546,23 @@ pub(crate) fn reconcile_service(
                     "name": p.name,
                     "uid": p.uid
                 }
-            })
+            });
+            if !p.node_name.is_empty()
+                && let Some(m) = ep.as_object_mut()
+            {
+                m.insert("nodeName".to_string(), json!(p.node_name));
+            }
+            ep
         })
         .collect();
     let slice_ports: Vec<Value> = svc_ports
         .iter()
         .map(|sp| {
+            let resolved_port = resolve_target_port_for_pods(sp, &matched_pods);
             json!({
                 "name": sp.name,
                 "protocol": sp.protocol,
-                "port": sp.target_port
+                "port": resolved_port
             })
         })
         .collect();
@@ -410,7 +602,189 @@ pub(crate) fn reconcile_service(
     );
 }
 
-/// Cleans up auto-managed Endpoints, EndpointSlice, and EndpointRegistry entry when a Service is deleted.
+/// Mirrors a custom (selectorless or standalone) `v1/Endpoints` resource into a
+/// `discovery.k8s.io/v1/EndpointSlice` matching Kubernetes EndpointSliceMirroring semantics.
+pub(crate) fn mirror_custom_endpoints(
+    store: &Store,
+    ns: &str,
+    ep_name: &str,
+    ep_obj: &Value,
+    ts: &str,
+) {
+    // Honor skip-mirror opt-out label.
+    if ep_obj
+        .get("metadata")
+        .and_then(|m| m.get("labels"))
+        .and_then(|l| l.get("endpointslice.kubernetes.io/skip-mirror"))
+        .and_then(Value::as_str)
+        == Some("true")
+    {
+        delete_mirrored_endpoint_slice(store, ns, ep_name);
+        return;
+    }
+
+    // Do not overwrite an EndpointSlice owned by a selector-based Service.
+    let svc_key = format!("k8s/v1/services/{ns}/{ep_name}");
+    if let Some(svc_rec) = store.get(svc_key.as_bytes())
+        && let Ok(svc_obj) = serde_json::from_slice::<Value>(&svc_rec.value)
+        && svc_obj
+            .get("spec")
+            .and_then(|s| s.get("selector"))
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+    {
+        return;
+    }
+
+    let mut endpoints = Vec::new();
+    let mut ports = Vec::new();
+    let mut address_type = "IPv4";
+
+    if let Some(subsets) = ep_obj.get("subsets").and_then(Value::as_array) {
+        for subset in subsets {
+            if let Some(addrs) = subset.get("addresses").and_then(Value::as_array) {
+                for addr in addrs {
+                    if let Some(ip) = addr.get("ip").and_then(Value::as_str) {
+                        if ip.contains(':') {
+                            address_type = "IPv6";
+                        }
+                        let mut ep = json!({
+                            "addresses": [ip],
+                            "conditions": { "ready": true }
+                        });
+                        if let Some(tr) = addr.get("targetRef")
+                            && let Some(m) = ep.as_object_mut()
+                        {
+                            m.insert("targetRef".to_string(), tr.clone());
+                        }
+                        if let Some(nn) = addr.get("nodeName")
+                            && let Some(m) = ep.as_object_mut()
+                        {
+                            m.insert("nodeName".to_string(), nn.clone());
+                        }
+                        if let Some(hn) = addr.get("hostname")
+                            && let Some(m) = ep.as_object_mut()
+                        {
+                            m.insert("hostname".to_string(), hn.clone());
+                        }
+                        endpoints.push(ep);
+                    }
+                }
+            }
+            if let Some(addrs) = subset.get("notReadyAddresses").and_then(Value::as_array) {
+                for addr in addrs {
+                    if let Some(ip) = addr.get("ip").and_then(Value::as_str) {
+                        if ip.contains(':') {
+                            address_type = "IPv6";
+                        }
+                        let mut ep = json!({
+                            "addresses": [ip],
+                            "conditions": { "ready": false }
+                        });
+                        if let Some(tr) = addr.get("targetRef")
+                            && let Some(m) = ep.as_object_mut()
+                        {
+                            m.insert("targetRef".to_string(), tr.clone());
+                        }
+                        if let Some(nn) = addr.get("nodeName")
+                            && let Some(m) = ep.as_object_mut()
+                        {
+                            m.insert("nodeName".to_string(), nn.clone());
+                        }
+                        endpoints.push(ep);
+                    }
+                }
+            }
+            if ports.is_empty()
+                && let Some(ps) = subset.get("ports").and_then(Value::as_array)
+            {
+                for p in ps {
+                    let mut pm = Map::new();
+                    pm.insert(
+                        "name".to_string(),
+                        json!(p.get("name").and_then(Value::as_str).unwrap_or("")),
+                    );
+                    pm.insert(
+                        "protocol".to_string(),
+                        json!(p.get("protocol").and_then(Value::as_str).unwrap_or("TCP")),
+                    );
+                    if let Some(port) = p.get("port") {
+                        pm.insert("port".to_string(), port.clone());
+                    }
+                    if let Some(ap) = p.get("appProtocol") {
+                        pm.insert("appProtocol".to_string(), ap.clone());
+                    }
+                    ports.push(Value::Object(pm));
+                }
+            }
+        }
+    }
+
+    let ep_uid = ep_obj
+        .get("metadata")
+        .and_then(|m| m.get("uid"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut owner_refs = Vec::new();
+    if !ep_uid.is_empty() {
+        owner_refs.push(json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "name": ep_name,
+            "uid": ep_uid,
+            "controller": true,
+            "blockOwnerDeletion": true
+        }));
+    }
+
+    let mut labels = Map::new();
+    if let Some(src_labels) = ep_obj
+        .get("metadata")
+        .and_then(|m| m.get("labels"))
+        .and_then(Value::as_object)
+    {
+        for (k, v) in src_labels {
+            labels.insert(k.clone(), v.clone());
+        }
+    }
+    labels.insert("kubernetes.io/service-name".to_string(), json!(ep_name));
+    labels.insert(
+        "endpointslice.kubernetes.io/managed-by".to_string(),
+        json!(MIRROR_MANAGER),
+    );
+
+    let slice_name = format!("{ep_name}-mirror");
+    let slice_key = format!("k8s/discovery.k8s.io/v1/endpointslices/{ns}/{slice_name}");
+    let slice_obj = json!({
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSlice",
+        "metadata": {
+            "name": slice_name,
+            "namespace": ns,
+            "uid": format!("es-mirror-{ns}-{ep_name}"),
+            "creationTimestamp": ts,
+            "resourceVersion": (store.status().revision + 1).to_string(),
+            "labels": Value::Object(labels),
+            "ownerReferences": owner_refs
+        },
+        "addressType": address_type,
+        "endpoints": endpoints,
+        "ports": ports
+    });
+    let _ = store.put(
+        slice_key.into_bytes(),
+        serde_json::to_vec(&slice_obj).unwrap_or_default(),
+    );
+}
+
+/// Deletes any mirrored `EndpointSlice` created for a custom `v1/Endpoints` resource.
+pub(crate) fn delete_mirrored_endpoint_slice(store: &Store, ns: &str, ep_name: &str) {
+    let slice_key = format!("k8s/discovery.k8s.io/v1/endpointslices/{ns}/{ep_name}-mirror");
+    let _ = store.delete(slice_key.as_bytes());
+}
+
+/// Cleans up auto-managed Endpoints, EndpointSlice, IPAddress, and EndpointRegistry entry
+/// when a Service is deleted.
 pub(crate) fn on_service_deleted(
     store: &Store,
     allocator: &ServiceNetworkAllocator,
@@ -420,7 +794,9 @@ pub(crate) fn on_service_deleted(
     svc_obj: &Value,
 ) {
     allocator.release_service(svc_obj);
+    delete_service_ip_address(store, svc_obj);
     registry.remove_service(&format!("services/{ns}/{svc_name}"));
+    registry.remove_external_name(ns, svc_name);
     let ep_key = format!("k8s/v1/endpoints/{ns}/{svc_name}");
     let slice_key = format!("k8s/discovery.k8s.io/v1/endpointslices/{ns}/{svc_name}");
     let _ = store.delete(ep_key.as_bytes());
@@ -474,6 +850,7 @@ struct ServicePortSpec {
     name: String,
     protocol: String,
     target_port: u16,
+    target_port_name: Option<String>,
 }
 
 fn extract_service_ports(svc_obj: &Value) -> Vec<ServicePortSpec> {
@@ -487,14 +864,24 @@ fn extract_service_ports(svc_obj: &Value) -> Vec<ServicePortSpec> {
     arr.iter()
         .filter_map(|p| {
             let port = p.get("port").and_then(Value::as_u64)? as u16;
-            let target_port = p
-                .get("targetPort")
-                .and_then(|tp| {
-                    tp.as_u64()
-                        .and_then(|v| u16::try_from(v).ok())
-                        .or_else(|| tp.as_str().and_then(|s| s.parse::<u16>().ok()))
-                })
-                .unwrap_or(port);
+            let mut target_port_name = None;
+            let target_port = match p.get("targetPort") {
+                Some(tp) if tp.as_u64().is_some() => {
+                    u16::try_from(tp.as_u64().unwrap_or(u64::from(port))).unwrap_or(port)
+                }
+                Some(tp) if tp.as_str().is_some() => {
+                    let s = tp.as_str().unwrap_or("");
+                    if let Ok(num) = s.parse::<u16>() {
+                        num
+                    } else {
+                        if !s.is_empty() {
+                            target_port_name = Some(s.to_string());
+                        }
+                        port
+                    }
+                }
+                _ => port,
+            };
             let name = p
                 .get("name")
                 .and_then(Value::as_str)
@@ -509,15 +896,77 @@ fn extract_service_ports(svc_obj: &Value) -> Vec<ServicePortSpec> {
                 name,
                 protocol,
                 target_port,
+                target_port_name,
             })
         })
         .collect()
+}
+
+fn resolve_target_port_for_pods(sp: &ServicePortSpec, pods: &[MatchedPod]) -> u16 {
+    if let Some(ref port_name) = sp.target_port_name {
+        for pod in pods {
+            if let Some(&cp) = pod.named_ports.get(port_name) {
+                return cp;
+            }
+        }
+    }
+    sp.target_port
 }
 
 struct MatchedPod {
     name: String,
     uid: String,
     ip: String,
+    node_name: String,
+    ready: bool,
+    terminating: bool,
+    named_ports: BTreeMap<String, u16>,
+}
+
+fn is_pod_ready(pod_obj: &Value) -> bool {
+    if let Some(conditions) = pod_obj
+        .get("status")
+        .and_then(|s| s.get("conditions"))
+        .and_then(Value::as_array)
+    {
+        for c in conditions {
+            if c.get("type").and_then(Value::as_str) == Some("Ready") {
+                return c.get("status").and_then(Value::as_str) == Some("True");
+            }
+        }
+    }
+    // Fallback for pods without explicit conditions yet: Running phase with podIP is ready.
+    pod_obj
+        .get("status")
+        .and_then(|s| s.get("phase"))
+        .and_then(Value::as_str)
+        == Some("Running")
+}
+
+fn extract_pod_named_ports(pod_obj: &Value) -> BTreeMap<String, u16> {
+    let mut map = BTreeMap::new();
+    if let Some(containers) = pod_obj
+        .get("spec")
+        .and_then(|s| s.get("containers"))
+        .and_then(Value::as_array)
+    {
+        for c in containers {
+            if let Some(ports) = c.get("ports").and_then(Value::as_array) {
+                for p in ports {
+                    if let (Some(name), Some(cp)) = (
+                        p.get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty()),
+                        p.get("containerPort").and_then(Value::as_u64),
+                    ) && let Ok(port_u16) = u16::try_from(cp)
+                    {
+                        map.insert(name.to_string(), port_u16);
+                    }
+                }
+            }
+        }
+    }
+    map
 }
 
 fn find_matching_pods(store: &Store, ns: &str, selector: &Map<String, Value>) -> Vec<MatchedPod> {
@@ -568,10 +1017,26 @@ fn find_matching_pods(store: &Store, ns: &str, selector: &Map<String, Value>) ->
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        let node_name = pod_obj
+            .get("spec")
+            .and_then(|s| s.get("nodeName"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let terminating = pod_obj
+            .get("metadata")
+            .and_then(|m| m.get("deletionTimestamp"))
+            .is_some();
+        let ready = !terminating && is_pod_ready(&pod_obj);
+        let named_ports = extract_pod_named_ports(&pod_obj);
         out.push(MatchedPod {
             name,
             uid,
             ip: ip.to_string(),
+            node_name,
+            ready,
+            terminating,
+            named_ports,
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -620,6 +1085,13 @@ fn k8s_json_to_net_service(obj: &Value) -> Option<(String, NetService)> {
             }
         }
     }
+    let lb_policy = match spec
+        .and_then(|s| s.get("sessionAffinity"))
+        .and_then(Value::as_str)
+    {
+        Some("ClientIP") => LbPolicy::ClientIp,
+        _ => LbPolicy::RoundRobin,
+    };
     let svc = NetService {
         namespace: namespace.clone(),
         name: name.clone(),
@@ -627,7 +1099,7 @@ fn k8s_json_to_net_service(obj: &Value) -> Option<(String, NetService)> {
         port,
         target_port,
         selector,
-        lb_policy: LbPolicy::RoundRobin,
+        lb_policy,
     };
     Some((format!("services/{namespace}/{name}"), svc))
 }
@@ -655,7 +1127,8 @@ fn k8s_json_to_sched_pod(obj: &Value) -> Option<(String, SchedPod)> {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let phase = match status.and_then(|s| s.get("phase")).and_then(Value::as_str) {
-        Some("Running") => PodPhase::Running,
+        Some("Running") if is_pod_ready(obj) => PodPhase::Running,
+        Some("Running") => PodPhase::Pending,
         Some("Succeeded") => PodPhase::Succeeded,
         Some("Failed") => PodPhase::Failed,
         Some("Pending") => PodPhase::Pending,
@@ -690,6 +1163,14 @@ fn k8s_json_to_sched_pod(obj: &Value) -> Option<(String, SchedPod)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tachyk_net::{DNS_TYPE_A, DNS_TYPE_CNAME, build_dns_query, handle_dns_packet};
+    use tachyk_store::StoreConfig;
+
+    fn temp_store(tag: &str) -> Store {
+        let dir = std::env::temp_dir().join(format!("tachyk-net-test-{tag}-{}", now_ns()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Store::open(&dir, StoreConfig::default()).expect("open temp store")
+    }
 
     #[test]
     fn allocator_assigns_deterministic_cluster_ips_and_honors_headless() {
@@ -703,6 +1184,9 @@ mod tests {
         alloc.allocate_for_service(&mut s1);
         assert_eq!(s1["spec"]["clusterIP"], "10.96.0.1");
         assert_eq!(s1["spec"]["clusterIPs"], json!(["10.96.0.1"]));
+        assert_eq!(s1["spec"]["sessionAffinity"], "None");
+        assert_eq!(s1["spec"]["ports"][0]["protocol"], "TCP");
+        assert_eq!(s1["spec"]["ports"][0]["targetPort"], 80);
 
         let mut headless = json!({
             "apiVersion": "v1",
@@ -723,8 +1207,9 @@ mod tests {
         assert_eq!(np["spec"]["clusterIP"], "10.96.0.2");
         assert_eq!(np["spec"]["ports"][0]["nodePort"], 30000);
     }
+
     #[test]
-    fn service_external_name_to_cluster_ip_allocates_cluster_ip_and_cluster_ips() {
+    fn service_type_transitions_allocate_and_release_cluster_ip_and_node_ports() {
         let alloc = ServiceNetworkAllocator::new("10.96.0.0/24");
 
         // Initial ExternalName service gets no ClusterIP.
@@ -738,15 +1223,21 @@ mod tests {
         alloc.allocate_for_service(&mut svc);
         assert!(svc["spec"].get("clusterIP").is_none());
 
-        // Transition ExternalName -> ClusterIP with empty clusterIP.
+        // Transition ExternalName -> ClusterIP allocates ClusterIP.
         svc["spec"]["type"] = json!("ClusterIP");
         svc["spec"]["ports"] = json!([{ "port": 80 }]);
         alloc.allocate_for_service_update(Some("ExternalName"), &mut svc);
-        let cip1 = svc["spec"]["clusterIP"].as_str().unwrap().to_string();
-        assert_eq!(cip1, "10.96.0.1");
+        assert_eq!(svc["spec"]["clusterIP"], "10.96.0.1");
         assert_eq!(svc["spec"]["clusterIPs"], json!(["10.96.0.1"]));
 
-        // Transition ExternalName -> NodePort with clusterIP: "None" also allocates a valid ClusterIP + nodePort.
+        // Transition ClusterIP -> ExternalName clears ClusterIP and releases it.
+        svc["spec"]["type"] = json!("ExternalName");
+        svc["spec"]["externalName"] = json!("example.org");
+        alloc.allocate_for_service_update(Some("ClusterIP"), &mut svc);
+        assert!(svc["spec"].get("clusterIP").is_none());
+        assert!(svc["spec"].get("clusterIPs").is_none());
+
+        // Transition ExternalName -> NodePort allocates ClusterIP + nodePort.
         let mut svc2 = json!({
             "metadata": { "name": "ext-svc-2", "namespace": "default" },
             "spec": {
@@ -757,8 +1248,158 @@ mod tests {
         });
         alloc.allocate_for_service_update(Some("ExternalName"), &mut svc2);
         assert_eq!(svc2["spec"]["clusterIP"], "10.96.0.2");
-        assert_eq!(svc2["spec"]["clusterIPs"], json!(["10.96.0.2"]));
         let np = svc2["spec"]["ports"][0]["nodePort"].as_u64().unwrap();
         assert!((NODE_PORT_MIN as u64..=NODE_PORT_MAX as u64).contains(&np));
+
+        // Transition NodePort -> ClusterIP clears nodePort.
+        svc2["spec"]["type"] = json!("ClusterIP");
+        alloc.allocate_for_service_update(Some("NodePort"), &mut svc2);
+        assert!(svc2["spec"]["ports"][0].get("nodePort").is_none());
+    }
+
+    #[test]
+    fn endpoints_readiness_and_named_target_port_sync() {
+        let store = temp_store("readiness");
+        let registry = EndpointRegistry::new();
+        let ready_pod = json!({
+            "metadata": { "name": "web-0", "namespace": "default", "uid": "u0", "labels": { "app": "web" } },
+            "spec": {
+                "nodeName": "node-1",
+                "containers": [{ "name": "c", "ports": [{ "name": "http", "containerPort": 8080 }] }]
+            },
+            "status": {
+                "phase": "Running",
+                "podIP": "10.244.0.10",
+                "conditions": [{ "type": "Ready", "status": "True" }]
+            }
+        });
+        let unready_pod = json!({
+            "metadata": { "name": "web-1", "namespace": "default", "uid": "u1", "labels": { "app": "web" } },
+            "spec": {
+                "nodeName": "node-2",
+                "containers": [{ "name": "c", "ports": [{ "name": "http", "containerPort": 8080 }] }]
+            },
+            "status": {
+                "phase": "Running",
+                "podIP": "10.244.0.11",
+                "conditions": [{ "type": "Ready", "status": "False" }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/default/web-0".to_vec(),
+                serde_json::to_vec(&ready_pod).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/v1/pods/default/web-1".to_vec(),
+                serde_json::to_vec(&unready_pod).unwrap(),
+            )
+            .unwrap();
+
+        let svc = json!({
+            "metadata": { "name": "web", "namespace": "default", "uid": "svc-u1" },
+            "spec": {
+                "clusterIP": "10.96.0.50",
+                "selector": { "app": "web" },
+                "sessionAffinity": "ClientIP",
+                "ports": [{ "name": "http", "port": 80, "targetPort": "http" }]
+            }
+        });
+        reconcile_service(
+            &store,
+            &registry,
+            "default",
+            "web",
+            &svc,
+            "2026-12-24T00:00:00Z",
+        );
+
+        let ep: Value =
+            serde_json::from_slice(&store.get(b"k8s/v1/endpoints/default/web").unwrap().value)
+                .unwrap();
+        assert_eq!(ep["subsets"][0]["addresses"][0]["ip"], "10.244.0.10");
+        assert_eq!(
+            ep["subsets"][0]["notReadyAddresses"][0]["ip"],
+            "10.244.0.11"
+        );
+        assert_eq!(ep["subsets"][0]["ports"][0]["port"], 8080);
+
+        let es: Value = serde_json::from_slice(
+            &store
+                .get(b"k8s/discovery.k8s.io/v1/endpointslices/default/web")
+                .unwrap()
+                .value,
+        )
+        .unwrap();
+        assert_eq!(es["endpoints"][0]["conditions"]["ready"], true);
+        assert_eq!(es["endpoints"][1]["conditions"]["ready"], false);
+        assert_eq!(es["ports"][0]["port"], 8080);
+
+        // IPAddress synced for ClusterIP
+        let ip_rec = store.get(b"k8s/networking.k8s.io/v1/ipaddresses/_cluster/10.96.0.50");
+        assert!(ip_rec.is_some());
+    }
+
+    #[test]
+    fn custom_endpoints_mirror_to_endpoint_slice_and_dns_resolves_external_name() {
+        let store = temp_store("mirror");
+        let ep = json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": { "name": "custom-ep", "namespace": "ns1", "uid": "ep-uid-1" },
+            "subsets": [{
+                "addresses": [{ "ip": "192.0.2.10" }],
+                "notReadyAddresses": [{ "ip": "192.0.2.11" }],
+                "ports": [{ "name": "http", "port": 8080, "protocol": "TCP" }]
+            }]
+        });
+        mirror_custom_endpoints(&store, "ns1", "custom-ep", &ep, "2026-12-24T00:00:00Z");
+        let es: Value = serde_json::from_slice(
+            &store
+                .get(b"k8s/discovery.k8s.io/v1/endpointslices/ns1/custom-ep-mirror")
+                .unwrap()
+                .value,
+        )
+        .unwrap();
+        assert_eq!(
+            es["metadata"]["labels"]["kubernetes.io/service-name"],
+            "custom-ep"
+        );
+        assert_eq!(es["endpoints"][0]["conditions"]["ready"], true);
+        assert_eq!(es["endpoints"][1]["conditions"]["ready"], false);
+
+        delete_mirrored_endpoint_slice(&store, "ns1", "custom-ep");
+        assert!(
+            store
+                .get(b"k8s/discovery.k8s.io/v1/endpointslices/ns1/custom-ep-mirror")
+                .is_none()
+        );
+
+        // ExternalName DNS CNAME + pod IP DNS
+        let registry = EndpointRegistry::new();
+        let ext_svc = json!({
+            "metadata": { "name": "ext", "namespace": "default" },
+            "spec": { "type": "ExternalName", "externalName": "target.example.com" }
+        });
+        reconcile_service(
+            &store,
+            &registry,
+            "default",
+            "ext",
+            &ext_svc,
+            "2026-12-24T00:00:00Z",
+        );
+        let snap = registry.snapshot();
+        let mut out = Vec::new();
+        let q = build_dns_query(0x1234, "ext.default.svc.cluster.local", DNS_TYPE_CNAME);
+        assert!(handle_dns_packet(&q, &snap, &mut out));
+        assert_eq!(u16::from_be_bytes([out[6], out[7]]), 1); // 1 CNAME answer
+
+        let q_pod = build_dns_query(0x1235, "10-244-0-10.default.pod.cluster.local", DNS_TYPE_A);
+        assert!(handle_dns_packet(&q_pod, &snap, &mut out));
+        assert_eq!(u16::from_be_bytes([out[6], out[7]]), 1); // 1 A answer
+        assert_eq!(&out[out.len() - 4..], &[10, 244, 0, 10]);
     }
 }

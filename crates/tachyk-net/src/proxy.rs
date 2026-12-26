@@ -128,8 +128,9 @@ async fn proxy_connection(
     let mut skip_mask = 0u64;
     let mut connected: Option<(TcpStream, ActiveConnGuard)> = None;
 
+    let peer_ip = inbound.peer_addr().ok().map(|a| a.ip());
     for _ in 0..max_attempts {
-        let Some((idx, ep)) = se.pick_backend(skip_mask) else {
+        let Some((idx, ep)) = se.pick_backend_for_client(peer_ip, skip_mask) else {
             break;
         };
         ep.active_conns.fetch_add(1);

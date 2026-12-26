@@ -10,6 +10,60 @@ use tachyk_scheduler::{
 use tachyk_store::WatchEventKind;
 
 #[allow(clippy::too_many_arguments)]
+pub async fn run_agent_command_with_ip(
+    addr: String,
+    node: String,
+    node_ip: Option<String>,
+    cpu_m: Option<u64>,
+    mem_mib: Option<u64>,
+    runtime: String,
+    work_dir: Option<PathBuf>,
+    heartbeat_ms: u64,
+    durable: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let endpoint = Endpoint::parse(&addr)?;
+    let runtime_mode: RuntimeMode = runtime.parse()?;
+    let effective_ip = node_ip
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(tachyk_agent::detect_node_ip);
+    let mut labels = BTreeMap::new();
+    labels.insert("tachyk.io/node-ip".to_string(), effective_ip.clone());
+    let cfg = AgentConfig {
+        endpoint,
+        node_name: node,
+        cpu_millis: cpu_m,
+        mem_mib,
+        labels,
+        runtime_mode,
+        work_dir: work_dir.unwrap_or_else(|| std::env::temp_dir().join("tachyk-agent-pods")),
+        heartbeat_interval: Duration::from_millis(heartbeat_ms.max(250)),
+        grace_period: Duration::from_secs(2),
+        durable_status_updates: durable,
+    };
+
+    let agent = NodeAgent::new(cfg)?;
+    let caps = agent.capabilities();
+    let res = agent.host_resources();
+    println!(
+        "tachyk worker joined: node={} ip={effective_ip} endpoint={addr} cpu={}m mem={}MiB runtime={} (oci={} userns={} cgroups_v2={}/rw={})",
+        agent.node_name(),
+        res.cpu_millis,
+        res.mem_mib,
+        agent.active_backend().as_str(),
+        caps.oci_binary.as_ref().map_or("none", |(n, _)| n.as_str()),
+        caps.linux_user_pid_ns,
+        caps.cgroups_v2_mounted,
+        caps.cgroups_v2_writable,
+    );
+    agent
+        .run(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run_agent_command(
     addr: String,
     node: String,

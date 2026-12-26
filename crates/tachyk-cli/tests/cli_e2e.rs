@@ -707,3 +707,47 @@ fn cli_hardening_3node_leader_sigkill_under_live_load_zero_data_loss() {
         let _ = p.wait();
     }
 }
+
+#[test]
+fn cli_bench_json_and_join_help() {
+    let bin = env!("CARGO_BIN_EXE_tachyk");
+
+    let bench_out = Command::new(bin)
+        .args([
+            "bench",
+            "--ops",
+            "200",
+            "--threads",
+            "2",
+            "--durable-ops",
+            "20",
+            "--baseline-ops",
+            "5",
+            "--json",
+        ])
+        .output()
+        .expect("run tachyk bench --json");
+    assert!(
+        bench_out.status.success(),
+        "bench --json failed: {}",
+        String::from_utf8_lossy(&bench_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&bench_out.stdout);
+    assert!(
+        stdout.trim_start().starts_with('{'),
+        "expected pure JSON: {stdout}"
+    );
+    assert!(stdout.contains("watch_fanout"));
+    assert!(stdout.contains("pod_scheduling"));
+    assert!(stdout.contains("\"rss_mib\""));
+
+    let join_help = Command::new(bin)
+        .args(["join", "--help"])
+        .output()
+        .expect("run tachyk join --help");
+    assert!(join_help.status.success());
+    let help_text = String::from_utf8_lossy(&join_help.stdout);
+    assert!(help_text.contains("--url"));
+    assert!(help_text.contains("--token"));
+    assert!(help_text.contains("--node-ip"));
+}

@@ -674,6 +674,47 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         has_scale: false,
         short_names: &[],
     },
+    // apiregistration.k8s.io/v1
+    BuiltinResource {
+        group: "apiregistration.k8s.io",
+        version: "v1",
+        api_version: "apiregistration.k8s.io/v1",
+        plural: "apiservices",
+        singular: "apiservice",
+        kind: "APIService",
+        list_kind: "APIServiceList",
+        namespaced: false,
+        has_status: true,
+        has_scale: false,
+        short_names: &[],
+    },
+    // flowcontrol.apiserver.k8s.io/v1
+    BuiltinResource {
+        group: "flowcontrol.apiserver.k8s.io",
+        version: "v1",
+        api_version: "flowcontrol.apiserver.k8s.io/v1",
+        plural: "flowschemas",
+        singular: "flowschema",
+        kind: "FlowSchema",
+        list_kind: "FlowSchemaList",
+        namespaced: false,
+        has_status: true,
+        has_scale: false,
+        short_names: &[],
+    },
+    BuiltinResource {
+        group: "flowcontrol.apiserver.k8s.io",
+        version: "v1",
+        api_version: "flowcontrol.apiserver.k8s.io/v1",
+        plural: "prioritylevelconfigurations",
+        singular: "prioritylevelconfiguration",
+        kind: "PriorityLevelConfiguration",
+        list_kind: "PriorityLevelConfigurationList",
+        namespaced: false,
+        has_status: true,
+        has_scale: false,
+        short_names: &[],
+    },
     // events.k8s.io/v1
     BuiltinResource {
         group: "events.k8s.io",
@@ -751,6 +792,19 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         singular: "csidriver",
         kind: "CSIDriver",
         list_kind: "CSIDriverList",
+        namespaced: false,
+        has_status: false,
+        has_scale: false,
+        short_names: &[],
+    },
+    BuiltinResource {
+        group: "storage.k8s.io",
+        version: "v1",
+        api_version: "storage.k8s.io/v1",
+        plural: "volumeattributesclasses",
+        singular: "volumeattributesclass",
+        kind: "VolumeAttributesClass",
+        list_kind: "VolumeAttributesClassList",
         namespaced: false,
         has_status: false,
         has_scale: false,
@@ -857,7 +911,33 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         kind: "DeviceTaintRule",
         list_kind: "DeviceTaintRuleList",
         namespaced: false,
-        has_status: false,
+        has_status: true,
+        has_scale: false,
+        short_names: &[],
+    },
+    BuiltinResource {
+        group: "autoscaling",
+        version: "v1",
+        api_version: "autoscaling/v1",
+        plural: "horizontalpodautoscalers",
+        singular: "horizontalpodautoscaler",
+        kind: "HorizontalPodAutoscaler",
+        list_kind: "HorizontalPodAutoscalerList",
+        namespaced: true,
+        has_status: true,
+        has_scale: false,
+        short_names: &["hpa"],
+    },
+    BuiltinResource {
+        group: "storagemigration.k8s.io",
+        version: "v1",
+        api_version: "storagemigration.k8s.io/v1",
+        plural: "storageversionmigrations",
+        singular: "storageversionmigration",
+        kind: "StorageVersionMigration",
+        list_kind: "StorageVersionMigrationList",
+        namespaced: false,
+        has_status: true,
         has_scale: false,
         short_names: &[],
     },
@@ -1070,6 +1150,20 @@ pub(crate) fn api_resource_entries(meta: &ResourceMeta) -> Vec<Value> {
             "version": "v1",
             "kind": "Eviction",
             "verbs": ["create"]
+        }));
+        entries.push(json!({
+            "name": "pods/ephemeralcontainers",
+            "singularName": "",
+            "namespaced": true,
+            "kind": "Pod",
+            "verbs": ["get", "patch", "update"]
+        }));
+        entries.push(json!({
+            "name": "pods/resize",
+            "singularName": "",
+            "namespaced": true,
+            "kind": "Pod",
+            "verbs": ["get", "patch", "update"]
         }));
     }
     if meta.api_version == "v1" && meta.plural == "services" {

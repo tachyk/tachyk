@@ -359,6 +359,7 @@ fn allowed_top_level_fields(kind: &str) -> &'static [&'static str] {
             "apiVersion",
             "kind",
             "metadata",
+            "spec",
             "signerName",
             "trustBundle",
         ],
@@ -377,30 +378,297 @@ fn allowed_top_level_fields(kind: &str) -> &'static [&'static str] {
             "kind",
             "metadata",
             "involvedObject",
+            "regarding",
             "reason",
             "message",
+            "note",
             "source",
+            "deprecatedSource",
             "firstTimestamp",
+            "deprecatedFirstTimestamp",
             "lastTimestamp",
+            "deprecatedLastTimestamp",
             "count",
+            "deprecatedCount",
             "type",
             "eventTime",
             "series",
             "action",
             "related",
             "reportingComponent",
+            "reportingController",
             "reportingInstance",
         ],
         _ => &["apiVersion", "kind", "metadata", "spec", "status"],
     }
 }
 
+fn allowed_spec_fields(kind: &str) -> Option<&'static [&'static str]> {
+    match kind {
+        "Pod" => Some(&[
+            "volumes",
+            "initContainers",
+            "containers",
+            "ephemeralContainers",
+            "restartPolicy",
+            "terminationGracePeriodSeconds",
+            "activeDeadlineSeconds",
+            "dnsPolicy",
+            "nodeSelector",
+            "serviceAccountName",
+            "serviceAccount",
+            "automountServiceAccountToken",
+            "nodeName",
+            "hostNetwork",
+            "hostPID",
+            "hostIPC",
+            "shareProcessNamespace",
+            "securityContext",
+            "imagePullSecrets",
+            "hostname",
+            "subdomain",
+            "affinity",
+            "schedulerName",
+            "tolerations",
+            "hostAliases",
+            "priorityClassName",
+            "priority",
+            "dnsConfig",
+            "readinessGates",
+            "runtimeClassName",
+            "enableServiceLinks",
+            "preemptionPolicy",
+            "overhead",
+            "topologySpreadConstraints",
+            "setHostnameAsFQDN",
+            "os",
+            "hostUsers",
+            "schedulingGates",
+            "resourceClaims",
+            "resources",
+        ]),
+        "Service" => Some(&[
+            "ports",
+            "selector",
+            "clusterIP",
+            "clusterIPs",
+            "type",
+            "externalIPs",
+            "sessionAffinity",
+            "loadBalancerIP",
+            "loadBalancerSourceRanges",
+            "externalName",
+            "externalTrafficPolicy",
+            "healthCheckNodePort",
+            "publishNotReadyAddresses",
+            "sessionAffinityConfig",
+            "ipFamilies",
+            "ipFamilyPolicy",
+            "allocateLoadBalancerNodePorts",
+            "loadBalancerClass",
+            "internalTrafficPolicy",
+            "trafficDistribution",
+        ]),
+        "Deployment" => Some(&[
+            "replicas",
+            "selector",
+            "template",
+            "strategy",
+            "minReadySeconds",
+            "revisionHistoryLimit",
+            "paused",
+            "progressDeadlineSeconds",
+        ]),
+        "ReplicaSet" => Some(&["replicas", "minReadySeconds", "selector", "template"]),
+        "StatefulSet" => Some(&[
+            "replicas",
+            "selector",
+            "template",
+            "volumeClaimTemplates",
+            "serviceName",
+            "podManagementPolicy",
+            "updateStrategy",
+            "revisionHistoryLimit",
+            "minReadySeconds",
+            "persistentVolumeClaimRetentionPolicy",
+            "ordinals",
+        ]),
+        "DaemonSet" => Some(&[
+            "selector",
+            "template",
+            "updateStrategy",
+            "minReadySeconds",
+            "revisionHistoryLimit",
+        ]),
+        "Job" => Some(&[
+            "parallelism",
+            "completions",
+            "activeDeadlineSeconds",
+            "podFailurePolicy",
+            "successPolicy",
+            "backoffLimit",
+            "backoffLimitPerIndex",
+            "maxFailedIndexes",
+            "selector",
+            "manualSelector",
+            "template",
+            "ttlSecondsAfterFinished",
+            "completionMode",
+            "suspend",
+            "podReplacementPolicy",
+            "managedBy",
+        ]),
+        "CronJob" => Some(&[
+            "schedule",
+            "timeZone",
+            "startingDeadlineSeconds",
+            "concurrencyPolicy",
+            "suspend",
+            "jobTemplate",
+            "successfulJobsHistoryLimit",
+            "failedJobsHistoryLimit",
+        ]),
+        "LimitRange" => Some(&["limits"]),
+        "ResourceQuota" => Some(&["hard", "scopes", "scopeSelector"]),
+        _ => None,
+    }
+}
+
+/// Scans raw JSON bytes and returns the first duplicate object key encountered at any nesting depth.
+pub(crate) fn find_duplicate_json_keys(raw: &[u8]) -> Option<String> {
+    fn skip_ws(b: &[u8], i: &mut usize) {
+        while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') {
+            *i += 1;
+        }
+    }
+    fn parse_string(b: &[u8], i: &mut usize) -> Option<String> {
+        if *i >= b.len() || b[*i] != b'"' {
+            return None;
+        }
+        *i += 1;
+        let start = *i;
+        let mut has_escape = false;
+        while *i < b.len() {
+            match b[*i] {
+                b'\\' => {
+                    has_escape = true;
+                    *i += 2;
+                }
+                b'"' => {
+                    let slice = &b[start..*i];
+                    *i += 1;
+                    if !has_escape {
+                        return Some(String::from_utf8_lossy(slice).into_owned());
+                    }
+                    let quoted = format!("\"{}\"", String::from_utf8_lossy(slice));
+                    return serde_json::from_str::<String>(&quoted).ok();
+                }
+                _ => *i += 1,
+            }
+        }
+        None
+    }
+    fn scan_value(b: &[u8], i: &mut usize, prefix: &str) -> Option<String> {
+        skip_ws(b, i);
+        if *i >= b.len() {
+            return None;
+        }
+        match b[*i] {
+            b'{' => {
+                *i += 1;
+                let mut seen = std::collections::HashSet::new();
+                loop {
+                    skip_ws(b, i);
+                    if *i >= b.len() {
+                        return None;
+                    }
+                    if b[*i] == b'}' {
+                        *i += 1;
+                        return None;
+                    }
+                    let key = parse_string(b, i)?;
+                    let full_key = if prefix.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{prefix}.{key}")
+                    };
+                    if !seen.insert(key) {
+                        return Some(full_key);
+                    }
+                    skip_ws(b, i);
+                    if *i < b.len() && b[*i] == b':' {
+                        *i += 1;
+                    } else {
+                        return None;
+                    }
+                    if let Some(dup) = scan_value(b, i, &full_key) {
+                        return Some(dup);
+                    }
+                    skip_ws(b, i);
+                    if *i < b.len() && b[*i] == b',' {
+                        *i += 1;
+                    } else if *i < b.len() && b[*i] == b'}' {
+                        *i += 1;
+                        return None;
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            b'[' => {
+                *i += 1;
+                let mut idx = 0usize;
+                loop {
+                    skip_ws(b, i);
+                    if *i >= b.len() {
+                        return None;
+                    }
+                    if b[*i] == b']' {
+                        *i += 1;
+                        return None;
+                    }
+                    let elem_prefix = format!("{prefix}[{idx}]");
+                    if let Some(dup) = scan_value(b, i, &elem_prefix) {
+                        return Some(dup);
+                    }
+                    idx += 1;
+                    skip_ws(b, i);
+                    if *i < b.len() && b[*i] == b',' {
+                        *i += 1;
+                    } else if *i < b.len() && b[*i] == b']' {
+                        *i += 1;
+                        return None;
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            b'"' => {
+                let _ = parse_string(b, i);
+                None
+            }
+            _ => {
+                while *i < b.len()
+                    && !matches!(b[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    *i += 1;
+                }
+                None
+            }
+        }
+    }
+    let mut i = 0usize;
+    scan_value(raw, &mut i, "")
+}
+
 /// Validates an object when `?fieldValidation=Strict` is requested.
-/// Rejects unknown top-level fields and unknown `metadata` fields with a descriptive error.
+/// Rejects duplicate JSON keys, unknown top-level fields, unknown `metadata` fields,
+/// and unknown `spec` fields on well-known typed kinds.
 pub(crate) fn validate_strict_fields(
     query: &HashMap<String, String>,
     obj: &Value,
     meta: &ResourceMeta,
+    raw_json: Option<&[u8]>,
 ) -> Result<(), String> {
     let mode = query
         .get("fieldValidation")
@@ -414,6 +682,15 @@ pub(crate) fn validate_strict_fields(
                 "invalid fieldValidation value \"{other}\": must be Ignore, Warn, or Strict"
             ));
         }
+    }
+
+    if let Some(raw) = raw_json
+        && let Some(dup) = find_duplicate_json_keys(raw)
+    {
+        return Err(format!(
+            "strict decoding error: duplicate field \"{dup}\" in {}",
+            meta.kind
+        ));
     }
 
     let Some(root) = obj.as_object() else {
@@ -435,6 +712,19 @@ pub(crate) fn validate_strict_fields(
             if !ALLOWED_METADATA_FIELDS.contains(&key.as_str()) {
                 return Err(format!(
                     "strict decoding error: unknown field \"metadata.{key}\" in {}",
+                    meta.kind
+                ));
+            }
+        }
+    }
+
+    if let Some(allowed_spec) = allowed_spec_fields(&meta.kind)
+        && let Some(spec) = root.get("spec").and_then(Value::as_object)
+    {
+        for key in spec.keys() {
+            if !allowed_spec.contains(&key.as_str()) {
+                return Err(format!(
+                    "strict decoding error: unknown field \"spec.{key}\" in {}",
                     meta.kind
                 ));
             }
@@ -495,7 +785,7 @@ mod tests {
             "metadata": { "name": "cm1", "labels": { "a": "b" } },
             "data": { "k": "v" }
         });
-        assert!(validate_strict_fields(&q, &valid, &meta).is_ok());
+        assert!(validate_strict_fields(&q, &valid, &meta, None).is_ok());
 
         let bad_top = json!({
             "apiVersion": "v1",
@@ -503,13 +793,27 @@ mod tests {
             "metadata": { "name": "cm1" },
             "unknownBogusField": 123
         });
-        assert!(validate_strict_fields(&q, &bad_top, &meta).is_err());
+        assert!(validate_strict_fields(&q, &bad_top, &meta, None).is_err());
 
         let bad_meta = json!({
             "apiVersion": "v1",
             "kind": "ConfigMap",
             "metadata": { "name": "cm1", "bogusMeta": true }
         });
-        assert!(validate_strict_fields(&q, &bad_meta, &meta).is_err());
+        assert!(validate_strict_fields(&q, &bad_meta, &meta, None).is_err());
+
+        // Duplicate JSON keys and unknown nested spec fields must be rejected in Strict mode.
+        let dup_raw =
+            br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm1","name":"cm1"}}"#;
+        assert!(validate_strict_fields(&q, &valid, &meta, Some(dup_raw)).is_err());
+
+        let pod_meta = crate::resources::lookup_builtin_resource("v1", "pods").unwrap();
+        let bad_pod_spec = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "p1" },
+            "spec": { "containers": [], "nonExistentSpecField": true }
+        });
+        assert!(validate_strict_fields(&q, &bad_pod_spec, &pod_meta, None).is_err());
     }
 }
