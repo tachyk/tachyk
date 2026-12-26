@@ -1008,7 +1008,12 @@ where
     let token_signer = Arc::new(TokenSigner::new_random());
     let node_proj_stop =
         spawn_native_node_projector(Arc::clone(&store), Arc::clone(&token_signer), listen_port);
-    let pod_proj_stop = spawn_native_pod_status_projector(Arc::clone(&store));
+    let pod_proj_stop = spawn_native_pod_status_projector(
+        Arc::clone(&store),
+        Arc::clone(&config.endpoint_registry),
+        Arc::clone(&token_signer),
+        listen_port,
+    );
     let watch_hub = WatchHub::new();
     let pump_stop = watch_hub.spawn_pump(Arc::clone(&store), Arc::clone(&crds));
     let explicit_tls_acceptor = config.tls_config.as_ref().map(|cfg| {
@@ -3559,6 +3564,7 @@ fn sync_after_write(
                 name,
                 &ts,
             );
+            schedule_pending_pods(&state.store, &state.token_signer, state.listen_port);
         }
         _ => {}
     }

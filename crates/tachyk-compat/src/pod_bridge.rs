@@ -1475,6 +1475,21 @@ pub(crate) fn schedule_pending_pods(store: &Store, token_signer: &TokenSigner, a
         let Ok(pod) = serde_json::from_slice::<Value>(&entry.value) else {
             continue;
         };
+        if pod
+            .get("metadata")
+            .and_then(|m| m.get("deletionTimestamp"))
+            .is_some()
+        {
+            continue;
+        }
+        if matches!(
+            pod.get("status")
+                .and_then(|s| s.get("phase"))
+                .and_then(Value::as_str),
+            Some("Succeeded" | "Failed")
+        ) {
+            continue;
+        }
         let has_node = pod
             .get("spec")
             .and_then(|s| s.get("nodeName"))
@@ -1552,14 +1567,10 @@ fn format_agent_container_status(st: &AgentContainerStatus, ts: &str) -> Value {
 }
 
 /// Projects native `tachyk-agent` Pod status transitions back into `k8s/v1/pods/<ns>/<name>`.
-pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) {
+pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> Option<Value> {
     let k8s_key = format!("k8s/v1/pods/{}/{}", native.namespace, native.name);
-    let Some(entry) = store.get(k8s_key.as_bytes()) else {
-        return;
-    };
-    let Ok(mut k8s_pod) = serde_json::from_slice::<Value>(&entry.value) else {
-        return;
-    };
+    let entry = store.get(k8s_key.as_bytes())?;
+    let mut k8s_pod = serde_json::from_slice::<Value>(&entry.value).ok()?;
 
     let target_phase = match native.phase {
         PodPhase::Pending | PodPhase::Scheduled | PodPhase::Starting => "Pending",
@@ -1696,12 +1707,20 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) {
 
     if let Ok(encoded) = serde_json::to_vec(&k8s_pod) {
         let _ = store.put(k8s_key.into_bytes(), encoded);
+        return Some(k8s_pod);
     }
+    None
 }
 
 /// Spawns a background watcher that projects native `tachyk-agent` Pod status updates
-/// from `pods/<ns>/<name>` and `pod_containers/<ns>/<name>` back into `k8s/v1/pods/<ns>/<name>`.
-pub(crate) fn spawn_native_pod_status_projector(store: Arc<Store>) -> oneshot::Sender<()> {
+/// from `pods/<ns>/<name>` and `pod_containers/<ns>/<name>` back into `k8s/v1/pods/<ns>/<name>`
+/// and triggers owning workload controllers (e.g. Jobs, ReplicaSets) to reconcile.
+pub(crate) fn spawn_native_pod_status_projector(
+    store: Arc<Store>,
+    endpoint_registry: Arc<tachyk_net::EndpointRegistry>,
+    token_signer: Arc<TokenSigner>,
+    api_port: u16,
+) -> oneshot::Sender<()> {
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
     let mut watch_pods = store.watch(PODS_PREFIX.to_vec());
     let mut watch_containers = store.watch(POD_CONTAINERS_PREFIX.as_bytes().to_vec());
@@ -1717,8 +1736,17 @@ pub(crate) fn spawn_native_pod_status_projector(store: Arc<Store>) -> oneshot::S
                     if ev.kind == WatchEventKind::Put
                         && let Some(raw) = ev.value
                         && let Ok(pod) = Pod::decode(&raw)
+                        && let Some(k8s_pod) = project_native_pod_status_to_k8s(&store, &pod)
                     {
-                        project_native_pod_status_to_k8s(&store, &pod);
+                        let ts = now_rfc3339();
+                        crate::controllers::reconcile_on_pod_event(
+                            &store,
+                            &endpoint_registry,
+                            &pod.namespace,
+                            &k8s_pod,
+                            &ts,
+                        );
+                        schedule_pending_pods(&store, &token_signer, api_port);
                     }
                 }
                 res = watch_containers.recv() => {
@@ -1731,8 +1759,17 @@ pub(crate) fn spawn_native_pod_status_projector(store: Arc<Store>) -> oneshot::S
                         && let Some((ns, name)) = rest.split_once('/')
                         && let Some(entry) = store.get(pod_key(ns, name).as_bytes())
                         && let Ok(pod) = Pod::decode(&entry.value)
+                        && let Some(k8s_pod) = project_native_pod_status_to_k8s(&store, &pod)
                     {
-                        project_native_pod_status_to_k8s(&store, &pod);
+                        let ts = now_rfc3339();
+                        crate::controllers::reconcile_on_pod_event(
+                            &store,
+                            &endpoint_registry,
+                            &pod.namespace,
+                            &k8s_pod,
+                            &ts,
+                        );
+                        schedule_pending_pods(&store, &token_signer, api_port);
                     }
                 }
             }
