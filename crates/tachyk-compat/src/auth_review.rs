@@ -537,6 +537,101 @@ pub(crate) fn evaluate_subject_access_review(
     }))
 }
 
+/// Evaluates `SelfSubjectRulesReview` (`POST /apis/authorization.k8s.io/v1/selfsubjectrulesreviews`)
+/// by probing the effective RBAC rules for `caller_subject` in the requested namespace.
+pub(crate) fn evaluate_self_subject_rules_review(
+    rbac: &Arc<RbacEngine>,
+    caller_subject: &str,
+    body: &Value,
+) -> Result<Value, String> {
+    let spec = body
+        .get("spec")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "spec is required for SelfSubjectRulesReview".to_string())?;
+    let namespace = spec
+        .get("namespace")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+
+    let mut resource_rules = Vec::new();
+    let mut non_resource_rules = Vec::new();
+
+    if rbac.authorize_resource(
+        caller_subject,
+        Verb::Put,
+        &format!("*/{namespace}/"),
+        Some(namespace),
+    ) && rbac.authorize_resource(
+        caller_subject,
+        Verb::Delete,
+        &format!("*/{namespace}/"),
+        Some(namespace),
+    ) {
+        resource_rules.push(json!({
+            "verbs": ["*"],
+            "apiGroups": ["*"],
+            "resources": ["*"],
+        }));
+        non_resource_rules.push(json!({
+            "verbs": ["*"],
+            "nonResourceURLs": ["*"],
+        }));
+    } else {
+        let probe_resources = [
+            ("", "pods"),
+            ("", "services"),
+            ("", "configmaps"),
+            ("", "secrets"),
+            ("", "events"),
+            ("apps", "deployments"),
+            ("apps", "replicasets"),
+        ];
+        let probe_verbs = [
+            ("get", Verb::Get),
+            ("list", Verb::List),
+            ("watch", Verb::Watch),
+            ("create", Verb::Put),
+            ("update", Verb::Put),
+            ("patch", Verb::Put),
+            ("delete", Verb::Delete),
+        ];
+        for (group, resource) in probe_resources {
+            let key = format!("{resource}/{namespace}/");
+            let allowed_verbs: Vec<&str> = probe_verbs
+                .iter()
+                .filter(|(_, v)| rbac.authorize_resource(caller_subject, *v, &key, Some(namespace)))
+                .map(|(name, _)| *name)
+                .collect();
+            if !allowed_verbs.is_empty() {
+                resource_rules.push(json!({
+                    "verbs": allowed_verbs,
+                    "apiGroups": [group],
+                    "resources": [resource],
+                }));
+            }
+        }
+        if rbac.authorize_resource(caller_subject, Verb::Get, "/version", None) {
+            non_resource_rules.push(json!({
+                "verbs": ["get"],
+                "nonResourceURLs": ["/version", "/healthz", "/api", "/apis"],
+            }));
+        }
+    }
+
+    Ok(json!({
+        "apiVersion": "authorization.k8s.io/v1",
+        "kind": "SelfSubjectRulesReview",
+        "metadata": body.get("metadata").cloned().unwrap_or_else(|| json!({})),
+        "spec": { "namespace": namespace },
+        "status": {
+            "resourceRules": resource_rules,
+            "nonResourceRules": non_resource_rules,
+            "incomplete": false,
+        }
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

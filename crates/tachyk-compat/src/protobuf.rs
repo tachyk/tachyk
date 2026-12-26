@@ -357,6 +357,10 @@ pub(crate) fn decode_k8s_protobuf(
         "Eviction" => decode_eviction(raw, &mut root)?,
         "TokenRequest" => decode_token_request(raw, &mut root)?,
         "TokenReview" => decode_token_review(raw, &mut root)?,
+        "SubjectAccessReview" | "SelfSubjectAccessReview" | "LocalSubjectAccessReview" => {
+            decode_subject_access_review(raw, &mut root)?
+        }
+        "SelfSubjectRulesReview" => decode_self_subject_rules_review(raw, &mut root)?,
         "Lease" => decode_lease(raw, &mut root)?,
         "Event" => decode_event(raw, &mut root)?,
         "ResourceQuota" => decode_resource_quota(raw, &mut root)?,
@@ -2779,6 +2783,108 @@ fn decode_token_request(raw: &[u8], root: &mut Map<String, Value>) -> Result<(),
     Ok(())
 }
 
+fn decode_resource_attributes(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut m, "namespace", r.read_string()?),
+            (2, 2) => insert_non_empty(&mut m, "verb", r.read_string()?),
+            (3, 2) => insert_non_empty(&mut m, "group", r.read_string()?),
+            (4, 2) => insert_non_empty(&mut m, "version", r.read_string()?),
+            (5, 2) => insert_non_empty(&mut m, "resource", r.read_string()?),
+            (6, 2) => insert_non_empty(&mut m, "subresource", r.read_string()?),
+            (7, 2) => insert_non_empty(&mut m, "name", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_non_resource_attributes(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut m, "path", r.read_string()?),
+            (2, 2) => insert_non_empty(&mut m, "verb", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_subject_access_review(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                let mut groups = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => {
+                            let ra = decode_resource_attributes(sr.read_bytes()?)?;
+                            spec.insert("resourceAttributes".to_string(), ra);
+                        }
+                        (2, 2) => {
+                            let nra = decode_non_resource_attributes(sr.read_bytes()?)?;
+                            spec.insert("nonResourceAttributes".to_string(), nra);
+                        }
+                        (3, 2) => insert_non_empty(&mut spec, "user", sr.read_string()?),
+                        (4, 2) => groups.push(Value::String(sr.read_string()?)),
+                        (6, 2) => insert_non_empty(&mut spec, "uid", sr.read_string()?),
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !groups.is_empty() {
+                    spec.insert("groups".to_string(), Value::Array(groups));
+                }
+                root.insert("spec".to_string(), Value::Object(spec));
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_self_subject_rules_review(
+    raw: &[u8],
+    root: &mut Map<String, Value>,
+) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => insert_non_empty(&mut spec, "namespace", sr.read_string()?),
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                root.insert("spec".to_string(), Value::Object(spec));
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
 fn decode_token_review(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
     let mut r = PbReader::new(raw);
     while !r.is_eof() {
@@ -4216,5 +4322,47 @@ mod tests {
             decoded["status"]["conditions"][0]["reason"],
             "SuccessPolicy"
         );
+    }
+
+    #[test]
+    fn decode_subject_access_review_and_rules_review_protobuf() {
+        let mut ra = Vec::new();
+        write_bytes_field(&mut ra, 1, b"default");
+        write_bytes_field(&mut ra, 2, b"get");
+        write_bytes_field(&mut ra, 5, b"pods");
+        write_bytes_field(&mut ra, 7, b"web-0");
+
+        let mut spec = Vec::new();
+        write_bytes_field(&mut spec, 1, &ra);
+        write_bytes_field(&mut spec, 3, b"alice");
+        write_bytes_field(&mut spec, 4, b"devs");
+
+        let mut sar_raw = Vec::new();
+        write_bytes_field(&mut sar_raw, 2, &spec);
+        let wire = wrap_unknown("authorization.k8s.io/v1", "SubjectAccessReview", &sar_raw);
+        let decoded =
+            decode_k8s_protobuf(&wire, "authorization.k8s.io/v1", "SubjectAccessReview").unwrap();
+        assert_eq!(decoded["spec"]["user"], "alice");
+        assert_eq!(decoded["spec"]["groups"][0], "devs");
+        assert_eq!(
+            decoded["spec"]["resourceAttributes"]["namespace"],
+            "default"
+        );
+        assert_eq!(decoded["spec"]["resourceAttributes"]["verb"], "get");
+        assert_eq!(decoded["spec"]["resourceAttributes"]["resource"], "pods");
+        assert_eq!(decoded["spec"]["resourceAttributes"]["name"], "web-0");
+
+        let mut rr_spec = Vec::new();
+        write_bytes_field(&mut rr_spec, 1, b"kube-system");
+        let mut rr_raw = Vec::new();
+        write_bytes_field(&mut rr_raw, 2, &rr_spec);
+        let rr_wire = wrap_unknown("authorization.k8s.io/v1", "SelfSubjectRulesReview", &rr_raw);
+        let rr_decoded = decode_k8s_protobuf(
+            &rr_wire,
+            "authorization.k8s.io/v1",
+            "SelfSubjectRulesReview",
+        )
+        .unwrap();
+        assert_eq!(rr_decoded["spec"]["namespace"], "kube-system");
     }
 }

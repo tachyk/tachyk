@@ -8,8 +8,8 @@ use crate::api_machinery::{
     negotiate_aggregated_discovery, parse_dry_run, validate_strict_fields,
 };
 use crate::auth_review::{
-    TokenSigner, build_token_request_response, evaluate_subject_access_review,
-    evaluate_token_review,
+    TokenSigner, build_token_request_response, evaluate_self_subject_rules_review,
+    evaluate_subject_access_review, evaluate_token_review,
 };
 use crate::bootstrap::{
     bootstrap_cluster_resources, ensure_default_service_account, ensure_kube_root_ca_configmap,
@@ -1380,6 +1380,137 @@ fn validate_configmap_or_secret(
     Ok(())
 }
 
+const SA_TOKEN_MOUNT_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
+const SA_AUTO_VOLUME_NAME: &str = "kube-api-access-tachyk";
+
+fn inject_service_account_automount(store: &Store, ns: &str, pod: &mut Value) {
+    let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let sa_name = spec
+        .get("serviceAccountName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            spec.get("serviceAccount")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("default")
+        .to_string();
+    spec.entry("serviceAccountName".to_string())
+        .or_insert_with(|| Value::String(sa_name.clone()));
+    spec.entry("serviceAccount".to_string())
+        .or_insert_with(|| Value::String(sa_name.clone()));
+
+    let automount = if let Some(flag) = spec
+        .get("automountServiceAccountToken")
+        .and_then(Value::as_bool)
+    {
+        flag
+    } else {
+        let sa_key = format!("k8s/v1/serviceaccounts/{ns}/{sa_name}");
+        store
+            .get(sa_key.as_bytes())
+            .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+            .and_then(|sa| {
+                sa.get("automountServiceAccountToken")
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(true)
+    };
+    if !automount {
+        return;
+    }
+
+    let already_mounted = ["containers", "initContainers"].iter().any(|field| {
+        spec.get(*field)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|c| {
+                    c.get("volumeMounts")
+                        .and_then(Value::as_array)
+                        .is_some_and(|vms| {
+                            vms.iter().any(|vm| {
+                                vm.get("mountPath").and_then(Value::as_str)
+                                    == Some(SA_TOKEN_MOUNT_PATH)
+                            })
+                        })
+                })
+            })
+    });
+    if already_mounted {
+        return;
+    }
+
+    let volumes = spec
+        .entry("volumes".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(arr) = volumes.as_array_mut()
+        && !arr.iter().any(|v| {
+            v.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.starts_with("kube-api-access"))
+        })
+    {
+        arr.push(json!({
+            "name": SA_AUTO_VOLUME_NAME,
+            "projected": {
+                "defaultMode": 420,
+                "sources": [
+                    {
+                        "serviceAccountToken": {
+                            "expirationSeconds": 3607,
+                            "path": "token"
+                        }
+                    },
+                    {
+                        "configMap": {
+                            "items": [{ "key": "ca.crt", "path": "ca.crt" }],
+                            "name": "kube-root-ca.crt"
+                        }
+                    },
+                    {
+                        "downwardAPI": {
+                            "items": [{
+                                "fieldRef": {
+                                    "apiVersion": "v1",
+                                    "fieldPath": "metadata.namespace"
+                                },
+                                "path": "namespace"
+                            }]
+                        }
+                    }
+                ]
+            }
+        }));
+    }
+
+    for field in ["containers", "initContainers"] {
+        if let Some(arr) = spec.get_mut(field).and_then(Value::as_array_mut) {
+            for c in arr.iter_mut() {
+                let Some(c_obj) = c.as_object_mut() else {
+                    continue;
+                };
+                let mounts = c_obj
+                    .entry("volumeMounts".to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(m_arr) = mounts.as_array_mut()
+                    && !m_arr.iter().any(|vm| {
+                        vm.get("mountPath").and_then(Value::as_str) == Some(SA_TOKEN_MOUNT_PATH)
+                    })
+                {
+                    m_arr.push(json!({
+                        "name": SA_AUTO_VOLUME_NAME,
+                        "mountPath": SA_TOKEN_MOUNT_PATH,
+                        "readOnly": true
+                    }));
+                }
+            }
+        }
+    }
+}
+
 fn classify_resource_label(path: &str) -> &'static str {
     let path = normalize_request_path(path);
     match path {
@@ -2709,6 +2840,42 @@ async fn dispatch_request(
                     }
                 };
             }
+            if route.group == "authorization.k8s.io/v1" && route.plural == "selfsubjectrulesreviews"
+            {
+                let review_body: Value = match decode_request_body(
+                    content_type.as_deref(),
+                    &body_bytes,
+                    &meta.api_version,
+                    &meta.kind,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                        return json_value_response(
+                            StatusCode::BAD_REQUEST,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                };
+                let rbac = state
+                    .config
+                    .auth
+                    .as_ref()
+                    .map(|a| &a.rbac)
+                    .unwrap_or(&state.default_rbac);
+                return match evaluate_self_subject_rules_review(rbac, &caller_subject, &review_body)
+                {
+                    Ok(resp) => {
+                        json_value_response(StatusCode::CREATED, &resp, version, keep_alive)
+                    }
+                    Err(msg) => {
+                        let err = k8s_status_error(400, "BadRequest", &msg);
+                        json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive)
+                    }
+                };
+            }
             if route.group == "authorization.k8s.io/v1"
                 && matches!(
                     route.plural,
@@ -2880,6 +3047,7 @@ async fn dispatch_request(
                 );
             }
             if route.group == "v1" && route.plural == "pods" {
+                inject_service_account_automount(store, ns.unwrap_or("default"), &mut obj);
                 if let Err(msg) = resolve_pod_priority(store, &mut obj) {
                     let err = k8s_status_error(403, "Forbidden", &msg);
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
@@ -7481,6 +7649,96 @@ mod tests {
         )
         .await;
         assert_eq!(st, 422);
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn service_account_token_automount_opt_in_and_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let pod_default = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-auto"},"spec":{"containers":[{"name":"c","image":"busybox"}]}}"#;
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(pod_default),
+        )
+        .await;
+        assert_eq!(st, 201, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            v["spec"]["volumes"].as_array().unwrap().iter().any(|vol| {
+                vol["name"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("kube-api-access"))
+            }),
+            "expected automounted kube-api-access volume: {body}"
+        );
+        assert!(
+            v["spec"]["containers"][0]["volumeMounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["mountPath"] == "/var/run/secrets/kubernetes.io/serviceaccount")
+        );
+
+        let pod_optout = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-optout"},"spec":{"automountServiceAccountToken":false,"containers":[{"name":"c","image":"busybox"}]}}"#;
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(pod_optout),
+        )
+        .await;
+        assert_eq!(st, 201);
+        let v2: Value = serde_json::from_str(&body).unwrap();
+        assert!(v2["spec"]["volumes"].is_null());
+
+        let sa_optout = r#"{"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"no-auto"},"automountServiceAccountToken":false}"#;
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/serviceaccounts",
+            Some(sa_optout),
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        let pod_sa_optout = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-sa-optout"},"spec":{"serviceAccountName":"no-auto","containers":[{"name":"c","image":"busybox"}]}}"#;
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(pod_sa_optout),
+        )
+        .await;
+        assert_eq!(st, 201);
+        let v3: Value = serde_json::from_str(&body).unwrap();
+        assert!(v3["spec"]["volumes"].is_null());
+
+        let ssrr = r#"{"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectRulesReview","spec":{"namespace":"default"}}"#;
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/apis/authorization.k8s.io/v1/selfsubjectrulesreviews",
+            Some(ssrr),
+        )
+        .await;
+        assert_eq!(st, 201, "{body}");
+        let rr: Value = serde_json::from_str(&body).unwrap();
+        assert!(rr["status"]["resourceRules"].is_array());
 
         let _ = tx.send(());
         let _ = srv.await;
