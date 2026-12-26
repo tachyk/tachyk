@@ -24,8 +24,8 @@ use crate::crd::{CRD_GROUP_VERSION, CRD_PLURAL, CrdRegistry, populate_crd_status
 use crate::lifecycle::{
     FOREGROUND_DELETION_FINALIZER, PropagationPolicy, add_finalizer, cascade_delete_dependents,
     extract_owner_uids, extract_uid, has_deletion_timestamp, has_finalizers,
-    is_protected_namespace, purge_namespace_resources, set_deletion_timestamp, set_namespace_phase,
-    try_finalize_foreground_owners, try_finalize_terminating_namespace,
+    is_protected_namespace, orphan_dependents, purge_namespace_resources, set_deletion_timestamp,
+    set_namespace_phase, try_finalize_foreground_owners, try_finalize_terminating_namespace,
 };
 use crate::networking::{
     DEFAULT_SERVICE_CIDR, ServiceNetworkAllocator, bootstrap_net_registry,
@@ -45,7 +45,8 @@ use crate::pod_bridge::{
 };
 use crate::policy_resources::{
     apply_and_validate_limit_ranges, check_pod_eviction_allowed, check_resource_quota,
-    reconcile_pdbs_in_namespace, reconcile_resource_quotas, resolve_pod_priority,
+    reconcile_pdbs_in_namespace, reconcile_resource_quotas, record_pod_disruption,
+    resolve_pod_priority,
 };
 use crate::protobuf::decode_request_body;
 use crate::resources::{
@@ -2320,6 +2321,7 @@ async fn dispatch_request(
             }
             if !dry_run {
                 let ts = rfc3339_now();
+                record_pod_disruption(store, ns, &pod_obj, name, &ts);
                 if has_finalizers(&pod_obj) {
                     set_deletion_timestamp(&mut pod_obj, &ts);
                     let encoded = serde_json::to_vec(&pod_obj).unwrap_or_default();
@@ -4132,10 +4134,12 @@ async fn dispatch_request(
                 state.crds.remove_by_crd_name(name);
             }
             sync_after_delete(&state, &route.group, route.plural, ns, name, &obj, &ts);
-            if policy != PropagationPolicy::Orphan
-                && let Some(uid) = deleted_uid
-            {
-                cascade_delete_dependents(store, &state.crds, &state.admission, &uid, &ts);
+            if let Some(uid) = deleted_uid {
+                if policy == PropagationPolicy::Orphan {
+                    orphan_dependents(store, &uid);
+                } else {
+                    cascade_delete_dependents(store, &state.crds, &state.admission, &uid, &ts);
+                }
             }
             if let Some(ns_name) = ns {
                 try_finalize_terminating_namespace(store, ns_name);
@@ -4281,10 +4285,12 @@ async fn dispatch_request(
                     &obj,
                     &ts,
                 );
-                if policy != PropagationPolicy::Orphan
-                    && let Some(uid) = deleted_uid
-                {
-                    cascade_delete_dependents(store, &state.crds, &state.admission, &uid, &ts);
+                if let Some(uid) = deleted_uid {
+                    if policy == PropagationPolicy::Orphan {
+                        orphan_dependents(store, &uid);
+                    } else {
+                        cascade_delete_dependents(store, &state.crds, &state.admission, &uid, &ts);
+                    }
                 }
                 if let Some(ns_name) = obj_ns {
                     try_finalize_terminating_namespace(store, ns_name);

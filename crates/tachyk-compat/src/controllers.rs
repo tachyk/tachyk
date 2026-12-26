@@ -824,6 +824,7 @@ fn reconcile_replicaset_or_rc(
         let mut idx = 0usize;
         let mut created = 0usize;
         let extra = BTreeMap::new();
+        let mut create_failure: Option<String> = None;
         while created < to_create {
             let cand = format!("{name}-{}", short_suffix(&owner_uid, idx));
             idx += 1;
@@ -845,11 +846,36 @@ fn reconcile_replicaset_or_rc(
                 None,
                 ts,
             );
+            if let Err(msg) =
+                crate::policy_resources::check_resource_quota(store, ns, "v1", "pods", &pod)
+            {
+                create_failure = Some(msg);
+                break;
+            }
             put_json(store, &pod_key, &mut pod);
             on_pod_changed(store, registry, ns, &pod, ts);
             existing_names.insert(cand.clone());
             owned_pods.push((cand, pod_key, pod));
             created += 1;
+        }
+        if let Some(fail_msg) = create_failure
+            && let Some(root) = owner.as_object_mut()
+        {
+            let st = root
+                .entry("status".to_string())
+                .or_insert_with(|| json!({}));
+            if let Some(stm) = st.as_object_mut() {
+                stm.insert(
+                    "conditions".to_string(),
+                    json!([{
+                        "type": "ReplicaFailure",
+                        "status": "True",
+                        "lastTransitionTime": ts,
+                        "reason": "FailedCreate",
+                        "message": fail_msg
+                    }]),
+                );
+            }
         }
     } else if owned_pods.len() > desired {
         let to_delete = owned_pods.len() - desired;
@@ -1978,6 +2004,56 @@ fn populate_job_defaults(job: &mut Value, name: &str, job_uid: &str) {
     }
 }
 
+fn job_pod_matches_fail_index_policy(job: &Value, pod: &Value) -> bool {
+    let Some(rules) = job
+        .get("spec")
+        .and_then(|s| s.get("podFailurePolicy"))
+        .and_then(|p| p.get("rules"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let exit_codes: Vec<i64> = pod
+        .get("status")
+        .and_then(|s| s.get("containerStatuses"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|cs| {
+                    cs.get("state")
+                        .and_then(|st| st.get("terminated"))
+                        .and_then(|t| t.get("exitCode"))
+                        .and_then(Value::as_i64)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for rule in rules {
+        if rule.get("action").and_then(Value::as_str) != Some("FailIndex") {
+            continue;
+        }
+        if let Some(oec) = rule.get("onExitCodes").and_then(Value::as_object) {
+            let op = oec.get("operator").and_then(Value::as_str).unwrap_or("In");
+            let vals: Vec<i64> = oec
+                .get("values")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_i64).collect())
+                .unwrap_or_default();
+            for &code in &exit_codes {
+                let matched = match op {
+                    "In" => vals.contains(&code),
+                    "NotIn" => !vals.contains(&code),
+                    _ => false,
+                };
+                if matched {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &str, ts: &str) {
     if !namespace_is_active(store, ns) {
         return;
@@ -2023,6 +2099,14 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
         .and_then(Value::as_i64)
         .unwrap_or(6)
         .max(0);
+    let backoff_limit_per_index = job
+        .get("spec")
+        .and_then(|s| s.get("backoffLimitPerIndex"))
+        .and_then(Value::as_i64);
+    let max_failed_indexes = job
+        .get("spec")
+        .and_then(|s| s.get("maxFailedIndexes"))
+        .and_then(Value::as_i64);
     let active_deadline = job
         .get("spec")
         .and_then(|s| s.get("activeDeadlineSeconds"))
@@ -2053,6 +2137,8 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
     let mut existing_names: BTreeSet<String> = BTreeSet::new();
     let mut succeeded_indexes: BTreeSet<usize> = BTreeSet::new();
     let mut active_indexes: BTreeSet<usize> = BTreeSet::new();
+    let mut failed_count_by_index: BTreeMap<usize, i64> = BTreeMap::new();
+    let mut policy_failed_indexes: BTreeSet<usize> = BTreeSet::new();
 
     for (pkey, pod) in &owned_pods {
         let pname = pod
@@ -2076,7 +2162,17 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
                     succeeded_indexes.insert(i);
                 }
             }
-            Some("Failed") => failed += 1,
+            Some("Failed") => {
+                failed += 1;
+                if let Some(i) = pod_idx
+                    && (i as i64) < completions
+                {
+                    *failed_count_by_index.entry(i).or_insert(0) += 1;
+                    if job_pod_matches_fail_index_policy(&job, pod) {
+                        policy_failed_indexes.insert(i);
+                    }
+                }
+            }
             _ => {
                 if pod_is_ready_active(pod) {
                     ready_count += 1;
@@ -2091,11 +2187,23 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
         }
     }
 
+    let mut failed_indexes: BTreeSet<usize> = policy_failed_indexes;
+    if let Some(limit_per_idx) = backoff_limit_per_index {
+        for (&idx, &cnt) in &failed_count_by_index {
+            if !succeeded_indexes.contains(&idx) && cnt > limit_per_idx {
+                failed_indexes.insert(idx);
+            }
+        }
+    }
     let effective_succeeded = if is_indexed {
         succeeded_indexes.len() as i64
     } else {
         succeeded
     };
+    let max_failed_exceeded = max_failed_indexes.is_some_and(|m| (failed_indexes.len() as i64) > m);
+    let all_indexes_finished = is_indexed
+        && backoff_limit_per_index.is_some()
+        && ((succeeded_indexes.len() + failed_indexes.len()) as i64) >= completions;
     let success_policy_met =
         evaluate_success_policy(&job, &succeeded_indexes, effective_succeeded, completions);
     let completions_met = effective_succeeded >= completions;
@@ -2173,7 +2281,29 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
             "lastProbeTime": ts,
             "lastTransitionTime": ts
         }));
-    } else if failed > backoff_limit {
+    } else if max_failed_exceeded {
+        terminate_active_pods(&mut active_pods);
+        ready_count = 0;
+        conditions.push(json!({
+            "type": "Failed",
+            "status": "True",
+            "reason": "MaxFailedIndexesExceeded",
+            "message": "Job has exceeded the specified maxFailedIndexes",
+            "lastProbeTime": ts,
+            "lastTransitionTime": ts
+        }));
+    } else if all_indexes_finished && !failed_indexes.is_empty() {
+        terminate_active_pods(&mut active_pods);
+        ready_count = 0;
+        conditions.push(json!({
+            "type": "Failed",
+            "status": "True",
+            "reason": "FailedIndexes",
+            "message": "Job has failed indexes",
+            "lastProbeTime": ts,
+            "lastTransitionTime": ts
+        }));
+    } else if backoff_limit_per_index.is_none() && failed > backoff_limit {
         terminate_active_pods(&mut active_pods);
         ready_count = 0;
         conditions.push(json!({
@@ -2210,7 +2340,10 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
             if (active_pods.len() as i64) >= parallelism {
                 break;
             }
-            if succeeded_indexes.contains(&index) || active_indexes.contains(&index) {
+            if succeeded_indexes.contains(&index)
+                || active_indexes.contains(&index)
+                || failed_indexes.contains(&index)
+            {
                 continue;
             }
             let mut attempt = owned_pods.len() + index;
@@ -2307,6 +2440,12 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
             "completedIndexes".to_string(),
             Value::String(format_index_ranges(&succeeded_indexes)),
         );
+        if backoff_limit_per_index.is_some() || !failed_indexes.is_empty() {
+            status_obj.insert(
+                "failedIndexes".to_string(),
+                Value::String(format_index_ranges(&failed_indexes)),
+            );
+        }
     }
     status_obj.insert("conditions".to_string(), Value::Array(conditions));
     status_obj.insert(
@@ -3140,6 +3279,68 @@ mod tests {
         assert_eq!(
             sts_after["spec"]["updateStrategy"]["rollingUpdate"]["partition"],
             0
+        );
+    }
+
+    #[test]
+    fn job_backoff_limit_per_index_populates_failed_indexes_and_max_failed_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let reg = EndpointRegistry::new();
+        let ns = "job-idx";
+        let mut ns_obj = json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": { "name": ns },
+            "status": { "phase": "Active" }
+        });
+        put_json(
+            &store,
+            &store_key("v1", "namespaces", None, ns),
+            &mut ns_obj,
+        );
+
+        let mut job = json!({
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": { "name": "idx-job", "namespace": ns, "uid": "job-uid-1" },
+            "spec": {
+                "completionMode": "Indexed",
+                "completions": 2,
+                "parallelism": 2,
+                "backoffLimitPerIndex": 0,
+                "maxFailedIndexes": 0,
+                "template": {
+                    "spec": {
+                        "restartPolicy": "Never",
+                        "containers": [{ "name": "c", "image": "busybox" }]
+                    }
+                }
+            }
+        });
+        put_json(
+            &store,
+            &store_key("batch/v1", "jobs", Some(ns), "idx-job"),
+            &mut job,
+        );
+        reconcile_job(&store, &reg, ns, "idx-job", "2026-12-24T00:00:00Z");
+
+        // Mark index 0 pod as Failed
+        let pods = list_json(&store, &store_prefix("v1", "pods", Some(ns)));
+        assert_eq!(pods.len(), 2);
+        for (pkey, mut p) in pods {
+            if pod_completion_index(&p) == Some(0) {
+                p["status"] = json!({ "phase": "Failed" });
+                put_json(&store, &pkey, &mut p);
+            }
+        }
+        reconcile_job(&store, &reg, ns, "idx-job", "2026-12-24T00:00:01Z");
+        let updated =
+            get_json(&store, &store_key("batch/v1", "jobs", Some(ns), "idx-job")).unwrap();
+        assert_eq!(updated["status"]["failedIndexes"], "0");
+        assert_eq!(
+            updated["status"]["conditions"][0]["reason"],
+            "MaxFailedIndexesExceeded"
         );
     }
 }
