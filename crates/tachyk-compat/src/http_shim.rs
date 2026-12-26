@@ -2762,7 +2762,11 @@ async fn dispatch_request(
                 object: obj,
                 old_object: None,
             };
-            obj = match state.admission.admit_with_store(adm_req, Some(&state.store)).await {
+            obj = match state
+                .admission
+                .admit_with_store(adm_req, Some(&state.store))
+                .await
+            {
                 AdmissionDecision::Allow { mutated_object } => mutated_object,
                 AdmissionDecision::Deny { message } => {
                     let err = k8s_status_error(403, "Forbidden", &message);
@@ -2950,7 +2954,11 @@ async fn dispatch_request(
                 object: obj,
                 old_object: old_obj,
             };
-            obj = match state.admission.admit_with_store(adm_req, Some(&state.store)).await {
+            obj = match state
+                .admission
+                .admit_with_store(adm_req, Some(&state.store))
+                .await
+            {
                 AdmissionDecision::Allow { mutated_object } => mutated_object,
                 AdmissionDecision::Deny { message } => {
                     let err = k8s_status_error(403, "Forbidden", &message);
@@ -3120,7 +3128,11 @@ async fn dispatch_request(
                 object: obj,
                 old_object: old_obj,
             };
-            obj = match state.admission.admit_with_store(adm_req, Some(&state.store)).await {
+            obj = match state
+                .admission
+                .admit_with_store(adm_req, Some(&state.store))
+                .await
+            {
                 AdmissionDecision::Allow { mutated_object } => mutated_object,
                 AdmissionDecision::Deny { message } => {
                     let err = k8s_status_error(403, "Forbidden", &message);
@@ -3763,7 +3775,10 @@ fn start_watch_stream(
                         continue;
                     }
                 }
-                initial_items.push((entry.mod_revision, build_added_frame(raw, entry.mod_revision)));
+                initial_items.push((
+                    entry.mod_revision,
+                    build_added_frame(raw, entry.mod_revision),
+                ));
             }
             initial_items.sort_by_key(|(rev, _)| *rev);
             for (rev, frame) in initial_items {
@@ -3804,7 +3819,10 @@ fn start_watch_stream(
                             continue;
                         }
                     }
-                    replay_items.push((entry.mod_revision, build_added_frame(raw, entry.mod_revision)));
+                    replay_items.push((
+                        entry.mod_revision,
+                        build_added_frame(raw, entry.mod_revision),
+                    ));
                 }
                 replay_items.sort_by_key(|(rev, _)| *rev);
                 for (rev, frame) in replay_items {
@@ -3864,7 +3882,10 @@ fn start_watch_stream(
                             continue;
                         }
                     }
-                    unpumped.push((entry.mod_revision, build_added_frame(raw, entry.mod_revision)));
+                    unpumped.push((
+                        entry.mod_revision,
+                        build_added_frame(raw, entry.mod_revision),
+                    ));
                 }
                 unpumped.sort_by_key(|(rev, _)| *rev);
                 for (rev, frame) in unpumped {
@@ -7149,7 +7170,10 @@ mod tests {
             "expected exactly 1 initial ADDED event for matching pod, got: {events:?}"
         );
         assert_eq!(events[0]["type"], "ADDED");
-        assert_eq!(events[0]["object"]["metadata"]["name"], "e2e-conformance-pod");
+        assert_eq!(
+            events[0]["object"]["metadata"]["name"],
+            "e2e-conformance-pod"
+        );
         assert_eq!(events[0]["object"]["status"]["phase"], "Running");
         assert_eq!(
             events[0]["object"]["status"]["containerStatuses"][0]["state"]["terminated"]["exitCode"],
