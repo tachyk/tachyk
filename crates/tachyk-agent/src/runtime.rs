@@ -329,6 +329,8 @@ const INTERNAL_CONTROL_ENV_KEYS: &[&str] = &[
     "TACHYK_COMBINED_LOG",
     "TACHYK_SECURITY_CONTEXT_JSON",
     "TACHYK_HOST_ALIASES_JSON",
+    "TACHYK_TERM_MSG_PATH",
+    "TACHYK_TERM_MSG_POLICY",
 ];
 
 fn is_internal_control_env(k: &str) -> bool {

@@ -1374,49 +1374,118 @@ impl NodeAgent {
             pod.runtime_status.pid = Some(spawned.pid);
             pod.runtime_status.started_at_ms = now_ms();
             pod.runtime_status.runtime_backend = Some(spawned.backend_name);
+            let initial_ready = !has_probes || probe_sub.borrow().ready;
+            let container_name = pod
+                .runtime_spec
+                .env
+                .get("TACHYK_CONTAINER_NAME")
+                .cloned()
+                .unwrap_or_else(|| "main".to_string());
+            let container_image = pod
+                .runtime_spec
+                .env
+                .get("TACHYK_IMAGE")
+                .cloned()
+                .unwrap_or_default();
+            if has_probes {
+                let status_vec = vec![ContainerRuntimeStatus {
+                    name: container_name.clone(),
+                    image: container_image.clone(),
+                    state: "running".to_string(),
+                    ready: initial_ready,
+                    started: true,
+                    restart_count: pod.runtime_status.restarts,
+                    exit_code: None,
+                    reason: None,
+                    message: None,
+                    started_at_ms: pod.runtime_status.started_at_ms,
+                    finished_at_ms: 0,
+                    log_path: Some(stderr_log.to_string_lossy().into_owned()),
+                    oci_binary: oci_cleanup
+                        .as_ref()
+                        .map(|(b, _)| b.to_string_lossy().into_owned()),
+                    oci_container_id: oci_cleanup.as_ref().map(|(_, id)| id.clone()),
+                    oci_root: None,
+                }];
+                if let Ok(raw) = serde_json::to_vec(&status_vec) {
+                    self.report_raw_kv(
+                        &format!("pod_containers/{}/{}", pod.namespace, pod.name),
+                        &raw,
+                    )
+                    .await;
+                }
+            }
             self.report_pod_status(&key, &pod).await;
 
-            // Wait for process exit, liveness failure, or cancellation.
+            // Wait for process exit, liveness failure, or cancellation, while syncing readiness flips.
             let mut liveness_killed = false;
-            let exit_status = tokio::select! {
-                biased;
-                _ = cancel_rx.changed() => {
-                    let _ = probe_cancel_tx.send(true);
-                    if let Some(h) = probe_handle {
-                        let _ = h.await;
-                    }
-                    self.readiness.remove(&key).await;
-                    terminate_process_group(
-                        &mut child,
-                        pgid,
-                        self.cfg.grace_period,
-                        oci_cleanup.as_ref(),
-                    ).await;
-                    if let Some(ref merged) = overlay_merged {
-                        unmount_overlay_rootfs(merged);
-                    }
-                    return;
-                }
-                _ = async {
-                    loop {
-                        if !probe_sub.borrow().alive {
-                            break;
+            let mut last_ready = initial_ready;
+            let exit_status = loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => {
+                        let _ = probe_cancel_tx.send(true);
+                        if let Some(h) = probe_handle {
+                            let _ = h.await;
                         }
-                        if probe_sub.changed().await.is_err() {
-                            std::future::pending::<()>().await;
+                        self.readiness.remove(&key).await;
+                        terminate_process_group(
+                            &mut child,
+                            pgid,
+                            self.cfg.grace_period,
+                            oci_cleanup.as_ref(),
+                        ).await;
+                        if let Some(ref merged) = overlay_merged {
+                            unmount_overlay_rootfs(merged);
+                        }
+                        return;
+                    }
+                    changed = probe_sub.changed(), if has_probes => {
+                        if changed.is_err() {
+                            continue;
+                        }
+                        let st_now = probe_sub.borrow().clone();
+                        if !st_now.alive {
+                            liveness_killed = true;
+                            terminate_process_group(
+                                &mut child,
+                                pgid,
+                                self.cfg.grace_period,
+                                oci_cleanup.as_ref(),
+                            ).await;
+                            break Err(std::io::Error::other("liveness probe failed"));
+                        }
+                        if st_now.ready != last_ready {
+                            last_ready = st_now.ready;
+                            let status_vec = vec![ContainerRuntimeStatus {
+                                name: container_name.clone(),
+                                image: container_image.clone(),
+                                state: "running".to_string(),
+                                ready: last_ready,
+                                started: true,
+                                restart_count: pod.runtime_status.restarts,
+                                exit_code: None,
+                                reason: None,
+                                message: None,
+                                started_at_ms: pod.runtime_status.started_at_ms,
+                                finished_at_ms: 0,
+                                log_path: Some(stderr_log.to_string_lossy().into_owned()),
+                                oci_binary: oci_cleanup.as_ref().map(|(b, _)| b.to_string_lossy().into_owned()),
+                                oci_container_id: oci_cleanup.as_ref().map(|(_, id)| id.clone()),
+                                oci_root: None,
+                            }];
+                            if let Ok(raw) = serde_json::to_vec(&status_vec) {
+                                self.report_raw_kv(
+                                    &format!("pod_containers/{}/{}", pod.namespace, pod.name),
+                                    &raw,
+                                )
+                                .await;
+                            }
+                            self.report_pod_status(&key, &pod).await;
                         }
                     }
-                }, if has_probes => {
-                    liveness_killed = true;
-                    terminate_process_group(
-                        &mut child,
-                        pgid,
-                        self.cfg.grace_period,
-                        oci_cleanup.as_ref(),
-                    ).await;
-                    Err(std::io::Error::other("liveness probe failed"))
+                    res = child.wait() => break res,
                 }
-                res = child.wait() => res,
             };
 
             let _ = probe_cancel_tx.send(true);
@@ -1433,9 +1502,51 @@ impl NodeAgent {
             pod.runtime_status.exit_code = Some(exit_code);
             pod.runtime_status.finished_at_ms = now_ms();
             pod.runtime_status.pid = None;
+            let term_msg_path = pod
+                .runtime_spec
+                .env
+                .get("TACHYK_TERM_MSG_PATH")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("/dev/termination-log");
+            let term_msg_policy = pod
+                .runtime_spec
+                .env
+                .get("TACHYK_TERM_MSG_POLICY")
+                .map(String::as_str)
+                .unwrap_or("File");
+            let mut term_message: Option<String> = overlay_merged.as_ref().and_then(|merged| {
+                let rel = term_msg_path.trim_start_matches('/');
+                let p = merged.join(rel);
+                std::fs::read(&p).ok().and_then(|bytes| {
+                    if bytes.is_empty() {
+                        None
+                    } else {
+                        let slice = if bytes.len() > 4096 {
+                            &bytes[bytes.len() - 4096..]
+                        } else {
+                            &bytes[..]
+                        };
+                        Some(String::from_utf8_lossy(slice).into_owned())
+                    }
+                })
+            });
+            if term_message.is_none()
+                && exit_code != 0
+                && term_msg_policy == "FallbackToLogsOnError"
+                && let Ok(bytes) = std::fs::read(&stderr_log)
+                && !bytes.is_empty()
+            {
+                let slice = if bytes.len() > 4096 {
+                    &bytes[bytes.len() - 4096..]
+                } else {
+                    &bytes[..]
+                };
+                term_message = Some(String::from_utf8_lossy(slice).into_owned());
+            }
             if exit_code == 0 {
                 pod.runtime_status.reason = Some("Completed".to_string());
-                pod.runtime_status.message = None;
+                pod.runtime_status.message = term_message;
             } else {
                 let stderr_tail = std::fs::read_to_string(&stderr_log)
                     .ok()
@@ -1458,7 +1569,7 @@ impl NodeAgent {
                     "tachyk-agent [ERROR] pod={key} stage=exit exit_code={exit_code} message={diag}"
                 );
                 pod.runtime_status.reason = Some("Error".to_string());
-                pod.runtime_status.message = Some(diag);
+                pod.runtime_status.message = term_message.or(Some(diag));
             }
 
             if let Some((bin, cid)) = &oci_cleanup {

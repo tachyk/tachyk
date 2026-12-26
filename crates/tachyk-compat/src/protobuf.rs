@@ -1640,6 +1640,29 @@ fn decode_pod_security_context(buf: &[u8]) -> Result<Value, String> {
             (6, 0) => {
                 m.insert("runAsGroup".to_string(), json!(r.read_varint()? as i64));
             }
+            (7, 2) => {
+                let mut syr = PbReader::new(r.read_bytes()?);
+                let mut sym = Map::new();
+                while !syr.is_eof() {
+                    let (syf, sywt) = syr.read_tag()?;
+                    match (syf, sywt) {
+                        (1, 2) => {
+                            sym.insert("name".to_string(), Value::String(syr.read_string()?));
+                        }
+                        (2, 2) => {
+                            sym.insert("value".to_string(), Value::String(syr.read_string()?));
+                        }
+                        _ => syr.skip_field(sywt)?,
+                    }
+                }
+                if !sym.is_empty() {
+                    m.entry("sysctls".to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()))
+                        .as_array_mut()
+                        .unwrap()
+                        .push(Value::Object(sym));
+                }
+            }
             (9, 2) => insert_non_empty(&mut m, "fsGroupChangePolicy", r.read_string()?),
             _ => r.skip_field(wt)?,
         }
@@ -3926,14 +3949,29 @@ fn decode_pod_spec(buf: &[u8]) -> Result<Value, String> {
                 }
             }
             (24, 2) => insert_non_empty(&mut spec, "priorityClassName", sr.read_string()?),
-            (39, 2) => {
+            (25, 0) => {
+                spec.insert("priority".to_string(), json!(sr.read_varint()? as i32));
+            }
+            (29, 2) => insert_non_empty(&mut spec, "runtimeClassName", sr.read_string()?),
+            (32, 2) => {
+                let (k, q) = read_map_string_quantity(sr.read_bytes()?)?;
+                spec.entry("overhead".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()))
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(k, Value::String(q));
+            }
+            (33, 0) => {
+                spec.insert(
+                    "enableServiceLinks".to_string(),
+                    Value::Bool(sr.read_varint()? != 0),
+                );
+            }
+            (39, 2) | (44, 2) => {
                 let res = decode_resource_requirements(sr.read_bytes()?)?;
                 if !res.as_object().is_none_or(Map::is_empty) {
                     spec.insert("resources".to_string(), res);
                 }
-            }
-            (25, 0) => {
-                spec.insert("priority".to_string(), json!(sr.read_varint()? as i32));
             }
             _ => sr.skip_field(swt)?,
         }

@@ -149,8 +149,15 @@ fn next_uid() -> String {
     let seq = UID_SEQ.fetch_add(1, Ordering::Relaxed);
     let ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
-    format!("tachyk-{ns:016x}-{seq:08x}")
+        .map_or(0, |d| d.as_nanos());
+    let hi = (ns as u64) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let lo = ((ns >> 64) as u64) ^ seq.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let a = (hi >> 32) as u32;
+    let b = ((hi >> 16) & 0xffff) as u16;
+    let c = ((hi & 0x0fff) as u16) | 0x4000;
+    let d = (((lo >> 48) & 0x3fff) as u16) | 0x8000;
+    let e = lo & 0x0000_ffff_ffff_ffff;
+    format!("{a:08x}-{b:04x}-{c:04x}-{d:04x}-{e:012x}")
 }
 
 pub(crate) fn k8s_status_error_value(code: u16, reason: &str, message: &str) -> Value {
@@ -1412,6 +1419,22 @@ fn validate_configmap_or_secret(
                 }
             }
         }
+    } else if plural == "secrets" {
+        for field in ["data", "stringData"] {
+            if let Some(map) = obj.get(field).and_then(Value::as_object) {
+                for key in map.keys() {
+                    if key.is_empty()
+                        || !key
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    {
+                        return Err(format!(
+                            "Secret is invalid: {field}[{key}]: Invalid value: \"{key}\": a valid config key must consist of alphanumeric characters, '-', '_' or '.'"
+                        ));
+                    }
+                }
+            }
+        }
     }
     if let Some(old) = old_obj
         && old.get("immutable").and_then(Value::as_bool) == Some(true)
@@ -1431,6 +1454,67 @@ fn validate_configmap_or_secret(
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_pod_sysctls(pod: &Value) -> Result<(), String> {
+    let Some(sysctls) = pod
+        .get("spec")
+        .and_then(|s| s.get("securityContext"))
+        .and_then(|sc| sc.get("sysctls"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(());
+    };
+    for sc in sysctls {
+        let name = sc.get("name").and_then(Value::as_str).unwrap_or("");
+        if name.is_empty()
+            || name.len() > 253
+            || name.starts_with('.')
+            || name.ends_with('.')
+            || name.starts_with('/')
+            || name.ends_with('/')
+            || name.contains("..")
+            || name.contains("//")
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '-' | '_'))
+        {
+            return Err(format!(
+                "Pod is invalid: spec.securityContext.sysctls: Invalid value: \"{name}\": invalid sysctl name"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_and_apply_runtime_class(store: &Store, pod: &mut Value) -> Result<(), String> {
+    let Some(rc_name) = pod
+        .get("spec")
+        .and_then(|s| s.get("runtimeClassName"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    else {
+        return Ok(());
+    };
+    let rc_key = storage_key("node.k8s.io/v1", "runtimeclasses", None, &rc_name);
+    let Some(entry) = store.get(rc_key.as_bytes()) else {
+        return Err(format!(
+            "pod rejected: RuntimeClass \"{rc_name}\" not found"
+        ));
+    };
+    if let Ok(rc_obj) = serde_json::from_slice::<Value>(&entry.value)
+        && let Some(pod_fixed) = rc_obj
+            .get("overhead")
+            .and_then(|o| o.get("podFixed"))
+            .and_then(Value::as_object)
+        && !pod_fixed.is_empty()
+        && let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut)
+    {
+        spec.entry("overhead".to_string())
+            .or_insert_with(|| Value::Object(pod_fixed.clone()));
     }
     Ok(())
 }
@@ -2135,6 +2219,7 @@ async fn dispatch_request(
                     }
                 }
             }
+            bump_generation(&mut pod_obj);
             let encoded = serde_json::to_vec(&pod_obj).unwrap_or_default();
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut pod_obj, rec.revision);
@@ -3346,10 +3431,32 @@ async fn dispatch_request(
                 );
             }
             if route.group == "v1" && route.plural == "pods" {
+                if let Err(msg) = validate_pod_sysctls(&obj) {
+                    let err = k8s_status_error(422, "Invalid", &msg);
+                    return json_value_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        &err,
+                        version,
+                        keep_alive,
+                    );
+                }
+                if let Err(msg) = validate_and_apply_runtime_class(store, &mut obj) {
+                    let err = k8s_status_error(403, "Forbidden", &msg);
+                    return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+                }
                 inject_service_account_automount(store, ns.unwrap_or("default"), &mut obj);
                 if let Err(msg) = resolve_pod_priority(store, &mut obj) {
                     let err = k8s_status_error(403, "Forbidden", &msg);
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+                }
+                let qos = crate::pod_bridge::compute_pod_qos_class(&obj);
+                if let Some(root) = obj.as_object_mut() {
+                    let st = root
+                        .entry("status".to_string())
+                        .or_insert_with(|| json!({}));
+                    if let Some(stm) = st.as_object_mut() {
+                        stm.insert("qosClass".to_string(), Value::String(qos.to_string()));
+                    }
                 }
                 if let Some(ns_name) = ns
                     && let Err(msg) = apply_and_validate_limit_ranges(store, ns_name, &mut obj)
@@ -4821,8 +4928,7 @@ fn enrich_object(obj: &mut Value, meta: &ResourceMeta, ns: Option<&str>, name: &
                 .or_insert_with(|| Value::String(next_uid()));
             m.entry("creationTimestamp".to_string())
                 .or_insert_with(|| Value::String(rfc3339_now()));
-            m.entry("generation".to_string())
-                .or_insert_with(|| json!(1));
+            m.insert("generation".to_string(), json!(1));
             m.insert(
                 "resourceVersion".to_string(),
                 Value::String(rev.to_string()),

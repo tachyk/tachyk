@@ -864,11 +864,15 @@ pub(crate) fn resolve_pod_volumes(
 }
 
 fn parse_quantity_divisor(divisor: Option<&str>, is_cpu: bool) -> u64 {
-    let Some(d) = divisor.filter(|s| !s.is_empty()) else {
-        return 1;
+    let Some(d) = divisor
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+    else {
+        return if is_cpu { 1000 } else { 1 };
     };
     if is_cpu {
-        parse_cpu_millicores(d).unwrap_or(1000).max(1)
+        let v = parse_cpu_millicores(d).unwrap_or(1000);
+        if v == 0 { 1000 } else { v }
     } else {
         parse_memory_bytes(d).unwrap_or(1).max(1)
     }
@@ -1536,10 +1540,26 @@ fn project_k8s_pod_to_native(
             });
         }
 
+        // Inject namespace Service environment variables when enableServiceLinks != false.
+        let enable_service_links = pod
+            .get("spec")
+            .and_then(|s| s.get("enableServiceLinks"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if enable_service_links {
+            let svc_env = collect_service_link_env(store, ns);
+            for rc in &mut resolved_containers {
+                for (k, v) in &svc_env {
+                    rc.env.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+        }
+
         if let Some(first) = resolved_containers.first() {
             command = first.command.clone();
             args = first.args.clone();
             env = first.env.clone();
+            env.insert("TACHYK_CONTAINER_NAME".to_string(), first.name.clone());
             if !first.image.is_empty() {
                 env.entry("TACHYK_IMAGE".to_string())
                     .or_insert_with(|| first.image.clone());
@@ -1548,6 +1568,25 @@ fn project_k8s_pod_to_native(
                 && let Ok(mj) = serde_json::to_string(&first.volume_mounts)
             {
                 env.insert("TACHYK_MOUNTS_JSON".to_string(), mj);
+            }
+            if let Some(first_k8s_c) = containers.first() {
+                if let Some(probes_json) = serialize_k8s_container_probes(first_k8s_c) {
+                    env.insert("TACHYK_PROBES_JSON".to_string(), probes_json);
+                }
+                if let Some(tp) = first_k8s_c
+                    .get("terminationMessagePath")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    env.insert("TACHYK_TERM_MSG_PATH".to_string(), tp.to_string());
+                }
+                if let Some(tpol) = first_k8s_c
+                    .get("terminationMessagePolicy")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    env.insert("TACHYK_TERM_MSG_POLICY".to_string(), tpol.to_string());
+                }
             }
         }
     }
@@ -1983,10 +2022,18 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
         .and_then(|e| serde_json::from_slice::<Vec<AgentContainerStatus>>(&e.value).ok())
         .filter(|v| !v.is_empty());
 
+    let has_readiness_probe = k8s_pod
+        .get("spec")
+        .and_then(|s| s.get("containers"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|c| c.get("readinessProbe").is_some_and(|p| !p.is_null()))
+        });
     let is_ready = if let Some(ref pcs) = per_container {
         native.phase == PodPhase::Running && pcs.iter().all(|c| c.ready)
     } else {
-        native.phase == PodPhase::Running
+        native.phase == PodPhase::Running && !has_readiness_probe
     };
     let ready_str = if is_ready { "True" } else { "False" };
 
@@ -2024,13 +2071,19 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
                     .to_string();
                 let state = match native.phase {
                     PodPhase::Running => json!({ "running": { "startedAt": ts } }),
-                    PodPhase::Succeeded => json!({
-                        "terminated": {
-                            "exitCode": native.runtime_status.exit_code.unwrap_or(0),
-                            "reason": "Completed",
-                            "finishedAt": ts,
+                    PodPhase::Succeeded => {
+                        let mut term = Map::new();
+                        term.insert(
+                            "exitCode".to_string(),
+                            json!(native.runtime_status.exit_code.unwrap_or(0)),
+                        );
+                        term.insert("reason".to_string(), Value::String("Completed".to_string()));
+                        if let Some(ref msg) = native.runtime_status.message {
+                            term.insert("message".to_string(), Value::String(msg.clone()));
                         }
-                    }),
+                        term.insert("finishedAt".to_string(), Value::String(ts.clone()));
+                        json!({ "terminated": Value::Object(term) })
+                    }
                     PodPhase::Failed => {
                         let mut term = Map::new();
                         term.insert(
@@ -2069,6 +2122,12 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
     };
 
     new_status.insert("phase".to_string(), Value::String(target_phase.to_string()));
+    new_status
+        .entry("qosClass".to_string())
+        .or_insert_with(|| Value::String(compute_pod_qos_class(&k8s_pod).to_string()));
+    new_status
+        .entry("startTime".to_string())
+        .or_insert_with(|| Value::String(ts.clone()));
     new_status
         .entry("hostIP".to_string())
         .or_insert_with(|| Value::String("127.0.0.1".to_string()));
@@ -2402,6 +2461,259 @@ pub(crate) fn list_pods_for_node_proxy(store: &Store, raw_node_name: &str) -> Va
         },
         "items": items,
     })
+}
+
+pub(crate) fn compute_pod_qos_class(pod: &Value) -> &'static str {
+    let mut all_containers: Vec<&Value> = Vec::new();
+    for field in ["containers", "initContainers"] {
+        if let Some(arr) = pod
+            .get("spec")
+            .and_then(|s| s.get(field))
+            .and_then(Value::as_array)
+        {
+            all_containers.extend(arr.iter());
+        }
+    }
+    if all_containers.is_empty() {
+        return "BestEffort";
+    }
+    let mut any_req_or_lim = false;
+    let mut is_guaranteed = true;
+    for c in all_containers {
+        let res = c.get("resources");
+        let reqs = res
+            .and_then(|r| r.get("requests"))
+            .and_then(Value::as_object);
+        let lims = res.and_then(|r| r.get("limits")).and_then(Value::as_object);
+        if reqs.is_some_and(|m| !m.is_empty()) || lims.is_some_and(|m| !m.is_empty()) {
+            any_req_or_lim = true;
+        }
+        let cpu_lim = lims.and_then(|m| m.get("cpu")).and_then(Value::as_str);
+        let mem_lim = lims.and_then(|m| m.get("memory")).and_then(Value::as_str);
+        let cpu_req = reqs.and_then(|m| m.get("cpu")).and_then(Value::as_str);
+        let mem_req = reqs.and_then(|m| m.get("memory")).and_then(Value::as_str);
+        let cpu_ok = cpu_lim.is_some()
+            && (cpu_req.is_none()
+                || cpu_req.and_then(parse_cpu_millicores)
+                    == cpu_lim.and_then(parse_cpu_millicores));
+        let mem_ok = mem_lim.is_some()
+            && (mem_req.is_none()
+                || mem_req.and_then(parse_memory_bytes) == mem_lim.and_then(parse_memory_bytes));
+        if !(cpu_ok && mem_ok) {
+            is_guaranteed = false;
+        }
+    }
+    if is_guaranteed && any_req_or_lim {
+        "Guaranteed"
+    } else if any_req_or_lim {
+        "Burstable"
+    } else {
+        "BestEffort"
+    }
+}
+
+fn collect_service_link_env(store: &Store, ns: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let prefix = format!("k8s/v1/services/{ns}/");
+    for entry in store.list_prefix(prefix.as_bytes()) {
+        let Ok(svc) = serde_json::from_slice::<Value>(&entry.value) else {
+            continue;
+        };
+        let Some(sname) = svc
+            .get("metadata")
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(cip) = svc
+            .get("spec")
+            .and_then(|s| s.get("clusterIP"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && *s != "None")
+        else {
+            continue;
+        };
+        let env_prefix = sname.to_ascii_uppercase().replace('-', "_");
+        out.insert(format!("{env_prefix}_SERVICE_HOST"), cip.to_string());
+        if let Some(ports) = svc
+            .get("spec")
+            .and_then(|s| s.get("ports"))
+            .and_then(Value::as_array)
+        {
+            for (idx, p) in ports.iter().enumerate() {
+                let Some(port_num) = p.get("port").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let proto = p
+                    .get("protocol")
+                    .and_then(Value::as_str)
+                    .unwrap_or("TCP")
+                    .to_ascii_uppercase();
+                let proto_lc = proto.to_ascii_lowercase();
+                if idx == 0 {
+                    out.insert(format!("{env_prefix}_SERVICE_PORT"), port_num.to_string());
+                    out.insert(
+                        format!("{env_prefix}_PORT"),
+                        format!("{proto_lc}://{cip}:{port_num}"),
+                    );
+                }
+                if let Some(pname) = p
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let pn = pname.to_ascii_uppercase().replace('-', "_");
+                    out.insert(
+                        format!("{env_prefix}_SERVICE_PORT_{pn}"),
+                        port_num.to_string(),
+                    );
+                }
+                out.insert(
+                    format!("{env_prefix}_PORT_{port_num}_{proto}"),
+                    format!("{proto_lc}://{cip}:{port_num}"),
+                );
+                out.insert(
+                    format!("{env_prefix}_PORT_{port_num}_{proto}_PROTO"),
+                    proto_lc.clone(),
+                );
+                out.insert(
+                    format!("{env_prefix}_PORT_{port_num}_{proto}_PORT"),
+                    port_num.to_string(),
+                );
+                out.insert(
+                    format!("{env_prefix}_PORT_{port_num}_{proto}_ADDR"),
+                    cip.to_string(),
+                );
+            }
+        }
+    }
+    out
+}
+
+fn resolve_probe_port(container: &Value, raw_port: Option<&Value>) -> u16 {
+    if let Some(n) = raw_port.and_then(Value::as_u64) {
+        return n as u16;
+    }
+    if let Some(s) = raw_port.and_then(Value::as_str) {
+        if let Ok(n) = s.parse::<u16>() {
+            return n;
+        }
+        if let Some(ports) = container.get("ports").and_then(Value::as_array) {
+            for p in ports {
+                if p.get("name").and_then(Value::as_str) == Some(s)
+                    && let Some(cp) = p.get("containerPort").and_then(Value::as_u64)
+                {
+                    return cp as u16;
+                }
+            }
+        }
+    }
+    80
+}
+
+fn convert_k8s_probe(container: &Value, probe: &Value) -> Option<Value> {
+    let action = if let Some(http) = probe.get("httpGet").and_then(Value::as_object) {
+        let host = http
+            .get("host")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("127.0.0.1");
+        let port = resolve_probe_port(container, http.get("port"));
+        let path = http
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("/");
+        let scheme = match http
+            .get("scheme")
+            .and_then(Value::as_str)
+            .unwrap_or("HTTP")
+            .to_ascii_uppercase()
+            .as_str()
+        {
+            "HTTPS" => "Https",
+            _ => "Http",
+        };
+        let mut headers = Map::new();
+        if let Some(arr) = http.get("httpHeaders").and_then(Value::as_array) {
+            for h in arr {
+                if let (Some(k), Some(v)) = (
+                    h.get("name").and_then(Value::as_str),
+                    h.get("value").and_then(Value::as_str),
+                ) {
+                    headers.insert(k.to_string(), Value::String(v.to_string()));
+                }
+            }
+        }
+        json!({
+            "HttpGet": {
+                "host": host,
+                "port": port,
+                "path": path,
+                "scheme": scheme,
+                "headers": Value::Object(headers),
+            }
+        })
+    } else if let Some(tcp) = probe.get("tcpSocket").and_then(Value::as_object) {
+        let host = tcp
+            .get("host")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("127.0.0.1");
+        let port = resolve_probe_port(container, tcp.get("port"));
+        json!({ "TcpSocket": { "host": host, "port": port } })
+    } else if let Some(grpc) = probe.get("grpc").and_then(Value::as_object) {
+        let port = grpc.get("port").and_then(Value::as_u64).unwrap_or(80) as u16;
+        json!({ "TcpSocket": { "host": "127.0.0.1", "port": port } })
+    } else {
+        let exec = probe.get("exec").and_then(Value::as_object)?;
+        let cmd: Vec<String> = exec
+            .get("command")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if cmd.is_empty() {
+            return None;
+        }
+        json!({ "Exec": { "command": cmd, "env": {}, "working_dir": null } })
+    };
+
+    Some(json!({
+        "action": action,
+        "initial_delay_seconds": probe.get("initialDelaySeconds").and_then(Value::as_u64).unwrap_or(0) as u32,
+        "period_seconds": probe.get("periodSeconds").and_then(Value::as_u64).unwrap_or(10).max(1) as u32,
+        "timeout_seconds": probe.get("timeoutSeconds").and_then(Value::as_u64).unwrap_or(1).max(1) as u32,
+        "success_threshold": probe.get("successThreshold").and_then(Value::as_u64).unwrap_or(1).max(1) as u32,
+        "failure_threshold": probe.get("failureThreshold").and_then(Value::as_u64).unwrap_or(3).max(1) as u32,
+    }))
+}
+
+fn serialize_k8s_container_probes(container: &Value) -> Option<String> {
+    let startup = container
+        .get("startupProbe")
+        .and_then(|p| convert_k8s_probe(container, p));
+    let liveness = container
+        .get("livenessProbe")
+        .and_then(|p| convert_k8s_probe(container, p));
+    let readiness = container
+        .get("readinessProbe")
+        .and_then(|p| convert_k8s_probe(container, p));
+    if startup.is_none() && liveness.is_none() && readiness.is_none() {
+        return None;
+    }
+    serde_json::to_string(&json!({
+        "startup": startup,
+        "liveness": liveness,
+        "readiness": readiness,
+    }))
+    .ok()
 }
 
 #[cfg(test)]
@@ -2996,6 +3308,42 @@ mod tests {
         assert_eq!(
             projected["status"]["ephemeralContainerStatuses"][0]["name"],
             "debugger"
+        );
+    }
+
+    #[test]
+    fn pod_qos_class_and_probes_and_zero_divisor_work() {
+        let pod = json!({
+            "spec": {
+                "containers": [{
+                    "name": "app",
+                    "image": "busybox",
+                    "resources": {
+                        "requests": { "cpu": "250m", "memory": "64Mi" },
+                        "limits": { "cpu": "250m", "memory": "64Mi" }
+                    },
+                    "readinessProbe": {
+                        "httpGet": { "path": "/readyz", "port": 8080 },
+                        "initialDelaySeconds": 5,
+                        "failureThreshold": 2
+                    }
+                }]
+            }
+        });
+        assert_eq!(compute_pod_qos_class(&pod), "Guaranteed");
+        let probes_json = serialize_k8s_container_probes(&pod["spec"]["containers"][0]).unwrap();
+        let parsed: Value = serde_json::from_str(&probes_json).unwrap();
+        assert_eq!(parsed["readiness"]["initial_delay_seconds"], 5);
+        assert_eq!(parsed["readiness"]["action"]["HttpGet"]["port"], 8080);
+
+        let rf = serde_json::from_value::<Map<String, Value>>(json!({
+            "resource": "requests.cpu",
+            "divisor": "0"
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_resource_field_ref(&pod, &pod["spec"]["containers"][0], &rf),
+            "1"
         );
     }
 }
