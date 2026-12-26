@@ -732,6 +732,16 @@ pub(crate) fn handle_pod_exec_or_attach(
     resp
 }
 
+fn normalize_k8s_exit_code(code: i32) -> i32 {
+    if code >= 0 {
+        code
+    } else if code == -124 {
+        124
+    } else {
+        code.unsigned_abs().clamp(1, 255) as i32
+    }
+}
+
 async fn run_exec_session<IO>(
     ws: &mut IO,
     command: Vec<String>,
@@ -832,7 +842,8 @@ async fn run_exec_session<IO>(
         }
     }
 
-    let status_json = if exit_code == 0 {
+    let normalized_exit = normalize_k8s_exit_code(exit_code);
+    let status_json = if normalized_exit == 0 {
         json!({
             "metadata": {},
             "status": "Success"
@@ -841,12 +852,12 @@ async fn run_exec_session<IO>(
         json!({
             "metadata": {},
             "status": "Failure",
-            "message": format!("command terminated with exit code {exit_code}"),
+            "message": format!("command terminated with exit code {normalized_exit}"),
             "reason": "NonZeroExitCode",
             "details": {
                 "causes": [{
                     "reason": "ExitCode",
-                    "message": exit_code.to_string()
+                    "message": normalized_exit.to_string()
                 }]
             }
         })
@@ -1665,5 +1676,14 @@ mod exec_tests {
                 "/tmp/results/e2e.log",
             ]
         );
+    }
+    #[test]
+    fn normalize_k8s_exit_code_maps_negative_codes_to_positive_posix_values() {
+        assert_eq!(normalize_k8s_exit_code(0), 0);
+        assert_eq!(normalize_k8s_exit_code(1), 1);
+        assert_eq!(normalize_k8s_exit_code(137), 137);
+        assert_eq!(normalize_k8s_exit_code(-124), 124);
+        assert_eq!(normalize_k8s_exit_code(-1), 1);
+        assert_eq!(normalize_k8s_exit_code(-999), 255);
     }
 }
