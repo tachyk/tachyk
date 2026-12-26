@@ -331,6 +331,8 @@ const INTERNAL_CONTROL_ENV_KEYS: &[&str] = &[
     "TACHYK_HOST_ALIASES_JSON",
     "TACHYK_TERM_MSG_PATH",
     "TACHYK_TERM_MSG_POLICY",
+    "TACHYK_DNS_CONFIG_JSON",
+    "TACHYK_HOST_NETWORK",
 ];
 
 fn is_internal_control_env(k: &str) -> bool {
@@ -1055,10 +1057,16 @@ pub fn build_oci_config_json(
     ];
 
     let oci_hostname = sanitize_oci_hostname(&pod.name);
-    if work_mount_src.is_dir() {
+    let is_host_network = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_HOST_NETWORK")
+        .is_some_and(|v| v == "true");
+    if work_mount_src.is_dir() && !is_host_network {
         let hosts_path = work_mount_src.join("hosts");
+        let pod_ip = pod.pod_ip.as_deref().unwrap_or("127.0.0.1");
         let mut hosts_content = format!(
-            "# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n127.0.0.1\t{oci_hostname}\n"
+            "# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{pod_ip}\t{oci_hostname}\n"
         );
         if let Some(raw_ha) = pod.runtime_spec.env.get("TACHYK_HOST_ALIASES_JSON")
             && let Ok(aliases) = serde_json::from_str::<Vec<PodHostAlias>>(raw_ha)
@@ -1084,6 +1092,93 @@ pub fn build_oci_config_json(
       "options": ["rbind", "rw"]
     }}"#,
                 json_escape(&hosts_path.to_string_lossy()),
+            ));
+        }
+    }
+    if work_mount_src.is_dir()
+        && !is_host_network
+        && let Some(raw_dns) = pod.runtime_spec.env.get("TACHYK_DNS_CONFIG_JSON")
+        && let Ok(dns_val) = serde_json::from_str::<serde_json::Value>(raw_dns)
+    {
+        let policy = dns_val
+            .get("dnsPolicy")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ClusterFirst");
+        let ns = dns_val
+            .get("namespace")
+            .and_then(|v| v.as_str())
+            .unwrap_or("default");
+        let cfg = dns_val.get("dnsConfig").and_then(|v| v.as_object());
+        let mut nameservers: Vec<String> = Vec::new();
+        let mut searches: Vec<String> = Vec::new();
+        let mut options: Vec<String> = Vec::new();
+        if policy != "None" {
+            searches.push(format!("{ns}.svc.cluster.local"));
+            searches.push("svc.cluster.local".to_string());
+            searches.push("cluster.local".to_string());
+            options.push("ndots:5".to_string());
+        }
+        if let Some(c) = cfg {
+            if let Some(arr) = c.get("nameservers").and_then(|v| v.as_array()) {
+                for n in arr.iter().filter_map(|v| v.as_str()) {
+                    if !nameservers.iter().any(|x| x == n) {
+                        nameservers.push(n.to_string());
+                    }
+                }
+            }
+            if let Some(arr) = c.get("searches").and_then(|v| v.as_array()) {
+                for s in arr.iter().filter_map(|v| v.as_str()) {
+                    if !searches.iter().any(|x| x == s) {
+                        searches.push(s.to_string());
+                    }
+                }
+            }
+            if let Some(arr) = c.get("options").and_then(|v| v.as_array()) {
+                for o in arr.iter().filter_map(|v| v.as_object()) {
+                    if let Some(oname) = o.get("name").and_then(|v| v.as_str()) {
+                        let entry = match o.get("value").and_then(|v| v.as_str()) {
+                            Some(val) if !val.is_empty() => format!("{oname}:{val}"),
+                            _ => oname.to_string(),
+                        };
+                        options.retain(|x| !x.starts_with(&format!("{oname}:")) && x != oname);
+                        options.push(entry);
+                    }
+                }
+            }
+        }
+        if nameservers.is_empty()
+            && policy != "None"
+            && let Ok(host_resolv) = fs::read_to_string("/etc/resolv.conf")
+        {
+            for line in host_resolv.lines() {
+                if let Some(ns_ip) = line.trim().strip_prefix("nameserver ") {
+                    let ip = ns_ip.trim();
+                    if !ip.is_empty() {
+                        nameservers.push(ip.to_string());
+                    }
+                }
+            }
+        }
+        let mut resolv_content = String::new();
+        if !searches.is_empty() {
+            resolv_content.push_str(&format!("search {}\n", searches.join(" ")));
+        }
+        for n in &nameservers {
+            resolv_content.push_str(&format!("nameserver {n}\n"));
+        }
+        if !options.is_empty() {
+            resolv_content.push_str(&format!("options {}\n", options.join(" ")));
+        }
+        let resolv_path = work_mount_src.join("resolv.conf");
+        if fs::write(&resolv_path, resolv_content.as_bytes()).is_ok() {
+            mounts.push(format!(
+                r#"    {{
+      "destination": "/etc/resolv.conf",
+      "type": "bind",
+      "source": {},
+      "options": ["rbind", "rw"]
+    }}"#,
+                json_escape(&resolv_path.to_string_lossy()),
             ));
         }
     }

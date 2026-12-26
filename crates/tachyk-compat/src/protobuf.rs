@@ -4035,6 +4035,50 @@ fn decode_pod_spec(buf: &[u8]) -> Result<Value, String> {
                     spec.insert("securityContext".to_string(), sc);
                 }
             }
+            (26, 2) => {
+                let mut dr = PbReader::new(sr.read_bytes()?);
+                let mut dns_cfg = Map::new();
+                let mut nameservers = Vec::new();
+                let mut searches = Vec::new();
+                let mut options = Vec::new();
+                while !dr.is_eof() {
+                    let (df, dwt) = dr.read_tag()?;
+                    match (df, dwt) {
+                        (1, 2) => nameservers.push(Value::String(dr.read_string()?)),
+                        (2, 2) => searches.push(Value::String(dr.read_string()?)),
+                        (3, 2) => {
+                            let mut or = PbReader::new(dr.read_bytes()?);
+                            let mut opt = Map::new();
+                            while !or.is_eof() {
+                                let (of, owt) = or.read_tag()?;
+                                match (of, owt) {
+                                    (1, 2) => insert_non_empty(&mut opt, "name", or.read_string()?),
+                                    (2, 2) => {
+                                        insert_non_empty(&mut opt, "value", or.read_string()?)
+                                    }
+                                    _ => or.skip_field(owt)?,
+                                }
+                            }
+                            if !opt.is_empty() {
+                                options.push(Value::Object(opt));
+                            }
+                        }
+                        _ => dr.skip_field(dwt)?,
+                    }
+                }
+                if !nameservers.is_empty() {
+                    dns_cfg.insert("nameservers".to_string(), Value::Array(nameservers));
+                }
+                if !searches.is_empty() {
+                    dns_cfg.insert("searches".to_string(), Value::Array(searches));
+                }
+                if !options.is_empty() {
+                    dns_cfg.insert("options".to_string(), Value::Array(options));
+                }
+                if !dns_cfg.is_empty() {
+                    spec.insert("dnsConfig".to_string(), Value::Object(dns_cfg));
+                }
+            }
             (23, 2) => {
                 let mut hr = PbReader::new(sr.read_bytes()?);
                 let mut hm = Map::new();

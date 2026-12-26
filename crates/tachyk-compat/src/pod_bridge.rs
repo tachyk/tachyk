@@ -1617,6 +1617,32 @@ fn project_k8s_pod_to_native(
     {
         env.insert("TACHYK_HOST_ALIASES_JSON".to_string(), haj);
     }
+    if pod
+        .get("spec")
+        .and_then(|s| s.get("hostNetwork"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        env.insert("TACHYK_HOST_NETWORK".to_string(), "true".to_string());
+    }
+    let dns_policy = pod
+        .get("spec")
+        .and_then(|s| s.get("dnsPolicy"))
+        .and_then(Value::as_str);
+    let dns_config = pod
+        .get("spec")
+        .and_then(|s| s.get("dnsConfig"))
+        .and_then(Value::as_object);
+    if dns_config.is_some() || dns_policy == Some("None") {
+        let payload = json!({
+            "dnsPolicy": dns_policy.unwrap_or("ClusterFirst"),
+            "dnsConfig": dns_config.cloned().map(Value::Object).unwrap_or(Value::Null),
+            "namespace": ns,
+        });
+        if let Ok(raw) = serde_json::to_string(&payload) {
+            env.insert("TACHYK_DNS_CONFIG_JSON".to_string(), raw);
+        }
+    }
     if !resolved_containers.is_empty()
         && let Ok(cj) = serde_json::to_string(&resolved_containers)
     {
