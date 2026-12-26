@@ -8308,7 +8308,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watch_selector_emits_synthetic_deleted_and_full_object_on_delete_and_discovers_new_groups() {
+    async fn watch_selector_emits_synthetic_deleted_and_full_object_on_delete_and_discovers_new_groups()
+     {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8327,7 +8328,10 @@ mod tests {
             addr,
             "GET",
             "/apis",
-            &[("Accept", "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList")],
+            &[(
+                "Accept",
+                "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList",
+            )],
             None,
         )
         .await;
@@ -8379,7 +8383,10 @@ mod tests {
         assert_eq!(st_p, 200);
 
         let watch_out = watch_task.await.unwrap();
-        assert!(watch_out.contains(r#""type":"ADDED""#), "watch output: {watch_out}");
+        assert!(
+            watch_out.contains(r#""type":"ADDED""#),
+            "watch output: {watch_out}"
+        );
         assert!(
             watch_out.contains(r#""type":"DELETED""#),
             "expected synthetic DELETED on selector mismatch: {watch_out}"
@@ -8415,7 +8422,8 @@ mod tests {
         .await;
         let crd_watch = String::from_utf8_lossy(&buf);
         assert!(
-            (crd_watch.contains(r#""type":"MODIFIED""#) || crd_watch.contains(r#""type":"ADDED""#)) && crd_watch.contains("Established"),
+            (crd_watch.contains(r#""type":"MODIFIED""#) || crd_watch.contains(r#""type":"ADDED""#))
+                && crd_watch.contains("Established"),
             "expected Established MODIFIED watch event after CRD POST: {crd_watch}"
         );
 
@@ -8439,10 +8447,17 @@ mod tests {
         });
 
         let job = r#"{"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"j1"},"spec":{"template":{"spec":{"restartPolicy":"Never","containers":[{"name":"c","image":"busybox"}]}}}}"#;
-        let (st, _) = http_req(addr, "POST", "/apis/batch/v1/namespaces/default/jobs", Some(job)).await;
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/apis/batch/v1/namespaces/default/jobs",
+            Some(job),
+        )
+        .await;
         assert_eq!(st, 201);
 
-        let status_patch = r#"{"metadata":{"annotations":{"patchedstatus":"true"}},"status":{"active":1}}"#;
+        let status_patch =
+            r#"{"metadata":{"annotations":{"patchedstatus":"true"}},"status":{"active":1}}"#;
         let (st, body) = http_req_with_headers(
             addr,
             "PATCH",
@@ -8457,12 +8472,22 @@ mod tests {
         assert_eq!(v["status"]["active"], 1);
 
         let pod = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"def-pod"},"spec":{"initContainers":[{"name":"init","image":"busybox:1.36"}],"containers":[{"name":"app","image":"busybox:latest"}]}}"#;
-        let (st_p, pod_body) = http_req(addr, "POST", "/api/v1/namespaces/default/pods", Some(pod)).await;
+        let (st_p, pod_body) =
+            http_req(addr, "POST", "/api/v1/namespaces/default/pods", Some(pod)).await;
         assert_eq!(st_p, 201);
         let pv: Value = serde_json::from_str(&pod_body).unwrap();
-        assert_eq!(pv["spec"]["initContainers"][0]["terminationMessagePolicy"], "File");
-        assert_eq!(pv["spec"]["initContainers"][0]["imagePullPolicy"], "IfNotPresent");
-        assert_eq!(pv["spec"]["containers"][0]["terminationMessagePolicy"], "File");
+        assert_eq!(
+            pv["spec"]["initContainers"][0]["terminationMessagePolicy"],
+            "File"
+        );
+        assert_eq!(
+            pv["spec"]["initContainers"][0]["imagePullPolicy"],
+            "IfNotPresent"
+        );
+        assert_eq!(
+            pv["spec"]["containers"][0]["terminationMessagePolicy"],
+            "File"
+        );
         assert_eq!(pv["spec"]["containers"][0]["imagePullPolicy"], "Always");
 
         let _ = tx.send(());

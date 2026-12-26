@@ -394,7 +394,8 @@ pub fn materialize_pod_volumes(volumes_root: &Path, volumes: &[PodVolumeSpec]) -
                 {
                     use std::os::unix::fs::PermissionsExt;
                     let effective_mode = f.mode.unwrap_or(0o644) & 0o777;
-                    let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(effective_mode));
+                    let _ =
+                        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(effective_mode));
                 }
                 fs::rename(&tmp_path, &target)?;
             } else {
@@ -402,7 +403,8 @@ pub fn materialize_pod_volumes(volumes_root: &Path, volumes: &[PodVolumeSpec]) -
                 {
                     use std::os::unix::fs::PermissionsExt;
                     let effective_mode = f.mode.unwrap_or(0o644) & 0o777;
-                    let _ = fs::set_permissions(&target, fs::Permissions::from_mode(effective_mode));
+                    let _ =
+                        fs::set_permissions(&target, fs::Permissions::from_mode(effective_mode));
                 }
             }
         }
@@ -1063,7 +1065,11 @@ pub fn build_oci_config_json(
             hosts_content.push_str("# Entries added by HostAliases.\n");
             for alias in aliases {
                 if !alias.ip.is_empty() && !alias.hostnames.is_empty() {
-                    hosts_content.push_str(&format!("{}\t{}\n", alias.ip, alias.hostnames.join("\t")));
+                    hosts_content.push_str(&format!(
+                        "{}\t{}\n",
+                        alias.ip,
+                        alias.hostnames.join("\t")
+                    ));
                 }
             }
         }
@@ -1145,7 +1151,8 @@ pub fn build_oci_config_json(
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::PermissionsExt;
-                            let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o777));
+                            let _ =
+                                fs::set_permissions(&candidate, fs::Permissions::from_mode(0o777));
                         }
                     }
                     candidate

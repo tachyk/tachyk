@@ -473,18 +473,25 @@ pub(crate) async fn handle_pod_log(
         let store_clone = Arc::clone(store);
         let tail_lines = log_query.tail_lines;
         tokio::spawn(async move {
-            let read_current = |st: &Store, lp: &str, ns: &str, nm: &str, cn: Option<&str>| -> Vec<u8> {
-                if let Ok(bytes) = std::fs::read(lp)
-                    && !bytes.is_empty()
-                {
-                    return bytes;
-                }
-                read_synced_pod_log(st, ns, nm, cn)
-                    .map(String::into_bytes)
-                    .unwrap_or_default()
-            };
+            let read_current =
+                |st: &Store, lp: &str, ns: &str, nm: &str, cn: Option<&str>| -> Vec<u8> {
+                    if let Ok(bytes) = std::fs::read(lp)
+                        && !bytes.is_empty()
+                    {
+                        return bytes;
+                    }
+                    read_synced_pod_log(st, ns, nm, cn)
+                        .map(String::into_bytes)
+                        .unwrap_or_default()
+                };
             let mut offset = 0usize;
-            let initial = read_current(&store_clone, &log_path, &ns_owned, &name_owned, cname_owned.as_deref());
+            let initial = read_current(
+                &store_clone,
+                &log_path,
+                &ns_owned,
+                &name_owned,
+                cname_owned.as_deref(),
+            );
             if !initial.is_empty() {
                 offset = initial.len();
                 let text = String::from_utf8_lossy(&initial);
@@ -495,7 +502,13 @@ pub(crate) async fn handle_pod_log(
             }
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                let bytes = read_current(&store_clone, &log_path, &ns_owned, &name_owned, cname_owned.as_deref());
+                let bytes = read_current(
+                    &store_clone,
+                    &log_path,
+                    &ns_owned,
+                    &name_owned,
+                    cname_owned.as_deref(),
+                );
                 if bytes.len() > offset {
                     let chunk = Bytes::copy_from_slice(&bytes[offset..]);
                     offset = bytes.len();
@@ -517,9 +530,17 @@ pub(crate) async fn handle_pod_log(
                     })
                     .is_some_and(|s| s.state == "terminated");
                 if terminated {
-                    let final_bytes = read_current(&store_clone, &log_path, &ns_owned, &name_owned, cname_owned.as_deref());
+                    let final_bytes = read_current(
+                        &store_clone,
+                        &log_path,
+                        &ns_owned,
+                        &name_owned,
+                        cname_owned.as_deref(),
+                    );
                     if final_bytes.len() > offset {
-                        let _ = tx.send(Bytes::copy_from_slice(&final_bytes[offset..])).await;
+                        let _ = tx
+                            .send(Bytes::copy_from_slice(&final_bytes[offset..]))
+                            .await;
                     }
                     break;
                 }
