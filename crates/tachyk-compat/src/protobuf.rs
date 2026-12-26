@@ -124,6 +124,16 @@ impl<'a> PbReader<'a> {
             .map_err(|e| format!("invalid UTF-8 in protobuf string: {e}"))
     }
 
+    fn read_f64(&mut self) -> Result<f64, String> {
+        if self.pos + 8 > self.buf.len() {
+            return Err("unexpected EOF reading protobuf fixed64".to_string());
+        }
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&self.buf[self.pos..self.pos + 8]);
+        self.pos += 8;
+        Ok(f64::from_le_bytes(bytes))
+    }
+
     fn skip_field(&mut self, wire_type: u8) -> Result<(), String> {
         match wire_type {
             0 => {
@@ -352,6 +362,7 @@ pub(crate) fn decode_k8s_protobuf(
         "Deployment" => decode_deployment(raw, &mut root)?,
         "ReplicaSet" => decode_replicaset(raw, &mut root)?,
         "Scale" => decode_scale(raw, &mut root)?,
+        "CustomResourceDefinition" => decode_custom_resource_definition(raw, &mut root)?,
         _ => decode_generic_metadata_only(raw, &mut root)?,
     }
 
@@ -1426,6 +1437,435 @@ fn decode_scale(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String>
     Ok(())
 }
 
+fn decode_json_raw_msg(buf: &[u8]) -> Result<Option<Value>, String> {
+    let mut r = PbReader::new(buf);
+    let mut raw_bytes: Option<&[u8]> = None;
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => raw_bytes = Some(r.read_bytes()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    match raw_bytes {
+        Some(b) if !b.is_empty() => {
+            let v: Value = serde_json::from_slice(b).map_err(|e| e.to_string())?;
+            Ok(Some(v))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn decode_json_schema_props(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut map = Map::new();
+    let mut required = Vec::new();
+    let mut enum_vals = Vec::new();
+    let mut properties = Map::new();
+    let mut pattern_properties = Map::new();
+    let mut definitions = Map::new();
+    let mut all_of = Vec::new();
+    let mut one_of = Vec::new();
+    let mut any_of = Vec::new();
+    let mut list_map_keys = Vec::new();
+
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut map, "id", r.read_string()?),
+            (2, 2) => insert_non_empty(&mut map, "$schema", r.read_string()?),
+            (3, 2) => insert_non_empty(&mut map, "$ref", r.read_string()?),
+            (4, 2) => insert_non_empty(&mut map, "description", r.read_string()?),
+            (5, 2) => insert_non_empty(&mut map, "type", r.read_string()?),
+            (6, 2) => insert_non_empty(&mut map, "format", r.read_string()?),
+            (7, 2) => insert_non_empty(&mut map, "title", r.read_string()?),
+            (8, 2) => {
+                if let Some(v) = decode_json_raw_msg(r.read_bytes()?)? {
+                    map.insert("default".to_string(), v);
+                }
+            }
+            (9, 1) => {
+                map.insert("maximum".to_string(), json!(r.read_f64()?));
+            }
+            (10, 0) => {
+                if r.read_varint()? != 0 {
+                    map.insert("exclusiveMaximum".to_string(), Value::Bool(true));
+                }
+            }
+            (11, 1) => {
+                map.insert("minimum".to_string(), json!(r.read_f64()?));
+            }
+            (12, 0) => {
+                if r.read_varint()? != 0 {
+                    map.insert("exclusiveMinimum".to_string(), Value::Bool(true));
+                }
+            }
+            (13, 0) => {
+                map.insert("maxLength".to_string(), json!(r.read_varint()? as i64));
+            }
+            (14, 0) => {
+                map.insert("minLength".to_string(), json!(r.read_varint()? as i64));
+            }
+            (15, 2) => insert_non_empty(&mut map, "pattern", r.read_string()?),
+            (16, 0) => {
+                map.insert("maxItems".to_string(), json!(r.read_varint()? as i64));
+            }
+            (17, 0) => {
+                map.insert("minItems".to_string(), json!(r.read_varint()? as i64));
+            }
+            (18, 0) => {
+                if r.read_varint()? != 0 {
+                    map.insert("uniqueItems".to_string(), Value::Bool(true));
+                }
+            }
+            (19, 1) => {
+                map.insert("multipleOf".to_string(), json!(r.read_f64()?));
+            }
+            (20, 2) => {
+                if let Some(v) = decode_json_raw_msg(r.read_bytes()?)? {
+                    enum_vals.push(v);
+                }
+            }
+            (21, 0) => {
+                map.insert("maxProperties".to_string(), json!(r.read_varint()? as i64));
+            }
+            (22, 0) => {
+                map.insert("minProperties".to_string(), json!(r.read_varint()? as i64));
+            }
+            (23, 2) => required.push(Value::String(r.read_string()?)),
+            (24, 2) => {
+                // JSONSchemaPropsOrArray: field 1 = schema, field 2 = repeated jSONSchemas
+                let mut ir = PbReader::new(r.read_bytes()?);
+                let mut single: Option<Value> = None;
+                let mut multi = Vec::new();
+                while !ir.is_eof() {
+                    let (if_, iwt) = ir.read_tag()?;
+                    match (if_, iwt) {
+                        (1, 2) => single = Some(decode_json_schema_props(ir.read_bytes()?)?),
+                        (2, 2) => multi.push(decode_json_schema_props(ir.read_bytes()?)?),
+                        _ => ir.skip_field(iwt)?,
+                    }
+                }
+                if let Some(s) = single {
+                    map.insert("items".to_string(), s);
+                } else if !multi.is_empty() {
+                    map.insert("items".to_string(), Value::Array(multi));
+                }
+            }
+            (25, 2) => all_of.push(decode_json_schema_props(r.read_bytes()?)?),
+            (26, 2) => one_of.push(decode_json_schema_props(r.read_bytes()?)?),
+            (27, 2) => any_of.push(decode_json_schema_props(r.read_bytes()?)?),
+            (28, 2) => {
+                map.insert(
+                    "not".to_string(),
+                    decode_json_schema_props(r.read_bytes()?)?,
+                );
+            }
+            (29, 2) => {
+                let mut mr = PbReader::new(r.read_bytes()?);
+                let mut k = String::new();
+                let mut v = Value::Object(Map::new());
+                while !mr.is_eof() {
+                    let (mf, mwt) = mr.read_tag()?;
+                    match (mf, mwt) {
+                        (1, 2) => k = mr.read_string()?,
+                        (2, 2) => v = decode_json_schema_props(mr.read_bytes()?)?,
+                        _ => mr.skip_field(mwt)?,
+                    }
+                }
+                if !k.is_empty() {
+                    properties.insert(k, v);
+                }
+            }
+            (30, 2) => {
+                // JSONSchemaPropsOrBool: field 1 = allows (bool), field 2 = schema
+                let mut ar = PbReader::new(r.read_bytes()?);
+                let mut allows: Option<bool> = None;
+                let mut schema: Option<Value> = None;
+                while !ar.is_eof() {
+                    let (af, awt) = ar.read_tag()?;
+                    match (af, awt) {
+                        (1, 0) => allows = Some(ar.read_varint()? != 0),
+                        (2, 2) => schema = Some(decode_json_schema_props(ar.read_bytes()?)?),
+                        _ => ar.skip_field(awt)?,
+                    }
+                }
+                if let Some(s) = schema {
+                    map.insert("additionalProperties".to_string(), s);
+                } else if let Some(b) = allows {
+                    map.insert("additionalProperties".to_string(), Value::Bool(b));
+                }
+            }
+            (31, 2) => {
+                let mut mr = PbReader::new(r.read_bytes()?);
+                let mut k = String::new();
+                let mut v = Value::Object(Map::new());
+                while !mr.is_eof() {
+                    let (mf, mwt) = mr.read_tag()?;
+                    match (mf, mwt) {
+                        (1, 2) => k = mr.read_string()?,
+                        (2, 2) => v = decode_json_schema_props(mr.read_bytes()?)?,
+                        _ => mr.skip_field(mwt)?,
+                    }
+                }
+                if !k.is_empty() {
+                    pattern_properties.insert(k, v);
+                }
+            }
+            (34, 2) => {
+                let mut mr = PbReader::new(r.read_bytes()?);
+                let mut k = String::new();
+                let mut v = Value::Object(Map::new());
+                while !mr.is_eof() {
+                    let (mf, mwt) = mr.read_tag()?;
+                    match (mf, mwt) {
+                        (1, 2) => k = mr.read_string()?,
+                        (2, 2) => v = decode_json_schema_props(mr.read_bytes()?)?,
+                        _ => mr.skip_field(mwt)?,
+                    }
+                }
+                if !k.is_empty() {
+                    definitions.insert(k, v);
+                }
+            }
+            (36, 2) => {
+                if let Some(v) = decode_json_raw_msg(r.read_bytes()?)? {
+                    map.insert("example".to_string(), v);
+                }
+            }
+            (37, 0) => {
+                if r.read_varint()? != 0 {
+                    map.insert("nullable".to_string(), Value::Bool(true));
+                }
+            }
+            (38, 0) => {
+                if r.read_varint()? != 0 {
+                    map.insert(
+                        "x-kubernetes-preserve-unknown-fields".to_string(),
+                        Value::Bool(true),
+                    );
+                }
+            }
+            (39, 0) => {
+                if r.read_varint()? != 0 {
+                    map.insert(
+                        "x-kubernetes-embedded-resource".to_string(),
+                        Value::Bool(true),
+                    );
+                }
+            }
+            (40, 0) => {
+                if r.read_varint()? != 0 {
+                    map.insert("x-kubernetes-int-or-string".to_string(), Value::Bool(true));
+                }
+            }
+            (41, 2) => list_map_keys.push(Value::String(r.read_string()?)),
+            (42, 2) => insert_non_empty(&mut map, "x-kubernetes-list-type", r.read_string()?),
+            (43, 2) => insert_non_empty(&mut map, "x-kubernetes-map-type", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    if !required.is_empty() {
+        map.insert("required".to_string(), Value::Array(required));
+    }
+    if !enum_vals.is_empty() {
+        map.insert("enum".to_string(), Value::Array(enum_vals));
+    }
+    if !properties.is_empty() {
+        map.insert("properties".to_string(), Value::Object(properties));
+    }
+    if !pattern_properties.is_empty() {
+        map.insert(
+            "patternProperties".to_string(),
+            Value::Object(pattern_properties),
+        );
+    }
+    if !definitions.is_empty() {
+        map.insert("definitions".to_string(), Value::Object(definitions));
+    }
+    if !all_of.is_empty() {
+        map.insert("allOf".to_string(), Value::Array(all_of));
+    }
+    if !one_of.is_empty() {
+        map.insert("oneOf".to_string(), Value::Array(one_of));
+    }
+    if !any_of.is_empty() {
+        map.insert("anyOf".to_string(), Value::Array(any_of));
+    }
+    if !list_map_keys.is_empty() {
+        map.insert(
+            "x-kubernetes-list-map-keys".to_string(),
+            Value::Array(list_map_keys),
+        );
+    }
+    Ok(Value::Object(map))
+}
+
+fn decode_crd_version(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut ver = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut ver, "name", r.read_string()?),
+            (2, 0) => {
+                ver.insert("served".to_string(), Value::Bool(r.read_varint()? != 0));
+            }
+            (3, 0) => {
+                ver.insert("storage".to_string(), Value::Bool(r.read_varint()? != 0));
+            }
+            (4, 2) => {
+                let mut vr = PbReader::new(r.read_bytes()?);
+                let mut schema = Map::new();
+                while !vr.is_eof() {
+                    let (vf, vwt) = vr.read_tag()?;
+                    match (vf, vwt) {
+                        (1, 2) => {
+                            schema.insert(
+                                "openAPIV3Schema".to_string(),
+                                decode_json_schema_props(vr.read_bytes()?)?,
+                            );
+                        }
+                        _ => vr.skip_field(vwt)?,
+                    }
+                }
+                if !schema.is_empty() {
+                    ver.insert("schema".to_string(), Value::Object(schema));
+                }
+            }
+            (5, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut sub = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => {
+                            let _ = sr.read_bytes()?;
+                            sub.insert("status".to_string(), json!({}));
+                        }
+                        (2, 2) => {
+                            let mut scr = PbReader::new(sr.read_bytes()?);
+                            let mut scale = Map::new();
+                            while !scr.is_eof() {
+                                let (scf, scwt) = scr.read_tag()?;
+                                match (scf, scwt) {
+                                    (1, 2) => insert_non_empty(
+                                        &mut scale,
+                                        "specReplicasPath",
+                                        scr.read_string()?,
+                                    ),
+                                    (2, 2) => insert_non_empty(
+                                        &mut scale,
+                                        "statusReplicasPath",
+                                        scr.read_string()?,
+                                    ),
+                                    (3, 2) => insert_non_empty(
+                                        &mut scale,
+                                        "labelSelectorPath",
+                                        scr.read_string()?,
+                                    ),
+                                    _ => scr.skip_field(scwt)?,
+                                }
+                            }
+                            sub.insert("scale".to_string(), Value::Object(scale));
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !sub.is_empty() {
+                    ver.insert("subresources".to_string(), Value::Object(sub));
+                }
+            }
+            (7, 0) => {
+                if r.read_varint()? != 0 {
+                    ver.insert("deprecated".to_string(), Value::Bool(true));
+                }
+            }
+            (8, 2) => insert_non_empty(&mut ver, "deprecationWarning", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(ver))
+}
+
+fn decode_custom_resource_definition(
+    raw: &[u8],
+    root: &mut Map<String, Value>,
+) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                let mut versions = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => insert_non_empty(&mut spec, "group", sr.read_string()?),
+                        (3, 2) => {
+                            let mut nr = PbReader::new(sr.read_bytes()?);
+                            let mut names = Map::new();
+                            let mut short_names = Vec::new();
+                            let mut categories = Vec::new();
+                            while !nr.is_eof() {
+                                let (nf, nwt) = nr.read_tag()?;
+                                match (nf, nwt) {
+                                    (1, 2) => {
+                                        insert_non_empty(&mut names, "plural", nr.read_string()?)
+                                    }
+                                    (2, 2) => {
+                                        insert_non_empty(&mut names, "singular", nr.read_string()?)
+                                    }
+                                    (3, 2) => short_names.push(Value::String(nr.read_string()?)),
+                                    (4, 2) => {
+                                        insert_non_empty(&mut names, "kind", nr.read_string()?)
+                                    }
+                                    (5, 2) => {
+                                        insert_non_empty(&mut names, "listKind", nr.read_string()?)
+                                    }
+                                    (6, 2) => categories.push(Value::String(nr.read_string()?)),
+                                    _ => nr.skip_field(nwt)?,
+                                }
+                            }
+                            if !short_names.is_empty() {
+                                names.insert("shortNames".to_string(), Value::Array(short_names));
+                            }
+                            if !categories.is_empty() {
+                                names.insert("categories".to_string(), Value::Array(categories));
+                            }
+                            if !names.is_empty() {
+                                spec.insert("names".to_string(), Value::Object(names));
+                            }
+                        }
+                        (4, 2) => insert_non_empty(&mut spec, "scope", sr.read_string()?),
+                        (7, 2) => versions.push(decode_crd_version(sr.read_bytes()?)?),
+                        (10, 0) => {
+                            spec.insert(
+                                "preserveUnknownFields".to_string(),
+                                Value::Bool(sr.read_varint()? != 0),
+                            );
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !versions.is_empty() {
+                    spec.insert("versions".to_string(), Value::Array(versions));
+                }
+                if !spec.is_empty() {
+                    root.insert("spec".to_string(), Value::Object(spec));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
 fn decode_pod_spec(buf: &[u8]) -> Result<Value, String> {
     let mut sr = PbReader::new(buf);
     let mut spec = Map::new();
@@ -2112,5 +2552,105 @@ mod tests {
         let status_val = decode_k8s_protobuf(&env, "v1", "Status").unwrap();
         assert_eq!(status_val["status"], "Success");
         assert_eq!(status_val["code"], 200);
+    }
+
+    #[test]
+    fn decodes_custom_resource_definition_with_openapi_schema() {
+        // Build nested JSONSchemaProps for spec.bars[].name
+        let mut name_schema = Vec::new();
+        write_bytes_field(&mut name_schema, 4, b"Name of Bar.");
+        write_bytes_field(&mut name_schema, 5, b"string");
+
+        let mut name_prop_entry = Vec::new();
+        write_bytes_field(&mut name_prop_entry, 1, b"name");
+        write_bytes_field(&mut name_prop_entry, 2, &name_schema);
+
+        let mut item_schema = Vec::new();
+        write_bytes_field(&mut item_schema, 5, b"object");
+        write_bytes_field(&mut item_schema, 23, b"name");
+        write_bytes_field(&mut item_schema, 29, &name_prop_entry);
+
+        let mut items_or_array = Vec::new();
+        write_bytes_field(&mut items_or_array, 1, &item_schema);
+
+        let mut bars_schema = Vec::new();
+        write_bytes_field(&mut bars_schema, 4, b"List of Bars");
+        write_bytes_field(&mut bars_schema, 5, b"array");
+        write_bytes_field(&mut bars_schema, 24, &items_or_array);
+
+        let mut bars_entry = Vec::new();
+        write_bytes_field(&mut bars_entry, 1, b"bars");
+        write_bytes_field(&mut bars_entry, 2, &bars_schema);
+
+        let mut spec_schema = Vec::new();
+        write_bytes_field(&mut spec_schema, 4, b"Specification of Foo");
+        write_bytes_field(&mut spec_schema, 5, b"object");
+        write_bytes_field(&mut spec_schema, 29, &bars_entry);
+
+        let mut spec_entry = Vec::new();
+        write_bytes_field(&mut spec_entry, 1, b"spec");
+        write_bytes_field(&mut spec_entry, 2, &spec_schema);
+
+        let mut root_schema = Vec::new();
+        write_bytes_field(&mut root_schema, 4, b"Foo CRD for Testing");
+        write_bytes_field(&mut root_schema, 5, b"object");
+        write_bytes_field(&mut root_schema, 29, &spec_entry);
+
+        let mut validation = Vec::new();
+        write_bytes_field(&mut validation, 1, &root_schema);
+
+        let mut v2 = Vec::new();
+        write_bytes_field(&mut v2, 1, b"v2");
+        write_varint_field(&mut v2, 2, 1);
+        write_varint_field(&mut v2, 3, 1);
+        write_bytes_field(&mut v2, 4, &validation);
+
+        let mut v3 = Vec::new();
+        write_bytes_field(&mut v3, 1, b"v3");
+        write_varint_field(&mut v3, 2, 1);
+        write_varint_field(&mut v3, 3, 0);
+        write_bytes_field(&mut v3, 4, &validation);
+
+        let mut names = Vec::new();
+        write_bytes_field(&mut names, 1, b"foos");
+        write_bytes_field(&mut names, 2, b"foo");
+        write_bytes_field(&mut names, 4, b"Foo");
+        write_bytes_field(&mut names, 5, b"FooList");
+
+        let mut spec = Vec::new();
+        write_bytes_field(&mut spec, 1, b"multi-ver.example.com");
+        write_bytes_field(&mut spec, 3, &names);
+        write_bytes_field(&mut spec, 4, b"Namespaced");
+        write_bytes_field(&mut spec, 7, &v2);
+        write_bytes_field(&mut spec, 7, &v3);
+
+        let mut crd_raw = Vec::new();
+        write_bytes_field(
+            &mut crd_raw,
+            1,
+            &pb_object_meta("foos.multi-ver.example.com", ""),
+        );
+        write_bytes_field(&mut crd_raw, 2, &spec);
+
+        let wire = wrap_unknown(
+            "apiextensions.k8s.io/v1",
+            "CustomResourceDefinition",
+            &crd_raw,
+        );
+        let decoded =
+            decode_k8s_protobuf(&wire, "apiextensions.k8s.io/v1", "CustomResourceDefinition")
+                .unwrap();
+        assert_eq!(decoded["metadata"]["name"], "foos.multi-ver.example.com");
+        assert_eq!(decoded["spec"]["group"], "multi-ver.example.com");
+        assert_eq!(decoded["spec"]["names"]["plural"], "foos");
+        assert_eq!(decoded["spec"]["scope"], "Namespaced");
+        assert_eq!(decoded["spec"]["versions"][0]["name"], "v2");
+        assert_eq!(decoded["spec"]["versions"][1]["name"], "v3");
+        let schema = &decoded["spec"]["versions"][0]["schema"]["openAPIV3Schema"];
+        assert_eq!(schema["description"], "Foo CRD for Testing");
+        assert_eq!(
+            schema["properties"]["spec"]["properties"]["bars"]["items"]["required"][0],
+            "name"
+        );
     }
 }

@@ -30,7 +30,9 @@ use crate::networking::{
     DEFAULT_SERVICE_CIDR, ServiceNetworkAllocator, bootstrap_net_registry, on_pod_changed,
     on_pod_deleted, on_service_deleted, reconcile_service,
 };
-use crate::openapi::{build_openapi_v2, build_openapi_v3_gv, build_openapi_v3_index};
+use crate::openapi::{
+    build_openapi_v2, build_openapi_v3_gv, build_openapi_v3_index, compute_openapi_etag,
+};
 use crate::patch::{
     ApplyError, PatchKind, apply_merge_patch, apply_server_side, apply_strategic_merge_patch,
     parse_patch_payload,
@@ -1375,16 +1377,55 @@ async fn dispatch_request(
             }
             "/openapi/v2" => {
                 let v = build_openapi_v2(&state.crds);
-                return json_value_response(StatusCode::OK, &v, version, keep_alive);
+                let bytes = serde_json::to_vec(&v).unwrap_or_default();
+                let etag = compute_openapi_etag(&bytes);
+                if req
+                    .headers()
+                    .get("if-none-match")
+                    .and_then(|h| h.to_str().ok())
+                    .is_some_and(|inm| inm.trim() == etag)
+                {
+                    let mut resp = Response::new(ShimBody::Full(None));
+                    *resp.status_mut() = StatusCode::NOT_MODIFIED;
+                    *resp.version_mut() = version;
+                    if let Ok(hv) = HeaderValue::from_str(&etag) {
+                        resp.headers_mut().insert("etag", hv);
+                    }
+                    return resp;
+                }
+                let mut resp =
+                    json_bytes_response(StatusCode::OK, Bytes::from(bytes), version, keep_alive);
+                if let Ok(hv) = HeaderValue::from_str(&etag) {
+                    resp.headers_mut().insert("etag", hv);
+                }
+                return resp;
             }
             "/openapi/v3" => {
                 let v = build_openapi_v3_index(&state.crds);
-                return json_value_response(StatusCode::OK, &v, version, keep_alive);
+                let bytes = serde_json::to_vec(&v).unwrap_or_default();
+                let etag = compute_openapi_etag(&bytes);
+                let mut resp =
+                    json_bytes_response(StatusCode::OK, Bytes::from(bytes), version, keep_alive);
+                if let Ok(hv) = HeaderValue::from_str(&etag) {
+                    resp.headers_mut().insert("etag", hv);
+                }
+                return resp;
             }
             _ => {
                 if let Some(gv_path) = path.strip_prefix("/openapi/v3/") {
                     if let Some(v) = build_openapi_v3_gv(&state.crds, gv_path) {
-                        return json_value_response(StatusCode::OK, &v, version, keep_alive);
+                        let bytes = serde_json::to_vec(&v).unwrap_or_default();
+                        let etag = compute_openapi_etag(&bytes);
+                        let mut resp = json_bytes_response(
+                            StatusCode::OK,
+                            Bytes::from(bytes),
+                            version,
+                            keep_alive,
+                        );
+                        if let Ok(hv) = HeaderValue::from_str(&etag) {
+                            resp.headers_mut().insert("etag", hv);
+                        }
+                        return resp;
                     }
                     let err = k8s_status_error(
                         404,

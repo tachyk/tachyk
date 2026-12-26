@@ -2,6 +2,17 @@ use crate::crd::{CrdEntry, CrdRegistry};
 use crate::resources::{BUILTIN_RESOURCES, BuiltinResource};
 use serde_json::{Map, Value, json};
 
+pub(crate) fn compute_openapi_etag(bytes: &[u8]) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in bytes {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x0100_0000_01b3) ^ u64::from(b);
+    }
+    format!("\"{h1:016x}{h2:016x}\"")
+}
+
 struct OpenApiResource {
     group: String,
     version: String,
@@ -183,7 +194,7 @@ fn from_crd(entry: &CrdEntry) -> OpenApiResource {
             extra_properties.insert(k.clone(), v.clone());
         }
     }
-    if extra_properties.is_empty() {
+    if extra_properties.is_empty() && entry.schema.is_none() {
         extra_properties.insert("spec".to_string(), json!({ "type": "object" }));
         if entry.has_status {
             extra_properties.insert("status".to_string(), json!({ "type": "object" }));
