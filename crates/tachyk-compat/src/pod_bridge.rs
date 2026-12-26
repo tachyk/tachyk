@@ -2147,13 +2147,25 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
                         term.insert("finishedAt".to_string(), Value::String(ts.clone()));
                         json!({ "terminated": Value::Object(term) })
                     }
-                    _ => json!({ "waiting": { "reason": "ContainerCreating" } }),
+                    _ => {
+                        let has_init = k8s_pod
+                            .get("spec")
+                            .and_then(|s| s.get("initContainers"))
+                            .and_then(Value::as_array)
+                            .is_some_and(|a| !a.is_empty());
+                        let wait_reason = if has_init {
+                            "PodInitializing"
+                        } else {
+                            "ContainerCreating"
+                        };
+                        json!({ "waiting": { "reason": wait_reason } })
+                    }
                 };
                 list.push(json!({
                     "name": cname,
                     "image": cimage,
                     "ready": is_ready,
-                    "started": is_ready,
+                    "started": native.phase == PodPhase::Running,
                     "restartCount": native.runtime_status.restarts,
                     "state": state,
                 }));
@@ -3721,5 +3733,51 @@ mod tests {
             }
         });
         assert!(resolve_pod_volumes(&store, &signer, "default", "p2", &bad_pod).is_err());
+    }
+    #[test]
+    fn waiting_pod_with_init_containers_reports_pod_initializing_and_running_sets_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "init-wait-pod", "namespace": "default" },
+            "spec": {
+                "initContainers": [{ "name": "init1", "image": "busybox" }],
+                "containers": [{
+                    "name": "run1",
+                    "image": "busybox",
+                    "readinessProbe": { "httpGet": { "path": "/", "port": 80 } }
+                }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/default/init-wait-pod".to_vec(),
+                serde_json::to_vec(&pod).unwrap(),
+            )
+            .unwrap();
+
+        let mut native = Pod {
+            name: "init-wait-pod".to_string(),
+            namespace: "default".to_string(),
+            node_name: Some("node-1".to_string()),
+            pod_ip: Some("10.244.0.9".to_string()),
+            phase: PodPhase::Starting,
+            ..Pod::default()
+        };
+
+        let waiting = project_native_pod_status_to_k8s(&store, &native).unwrap();
+        assert_eq!(
+            waiting["status"]["containerStatuses"][0]["state"]["waiting"]["reason"],
+            "PodInitializing"
+        );
+        assert_eq!(waiting["status"]["containerStatuses"][0]["started"], false);
+
+        native.phase = PodPhase::Running;
+        let running = project_native_pod_status_to_k8s(&store, &native).unwrap();
+        assert_eq!(running["status"]["containerStatuses"][0]["started"], true);
+        assert_eq!(running["status"]["containerStatuses"][0]["ready"], false);
     }
 }
