@@ -194,6 +194,16 @@ older kernels fall back to `pwrite` + `fdatasync`.
 - [Binary API Protocol](docs/api-protocol.md)
 - [tachyk OS Read-Only UKI Appliance](appliance/README.md)
 
+## Community
+
+Prebuilt binaries and `install.sh` are published on [GitHub Releases](https://github.com/tachyk/tachyk/releases);
+the install command is in the [Quickstart](#quickstart) above.
+
+- Report bugs and request enhancements on [GitHub Issues](https://github.com/tachyk/tachyk/issues).
+- To contribute code or docs, read [CONTRIBUTING.md](CONTRIBUTING.md) and open a pull request.
+- Report security vulnerabilities privately as described in [SECURITY.md](SECURITY.md). Do not open a public issue for them.
+- General questions: maintainers@tachyk.dev.
+
 ## License
 
 The core is licensed under the [Apache License, Version 2.0](LICENSE).
