@@ -586,10 +586,20 @@ impl WatchHub {
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let hub = Arc::clone(self);
         let mut watch = store.watch(K8S_PREFIX.as_bytes().to_vec());
-        let mut live_keys: std::collections::HashSet<String> = store
+        let mut live_objects: HashMap<String, Bytes> = store
             .list_prefix(K8S_PREFIX.as_bytes())
             .into_iter()
-            .map(|e| String::from_utf8_lossy(&e.key).into_owned())
+            .filter_map(|e| {
+                let raw = trim_ascii_bytes(&e.value);
+                if is_json_object(raw) {
+                    Some((
+                        String::from_utf8_lossy(&e.key).into_owned(),
+                        Bytes::copy_from_slice(raw),
+                    ))
+                } else {
+                    None
+                }
+            })
             .collect();
         tokio::spawn(async move {
             loop {
@@ -627,7 +637,11 @@ impl WatchHub {
                                     } else {
                                         std::borrow::Cow::Borrowed(trimmed)
                                     };
-                                let event_type: &[u8] = if live_keys.insert(key_str.clone()) {
+                                let raw_obj = Bytes::copy_from_slice(&synced_bytes);
+                                let is_new = live_objects
+                                    .insert(key_str.clone(), raw_obj.clone())
+                                    .is_none();
+                                let event_type: &[u8] = if is_new {
                                     br#"{"type":"ADDED","object":"#
                                 } else {
                                     br#"{"type":"MODIFIED","object":"#
@@ -637,7 +651,6 @@ impl WatchHub {
                                 buf.extend_from_slice(&synced_bytes);
                                 buf.extend_from_slice(b"}\n");
                                 let frame = Arc::new(Bytes::from(buf));
-                                let raw_obj = Bytes::copy_from_slice(&synced_bytes);
                                 hub.publish(Arc::new(BroadcastWatchEvent {
                                     key: key_str,
                                     revision: ev.revision,
@@ -647,24 +660,34 @@ impl WatchHub {
                                 }));
                             }
                             WatchEventKind::Delete => {
-                                live_keys.remove(&key_str);
+                                let prev_raw = live_objects.remove(&key_str);
                                 let Some((meta, ns, name)) = parse_storage_key(&key_str, &crds) else {
                                     continue;
                                 };
-                                let mut md = Map::new();
-                                md.insert("name".to_string(), Value::String(name.to_string()));
-                                if meta.namespaced && ns != "_cluster" {
-                                    md.insert("namespace".to_string(), Value::String(ns.to_string()));
-                                }
-                                md.insert(
-                                    "resourceVersion".to_string(),
-                                    Value::String(ev.revision.to_string()),
-                                );
-                                let del_obj = json!({
-                                    "apiVersion": meta.api_version,
-                                    "kind": meta.kind,
-                                    "metadata": md,
-                                });
+                                let del_obj = if let Some(prev) = prev_raw
+                                    && let Ok(mut parsed) = serde_json::from_slice::<Value>(&prev)
+                                {
+                                    set_resource_version(&mut parsed, ev.revision);
+                                    parsed
+                                } else {
+                                    let mut md = Map::new();
+                                    md.insert("name".to_string(), Value::String(name.to_string()));
+                                    if meta.namespaced && ns != "_cluster" {
+                                        md.insert(
+                                            "namespace".to_string(),
+                                            Value::String(ns.to_string()),
+                                        );
+                                    }
+                                    md.insert(
+                                        "resourceVersion".to_string(),
+                                        Value::String(ev.revision.to_string()),
+                                    );
+                                    json!({
+                                        "apiVersion": meta.api_version,
+                                        "kind": meta.kind,
+                                        "metadata": md,
+                                    })
+                                };
                                 let raw_del =
                                     Bytes::from(serde_json::to_vec(&del_obj).unwrap_or_default());
                                 let del = json!({
@@ -739,6 +762,24 @@ fn build_added_frame(raw_obj: &[u8], rev: u64) -> Bytes {
     }
     let mut buf = Vec::with_capacity(raw_obj.len() + 30);
     buf.extend_from_slice(br#"{"type":"ADDED","object":"#);
+    buf.extend_from_slice(raw_obj);
+    buf.extend_from_slice(b"}\n");
+    Bytes::from(buf)
+}
+
+fn build_deleted_frame(raw_obj: &[u8], rev: u64) -> Bytes {
+    if let Ok(mut obj) = serde_json::from_slice::<Value>(raw_obj) {
+        set_resource_version(&mut obj, rev);
+        let ev = json!({
+            "type": "DELETED",
+            "object": obj,
+        });
+        let mut buf = serde_json::to_vec(&ev).unwrap_or_default();
+        buf.push(b'\n');
+        return Bytes::from(buf);
+    }
+    let mut buf = Vec::with_capacity(raw_obj.len() + 32);
+    buf.extend_from_slice(br#"{"type":"DELETED","object":"#);
     buf.extend_from_slice(raw_obj);
     buf.extend_from_slice(b"}\n");
     Bytes::from(buf)
@@ -3120,7 +3161,19 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
                 }
             };
-            if let Err(msg) = validate_strict_fields(&query, &obj, &meta) {
+            if let Err(msg) = validate_strict_fields(
+                &query,
+                &obj,
+                &meta,
+                if content_type
+                    .as_deref()
+                    .is_some_and(|ct| ct.contains("protobuf"))
+                {
+                    None
+                } else {
+                    Some(&body_bytes)
+                },
+            ) {
                 let err = k8s_status_error(400, "BadRequest", &msg);
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
             }
@@ -3271,8 +3324,14 @@ async fn dispatch_request(
                 state.net_allocator.allocate_for_service(&mut obj);
             }
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-            if let Ok(rec) = store.put(key.into_bytes(), encoded) {
+            let is_crd = route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL;
+            if let Ok(rec) = store.put(key.clone().into_bytes(), encoded.clone()) {
                 set_resource_version(&mut obj, rec.revision);
+            }
+            if is_crd {
+                // Emit a subsequent MODIFIED watch event carrying Established=True so clients
+                // watching from the POST response resourceVersion observe CRD establishment.
+                let _ = store.put(key.into_bytes(), encoded);
             }
             if route.group == "v1" && route.plural == "namespaces" {
                 ensure_default_service_account(store, &name);
@@ -3301,7 +3360,19 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
                 }
             };
-            if let Err(msg) = validate_strict_fields(&query, &obj, &meta) {
+            if let Err(msg) = validate_strict_fields(
+                &query,
+                &obj,
+                &meta,
+                if content_type
+                    .as_deref()
+                    .is_some_and(|ct| ct.contains("protobuf"))
+                {
+                    None
+                } else {
+                    Some(&body_bytes)
+                },
+            ) {
                 let err = k8s_status_error(400, "BadRequest", &msg);
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
             }
@@ -3633,7 +3704,19 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
                 }
             };
-            if let Err(msg) = validate_strict_fields(&query, &obj, &meta) {
+            if let Err(msg) = validate_strict_fields(
+                &query,
+                &obj,
+                &meta,
+                if content_type
+                    .as_deref()
+                    .is_some_and(|ct| ct.contains("protobuf"))
+                {
+                    None
+                } else {
+                    Some(&body_bytes)
+                },
+            ) {
                 let err = k8s_status_error(400, "BadRequest", &msg);
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
             }
@@ -4258,6 +4341,7 @@ fn start_watch_stream(
             requested_rv.unwrap_or(0)
         };
         let has_filters = !selector.is_empty() || !field_selector.is_empty();
+        let mut matched_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         // 1. K8s 1.38 WatchListClient (sendInitialEvents=true), initial ADDED snapshot
         // (no resourceVersion or resourceVersion=0), or resourceVersion=N resume replay.
@@ -4280,6 +4364,9 @@ fn start_watch_stream(
                     {
                         continue;
                     }
+                }
+                if has_filters {
+                    matched_keys.insert(String::from_utf8_lossy(&entry.key).into_owned());
                 }
                 initial_items.push((
                     entry.mod_revision,
@@ -4325,6 +4412,9 @@ fn start_watch_stream(
                             continue;
                         }
                     }
+                    if has_filters {
+                        matched_keys.insert(String::from_utf8_lossy(&entry.key).into_owned());
+                    }
                     replay_items.push((
                         entry.mod_revision,
                         build_added_frame(raw, entry.mod_revision),
@@ -4353,12 +4443,70 @@ fn start_watch_stream(
                         return;
                     }
                 };
+                if has_filters {
+                    for entry in state.store.list_prefix(prefix.as_bytes()) {
+                        if entry.mod_revision > min_rev {
+                            continue;
+                        }
+                        let raw = trim_ascii_bytes(&entry.value);
+                        if let Ok(obj) = serde_json::from_slice::<Value>(raw)
+                            && (selector.is_empty() || matches_label_selector(&obj, &selector))
+                            && (field_selector.is_empty()
+                                || matches_field_selector(&obj, &field_selector))
+                        {
+                            matched_keys.insert(String::from_utf8_lossy(&entry.key).into_owned());
+                        }
+                    }
+                }
                 for ev in hist_events {
                     if ev.revision <= last_sent_rev {
                         continue;
                     }
-                    if has_filters && !watch_event_matches_filters(&ev, &selector, &field_selector)
-                    {
+                    if has_filters {
+                        let now_matches =
+                            watch_event_matches_filters(&ev, &selector, &field_selector);
+                        if ev.is_delete {
+                            let was_matched = matched_keys.remove(&ev.key);
+                            if !was_matched && !now_matches {
+                                last_sent_rev = ev.revision;
+                                continue;
+                            }
+                            if tx.send(Bytes::clone(&ev.frame)).await.is_err() {
+                                return;
+                            }
+                        } else {
+                            let was_matched = matched_keys.contains(&ev.key);
+                            match (was_matched, now_matches) {
+                                (true, true) => {
+                                    if tx.send(Bytes::clone(&ev.frame)).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                (false, true) => {
+                                    matched_keys.insert(ev.key.clone());
+                                    let frame = ev
+                                        .raw_object
+                                        .as_deref()
+                                        .map(|raw| build_added_frame(raw, ev.revision))
+                                        .unwrap_or_else(|| Bytes::clone(&ev.frame));
+                                    if tx.send(frame).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                (true, false) => {
+                                    matched_keys.remove(&ev.key);
+                                    let frame = ev
+                                        .raw_object
+                                        .as_deref()
+                                        .map(|raw| build_deleted_frame(raw, ev.revision))
+                                        .unwrap_or_else(|| Bytes::clone(&ev.frame));
+                                    if tx.send(frame).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                (false, false) => {}
+                            }
+                        }
                         last_sent_rev = ev.revision;
                         continue;
                     }
@@ -4441,9 +4589,61 @@ fn start_watch_stream(
                             if ev.revision <= last_sent_rev {
                                 continue;
                             }
-                            if has_filters
-                                && !watch_event_matches_filters(&ev, &selector, &field_selector)
-                            {
+                            if has_filters {
+                                let now_matches =
+                                    watch_event_matches_filters(&ev, &selector, &field_selector);
+                                if ev.is_delete {
+                                    let was_matched = matched_keys.remove(&ev.key);
+                                    if !was_matched && !now_matches {
+                                        if ev.revision > last_sent_rev {
+                                            last_sent_rev = ev.revision;
+                                        }
+                                        continue;
+                                    }
+                                    if tx.send(Bytes::clone(&ev.frame)).await.is_err() {
+                                        break;
+                                    }
+                                } else {
+                                    let was_matched = matched_keys.contains(&ev.key);
+                                    match (was_matched, now_matches) {
+                                        (true, true) => {
+                                            if tx.send(Bytes::clone(&ev.frame)).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        (false, true) => {
+                                            matched_keys.insert(ev.key.clone());
+                                            let frame = ev
+                                                .raw_object
+                                                .as_deref()
+                                                .map(|raw| build_added_frame(raw, ev.revision))
+                                                .unwrap_or_else(|| Bytes::clone(&ev.frame));
+                                            if tx.send(frame).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        (true, false) => {
+                                            matched_keys.remove(&ev.key);
+                                            let frame = ev
+                                                .raw_object
+                                                .as_deref()
+                                                .map(|raw| build_deleted_frame(raw, ev.revision))
+                                                .unwrap_or_else(|| Bytes::clone(&ev.frame));
+                                            if tx.send(frame).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        (false, false) => {
+                                            if ev.revision > last_sent_rev {
+                                                last_sent_rev = ev.revision;
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if ev.revision > last_sent_rev {
+                                    last_sent_rev = ev.revision;
+                                }
                                 continue;
                             }
                             // Zero-copy Bytes clone from the shared Arc<Bytes> frame.
@@ -4559,6 +4759,9 @@ fn normalize_secret_string_data(root: &mut Map<String, Value>) {
 }
 
 fn bump_generation(obj: &mut Value) {
+    if obj.get("kind").and_then(Value::as_str) == Some("Event") {
+        return;
+    }
     if let Some(m) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
         let next = m.get("generation").and_then(Value::as_i64).unwrap_or(1) + 1;
         m.insert("generation".to_string(), json!(next));
@@ -7976,6 +8179,122 @@ mod tests {
         assert!(
             body.contains("value-1"),
             "expected remote synced log content, got: {body}"
+        );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn watch_selector_emits_synthetic_deleted_and_full_object_on_delete_and_discovers_new_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // 1. Verify apiregistration.k8s.io/v1 and flowcontrol.apiserver.k8s.io/v1 in aggregated discovery
+        let (st, agg_body) = http_req_with_headers(
+            addr,
+            "GET",
+            "/apis",
+            &[("Accept", "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList")],
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(agg_body.contains("apiregistration.k8s.io"));
+        assert!(agg_body.contains("apiservices"));
+        assert!(agg_body.contains("flowcontrol.apiserver.k8s.io"));
+        assert!(agg_body.contains("flowschemas"));
+
+        // 2. Create a ConfigMap matching labelSelector watch-me=yes
+        let cm_body = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-sel","labels":{"watch-me":"yes"}},"data":{"k":"v"}}"#;
+        let (st, created_body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some(cm_body),
+        )
+        .await;
+        assert_eq!(st, 201);
+        let created: Value = serde_json::from_str(&created_body).unwrap();
+        let uid = created["metadata"]["uid"].as_str().unwrap().to_string();
+
+        // 3. Open watch with labelSelector=watch-me=yes&timeoutSeconds=2
+        let watch_task = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = "GET /api/v1/namespaces/default/configmaps?watch=true&labelSelector=watch-me%3Dyes&timeoutSeconds=2 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                stream.read_to_end(&mut buf),
+            )
+            .await;
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        // 4. Patch ConfigMap so it NO LONGER matches labelSelector=watch-me=yes -> must emit synthetic DELETED
+        let patch_body = r#"{"metadata":{"labels":{"watch-me":"no"}}}"#;
+        let (st_p, _) = http_req_with_headers(
+            addr,
+            "PATCH",
+            "/api/v1/namespaces/default/configmaps/cm-sel",
+            &[("Content-Type", "application/merge-patch+json")],
+            Some(patch_body),
+        )
+        .await;
+        assert_eq!(st_p, 200);
+
+        let watch_out = watch_task.await.unwrap();
+        assert!(watch_out.contains(r#""type":"ADDED""#), "watch output: {watch_out}");
+        assert!(
+            watch_out.contains(r#""type":"DELETED""#),
+            "expected synthetic DELETED on selector mismatch: {watch_out}"
+        );
+        assert!(
+            watch_out.contains(&uid),
+            "expected full object UID in watch events: {watch_out}"
+        );
+
+        // 5. Verify CRD POST emits Established MODIFIED event after returned resourceVersion
+        let crd_body = r#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"gadgets.example.com"},"spec":{"group":"example.com","names":{"plural":"gadgets","singular":"gadget","kind":"Gadget"},"scope":"Namespaced","versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object"}}}]}}"#;
+        let (st_c, crd_resp) = http_req(
+            addr,
+            "POST",
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            Some(crd_body),
+        )
+        .await;
+        assert_eq!(st_c, 201);
+        let crd_val: Value = serde_json::from_str(&crd_resp).unwrap();
+        let crd_rv = crd_val["metadata"]["resourceVersion"].as_str().unwrap();
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /apis/apiextensions.k8s.io/v1/customresourcedefinitions?watch=true&resourceVersion={crd_rv}&fieldSelector=metadata.name%3Dgadgets.example.com&timeoutSeconds=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            stream.read_to_end(&mut buf),
+        )
+        .await;
+        let crd_watch = String::from_utf8_lossy(&buf);
+        assert!(
+            (crd_watch.contains(r#""type":"MODIFIED""#) || crd_watch.contains(r#""type":"ADDED""#)) && crd_watch.contains("Established"),
+            "expected Established MODIFIED watch event after CRD POST: {crd_watch}"
         );
 
         let _ = tx.send(());

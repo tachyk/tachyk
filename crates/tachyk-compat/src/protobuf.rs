@@ -362,7 +362,14 @@ pub(crate) fn decode_k8s_protobuf(
         }
         "SelfSubjectRulesReview" => decode_self_subject_rules_review(raw, &mut root)?,
         "Lease" => decode_lease(raw, &mut root)?,
-        "Event" => decode_event(raw, &mut root)?,
+        "Event" => {
+            if eff_api_version == "events.k8s.io/v1" {
+                decode_events_v1_event(raw, &mut root)?;
+            } else {
+                decode_event(raw, &mut root)?;
+            }
+        }
+        "LimitRange" => decode_limit_range(raw, &mut root)?,
         "ResourceQuota" => decode_resource_quota(raw, &mut root)?,
         "Deployment" => decode_deployment(raw, &mut root)?,
         "ReplicaSet" => decode_replicaset(raw, &mut root)?,
@@ -475,6 +482,42 @@ fn decode_time_rfc3339(buf: &[u8]) -> Result<Option<String>, String> {
     let year = if m <= 2 { y + 1 } else { y };
     Ok(Some(format!(
         "{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z"
+    )))
+}
+
+fn decode_micro_time_rfc3339(buf: &[u8]) -> Result<Option<String>, String> {
+    let mut r = PbReader::new(buf);
+    let mut secs: i64 = 0;
+    let mut nanos: i32 = 0;
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 0) => secs = r.read_varint()? as i64,
+            (2, 0) => nanos = r.read_varint()? as i32,
+            _ => r.skip_field(wt)?,
+        }
+    }
+    if secs <= 0 && nanos <= 0 {
+        return Ok(None);
+    }
+    let days = secs / 86_400;
+    let rem = (secs % 86_400) as u64;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let micros = (nanos.max(0) as u32) / 1000;
+    Ok(Some(format!(
+        "{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{micros:06}Z"
     )))
 }
 
@@ -4345,6 +4388,43 @@ fn decode_lease(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String>
     Ok(())
 }
 
+fn decode_event_source(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut m, "component", r.read_string()?),
+            (2, 2) => insert_non_empty(&mut m, "host", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_event_series(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 0) => {
+                let count = r.read_varint()? as i32;
+                if count != 0 {
+                    m.insert("count".to_string(), json!(count));
+                }
+            }
+            (2, 2) => {
+                if let Some(ts) = decode_micro_time_rfc3339(r.read_bytes()?)? {
+                    m.insert("lastObservedTime".to_string(), Value::String(ts));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
 fn decode_event(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
     let mut r = PbReader::new(raw);
     while !r.is_eof() {
@@ -4361,6 +4441,22 @@ fn decode_event(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String>
             }
             (3, 2) => insert_non_empty(root, "reason", r.read_string()?),
             (4, 2) => insert_non_empty(root, "message", r.read_string()?),
+            (5, 2) => {
+                let src = decode_event_source(r.read_bytes()?)?;
+                if src.as_object().is_some_and(|m| !m.is_empty()) {
+                    root.insert("source".to_string(), src);
+                }
+            }
+            (6, 2) => {
+                if let Some(ts) = decode_time_rfc3339(r.read_bytes()?)? {
+                    root.insert("firstTimestamp".to_string(), Value::String(ts));
+                }
+            }
+            (7, 2) => {
+                if let Some(ts) = decode_time_rfc3339(r.read_bytes()?)? {
+                    root.insert("lastTimestamp".to_string(), Value::String(ts));
+                }
+            }
             (8, 0) => {
                 let count = r.read_varint()? as i32;
                 if count != 0 {
@@ -4368,6 +4464,166 @@ fn decode_event(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String>
                 }
             }
             (9, 2) => insert_non_empty(root, "type", r.read_string()?),
+            (10, 2) => {
+                if let Some(ts) = decode_micro_time_rfc3339(r.read_bytes()?)? {
+                    root.insert("eventTime".to_string(), Value::String(ts));
+                }
+            }
+            (11, 2) => {
+                let series = decode_event_series(r.read_bytes()?)?;
+                if series.as_object().is_some_and(|m| !m.is_empty()) {
+                    root.insert("series".to_string(), series);
+                }
+            }
+            (12, 2) => insert_non_empty(root, "action", r.read_string()?),
+            (13, 2) => {
+                root.insert("related".to_string(), decode_object_ref(r.read_bytes()?)?);
+            }
+            (14, 2) => insert_non_empty(root, "reportingComponent", r.read_string()?),
+            (15, 2) => insert_non_empty(root, "reportingInstance", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_events_v1_event(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                if let Some(ts) = decode_micro_time_rfc3339(r.read_bytes()?)? {
+                    root.insert("eventTime".to_string(), Value::String(ts));
+                }
+            }
+            (3, 2) => {
+                let series = decode_event_series(r.read_bytes()?)?;
+                if series.as_object().is_some_and(|m| !m.is_empty()) {
+                    root.insert("series".to_string(), series);
+                }
+            }
+            (4, 2) => insert_non_empty(root, "reportingController", r.read_string()?),
+            (5, 2) => insert_non_empty(root, "reportingInstance", r.read_string()?),
+            (6, 2) => insert_non_empty(root, "action", r.read_string()?),
+            (7, 2) => insert_non_empty(root, "reason", r.read_string()?),
+            (8, 2) => {
+                root.insert("regarding".to_string(), decode_object_ref(r.read_bytes()?)?);
+            }
+            (9, 2) => {
+                root.insert("related".to_string(), decode_object_ref(r.read_bytes()?)?);
+            }
+            (10, 2) => insert_non_empty(root, "note", r.read_string()?),
+            (11, 2) => insert_non_empty(root, "type", r.read_string()?),
+            (12, 2) => {
+                let src = decode_event_source(r.read_bytes()?)?;
+                if src.as_object().is_some_and(|m| !m.is_empty()) {
+                    root.insert("deprecatedSource".to_string(), src);
+                }
+            }
+            (13, 2) => {
+                if let Some(ts) = decode_time_rfc3339(r.read_bytes()?)? {
+                    root.insert("deprecatedFirstTimestamp".to_string(), Value::String(ts));
+                }
+            }
+            (14, 2) => {
+                if let Some(ts) = decode_time_rfc3339(r.read_bytes()?)? {
+                    root.insert("deprecatedLastTimestamp".to_string(), Value::String(ts));
+                }
+            }
+            (15, 0) => {
+                let count = r.read_varint()? as i32;
+                if count != 0 {
+                    root.insert("deprecatedCount".to_string(), json!(count));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_limit_range_item(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    let mut max_map = Map::new();
+    let mut min_map = Map::new();
+    let mut default_map = Map::new();
+    let mut default_req_map = Map::new();
+    let mut max_ratio_map = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut m, "type", r.read_string()?),
+            (2, 2) => {
+                let (k, q) = read_map_string_quantity(r.read_bytes()?)?;
+                max_map.insert(k, Value::String(q));
+            }
+            (3, 2) => {
+                let (k, q) = read_map_string_quantity(r.read_bytes()?)?;
+                min_map.insert(k, Value::String(q));
+            }
+            (4, 2) => {
+                let (k, q) = read_map_string_quantity(r.read_bytes()?)?;
+                default_map.insert(k, Value::String(q));
+            }
+            (5, 2) => {
+                let (k, q) = read_map_string_quantity(r.read_bytes()?)?;
+                default_req_map.insert(k, Value::String(q));
+            }
+            (6, 2) => {
+                let (k, q) = read_map_string_quantity(r.read_bytes()?)?;
+                max_ratio_map.insert(k, Value::String(q));
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    if !max_map.is_empty() {
+        m.insert("max".to_string(), Value::Object(max_map));
+    }
+    if !min_map.is_empty() {
+        m.insert("min".to_string(), Value::Object(min_map));
+    }
+    if !default_map.is_empty() {
+        m.insert("default".to_string(), Value::Object(default_map));
+    }
+    if !default_req_map.is_empty() {
+        m.insert("defaultRequest".to_string(), Value::Object(default_req_map));
+    }
+    if !max_ratio_map.is_empty() {
+        m.insert(
+            "maxLimitRequestRatio".to_string(),
+            Value::Object(max_ratio_map),
+        );
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_limit_range(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut limits = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => limits.push(decode_limit_range_item(sr.read_bytes()?)?),
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                let mut spec = Map::new();
+                spec.insert("limits".to_string(), Value::Array(limits));
+                root.insert("spec".to_string(), Value::Object(spec));
+            }
             _ => r.skip_field(wt)?,
         }
     }
@@ -5976,5 +6232,85 @@ mod tests {
             pod["spec"]["ephemeralContainers"][0]["targetContainerName"],
             "app"
         );
+    }
+
+    #[test]
+    fn decodes_limit_range_and_events_v1_and_core_event_series_protobuf() {
+        // LimitRange with spec.limits[0] { type: "Container", default: { cpu: "500m" }, defaultRequest: { memory: "128Mi" } }
+        let mut qty_cpu = Vec::new();
+        write_bytes_field(&mut qty_cpu, 1, b"500m");
+        let mut map_cpu = Vec::new();
+        write_bytes_field(&mut map_cpu, 1, b"cpu");
+        write_bytes_field(&mut map_cpu, 2, &qty_cpu);
+
+        let mut qty_mem = Vec::new();
+        write_bytes_field(&mut qty_mem, 1, b"128Mi");
+        let mut map_mem = Vec::new();
+        write_bytes_field(&mut map_mem, 1, b"memory");
+        write_bytes_field(&mut map_mem, 2, &qty_mem);
+
+        let mut item = Vec::new();
+        write_bytes_field(&mut item, 1, b"Container");
+        write_bytes_field(&mut item, 4, &map_cpu);
+        write_bytes_field(&mut item, 5, &map_mem);
+
+        let mut lr_spec = Vec::new();
+        write_bytes_field(&mut lr_spec, 1, &item);
+
+        let mut meta = Vec::new();
+        write_bytes_field(&mut meta, 1, b"my-limits");
+
+        let mut lr_raw = Vec::new();
+        write_bytes_field(&mut lr_raw, 1, &meta);
+        write_bytes_field(&mut lr_raw, 2, &lr_spec);
+
+        let lr = decode_k8s_protobuf(&wrap_unknown("v1", "LimitRange", &lr_raw), "v1", "LimitRange")
+            .unwrap();
+        assert_eq!(lr["metadata"]["name"], "my-limits");
+        assert_eq!(lr["spec"]["limits"][0]["type"], "Container");
+        assert_eq!(lr["spec"]["limits"][0]["default"]["cpu"], "500m");
+        assert_eq!(lr["spec"]["limits"][0]["defaultRequest"]["memory"], "128Mi");
+
+        // v1.Event with series { count: 100, lastObservedTime: 1505828956s }
+        let mut mt = Vec::new();
+        write_varint(&mut mt, (1 << 3) | 0);
+        write_varint(&mut mt, 1505828956);
+        let mut series = Vec::new();
+        write_varint(&mut series, (1 << 3) | 0);
+        write_varint(&mut series, 100);
+        write_bytes_field(&mut series, 2, &mt);
+
+        let mut ev_raw = Vec::new();
+        write_bytes_field(&mut ev_raw, 1, &meta);
+        write_bytes_field(&mut ev_raw, 3, b"Test");
+        write_bytes_field(&mut ev_raw, 9, b"Normal");
+        write_bytes_field(&mut ev_raw, 11, &series);
+
+        let ev = decode_k8s_protobuf(&wrap_unknown("v1", "Event", &ev_raw), "v1", "Event").unwrap();
+        assert_eq!(ev["series"]["count"], 100);
+        assert!(ev["series"]["lastObservedTime"].as_str().unwrap().starts_with("2017-09-19T13:49:16"));
+
+        // events.k8s.io/v1.Event with regarding + note + reportingController
+        let mut obj_ref = Vec::new();
+        write_bytes_field(&mut obj_ref, 1, b"Pod");
+        write_bytes_field(&mut obj_ref, 2, b"default");
+        write_bytes_field(&mut obj_ref, 3, b"pod-1");
+        let mut ev1_raw = Vec::new();
+        write_bytes_field(&mut ev1_raw, 1, &meta);
+        write_bytes_field(&mut ev1_raw, 4, b"my-controller");
+        write_bytes_field(&mut ev1_raw, 7, b"Started");
+        write_bytes_field(&mut ev1_raw, 8, &obj_ref);
+        write_bytes_field(&mut ev1_raw, 10, b"Container started");
+        write_bytes_field(&mut ev1_raw, 11, b"Normal");
+
+        let ev1 = decode_k8s_protobuf(
+            &wrap_unknown("events.k8s.io/v1", "Event", &ev1_raw),
+            "events.k8s.io/v1",
+            "Event",
+        )
+        .unwrap();
+        assert_eq!(ev1["reportingController"], "my-controller");
+        assert_eq!(ev1["regarding"]["name"], "pod-1");
+        assert_eq!(ev1["note"], "Container started");
     }
 }
