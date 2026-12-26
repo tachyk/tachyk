@@ -9,8 +9,9 @@ pub mod registry;
 pub mod sockmap;
 
 pub use dns::{
-    DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_CNAME, DNS_TYPE_SRV, DnsServer, build_dns_query,
-    handle_dns_packet,
+    DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_ANY, DNS_TYPE_CNAME, DNS_TYPE_PTR,
+    DNS_TYPE_SRV, DNS_TYPE_TXT, DnsOutcome, DnsServer, build_dns_query, discover_upstream_dns,
+    handle_dns_packet, handle_dns_packet_ex,
 };
 pub use gateway::{
     Gateway, GatewayClass, GatewayListener, GatewayRouter, HttpBackendRef, HttpHeaderMatch,
@@ -28,7 +29,10 @@ pub use policy::{
 };
 pub use probe::NetCapabilities;
 pub use proxy::L4ProxyServer;
-pub use registry::{EndpointRegistry, RegistrySnapshot, ServiceEndpoints, run_registry_sync};
+pub use registry::{
+    EndpointRegistry, K8S_ENDPOINTSLICES_PREFIX, K8S_PODS_PREFIX, K8S_SERVICES_PREFIX,
+    PodDnsRecord, RegistrySnapshot, ServiceEndpoints, ServicePortEntry, run_registry_sync,
+};
 pub use sockmap::{
     BpfInsn, SockKey, SockPolicy, SockmapDataplane, SockmapDescriptor, SockmapMetricsSnapshot,
     SockmapMode, build_sk_msg_redirect_program, build_sockmap_descriptor,
