@@ -486,18 +486,71 @@ pub(crate) fn reconcile_on_pod_event(
     if !namespace_is_active(store, ns) {
         return;
     }
-    let Some((av, kind, owner_name)) = extract_controller_owner(pod) else {
+    if let Some((av, kind, owner_name)) = extract_controller_owner(pod) {
+        let plural = match (av.as_str(), kind.as_str()) {
+            ("apps/v1", "ReplicaSet") => "replicasets",
+            ("v1", "ReplicationController") => "replicationcontrollers",
+            ("apps/v1", "StatefulSet") => "statefulsets",
+            ("apps/v1", "DaemonSet") => "daemonsets",
+            ("batch/v1", "Job") => "jobs",
+            _ => return,
+        };
+        reconcile_workload(store, registry, &av, plural, ns, &owner_name, ts);
         return;
-    };
-    let plural = match (av.as_str(), kind.as_str()) {
-        ("apps/v1", "ReplicaSet") => "replicasets",
-        ("v1", "ReplicationController") => "replicationcontrollers",
-        ("apps/v1", "StatefulSet") => "statefulsets",
-        ("apps/v1", "DaemonSet") => "daemonsets",
-        ("batch/v1", "Job") => "jobs",
-        _ => return,
-    };
-    reconcile_workload(store, registry, &av, plural, ns, &owner_name, ts);
+    }
+    // Orphan pod: check if any ReplicaSet, ReplicationController, or Job in the namespace matches.
+    if has_deletion_timestamp(pod) || pod_is_terminated(pod) {
+        return;
+    }
+    for (av, plural, is_rc) in [
+        ("apps/v1", "replicasets", false),
+        ("v1", "replicationcontrollers", true),
+        ("batch/v1", "jobs", false),
+    ] {
+        let prefix = store_prefix(av, plural, Some(ns));
+        for (_k, owner) in list_json(store, &prefix) {
+            if has_deletion_timestamp(&owner) {
+                continue;
+            }
+            if owner.get("spec").and_then(|s| s.get("selector")).is_some()
+                && pod_matches_workload_selector(pod, &owner, is_rc)
+                && let Some(oname) = owner
+                    .get("metadata")
+                    .and_then(|m| m.get("name"))
+                    .and_then(Value::as_str)
+            {
+                reconcile_workload(store, registry, av, plural, ns, oname, ts);
+                return;
+            }
+        }
+    }
+}
+
+/// Reconciles all ReplicationControllers and ReplicaSets in `ns` (e.g. after ResourceQuota changes).
+pub(crate) fn reconcile_rc_and_rs_in_namespace(
+    store: &Store,
+    registry: &EndpointRegistry,
+    ns: &str,
+    ts: &str,
+) {
+    if !namespace_is_active(store, ns) {
+        return;
+    }
+    for (av, plural) in [("v1", "replicationcontrollers"), ("apps/v1", "replicasets")] {
+        let prefix = store_prefix(av, plural, Some(ns));
+        for (_k, owner) in list_json(store, &prefix) {
+            if has_deletion_timestamp(&owner) {
+                continue;
+            }
+            if let Some(oname) = owner
+                .get("metadata")
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str)
+            {
+                reconcile_workload(store, registry, av, plural, ns, oname, ts);
+            }
+        }
+    }
 }
 
 /// Reconciles the owning controller when a Pod is deleted (self-healing if owner still exists).
@@ -819,12 +872,12 @@ fn reconcile_replicaset_or_rc(
     let mut existing_names: BTreeSet<String> =
         owned_pods.iter().map(|(n, _, _)| n.clone()).collect();
 
+    let mut create_failure: Option<String> = None;
     if owned_pods.len() < desired {
         let to_create = desired - owned_pods.len();
         let mut idx = 0usize;
         let mut created = 0usize;
         let extra = BTreeMap::new();
-        let mut create_failure: Option<String> = None;
         while created < to_create {
             let cand = format!("{name}-{}", short_suffix(&owner_uid, idx));
             idx += 1;
@@ -858,7 +911,7 @@ fn reconcile_replicaset_or_rc(
             owned_pods.push((cand, pod_key, pod));
             created += 1;
         }
-        if let Some(fail_msg) = create_failure
+        if let Some(ref fail_msg) = create_failure
             && let Some(root) = owner.as_object_mut()
         {
             let st = root
@@ -898,7 +951,17 @@ fn reconcile_replicaset_or_rc(
         .get("status")
         .and_then(|s| s.get("conditions"))
         .and_then(Value::as_array)
-        .cloned();
+        .map(|conds| {
+            if create_failure.is_none() {
+                conds
+                    .iter()
+                    .filter(|c| c.get("type").and_then(Value::as_str) != Some("ReplicaFailure"))
+                    .cloned()
+                    .collect::<Vec<Value>>()
+            } else {
+                conds.clone()
+            }
+        });
     if let Some(root) = owner.as_object_mut() {
         let mut st = json!({
             "replicas": total,
@@ -1006,7 +1069,8 @@ fn reconcile_deployment(
         .iter()
         .map(|(_, rs)| rs_revision(rs))
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(rs_revision(&dep));
     let is_paused = dep
         .get("spec")
         .and_then(|s| s.get("paused"))
@@ -2125,10 +2189,43 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
         .unwrap_or_else(|| ts.to_string());
 
     let pod_prefix = store_prefix("v1", "pods", Some(ns));
-    let owned_pods: Vec<(String, Value)> = list_json(store, &pod_prefix)
-        .into_iter()
-        .filter(|(_, p)| is_owned_by(p, &job_uid) && !has_deletion_timestamp(p))
-        .collect();
+    let mut owned_pods: Vec<(String, Value)> = Vec::new();
+    for (pk, mut p) in list_json(store, &pod_prefix) {
+        if has_deletion_timestamp(&p) {
+            continue;
+        }
+        if is_owned_by(&p, &job_uid) {
+            if job.get("spec").and_then(|s| s.get("selector")).is_some()
+                && !pod_matches_workload_selector(&p, &job, false)
+            {
+                if let Some(refs) = p
+                    .get_mut("metadata")
+                    .and_then(|m| m.get_mut("ownerReferences"))
+                    .and_then(Value::as_array_mut)
+                {
+                    refs.retain(|r| r.get("uid").and_then(Value::as_str) != Some(job_uid.as_str()));
+                }
+                put_json(store, &pk, &mut p);
+                continue;
+            }
+            owned_pods.push((pk, p));
+        } else if !has_controller_owner(&p)
+            && !pod_is_terminated(&p)
+            && job.get("spec").and_then(|s| s.get("selector")).is_some()
+            && pod_matches_workload_selector(&p, &job, false)
+        {
+            if let Some(md) = p.get_mut("metadata").and_then(Value::as_object_mut) {
+                let refs = md
+                    .entry("ownerReferences".to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = refs.as_array_mut() {
+                    arr.push(owner_ref.clone());
+                }
+            }
+            put_json(store, &pk, &mut p);
+            owned_pods.push((pk, p));
+        }
+    }
 
     let mut active_pods: Vec<(String, String)> = Vec::new();
     let mut succeeded = 0i64;
@@ -2552,7 +2649,14 @@ fn reconcile_cronjob(store: &Store, registry: &EndpointRegistry, ns: &str, name:
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    if !suspend && is_valid_cron_schedule(schedule) {
+    let now_min = parse_rfc3339_epoch_secs(ts).unwrap_or(0) / 60;
+    let last_min = last_schedule
+        .as_deref()
+        .and_then(parse_rfc3339_epoch_secs)
+        .map(|s| s / 60);
+    let due_for_schedule = last_min.is_none_or(|lm| now_min > lm);
+
+    if !suspend && is_valid_cron_schedule(schedule) && due_for_schedule {
         let should_spawn = match concurrency_policy {
             "Forbid" => active_jobs.is_empty(),
             "Replace" => {
@@ -2622,6 +2726,33 @@ fn reconcile_cronjob(store: &Store, registry: &EndpointRegistry, ns: &str, name:
         root.insert("status".to_string(), Value::Object(status_obj));
     }
     put_json(store, &key, &mut cj);
+}
+
+/// Periodically ticks all non-suspended CronJobs across all namespaces.
+pub(crate) fn tick_cronjobs(store: &Store, registry: &EndpointRegistry, ts: &str) {
+    for (_key, cj) in list_json(store, "k8s/batch/v1/cronjobs/") {
+        if has_deletion_timestamp(&cj) {
+            continue;
+        }
+        let suspend = cj
+            .get("spec")
+            .and_then(|s| s.get("suspend"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if suspend {
+            continue;
+        }
+        if let (Some(ns), Some(name)) = (
+            cj.get("metadata")
+                .and_then(|m| m.get("namespace"))
+                .and_then(Value::as_str),
+            cj.get("metadata")
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str),
+        ) {
+            reconcile_cronjob(store, registry, ns, name, ts);
+        }
+    }
 }
 
 fn reconcile_cronjob_active_list(store: &Store, ns: &str, name: &str) {

@@ -18,7 +18,7 @@ use crate::bootstrap::{
 use crate::controllers::{
     build_scale_object, extract_scale_replicas, reconcile_on_job_deleted, reconcile_on_node_event,
     reconcile_on_pod_deleted, reconcile_on_pod_event, reconcile_on_replicaset_deleted,
-    reconcile_workload,
+    reconcile_rc_and_rs_in_namespace, reconcile_workload, tick_cronjobs,
 };
 use crate::crd::{
     CRD_GROUP_VERSION, CRD_PLURAL, CrdRegistry, apply_schema_defaults, populate_crd_status,
@@ -1098,6 +1098,28 @@ where
         Arc::clone(&token_signer),
         listen_port,
     );
+    let (cron_stop_tx, mut cron_stop_rx) = oneshot::channel::<()>();
+    {
+        let cron_store = Arc::clone(&store);
+        let cron_reg = Arc::clone(&config.endpoint_registry);
+        let cron_signer = Arc::clone(&token_signer);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut cron_stop_rx => break,
+                    _ = interval.tick() => {
+                        let ts = rfc3339_now();
+                        tick_cronjobs(&cron_store, &cron_reg, &ts);
+                        schedule_pending_pods(&cron_store, &cron_signer, listen_port);
+                    }
+                }
+            }
+        });
+    }
     let watch_hub = WatchHub::new();
     let pump_stop = watch_hub.spawn_pump(Arc::clone(&store), Arc::clone(&crds));
     let explicit_tls_acceptor = config.tls_config.as_ref().map(|cfg| {
@@ -1196,6 +1218,7 @@ where
             }
         }
     }
+    let _ = cron_stop_tx.send(());
     let _ = pump_stop.send(());
     let _ = node_proj_stop.send(());
     let _ = pod_proj_stop.send(());
@@ -2351,7 +2374,18 @@ async fn dispatch_request(
             let mut pod_obj: Value =
                 serde_json::from_slice(&existing_entry.value).unwrap_or_else(|_| json!({}));
             if let Err(msg) = check_pod_eviction_allowed(store, ns, &pod_obj) {
-                let err = k8s_status_error(429, "TooManyRequests", &msg);
+                let mut err = k8s_status_error(429, "TooManyRequests", &msg);
+                if let Some(root) = err.as_object_mut() {
+                    root.insert(
+                        "details".to_string(),
+                        json!({
+                            "causes": [{
+                                "type": "DisruptionBudget",
+                                "message": msg
+                            }]
+                        }),
+                    );
+                }
                 return json_value_response(
                     StatusCode::TOO_MANY_REQUESTS,
                     &err,
@@ -4573,6 +4607,15 @@ fn sync_after_write(
         ("v1", "endpoints") => {
             mirror_custom_endpoints(&state.store, ns_name, name, obj, &ts);
         }
+        ("v1", "resourcequotas") => {
+            reconcile_rc_and_rs_in_namespace(
+                &state.store,
+                &state.config.endpoint_registry,
+                ns_name,
+                &ts,
+            );
+            schedule_pending_pods(&state.store, &state.token_signer, state.listen_port);
+        }
         ("v1", "pods") => {
             schedule_and_bridge_k8s_pod(
                 &state.store,
@@ -4704,6 +4747,16 @@ fn sync_after_delete(
                 obj,
                 ts,
             );
+            schedule_pending_pods(&state.store, &state.token_signer, state.listen_port);
+        }
+        ("v1", "resourcequotas") => {
+            reconcile_rc_and_rs_in_namespace(
+                &state.store,
+                &state.config.endpoint_registry,
+                ns_name,
+                ts,
+            );
+            schedule_pending_pods(&state.store, &state.token_signer, state.listen_port);
         }
         ("apps/v1", "replicasets") => {
             reconcile_on_replicaset_deleted(
@@ -9135,6 +9188,161 @@ Connection: close
         assert_eq!(st, 200);
         let got: Value = serde_json::from_str(&got_body).unwrap();
         assert_eq!(got["spec"]["region"], json!("eu-central"));
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn apps_pdb_eviction_cause_orphan_adoption_rc_failure_clear_and_deployment_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener_with_config(
+                listener,
+                store,
+                HttpShimConfig::default(),
+                async move {
+                    let _ = rx.await;
+                },
+            )
+            .await;
+        });
+
+        // 1. Eviction blocked by PDB returns 429 with DisruptionBudget cause.
+        let pdb = json!({
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": { "name": "strict-pdb", "namespace": "default" },
+            "spec": {
+                "minAvailable": 1,
+                "selector": { "matchLabels": { "app": "guarded" } }
+            }
+        });
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/apis/policy/v1/namespaces/default/poddisruptionbudgets",
+            Some(&pdb.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "guarded-0", "namespace": "default", "labels": { "app": "guarded" } },
+            "spec": { "containers": [{ "name": "c", "image": "busybox" }] }
+        });
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(&pod.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        let evict = json!({
+            "apiVersion": "policy/v1",
+            "kind": "Eviction",
+            "metadata": { "name": "guarded-0", "namespace": "default" }
+        });
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods/guarded-0/eviction",
+            Some(&evict.to_string()),
+        )
+        .await;
+        assert_eq!(st, 429, "expected 429 eviction blocked: {body}");
+        let err_val: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            err_val["details"]["causes"][0]["type"],
+            json!("DisruptionBudget"),
+            "missing DisruptionBudget cause: {body}"
+        );
+
+        // 2. ReplicaSet adopts matching orphan pod created AFTER the ReplicaSet.
+        let rs = json!({
+            "apiVersion": "apps/v1",
+            "kind": "ReplicaSet",
+            "metadata": { "name": "adopt-rs", "namespace": "default" },
+            "spec": {
+                "replicas": 1,
+                "selector": { "matchLabels": { "adopt": "yes" } },
+                "template": {
+                    "metadata": { "labels": { "adopt": "yes" } },
+                    "spec": { "containers": [{ "name": "c", "image": "busybox" }] }
+                }
+            }
+        });
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/apis/apps/v1/namespaces/default/replicasets",
+            Some(&rs.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        let orphan = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "late-orphan", "namespace": "default", "labels": { "adopt": "yes" } },
+            "spec": { "containers": [{ "name": "c", "image": "busybox" }] }
+        });
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(&orphan.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        // 3. Deployment preserves/increments pre-set deployment.kubernetes.io/revision annotation.
+        let dep = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": "rev-dep",
+                "namespace": "default",
+                "annotations": { "deployment.kubernetes.io/revision": "1000" }
+            },
+            "spec": {
+                "replicas": 1,
+                "selector": { "matchLabels": { "app": "rev" } },
+                "template": {
+                    "metadata": { "labels": { "app": "rev" } },
+                    "spec": { "containers": [{ "name": "c", "image": "busybox" }] }
+                }
+            }
+        });
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/apis/apps/v1/namespaces/default/deployments",
+            Some(&dep.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201, "create dep failed: {body}");
+        let (st, got_dep) = http_req(
+            addr,
+            "GET",
+            "/apis/apps/v1/namespaces/default/deployments/rev-dep",
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let dep_val: Value = serde_json::from_str(&got_dep).unwrap();
+        assert_eq!(
+            dep_val["metadata"]["annotations"]["deployment.kubernetes.io/revision"],
+            json!("1001")
+        );
 
         let _ = tx.send(());
         let _ = srv.await;
