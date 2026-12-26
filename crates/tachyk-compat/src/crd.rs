@@ -199,6 +199,13 @@ impl CrdRegistry {
             .map(CrdEntry::to_meta)
     }
 
+    pub(crate) fn lookup_entry(&self, group_version: &str, plural: &str) -> Option<CrdEntry> {
+        let guard = self.entries.read();
+        guard
+            .get(&(group_version.to_string(), plural.to_string()))
+            .cloned()
+    }
+
     pub(crate) fn api_groups(&self) -> Vec<Value> {
         let guard = self.entries.read();
         let mut by_group: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
@@ -354,4 +361,136 @@ pub(crate) fn populate_crd_status(crd: &mut Value, timestamp: &str) {
             }
         ]),
     );
+}
+
+/// Returns true when the given OpenAPI v3 CRD schema allows arbitrary unknown fields
+/// at its root (either no schema, `x-kubernetes-preserve-unknown-fields: true`, or
+/// `additionalProperties: true` / object schema).
+pub(crate) fn schema_preserves_unknown_fields(schema: Option<&Value>) -> bool {
+    let Some(s) = schema.and_then(Value::as_object) else {
+        return true;
+    };
+    if s.get("x-kubernetes-preserve-unknown-fields")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    match s.get("additionalProperties") {
+        Some(Value::Bool(true)) | Some(Value::Object(_)) => true,
+        _ => s.get("properties").is_none(),
+    }
+}
+
+/// Recursively applies `default` values from a CRD OpenAPI v3 schema onto `obj`.
+/// Used on both write (create/update/patch) and read from storage (GET/LIST).
+pub(crate) fn apply_schema_defaults(obj: &mut Value, schema: &Value) {
+    let Some(schema_obj) = schema.as_object() else {
+        return;
+    };
+    match obj {
+        Value::Object(map) => {
+            if let Some(props) = schema_obj.get("properties").and_then(Value::as_object) {
+                for (prop_name, prop_schema) in props {
+                    if let Some(existing) = map.get_mut(prop_name) {
+                        if existing.is_null()
+                            && let Some(def) = prop_schema.get("default")
+                        {
+                            *existing = def.clone();
+                        } else {
+                            apply_schema_defaults(existing, prop_schema);
+                        }
+                    } else if let Some(def) = prop_schema.get("default") {
+                        map.insert(prop_name.clone(), def.clone());
+                    }
+                }
+            }
+            if let Some(addl) = schema_obj.get("additionalProperties")
+                && addl.is_object()
+            {
+                for v in map.values_mut() {
+                    apply_schema_defaults(v, addl);
+                }
+            }
+        }
+        Value::Array(items) => {
+            if let Some(item_schema) = schema_obj.get("items") {
+                for item in items.iter_mut() {
+                    apply_schema_defaults(item, item_schema);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Validates a CustomResource JSON value against a CRD OpenAPI v3 schema.
+/// Enforces `enum` constraints, `required` fields, and nested property rules.
+pub(crate) fn validate_cr_against_schema(
+    obj: &Value,
+    schema: &Value,
+    path: &str,
+) -> Result<(), String> {
+    let Some(schema_obj) = schema.as_object() else {
+        return Ok(());
+    };
+    if let Some(allowed) = schema_obj.get("enum").and_then(Value::as_array)
+        && !allowed.iter().any(|v| v == obj)
+    {
+        let field = if path.is_empty() { "object" } else { path };
+        return Err(format!(
+            "{field}: Unsupported value: {obj}: supported values: {:?}",
+            allowed
+        ));
+    }
+    match obj {
+        Value::Object(map) => {
+            if let Some(req) = schema_obj.get("required").and_then(Value::as_array) {
+                for r in req.iter().filter_map(Value::as_str) {
+                    if !map.contains_key(r) {
+                        let field = if path.is_empty() {
+                            r.to_string()
+                        } else {
+                            format!("{path}.{r}")
+                        };
+                        return Err(format!("{field}: Required value"));
+                    }
+                }
+            }
+            if let Some(props) = schema_obj.get("properties").and_then(Value::as_object) {
+                for (k, v) in map {
+                    if let Some(prop_schema) = props.get(k) {
+                        let child_path = if path.is_empty() {
+                            k.clone()
+                        } else {
+                            format!("{path}.{k}")
+                        };
+                        validate_cr_against_schema(v, prop_schema, &child_path)?;
+                    }
+                }
+            }
+            if let Some(addl) = schema_obj.get("additionalProperties")
+                && addl.is_object()
+            {
+                for (k, v) in map {
+                    let child_path = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    validate_cr_against_schema(v, addl, &child_path)?;
+                }
+            }
+        }
+        Value::Array(items) => {
+            if let Some(item_schema) = schema_obj.get("items") {
+                for (idx, item) in items.iter().enumerate() {
+                    let child_path = format!("{path}[{idx}]");
+                    validate_cr_against_schema(item, item_schema, &child_path)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
