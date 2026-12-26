@@ -1,5 +1,8 @@
 # tachyk
 
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![CI](https://github.com/tachyk/tachyk/actions/workflows/ci.yml/badge.svg)](https://github.com/tachyk/tachyk/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/tachyk/tachyk)](https://github.com/tachyk/tachyk/releases)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/18816/badge)](https://www.bestpractices.dev/projects/18816)
 
 RAM-first, Kubernetes-compatible container orchestrator in Rust.
