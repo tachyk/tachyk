@@ -900,7 +900,7 @@ fn validate_match_condition_expression(
     let trimmed = expr.trim();
     if trimmed.is_empty() {
         return Err(format!(
-            "webhook '{webhook_name}': matchCondition '{mc_name}' expression must be non-empty"
+            "webhook '{webhook_name}': matchCondition '{mc_name}' compilation failed: expression must be non-empty"
         ));
     }
     // Check balanced delimiters and quotes.
@@ -935,7 +935,7 @@ fn validate_match_condition_expression(
                 paren -= 1;
                 if paren < 0 {
                     return Err(format!(
-                        "webhook '{webhook_name}': matchCondition '{mc_name}' has unbalanced ')'"
+                        "webhook '{webhook_name}': matchCondition '{mc_name}' compilation failed: unbalanced ')'"
                     ));
                 }
             }
@@ -944,7 +944,7 @@ fn validate_match_condition_expression(
                 bracket -= 1;
                 if bracket < 0 {
                     return Err(format!(
-                        "webhook '{webhook_name}': matchCondition '{mc_name}' has unbalanced ']'"
+                        "webhook '{webhook_name}': matchCondition '{mc_name}' compilation failed: unbalanced ']'"
                     ));
                 }
             }
@@ -953,7 +953,7 @@ fn validate_match_condition_expression(
     }
     if in_single || in_double || paren != 0 || bracket != 0 {
         return Err(format!(
-            "webhook '{webhook_name}': matchCondition '{mc_name}' has syntax error in expression"
+            "webhook '{webhook_name}': matchCondition '{mc_name}' compilation failed: syntax error in expression"
         ));
     }
     // Reject obvious non-boolean literals (e.g. integer or string literal as entire expression).
@@ -962,7 +962,7 @@ fn validate_match_condition_expression(
         || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
     {
         return Err(format!(
-            "webhook '{webhook_name}': matchCondition '{mc_name}' expression must evaluate to bool"
+            "webhook '{webhook_name}': matchCondition '{mc_name}' compilation failed: expression must evaluate to bool"
         ));
     }
     // Reject unknown root variables (allowed CEL roots: object, oldObject, request, authorizer, params, namespaceObject, true, false, has, size, int, string, bool).
@@ -993,13 +993,13 @@ fn validate_match_condition_expression(
     ];
     if !first_ident.is_empty() && !ALLOWED_ROOTS.contains(&first_ident.as_str()) {
         return Err(format!(
-            "webhook '{webhook_name}': matchCondition '{mc_name}' references undeclared identifier '{first_ident}'"
+            "webhook '{webhook_name}': matchCondition '{mc_name}' compilation failed: undeclared reference to '{first_ident}'"
         ));
     }
     // Reject trailing operators or invalid JS-style equality tokens.
     if trimmed.contains("===") || trimmed.contains("!==") {
         return Err(format!(
-            "webhook '{webhook_name}': matchCondition '{mc_name}' contains invalid operator"
+            "webhook '{webhook_name}': matchCondition '{mc_name}' compilation failed: invalid operator"
         ));
     }
     for suffix in [
@@ -1007,7 +1007,7 @@ fn validate_match_condition_expression(
     ] {
         if trimmed.ends_with(suffix) {
             return Err(format!(
-                "webhook '{webhook_name}': matchCondition '{mc_name}' has incomplete expression"
+                "webhook '{webhook_name}': matchCondition '{mc_name}' compilation failed: incomplete expression"
             ));
         }
     }
@@ -1036,7 +1036,7 @@ fn validate_match_condition_expression(
         ];
         if !field.is_empty() && !VALID_REQUEST_FIELDS.contains(&field.as_str()) {
             return Err(format!(
-                "webhook '{webhook_name}': matchCondition '{mc_name}' references unknown request field '{field}'"
+                "webhook '{webhook_name}': matchCondition '{mc_name}' compilation failed: undefined field '{field}' on request"
             ));
         }
     }
@@ -1065,7 +1065,7 @@ fn validate_match_condition_expression(
         || trimmed.contains("has(");
     if !is_bool_expr {
         return Err(format!(
-            "webhook '{webhook_name}': matchCondition '{mc_name}' expression must evaluate to bool"
+            "webhook '{webhook_name}': matchCondition '{mc_name}' compilation failed: expression must evaluate to bool"
         ));
     }
     Ok(())
@@ -1447,6 +1447,86 @@ fn connect_host_for_backend_ip(ip: &str) -> String {
     }
 }
 
+fn resolve_endpoint_connect_host(store: &Store, ns: &str, addr: &Value, ip: &str) -> String {
+    if !is_synthetic_cluster_ip(ip) {
+        return ip.to_string();
+    }
+    // Prefer the backing Pod's routable status.hostIP so cross-node webhooks reach the
+    // node actually hosting the container rather than dialing 127.0.0.1 on the control plane.
+    if let Some(tref) = addr.get("targetRef").and_then(Value::as_object)
+        && tref.get("kind").and_then(Value::as_str) == Some("Pod")
+        && let Some(pod_name) = tref
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    {
+        let pod_ns = tref
+            .get("namespace")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(ns);
+        let pod_key = format!("k8s/v1/pods/{pod_ns}/{pod_name}");
+        if let Some(entry) = store.get(pod_key.as_bytes())
+            && let Ok(pod_obj) = serde_json::from_slice::<Value>(&entry.value)
+            && let Some(host_ip) = pod_obj
+                .get("status")
+                .and_then(|s| s.get("hostIP"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && !is_synthetic_cluster_ip(s))
+        {
+            return host_ip.to_string();
+        }
+    }
+    let pod_prefix = format!("k8s/v1/pods/{ns}/");
+    for entry in store.list_prefix(pod_prefix.as_bytes()) {
+        if let Ok(pod_obj) = serde_json::from_slice::<Value>(&entry.value)
+            && pod_obj
+                .get("status")
+                .and_then(|s| s.get("podIP"))
+                .and_then(Value::as_str)
+                == Some(ip)
+            && let Some(host_ip) = pod_obj
+                .get("status")
+                .and_then(|s| s.get("hostIP"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && !is_synthetic_cluster_ip(s))
+        {
+            return host_ip.to_string();
+        }
+    }
+    connect_host_for_backend_ip(ip)
+}
+
+fn resolve_subset_port(
+    subset: &Value,
+    port_name: Option<&str>,
+    numeric_target_port: Option<u16>,
+    svc_port: u16,
+) -> u16 {
+    subset
+        .get("ports")
+        .and_then(Value::as_array)
+        .and_then(|ports| {
+            if let Some(pn) = port_name
+                && let Some(found) = ports
+                    .iter()
+                    .find(|p| p.get("name").and_then(Value::as_str) == Some(pn))
+            {
+                return found
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok());
+            }
+            ports
+                .first()
+                .and_then(|p| p.get("port"))
+                .and_then(Value::as_u64)
+                .and_then(|n| u16::try_from(n).ok())
+        })
+        .or(numeric_target_port)
+        .unwrap_or(svc_port)
+}
+
 fn resolve_service_backend(
     store: &Store,
     ns: &str,
@@ -1487,46 +1567,35 @@ fn resolve_service_backend(
         }
     }
 
-    // 1. Prefer a ready Endpoint IP + targetPort from k8s/v1/endpoints/{ns}/{name}.
+    // 1. Prefer a ready Endpoint address from k8s/v1/endpoints/{ns}/{name}, then fall back to
+    // notReadyAddresses while a newly started webhook pod is warming up its readiness probe.
     let ep_key = format!("k8s/v1/endpoints/{ns}/{name}");
     if let Some(ep_entry) = store.get(ep_key.as_bytes())
         && let Ok(ep_obj) = serde_json::from_slice::<Value>(&ep_entry.value)
         && let Some(subsets) = ep_obj.get("subsets").and_then(Value::as_array)
     {
-        for subset in subsets {
-            let Some(addrs) = subset.get("addresses").and_then(Value::as_array) else {
-                continue;
-            };
-            let Some(ip) = addrs
-                .iter()
-                .find_map(|a| a.get("ip").and_then(Value::as_str))
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let ep_port = subset
-                .get("ports")
-                .and_then(Value::as_array)
-                .and_then(|ports| {
-                    if let Some(ref pn) = port_name
-                        && let Some(found) = ports
-                            .iter()
-                            .find(|p| p.get("name").and_then(Value::as_str) == Some(pn.as_str()))
-                    {
-                        return found
-                            .get("port")
-                            .and_then(Value::as_u64)
-                            .and_then(|n| u16::try_from(n).ok());
-                    }
-                    ports
-                        .first()
-                        .and_then(|p| p.get("port"))
-                        .and_then(Value::as_u64)
-                        .and_then(|n| u16::try_from(n).ok())
-                })
-                .or(numeric_target_port)
-                .unwrap_or(svc_port);
-            return Ok((connect_host_for_backend_ip(ip), ep_port));
+        for field in ["addresses", "notReadyAddresses"] {
+            for subset in subsets {
+                let Some(addrs) = subset.get(field).and_then(Value::as_array) else {
+                    continue;
+                };
+                let Some((addr_obj, ip)) = addrs.iter().find_map(|a| {
+                    a.get("ip")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|ip| (a, ip))
+                }) else {
+                    continue;
+                };
+                let ep_port = resolve_subset_port(
+                    subset,
+                    port_name.as_deref(),
+                    numeric_target_port,
+                    svc_port,
+                );
+                let host = resolve_endpoint_connect_host(store, ns, addr_obj, ip);
+                return Ok((host, ep_port));
+            }
         }
     }
 
@@ -3797,12 +3866,85 @@ mod tests {
                     "matchConditions": [{ "name": "bad", "expression": expr }]
                 }]
             });
+            let err = reg
+                .upsert_from_object(VALIDATING_WEBHOOK_PLURAL, &invalid_mc)
+                .expect_err(&format!("expected expression '{expr}' to be rejected"));
             assert!(
-                reg.upsert_from_object(VALIDATING_WEBHOOK_PLURAL, &invalid_mc)
-                    .is_err(),
-                "expected expression '{expr}' to be rejected"
+                err.contains("compilation failed"),
+                "expected 'compilation failed' in error for '{expr}', got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_webhook_target_uses_remote_pod_host_ip_and_not_ready_endpoints() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let svc = json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "e2e-test-webhook", "namespace": "webhook-ns" },
+            "spec": {
+                "clusterIP": "10.96.0.55",
+                "ports": [{ "name": "https", "port": 443, "targetPort": 8443 }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/services/webhook-ns/e2e-test-webhook".to_vec(),
+                serde_json::to_vec(&svc).unwrap(),
+            )
+            .unwrap();
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "sample-webhook-0", "namespace": "webhook-ns" },
+            "status": {
+                "phase": "Running",
+                "podIP": "10.244.1.12",
+                "hostIP": "78.232.59.233"
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/webhook-ns/sample-webhook-0".to_vec(),
+                serde_json::to_vec(&pod).unwrap(),
+            )
+            .unwrap();
+        // Only notReadyAddresses populated initially.
+        let ep = json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": { "name": "e2e-test-webhook", "namespace": "webhook-ns" },
+            "subsets": [{
+                "notReadyAddresses": [{
+                    "ip": "10.244.1.12",
+                    "targetRef": { "kind": "Pod", "namespace": "webhook-ns", "name": "sample-webhook-0" }
+                }],
+                "ports": [{ "name": "https", "port": 8443 }]
+            }]
+        });
+        store
+            .put(
+                b"k8s/v1/endpoints/webhook-ns/e2e-test-webhook".to_vec(),
+                serde_json::to_vec(&ep).unwrap(),
+            )
+            .unwrap();
+
+        let cfg = WebhookClientConfig {
+            url: None,
+            service: Some(WebhookServiceReference {
+                namespace: "webhook-ns".to_string(),
+                name: "e2e-test-webhook".to_string(),
+                path: Some("/validate".to_string()),
+                port: Some(443),
+            }),
+            ca_bundle: None,
+        };
+        let target = resolve_webhook_target(&cfg, Some(&store)).unwrap();
+        assert_eq!(target.connect_addr, "78.232.59.233:8443");
+        assert_eq!(target.sni_name, "e2e-test-webhook.webhook-ns.svc");
+        assert_eq!(target.path, "/validate");
     }
 
     #[tokio::test]

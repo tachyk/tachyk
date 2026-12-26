@@ -539,6 +539,13 @@ async fn http_get_plain(
     }
 }
 
+fn ensure_rustls_crypto_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+}
+
 async fn http_get_tls(
     host: &str,
     port: u16,
@@ -546,6 +553,7 @@ async fn http_get_tls(
     headers: &BTreeMap<String, String>,
     timeout: Duration,
 ) -> Result<String, String> {
+    ensure_rustls_crypto_provider();
     let req_path = if path.starts_with('/') {
         path.to_string()
     } else {
@@ -1158,5 +1166,28 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn https_probe_initializes_rustls_provider_without_panicking() {
+        // Bind and immediately drop a loopback listener to obtain an unused port.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let action = ProbeAction::HttpGet {
+            host: "127.0.0.1".to_string(),
+            port,
+            path: "/readyz".to_string(),
+            scheme: HttpScheme::Https,
+            headers: BTreeMap::new(),
+        };
+        let out = execute_probe(&action, Duration::from_secs(2)).await;
+        assert!(!out.success);
+        assert!(
+            out.detail.contains("https request failed"),
+            "expected clean connection error instead of panic, got: {}",
+            out.detail
+        );
     }
 }
