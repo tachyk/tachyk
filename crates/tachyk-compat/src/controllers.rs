@@ -558,6 +558,170 @@ pub(crate) fn reconcile_on_job_deleted(store: &Store, ns: &str, deleted_job: &Va
 // ReplicaSet & ReplicationController
 // ---------------------------------------------------------------------------
 
+fn has_controller_owner(pod: &Value) -> bool {
+    pod.get("metadata")
+        .and_then(|m| m.get("ownerReferences"))
+        .and_then(Value::as_array)
+        .is_some_and(|refs| {
+            refs.iter()
+                .any(|r| r.get("controller").and_then(Value::as_bool) == Some(true))
+        })
+}
+
+fn pod_matches_workload_selector(pod: &Value, owner: &Value, is_rc: bool) -> bool {
+    let Some(labels) = pod
+        .get("metadata")
+        .and_then(|m| m.get("labels"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    let Some(selector) = owner.get("spec").and_then(|s| s.get("selector")) else {
+        return false;
+    };
+    if is_rc {
+        let Some(sel_map) = selector.as_object().filter(|m| !m.is_empty()) else {
+            return false;
+        };
+        return sel_map
+            .iter()
+            .all(|(k, v)| labels.get(k).and_then(Value::as_str) == v.as_str());
+    }
+    let match_labels = selector.get("matchLabels").and_then(Value::as_object);
+    let match_exprs = selector.get("matchExpressions").and_then(Value::as_array);
+    if match_labels.is_none_or(Map::is_empty) && match_exprs.is_none_or(Vec::is_empty) {
+        return false;
+    }
+    if let Some(ml) = match_labels {
+        for (k, v) in ml {
+            if labels.get(k).and_then(Value::as_str) != v.as_str() {
+                return false;
+            }
+        }
+    }
+    if let Some(exprs) = match_exprs {
+        for expr in exprs {
+            let Some(key) = expr.get("key").and_then(Value::as_str) else {
+                continue;
+            };
+            let op = expr.get("operator").and_then(Value::as_str).unwrap_or("");
+            let vals: Vec<&str> = expr
+                .get("values")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let actual = labels.get(key).and_then(Value::as_str);
+            let ok = match op {
+                "In" => actual.is_some_and(|v| vals.contains(&v)),
+                "NotIn" => actual.is_none_or(|v| !vals.contains(&v)),
+                "Exists" => actual.is_some(),
+                "DoesNotExist" => actual.is_none(),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn ensure_deployment_spec_defaults(dep: &mut Value) {
+    let Some(spec) = dep.get_mut("spec").and_then(Value::as_object_mut) else {
+        return;
+    };
+    spec.entry("replicas".to_string())
+        .or_insert_with(|| json!(1));
+    spec.entry("revisionHistoryLimit".to_string())
+        .or_insert_with(|| json!(10));
+    spec.entry("progressDeadlineSeconds".to_string())
+        .or_insert_with(|| json!(600));
+    let strat = spec
+        .entry("strategy".to_string())
+        .or_insert_with(|| json!({ "type": "RollingUpdate" }));
+    if let Some(sm) = strat.as_object_mut() {
+        let stype = sm
+            .entry("type".to_string())
+            .or_insert_with(|| Value::String("RollingUpdate".to_string()))
+            .as_str()
+            .unwrap_or("RollingUpdate")
+            .to_string();
+        if stype == "RollingUpdate" {
+            let ru = sm
+                .entry("rollingUpdate".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(rum) = ru.as_object_mut() {
+                rum.entry("maxUnavailable".to_string())
+                    .or_insert_with(|| json!("25%"));
+                rum.entry("maxSurge".to_string())
+                    .or_insert_with(|| json!("25%"));
+            }
+        }
+    }
+}
+
+fn ensure_statefulset_spec_defaults(sts: &mut Value) {
+    let Some(spec) = sts.get_mut("spec").and_then(Value::as_object_mut) else {
+        return;
+    };
+    spec.entry("replicas".to_string())
+        .or_insert_with(|| json!(1));
+    spec.entry("podManagementPolicy".to_string())
+        .or_insert_with(|| Value::String("OrderedReady".to_string()));
+    spec.entry("revisionHistoryLimit".to_string())
+        .or_insert_with(|| json!(10));
+    let strat = spec
+        .entry("updateStrategy".to_string())
+        .or_insert_with(|| json!({ "type": "RollingUpdate" }));
+    if let Some(sm) = strat.as_object_mut() {
+        let stype = sm
+            .entry("type".to_string())
+            .or_insert_with(|| Value::String("RollingUpdate".to_string()))
+            .as_str()
+            .unwrap_or("RollingUpdate")
+            .to_string();
+        if stype == "RollingUpdate" {
+            let ru = sm
+                .entry("rollingUpdate".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(rum) = ru.as_object_mut() {
+                rum.entry("partition".to_string())
+                    .or_insert_with(|| json!(0));
+            }
+        }
+    }
+}
+
+fn ensure_daemonset_spec_defaults(ds: &mut Value) {
+    let Some(spec) = ds.get_mut("spec").and_then(Value::as_object_mut) else {
+        return;
+    };
+    spec.entry("revisionHistoryLimit".to_string())
+        .or_insert_with(|| json!(10));
+    let strat = spec
+        .entry("updateStrategy".to_string())
+        .or_insert_with(|| json!({ "type": "RollingUpdate" }));
+    if let Some(sm) = strat.as_object_mut() {
+        let stype = sm
+            .entry("type".to_string())
+            .or_insert_with(|| Value::String("RollingUpdate".to_string()))
+            .as_str()
+            .unwrap_or("RollingUpdate")
+            .to_string();
+        if stype == "RollingUpdate" {
+            let ru = sm
+                .entry("rollingUpdate".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(rum) = ru.as_object_mut() {
+                rum.entry("maxUnavailable".to_string())
+                    .or_insert_with(|| json!(1));
+                rum.entry("maxSurge".to_string())
+                    .or_insert_with(|| json!(0));
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reconcile_replicaset_or_rc(
     store: &Store,
@@ -600,22 +764,56 @@ fn reconcile_replicaset_or_rc(
         .max(0) as usize)
         .min(MAX_REPLICASET_PODS);
 
+    if let Some(spec) = owner.get_mut("spec").and_then(Value::as_object_mut) {
+        spec.entry("replicas".to_string())
+            .or_insert_with(|| json!(1));
+    }
+
+    let is_rc = plural == "replicationcontrollers";
     let pod_prefix = store_prefix("v1", "pods", Some(ns));
-    let mut owned_pods: Vec<(String, String, Value)> = list_json(store, &pod_prefix)
-        .into_iter()
-        .filter(|(_, p)| {
-            is_owned_by(p, &owner_uid) && !has_deletion_timestamp(p) && !pod_is_terminated(p)
-        })
-        .map(|(k, p)| {
-            let pname = p
-                .get("metadata")
-                .and_then(|m| m.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            (pname, k, p)
-        })
-        .collect();
+    let mut owned_pods: Vec<(String, String, Value)> = Vec::new();
+    for (k, mut p) in list_json(store, &pod_prefix) {
+        if has_deletion_timestamp(&p) || pod_is_terminated(&p) {
+            continue;
+        }
+        let pname = p
+            .get("metadata")
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if is_owned_by(&p, &owner_uid) {
+            // Release pods whose labels no longer match the selector.
+            if owner.get("spec").and_then(|s| s.get("selector")).is_some()
+                && !pod_matches_workload_selector(&p, &owner, is_rc)
+            {
+                if let Some(refs) = p
+                    .get_mut("metadata")
+                    .and_then(|m| m.get_mut("ownerReferences"))
+                    .and_then(Value::as_array_mut)
+                {
+                    refs.retain(|r| {
+                        r.get("uid").and_then(Value::as_str) != Some(owner_uid.as_str())
+                    });
+                }
+                put_json(store, &k, &mut p);
+                continue;
+            }
+            owned_pods.push((pname, k, p));
+        } else if !has_controller_owner(&p) && pod_matches_workload_selector(&p, &owner, is_rc) {
+            // Adopt unowned matching pods.
+            if let Some(md) = p.get_mut("metadata").and_then(Value::as_object_mut) {
+                let refs = md
+                    .entry("ownerReferences".to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = refs.as_array_mut() {
+                    arr.push(owner_ref.clone());
+                }
+            }
+            put_json(store, &k, &mut p);
+            owned_pods.push((pname, k, p));
+        }
+    }
     owned_pods.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut existing_names: BTreeSet<String> =
@@ -756,6 +954,7 @@ fn reconcile_deployment(
     let Some(owner_ref) = build_owner_ref("apps/v1", "Deployment", &dep) else {
         return;
     };
+    ensure_deployment_spec_defaults(&mut dep);
 
     let desired = dep
         .get("spec")
@@ -782,9 +981,43 @@ fn reconcile_deployment(
         .map(|(_, rs)| rs_revision(rs))
         .max()
         .unwrap_or(0);
+    let is_paused = dep
+        .get("spec")
+        .and_then(|s| s.get("paused"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let target_idx = owned_rs
         .iter()
         .position(|(_, rs)| rs_template_hash(rs).as_deref() == Some(template_hash.as_str()));
+
+    if is_paused && target_idx.is_none() && !owned_rs.is_empty() {
+        // When paused, scale existing latest ReplicaSet without rolling out a new revision.
+        if let Some((rs_key, rs)) = owned_rs.iter_mut().max_by_key(|(_, r)| rs_revision(r)) {
+            let rname = rs
+                .get("metadata")
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if let Some(spec) = rs.get_mut("spec").and_then(Value::as_object_mut) {
+                spec.insert("replicas".to_string(), json!(desired));
+            }
+            put_json(store, rs_key, rs);
+            reconcile_replicaset_or_rc(
+                store,
+                registry,
+                "apps/v1",
+                "replicasets",
+                "ReplicaSet",
+                ns,
+                &rname,
+                ts,
+            );
+        }
+        put_json(store, &key, &mut dep);
+        reconcile_deployment_status_only(store, ns, name, ts);
+        return;
+    }
 
     let active_rs_name: String;
     let active_rev: i64;
@@ -1077,6 +1310,11 @@ fn reconcile_deployment_status_only(store: &Store, ns: &str, name: &str, ts: &st
     let unavailable_replicas = (desired - available_replicas).max(0);
     let is_available = available_replicas >= desired;
     let obs_gen = observed_generation(&dep);
+    let is_paused = dep
+        .get("spec")
+        .and_then(|s| s.get("paused"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if let Some(root) = dep.as_object_mut() {
         root.insert(
             "status".to_string(),
@@ -1097,8 +1335,8 @@ fn reconcile_deployment_status_only(store: &Store, ns: &str, name: &str, ts: &st
                     },
                     {
                         "type": "Progressing",
-                        "status": "True",
-                        "reason": "NewReplicaSetAvailable",
+                        "status": if is_paused { "Unknown" } else { "True" },
+                        "reason": if is_paused { "DeploymentPaused" } else { "NewReplicaSetAvailable" },
                         "lastUpdateTime": ts,
                         "lastTransitionTime": ts
                     }
@@ -1142,6 +1380,7 @@ fn reconcile_statefulset(
     let Some(owner_ref) = build_owner_ref("apps/v1", "StatefulSet", &sts) else {
         return;
     };
+    ensure_statefulset_spec_defaults(&mut sts);
 
     let desired = sts
         .get("spec")
@@ -1369,6 +1608,7 @@ fn reconcile_daemonset(store: &Store, registry: &EndpointRegistry, ns: &str, nam
     let Some(owner_ref) = build_owner_ref("apps/v1", "DaemonSet", &ds) else {
         return;
     };
+    ensure_daemonset_spec_defaults(&mut ds);
 
     let node_selector = template
         .get("spec")
@@ -2736,5 +2976,170 @@ mod tests {
         // Spec replicas on the Deployment remains 1337 as mutated.
         let stored_dep = get_json(&store, &dep_key).unwrap();
         assert_eq!(stored_dep["spec"]["replicas"], json!(1337));
+    }
+
+    #[test]
+    fn replicaset_adopts_matching_unowned_pod_and_releases_relabeled_pod() {
+        let dir = std::env::temp_dir().join(format!("tachyk-rs-adopt-{}", next_ctrl_uid("t")));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir, tachyk_store::StoreConfig::default()).unwrap();
+        let registry = EndpointRegistry::new();
+        let ts = "2026-12-24T00:00:00Z";
+
+        // Pre-existing unowned pod matching app=web
+        let mut orphan = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "orphan-pod", "namespace": "default", "uid": "pod-orphan-1", "labels": { "app": "web" } },
+            "spec": { "containers": [{ "name": "c", "image": "busybox" }] },
+            "status": { "phase": "Running" }
+        });
+        put_json(&store, "k8s/v1/pods/default/orphan-pod", &mut orphan);
+
+        let mut rs = json!({
+            "apiVersion": "apps/v1",
+            "kind": "ReplicaSet",
+            "metadata": { "name": "web-rs", "namespace": "default", "uid": "rs-uid-1", "generation": 1 },
+            "spec": {
+                "replicas": 1,
+                "selector": { "matchLabels": { "app": "web" } },
+                "template": {
+                    "metadata": { "labels": { "app": "web" } },
+                    "spec": { "containers": [{ "name": "c", "image": "busybox" }] }
+                }
+            }
+        });
+        put_json(&store, "k8s/apps/v1/replicasets/default/web-rs", &mut rs);
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "replicasets",
+            "default",
+            "web-rs",
+            ts,
+        );
+
+        // Orphan pod should be adopted, and total pods should stay 1
+        let adopted = get_json(&store, "k8s/v1/pods/default/orphan-pod").unwrap();
+        assert!(is_owned_by(&adopted, "rs-uid-1"));
+        assert_eq!(list_json(&store, "k8s/v1/pods/default/").len(), 1);
+
+        // Relabel pod so it no longer matches selector -> RS releases it and creates replacement
+        let mut relabeled = adopted;
+        relabeled["metadata"]["labels"]["app"] = json!("other");
+        put_json(&store, "k8s/v1/pods/default/orphan-pod", &mut relabeled);
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "replicasets",
+            "default",
+            "web-rs",
+            ts,
+        );
+
+        let released = get_json(&store, "k8s/v1/pods/default/orphan-pod").unwrap();
+        assert!(!is_owned_by(&released, "rs-uid-1"));
+        assert_eq!(list_json(&store, "k8s/v1/pods/default/").len(), 2);
+    }
+
+    #[test]
+    fn deployment_defaults_pause_and_statefulset_daemonset_defaults() {
+        let dir = std::env::temp_dir().join(format!("tachyk-dep-pause-{}", next_ctrl_uid("t")));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir, tachyk_store::StoreConfig::default()).unwrap();
+        let registry = EndpointRegistry::new();
+        let ts = "2026-12-24T00:00:00Z";
+
+        let mut dep = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": { "name": "api", "namespace": "default", "uid": "dep-1", "generation": 1 },
+            "spec": {
+                "selector": { "matchLabels": { "app": "api" } },
+                "template": {
+                    "metadata": { "labels": { "app": "api" } },
+                    "spec": { "containers": [{ "name": "c", "image": "v1" }] }
+                }
+            }
+        });
+        put_json(&store, "k8s/apps/v1/deployments/default/api", &mut dep);
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "deployments",
+            "default",
+            "api",
+            ts,
+        );
+
+        let after = get_json(&store, "k8s/apps/v1/deployments/default/api").unwrap();
+        assert_eq!(after["spec"]["replicas"], 1);
+        assert_eq!(after["spec"]["strategy"]["type"], "RollingUpdate");
+        assert_eq!(
+            after["spec"]["strategy"]["rollingUpdate"]["maxSurge"],
+            "25%"
+        );
+        assert_eq!(
+            after["metadata"]["annotations"]["deployment.kubernetes.io/revision"],
+            "1"
+        );
+
+        // Pause deployment and change image -> should NOT create revision 2
+        let mut paused = after;
+        paused["spec"]["paused"] = json!(true);
+        paused["spec"]["template"]["spec"]["containers"][0]["image"] = json!("v2");
+        put_json(&store, "k8s/apps/v1/deployments/default/api", &mut paused);
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "deployments",
+            "default",
+            "api",
+            ts,
+        );
+        let paused_after = get_json(&store, "k8s/apps/v1/deployments/default/api").unwrap();
+        assert_eq!(
+            paused_after["metadata"]["annotations"]["deployment.kubernetes.io/revision"],
+            "1"
+        );
+        assert_eq!(
+            paused_after["status"]["conditions"][1]["reason"],
+            "DeploymentPaused"
+        );
+
+        // StatefulSet defaults prevent nil pointer fields
+        let mut sts = json!({
+            "apiVersion": "apps/v1",
+            "kind": "StatefulSet",
+            "metadata": { "name": "db", "namespace": "default", "uid": "sts-1", "generation": 1 },
+            "spec": {
+                "serviceName": "db",
+                "selector": { "matchLabels": { "app": "db" } },
+                "template": {
+                    "metadata": { "labels": { "app": "db" } },
+                    "spec": { "containers": [{ "name": "c", "image": "postgres" }] }
+                }
+            }
+        });
+        put_json(&store, "k8s/apps/v1/statefulsets/default/db", &mut sts);
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "statefulsets",
+            "default",
+            "db",
+            ts,
+        );
+        let sts_after = get_json(&store, "k8s/apps/v1/statefulsets/default/db").unwrap();
+        assert_eq!(sts_after["spec"]["replicas"], 1);
+        assert_eq!(
+            sts_after["spec"]["updateStrategy"]["rollingUpdate"]["partition"],
+            0
+        );
     }
 }
