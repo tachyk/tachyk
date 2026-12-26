@@ -38,6 +38,29 @@ pub enum AgentError {
     Io(#[from] std::io::Error),
 }
 
+/// Detects the preferred non-loopback IPv4 address for this node.
+/// Checks `TACHYK_NODE_IP` first, then probes the host default route via a non-sending UDP socket,
+/// falling back to `127.0.0.1` in isolated/offline environments.
+pub fn detect_node_ip() -> String {
+    if let Ok(ip) = std::env::var("TACHYK_NODE_IP") {
+        let trimmed = ip.trim();
+        if !trimmed.is_empty() && trimmed.parse::<std::net::IpAddr>().is_ok() {
+            return trimmed.to_string();
+        }
+    }
+    for target in ["8.8.8.8:80", "1.1.1.1:80"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(target).is_ok()
+            && let Ok(local) = sock.local_addr()
+            && !local.ip().is_loopback()
+            && !local.ip().is_unspecified()
+        {
+            return local.ip().to_string();
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub endpoint: Endpoint,
@@ -191,6 +214,9 @@ impl NodeAgent {
             self.caps.cgroups_v2_mounted.to_string(),
         );
         labels.insert("tachyk.io/os".to_string(), std::env::consts::OS.to_string());
+        labels
+            .entry("tachyk.io/node-ip".to_string())
+            .or_insert_with(detect_node_ip);
         labels.insert(
             "tachyk.io/arch".to_string(),
             std::env::consts::ARCH.to_string(),

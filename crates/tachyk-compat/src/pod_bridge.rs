@@ -2,7 +2,7 @@
 //! node scheduling and the native `tachyk-agent` binary store (`pods/<ns>/<name>`).
 
 use crate::auth_review::TokenSigner;
-use crate::bootstrap::{cluster_root_ca_pem, now_rfc3339};
+use crate::bootstrap::{cluster_root_ca_pem, detect_local_node_ip, now_rfc3339};
 use crate::policy_resources::{parse_cpu_millicores, parse_memory_bytes};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -17,6 +17,30 @@ use tachyk_store::{Store, WatchEventKind};
 use tokio::sync::oneshot;
 
 const SA_MOUNT_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
+
+fn node_internal_ip(store: &Store, node_name: Option<&str>) -> String {
+    if let Some(nn) = node_name.filter(|s| !s.is_empty()) {
+        let key = format!("k8s/v1/nodes/_cluster/{nn}");
+        if let Some(entry) = store.get(key.as_bytes())
+            && let Ok(node) = serde_json::from_slice::<Value>(&entry.value)
+            && let Some(addrs) = node
+                .get("status")
+                .and_then(|st| st.get("addresses"))
+                .and_then(Value::as_array)
+        {
+            for addr in addrs {
+                if addr.get("type").and_then(Value::as_str) == Some("InternalIP")
+                    && let Some(ip) = addr.get("address").and_then(Value::as_str)
+                    && !ip.is_empty()
+                {
+                    return ip.to_string();
+                }
+            }
+        }
+    }
+    detect_local_node_ip()
+}
+
 const AUTO_SA_VOLUME_NAME: &str = "kube-api-access";
 pub(crate) const POD_CONTAINERS_PREFIX: &str = "pod_containers/";
 
@@ -1553,8 +1577,9 @@ pub(crate) fn schedule_and_bridge_k8s_pod(
             {
                 stm.insert("phase".to_string(), Value::String("Pending".to_string()));
             }
+            let host_ip = node_internal_ip(store, Some(&chosen_node));
             stm.entry("hostIP".to_string())
-                .or_insert_with(|| Value::String("127.0.0.1".to_string()));
+                .or_insert_with(|| Value::String(host_ip));
             stm.entry("startTime".to_string())
                 .or_insert_with(|| Value::String(ts.clone()));
             let mut conds = stm

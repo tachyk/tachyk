@@ -295,6 +295,27 @@ fn taint_effect_str(eff: TaintEffect) -> &'static str {
 
 /// Projects a native `tachyk-agent` binary `Node` into `k8s/v1/nodes/_cluster/<name>`.
 /// Avoids redundant store writes on unchanged heartbeats.
+/// Detects the preferred non-loopback IPv4 address for local Node/Pod advertisement.
+pub(crate) fn detect_local_node_ip() -> String {
+    if let Ok(ip) = std::env::var("TACHYK_NODE_IP") {
+        let trimmed = ip.trim();
+        if !trimmed.is_empty() && trimmed.parse::<std::net::IpAddr>().is_ok() {
+            return trimmed.to_string();
+        }
+    }
+    for target in ["8.8.8.8:80", "1.1.1.1:80"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(target).is_ok()
+            && let Ok(local) = sock.local_addr()
+            && !local.ip().is_loopback()
+            && !local.ip().is_unspecified()
+        {
+            return local.ip().to_string();
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
 pub(crate) fn project_native_node(
     store: &Store,
     node: &Node,
@@ -303,6 +324,12 @@ pub(crate) fn project_native_node(
 ) {
     let key = format!("k8s/v1/nodes/_cluster/{}", node.name);
     let ready_str = if node.ready { "True" } else { "False" };
+    let node_ip = node
+        .labels
+        .get("tachyk.io/node-ip")
+        .filter(|ip| !ip.is_empty())
+        .cloned()
+        .unwrap_or_else(detect_local_node_ip);
     let cpu_cap = format_cpu_quantity(node.cpu_capacity_millis);
     let mem_cap = format_mem_quantity(node.mem_capacity_mib);
     let cpu_alloc = format_cpu_quantity(node.cpu_allocatable_millis);
@@ -499,7 +526,7 @@ pub(crate) fn project_native_node(
                 }
             ],
             "addresses": [
-                { "type": "InternalIP", "address": "127.0.0.1" },
+                { "type": "InternalIP", "address": node_ip },
                 { "type": "Hostname", "address": node.name },
             ],
             "nodeInfo": {
