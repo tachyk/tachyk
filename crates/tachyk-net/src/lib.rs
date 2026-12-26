@@ -6,6 +6,7 @@ pub mod policy;
 pub mod probe;
 pub mod proxy;
 pub mod registry;
+pub mod service_proxy;
 pub mod sockmap;
 
 pub use dns::{
@@ -33,6 +34,7 @@ pub use registry::{
     EndpointRegistry, K8S_ENDPOINTSLICES_PREFIX, K8S_PODS_PREFIX, K8S_SERVICES_PREFIX,
     PodDnsRecord, RegistrySnapshot, ServiceEndpoints, ServicePortEntry, run_registry_sync,
 };
+pub use service_proxy::{ServiceProxyConfig, ServiceProxyReconciler, render_iptables_restore};
 pub use sockmap::{
     BpfInsn, SockKey, SockPolicy, SockmapDataplane, SockmapDescriptor, SockmapMetricsSnapshot,
     SockmapMode, build_sk_msg_redirect_program, build_sockmap_descriptor,
