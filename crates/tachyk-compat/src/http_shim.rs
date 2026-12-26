@@ -6088,4 +6088,162 @@ mod tests {
         let _ = tx.send(());
         let _ = srv.await;
     }
+
+    #[tokio::test]
+    async fn replicaset_status_subresource_get_put_patch_and_protobuf() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let rs_body = serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "ReplicaSet",
+            "metadata": {
+                "name": "test-rs",
+                "namespace": "default",
+                "labels": { "name": "sample-pod" }
+            },
+            "spec": {
+                "replicas": 1,
+                "selector": { "matchLabels": { "name": "sample-pod" } },
+                "template": {
+                    "metadata": { "labels": { "name": "sample-pod" } },
+                    "spec": {
+                        "containers": [{ "name": "app", "image": "busybox" }]
+                    }
+                }
+            }
+        })
+        .to_string();
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/apis/apps/v1/namespaces/default/replicasets",
+            Some(&rs_body),
+        )
+        .await;
+        assert_eq!(st, 201, "RS create failed: {body}");
+
+        // GET /status
+        let (st_get, get_body) = http_req(
+            addr,
+            "GET",
+            "/apis/apps/v1/namespaces/default/replicasets/test-rs/status",
+            None,
+        )
+        .await;
+        assert_eq!(st_get, 200, "GET /status failed: {get_body}");
+        let rs_obj: Value = serde_json::from_str(&get_body).unwrap();
+        assert_eq!(rs_obj["status"]["replicas"], 1);
+        assert_eq!(rs_obj["status"]["readyReplicas"], 1);
+        let rv = rs_obj["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // PUT /status via Kubernetes Protobuf with StatusUpdate condition
+        fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        fn pb_bytes(out: &mut Vec<u8>, f: u32, data: &[u8]) {
+            pb_varint(out, (u64::from(f) << 3) | 2);
+            pb_varint(out, data.len() as u64);
+            out.extend_from_slice(data);
+        }
+        fn pb_varint_f(out: &mut Vec<u8>, f: u32, v: u64) {
+            pb_varint(out, u64::from(f) << 3);
+            pb_varint(out, v);
+        }
+        let mut meta = Vec::new();
+        pb_bytes(&mut meta, 1, b"test-rs");
+        pb_bytes(&mut meta, 3, b"default");
+        pb_bytes(&mut meta, 6, rv.as_bytes());
+
+        let mut cond = Vec::new();
+        pb_bytes(&mut cond, 1, b"StatusUpdate");
+        pb_bytes(&mut cond, 2, b"True");
+        pb_bytes(&mut cond, 4, b"E2E");
+        pb_bytes(&mut cond, 5, b"Set from e2e test");
+
+        let mut status_pb = Vec::new();
+        pb_varint_f(&mut status_pb, 1, 1);
+        pb_varint_f(&mut status_pb, 4, 1);
+        pb_varint_f(&mut status_pb, 5, 1);
+        pb_bytes(&mut status_pb, 6, &cond);
+
+        let mut rs_pb = Vec::new();
+        pb_bytes(&mut rs_pb, 1, &meta);
+        pb_bytes(&mut rs_pb, 3, &status_pb);
+
+        let mut tm = Vec::new();
+        pb_bytes(&mut tm, 1, b"apps/v1");
+        pb_bytes(&mut tm, 2, b"ReplicaSet");
+        let mut wire = b"k8s\x00".to_vec();
+        pb_bytes(&mut wire, 1, &tm);
+        pb_bytes(&mut wire, 2, &rs_pb);
+
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req_hdr = format!(
+            "PUT /apis/apps/v1/namespaces/default/replicasets/test-rs/status HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/vnd.kubernetes.protobuf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            wire.len()
+        );
+        s.write_all(req_hdr.as_bytes()).await.unwrap();
+        s.write_all(&wire).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 200"),
+            "PUT /status failed: {resp_str}"
+        );
+        let body_start = resp_str.find("\r\n\r\n").unwrap() + 4;
+        let put_val: Value = serde_json::from_str(&resp_str[body_start..]).unwrap();
+        assert_eq!(put_val["status"]["conditions"][0]["type"], "StatusUpdate");
+        assert_eq!(put_val["status"]["conditions"][0]["reason"], "E2E");
+
+        // PATCH /status via MergePatch
+        let patch_payload =
+            r#"{"status":{"conditions":[{"type":"StatusPatched","status":"True"}]}}"#;
+        let mut s2 = TcpStream::connect(addr).await.unwrap();
+        let patch_hdr = format!(
+            "PATCH /apis/apps/v1/namespaces/default/replicasets/test-rs/status HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/merge-patch+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            patch_payload.len(),
+            patch_payload
+        );
+        s2.write_all(patch_hdr.as_bytes()).await.unwrap();
+        let mut resp2 = Vec::new();
+        s2.read_to_end(&mut resp2).await.unwrap();
+        let resp2_str = String::from_utf8_lossy(&resp2);
+        assert!(
+            resp2_str.starts_with("HTTP/1.1 200"),
+            "PATCH /status failed: {resp2_str}"
+        );
+        let body2_start = resp2_str.find("\r\n\r\n").unwrap() + 4;
+        let patch_val: Value = serde_json::from_str(&resp2_str[body2_start..]).unwrap();
+        assert_eq!(
+            patch_val["status"]["conditions"][0]["type"],
+            "StatusPatched"
+        );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
 }

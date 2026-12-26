@@ -1336,6 +1336,59 @@ fn decode_deployment(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), St
                     root.insert("spec".to_string(), Value::Object(spec));
                 }
             }
+            (3, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut status = Map::new();
+                let mut conditions = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 0) => {
+                            status.insert(
+                                "observedGeneration".to_string(),
+                                json!(sr.read_varint()? as i64),
+                            );
+                        }
+                        (2, 0) => {
+                            status.insert("replicas".to_string(), json!(sr.read_varint()? as i32));
+                        }
+                        (3, 0) => {
+                            status.insert(
+                                "updatedReplicas".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (4, 0) => {
+                            status.insert(
+                                "availableReplicas".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (5, 0) => {
+                            status.insert(
+                                "unavailableReplicas".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (6, 2) => {
+                            conditions.push(decode_workload_condition(sr.read_bytes()?)?);
+                        }
+                        (7, 0) => {
+                            status.insert(
+                                "readyReplicas".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !conditions.is_empty() {
+                    status.insert("conditions".to_string(), Value::Array(conditions));
+                }
+                if !status.is_empty() {
+                    root.insert("status".to_string(), Value::Object(status));
+                }
+            }
             _ => r.skip_field(wt)?,
         }
     }
@@ -1384,10 +1437,78 @@ fn decode_replicaset(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), St
                     root.insert("spec".to_string(), Value::Object(spec));
                 }
             }
+            (3, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut status = Map::new();
+                let mut conditions = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 0) => {
+                            status.insert("replicas".to_string(), json!(sr.read_varint()? as i32));
+                        }
+                        (2, 0) => {
+                            status.insert(
+                                "fullyLabeledReplicas".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (3, 0) => {
+                            status.insert(
+                                "observedGeneration".to_string(),
+                                json!(sr.read_varint()? as i64),
+                            );
+                        }
+                        (4, 0) => {
+                            status.insert(
+                                "readyReplicas".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (5, 0) => {
+                            status.insert(
+                                "availableReplicas".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (6, 2) => {
+                            conditions.push(decode_workload_condition(sr.read_bytes()?)?);
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !conditions.is_empty() {
+                    status.insert("conditions".to_string(), Value::Array(conditions));
+                }
+                if !status.is_empty() {
+                    root.insert("status".to_string(), Value::Object(status));
+                }
+            }
             _ => r.skip_field(wt)?,
         }
     }
     Ok(())
+}
+
+fn decode_workload_condition(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut cond = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut cond, "type", r.read_string()?),
+            (2, 2) => insert_non_empty(&mut cond, "status", r.read_string()?),
+            (3, 2) => {
+                if let Some(ts) = decode_time_rfc3339(r.read_bytes()?)? {
+                    cond.insert("lastTransitionTime".to_string(), Value::String(ts));
+                }
+            }
+            (4, 2) => insert_non_empty(&mut cond, "reason", r.read_string()?),
+            (5, 2) => insert_non_empty(&mut cond, "message", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(cond))
 }
 
 fn decode_scale(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
@@ -2651,6 +2772,41 @@ mod tests {
         assert_eq!(
             schema["properties"]["spec"]["properties"]["bars"]["items"]["required"][0],
             "name"
+        );
+    }
+
+    #[test]
+    fn decodes_replicaset_status_and_conditions() {
+        let mut cond = Vec::new();
+        write_bytes_field(&mut cond, 1, b"StatusUpdate");
+        write_bytes_field(&mut cond, 2, b"True");
+        write_bytes_field(&mut cond, 4, b"E2E");
+        write_bytes_field(&mut cond, 5, b"Set from e2e test");
+
+        let mut status = Vec::new();
+        write_varint_field(&mut status, 1, 1);
+        write_varint_field(&mut status, 2, 1);
+        write_varint_field(&mut status, 3, 2);
+        write_varint_field(&mut status, 4, 1);
+        write_varint_field(&mut status, 5, 1);
+        write_bytes_field(&mut status, 6, &cond);
+
+        let mut rs_raw = Vec::new();
+        write_bytes_field(&mut rs_raw, 1, &pb_object_meta("test-rs", "default"));
+        write_bytes_field(&mut rs_raw, 3, &status);
+
+        let wire = wrap_unknown("apps/v1", "ReplicaSet", &rs_raw);
+        let decoded = decode_k8s_protobuf(&wire, "apps/v1", "ReplicaSet").unwrap();
+        assert_eq!(decoded["status"]["replicas"], 1);
+        assert_eq!(decoded["status"]["readyReplicas"], 1);
+        assert_eq!(decoded["status"]["availableReplicas"], 1);
+        assert_eq!(decoded["status"]["observedGeneration"], 2);
+        assert_eq!(decoded["status"]["conditions"][0]["type"], "StatusUpdate");
+        assert_eq!(decoded["status"]["conditions"][0]["status"], "True");
+        assert_eq!(decoded["status"]["conditions"][0]["reason"], "E2E");
+        assert_eq!(
+            decoded["status"]["conditions"][0]["message"],
+            "Set from e2e test"
         );
     }
 }
