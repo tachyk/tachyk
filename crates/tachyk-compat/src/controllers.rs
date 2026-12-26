@@ -1461,6 +1461,244 @@ fn job_is_finished(job: &Value) -> bool {
         })
 }
 
+fn parse_index_ranges(spec: &str, limit: usize) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    for part in spec.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((a_str, b_str)) = trimmed.split_once('-') {
+            if let (Ok(a), Ok(b)) = (a_str.trim().parse::<usize>(), b_str.trim().parse::<usize>()) {
+                let end = b.min(limit.saturating_sub(1));
+                if a <= end && limit > 0 {
+                    for i in a..=end {
+                        out.insert(i);
+                    }
+                }
+            }
+        } else if let Ok(i) = trimmed.parse::<usize>()
+            && i < limit
+        {
+            out.insert(i);
+        }
+    }
+    out
+}
+
+fn format_index_ranges(indexes: &BTreeSet<usize>) -> String {
+    let mut parts = Vec::new();
+    let mut iter = indexes.iter().copied();
+    let Some(mut start) = iter.next() else {
+        return String::new();
+    };
+    let mut prev = start;
+    for idx in iter {
+        if idx == prev + 1 {
+            prev = idx;
+        } else {
+            if start == prev {
+                parts.push(start.to_string());
+            } else {
+                parts.push(format!("{start}-{prev}"));
+            }
+            start = idx;
+            prev = idx;
+        }
+    }
+    if start == prev {
+        parts.push(start.to_string());
+    } else {
+        parts.push(format!("{start}-{prev}"));
+    }
+    parts.join(",")
+}
+
+fn pod_completion_index(pod: &Value) -> Option<usize> {
+    pod.get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(|a| a.get("batch.kubernetes.io/job-completion-index"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            pod.get("metadata")
+                .and_then(|m| m.get("labels"))
+                .and_then(|l| l.get("batch.kubernetes.io/job-completion-index"))
+                .and_then(Value::as_str)
+        })
+        .and_then(|s| s.parse::<usize>().ok())
+}
+
+fn pod_is_ready_active(pod: &Value) -> bool {
+    if pod
+        .get("status")
+        .and_then(|s| s.get("phase"))
+        .and_then(Value::as_str)
+        != Some("Running")
+    {
+        return false;
+    }
+    pod.get("status")
+        .and_then(|s| s.get("conditions"))
+        .and_then(Value::as_array)
+        .is_some_and(|conds| {
+            conds.iter().any(|c| {
+                c.get("type").and_then(Value::as_str) == Some("Ready")
+                    && c.get("status").and_then(Value::as_str) == Some("True")
+            })
+        })
+}
+
+fn evaluate_success_policy(
+    job: &Value,
+    succeeded_indexes: &BTreeSet<usize>,
+    succeeded_count: i64,
+    completions: i64,
+) -> bool {
+    let Some(rules) = job
+        .get("spec")
+        .and_then(|s| s.get("successPolicy"))
+        .and_then(|sp| sp.get("rules"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let limit = completions.max(0) as usize;
+    for rule in rules {
+        let idx_spec = rule.get("succeededIndexes").and_then(Value::as_str);
+        let req_count = rule.get("succeededCount").and_then(Value::as_i64);
+        let matched = match (idx_spec, req_count) {
+            (Some(spec), Some(cnt)) => {
+                let allowed = parse_index_ranges(spec, limit);
+                let hits = succeeded_indexes.intersection(&allowed).count();
+                hits >= cnt.max(0) as usize
+            }
+            (Some(spec), None) => {
+                let required = parse_index_ranges(spec, limit);
+                !required.is_empty() && required.is_subset(succeeded_indexes)
+            }
+            (None, Some(cnt)) => {
+                let effective = if !succeeded_indexes.is_empty() {
+                    succeeded_indexes.len() as i64
+                } else {
+                    succeeded_count
+                };
+                effective >= cnt.max(0)
+            }
+            (None, None) => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+fn existing_condition_transition_time(job: &Value, cond_type: &str) -> Option<String> {
+    job.get("status")
+        .and_then(|s| s.get("conditions"))
+        .and_then(Value::as_array)
+        .and_then(|conds| {
+            conds.iter().find(|c| {
+                c.get("type").and_then(Value::as_str) == Some(cond_type)
+                    && c.get("status").and_then(Value::as_str) == Some("True")
+            })
+        })
+        .and_then(|c| c.get("lastTransitionTime"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn inject_job_completion_index(pod: &mut Value, index: usize) {
+    let idx_str = index.to_string();
+    if let Some(md) = pod.get_mut("metadata").and_then(Value::as_object_mut) {
+        let anns = md
+            .entry("annotations".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(ann_obj) = anns.as_object_mut() {
+            ann_obj.insert(
+                "batch.kubernetes.io/job-completion-index".to_string(),
+                Value::String(idx_str.clone()),
+            );
+        }
+    }
+    if let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) {
+        for list_key in ["containers", "initContainers"] {
+            if let Some(containers) = spec.get_mut(list_key).and_then(Value::as_array_mut) {
+                for c in containers {
+                    if let Some(c_obj) = c.as_object_mut() {
+                        let env = c_obj
+                            .entry("env".to_string())
+                            .or_insert_with(|| Value::Array(Vec::new()));
+                        if let Some(env_arr) = env.as_array_mut() {
+                            let already = env_arr.iter().any(|e| {
+                                e.get("name").and_then(Value::as_str)
+                                    == Some("JOB_COMPLETION_INDEX")
+                            });
+                            if !already {
+                                env_arr.push(json!({
+                                    "name": "JOB_COMPLETION_INDEX",
+                                    "value": idx_str,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn populate_job_defaults(job: &mut Value, name: &str, job_uid: &str) {
+    let manual_selector = job
+        .get("spec")
+        .and_then(|s| s.get("manualSelector"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if manual_selector {
+        return;
+    }
+    if let Some(spec) = job.get_mut("spec").and_then(Value::as_object_mut) {
+        let sel_missing = spec
+            .get("selector")
+            .and_then(Value::as_object)
+            .is_none_or(|o| o.is_empty());
+        if sel_missing {
+            spec.insert(
+                "selector".to_string(),
+                json!({
+                    "matchLabels": {
+                        "batch.kubernetes.io/controller-uid": job_uid
+                    }
+                }),
+            );
+        }
+        if let Some(tpl) = spec.get_mut("template").and_then(Value::as_object_mut) {
+            let md = tpl
+                .entry("metadata".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(md_obj) = md.as_object_mut() {
+                let labels = md_obj
+                    .entry("labels".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(lbl_obj) = labels.as_object_mut() {
+                    lbl_obj
+                        .entry("batch.kubernetes.io/controller-uid".to_string())
+                        .or_insert_with(|| Value::String(job_uid.to_string()));
+                    lbl_obj
+                        .entry("batch.kubernetes.io/job-name".to_string())
+                        .or_insert_with(|| Value::String(name.to_string()));
+                    lbl_obj
+                        .entry("controller-uid".to_string())
+                        .or_insert_with(|| Value::String(job_uid.to_string()));
+                    lbl_obj
+                        .entry("job-name".to_string())
+                        .or_insert_with(|| Value::String(name.to_string()));
+                }
+            }
+        }
+    }
+}
+
 fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &str, ts: &str) {
     let key = store_key("batch/v1", "jobs", Some(ns), name);
     let Some(mut job) = get_json(store, &key) else {
@@ -1469,16 +1707,22 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
     if has_deletion_timestamp(&job) {
         return;
     }
-    let Some(template) = job.get("spec").and_then(|s| s.get("template")).cloned() else {
+    let Some(job_uid) = extract_uid(&job) else {
         return;
     };
-    let Some(job_uid) = extract_uid(&job) else {
+    populate_job_defaults(&mut job, name, &job_uid);
+    let Some(template) = job.get("spec").and_then(|s| s.get("template")).cloned() else {
         return;
     };
     let Some(owner_ref) = build_owner_ref("batch/v1", "Job", &job) else {
         return;
     };
 
+    let is_indexed = job
+        .get("spec")
+        .and_then(|s| s.get("completionMode"))
+        .and_then(Value::as_str)
+        == Some("Indexed");
     let completions = job
         .get("spec")
         .and_then(|s| s.get("completions"))
@@ -1501,6 +1745,11 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
         .get("spec")
         .and_then(|s| s.get("activeDeadlineSeconds"))
         .and_then(Value::as_i64);
+    let suspend = job
+        .get("spec")
+        .and_then(|s| s.get("suspend"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let start_time = job
         .get("status")
@@ -1518,7 +1767,10 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
     let mut active_pods: Vec<(String, String)> = Vec::new();
     let mut succeeded = 0i64;
     let mut failed = 0i64;
+    let mut ready_count = 0i64;
     let mut existing_names: BTreeSet<String> = BTreeSet::new();
+    let mut succeeded_indexes: BTreeSet<usize> = BTreeSet::new();
+    let mut active_indexes: BTreeSet<usize> = BTreeSet::new();
 
     for (pkey, pod) in &owned_pods {
         let pname = pod
@@ -1528,16 +1780,43 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
             .unwrap_or("")
             .to_string();
         existing_names.insert(pname.clone());
+        let pod_idx = pod_completion_index(pod);
         match pod
             .get("status")
             .and_then(|s| s.get("phase"))
             .and_then(Value::as_str)
         {
-            Some("Succeeded") => succeeded += 1,
+            Some("Succeeded") => {
+                succeeded += 1;
+                if let Some(i) = pod_idx
+                    && (i as i64) < completions
+                {
+                    succeeded_indexes.insert(i);
+                }
+            }
             Some("Failed") => failed += 1,
-            _ => active_pods.push((pname, pkey.clone())),
+            _ => {
+                if pod_is_ready_active(pod) {
+                    ready_count += 1;
+                }
+                if let Some(i) = pod_idx
+                    && (i as i64) < completions
+                {
+                    active_indexes.insert(i);
+                }
+                active_pods.push((pname, pkey.clone()));
+            }
         }
     }
+
+    let effective_succeeded = if is_indexed {
+        succeeded_indexes.len() as i64
+    } else {
+        succeeded
+    };
+    let success_policy_met =
+        evaluate_success_policy(&job, &succeeded_indexes, effective_succeeded, completions);
+    let completions_met = effective_succeeded >= completions;
 
     let deadline_exceeded = active_deadline.is_some_and(|dl| {
         if dl <= 0 {
@@ -1559,22 +1838,51 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    if succeeded >= completions {
+    let terminate_active_pods = |active: &mut Vec<(String, String)>| {
+        for (pname, pkey) in active.drain(..) {
+            let _ = store.delete(pkey.as_bytes());
+            crate::pod_bridge::delete_bridged_native_pod(store, ns, &pname);
+            on_pod_deleted(store, registry, ns, &pname, ts);
+        }
+    };
+
+    if success_policy_met || completions_met {
+        terminate_active_pods(&mut active_pods);
+        ready_count = 0;
         if completion_time.is_none() {
             completion_time = Some(ts.to_string());
         }
+        let (reason, message) = if success_policy_met {
+            ("SuccessPolicy", "SuccessPolicy satisfied")
+        } else {
+            (
+                "CompletionsReached",
+                "Reached expected number of succeeded pods",
+            )
+        };
+        let scm_ts = existing_condition_transition_time(&job, "SuccessCriteriaMet")
+            .unwrap_or_else(|| ts.to_string());
+        let comp_ts =
+            existing_condition_transition_time(&job, "Complete").unwrap_or_else(|| ts.to_string());
         conditions.push(json!({
             "type": "Complete",
             "status": "True",
-            "reason": "CompletionsReached",
+            "reason": reason,
+            "message": message,
             "lastProbeTime": ts,
-            "lastTransitionTime": ts
+            "lastTransitionTime": comp_ts
+        }));
+        conditions.push(json!({
+            "type": "SuccessCriteriaMet",
+            "status": "True",
+            "reason": reason,
+            "message": message,
+            "lastProbeTime": ts,
+            "lastTransitionTime": scm_ts
         }));
     } else if deadline_exceeded {
-        for (pname, pkey) in active_pods.drain(..) {
-            let _ = store.delete(pkey.as_bytes());
-            on_pod_deleted(store, registry, ns, &pname, ts);
-        }
+        terminate_active_pods(&mut active_pods);
+        ready_count = 0;
         conditions.push(json!({
             "type": "Failed",
             "status": "True",
@@ -1584,10 +1892,8 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
             "lastTransitionTime": ts
         }));
     } else if failed > backoff_limit {
-        for (pname, pkey) in active_pods.drain(..) {
-            let _ = store.delete(pkey.as_bytes());
-            on_pod_deleted(store, registry, ns, &pname, ts);
-        }
+        terminate_active_pods(&mut active_pods);
+        ready_count = 0;
         conditions.push(json!({
             "type": "Failed",
             "status": "True",
@@ -1596,8 +1902,71 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
             "lastProbeTime": ts,
             "lastTransitionTime": ts
         }));
+    } else if suspend {
+        terminate_active_pods(&mut active_pods);
+        ready_count = 0;
+        let susp_ts =
+            existing_condition_transition_time(&job, "Suspended").unwrap_or_else(|| ts.to_string());
+        conditions.push(json!({
+            "type": "Suspended",
+            "status": "True",
+            "reason": "JobSuspended",
+            "message": "Job suspended",
+            "lastProbeTime": ts,
+            "lastTransitionTime": susp_ts
+        }));
+    } else if is_indexed {
+        let mut base_labels = BTreeMap::new();
+        base_labels.insert("job-name".to_string(), name.to_string());
+        base_labels.insert("batch.kubernetes.io/job-name".to_string(), name.to_string());
+        base_labels.insert("controller-uid".to_string(), job_uid.clone());
+        base_labels.insert(
+            "batch.kubernetes.io/controller-uid".to_string(),
+            job_uid.clone(),
+        );
+        for index in 0..(completions as usize) {
+            if (active_pods.len() as i64) >= parallelism {
+                break;
+            }
+            if succeeded_indexes.contains(&index) || active_indexes.contains(&index) {
+                continue;
+            }
+            let mut attempt = owned_pods.len() + index;
+            let cand = loop {
+                let c = format!("{name}-{index}-{}", short_suffix(&job_uid, attempt));
+                attempt += 1;
+                let pk = store_key("v1", "pods", Some(ns), &c);
+                if !existing_names.contains(&c) && store.get(pk.as_bytes()).is_none() {
+                    break c;
+                }
+            };
+            let pod_key = store_key("v1", "pods", Some(ns), &cand);
+            let mut extra = base_labels.clone();
+            extra.insert(
+                "batch.kubernetes.io/job-completion-index".to_string(),
+                index.to_string(),
+            );
+            let hostname = format!("{name}-{index}");
+            let mut pod = build_pod_from_template(
+                ns,
+                &cand,
+                &template,
+                &extra,
+                owner_ref.clone(),
+                None,
+                Some(&hostname),
+                None,
+                ts,
+            );
+            inject_job_completion_index(&mut pod, index);
+            put_json(store, &pod_key, &mut pod);
+            on_pod_changed(store, registry, ns, &pod, ts);
+            existing_names.insert(cand.clone());
+            active_indexes.insert(index);
+            active_pods.push((cand, pod_key));
+        }
     } else {
-        let remaining = (completions - succeeded).max(0);
+        let remaining = (completions - effective_succeeded).max(0);
         let target_active = parallelism.min(remaining) as usize;
         if active_pods.len() < target_active {
             let to_spawn = target_active - active_pods.len();
@@ -1605,6 +1974,12 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
             let mut spawned = 0usize;
             let mut extra = BTreeMap::new();
             extra.insert("job-name".to_string(), name.to_string());
+            extra.insert("batch.kubernetes.io/job-name".to_string(), name.to_string());
+            extra.insert("controller-uid".to_string(), job_uid.clone());
+            extra.insert(
+                "batch.kubernetes.io/controller-uid".to_string(),
+                job_uid.clone(),
+            );
             while spawned < to_spawn {
                 let cand = format!("{name}-{}", short_suffix(&job_uid, idx));
                 idx += 1;
@@ -1641,8 +2016,16 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
         status_obj.insert("completionTime".to_string(), Value::String(ct));
     }
     status_obj.insert("active".to_string(), json!(active_pods.len() as i64));
-    status_obj.insert("succeeded".to_string(), json!(succeeded));
+    status_obj.insert("succeeded".to_string(), json!(effective_succeeded));
     status_obj.insert("failed".to_string(), json!(failed));
+    status_obj.insert("ready".to_string(), json!(ready_count));
+    status_obj.insert("terminating".to_string(), json!(0i64));
+    if is_indexed {
+        status_obj.insert(
+            "completedIndexes".to_string(),
+            Value::String(format_index_ranges(&succeeded_indexes)),
+        );
+    }
     status_obj.insert("conditions".to_string(), Value::Array(conditions));
     status_obj.insert(
         "observedGeneration".to_string(),
@@ -1885,5 +2268,196 @@ mod tests {
             5
         );
         assert!(extract_scale_replicas(&json!({ "spec": { "replicas": -1 } })).is_err());
+    }
+
+    #[test]
+    fn index_range_parsing_and_formatting() {
+        let parsed = parse_index_ranges("0,2-4,6", 6);
+        assert_eq!(parsed, BTreeSet::from([0, 2, 3, 4]));
+        assert_eq!(format_index_ranges(&parsed), "0,2-4");
+        assert_eq!(format_index_ranges(&BTreeSet::from([0, 1, 2])), "0-2");
+        assert_eq!(format_index_ranges(&BTreeSet::new()), "");
+    }
+
+    #[test]
+    fn indexed_job_controller_spawns_indexed_pods_and_satisfies_success_policy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            Store::open(dir.path(), tachyk_store::StoreConfig::default()).expect("open store");
+        let registry = EndpointRegistry::new();
+        let ts = "2026-12-23T22:00:00Z";
+        let job_key = store_key("batch/v1", "jobs", Some("default"), "sp-job");
+        let mut job = json!({
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": {
+                "name": "sp-job",
+                "namespace": "default",
+                "uid": "job-uid-123",
+                "generation": 1
+            },
+            "spec": {
+                "completionMode": "Indexed",
+                "completions": 3,
+                "parallelism": 3,
+                "successPolicy": {
+                    "rules": [
+                        {
+                            "succeededIndexes": "0-1",
+                            "succeededCount": 2
+                        }
+                    ]
+                },
+                "template": {
+                    "spec": {
+                        "restartPolicy": "Never",
+                        "containers": [
+                            { "name": "worker", "image": "busybox:1.36" }
+                        ]
+                    }
+                }
+            }
+        });
+        put_json(&store, &job_key, &mut job);
+
+        reconcile_job(&store, &registry, "default", "sp-job", ts);
+
+        // Verify selector/labels populated and 3 indexed pods created.
+        let updated_job = get_json(&store, &job_key).expect("job exists");
+        assert_eq!(
+            updated_job["spec"]["selector"]["matchLabels"]["batch.kubernetes.io/controller-uid"],
+            "job-uid-123"
+        );
+        assert_eq!(updated_job["status"]["active"], 3);
+        assert_eq!(updated_job["status"]["completedIndexes"], "");
+
+        let pods = list_json(&store, &store_prefix("v1", "pods", Some("default")));
+        assert_eq!(pods.len(), 3);
+        for (_pk, pod) in &pods {
+            let idx = pod["metadata"]["annotations"]["batch.kubernetes.io/job-completion-index"]
+                .as_str()
+                .expect("index annotation");
+            assert_eq!(
+                pod["metadata"]["labels"]["batch.kubernetes.io/job-completion-index"],
+                idx
+            );
+            assert_eq!(pod["spec"]["hostname"], format!("sp-job-{idx}"));
+            let env = pod["spec"]["containers"][0]["env"].as_array().expect("env");
+            assert!(
+                env.iter()
+                    .any(|e| e["name"] == "JOB_COMPLETION_INDEX" && e["value"] == idx)
+            );
+        }
+
+        // Mark index 0 and index 1 pods as Succeeded; leave index 2 Running.
+        for (pk, mut pod) in pods {
+            let idx = pod_completion_index(&pod).unwrap();
+            let phase = if idx <= 1 { "Succeeded" } else { "Running" };
+            pod.as_object_mut()
+                .unwrap()
+                .insert("status".to_string(), json!({ "phase": phase }));
+            put_json(&store, &pk, &mut pod);
+        }
+
+        reconcile_job(
+            &store,
+            &registry,
+            "default",
+            "sp-job",
+            "2026-12-23T22:00:05Z",
+        );
+
+        let finished = get_json(&store, &job_key).expect("job exists");
+        assert_eq!(finished["status"]["succeeded"], 2);
+        assert_eq!(finished["status"]["active"], 0);
+        assert_eq!(finished["status"]["completedIndexes"], "0-1");
+        assert!(finished["status"]["completionTime"].is_string());
+        let conds = finished["status"]["conditions"]
+            .as_array()
+            .expect("conditions");
+        assert!(conds.iter().any(|c| {
+            c["type"] == "SuccessCriteriaMet"
+                && c["status"] == "True"
+                && c["reason"] == "SuccessPolicy"
+        }));
+        assert!(conds.iter().any(|c| {
+            c["type"] == "Complete" && c["status"] == "True" && c["reason"] == "SuccessPolicy"
+        }));
+    }
+
+    #[test]
+    fn indexed_job_with_success_policy_succeeds_when_all_indexes_succeed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            Store::open(dir.path(), tachyk_store::StoreConfig::default()).expect("open store");
+        let registry = EndpointRegistry::new();
+        let ts = "2026-12-23T22:10:00Z";
+        let job_key = store_key("batch/v1", "jobs", Some("default"), "all-idx-job");
+        let mut job = json!({
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": {
+                "name": "all-idx-job",
+                "namespace": "default",
+                "uid": "job-uid-456",
+                "generation": 1
+            },
+            "spec": {
+                "completionMode": "Indexed",
+                "completions": 2,
+                "parallelism": 2,
+                "successPolicy": {
+                    "rules": [
+                        {
+                            "succeededIndexes": "0-1"
+                        }
+                    ]
+                },
+                "template": {
+                    "spec": {
+                        "restartPolicy": "Never",
+                        "containers": [
+                            { "name": "worker", "image": "busybox:1.36" }
+                        ]
+                    }
+                }
+            }
+        });
+        put_json(&store, &job_key, &mut job);
+        reconcile_job(&store, &registry, "default", "all-idx-job", ts);
+
+        let pods = list_json(&store, &store_prefix("v1", "pods", Some("default")));
+        assert_eq!(pods.len(), 2);
+        for (pk, mut pod) in pods {
+            pod.as_object_mut()
+                .unwrap()
+                .insert("status".to_string(), json!({ "phase": "Succeeded" }));
+            put_json(&store, &pk, &mut pod);
+        }
+
+        reconcile_job(
+            &store,
+            &registry,
+            "default",
+            "all-idx-job",
+            "2026-12-23T22:10:04Z",
+        );
+
+        let finished = get_json(&store, &job_key).expect("job exists");
+        assert_eq!(finished["status"]["succeeded"], 2);
+        assert_eq!(finished["status"]["active"], 0);
+        assert_eq!(finished["status"]["completedIndexes"], "0-1");
+        assert!(finished["status"]["completionTime"].is_string());
+        let conds = finished["status"]["conditions"]
+            .as_array()
+            .expect("conditions");
+        assert!(conds.iter().any(|c| {
+            c["type"] == "SuccessCriteriaMet"
+                && c["status"] == "True"
+                && c["reason"] == "SuccessPolicy"
+        }));
+        assert!(conds.iter().any(|c| {
+            c["type"] == "Complete" && c["status"] == "True" && c["reason"] == "SuccessPolicy"
+        }));
     }
 }
