@@ -1165,14 +1165,13 @@ fn resolve_service_proxy_target(
         .or_else(|| explicit_port.and_then(|ep| ep.parse::<u16>().ok()));
 
     let pick_endpoint_port = |ports: &[Value]| -> Option<u16> {
-        if let Some(pname) = desired_port_name
-            && let Some(found) = ports
+        if let Some(pname) = desired_port_name {
+            return ports
                 .iter()
                 .find(|p| p.get("name").and_then(Value::as_str) == Some(pname))
                 .and_then(|p| p.get("port"))
                 .and_then(Value::as_u64)
-        {
-            return Some(found as u16);
+                .map(|p| p as u16);
         }
         if let Some(tnum) = desired_target_port_num {
             if let Some(found) = ports
@@ -1183,7 +1182,7 @@ fn resolve_service_proxy_target(
             {
                 return Some(found as u16);
             }
-            if matched_svc_port.is_some() {
+            if matched_svc_port.is_some() && ports.is_empty() {
                 return Some(tnum);
             }
         }
@@ -1421,8 +1420,7 @@ pub(crate) async fn handle_resource_proxy(
         path_and_query.push_str(q);
     }
 
-    let _ = scheme;
-    let mut stream =
+    let tcp =
         match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target_addr)).await {
             Ok(Ok(s)) => s,
             _ => {
@@ -1442,29 +1440,74 @@ pub(crate) async fn handle_resource_proxy(
         "{method} {path_and_query} HTTP/1.1\r\nHost: {target_addr}\r\n{ct_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    if stream.write_all(req_head.as_bytes()).await.is_err()
-        || (!body.is_empty() && stream.write_all(body).await.is_err())
-    {
-        return json_err_response(
-            StatusCode::BAD_GATEWAY,
-            "BadGateway",
-            "failed to send request to proxy target",
-            version,
-        );
-    }
 
-    let mut raw_resp = Vec::new();
-    if tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw_resp))
-        .await
-        .is_err()
-    {
-        return json_err_response(
-            StatusCode::GATEWAY_TIMEOUT,
-            "Timeout",
-            "proxy target timed out",
-            version,
-        );
-    }
+    let raw_resp = if scheme.eq_ignore_ascii_case("https") {
+        let tls_cfg = insecure_proxy_tls_config();
+        let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+        let server_name = rustls::pki_types::ServerName::from(target_addr.ip());
+        let mut tls_stream =
+            match tokio::time::timeout(Duration::from_secs(3), connector.connect(server_name, tcp))
+                .await
+            {
+                Ok(Ok(s)) => s,
+                _ => {
+                    return json_err_response(
+                        StatusCode::BAD_GATEWAY,
+                        "BadGateway",
+                        &format!("TLS handshake failed for proxy target {target_addr}"),
+                        version,
+                    );
+                }
+            };
+        if tls_stream.write_all(req_head.as_bytes()).await.is_err()
+            || (!body.is_empty() && tls_stream.write_all(body).await.is_err())
+        {
+            return json_err_response(
+                StatusCode::BAD_GATEWAY,
+                "BadGateway",
+                "failed to send request to proxy target",
+                version,
+            );
+        }
+        let mut buf = Vec::new();
+        if tokio::time::timeout(Duration::from_secs(5), tls_stream.read_to_end(&mut buf))
+            .await
+            .is_err()
+        {
+            return json_err_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "Timeout",
+                "proxy target timed out",
+                version,
+            );
+        }
+        buf
+    } else {
+        let mut stream = tcp;
+        if stream.write_all(req_head.as_bytes()).await.is_err()
+            || (!body.is_empty() && stream.write_all(body).await.is_err())
+        {
+            return json_err_response(
+                StatusCode::BAD_GATEWAY,
+                "BadGateway",
+                "failed to send request to proxy target",
+                version,
+            );
+        }
+        let mut buf = Vec::new();
+        if tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf))
+            .await
+            .is_err()
+        {
+            return json_err_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "Timeout",
+                "proxy target timed out",
+                version,
+            );
+        }
+        buf
+    };
 
     let Some(split_pos) = raw_resp.windows(4).position(|w| w == b"\r\n\r\n") else {
         return json_err_response(
@@ -1475,7 +1518,7 @@ pub(crate) async fn handle_resource_proxy(
         );
     };
     let head_str = String::from_utf8_lossy(&raw_resp[..split_pos]);
-    let resp_body = Bytes::copy_from_slice(&raw_resp[split_pos + 4..]);
+    let raw_body = &raw_resp[split_pos + 4..];
 
     let mut lines = head_str.split("\r\n");
     let status_code = lines
@@ -1485,32 +1528,141 @@ pub(crate) async fn handle_resource_proxy(
         .and_then(|c| StatusCode::from_u16(c).ok())
         .unwrap_or(StatusCode::OK);
 
-    let mut resp = Response::new(ShimBody::Full(Some(resp_body)));
-    *resp.status_mut() = status_code;
-    *resp.version_mut() = version;
+    let mut is_chunked = false;
+    let mut forwarded_headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let k_lower = k.trim().to_ascii_lowercase();
-            if k_lower == "content-type"
-                && let Ok(hv) = HeaderValue::from_str(v.trim())
-            {
-                resp.headers_mut().insert(CONTENT_TYPE, hv);
-            } else if k_lower.starts_with("x-")
+            let val_trimmed = v.trim();
+            if k_lower == "transfer-encoding" {
+                if val_trimmed.to_ascii_lowercase().contains("chunked") {
+                    is_chunked = true;
+                }
+                continue;
+            }
+            if (matches!(
+                k_lower.as_str(),
+                "content-type"
+                    | "location"
+                    | "set-cookie"
+                    | "cache-control"
+                    | "vary"
+                    | "www-authenticate"
+            ) || k_lower.starts_with("x-"))
                 && let (Ok(hn), Ok(hv)) = (
                     HeaderName::from_bytes(k.trim().as_bytes()),
-                    HeaderValue::from_str(v.trim()),
+                    HeaderValue::from_str(val_trimmed),
                 )
             {
-                resp.headers_mut().insert(hn, hv);
+                forwarded_headers.push((hn, hv));
             }
         }
     }
+
+    let resp_body = if is_chunked {
+        match decode_chunked_body(raw_body) {
+            Some(decoded) => Bytes::from(decoded),
+            None => Bytes::copy_from_slice(raw_body),
+        }
+    } else {
+        Bytes::copy_from_slice(raw_body)
+    };
+
+    let mut resp = Response::new(ShimBody::Full(Some(resp_body)));
+    *resp.status_mut() = status_code;
+    *resp.version_mut() = version;
+    for (hn, hv) in forwarded_headers {
+        resp.headers_mut().append(hn, hv);
+    }
     resp
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body (RFC 9112 Section 7.1).
+fn decode_chunked_body(mut input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len());
+    loop {
+        let crlf = input.windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&input[..crlf]).ok()?;
+        let hex_part = size_line.split(';').next()?.trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16).ok()?;
+        input = &input[crlf + 2..];
+        if chunk_len == 0 {
+            return Some(out);
+        }
+        if input.len() < chunk_len + 2 {
+            return None;
+        }
+        out.extend_from_slice(&input[..chunk_len]);
+        if &input[chunk_len..chunk_len + 2] != b"\r\n" {
+            return None;
+        }
+        input = &input[chunk_len + 2..];
+    }
+}
+
+#[derive(Debug)]
+struct InsecureProxyCertVerifier;
+
+impl rustls::client::danger::ServerCertVerifier for InsecureProxyCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn insecure_proxy_tls_config() -> Arc<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("valid default TLS versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(InsecureProxyCertVerifier))
+        .with_no_client_auth();
+    Arc::new(cfg)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_chunked_body_decodes_multi_chunk_json_and_extensions() {
+        let raw = b"10;ext=1\r\n{\"status\":\"ok\", \r\n7\r\n\"n\":42}\r\n0\r\n\r\n";
+        let decoded = decode_chunked_body(raw).expect("valid chunked body");
+        let parsed: Value = serde_json::from_slice(&decoded).expect("clean JSON after unchunking");
+        assert_eq!(parsed["status"], "ok");
+        assert_eq!(parsed["n"], 42);
+    }
 
     #[test]
     fn rfc6455_websocket_accept_key_matches_spec_vector() {
