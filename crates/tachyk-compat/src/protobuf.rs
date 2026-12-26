@@ -3713,6 +3713,7 @@ fn decode_pod_spec(buf: &[u8]) -> Result<Value, String> {
     let mut node_selector = Map::new();
     let mut pull_secrets = Vec::new();
     let mut tolerations = Vec::new();
+    let mut host_aliases = Vec::new();
 
     while !sr.is_eof() {
         let (sf, swt) = sr.read_tag()?;
@@ -3805,6 +3806,25 @@ fn decode_pod_spec(buf: &[u8]) -> Result<Value, String> {
                     spec.insert("securityContext".to_string(), sc);
                 }
             }
+            (23, 2) => {
+                let mut hr = PbReader::new(sr.read_bytes()?);
+                let mut hm = Map::new();
+                let mut hostnames = Vec::new();
+                while !hr.is_eof() {
+                    let (hf, hwt) = hr.read_tag()?;
+                    match (hf, hwt) {
+                        (1, 2) => insert_non_empty(&mut hm, "ip", hr.read_string()?),
+                        (2, 2) => hostnames.push(Value::String(hr.read_string()?)),
+                        _ => hr.skip_field(hwt)?,
+                    }
+                }
+                if !hostnames.is_empty() {
+                    hm.insert("hostnames".to_string(), Value::Array(hostnames));
+                }
+                if !hm.is_empty() {
+                    host_aliases.push(Value::Object(hm));
+                }
+            }
             (24, 2) => insert_non_empty(&mut spec, "priorityClassName", sr.read_string()?),
             (39, 2) => {
                 let res = decode_resource_requirements(sr.read_bytes()?)?;
@@ -3841,6 +3861,9 @@ fn decode_pod_spec(buf: &[u8]) -> Result<Value, String> {
     }
     if !tolerations.is_empty() {
         spec.insert("tolerations".to_string(), Value::Array(tolerations));
+    }
+    if !host_aliases.is_empty() {
+        spec.insert("hostAliases".to_string(), Value::Array(host_aliases));
     }
     Ok(Value::Object(spec))
 }
@@ -6383,5 +6406,27 @@ mod tests {
         assert_eq!(d["items"][1]["path"], "cpu_limit");
         assert_eq!(d["items"][1]["resourceFieldRef"]["containerName"], "app");
         assert_eq!(d["items"][1]["resourceFieldRef"]["resource"], "limits.cpu");
+    }
+
+    #[test]
+    fn decodes_pod_host_aliases_protobuf() {
+        let mut ha = Vec::new();
+        write_bytes_field(&mut ha, 1, b"123.45.67.89");
+        write_bytes_field(&mut ha, 2, b"foo");
+        write_bytes_field(&mut ha, 2, b"bar");
+
+        let mut spec = Vec::new();
+        write_bytes_field(&mut spec, 23, &ha);
+
+        let mut meta = Vec::new();
+        write_bytes_field(&mut meta, 1, b"ha-pod");
+
+        let mut pod_raw = Vec::new();
+        write_bytes_field(&mut pod_raw, 1, &meta);
+        write_bytes_field(&mut pod_raw, 2, &spec);
+
+        let pod = decode_k8s_protobuf(&wrap_unknown("v1", "Pod", &pod_raw), "v1", "Pod").unwrap();
+        assert_eq!(pod["spec"]["hostAliases"][0]["ip"], "123.45.67.89");
+        assert_eq!(pod["spec"]["hostAliases"][0]["hostnames"], json!(["foo", "bar"]));
     }
 }

@@ -293,6 +293,17 @@ pub struct ContainerSecurityContext {
     pub run_as_non_root: Option<bool>,
     #[serde(default)]
     pub read_only_root_filesystem: Option<bool>,
+    #[serde(default)]
+    pub privileged: Option<bool>,
+    #[serde(default)]
+    pub allow_privilege_escalation: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PodHostAlias {
+    pub ip: String,
+    #[serde(default)]
+    pub hostnames: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -317,6 +328,7 @@ const INTERNAL_CONTROL_ENV_KEYS: &[&str] = &[
     "TACHYK_POD_VOLUMES_DIR",
     "TACHYK_COMBINED_LOG",
     "TACHYK_SECURITY_CONTEXT_JSON",
+    "TACHYK_HOST_ALIASES_JSON",
 ];
 
 fn is_internal_control_env(k: &str) -> bool {
@@ -1038,6 +1050,36 @@ pub fn build_oci_config_json(
         ),
     ];
 
+    let oci_hostname = sanitize_oci_hostname(&pod.name);
+    if work_mount_src.is_dir() {
+        let hosts_path = work_mount_src.join("hosts");
+        let mut hosts_content = format!(
+            "# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n127.0.0.1\t{oci_hostname}\n"
+        );
+        if let Some(raw_ha) = pod.runtime_spec.env.get("TACHYK_HOST_ALIASES_JSON")
+            && let Ok(aliases) = serde_json::from_str::<Vec<PodHostAlias>>(raw_ha)
+            && !aliases.is_empty()
+        {
+            hosts_content.push_str("# Entries added by HostAliases.\n");
+            for alias in aliases {
+                if !alias.ip.is_empty() && !alias.hostnames.is_empty() {
+                    hosts_content.push_str(&format!("{}\t{}\n", alias.ip, alias.hostnames.join("\t")));
+                }
+            }
+        }
+        if fs::write(&hosts_path, hosts_content.as_bytes()).is_ok() {
+            mounts.push(format!(
+                r#"    {{
+      "destination": "/etc/hosts",
+      "type": "bind",
+      "source": {},
+      "options": ["rbind", "rw"]
+    }}"#,
+                json_escape(&hosts_path.to_string_lossy()),
+            ));
+        }
+    }
+
     for dir in host_bind_mounts {
         let esc = json_escape(dir);
         mounts.push(format!(
@@ -1173,7 +1215,7 @@ pub fn build_oci_config_json(
     "args": [{}],
     "env": [{}],
     "cwd": {},
-    "noNewPrivileges": true,
+    "noNewPrivileges": {},{}
     "rlimits": [
       {{ "type": "RLIMIT_NOFILE", "hard": 4096, "soft": 4096 }}
     ]
@@ -1194,6 +1236,17 @@ pub fn build_oci_config_json(
         argv.join(", "),
         envs.join(", "),
         json_escape(cwd),
+        sec_ctx.allow_privilege_escalation == Some(false),
+        if sec_ctx.privileged == Some(true) {
+            ""
+        } else {
+            r#"
+    "capabilities": {
+      "bounding": ["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FSETID", "CAP_FOWNER", "CAP_MKNOD", "CAP_NET_RAW", "CAP_SETGID", "CAP_SETUID", "CAP_SETFCAP", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_KILL", "CAP_AUDIT_WRITE"],
+      "effective": ["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FSETID", "CAP_FOWNER", "CAP_MKNOD", "CAP_NET_RAW", "CAP_SETGID", "CAP_SETUID", "CAP_SETFCAP", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_KILL", "CAP_AUDIT_WRITE"],
+      "permitted": ["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FSETID", "CAP_FOWNER", "CAP_MKNOD", "CAP_NET_RAW", "CAP_SETGID", "CAP_SETUID", "CAP_SETFCAP", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_KILL", "CAP_AUDIT_WRITE"]
+    },"#
+        },
         json_escape(root_path),
         root_readonly,
         json_escape(&sanitize_oci_hostname(&pod.name)),
@@ -1887,5 +1940,45 @@ mod oci_tests {
                 .any(|m| m["destination"] == "/cache" && m["type"] == "tmpfs"),
             "expected tmpfs mount for Memory emptyDir: {cfg_str}"
         );
+    }
+
+    #[test]
+    fn oci_config_renders_managed_hosts_with_aliases_and_unprivileged_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pod = Pod {
+            namespace: "default".to_string(),
+            name: "alias-pod".to_string(),
+            ..Pod::default()
+        };
+        pod.runtime_spec
+            .env
+            .insert("TACHYK_ROOTFS".to_string(), "/tmp/fake-rootfs".to_string());
+        pod.runtime_spec.env.insert(
+            "TACHYK_HOST_ALIASES_JSON".to_string(),
+            r#"[{"ip":"123.45.67.89","hostnames":["foo","bar"]}]"#.to_string(),
+        );
+        pod.runtime_spec.env.insert(
+            "TACHYK_SECURITY_CONTEXT_JSON".to_string(),
+            r#"{"privileged":false,"allow_privilege_escalation":false}"#.to_string(),
+        );
+        let cfg = build_oci_config_json(
+            "rootfs",
+            dir.path(),
+            &[],
+            "/bin/true",
+            &[],
+            "node-1",
+            &pod,
+            0,
+            0,
+        );
+        assert!(cfg.contains(r#""destination": "/etc/hosts""#));
+        assert!(cfg.contains(r#""noNewPrivileges": true"#));
+        assert!(cfg.contains(r#""CAP_NET_BIND_SERVICE""#));
+        assert!(!cfg.contains("CAP_NET_ADMIN"));
+        assert!(!cfg.contains("TACHYK_HOST_ALIASES_JSON"));
+        let hosts = fs::read_to_string(dir.path().join("hosts")).unwrap();
+        assert!(hosts.contains("127.0.0.1\tlocalhost"));
+        assert!(hosts.contains("123.45.67.89\tfoo\tbar"));
     }
 }
