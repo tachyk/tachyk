@@ -546,4 +546,37 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn resolves_non_utf8_binary_secret_key_in_secret_key_ref_and_env_from() {
+        let ctx = PodDownwardContext::default();
+        let mut lookup = EnvLookupData::default();
+        let binary: Vec<u8> = vec![0x00, 0x01, 0xff, 0xfe];
+        let mut sec = BTreeMap::new();
+        sec.insert("data-binary-1".to_string(), binary.clone());
+        lookup.secrets.insert("bin-sec".to_string(), sec);
+
+        let env_from = vec![EnvFromEntry {
+            prefix: Some("FROM_".to_string()),
+            source: EnvFromSource::SecretRef {
+                name: "bin-sec".to_string(),
+                optional: false,
+            },
+        }];
+        let env_vars = vec![EnvVarSpec {
+            name: "BIN_ENV".to_string(),
+            value: None,
+            value_from: Some(EnvVarSource::SecretKeyRef {
+                name: "bin-sec".to_string(),
+                key: "data-binary-1".to_string(),
+                optional: false,
+            }),
+        }];
+
+        let resolved =
+            resolve_container_env(&env_from, &env_vars, &ctx, None, &lookup).unwrap();
+        let expected = String::from_utf8_lossy(&binary).into_owned();
+        assert_eq!(resolved["BIN_ENV"], expected);
+        assert_eq!(resolved["FROM_data-binary-1"], expected);
+    }
 }

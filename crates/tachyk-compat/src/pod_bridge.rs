@@ -790,6 +790,84 @@ fn resolve_container_env(
         api_port.to_string(),
     );
 
+    if let Some(ef_arr) = container.get("envFrom").and_then(Value::as_array) {
+        for ef in ef_arr {
+            let prefix = ef.get("prefix").and_then(Value::as_str).unwrap_or("");
+            if let Some(cmr) = ef.get("configMapRef").and_then(Value::as_object) {
+                let cm_name = cmr.get("name").and_then(Value::as_str).unwrap_or("");
+                let optional = cmr
+                    .get("optional")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let cm_key = format!("k8s/v1/configmaps/{ns}/{cm_name}");
+                match store
+                    .get(cm_key.as_bytes())
+                    .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+                {
+                    Some(v) => {
+                        if let Some(data) = v.get("data").and_then(Value::as_object) {
+                            for (k, val) in data {
+                                if let Some(s) = val.as_str() {
+                                    env.insert(format!("{prefix}{k}"), s.to_string());
+                                }
+                            }
+                        }
+                        if let Some(bdata) = v.get("binaryData").and_then(Value::as_object) {
+                            for (k, val) in bdata {
+                                if let Some(b64) = val.as_str()
+                                    && let Ok(bytes) = BASE64_STD.decode(b64)
+                                {
+                                    env.insert(
+                                        format!("{prefix}{k}"),
+                                        String::from_utf8_lossy(&bytes).into_owned(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    None if !optional => {
+                        return Err(format!("configmap \"{cm_name}\" not found"));
+                    }
+                    None => {}
+                }
+            } else if let Some(sr) = ef.get("secretRef").and_then(Value::as_object) {
+                let sec_name = sr.get("name").and_then(Value::as_str).unwrap_or("");
+                let optional = sr.get("optional").and_then(Value::as_bool).unwrap_or(false);
+                let sec_key = format!("k8s/v1/secrets/{ns}/{sec_name}");
+                match store
+                    .get(sec_key.as_bytes())
+                    .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+                {
+                    Some(v) => {
+                        if let Some(data) = v.get("data").and_then(Value::as_object) {
+                            for (k, val) in data {
+                                if let Some(b64) = val.as_str()
+                                    && let Ok(bytes) = BASE64_STD.decode(b64)
+                                {
+                                    env.insert(
+                                        format!("{prefix}{k}"),
+                                        String::from_utf8_lossy(&bytes).into_owned(),
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(sdata) = v.get("stringData").and_then(Value::as_object) {
+                            for (k, val) in sdata {
+                                if let Some(s) = val.as_str() {
+                                    env.insert(format!("{prefix}{k}"), s.to_string());
+                                }
+                            }
+                        }
+                    }
+                    None if !optional => {
+                        return Err(format!("secret \"{sec_name}\" not found"));
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
     if let Some(ev_arr) = container.get("env").and_then(Value::as_array) {
         for e in ev_arr {
             let Some(ek) = e
@@ -822,6 +900,13 @@ fn resolve_container_env(
                                 .and_then(|d| d.get(key))
                                 .and_then(Value::as_str)
                                 .map(ToString::to_string)
+                                .or_else(|| {
+                                    v.get("binaryData")
+                                        .and_then(|d| d.get(key))
+                                        .and_then(Value::as_str)
+                                        .and_then(|b64| BASE64_STD.decode(b64).ok())
+                                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                                })
                         });
                     match val {
                         Some(v) => {
@@ -847,7 +932,13 @@ fn resolve_container_env(
                                 .and_then(|d| d.get(key))
                                 .and_then(Value::as_str)
                                 .and_then(|b64| BASE64_STD.decode(b64).ok())
-                                .and_then(|b| String::from_utf8(b).ok())
+                                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                                .or_else(|| {
+                                    v.get("stringData")
+                                        .and_then(|d| d.get(key))
+                                        .and_then(Value::as_str)
+                                        .map(ToString::to_string)
+                                })
                         });
                     match val {
                         Some(v) => {
@@ -2021,5 +2112,98 @@ mod tests {
         .unwrap();
         let sec_vol_deleted = vols_deleted.iter().find(|v| v.name == "opt-sec").unwrap();
         assert!(sec_vol_deleted.files.is_empty());
+    }
+
+    #[test]
+    fn binary_secret_key_resolves_in_secret_key_ref_and_env_from() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let signer = TokenSigner::new_random();
+
+        let binary_bytes: &[u8] = &[0x00, 0x01, 0xff, 0xfe];
+        let secret = json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": { "name": "bin-secret", "namespace": "default" },
+            "type": "Opaque",
+            "data": {
+                "data-binary-1": BASE64_STD.encode(binary_bytes)
+            },
+            "stringData": {
+                "plain-key": "hello"
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/secrets/default/bin-secret".to_vec(),
+                serde_json::to_vec(&secret).unwrap(),
+            )
+            .unwrap();
+
+        let mut pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "bin-env-pod", "namespace": "default" },
+            "spec": {
+                "containers": [{
+                    "name": "app",
+                    "image": "busybox",
+                    "envFrom": [
+                        {
+                            "prefix": "SEC_",
+                            "secretRef": { "name": "bin-secret" }
+                        },
+                        {
+                            "secretRef": { "name": "missing-secret", "optional": true }
+                        }
+                    ],
+                    "env": [
+                        {
+                            "name": "BIN_VAL",
+                            "valueFrom": {
+                                "secretKeyRef": {
+                                    "name": "bin-secret",
+                                    "key": "data-binary-1"
+                                }
+                            }
+                        },
+                        {
+                            "name": "OPT_MISSING",
+                            "valueFrom": {
+                                "secretKeyRef": {
+                                    "name": "bin-secret",
+                                    "key": "does-not-exist",
+                                    "optional": true
+                                }
+                            }
+                        }
+                    ]
+                }]
+            }
+        });
+
+        project_k8s_pod_to_native(&store, &signer, 6443, "default", "bin-env-pod", &mut pod, "node-1");
+        assert_ne!(
+            pod.pointer("/status/phase").and_then(Value::as_str),
+            Some("Failed"),
+            "binary secret key must not trigger CreateContainerConfigError: {pod}"
+        );
+
+        let nkey = pod_key("default", "bin-env-pod");
+        let native = Pod::decode(&store.get(nkey.as_bytes()).unwrap().value).unwrap();
+        let containers: Vec<ResolvedContainerSpec> = serde_json::from_str(
+            native
+                .runtime_spec
+                .env
+                .get("TACHYK_CONTAINERS_JSON")
+                .unwrap(),
+        )
+        .unwrap();
+        let cenv = &containers[0].env;
+        let expected_lossy = String::from_utf8_lossy(binary_bytes).into_owned();
+        assert_eq!(cenv.get("BIN_VAL"), Some(&expected_lossy));
+        assert_eq!(cenv.get("SEC_data-binary-1"), Some(&expected_lossy));
+        assert_eq!(cenv.get("SEC_plain-key").map(String::as_str), Some("hello"));
+        assert!(!cenv.contains_key("OPT_MISSING"));
     }
 }

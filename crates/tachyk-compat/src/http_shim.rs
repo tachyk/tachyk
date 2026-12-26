@@ -3783,6 +3783,35 @@ fn enrich_object(obj: &mut Value, meta: &ResourceMeta, ns: Option<&str>, name: &
                 Value::String(rev.to_string()),
             );
         }
+        if meta.api_version == "v1" && meta.kind == "Secret" {
+            normalize_secret_string_data(root);
+        }
+    }
+}
+
+fn normalize_secret_string_data(root: &mut Map<String, Value>) {
+    let Some(sdata) = root.remove("stringData") else {
+        return;
+    };
+    let Some(smap) = sdata.as_object() else {
+        return;
+    };
+    if smap.is_empty() {
+        return;
+    }
+    let data_entry = root
+        .entry("data".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(dmap) = data_entry.as_object_mut() {
+        use base64::Engine as _;
+        for (k, v) in smap {
+            if let Some(s) = v.as_str() {
+                dmap.insert(
+                    k.clone(),
+                    Value::String(base64::engine::general_purpose::STANDARD.encode(s.as_bytes())),
+                );
+            }
+        }
     }
 }
 

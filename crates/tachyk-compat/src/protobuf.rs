@@ -3425,6 +3425,25 @@ mod tests {
         assert_eq!(sec_val["type"], "Opaque");
         assert_eq!(sec_val["data"]["token"], BASE64_STD.encode(b"s3cr3t"));
 
+        // Secret with non-UTF-8 binary data key
+        let mut bkv = Vec::new();
+        write_bytes_field(&mut bkv, 1, b"data-binary-1");
+        write_bytes_field(&mut bkv, 2, &[0x00, 0x01, 0xff, 0xfe]);
+        let mut bin_sec_raw = Vec::new();
+        write_bytes_field(&mut bin_sec_raw, 1, &pb_object_meta("bin-sec", "default"));
+        write_bytes_field(&mut bin_sec_raw, 2, &bkv);
+        write_bytes_field(&mut bin_sec_raw, 3, b"Opaque");
+        let bin_sec_val = decode_k8s_protobuf(
+            &wrap_unknown("v1", "Secret", &bin_sec_raw),
+            "v1",
+            "Secret",
+        )
+        .unwrap();
+        assert_eq!(
+            bin_sec_val["data"]["data-binary-1"],
+            BASE64_STD.encode([0x00u8, 0x01, 0xff, 0xfe])
+        );
+
         // DeleteOptions
         let mut del_raw = Vec::new();
         write_varint_field(&mut del_raw, 1, 0);
