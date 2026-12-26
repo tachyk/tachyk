@@ -6484,4 +6484,189 @@ mod tests {
         let _ = tx.send(());
         let _ = srv.await;
     }
+
+    #[tokio::test]
+    async fn k8s_http_shim_mutating_admission_policy_and_binding_v1_discovery_crud_and_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // 1. Legacy discovery for admissionregistration.k8s.io/v1 lists both resources.
+        let (st_disc, disc_body) =
+            http_req(addr, "GET", "/apis/admissionregistration.k8s.io/v1", None).await;
+        assert_eq!(st_disc, 200, "legacy discovery failed: {disc_body}");
+        let disc: Value = serde_json::from_str(&disc_body).unwrap();
+        let names: Vec<&str> = disc["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["name"].as_str())
+            .collect();
+        assert!(
+            names.contains(&"mutatingadmissionpolicies"),
+            "missing mutatingadmissionpolicies in v1 discovery: {names:?}"
+        );
+        assert!(
+            names.contains(&"mutatingadmissionpolicybindings"),
+            "missing mutatingadmissionpolicybindings in v1 discovery: {names:?}"
+        );
+
+        // 2. Aggregated discovery (/apis) also includes both under admissionregistration.k8s.io/v1.
+        let (st_agg, agg_body) = http_req_with_headers(
+            addr,
+            "GET",
+            "/apis",
+            &[(
+                "Accept",
+                "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList",
+            )],
+            None,
+        )
+        .await;
+        assert_eq!(st_agg, 200, "aggregated discovery failed: {agg_body}");
+        let agg: Value = serde_json::from_str(&agg_body).unwrap();
+        let adm_group = agg["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["metadata"]["name"] == "admissionregistration.k8s.io")
+            .expect("missing admissionregistration.k8s.io in aggregated discovery");
+        let v1_ver = adm_group["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["version"] == "v1")
+            .expect("missing v1 version");
+        let agg_names: Vec<&str> = v1_ver["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["resource"].as_str())
+            .collect();
+        assert!(agg_names.contains(&"mutatingadmissionpolicies"));
+        assert!(agg_names.contains(&"mutatingadmissionpolicybindings"));
+
+        // 3. CRUD on MutatingAdmissionPolicy (v1).
+        let policy_body = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "MutatingAdmissionPolicy",
+            "metadata": { "name": "add-env-label" },
+            "spec": {
+                "failurePolicy": "Fail",
+                "matchConstraints": {
+                    "resourceRules": [{
+                        "apiGroups": ["apps"],
+                        "apiVersions": ["v1"],
+                        "operations": ["CREATE"],
+                        "resources": ["deployments"]
+                    }]
+                },
+                "mutations": [{
+                    "patchType": "ApplyConfiguration",
+                    "applyConfiguration": {
+                        "object": {
+                            "metadata": {
+                                "labels": { "mutated-by": "v1-policy" }
+                            }
+                        }
+                    }
+                }]
+            }
+        })
+        .to_string();
+        let (st_pol, pol_resp) = http_req(
+            addr,
+            "POST",
+            "/apis/admissionregistration.k8s.io/v1/mutatingadmissionpolicies",
+            Some(&policy_body),
+        )
+        .await;
+        assert_eq!(st_pol, 201, "policy create failed: {pol_resp}");
+
+        // 4. CRUD on MutatingAdmissionPolicyBinding (v1).
+        let binding_body = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "MutatingAdmissionPolicyBinding",
+            "metadata": { "name": "bind-add-env-label" },
+            "spec": {
+                "policyName": "add-env-label"
+            }
+        })
+        .to_string();
+        let (st_bind, bind_resp) = http_req(
+            addr,
+            "POST",
+            "/apis/admissionregistration.k8s.io/v1/mutatingadmissionpolicybindings",
+            Some(&binding_body),
+        )
+        .await;
+        assert_eq!(st_bind, 201, "binding create failed: {bind_resp}");
+
+        // 5. Watch on mutatingadmissionpolicybindings returns existing/added binding cleanly.
+        let (st_watch, watch_resp) = http_req(
+            addr,
+            "GET",
+            "/apis/admissionregistration.k8s.io/v1/mutatingadmissionpolicybindings?watch=true&resourceVersion=0&timeoutSeconds=1",
+            None,
+        )
+        .await;
+        assert_eq!(st_watch, 200, "watch failed: {watch_resp}");
+        assert!(watch_resp.contains("bind-add-env-label"));
+
+        // 6. Verify policy + binding actively mutates a newly created Deployment.
+        let dep_body = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": { "name": "mutated-dep", "namespace": "default" },
+            "spec": {
+                "replicas": 1,
+                "selector": { "matchLabels": { "app": "demo" } },
+                "template": {
+                    "metadata": { "labels": { "app": "demo" } },
+                    "spec": { "containers": [{ "name": "c", "image": "busybox" }] }
+                }
+            }
+        })
+        .to_string();
+        let (st_dep, dep_resp) = http_req(
+            addr,
+            "POST",
+            "/apis/apps/v1/namespaces/default/deployments",
+            Some(&dep_body),
+        )
+        .await;
+        assert_eq!(st_dep, 201, "deployment create failed: {dep_resp}");
+        let dep: Value = serde_json::from_str(&dep_resp).unwrap();
+        assert_eq!(dep["metadata"]["labels"]["mutated-by"], "v1-policy");
+
+        // 7. Delete binding and policy cleanly.
+        let (st_db, _) = http_req(
+            addr,
+            "DELETE",
+            "/apis/admissionregistration.k8s.io/v1/mutatingadmissionpolicybindings/bind-add-env-label",
+            None,
+        )
+        .await;
+        assert_eq!(st_db, 200);
+        let (st_dp, _) = http_req(
+            addr,
+            "DELETE",
+            "/apis/admissionregistration.k8s.io/v1/mutatingadmissionpolicies/add-env-label",
+            None,
+        )
+        .await;
+        assert_eq!(st_dp, 200);
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
 }

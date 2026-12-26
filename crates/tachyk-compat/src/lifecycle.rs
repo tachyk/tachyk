@@ -158,7 +158,10 @@ fn cleanup_side_registries(key: &str, crds: &CrdRegistry, admission: &AdmissionR
         return;
     };
     let parts: Vec<&str> = rest.split('/').collect();
-    if parts.len() == 4 && parts[0] == "admissionregistration.k8s.io" && parts[1] == "v1" {
+    if parts.len() == 4
+        && parts[0] == "admissionregistration.k8s.io"
+        && (parts[1] == "v1" || parts[1] == "v1beta1")
+    {
         let _ = ADMISSION_GROUP_VERSION;
         admission.remove_by_name(parts[2], parts[3]);
     } else if parts.len() == 4
