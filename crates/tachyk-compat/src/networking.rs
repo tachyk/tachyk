@@ -489,8 +489,11 @@ fn extract_service_ports(svc_obj: &Value) -> Vec<ServicePortSpec> {
             let port = p.get("port").and_then(Value::as_u64)? as u16;
             let target_port = p
                 .get("targetPort")
-                .and_then(Value::as_u64)
-                .map(|v| v as u16)
+                .and_then(|tp| {
+                    tp.as_u64()
+                        .and_then(|v| u16::try_from(v).ok())
+                        .or_else(|| tp.as_str().and_then(|s| s.parse::<u16>().ok()))
+                })
                 .unwrap_or(port);
             let name = p
                 .get("name")
