@@ -202,6 +202,12 @@ pub enum ProbeAction {
         host: String,
         port: u16,
     },
+    Grpc {
+        host: String,
+        port: u16,
+        #[serde(default)]
+        service: String,
+    },
     Exec {
         command: Vec<String>,
         #[serde(default)]
@@ -420,6 +426,11 @@ pub async fn execute_probe(action: &ProbeAction, timeout: Duration) -> ProbeChec
                 Err(_) => Err("tcp probe timed out".to_string()),
             }
         }
+        ProbeAction::Grpc {
+            host,
+            port,
+            service,
+        } => grpc_health_check(host, *port, service, timeout).await,
         ProbeAction::HttpGet {
             host,
             port,
@@ -536,6 +547,239 @@ async fn http_get_plain(
     match tokio::time::timeout(timeout, work).await {
         Ok(inner) => inner,
         Err(_) => Err("http probe timed out".to_string()),
+    }
+}
+
+fn encode_hpack_literal_name(out: &mut Vec<u8>, name: &str, value: &str) {
+    out.push(0x00); // Literal Header Field without Indexing - New Name
+    encode_hpack_string(out, name.as_bytes());
+    encode_hpack_string(out, value.as_bytes());
+}
+
+fn encode_hpack_string(out: &mut Vec<u8>, bytes: &[u8]) {
+    let mut len = bytes.len();
+    if len < 127 {
+        out.push(len as u8);
+    } else {
+        out.push(0x7f);
+        len -= 127;
+        while len >= 128 {
+            out.push(((len & 0x7f) | 0x80) as u8);
+            len >>= 7;
+        }
+        out.push(len as u8);
+    }
+    out.extend_from_slice(bytes);
+}
+
+fn write_h2_frame(out: &mut Vec<u8>, frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) {
+    let len = payload.len();
+    out.push(((len >> 16) & 0xff) as u8);
+    out.push(((len >> 8) & 0xff) as u8);
+    out.push((len & 0xff) as u8);
+    out.push(frame_type);
+    out.push(flags);
+    out.extend_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());
+    out.extend_from_slice(payload);
+}
+
+fn encode_grpc_health_request(service: &str) -> Vec<u8> {
+    let mut proto = Vec::new();
+    if !service.is_empty() {
+        proto.push(0x0a); // field 1 (string service), wire type 2
+        let mut len = service.len();
+        while len >= 0x80 {
+            proto.push(((len & 0x7f) | 0x80) as u8);
+            len >>= 7;
+        }
+        proto.push(len as u8);
+        proto.extend_from_slice(service.as_bytes());
+    }
+    let mut framed = Vec::with_capacity(5 + proto.len());
+    framed.push(0x00); // uncompressed
+    framed.extend_from_slice(&(proto.len() as u32).to_be_bytes());
+    framed.extend_from_slice(&proto);
+    framed
+}
+
+fn parse_grpc_health_serving_status(grpc_payload: &[u8]) -> Result<u64, String> {
+    if grpc_payload.len() < 5 {
+        return Err(format!(
+            "grpc health response too short ({} bytes)",
+            grpc_payload.len()
+        ));
+    }
+    if grpc_payload[0] != 0 {
+        return Err("compressed grpc health response not supported".to_string());
+    }
+    let msg_len = u32::from_be_bytes([
+        grpc_payload[1],
+        grpc_payload[2],
+        grpc_payload[3],
+        grpc_payload[4],
+    ]) as usize;
+    if grpc_payload.len() < 5 + msg_len {
+        return Err("truncated grpc health response frame".to_string());
+    }
+    let msg = &grpc_payload[5..5 + msg_len];
+    let mut idx = 0usize;
+    let mut status = 0u64; // UNKNOWN
+    while idx < msg.len() {
+        let tag = msg[idx];
+        idx += 1;
+        let field_num = tag >> 3;
+        let wire_type = tag & 0x07;
+        if wire_type == 0 {
+            let mut val = 0u64;
+            let mut shift = 0u32;
+            while idx < msg.len() {
+                let b = msg[idx];
+                idx += 1;
+                val |= u64::from(b & 0x7f) << shift;
+                if b & 0x80 == 0 {
+                    break;
+                }
+                shift = shift.saturating_add(7);
+            }
+            if field_num == 1 {
+                status = val;
+            }
+        } else if wire_type == 2 {
+            let mut len = 0usize;
+            let mut shift = 0u32;
+            while idx < msg.len() {
+                let b = msg[idx];
+                idx += 1;
+                len |= ((b & 0x7f) as usize) << shift;
+                if b & 0x80 == 0 {
+                    break;
+                }
+                shift = shift.saturating_add(7);
+            }
+            idx = idx.saturating_add(len).min(msg.len());
+        } else {
+            break;
+        }
+    }
+    Ok(status)
+}
+
+async fn grpc_health_check(
+    host: &str,
+    port: u16,
+    service: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    const FRAME_DATA: u8 = 0x0;
+    const FRAME_HEADERS: u8 = 0x1;
+    const FRAME_RST_STREAM: u8 = 0x3;
+    const FRAME_SETTINGS: u8 = 0x4;
+    const FRAME_PING: u8 = 0x6;
+    const FRAME_GOAWAY: u8 = 0x7;
+    const FLAG_END_STREAM: u8 = 0x1;
+    const FLAG_ACK: u8 = 0x1;
+    const FLAG_END_HEADERS: u8 = 0x4;
+    const FLAG_PADDED: u8 = 0x8;
+
+    let work = async {
+        let mut stream = TcpStream::connect((host, port))
+            .await
+            .map_err(|e| format!("grpc connect failed: {e}"))?;
+
+        let mut req_buf = Vec::with_capacity(256);
+        req_buf.extend_from_slice(H2_PREFACE);
+        write_h2_frame(&mut req_buf, FRAME_SETTINGS, 0, 0, &[]);
+
+        let mut hblock = Vec::with_capacity(128);
+        hblock.push(0x83); // :method = POST
+        hblock.push(0x86); // :scheme = http
+        encode_hpack_literal_name(&mut hblock, ":path", "/grpc.health.v1.Health/Check");
+        encode_hpack_literal_name(&mut hblock, ":authority", &format!("{host}:{port}"));
+        encode_hpack_literal_name(&mut hblock, "content-type", "application/grpc");
+        encode_hpack_literal_name(&mut hblock, "te", "trailers");
+        write_h2_frame(&mut req_buf, FRAME_HEADERS, FLAG_END_HEADERS, 1, &hblock);
+
+        let body = encode_grpc_health_request(service);
+        write_h2_frame(&mut req_buf, FRAME_DATA, FLAG_END_STREAM, 1, &body);
+
+        stream
+            .write_all(&req_buf)
+            .await
+            .map_err(|e| format!("grpc write failed: {e}"))?;
+
+        let mut grpc_data = Vec::new();
+        let mut hdr = [0u8; 9];
+        for _ in 0..64 {
+            stream
+                .read_exact(&mut hdr)
+                .await
+                .map_err(|e| format!("grpc read header failed: {e}"))?;
+            let flen = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+            let ftype = hdr[3];
+            let flags = hdr[4];
+            let sid = u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]) & 0x7fff_ffff;
+            if flen > 1024 * 1024 {
+                return Err("grpc frame too large".to_string());
+            }
+            let mut payload = vec![0u8; flen];
+            if flen > 0 {
+                stream
+                    .read_exact(&mut payload)
+                    .await
+                    .map_err(|e| format!("grpc read payload failed: {e}"))?;
+            }
+            match ftype {
+                FRAME_SETTINGS if (flags & FLAG_ACK) == 0 => {
+                    let mut ack = Vec::with_capacity(9);
+                    write_h2_frame(&mut ack, FRAME_SETTINGS, FLAG_ACK, 0, &[]);
+                    let _ = stream.write_all(&ack).await;
+                }
+                FRAME_PING if (flags & FLAG_ACK) == 0 && payload.len() == 8 => {
+                    let mut ack = Vec::with_capacity(17);
+                    write_h2_frame(&mut ack, FRAME_PING, FLAG_ACK, 0, &payload);
+                    let _ = stream.write_all(&ack).await;
+                }
+                FRAME_DATA if sid == 1 => {
+                    let mut slice = payload.as_slice();
+                    if (flags & FLAG_PADDED) != 0 && !slice.is_empty() {
+                        let pad = slice[0] as usize;
+                        slice = &slice[1..slice.len().saturating_sub(pad)];
+                    }
+                    grpc_data.extend_from_slice(slice);
+                    if (flags & FLAG_END_STREAM) != 0 {
+                        break;
+                    }
+                }
+                FRAME_HEADERS if sid == 1 => {
+                    if (flags & FLAG_END_STREAM) != 0 {
+                        break;
+                    }
+                }
+                FRAME_RST_STREAM if sid == 1 => {
+                    return Err("grpc stream reset by peer".to_string());
+                }
+                FRAME_GOAWAY => {
+                    if !grpc_data.is_empty() {
+                        break;
+                    }
+                    return Err("grpc server sent GOAWAY".to_string());
+                }
+                _ => {}
+            }
+        }
+
+        let status = parse_grpc_health_serving_status(&grpc_data)?;
+        if status == 1 {
+            Ok("grpc SERVING".to_string())
+        } else {
+            Err(format!("grpc health status={status}"))
+        }
+    };
+
+    match tokio::time::timeout(timeout, work).await {
+        Ok(inner) => inner,
+        Err(_) => Err("grpc probe timed out".to_string()),
     }
 }
 
@@ -1188,6 +1432,57 @@ mod tests {
             out.detail.contains("https request failed"),
             "expected clean connection error instead of panic, got: {}",
             out.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn grpc_health_probe_distinguishes_serving_and_not_serving() {
+        async fn spawn_mock_grpc_health(serving_status: u8) -> u16 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut preface = [0u8; 24];
+                let _ = sock.read_exact(&mut preface).await;
+                let mut resp = Vec::new();
+                write_h2_frame(&mut resp, 0x4, 0, 0, &[]); // server SETTINGS
+                write_h2_frame(&mut resp, 0x1, 0x4, 1, &[0x88]); // HEADERS :status=200
+                // gRPC frame: [0, 0,0,0,2, 0x08, serving_status]
+                let body = [0u8, 0, 0, 0, 2, 0x08, serving_status];
+                write_h2_frame(&mut resp, 0x0, 0x0, 1, &body);
+                write_h2_frame(&mut resp, 0x1, 0x5, 1, &[]); // trailers END_STREAM|END_HEADERS
+                let _ = sock.write_all(&resp).await;
+                let _ = sock.shutdown().await;
+            });
+            port
+        }
+
+        let serving_port = spawn_mock_grpc_health(1).await;
+        let ok = execute_probe(
+            &ProbeAction::Grpc {
+                host: "127.0.0.1".to_string(),
+                port: serving_port,
+                service: "liveness".to_string(),
+            },
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(ok.success, "expected SERVING probe to succeed: {:?}", ok);
+
+        let not_serving_port = spawn_mock_grpc_health(2).await;
+        let fail = execute_probe(
+            &ProbeAction::Grpc {
+                host: "127.0.0.1".to_string(),
+                port: not_serving_port,
+                service: String::new(),
+            },
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            !fail.success,
+            "expected NOT_SERVING probe to fail: {:?}",
+            fail
         );
     }
 }

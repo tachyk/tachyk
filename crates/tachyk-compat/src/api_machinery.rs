@@ -63,6 +63,32 @@ pub(crate) fn accepts_table(accept: Option<&str>) -> bool {
     })
 }
 
+/// Returns true when the `Accept` header requests `as=Table` and does not
+/// offer a plain `application/json`, `application/vnd.kubernetes.protobuf`,
+/// or `*/*` fallback media type.
+pub(crate) fn accepts_only_table(accept: Option<&str>) -> bool {
+    let Some(header) = accept else {
+        return false;
+    };
+    let mut saw_table = false;
+    let mut saw_fallback = false;
+    for part in header.split(',') {
+        let lower = part.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        if lower.contains("as=table") {
+            saw_table = true;
+        } else if lower.starts_with("application/json")
+            || lower.starts_with("application/vnd.kubernetes.protobuf")
+            || lower.starts_with("*/*")
+        {
+            saw_fallback = true;
+        }
+    }
+    saw_table && !saw_fallback
+}
+
 fn build_discovery_resources_for_gv(
     group: &str,
     version: &str,
@@ -669,6 +695,7 @@ pub(crate) fn validate_strict_fields(
     obj: &Value,
     meta: &ResourceMeta,
     raw_json: Option<&[u8]>,
+    crd_schema: Option<Option<&Value>>,
 ) -> Result<(), String> {
     let mode = query
         .get("fieldValidation")
@@ -684,51 +711,62 @@ pub(crate) fn validate_strict_fields(
         }
     }
 
+    let mut errors: Vec<String> = Vec::new();
     if let Some(raw) = raw_json
         && let Some(dup) = find_duplicate_json_keys(raw)
     {
-        return Err(format!(
-            "strict decoding error: duplicate field \"{dup}\" in {}",
-            meta.kind
-        ));
+        errors.push(format!("duplicate field \"{dup}\""));
     }
 
     let Some(root) = obj.as_object() else {
         return Err("request body must be a JSON object".to_string());
     };
 
-    let allowed_top = allowed_top_level_fields(&meta.kind);
-    for key in root.keys() {
-        if !allowed_top.contains(&key.as_str()) {
-            return Err(format!(
-                "strict decoding error: unknown field \"{key}\" in {}",
-                meta.kind
-            ));
+    if let Some(schema_opt) = crd_schema {
+        if !crate::crd::schema_preserves_unknown_fields(schema_opt) {
+            let schema_props = schema_opt
+                .and_then(|s| s.get("properties"))
+                .and_then(Value::as_object);
+            for key in root.keys() {
+                if matches!(key.as_str(), "apiVersion" | "kind" | "metadata") {
+                    continue;
+                }
+                let allowed_in_schema = schema_props.is_some_and(|p| p.contains_key(key));
+                if !allowed_in_schema {
+                    errors.push(format!("unknown field \"{key}\""));
+                }
+            }
+        }
+    } else {
+        let allowed_top = allowed_top_level_fields(&meta.kind);
+        for key in root.keys() {
+            if !allowed_top.contains(&key.as_str()) {
+                errors.push(format!("unknown field \"{key}\""));
+            }
         }
     }
 
     if let Some(md) = root.get("metadata").and_then(Value::as_object) {
         for key in md.keys() {
             if !ALLOWED_METADATA_FIELDS.contains(&key.as_str()) {
-                return Err(format!(
-                    "strict decoding error: unknown field \"metadata.{key}\" in {}",
-                    meta.kind
-                ));
+                errors.push(format!("unknown field \"metadata.{key}\""));
             }
         }
     }
 
-    if let Some(allowed_spec) = allowed_spec_fields(&meta.kind)
+    if crd_schema.is_none()
+        && let Some(allowed_spec) = allowed_spec_fields(&meta.kind)
         && let Some(spec) = root.get("spec").and_then(Value::as_object)
     {
         for key in spec.keys() {
             if !allowed_spec.contains(&key.as_str()) {
-                return Err(format!(
-                    "strict decoding error: unknown field \"spec.{key}\" in {}",
-                    meta.kind
-                ));
+                errors.push(format!("unknown field \"spec.{key}\""));
             }
         }
+    }
+
+    if !errors.is_empty() {
+        return Err(format!("strict decoding error: {}", errors.join(", ")));
     }
 
     Ok(())
@@ -785,7 +823,7 @@ mod tests {
             "metadata": { "name": "cm1", "labels": { "a": "b" } },
             "data": { "k": "v" }
         });
-        assert!(validate_strict_fields(&q, &valid, &meta, None).is_ok());
+        assert!(validate_strict_fields(&q, &valid, &meta, None, None).is_ok());
 
         let bad_top = json!({
             "apiVersion": "v1",
@@ -793,19 +831,19 @@ mod tests {
             "metadata": { "name": "cm1" },
             "unknownBogusField": 123
         });
-        assert!(validate_strict_fields(&q, &bad_top, &meta, None).is_err());
+        assert!(validate_strict_fields(&q, &bad_top, &meta, None, None).is_err());
 
         let bad_meta = json!({
             "apiVersion": "v1",
             "kind": "ConfigMap",
             "metadata": { "name": "cm1", "bogusMeta": true }
         });
-        assert!(validate_strict_fields(&q, &bad_meta, &meta, None).is_err());
+        assert!(validate_strict_fields(&q, &bad_meta, &meta, None, None).is_err());
 
         // Duplicate JSON keys and unknown nested spec fields must be rejected in Strict mode.
         let dup_raw =
             br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm1","name":"cm1"}}"#;
-        assert!(validate_strict_fields(&q, &valid, &meta, Some(dup_raw)).is_err());
+        assert!(validate_strict_fields(&q, &valid, &meta, Some(dup_raw), None).is_err());
 
         let pod_meta = crate::resources::lookup_builtin_resource("v1", "pods").unwrap();
         let bad_pod_spec = json!({
@@ -814,6 +852,45 @@ mod tests {
             "metadata": { "name": "p1" },
             "spec": { "containers": [], "nonExistentSpecField": true }
         });
-        assert!(validate_strict_fields(&q, &bad_pod_spec, &pod_meta, None).is_err());
+        assert!(validate_strict_fields(&q, &bad_pod_spec, &pod_meta, None, None).is_err());
+
+        // Combined duplicate + unknown field must report both errors.
+        let both_raw = br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","badMeta":1},"extraTop":1,"data":{"a":"1","a":"2"}}"#;
+        let both_val: Value = serde_json::from_slice(both_raw).unwrap();
+        let err = validate_strict_fields(&q, &both_val, &meta, Some(both_raw), None).unwrap_err();
+        assert!(err.contains("duplicate field"), "missing duplicate: {err}");
+        assert!(
+            err.contains("unknown field \"extraTop\""),
+            "missing unknown top: {err}"
+        );
+        assert!(
+            err.contains("unknown field \"metadata.badMeta\""),
+            "missing unknown metadata: {err}"
+        );
+
+        // CRD with x-kubernetes-preserve-unknown-fields: true allows arbitrary top-level fields.
+        let crd_schema = json!({
+            "type": "object",
+            "x-kubernetes-preserve-unknown-fields": true
+        });
+        let cr = json!({
+            "apiVersion": "example.com/v1",
+            "kind": "Widget",
+            "metadata": { "name": "w1" },
+            "a": { "b": [{ "c": "d" }] }
+        });
+        assert!(validate_strict_fields(&q, &cr, &meta, None, Some(Some(&crd_schema))).is_ok());
+    }
+
+    #[test]
+    fn accepts_only_table_distinguishes_fallback_media_types() {
+        assert!(accepts_only_table(Some(
+            "application/json;as=Table;v=v1;g=meta.k8s.io"
+        )));
+        assert!(!accepts_only_table(Some(
+            "application/json;as=Table;v=v1;g=meta.k8s.io, application/json"
+        )));
+        assert!(!accepts_only_table(Some("application/json")));
+        assert!(!accepts_only_table(None));
     }
 }

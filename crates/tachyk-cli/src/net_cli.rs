@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use tachyk_api::{Client, Endpoint};
 use tachyk_net::{
     DNS_TYPE_A, DnsServer, EndpointRegistry, L4ProxyServer, LbPolicy, NetCapabilities,
-    SERVICES_PREFIX, Service, build_dns_query, run_registry_sync, service_key,
+    SERVICES_PREFIX, Service, ServiceProxyConfig, ServiceProxyReconciler, build_dns_query,
+    discover_upstream_dns, run_registry_sync, service_key,
 };
 use tachyk_scheduler::{PODS_PREFIX, Pod, PodPhase, now_ns, pod_key};
 use tachyk_store::{Store, StoreConfig};
@@ -264,13 +265,25 @@ pub async fn run_net_daemon(
     });
 
     let registry = EndpointRegistry::new();
-    let dns = DnsServer::bind(dns_bind, Arc::clone(&registry))?;
+    let upstream_dns = discover_upstream_dns();
+    let dns = DnsServer::bind_with_upstream(dns_bind, Arc::clone(&registry), upstream_dns)?;
+    let dns_local = dns.local_addr();
     let proxy = L4ProxyServer::bind(proxy_bind, Arc::clone(&registry), target_svc)?;
+    let svc_proxy = ServiceProxyReconciler::new(
+        Arc::clone(&registry),
+        ServiceProxyConfig {
+            cluster_dns_ip: Some(Ipv4Addr::new(10, 96, 0, 10)),
+            dns_target: Some(dns_local),
+            masquerade_mark: 0x4000,
+        },
+    );
 
     println!(
-        "tachyk net started: api={addr} dns={} (workers={}) proxy={} dataplane={} (cap_bpf={} cap_net_admin={} bpf_syscall={} reuseport_udp={} reuseport_tcp={} quickack={} splice={})",
-        dns.local_addr(),
+        "tachyk net started: api={addr} dns={} (workers={}, tcp={}, upstream={:?}) proxy={} dataplane={} (cap_bpf={} cap_net_admin={} bpf_syscall={} reuseport_udp={} reuseport_tcp={} quickack={} splice={})",
+        dns_local,
         dns.worker_count(),
+        dns.has_tcp(),
+        upstream_dns,
         proxy.local_addr(),
         caps.active_dataplane,
         caps.cap_bpf,
@@ -286,6 +299,7 @@ pub async fn run_net_daemon(
     let mut rx_sync = stop_tx.subscribe();
     let mut rx_dns = stop_tx.subscribe();
     let mut rx_proxy = stop_tx.subscribe();
+    let mut rx_svc_proxy = stop_tx.subscribe();
 
     let reg_sync = Arc::clone(&registry);
     let sync_task = tokio::spawn(async move {
@@ -311,9 +325,17 @@ pub async fn run_net_daemon(
             .await;
     });
 
+    let svc_proxy_task = tokio::spawn(async move {
+        svc_proxy
+            .run(async move {
+                let _ = rx_svc_proxy.recv().await;
+            })
+            .await;
+    });
+
     let _ = tokio::signal::ctrl_c().await;
     let _ = stop_tx.send(());
-    let _ = tokio::join!(sync_task, dns_task, proxy_task);
+    let _ = tokio::join!(sync_task, dns_task, proxy_task, svc_proxy_task);
     Ok(())
 }
 
