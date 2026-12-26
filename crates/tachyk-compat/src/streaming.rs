@@ -732,6 +732,16 @@ pub(crate) fn handle_pod_exec_or_attach(
     resp
 }
 
+fn normalize_k8s_exit_code(code: i32) -> i32 {
+    if code >= 0 {
+        code
+    } else if code == -124 {
+        124
+    } else {
+        code.unsigned_abs().clamp(1, 255) as i32
+    }
+}
+
 async fn run_exec_session<IO>(
     ws: &mut IO,
     command: Vec<String>,
@@ -832,7 +842,8 @@ async fn run_exec_session<IO>(
         }
     }
 
-    let status_json = if exit_code == 0 {
+    let normalized_exit = normalize_k8s_exit_code(exit_code);
+    let status_json = if normalized_exit == 0 {
         json!({
             "metadata": {},
             "status": "Success"
@@ -841,12 +852,12 @@ async fn run_exec_session<IO>(
         json!({
             "metadata": {},
             "status": "Failure",
-            "message": format!("command terminated with exit code {exit_code}"),
+            "message": format!("command terminated with exit code {normalized_exit}"),
             "reason": "NonZeroExitCode",
             "details": {
                 "causes": [{
                     "reason": "ExitCode",
-                    "message": exit_code.to_string()
+                    "message": normalized_exit.to_string()
                 }]
             }
         })
@@ -1080,20 +1091,45 @@ where
     let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
 }
 
-fn parse_proxy_name(raw_name: &str) -> (&str, Option<u16>) {
-    // Supports "name", "name:port", "http:name:port", "https:name:port"
+fn parse_proxy_name(raw_name: &str) -> (&str, &str, Option<&str>) {
+    // Supports "name", "name:port", "name:portname", "http:name", "https:name",
+    // "http:name:port", "https:name:portname"
     let parts: Vec<&str> = raw_name.split(':').collect();
     match parts.as_slice() {
-        [name] => (name, None),
+        [name] => ("http", name, None),
         [a, b] => {
-            if let Ok(port) = b.parse::<u16>() {
-                (a, Some(port))
+            if a.eq_ignore_ascii_case("http") || a.eq_ignore_ascii_case("https") {
+                (a, b, None)
             } else {
-                (b, None)
+                ("http", a, Some(*b).filter(|s| !s.is_empty()))
             }
         }
-        [_scheme, name, port_str] => (name, port_str.parse::<u16>().ok()),
-        _ => (raw_name, None),
+        [scheme, name, port_str] => (scheme, name, Some(*port_str).filter(|s| !s.is_empty())),
+        _ => ("http", raw_name, None),
+    }
+}
+
+fn match_service_port_entry<'a>(
+    svc_obj: &'a Value,
+    explicit_port: Option<&str>,
+) -> Option<&'a Value> {
+    let ports = svc_obj
+        .get("spec")
+        .and_then(|s| s.get("ports"))
+        .and_then(Value::as_array)?;
+    match explicit_port {
+        Some(ep) => {
+            if let Ok(num) = ep.parse::<u64>() {
+                ports
+                    .iter()
+                    .find(|p| p.get("port").and_then(Value::as_u64) == Some(num))
+            } else {
+                ports
+                    .iter()
+                    .find(|p| p.get("name").and_then(Value::as_str) == Some(ep))
+            }
+        }
+        None => ports.first(),
     }
 }
 
@@ -1101,7 +1137,7 @@ fn resolve_service_proxy_target(
     store: &Store,
     ns: &str,
     svc_name: &str,
-    explicit_port: Option<u16>,
+    explicit_port: Option<&str>,
 ) -> Result<SocketAddr, (StatusCode, &'static str, String)> {
     let svc_key = format!("k8s/v1/services/{ns}/{svc_name}");
     let Some(svc_entry) = store.get(svc_key.as_bytes()) else {
@@ -1112,6 +1148,51 @@ fn resolve_service_proxy_target(
         ));
     };
     let svc_obj = serde_json::from_slice::<Value>(&svc_entry.value).unwrap_or_else(|_| json!({}));
+
+    let matched_svc_port = match_service_port_entry(&svc_obj, explicit_port);
+    let desired_port_name: Option<&str> = matched_svc_port
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| explicit_port.filter(|ep| ep.parse::<u16>().is_err()));
+    let desired_target_port_num: Option<u16> = matched_svc_port
+        .and_then(|p| {
+            p.get("targetPort")
+                .and_then(Value::as_u64)
+                .or_else(|| p.get("port").and_then(Value::as_u64))
+        })
+        .map(|p| p as u16)
+        .or_else(|| explicit_port.and_then(|ep| ep.parse::<u16>().ok()));
+
+    let pick_endpoint_port = |ports: &[Value]| -> Option<u16> {
+        if let Some(pname) = desired_port_name {
+            return ports
+                .iter()
+                .find(|p| p.get("name").and_then(Value::as_str) == Some(pname))
+                .and_then(|p| p.get("port"))
+                .and_then(Value::as_u64)
+                .map(|p| p as u16);
+        }
+        if let Some(tnum) = desired_target_port_num {
+            if let Some(found) = ports
+                .iter()
+                .find(|p| p.get("port").and_then(Value::as_u64) == Some(u64::from(tnum)))
+                .and_then(|p| p.get("port"))
+                .and_then(Value::as_u64)
+            {
+                return Some(found as u16);
+            }
+            if matched_svc_port.is_some() && ports.is_empty() {
+                return Some(tnum);
+            }
+        }
+        ports
+            .first()
+            .and_then(|p| p.get("port"))
+            .and_then(Value::as_u64)
+            .map(|p| p as u16)
+            .or(desired_target_port_num)
+    };
 
     // 1. Check Endpoints object
     let ep_key = format!("k8s/v1/endpoints/{ns}/{svc_name}");
@@ -1127,15 +1208,11 @@ fn resolve_service_proxy_target(
                 .and_then(|a| a.get("ip"))
                 .and_then(Value::as_str)
                 .and_then(|s| s.parse::<IpAddr>().ok());
-            let port = explicit_port.or_else(|| {
-                subset
-                    .get("ports")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                    .and_then(|p| p.get("port"))
-                    .and_then(Value::as_u64)
-                    .map(|p| p as u16)
-            });
+            let port = subset
+                .get("ports")
+                .and_then(Value::as_array)
+                .and_then(|arr| pick_endpoint_port(arr))
+                .or(desired_target_port_num);
             if let (Some(ip), Some(port)) = (ip, port) {
                 return Ok(SocketAddr::new(ip, port));
             }
@@ -1157,15 +1234,11 @@ fn resolve_service_proxy_target(
         if !matches_svc {
             continue;
         }
-        let port = explicit_port.or_else(|| {
-            slice_obj
-                .get("ports")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(|p| p.get("port"))
-                .and_then(Value::as_u64)
-                .map(|p| p as u16)
-        });
+        let port = slice_obj
+            .get("ports")
+            .and_then(Value::as_array)
+            .and_then(|arr| pick_endpoint_port(arr))
+            .or(desired_target_port_num);
         if let Some(endpoints) = slice_obj.get("endpoints").and_then(Value::as_array) {
             for ep in endpoints {
                 let ready = ep
@@ -1196,21 +1269,9 @@ fn resolve_service_proxy_target(
         .and_then(Value::as_object)
         && !selector.is_empty()
     {
-        let target_port = explicit_port
-            .or_else(|| {
-                svc_obj
-                    .get("spec")
-                    .and_then(|s| s.get("ports"))
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                    .and_then(|p| {
-                        p.get("targetPort")
-                            .and_then(Value::as_u64)
-                            .or_else(|| p.get("port").and_then(Value::as_u64))
-                    })
-                    .map(|p| p as u16)
-            })
-            .unwrap_or(80);
+        let target_port_name = matched_svc_port
+            .and_then(|p| p.get("targetPort"))
+            .and_then(Value::as_str);
         let pod_prefix = format!("k8s/v1/pods/{ns}/");
         for entry in store.list_prefix(pod_prefix.as_bytes()) {
             let Ok(pod_obj) = serde_json::from_slice::<Value>(&entry.value) else {
@@ -1234,6 +1295,10 @@ fn resolve_service_proxy_target(
                 .and_then(Value::as_str)
                 .and_then(|s| s.parse::<IpAddr>().ok())
             {
+                let target_port = target_port_name
+                    .and_then(|tp| resolve_pod_named_port(&pod_obj, tp))
+                    .or(desired_target_port_num)
+                    .unwrap_or(80);
                 return Ok(SocketAddr::new(ip, target_port));
             }
         }
@@ -1246,11 +1311,30 @@ fn resolve_service_proxy_target(
     ))
 }
 
+fn resolve_pod_named_port(pod_obj: &Value, port_name: &str) -> Option<u16> {
+    let containers = pod_obj
+        .get("spec")
+        .and_then(|s| s.get("containers"))
+        .and_then(Value::as_array)?;
+    for c in containers {
+        if let Some(ports) = c.get("ports").and_then(Value::as_array) {
+            for p in ports {
+                if p.get("name").and_then(Value::as_str) == Some(port_name)
+                    && let Some(cp) = p.get("containerPort").and_then(Value::as_u64)
+                {
+                    return Some(cp as u16);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn resolve_pod_proxy_target(
     store: &Store,
     ns: &str,
     pod_name: &str,
-    explicit_port: Option<u16>,
+    explicit_port: Option<&str>,
 ) -> Result<SocketAddr, (StatusCode, &'static str, String)> {
     let pod_key = format!("k8s/v1/pods/{ns}/{pod_name}");
     let Some(entry) = store.get(pod_key.as_bytes()) else {
@@ -1274,6 +1358,11 @@ fn resolve_pod_proxy_target(
         ));
     };
     let port = explicit_port
+        .and_then(|ep| {
+            ep.parse::<u16>()
+                .ok()
+                .or_else(|| resolve_pod_named_port(&pod_obj, ep))
+        })
         .or_else(|| {
             pod_obj
                 .get("spec")
@@ -1304,7 +1393,7 @@ pub(crate) async fn handle_resource_proxy(
     body: &[u8],
     version: Version,
 ) -> Response<ShimBody> {
-    let (name, explicit_port) = parse_proxy_name(raw_name);
+    let (scheme, name, explicit_port) = parse_proxy_name(raw_name);
     let target = match plural {
         "services" => resolve_service_proxy_target(store, ns, name, explicit_port),
         "pods" => resolve_pod_proxy_target(store, ns, name, explicit_port),
@@ -1331,7 +1420,7 @@ pub(crate) async fn handle_resource_proxy(
         path_and_query.push_str(q);
     }
 
-    let mut stream =
+    let tcp =
         match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target_addr)).await {
             Ok(Ok(s)) => s,
             _ => {
@@ -1351,29 +1440,74 @@ pub(crate) async fn handle_resource_proxy(
         "{method} {path_and_query} HTTP/1.1\r\nHost: {target_addr}\r\n{ct_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    if stream.write_all(req_head.as_bytes()).await.is_err()
-        || (!body.is_empty() && stream.write_all(body).await.is_err())
-    {
-        return json_err_response(
-            StatusCode::BAD_GATEWAY,
-            "BadGateway",
-            "failed to send request to proxy target",
-            version,
-        );
-    }
 
-    let mut raw_resp = Vec::new();
-    if tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw_resp))
-        .await
-        .is_err()
-    {
-        return json_err_response(
-            StatusCode::GATEWAY_TIMEOUT,
-            "Timeout",
-            "proxy target timed out",
-            version,
-        );
-    }
+    let raw_resp = if scheme.eq_ignore_ascii_case("https") {
+        let tls_cfg = insecure_proxy_tls_config();
+        let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+        let server_name = rustls::pki_types::ServerName::from(target_addr.ip());
+        let mut tls_stream =
+            match tokio::time::timeout(Duration::from_secs(3), connector.connect(server_name, tcp))
+                .await
+            {
+                Ok(Ok(s)) => s,
+                _ => {
+                    return json_err_response(
+                        StatusCode::BAD_GATEWAY,
+                        "BadGateway",
+                        &format!("TLS handshake failed for proxy target {target_addr}"),
+                        version,
+                    );
+                }
+            };
+        if tls_stream.write_all(req_head.as_bytes()).await.is_err()
+            || (!body.is_empty() && tls_stream.write_all(body).await.is_err())
+        {
+            return json_err_response(
+                StatusCode::BAD_GATEWAY,
+                "BadGateway",
+                "failed to send request to proxy target",
+                version,
+            );
+        }
+        let mut buf = Vec::new();
+        if tokio::time::timeout(Duration::from_secs(5), tls_stream.read_to_end(&mut buf))
+            .await
+            .is_err()
+        {
+            return json_err_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "Timeout",
+                "proxy target timed out",
+                version,
+            );
+        }
+        buf
+    } else {
+        let mut stream = tcp;
+        if stream.write_all(req_head.as_bytes()).await.is_err()
+            || (!body.is_empty() && stream.write_all(body).await.is_err())
+        {
+            return json_err_response(
+                StatusCode::BAD_GATEWAY,
+                "BadGateway",
+                "failed to send request to proxy target",
+                version,
+            );
+        }
+        let mut buf = Vec::new();
+        if tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf))
+            .await
+            .is_err()
+        {
+            return json_err_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "Timeout",
+                "proxy target timed out",
+                version,
+            );
+        }
+        buf
+    };
 
     let Some(split_pos) = raw_resp.windows(4).position(|w| w == b"\r\n\r\n") else {
         return json_err_response(
@@ -1384,7 +1518,7 @@ pub(crate) async fn handle_resource_proxy(
         );
     };
     let head_str = String::from_utf8_lossy(&raw_resp[..split_pos]);
-    let resp_body = Bytes::copy_from_slice(&raw_resp[split_pos + 4..]);
+    let raw_body = &raw_resp[split_pos + 4..];
 
     let mut lines = head_str.split("\r\n");
     let status_code = lines
@@ -1394,32 +1528,141 @@ pub(crate) async fn handle_resource_proxy(
         .and_then(|c| StatusCode::from_u16(c).ok())
         .unwrap_or(StatusCode::OK);
 
-    let mut resp = Response::new(ShimBody::Full(Some(resp_body)));
-    *resp.status_mut() = status_code;
-    *resp.version_mut() = version;
+    let mut is_chunked = false;
+    let mut forwarded_headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let k_lower = k.trim().to_ascii_lowercase();
-            if k_lower == "content-type"
-                && let Ok(hv) = HeaderValue::from_str(v.trim())
-            {
-                resp.headers_mut().insert(CONTENT_TYPE, hv);
-            } else if k_lower.starts_with("x-")
+            let val_trimmed = v.trim();
+            if k_lower == "transfer-encoding" {
+                if val_trimmed.to_ascii_lowercase().contains("chunked") {
+                    is_chunked = true;
+                }
+                continue;
+            }
+            if (matches!(
+                k_lower.as_str(),
+                "content-type"
+                    | "location"
+                    | "set-cookie"
+                    | "cache-control"
+                    | "vary"
+                    | "www-authenticate"
+            ) || k_lower.starts_with("x-"))
                 && let (Ok(hn), Ok(hv)) = (
                     HeaderName::from_bytes(k.trim().as_bytes()),
-                    HeaderValue::from_str(v.trim()),
+                    HeaderValue::from_str(val_trimmed),
                 )
             {
-                resp.headers_mut().insert(hn, hv);
+                forwarded_headers.push((hn, hv));
             }
         }
     }
+
+    let resp_body = if is_chunked {
+        match decode_chunked_body(raw_body) {
+            Some(decoded) => Bytes::from(decoded),
+            None => Bytes::copy_from_slice(raw_body),
+        }
+    } else {
+        Bytes::copy_from_slice(raw_body)
+    };
+
+    let mut resp = Response::new(ShimBody::Full(Some(resp_body)));
+    *resp.status_mut() = status_code;
+    *resp.version_mut() = version;
+    for (hn, hv) in forwarded_headers {
+        resp.headers_mut().append(hn, hv);
+    }
     resp
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body (RFC 9112 Section 7.1).
+fn decode_chunked_body(mut input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len());
+    loop {
+        let crlf = input.windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&input[..crlf]).ok()?;
+        let hex_part = size_line.split(';').next()?.trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16).ok()?;
+        input = &input[crlf + 2..];
+        if chunk_len == 0 {
+            return Some(out);
+        }
+        if input.len() < chunk_len + 2 {
+            return None;
+        }
+        out.extend_from_slice(&input[..chunk_len]);
+        if &input[chunk_len..chunk_len + 2] != b"\r\n" {
+            return None;
+        }
+        input = &input[chunk_len + 2..];
+    }
+}
+
+#[derive(Debug)]
+struct InsecureProxyCertVerifier;
+
+impl rustls::client::danger::ServerCertVerifier for InsecureProxyCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn insecure_proxy_tls_config() -> Arc<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("valid default TLS versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(InsecureProxyCertVerifier))
+        .with_no_client_auth();
+    Arc::new(cfg)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_chunked_body_decodes_multi_chunk_json_and_extensions() {
+        let raw = b"10;ext=1\r\n{\"status\":\"ok\", \r\n7\r\n\"n\":42}\r\n0\r\n\r\n";
+        let decoded = decode_chunked_body(raw).expect("valid chunked body");
+        let parsed: Value = serde_json::from_slice(&decoded).expect("clean JSON after unchunking");
+        assert_eq!(parsed["status"], "ok");
+        assert_eq!(parsed["n"], 42);
+    }
 
     #[test]
     fn rfc6455_websocket_accept_key_matches_spec_vector() {
@@ -1450,9 +1693,24 @@ mod tests {
 
     #[test]
     fn parse_proxy_name_handles_scheme_and_port() {
-        assert_eq!(parse_proxy_name("web"), ("web", None));
-        assert_eq!(parse_proxy_name("web:8080"), ("web", Some(8080)));
-        assert_eq!(parse_proxy_name("http:web:8080"), ("web", Some(8080)));
+        assert_eq!(parse_proxy_name("my-svc"), ("http", "my-svc", None));
+        assert_eq!(
+            parse_proxy_name("my-svc:8080"),
+            ("http", "my-svc", Some("8080"))
+        );
+        assert_eq!(
+            parse_proxy_name("my-svc:portname1"),
+            ("http", "my-svc", Some("portname1"))
+        );
+        assert_eq!(
+            parse_proxy_name("http:my-svc:9000"),
+            ("http", "my-svc", Some("9000"))
+        );
+        assert_eq!(
+            parse_proxy_name("http:my-svc:portname1"),
+            ("http", "my-svc", Some("portname1"))
+        );
+        assert_eq!(parse_proxy_name("https:my-svc"), ("https", "my-svc", None));
     }
 }
 
@@ -1570,5 +1828,14 @@ mod exec_tests {
                 "/tmp/results/e2e.log",
             ]
         );
+    }
+    #[test]
+    fn normalize_k8s_exit_code_maps_negative_codes_to_positive_posix_values() {
+        assert_eq!(normalize_k8s_exit_code(0), 0);
+        assert_eq!(normalize_k8s_exit_code(1), 1);
+        assert_eq!(normalize_k8s_exit_code(137), 137);
+        assert_eq!(normalize_k8s_exit_code(-124), 124);
+        assert_eq!(normalize_k8s_exit_code(-1), 1);
+        assert_eq!(normalize_k8s_exit_code(-999), 255);
     }
 }

@@ -402,6 +402,7 @@ enum Commands {
 }
 
 fn main() {
+    tachyk_security::install_default_crypto_provider();
     let cli = Cli::parse();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

@@ -828,13 +828,68 @@ fn compute_pdb_status(pdb: &Value, pods: &[Value]) -> Value {
         .and_then(Value::as_i64)
         .unwrap_or(1);
 
-    json!({
-        "observedGeneration": observed_gen,
-        "currentHealthy": current_healthy,
-        "desiredHealthy": desired_healthy,
-        "expectedPods": expected_pods,
-        "disruptionsAllowed": disruptions_allowed,
-    })
+    let mut status = Map::new();
+    status.insert("observedGeneration".to_string(), json!(observed_gen));
+    status.insert("currentHealthy".to_string(), json!(current_healthy));
+    status.insert("desiredHealthy".to_string(), json!(desired_healthy));
+    status.insert("expectedPods".to_string(), json!(expected_pods));
+    status.insert("disruptionsAllowed".to_string(), json!(disruptions_allowed));
+    if let Some(dp) = pdb
+        .get("status")
+        .and_then(|s| s.get("disruptedPods"))
+        .and_then(Value::as_object)
+        && !dp.is_empty()
+    {
+        status.insert("disruptedPods".to_string(), Value::Object(dp.clone()));
+    }
+    if let Some(conds) = pdb
+        .get("status")
+        .and_then(|s| s.get("conditions"))
+        .and_then(Value::as_array)
+        && !conds.is_empty()
+    {
+        status.insert("conditions".to_string(), Value::Array(conds.clone()));
+    }
+    Value::Object(status)
+}
+
+/// Records an evicted pod in `status.disruptedPods` on all matching PDBs in `ns`.
+pub(crate) fn record_pod_disruption(
+    store: &Store,
+    ns: &str,
+    pod: &Value,
+    pod_name: &str,
+    ts: &str,
+) {
+    let pdbs = store.list_prefix(format!("k8s/policy/v1/poddisruptionbudgets/{ns}/").as_bytes());
+    for entry in pdbs {
+        let Ok(mut pdb) = serde_json::from_slice::<Value>(&entry.value) else {
+            continue;
+        };
+        let selector = pdb
+            .get("spec")
+            .and_then(|s| s.get("selector"))
+            .unwrap_or(&Value::Null);
+        if !pod_matches_pdb_selector(pod, selector) {
+            continue;
+        }
+        if let Some(root) = pdb.as_object_mut() {
+            let st = root
+                .entry("status".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(stm) = st.as_object_mut() {
+                let dp = stm
+                    .entry("disruptedPods".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(dpm) = dp.as_object_mut() {
+                    dpm.insert(pod_name.to_string(), Value::String(ts.to_string()));
+                }
+            }
+        }
+        if let Ok(encoded) = serde_json::to_vec(&pdb) {
+            let _ = store.put(entry.key, encoded);
+        }
+    }
 }
 
 /// Reconciles `status` on all `PodDisruptionBudget` objects in `ns`.

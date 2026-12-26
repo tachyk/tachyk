@@ -24,8 +24,8 @@ use crate::crd::{CRD_GROUP_VERSION, CRD_PLURAL, CrdRegistry, populate_crd_status
 use crate::lifecycle::{
     FOREGROUND_DELETION_FINALIZER, PropagationPolicy, add_finalizer, cascade_delete_dependents,
     extract_owner_uids, extract_uid, has_deletion_timestamp, has_finalizers,
-    is_protected_namespace, purge_namespace_resources, set_deletion_timestamp, set_namespace_phase,
-    try_finalize_foreground_owners, try_finalize_terminating_namespace,
+    is_protected_namespace, orphan_dependents, purge_namespace_resources, set_deletion_timestamp,
+    set_namespace_phase, try_finalize_foreground_owners, try_finalize_terminating_namespace,
 };
 use crate::networking::{
     DEFAULT_SERVICE_CIDR, ServiceNetworkAllocator, bootstrap_net_registry,
@@ -45,7 +45,8 @@ use crate::pod_bridge::{
 };
 use crate::policy_resources::{
     apply_and_validate_limit_ranges, check_pod_eviction_allowed, check_resource_quota,
-    reconcile_pdbs_in_namespace, reconcile_resource_quotas, resolve_pod_priority,
+    reconcile_pdbs_in_namespace, reconcile_resource_quotas, record_pod_disruption,
+    resolve_pod_priority,
 };
 use crate::protobuf::decode_request_body;
 use crate::resources::{
@@ -149,8 +150,15 @@ fn next_uid() -> String {
     let seq = UID_SEQ.fetch_add(1, Ordering::Relaxed);
     let ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
-    format!("tachyk-{ns:016x}-{seq:08x}")
+        .map_or(0, |d| d.as_nanos());
+    let hi = (ns as u64) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let lo = ((ns >> 64) as u64) ^ seq.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let a = (hi >> 32) as u32;
+    let b = ((hi >> 16) & 0xffff) as u16;
+    let c = ((hi & 0x0fff) as u16) | 0x4000;
+    let d = (((lo >> 48) & 0x3fff) as u16) | 0x8000;
+    let e = lo & 0x0000_ffff_ffff_ffff;
+    format!("{a:08x}-{b:04x}-{c:04x}-{d:04x}-{e:012x}")
 }
 
 pub(crate) fn k8s_status_error_value(code: u16, reason: &str, message: &str) -> Value {
@@ -356,19 +364,26 @@ fn check_resource_version_conflict(
     if incoming_rv.is_empty() {
         return Ok(());
     }
-    let existing_rv_owned = if existing_mod_rev > 0 {
+    let stored_rv = existing
+        .get("metadata")
+        .and_then(|m| m.get("resourceVersion"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mod_rv = if existing_mod_rev > 0 {
         existing_mod_rev.to_string()
     } else {
-        existing
-            .get("metadata")
-            .and_then(|m| m.get("resourceVersion"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
+        String::new()
     };
-    if !existing_rv_owned.is_empty() && incoming_rv != existing_rv_owned {
+    let matches_mod = !mod_rv.is_empty() && incoming_rv == mod_rv;
+    let matches_stored = !stored_rv.is_empty() && incoming_rv == stored_rv;
+    if (!mod_rv.is_empty() || !stored_rv.is_empty()) && !matches_mod && !matches_stored {
+        let current = if !mod_rv.is_empty() {
+            mod_rv.as_str()
+        } else {
+            stored_rv
+        };
         return Err(format!(
-            "the object has been modified; please apply your changes to the latest version and try again (supplied resourceVersion={incoming_rv}, current={existing_rv_owned})"
+            "the object has been modified; please apply your changes to the latest version and try again (supplied resourceVersion={incoming_rv}, current={current})"
         ));
     }
     Ok(())
@@ -1412,6 +1427,22 @@ fn validate_configmap_or_secret(
                 }
             }
         }
+    } else if plural == "secrets" {
+        for field in ["data", "stringData"] {
+            if let Some(map) = obj.get(field).and_then(Value::as_object) {
+                for key in map.keys() {
+                    if key.is_empty()
+                        || !key
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    {
+                        return Err(format!(
+                            "Secret is invalid: {field}[{key}]: Invalid value: \"{key}\": a valid config key must consist of alphanumeric characters, '-', '_' or '.'"
+                        ));
+                    }
+                }
+            }
+        }
     }
     if let Some(old) = old_obj
         && old.get("immutable").and_then(Value::as_bool) == Some(true)
@@ -1431,6 +1462,125 @@ fn validate_configmap_or_secret(
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+fn is_valid_sysctl_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    if name.starts_with(['.', '/']) || name.ends_with(['.', '/']) {
+        return false;
+    }
+    for seg in name.split(['.', '/']) {
+        if seg.is_empty() {
+            return false;
+        }
+        let bytes = seg.as_bytes();
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if !(first.is_ascii_lowercase() || first.is_ascii_digit())
+            || !(last.is_ascii_lowercase() || last.is_ascii_digit())
+        {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_pod_sysctls(pod: &Value) -> Result<(), String> {
+    let Some(sysctls) = pod
+        .get("spec")
+        .and_then(|s| s.get("securityContext"))
+        .and_then(|sc| sc.get("sysctls"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(());
+    };
+    let mut errors = Vec::new();
+    for (idx, sc) in sysctls.iter().enumerate() {
+        let name = sc.get("name").and_then(Value::as_str).unwrap_or("");
+        if !is_valid_sysctl_name(name) {
+            errors.push(format!(
+                "spec.securityContext.sysctls[{idx}].name: Invalid value: \"{name}\": must have at most 253 characters and match regex ^([a-z0-9]([-_a-z0-9]*[a-z0-9])?[./])*[a-z0-9]([-_a-z0-9]*[a-z0-9])?$"
+            ));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(format!("Pod is invalid: [{}]", errors.join(", ")));
+    }
+    Ok(())
+}
+
+fn validate_pod_certificate_volumes(pod: &Value) -> Result<(), String> {
+    let Some(volumes) = pod
+        .get("spec")
+        .and_then(|s| s.get("volumes"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(());
+    };
+    for (vi, vol) in volumes.iter().enumerate() {
+        let Some(sources) = vol
+            .get("projected")
+            .and_then(|p| p.get("sources"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for (si, src) in sources.iter().enumerate() {
+            if let Some(pc) = src.get("podCertificate").and_then(Value::as_object)
+                && let Some(max_exp) = pc.get("maxExpirationSeconds").and_then(Value::as_i64)
+            {
+                if max_exp < 3600 {
+                    return Err(format!(
+                        "Pod is invalid: spec.volumes[{vi}].projected.sources[{si}].podCertificate.maxExpirationSeconds: Invalid value: {max_exp}: must be at least 3600"
+                    ));
+                }
+                if max_exp > 7_862_400 {
+                    return Err(format!(
+                        "Pod is invalid: spec.volumes[{vi}].projected.sources[{si}].podCertificate.maxExpirationSeconds: Invalid value: {max_exp}: must be no more than 7862400"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_and_apply_runtime_class(store: &Store, pod: &mut Value) -> Result<(), String> {
+    let Some(rc_name) = pod
+        .get("spec")
+        .and_then(|s| s.get("runtimeClassName"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    else {
+        return Ok(());
+    };
+    let rc_key = storage_key("node.k8s.io/v1", "runtimeclasses", None, &rc_name);
+    let Some(entry) = store.get(rc_key.as_bytes()) else {
+        return Err(format!(
+            "pod rejected: RuntimeClass \"{rc_name}\" not found"
+        ));
+    };
+    if let Ok(rc_obj) = serde_json::from_slice::<Value>(&entry.value)
+        && let Some(pod_fixed) = rc_obj
+            .get("overhead")
+            .and_then(|o| o.get("podFixed"))
+            .and_then(Value::as_object)
+        && !pod_fixed.is_empty()
+        && let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut)
+    {
+        spec.entry("overhead".to_string())
+            .or_insert_with(|| Value::Object(pod_fixed.clone()));
     }
     Ok(())
 }
@@ -2135,6 +2285,7 @@ async fn dispatch_request(
                     }
                 }
             }
+            bump_generation(&mut pod_obj);
             let encoded = serde_json::to_vec(&pod_obj).unwrap_or_default();
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut pod_obj, rec.revision);
@@ -2199,6 +2350,7 @@ async fn dispatch_request(
             }
             if !dry_run {
                 let ts = rfc3339_now();
+                record_pod_disruption(store, ns, &pod_obj, name, &ts);
                 if has_finalizers(&pod_obj) {
                     set_deletion_timestamp(&mut pod_obj, &ts);
                     let encoded = serde_json::to_vec(&pod_obj).unwrap_or_default();
@@ -3346,10 +3498,34 @@ async fn dispatch_request(
                 );
             }
             if route.group == "v1" && route.plural == "pods" {
+                if let Err(msg) =
+                    validate_pod_sysctls(&obj).and_then(|()| validate_pod_certificate_volumes(&obj))
+                {
+                    let err = k8s_status_error(422, "Invalid", &msg);
+                    return json_value_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        &err,
+                        version,
+                        keep_alive,
+                    );
+                }
+                if let Err(msg) = validate_and_apply_runtime_class(store, &mut obj) {
+                    let err = k8s_status_error(403, "Forbidden", &msg);
+                    return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+                }
                 inject_service_account_automount(store, ns.unwrap_or("default"), &mut obj);
                 if let Err(msg) = resolve_pod_priority(store, &mut obj) {
                     let err = k8s_status_error(403, "Forbidden", &msg);
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+                }
+                let qos = crate::pod_bridge::compute_pod_qos_class(&obj);
+                if let Some(root) = obj.as_object_mut() {
+                    let st = root
+                        .entry("status".to_string())
+                        .or_insert_with(|| json!({}));
+                    if let Some(stm) = st.as_object_mut() {
+                        stm.insert("qosClass".to_string(), Value::String(qos.to_string()));
+                    }
                 }
                 if let Some(ns_name) = ns
                     && let Err(msg) = apply_and_validate_limit_ranges(store, ns_name, &mut obj)
@@ -3561,6 +3737,12 @@ async fn dispatch_request(
                     keep_alive,
                 );
             }
+            let old_spec_for_gen = old_obj.as_ref().and_then(|o| o.get("spec")).cloned();
+            let old_del_for_gen = old_obj
+                .as_ref()
+                .and_then(|o| o.get("metadata"))
+                .and_then(|m| m.get("deletionTimestamp"))
+                .cloned();
             let (adm_group, adm_ver) = split_group_version(&route.group);
             let adm_req = AdmissionRequest {
                 uid: format!("update-{}-{}", store.status().revision + 1, name),
@@ -3584,8 +3766,13 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
                 }
             };
+            let should_bump_gen = old_spec_for_gen.as_ref() != obj.get("spec")
+                || old_del_for_gen.as_ref()
+                    != obj.get("metadata").and_then(|m| m.get("deletionTimestamp"));
             if dry_run {
-                bump_generation(&mut obj);
+                if should_bump_gen {
+                    bump_generation(&mut obj);
+                }
                 return json_value_response(StatusCode::OK, &obj, version, keep_alive);
             }
             if (route.group == ADMISSION_GROUP_VERSION
@@ -3629,7 +3816,9 @@ async fn dispatch_request(
                     .net_allocator
                     .allocate_for_service_update(old_svc_type.as_deref(), &mut obj);
             }
-            bump_generation(&mut obj);
+            if should_bump_gen {
+                bump_generation(&mut obj);
+            }
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
@@ -3767,6 +3956,12 @@ async fn dispatch_request(
                     keep_alive,
                 );
             }
+            let old_spec_for_gen = old_obj.as_ref().and_then(|o| o.get("spec")).cloned();
+            let old_del_for_gen = old_obj
+                .as_ref()
+                .and_then(|o| o.get("metadata"))
+                .and_then(|m| m.get("deletionTimestamp"))
+                .cloned();
             let adm_req = AdmissionRequest {
                 uid: format!("patch-{}-{}", store.status().revision + 1, name),
                 operation: adm_op,
@@ -3805,8 +4000,12 @@ async fn dispatch_request(
                 let err = k8s_status_error(400, "BadRequest", &msg);
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
             }
+            let should_bump_gen = !created
+                && (old_spec_for_gen.as_ref() != obj.get("spec")
+                    || old_del_for_gen.as_ref()
+                        != obj.get("metadata").and_then(|m| m.get("deletionTimestamp")));
             if dry_run {
-                if !created {
+                if should_bump_gen {
                     bump_generation(&mut obj);
                 }
                 let status_code = if created {
@@ -3861,7 +4060,7 @@ async fn dispatch_request(
                         .allocate_for_service_update(old_svc_type.as_deref(), &mut obj);
                 }
             }
-            if !created {
+            if should_bump_gen {
                 bump_generation(&mut obj);
             }
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
@@ -3987,10 +4186,12 @@ async fn dispatch_request(
                 state.crds.remove_by_crd_name(name);
             }
             sync_after_delete(&state, &route.group, route.plural, ns, name, &obj, &ts);
-            if policy != PropagationPolicy::Orphan
-                && let Some(uid) = deleted_uid
-            {
-                cascade_delete_dependents(store, &state.crds, &state.admission, &uid, &ts);
+            if let Some(uid) = deleted_uid {
+                if policy == PropagationPolicy::Orphan {
+                    orphan_dependents(store, &uid);
+                } else {
+                    cascade_delete_dependents(store, &state.crds, &state.admission, &uid, &ts);
+                }
             }
             if let Some(ns_name) = ns {
                 try_finalize_terminating_namespace(store, ns_name);
@@ -4136,10 +4337,12 @@ async fn dispatch_request(
                     &obj,
                     &ts,
                 );
-                if policy != PropagationPolicy::Orphan
-                    && let Some(uid) = deleted_uid
-                {
-                    cascade_delete_dependents(store, &state.crds, &state.admission, &uid, &ts);
+                if let Some(uid) = deleted_uid {
+                    if policy == PropagationPolicy::Orphan {
+                        orphan_dependents(store, &uid);
+                    } else {
+                        cascade_delete_dependents(store, &state.crds, &state.admission, &uid, &ts);
+                    }
                 }
                 if let Some(ns_name) = obj_ns {
                     try_finalize_terminating_namespace(store, ns_name);
@@ -4206,6 +4409,22 @@ fn sync_after_write(
     };
     match (group, plural) {
         ("v1", "secrets" | "configmaps") => {
+            if plural == "configmaps" && name == "kube-root-ca.crt" {
+                let ns_key = storage_key("v1", "namespaces", None, ns_name);
+                let is_terminating = state
+                    .store
+                    .get(ns_key.as_bytes())
+                    .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+                    .is_some_and(|n| {
+                        n.get("status")
+                            .and_then(|s| s.get("phase"))
+                            .and_then(Value::as_str)
+                            == Some("Terminating")
+                    });
+                if !is_terminating {
+                    ensure_kube_root_ca_configmap(&state.store, ns_name);
+                }
+            }
             refresh_namespace_pod_volumes(
                 &state.store,
                 &state.token_signer,
@@ -4305,6 +4524,22 @@ fn sync_after_delete(
     };
     match (group, plural) {
         ("v1", "secrets" | "configmaps") => {
+            if plural == "configmaps" && name == "kube-root-ca.crt" {
+                let ns_key = storage_key("v1", "namespaces", None, ns_name);
+                let is_terminating = state
+                    .store
+                    .get(ns_key.as_bytes())
+                    .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+                    .is_some_and(|n| {
+                        n.get("status")
+                            .and_then(|s| s.get("phase"))
+                            .and_then(Value::as_str)
+                            == Some("Terminating")
+                    });
+                if !is_terminating {
+                    ensure_kube_root_ca_configmap(&state.store, ns_name);
+                }
+            }
             refresh_namespace_pod_volumes(
                 &state.store,
                 &state.token_signer,
@@ -4821,8 +5056,7 @@ fn enrich_object(obj: &mut Value, meta: &ResourceMeta, ns: Option<&str>, name: &
                 .or_insert_with(|| Value::String(next_uid()));
             m.entry("creationTimestamp".to_string())
                 .or_insert_with(|| Value::String(rfc3339_now()));
-            m.entry("generation".to_string())
-                .or_insert_with(|| json!(1));
+            m.insert("generation".to_string(), json!(1));
             m.insert(
                 "resourceVersion".to_string(),
                 Value::String(rev.to_string()),
@@ -8520,6 +8754,82 @@ mod tests {
             "File"
         );
         assert_eq!(pv["spec"]["containers"][0]["imagePullPolicy"], "Always");
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[test]
+    fn validate_pod_sysctls_collects_all_invalid_names_and_allows_valid_ones() {
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "sysctl-pod" },
+            "spec": {
+                "securityContext": {
+                    "sysctls": [
+                        { "name": "safe-and-unsafe", "value": "1" },
+                        { "name": "kernel.shmmax", "value": "65536" },
+                        { "name": "foo-", "value": "1" },
+                        { "name": "bar..", "value": "1" }
+                    ]
+                },
+                "containers": [{ "name": "c", "image": "busybox" }]
+            }
+        });
+        let err = validate_pod_sysctls(&pod).expect_err("invalid sysctls must be rejected");
+        assert!(err.contains(r#"Invalid value: "foo-""#), "got: {err}");
+        assert!(err.contains(r#"Invalid value: "bar..""#), "got: {err}");
+        assert!(!err.contains("safe-and-unsafe"), "got: {err}");
+        assert!(!err.contains("kernel.shmmax"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn pod_generation_stays_on_metadata_update_and_bumps_on_spec_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let pod = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"gen-pod","labels":{"a":"1"}},"spec":{"containers":[{"name":"c","image":"busybox:1.36"}]}}"#;
+        let (st, body) = http_req(addr, "POST", "/api/v1/namespaces/default/pods", Some(pod)).await;
+        assert_eq!(st, 201, "{body}");
+        let created: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created["metadata"]["generation"], 1);
+
+        // Metadata-only label patch must not increment generation.
+        let (st2, body2) = http_req_with_headers(
+            addr,
+            "PATCH",
+            "/api/v1/namespaces/default/pods/gen-pod",
+            &[("Content-Type", "application/merge-patch+json")],
+            Some(r#"{"metadata":{"labels":{"a":"2"}}}"#),
+        )
+        .await;
+        assert_eq!(st2, 200, "{body2}");
+        let patched_meta: Value = serde_json::from_str(&body2).unwrap();
+        assert_eq!(patched_meta["metadata"]["generation"], 1);
+
+        // Spec update must increment generation.
+        let (st3, body3) = http_req_with_headers(
+            addr,
+            "PATCH",
+            "/api/v1/namespaces/default/pods/gen-pod",
+            &[("Content-Type", "application/merge-patch+json")],
+            Some(r#"{"spec":{"activeDeadlineSeconds":60}}"#),
+        )
+        .await;
+        assert_eq!(st3, 200, "{body3}");
+        let patched_spec: Value = serde_json::from_str(&body3).unwrap();
+        assert_eq!(patched_spec["metadata"]["generation"], 2);
 
         let _ = tx.send(());
         let _ = srv.await;
