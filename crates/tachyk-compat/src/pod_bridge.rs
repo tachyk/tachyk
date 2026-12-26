@@ -1452,9 +1452,9 @@ fn project_k8s_pod_to_native(
         .and_then(|s| s.get("restartPolicy"))
         .and_then(Value::as_str)
     {
-        Some("Always") => RestartPolicy::Always,
+        Some("Never") => RestartPolicy::Never,
         Some("OnFailure") => RestartPolicy::OnFailure,
-        _ => RestartPolicy::Never,
+        _ => RestartPolicy::Always,
     };
 
     let mut command = Vec::new();

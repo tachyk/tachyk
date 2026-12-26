@@ -996,6 +996,78 @@ fn validate_match_condition_expression(
             "webhook '{webhook_name}': matchCondition '{mc_name}' references undeclared identifier '{first_ident}'"
         ));
     }
+    // Reject trailing operators or invalid JS-style equality tokens.
+    if trimmed.contains("===") || trimmed.contains("!==") {
+        return Err(format!(
+            "webhook '{webhook_name}': matchCondition '{mc_name}' contains invalid operator"
+        ));
+    }
+    for suffix in [
+        "&&", "||", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", ".",
+    ] {
+        if trimmed.ends_with(suffix) {
+            return Err(format!(
+                "webhook '{webhook_name}': matchCondition '{mc_name}' has incomplete expression"
+            ));
+        }
+    }
+    // Reject unknown fields on `request.<field>`.
+    if let Some(rest) = trimmed.strip_prefix("request.") {
+        let field: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        const VALID_REQUEST_FIELDS: &[&str] = &[
+            "uid",
+            "kind",
+            "resource",
+            "subResource",
+            "requestKind",
+            "requestResource",
+            "requestSubResource",
+            "name",
+            "namespace",
+            "operation",
+            "userInfo",
+            "dryRun",
+            "options",
+            "object",
+            "oldObject",
+        ];
+        if !field.is_empty() && !VALID_REQUEST_FIELDS.contains(&field.as_str()) {
+            return Err(format!(
+                "webhook '{webhook_name}': matchCondition '{mc_name}' references unknown request field '{field}'"
+            ));
+        }
+    }
+    // Require a boolean-producing construct (literal, comparison, logical op, or boolean predicate).
+    let is_bool_expr = trimmed == "true"
+        || trimmed == "false"
+        || trimmed.starts_with('!')
+        || trimmed.starts_with("has(")
+        || trimmed.contains("==")
+        || trimmed.contains("!=")
+        || trimmed.contains("<=")
+        || trimmed.contains(">=")
+        || trimmed.contains('<')
+        || trimmed.contains('>')
+        || trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains(" in ")
+        || trimmed.contains(".startsWith(")
+        || trimmed.contains(".endsWith(")
+        || trimmed.contains(".contains(")
+        || trimmed.contains(".matches(")
+        || trimmed.contains(".exists(")
+        || trimmed.contains(".all(")
+        || trimmed.contains(".exists_one(")
+        || trimmed.contains(".allowed(")
+        || trimmed.contains("has(");
+    if !is_bool_expr {
+        return Err(format!(
+            "webhook '{webhook_name}': matchCondition '{mc_name}' expression must evaluate to bool"
+        ));
+    }
     Ok(())
 }
 
@@ -3705,6 +3777,32 @@ mod tests {
             reg.upsert_from_object(VALIDATING_WEBHOOK_PLURAL, &good_mc)
                 .is_ok()
         );
+
+        for expr in [
+            "object.metadata.name",
+            "request.nonExistentField == 'foo'",
+            "request.operation == 'CREATE' &&",
+            "object.metadata.name === 'foo'",
+        ] {
+            let invalid_mc = json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "ValidatingWebhookConfiguration",
+                "metadata": { "name": "invalid-mc" },
+                "webhooks": [{
+                    "name": "w.example.com",
+                    "clientConfig": { "url": "https://127.0.0.1:443/validate" },
+                    "rules": [{ "apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["configmaps"] }],
+                    "admissionReviewVersions": ["v1"],
+                    "sideEffects": "None",
+                    "matchConditions": [{ "name": "bad", "expression": expr }]
+                }]
+            });
+            assert!(
+                reg.upsert_from_object(VALIDATING_WEBHOOK_PLURAL, &invalid_mc)
+                    .is_err(),
+                "expected expression '{expr}' to be rejected"
+            );
+        }
     }
 
     #[tokio::test]
