@@ -6306,8 +6306,12 @@ mod tests {
         write_bytes_field(&mut lr_raw, 1, &meta);
         write_bytes_field(&mut lr_raw, 2, &lr_spec);
 
-        let lr = decode_k8s_protobuf(&wrap_unknown("v1", "LimitRange", &lr_raw), "v1", "LimitRange")
-            .unwrap();
+        let lr = decode_k8s_protobuf(
+            &wrap_unknown("v1", "LimitRange", &lr_raw),
+            "v1",
+            "LimitRange",
+        )
+        .unwrap();
         assert_eq!(lr["metadata"]["name"], "my-limits");
         assert_eq!(lr["spec"]["limits"][0]["type"], "Container");
         assert_eq!(lr["spec"]["limits"][0]["default"]["cpu"], "500m");
@@ -6315,10 +6319,10 @@ mod tests {
 
         // v1.Event with series { count: 100, lastObservedTime: 1505828956s }
         let mut mt = Vec::new();
-        write_varint(&mut mt, (1 << 3) | 0);
+        write_varint(&mut mt, 1 << 3);
         write_varint(&mut mt, 1505828956);
         let mut series = Vec::new();
-        write_varint(&mut series, (1 << 3) | 0);
+        write_varint(&mut series, 1 << 3);
         write_varint(&mut series, 100);
         write_bytes_field(&mut series, 2, &mt);
 
@@ -6330,7 +6334,12 @@ mod tests {
 
         let ev = decode_k8s_protobuf(&wrap_unknown("v1", "Event", &ev_raw), "v1", "Event").unwrap();
         assert_eq!(ev["series"]["count"], 100);
-        assert!(ev["series"]["lastObservedTime"].as_str().unwrap().starts_with("2017-09-19T13:49:16"));
+        assert!(
+            ev["series"]["lastObservedTime"]
+                .as_str()
+                .unwrap()
+                .starts_with("2017-09-19T13:49:16")
+        );
 
         // events.k8s.io/v1.Event with regarding + note + reportingController
         let mut obj_ref = Vec::new();
@@ -6364,7 +6373,7 @@ mod tests {
         let mut item1 = Vec::new();
         write_bytes_field(&mut item1, 1, b"podname");
         write_bytes_field(&mut item1, 2, &fr);
-        write_varint(&mut item1, (4 << 3) | 0);
+        write_varint(&mut item1, 4 << 3);
         write_varint(&mut item1, 0o400);
 
         let mut rfr = Vec::new();
@@ -6377,7 +6386,7 @@ mod tests {
         let mut dapi = Vec::new();
         write_bytes_field(&mut dapi, 1, &item1);
         write_bytes_field(&mut dapi, 1, &item2);
-        write_varint(&mut dapi, (2 << 3) | 0);
+        write_varint(&mut dapi, 2 << 3);
         write_varint(&mut dapi, 0o444);
 
         let mut vsrc = Vec::new();
@@ -6427,6 +6436,9 @@ mod tests {
 
         let pod = decode_k8s_protobuf(&wrap_unknown("v1", "Pod", &pod_raw), "v1", "Pod").unwrap();
         assert_eq!(pod["spec"]["hostAliases"][0]["ip"], "123.45.67.89");
-        assert_eq!(pod["spec"]["hostAliases"][0]["hostnames"], json!(["foo", "bar"]));
+        assert_eq!(
+            pod["spec"]["hostAliases"][0]["hostnames"],
+            json!(["foo", "bar"])
+        );
     }
 }

@@ -3474,7 +3474,10 @@ mod tests {
                 "matchConditions": [{ "name": "bad", "expression": "undeclaredVar == 1" }]
             }]
         });
-        assert!(reg.upsert_from_object(VALIDATING_WEBHOOK_PLURAL, &bad_syntax).is_err());
+        assert!(
+            reg.upsert_from_object(VALIDATING_WEBHOOK_PLURAL, &bad_syntax)
+                .is_err()
+        );
 
         let bad_non_bool = json!({
             "apiVersion": "admissionregistration.k8s.io/v1",
@@ -3489,7 +3492,10 @@ mod tests {
                 "matchConditions": [{ "name": "bad", "expression": "123" }]
             }]
         });
-        assert!(reg.upsert_from_object(MUTATING_WEBHOOK_PLURAL, &bad_non_bool).is_err());
+        assert!(
+            reg.upsert_from_object(MUTATING_WEBHOOK_PLURAL, &bad_non_bool)
+                .is_err()
+        );
 
         let good_mc = json!({
             "apiVersion": "admissionregistration.k8s.io/v1",
@@ -3504,6 +3510,9 @@ mod tests {
                 "matchConditions": [{ "name": "skip-system", "expression": "object.metadata.namespace != 'kube-system'" }]
             }]
         });
-        assert!(reg.upsert_from_object(VALIDATING_WEBHOOK_PLURAL, &good_mc).is_ok());
+        assert!(
+            reg.upsert_from_object(VALIDATING_WEBHOOK_PLURAL, &good_mc)
+                .is_ok()
+        );
     }
 }
