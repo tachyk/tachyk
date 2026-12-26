@@ -16,10 +16,87 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Detect docs-only PR
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          run_rust=true
+          files=""
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+            # Make sure both commits are present, even if the checkout was shallow.
+            for sha in "$BASE_SHA" "$HEAD_SHA"; do
+              if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
+                git fetch --no-tags origin "$sha" >/dev/null 2>&1 \
+                  || git fetch --no-tags --depth=1 origin "$sha" >/dev/null 2>&1 \
+                  || true
+              fi
+            done
+
+            if git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null \
+              && git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
+              # Compare against the merge base so changes that landed on main
+              # after the branch point are not counted. --no-renames lists both
+              # the old and the new path of a renamed file.
+              files="$(git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA" 2>/dev/null || true)"
+            fi
+
+            if [ -z "$files" ] && [ -n "$PR_NUMBER" ]; then
+              files="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" \
+                --jq '.[] | .filename, (.previous_filename // empty)' 2>/dev/null || true)"
+            fi
+
+            if [ -n "$files" ]; then
+              docs_only=true
+              while IFS= read -r f; do
+                [ -n "$f" ] || continue
+                case "$f" in
+                  *.md | docs/*) ;;
+                  *) docs_only=false ;;
+                esac
+              done <<< "$files"
+              if [ "$docs_only" = true ]; then
+                run_rust=false
+              fi
+            fi
+
+            echo "Changed files:"
+            if [ -n "$files" ]; then
+              printf '%s\n' "$files"
+            else
+              echo "(none detected, running Rust checks)"
+            fi
+          fi
+
+          echo "run_rust=$run_rust" >> "$GITHUB_OUTPUT"
+          if [ "$run_rust" = false ]; then
+            echo "Docs-only pull request: skipping cargo fmt, cargo clippy, and cargo test."
+          else
+            echo "Running Rust checks."
+          fi
+
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.changes.outputs.run_rust == 'true'
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        if: steps.changes.outputs.run_rust == 'true'
       - run: cargo fmt --all -- --check
+        if: steps.changes.outputs.run_rust == 'true'
       - run: cargo clippy --workspace --all-targets -- -D warnings
+        if: steps.changes.outputs.run_rust == 'true'
       - run: cargo test --workspace
+        if: steps.changes.outputs.run_rust == 'true'
+
+      - name: Docs-only notice
+        if: steps.changes.outputs.run_rust != 'true'
+        run: 'echo "Docs-only pull request: skipped cargo fmt, cargo clippy, and cargo test."'
