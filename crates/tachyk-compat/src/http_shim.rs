@@ -364,19 +364,26 @@ fn check_resource_version_conflict(
     if incoming_rv.is_empty() {
         return Ok(());
     }
-    let existing_rv_owned = if existing_mod_rev > 0 {
+    let stored_rv = existing
+        .get("metadata")
+        .and_then(|m| m.get("resourceVersion"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mod_rv = if existing_mod_rev > 0 {
         existing_mod_rev.to_string()
     } else {
-        existing
-            .get("metadata")
-            .and_then(|m| m.get("resourceVersion"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
+        String::new()
     };
-    if !existing_rv_owned.is_empty() && incoming_rv != existing_rv_owned {
+    let matches_mod = !mod_rv.is_empty() && incoming_rv == mod_rv;
+    let matches_stored = !stored_rv.is_empty() && incoming_rv == stored_rv;
+    if (!mod_rv.is_empty() || !stored_rv.is_empty()) && !matches_mod && !matches_stored {
+        let current = if !mod_rv.is_empty() {
+            mod_rv.as_str()
+        } else {
+            stored_rv
+        };
         return Err(format!(
-            "the object has been modified; please apply your changes to the latest version and try again (supplied resourceVersion={incoming_rv}, current={existing_rv_owned})"
+            "the object has been modified; please apply your changes to the latest version and try again (supplied resourceVersion={incoming_rv}, current={current})"
         ));
     }
     Ok(())
@@ -1498,7 +1505,7 @@ fn validate_pod_certificate_volumes(pod: &Value) -> Result<(), String> {
     else {
         return Ok(());
     };
-    for vol in volumes {
+    for (vi, vol) in volumes.iter().enumerate() {
         let Some(sources) = vol
             .get("projected")
             .and_then(|p| p.get("sources"))
@@ -1506,18 +1513,18 @@ fn validate_pod_certificate_volumes(pod: &Value) -> Result<(), String> {
         else {
             continue;
         };
-        for src in sources {
+        for (si, src) in sources.iter().enumerate() {
             if let Some(pc) = src.get("podCertificate").and_then(Value::as_object)
                 && let Some(max_exp) = pc.get("maxExpirationSeconds").and_then(Value::as_i64)
             {
                 if max_exp < 3600 {
                     return Err(format!(
-                        "Pod is invalid: spec.volumes.projected.sources.podCertificate.maxExpirationSeconds: Invalid value: {max_exp}: must be greater than or equal to 3600"
+                        "Pod is invalid: spec.volumes[{vi}].projected.sources[{si}].podCertificate.maxExpirationSeconds: Invalid value: {max_exp}: must be at least 3600"
                     ));
                 }
                 if max_exp > 7_862_400 {
                     return Err(format!(
-                        "Pod is invalid: spec.volumes.projected.sources.podCertificate.maxExpirationSeconds: Invalid value: {max_exp}: must be less than or equal to 7862400"
+                        "Pod is invalid: spec.volumes[{vi}].projected.sources[{si}].podCertificate.maxExpirationSeconds: Invalid value: {max_exp}: must be no more than 7862400"
                     ));
                 }
             }

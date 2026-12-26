@@ -2004,7 +2004,7 @@ fn populate_job_defaults(job: &mut Value, name: &str, job_uid: &str) {
     }
 }
 
-fn job_pod_matches_fail_index_policy(job: &Value, pod: &Value) -> bool {
+fn job_pod_matches_failure_policy_action(job: &Value, pod: &Value, target_action: &str) -> bool {
     let Some(rules) = job
         .get("spec")
         .and_then(|s| s.get("podFailurePolicy"))
@@ -2029,7 +2029,7 @@ fn job_pod_matches_fail_index_policy(job: &Value, pod: &Value) -> bool {
         })
         .unwrap_or_default();
     for rule in rules {
-        if rule.get("action").and_then(Value::as_str) != Some("FailIndex") {
+        if rule.get("action").and_then(Value::as_str) != Some(target_action) {
             continue;
         }
         if let Some(oec) = rule.get("onExitCodes").and_then(Value::as_object) {
@@ -2139,6 +2139,7 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
     let mut active_indexes: BTreeSet<usize> = BTreeSet::new();
     let mut failed_count_by_index: BTreeMap<usize, i64> = BTreeMap::new();
     let mut policy_failed_indexes: BTreeSet<usize> = BTreeSet::new();
+    let mut fail_job_policy_triggered = false;
 
     for (pkey, pod) in &owned_pods {
         let pname = pod
@@ -2164,11 +2165,14 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
             }
             Some("Failed") => {
                 failed += 1;
+                if job_pod_matches_failure_policy_action(&job, pod, "FailJob") {
+                    fail_job_policy_triggered = true;
+                }
                 if let Some(i) = pod_idx
                     && (i as i64) < completions
                 {
                     *failed_count_by_index.entry(i).or_insert(0) += 1;
-                    if job_pod_matches_fail_index_policy(&job, pod) {
+                    if job_pod_matches_failure_policy_action(&job, pod, "FailIndex") {
                         policy_failed_indexes.insert(i);
                     }
                 }
@@ -2236,7 +2240,18 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
         }
     };
 
-    if success_policy_met || completions_met {
+    if fail_job_policy_triggered {
+        terminate_active_pods(&mut active_pods);
+        ready_count = 0;
+        conditions.push(json!({
+            "type": "Failed",
+            "status": "True",
+            "lastProbeTime": ts,
+            "lastTransitionTime": ts,
+            "reason": "PodFailurePolicy",
+            "message": "Job failed due to podFailurePolicy FailJob rule"
+        }));
+    } else if success_policy_met || completions_met {
         terminate_active_pods(&mut active_pods);
         ready_count = 0;
         if completion_time.is_none() {
