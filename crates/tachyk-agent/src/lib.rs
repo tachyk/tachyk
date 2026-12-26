@@ -483,6 +483,7 @@ impl NodeAgent {
         {
             let containers_key = format!("pod_containers/{ns}/{name}");
             self.delete_raw_kv(&containers_key).await;
+            crate::runtime::cleanup_pod_oci_containers(&self.backend, &self.cfg.work_dir, ns, name);
             crate::runtime::cleanup_pod_workdir(&self.cfg.work_dir, ns, name);
         }
     }
@@ -733,41 +734,63 @@ impl NodeAgent {
                         c_env.insert("TACHYK_MOUNTS_JSON".to_string(), mj);
                     }
 
-                    // Pull OCI image if specified and TACHYK_ROOTFS not pre-set.
+                    // Pull OCI image if specified and TACHYK_ROOTFS not pre-set, with bounded
+                    // exponential backoff and immediate cancellation when the pod is deleted.
                     if !c_env.contains_key("TACHYK_ROOTFS") && !c_spec.image.is_empty() {
                         let cache_dir = agent.cfg.work_dir.join("oci-cache");
-                        match crate::oci_image::pull_image(&c_spec.image, &cache_dir).await {
-                            Ok(rootfs) => {
-                                c_env.insert(
-                                    "TACHYK_ROOTFS".to_string(),
-                                    rootfs.display().to_string(),
-                                );
-                            }
-                            Err(err) => {
-                                let msg =
-                                    format!("failed to pull/unpack image {}: {err}", c_spec.image);
-                                eprintln!(
-                                    "tachyk-agent [ERROR] pod={key_c} container={} stage=image_pull image={} error={err}",
-                                    c_spec.name, c_spec.image
-                                );
-                                {
-                                    let mut guard = statuses_c.lock().await;
-                                    if let Some(st) = guard.get_mut(idx) {
-                                        st.state = "terminated".to_string();
-                                        st.ready = false;
-                                        st.started = false;
-                                        st.exit_code = Some(-1);
-                                        st.reason = Some("ImagePullError".to_string());
-                                        st.message = Some(msg);
-                                        st.finished_at_ms = now_ms();
-                                    }
-                                }
-                                agent
-                                    .publish_container_statuses(&key_c, &pod_state_c, &statuses_c)
-                                    .await;
+                        let mut pull_attempt: u32 = 0;
+                        let rootfs = loop {
+                            if *cancel_c.borrow() {
                                 return;
                             }
-                        }
+                            let pull_res = tokio::select! {
+                                biased;
+                                _ = cancel_c.changed() => return,
+                                res = crate::oci_image::pull_image(&c_spec.image, &cache_dir) => res,
+                            };
+                            match pull_res {
+                                Ok(rootfs) => break rootfs,
+                                Err(err) => {
+                                    pull_attempt = pull_attempt.saturating_add(1);
+                                    let delay = image_pull_backoff_delay(pull_attempt);
+                                    let reason = if pull_attempt == 1 {
+                                        "ErrImagePull"
+                                    } else {
+                                        "ImagePullBackOff"
+                                    };
+                                    let msg = format!(
+                                        "failed to pull/unpack image {}: {err}",
+                                        c_spec.image
+                                    );
+                                    eprintln!(
+                                        "tachyk-agent [ERROR] pod={key_c} container={} stage=image_pull image={} attempt={pull_attempt} backoff={}s error={err}",
+                                        c_spec.name,
+                                        c_spec.image,
+                                        delay.as_secs()
+                                    );
+                                    {
+                                        let mut guard = statuses_c.lock().await;
+                                        if let Some(st) = guard.get_mut(idx) {
+                                            st.state = "waiting".to_string();
+                                            st.ready = false;
+                                            st.started = false;
+                                            st.exit_code = None;
+                                            st.reason = Some(reason.to_string());
+                                            st.message = Some(msg);
+                                        }
+                                    }
+                                    agent
+                                        .publish_container_statuses(&key_c, &pod_state_c, &statuses_c)
+                                        .await;
+                                    tokio::select! {
+                                        biased;
+                                        _ = cancel_c.changed() => return,
+                                        () = tokio::time::sleep(delay) => {}
+                                    }
+                                }
+                            }
+                        };
+                        c_env.insert("TACHYK_ROOTFS".to_string(), rootfs.display().to_string());
                     }
 
                     let mut c_pod = pod_state_c.lock().await.clone();
@@ -978,31 +1001,52 @@ impl NodeAgent {
             pod.runtime_status.message = None;
             self.report_pod_status(&key, &pod).await;
 
-            // Auto-pull OCI image into content-addressed rootfs cache when TACHYK_IMAGE is specified.
+            // Auto-pull OCI image into content-addressed rootfs cache when TACHYK_IMAGE is specified,
+            // with bounded exponential backoff and immediate cancellation when the pod is deleted.
             if !pod.runtime_spec.env.contains_key("TACHYK_ROOTFS")
                 && let Some(image_ref) = pod.runtime_spec.env.get("TACHYK_IMAGE").cloned()
             {
                 let cache_dir = self.cfg.work_dir.join("oci-cache");
-                match crate::oci_image::pull_image(&image_ref, &cache_dir).await {
-                    Ok(rootfs) => {
-                        pod.runtime_spec
-                            .env
-                            .insert("TACHYK_ROOTFS".to_string(), rootfs.display().to_string());
-                    }
-                    Err(err) => {
-                        let msg = format!("failed to pull/unpack image {image_ref}: {err}");
-                        eprintln!(
-                            "tachyk-agent [ERROR] pod={key} stage=image_pull image={image_ref} error={err}"
-                        );
-                        pod.phase = PodPhase::Failed;
-                        pod.runtime_status.exit_code = Some(-1);
-                        pod.runtime_status.reason = Some("ImagePullError".to_string());
-                        pod.runtime_status.message = Some(msg);
-                        pod.runtime_status.finished_at_ms = now_ms();
-                        self.report_pod_status(&key, &pod).await;
+                let mut pull_attempt: u32 = 0;
+                let rootfs = loop {
+                    if *cancel_rx.borrow() {
                         return;
                     }
-                }
+                    let pull_res = tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => return,
+                        res = crate::oci_image::pull_image(&image_ref, &cache_dir) => res,
+                    };
+                    match pull_res {
+                        Ok(rootfs) => break rootfs,
+                        Err(err) => {
+                            pull_attempt = pull_attempt.saturating_add(1);
+                            let delay = image_pull_backoff_delay(pull_attempt);
+                            let reason = if pull_attempt == 1 {
+                                "ErrImagePull"
+                            } else {
+                                "ImagePullBackOff"
+                            };
+                            let msg = format!("failed to pull/unpack image {image_ref}: {err}");
+                            eprintln!(
+                                "tachyk-agent [ERROR] pod={key} stage=image_pull image={image_ref} attempt={pull_attempt} backoff={}s error={err}",
+                                delay.as_secs()
+                            );
+                            pod.phase = PodPhase::Starting;
+                            pod.runtime_status.reason = Some(reason.to_string());
+                            pod.runtime_status.message = Some(msg);
+                            self.report_pod_status(&key, &pod).await;
+                            tokio::select! {
+                                biased;
+                                _ = cancel_rx.changed() => return,
+                                () = tokio::time::sleep(delay) => {}
+                            }
+                        }
+                    }
+                };
+                pod.runtime_spec
+                    .env
+                    .insert("TACHYK_ROOTFS".to_string(), rootfs.display().to_string());
             }
 
             // Execute initContainers sequentially if specified in pod env.
@@ -1214,5 +1258,49 @@ impl NodeAgent {
                 () = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
             }
         }
+    }
+}
+
+/// Bounded exponential backoff for failed OCI image pulls (1s, 2s, 4s, 8s, 16s, capped at 30s).
+pub(crate) fn image_pull_backoff_delay(attempt: u32) -> Duration {
+    const MAX_BACKOFF_SECS: u64 = 30;
+    let exp = attempt.saturating_sub(1).min(5);
+    let secs = (1u64 << exp).min(MAX_BACKOFF_SECS);
+    Duration::from_secs(secs)
+}
+
+#[cfg(test)]
+mod image_pull_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn image_pull_backoff_delay_is_exponential_and_bounded() {
+        assert_eq!(image_pull_backoff_delay(1), Duration::from_secs(1));
+        assert_eq!(image_pull_backoff_delay(2), Duration::from_secs(2));
+        assert_eq!(image_pull_backoff_delay(3), Duration::from_secs(4));
+        assert_eq!(image_pull_backoff_delay(4), Duration::from_secs(8));
+        assert_eq!(image_pull_backoff_delay(5), Duration::from_secs(16));
+        assert_eq!(image_pull_backoff_delay(6), Duration::from_secs(30));
+        assert_eq!(image_pull_backoff_delay(50), Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn image_pull_backoff_sleep_cancels_immediately() {
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let delay = image_pull_backoff_delay(6); // 30s
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => true,
+                () = tokio::time::sleep(delay) => false,
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let _ = cancel_tx.send(true);
+        let cancelled = tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("backoff did not cancel promptly")
+            .unwrap();
+        assert!(cancelled);
     }
 }

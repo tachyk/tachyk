@@ -1503,6 +1503,9 @@ pub(crate) fn schedule_pending_pods(store: &Store, token_signer: &TokenSigner, a
             .and_then(|m| m.get("namespace"))
             .and_then(Value::as_str)
             .unwrap_or("default");
+        if !crate::controllers::namespace_is_active(store, ns) {
+            continue;
+        }
         let Some(name) = pod
             .get("metadata")
             .and_then(|m| m.get("name"))
