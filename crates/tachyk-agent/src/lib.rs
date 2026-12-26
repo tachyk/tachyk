@@ -708,6 +708,27 @@ impl NodeAgent {
         }
     }
 
+    async fn get_raw_kv(&self, key: &str) -> Option<Vec<u8>> {
+        let mut guard = self.status_client.lock().await;
+        if let Some(cli) = guard.as_mut() {
+            match cli.get(key.as_bytes()).await {
+                Ok(v) => return v.map(|e| e.value.to_vec()),
+                Err(_) => *guard = None,
+            }
+        }
+        if let Ok(mut cli) = Client::connect(&self.cfg.endpoint).await {
+            let val = cli
+                .get(key.as_bytes())
+                .await
+                .ok()
+                .flatten()
+                .map(|e| e.value.to_vec());
+            *guard = Some(cli);
+            return val;
+        }
+        None
+    }
+
     async fn report_raw_kv(&self, key: &str, value: &[u8]) {
         let mut guard = self.status_client.lock().await;
         if let Some(cli) = guard.as_mut() {
@@ -1390,9 +1411,275 @@ impl NodeAgent {
             handles.push(h);
         }
 
+        // Watch pod_ephemeral_specs/<ns>/<name> and execute ephemeral containers added at runtime.
+        let (eph_stop_tx, mut eph_stop_rx) = watch::channel(false);
+        let eph_handle = {
+            let agent = Arc::clone(&self);
+            let pod_state_e = Arc::clone(&pod_state);
+            let mut cancel_e = cancel_rx.clone();
+            let pod_workdir_e = pod_workdir.clone();
+            let vol_dir_e = volumes_dir.clone();
+            tokio::spawn(async move {
+                let (p_ns, p_name) = {
+                    let p = pod_state_e.lock().await;
+                    (p.namespace.clone(), p.name.clone())
+                };
+                let specs_key = format!("pod_ephemeral_specs/{p_ns}/{p_name}");
+                let statuses_key = format!("pod_ephemeral_statuses/{p_ns}/{p_name}");
+                let eph_statuses: Arc<Mutex<Vec<ContainerRuntimeStatus>>> =
+                    Arc::new(Mutex::new(Vec::new()));
+                let mut launched: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut eph_tasks = Vec::new();
+                let mut poll = tokio::time::interval(Duration::from_millis(500));
+                poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_e.changed() => break,
+                        _ = eph_stop_rx.changed() => break,
+                        _ = poll.tick() => {
+                            let Some(raw) = agent.get_raw_kv(&specs_key).await else {
+                                continue;
+                            };
+                            let Ok(specs) = serde_json::from_slice::<Vec<ContainerSpecInput>>(&raw) else {
+                                continue;
+                            };
+                            for ec in specs {
+                                if !launched.insert(ec.name.clone()) {
+                                    continue;
+                                }
+                                let e_dir = pod_workdir_e
+                                    .join("ephemeral")
+                                    .join(sanitize_path_component(&ec.name));
+                                let log_path =
+                                    e_dir.join("output.log").to_string_lossy().into_owned();
+                                let e_idx = {
+                                    let mut guard = eph_statuses.lock().await;
+                                    let idx = guard.len();
+                                    guard.push(ContainerRuntimeStatus {
+                                        name: ec.name.clone(),
+                                        image: ec.image.clone(),
+                                        state: "waiting".to_string(),
+                                        ready: false,
+                                        started: false,
+                                        restart_count: 0,
+                                        exit_code: None,
+                                        reason: Some("ContainerCreating".to_string()),
+                                        message: None,
+                                        started_at_ms: 0,
+                                        finished_at_ms: 0,
+                                        log_path: Some(log_path),
+                                        oci_binary: None,
+                                        oci_container_id: None,
+                                        oci_root: None,
+                                        last_terminated: None,
+                                    });
+                                    idx
+                                };
+                                let agent_t = Arc::clone(&agent);
+                                let pod_state_t = Arc::clone(&pod_state_e);
+                                let eph_statuses_t = Arc::clone(&eph_statuses);
+                                let statuses_key_t = statuses_key.clone();
+                                let mut cancel_t = cancel_e.clone();
+                                let vol_dir_t = vol_dir_e.clone();
+                                let p_ns_t = p_ns.clone();
+                                let p_name_t = p_name.clone();
+                                eph_tasks.push(tokio::spawn(async move {
+                                    let mut e_env = ec.env.clone();
+                                    e_env.insert("TACHYK_COMBINED_LOG".to_string(), "1".to_string());
+                                    e_env.insert(
+                                        "TACHYK_POD_VOLUMES_DIR".to_string(),
+                                        vol_dir_t.to_string_lossy().into_owned(),
+                                    );
+                                    if let Some(ref wd) = ec.working_dir {
+                                        e_env.insert("TACHYK_WORKDIR".to_string(), wd.clone());
+                                    }
+                                    if !ec.volume_mounts.is_empty()
+                                        && let Ok(mj) = serde_json::to_string(&ec.volume_mounts)
+                                    {
+                                        e_env.insert("TACHYK_MOUNTS_JSON".to_string(), mj);
+                                    }
+                                    if !e_env.contains_key("TACHYK_ROOTFS") && !ec.image.is_empty()
+                                    {
+                                        let cache_dir = agent_t.cfg.work_dir.join("oci-cache");
+                                        if let Ok(rootfs) =
+                                            crate::oci_image::pull_image(&ec.image, &cache_dir).await
+                                        {
+                                            e_env.insert(
+                                                "TACHYK_ROOTFS".to_string(),
+                                                rootfs.display().to_string(),
+                                            );
+                                        }
+                                    }
+                                    let mut e_pod = pod_state_t.lock().await.clone();
+                                    for pod_key_env in [
+                                        "TACHYK_VOLUMES_JSON",
+                                        "TACHYK_HOST_ALIASES_JSON",
+                                        "TACHYK_HOST_NETWORK",
+                                        "TACHYK_DNS_CONFIG_JSON",
+                                    ] {
+                                        if let Some(val) = e_pod.runtime_spec.env.get(pod_key_env) {
+                                            e_env
+                                                .entry(pod_key_env.to_string())
+                                                .or_insert_with(|| val.clone());
+                                        }
+                                    }
+                                    e_pod.runtime_spec.command = ec.command.clone();
+                                    e_pod.runtime_spec.args = ec.args.clone();
+                                    e_pod.runtime_spec.env = e_env;
+                                    let spawned = match spawn_pod_process_in_workdir(
+                                        &agent_t.backend,
+                                        &agent_t.cfg.work_dir,
+                                        &e_dir,
+                                        &vol_dir_t,
+                                        &agent_t.cfg.node_name,
+                                        &e_pod,
+                                    ) {
+                                        Ok(s) => s,
+                                        Err(err) => {
+                                            {
+                                                let mut g = eph_statuses_t.lock().await;
+                                                if let Some(st) = g.get_mut(e_idx) {
+                                                    st.state = "terminated".to_string();
+                                                    st.exit_code = Some(-1);
+                                                    st.reason =
+                                                        Some("CreateContainerError".to_string());
+                                                    st.message = Some(err.to_string());
+                                                    st.finished_at_ms = now_ms();
+                                                }
+                                                if let Ok(raw) = serde_json::to_vec(&*g) {
+                                                    agent_t
+                                                        .report_raw_kv(&statuses_key_t, &raw)
+                                                        .await;
+                                                }
+                                            }
+                                            return;
+                                        }
+                                    };
+                                    let mut child = spawned.child;
+                                    let pgid = spawned.pgid;
+                                    let oci_cleanup = spawned.oci_cleanup;
+                                    let overlay_merged = spawned.overlay_merged;
+                                    let log_file = spawned.stderr_log;
+                                    {
+                                        let mut g = eph_statuses_t.lock().await;
+                                        if let Some(st) = g.get_mut(e_idx) {
+                                            st.state = "running".to_string();
+                                            st.ready = true;
+                                            st.started = true;
+                                            st.started_at_ms = now_ms();
+                                            st.log_path =
+                                                Some(log_file.to_string_lossy().into_owned());
+                                            if let Some((ref bin, ref cid)) = oci_cleanup {
+                                                st.oci_binary =
+                                                    Some(bin.to_string_lossy().into_owned());
+                                                st.oci_container_id = Some(cid.clone());
+                                            }
+                                        }
+                                        if let Ok(raw) = serde_json::to_vec(&*g) {
+                                            agent_t.report_raw_kv(&statuses_key_t, &raw).await;
+                                        }
+                                    }
+                                    let mut log_tick =
+                                        tokio::time::interval(Duration::from_millis(250));
+                                    log_tick.set_missed_tick_behavior(
+                                        tokio::time::MissedTickBehavior::Delay,
+                                    );
+                                    log_tick.tick().await;
+                                    let mut last_len = 0u64;
+                                    let exit_status = loop {
+                                        tokio::select! {
+                                            biased;
+                                            _ = cancel_t.changed() => {
+                                                terminate_process_group(
+                                                    &mut child,
+                                                    pgid,
+                                                    agent_t.cfg.grace_period,
+                                                    oci_cleanup.as_ref(),
+                                                ).await;
+                                                if let Some(ref merged) = overlay_merged {
+                                                    unmount_overlay_rootfs(merged);
+                                                }
+                                                return;
+                                            }
+                                            res = child.wait() => break res,
+                                            _ = log_tick.tick() => {
+                                                if let Ok(md) = std::fs::metadata(&log_file)
+                                                    && md.len() != last_len
+                                                    && md.len() > 0
+                                                {
+                                                    last_len = md.len();
+                                                    agent_t
+                                                        .sync_container_log_to_store(
+                                                            &p_ns_t,
+                                                            &p_name_t,
+                                                            &ec.name,
+                                                            &log_file,
+                                                        )
+                                                        .await;
+                                                }
+                                            }
+                                        }
+                                    };
+                                    let exit_code = match exit_status {
+                                        Ok(st) => st.code().unwrap_or(-1),
+                                        Err(_) => -1,
+                                    };
+                                    if let Some((bin, cid)) = &oci_cleanup {
+                                        let _ = std::process::Command::new(bin)
+                                            .args(["delete", "-f", cid])
+                                            .stdout(std::process::Stdio::null())
+                                            .stderr(std::process::Stdio::null())
+                                            .status();
+                                    }
+                                    if let Some(ref merged) = overlay_merged {
+                                        unmount_overlay_rootfs(merged);
+                                    }
+                                    agent_t
+                                        .sync_container_log_to_store(
+                                            &p_ns_t,
+                                            &p_name_t,
+                                            &ec.name,
+                                            &log_file,
+                                        )
+                                        .await;
+                                    {
+                                        let mut g = eph_statuses_t.lock().await;
+                                        if let Some(st) = g.get_mut(e_idx) {
+                                            st.state = "terminated".to_string();
+                                            st.ready = false;
+                                            st.started = false;
+                                            st.exit_code = Some(exit_code);
+                                            st.reason = Some(if exit_code == 0 {
+                                                "Completed".to_string()
+                                            } else {
+                                                "Error".to_string()
+                                            });
+                                            st.finished_at_ms = now_ms();
+                                            st.oci_binary = None;
+                                            st.oci_container_id = None;
+                                        }
+                                        if let Ok(raw) = serde_json::to_vec(&*g) {
+                                            agent_t.report_raw_kv(&statuses_key_t, &raw).await;
+                                        }
+                                    }
+                                }));
+                            }
+                        }
+                    }
+                }
+                for t in eph_tasks {
+                    let _ = t.await;
+                }
+            })
+        };
+
         for h in handles {
             let _ = h.await;
         }
+        let _ = eph_stop_tx.send(true);
+        let _ = eph_handle.await;
     }
 
     async fn run_pod_lifecycle(

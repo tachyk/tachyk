@@ -43,6 +43,8 @@ fn node_internal_ip(store: &Store, node_name: Option<&str>) -> String {
 
 const AUTO_SA_VOLUME_NAME: &str = "kube-api-access";
 pub(crate) const POD_CONTAINERS_PREFIX: &str = "pod_containers/";
+pub(crate) const POD_EPHEMERAL_SPECS_PREFIX: &str = "pod_ephemeral_specs/";
+pub(crate) const POD_EPHEMERAL_STATUSES_PREFIX: &str = "pod_ephemeral_statuses/";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct MaterializedFile {
@@ -136,6 +138,125 @@ pub(crate) struct AgentContainerStatus {
 
 pub(crate) fn pod_containers_key(ns: &str, name: &str) -> String {
     format!("{POD_CONTAINERS_PREFIX}{ns}/{name}")
+}
+
+pub(crate) fn pod_ephemeral_specs_key(ns: &str, name: &str) -> String {
+    format!("{POD_EPHEMERAL_SPECS_PREFIX}{ns}/{name}")
+}
+
+pub(crate) fn pod_ephemeral_statuses_key(ns: &str, name: &str) -> String {
+    format!("{POD_EPHEMERAL_STATUSES_PREFIX}{ns}/{name}")
+}
+
+/// Resolves `spec.ephemeralContainers` into agent-executable `ResolvedContainerSpec` entries
+/// and stores them under `pod_ephemeral_specs/<ns>/<name>` for `tachyk-agent` to run.
+pub(crate) fn sync_ephemeral_container_specs(
+    store: &Store,
+    ns: &str,
+    name: &str,
+    pod: &Value,
+    api_port: u16,
+) {
+    let Some(ecs) = pod
+        .get("spec")
+        .and_then(|s| s.get("ephemeralContainers"))
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    else {
+        return;
+    };
+    let automount_sa = pod
+        .get("spec")
+        .and_then(|s| s.get("automountServiceAccountToken"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let enable_service_links = pod
+        .get("spec")
+        .and_then(|s| s.get("enableServiceLinks"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let svc_env = if enable_service_links {
+        collect_service_link_env(store, ns)
+    } else {
+        BTreeMap::new()
+    };
+
+    let mut resolved = Vec::with_capacity(ecs.len());
+    for ec in ecs {
+        let mut c_env =
+            resolve_container_env(store, ns, name, pod, ec, api_port).unwrap_or_default();
+        for (k, v) in &svc_env {
+            c_env.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        if let Some(sc) = resolve_effective_security_context(pod, ec)
+            && let Ok(sc_json) = serde_json::to_string(&sc)
+        {
+            c_env.insert("TACHYK_SECURITY_CONTEXT_JSON".to_string(), sc_json);
+        }
+        if let Some(tp) = ec
+            .get("terminationMessagePath")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            c_env.insert("TACHYK_TERM_MSG_PATH".to_string(), tp.to_string());
+        }
+        if let Some(tpol) = ec
+            .get("terminationMessagePolicy")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            c_env.insert("TACHYK_TERM_MSG_POLICY".to_string(), tpol.to_string());
+        }
+        let c_mounts = resolve_container_mounts(ec, &c_env, automount_sa).unwrap_or_default();
+        let c_cmd: Vec<String> = ec
+            .get("command")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| expand_k8s_vars(s, &c_env))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let c_args: Vec<String> = ec
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| expand_k8s_vars(s, &c_env))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let c_name = ec
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("debug")
+            .to_string();
+        let c_image = ec
+            .get("image")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let c_workdir = ec
+            .get("workingDir")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        resolved.push(ResolvedContainerSpec {
+            name: c_name,
+            image: c_image,
+            command: c_cmd,
+            args: c_args,
+            env: c_env,
+            working_dir: c_workdir,
+            volume_mounts: c_mounts,
+        });
+    }
+    if let Ok(raw) = serde_json::to_vec(&resolved) {
+        let key = pod_ephemeral_specs_key(ns, name);
+        let _ = store.put(key.into_bytes(), raw);
+    }
 }
 
 fn is_node_ready_and_schedulable(node: &Value) -> bool {
@@ -2284,8 +2405,18 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
             Value::Array(init_statuses),
         );
     }
-    let eph_statuses =
-        build_aux_container_statuses(&k8s_pod, "ephemeralContainers", native.phase, &ts);
+    let eph_key = pod_ephemeral_statuses_key(&native.namespace, &native.name);
+    let eph_statuses = if let Some(entry) = store.get(eph_key.as_bytes())
+        && let Ok(agent_eph) = serde_json::from_slice::<Vec<AgentContainerStatus>>(&entry.value)
+        && !agent_eph.is_empty()
+    {
+        agent_eph
+            .iter()
+            .map(|st| format_agent_container_status(st, &ts))
+            .collect()
+    } else {
+        build_aux_container_statuses(&k8s_pod, "ephemeralContainers", native.phase, &ts)
+    };
     if !eph_statuses.is_empty() {
         new_status.insert(
             "ephemeralContainerStatuses".to_string(),
