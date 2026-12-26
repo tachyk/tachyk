@@ -2762,7 +2762,7 @@ async fn dispatch_request(
                 object: obj,
                 old_object: None,
             };
-            obj = match state.admission.admit(adm_req).await {
+            obj = match state.admission.admit_with_store(adm_req, Some(&state.store)).await {
                 AdmissionDecision::Allow { mutated_object } => mutated_object,
                 AdmissionDecision::Deny { message } => {
                     let err = k8s_status_error(403, "Forbidden", &message);
@@ -2950,7 +2950,7 @@ async fn dispatch_request(
                 object: obj,
                 old_object: old_obj,
             };
-            obj = match state.admission.admit(adm_req).await {
+            obj = match state.admission.admit_with_store(adm_req, Some(&state.store)).await {
                 AdmissionDecision::Allow { mutated_object } => mutated_object,
                 AdmissionDecision::Deny { message } => {
                     let err = k8s_status_error(403, "Forbidden", &message);
@@ -3120,7 +3120,7 @@ async fn dispatch_request(
                 object: obj,
                 old_object: old_obj,
             };
-            obj = match state.admission.admit(adm_req).await {
+            obj = match state.admission.admit_with_store(adm_req, Some(&state.store)).await {
                 AdmissionDecision::Allow { mutated_object } => mutated_object,
                 AdmissionDecision::Deny { message } => {
                     let err = k8s_status_error(403, "Forbidden", &message);

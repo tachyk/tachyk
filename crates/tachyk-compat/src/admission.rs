@@ -107,8 +107,19 @@ impl RuleWithOperations {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WebhookServiceReference {
+    pub namespace: String,
+    pub name: String,
+    pub path: Option<String>,
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WebhookClientConfig {
     pub url: Option<String>,
+    pub service: Option<WebhookServiceReference>,
+    pub ca_bundle: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -121,6 +132,8 @@ pub struct WebhookConfig {
     pub client_config: WebhookClientConfig,
     pub failure_policy: Option<String>,
     pub timeout_seconds: Option<u64>,
+    #[serde(default)]
+    pub admission_review_versions: Vec<String>,
 }
 
 impl WebhookConfig {
@@ -382,7 +395,17 @@ impl AdmissionRegistry {
     }
 
     /// Runs mutating webhooks, then validating webhooks, then `ValidatingAdmissionPolicy` CEL rules.
-    pub async fn admit(&self, mut req: AdmissionRequest) -> AdmissionDecision {
+    pub async fn admit(&self, req: AdmissionRequest) -> AdmissionDecision {
+        self.admit_with_store(req, None).await
+    }
+
+    /// Runs mutating webhooks, then validating webhooks, then `ValidatingAdmissionPolicy` CEL rules,
+    /// using `store` to resolve `clientConfig.service` targets to Endpoints / Service ClusterIPs.
+    pub async fn admit_with_store(
+        &self,
+        mut req: AdmissionRequest,
+        store: Option<&Store>,
+    ) -> AdmissionDecision {
         // Avoid recursive admission deadlocks on admissionregistration.k8s.io itself.
         if req.group == ADMISSION_GROUP {
             return AdmissionDecision::Allow {
@@ -402,7 +425,7 @@ impl AdmissionRegistry {
         };
 
         for webhook in &mutating_list {
-            match call_webhook(webhook, &req).await {
+            match call_webhook(webhook, &req, store).await {
                 Ok(WebhookOutcome::Allow { json_patch }) => {
                     if let Some(ops) = json_patch
                         && let Err(e) = apply_json_patch(&mut req.object, &ops)
@@ -488,7 +511,7 @@ impl AdmissionRegistry {
         };
 
         for webhook in &validating_list {
-            match call_webhook(webhook, &req).await {
+            match call_webhook(webhook, &req, store).await {
                 Ok(WebhookOutcome::Allow { .. }) => {}
                 Ok(WebhookOutcome::Deny { message }) => {
                     return AdmissionDecision::Deny {
@@ -776,25 +799,277 @@ enum WebhookOutcome {
     Deny { message: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedWebhookTarget {
+    pub(crate) is_https: bool,
+    pub(crate) connect_addr: String,
+    pub(crate) host_header: String,
+    pub(crate) sni_name: String,
+    pub(crate) path: String,
+}
+
+fn normalize_webhook_path(raw: Option<&str>) -> String {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => "/".to_string(),
+        Some(p) if p.starts_with('/') => p.to_string(),
+        Some(p) => format!("/{p}"),
+    }
+}
+
+fn host_without_port(host_port: &str) -> String {
+    if let Some(rest) = host_port.strip_prefix('[')
+        && let Some((ipv6, _)) = rest.split_once(']')
+    {
+        return ipv6.to_string();
+    }
+    match host_port.rsplit_once(':') {
+        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => h.to_string(),
+        _ => host_port.to_string(),
+    }
+}
+
+fn resolve_service_backend(
+    store: &Store,
+    ns: &str,
+    name: &str,
+    svc_port: u16,
+) -> Result<(String, u16), String> {
+    let svc_key = format!("k8s/v1/services/{ns}/{name}");
+    let svc_obj = store
+        .get(svc_key.as_bytes())
+        .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok());
+
+    // Look up matching port name and numeric targetPort from the Service spec if present.
+    let mut port_name: Option<String> = None;
+    let mut numeric_target_port: Option<u16> = None;
+    if let Some(ref svc) = svc_obj
+        && let Some(ports) = svc
+            .get("spec")
+            .and_then(|s| s.get("ports"))
+            .and_then(Value::as_array)
+    {
+        for p in ports {
+            let pnum = p.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
+            if pnum == svc_port {
+                port_name = p.get("name").and_then(Value::as_str).map(str::to_string);
+                if let Some(tp) = p.get("targetPort") {
+                    if let Some(n) = tp.as_u64() {
+                        numeric_target_port = u16::try_from(n).ok();
+                    } else if let Some(s) = tp.as_str() {
+                        if let Ok(n) = s.parse::<u16>() {
+                            numeric_target_port = Some(n);
+                        } else if port_name.is_none() {
+                            port_name = Some(s.to_string());
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    // 1. Prefer a ready Endpoint IP + targetPort from k8s/v1/endpoints/{ns}/{name}.
+    let ep_key = format!("k8s/v1/endpoints/{ns}/{name}");
+    if let Some(ep_entry) = store.get(ep_key.as_bytes())
+        && let Ok(ep_obj) = serde_json::from_slice::<Value>(&ep_entry.value)
+        && let Some(subsets) = ep_obj.get("subsets").and_then(Value::as_array)
+    {
+        for subset in subsets {
+            let Some(addrs) = subset.get("addresses").and_then(Value::as_array) else {
+                continue;
+            };
+            let Some(ip) = addrs
+                .iter()
+                .find_map(|a| a.get("ip").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let ep_port = subset
+                .get("ports")
+                .and_then(Value::as_array)
+                .and_then(|ports| {
+                    if let Some(ref pn) = port_name
+                        && let Some(found) = ports.iter().find(|p| {
+                            p.get("name").and_then(Value::as_str) == Some(pn.as_str())
+                        })
+                    {
+                        return found
+                            .get("port")
+                            .and_then(Value::as_u64)
+                            .and_then(|n| u16::try_from(n).ok());
+                    }
+                    ports
+                        .first()
+                        .and_then(|p| p.get("port"))
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u16::try_from(n).ok())
+                })
+                .or(numeric_target_port)
+                .unwrap_or(svc_port);
+            return Ok((ip.to_string(), ep_port));
+        }
+    }
+
+    // 2. Fallback to Service spec.clusterIP + svc_port.
+    if let Some(ref svc) = svc_obj
+        && let Some(cip) = svc
+            .get("spec")
+            .and_then(|s| s.get("clusterIP"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && *s != "None")
+    {
+        return Ok((cip.to_string(), svc_port));
+    }
+
+    Err(format!(
+        "service {ns}/{name} has no ready endpoints or clusterIP"
+    ))
+}
+
+pub(crate) fn resolve_webhook_target(
+    client_config: &WebhookClientConfig,
+    store: Option<&Store>,
+) -> Result<ResolvedWebhookTarget, String> {
+    if let Some(url) = client_config
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (is_https, rest, default_port) = if let Some(r) = url.strip_prefix("https://") {
+            (true, r, 443u16)
+        } else if let Some(r) = url.strip_prefix("http://") {
+            (false, r, 80u16)
+        } else {
+            return Err(format!("unsupported webhook URL scheme: {url}"));
+        };
+        let (host_port_raw, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        let connect_addr = if host_port_raw.contains(':')
+            && (!host_port_raw.starts_with('[') || host_port_raw.contains("]:"))
+        {
+            host_port_raw.to_string()
+        } else {
+            format!("{host_port_raw}:{default_port}")
+        };
+        let sni_name = host_without_port(host_port_raw);
+        return Ok(ResolvedWebhookTarget {
+            is_https,
+            connect_addr,
+            host_header: host_port_raw.to_string(),
+            sni_name,
+            path: path.to_string(),
+        });
+    }
+
+    if let Some(ref svc) = client_config.service {
+        let store = store.ok_or_else(|| {
+            format!(
+                "cannot resolve webhook clientConfig.service {}/{}: store unavailable",
+                svc.namespace, svc.name
+            )
+        })?;
+        let svc_port = svc.port.unwrap_or(443);
+        let (host, target_port) =
+            resolve_service_backend(store, &svc.namespace, &svc.name, svc_port)?;
+        let connect_addr = if host.contains(':') {
+            format!("[{host}]:{target_port}")
+        } else {
+            format!("{host}:{target_port}")
+        };
+        let sni_name = format!("{}.{}.svc", svc.name, svc.namespace);
+        let host_header = format!("{sni_name}:{svc_port}");
+        let path = normalize_webhook_path(svc.path.as_deref());
+        return Ok(ResolvedWebhookTarget {
+            is_https: true,
+            connect_addr,
+            host_header,
+            sni_name,
+            path,
+        });
+    }
+
+    Err("webhook clientConfig.url and clientConfig.service are both unset".to_string())
+}
+
+pub(crate) fn decode_ca_bundle_pem(ca_bundle_b64: Option<&str>) -> Result<Option<String>, String> {
+    let Some(b64) = ca_bundle_b64.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("invalid base64 clientConfig.caBundle: {e}"))?;
+    let pem = String::from_utf8(decoded)
+        .map_err(|e| format!("clientConfig.caBundle is not valid UTF-8 PEM: {e}"))?;
+    Ok(Some(pem))
+}
+
+fn decode_http_response_body(headers_raw: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+    let is_chunked = headers_raw.lines().any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    if !is_chunked {
+        return Ok(body.to_vec());
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let Some(rel_crlf) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = std::str::from_utf8(&body[pos..pos + rel_crlf])
+            .map_err(|e| format!("invalid chunk size line: {e}"))?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|e| format!("invalid chunk size '{size_hex}': {e}"))?;
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if pos + chunk_len > body.len() {
+            return Err("truncated chunked webhook response".to_string());
+        }
+        out.extend_from_slice(&body[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if body.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Ok(out)
+}
+
 async fn call_webhook(
     webhook: &WebhookConfig,
     req: &AdmissionRequest,
+    store: Option<&Store>,
 ) -> Result<WebhookOutcome, String> {
-    let url = webhook
-        .client_config
-        .url
-        .as_deref()
-        .ok_or_else(|| "webhook clientConfig.url is not set".to_string())?;
-    let rest = url.strip_prefix("http://").ok_or_else(|| {
-        format!("only http:// webhook URLs are supported without TLS client config: {url}")
-    })?;
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
+    let target = resolve_webhook_target(&webhook.client_config, store)?;
+
+    let api_version = if webhook.admission_review_versions.is_empty()
+        || webhook
+            .admission_review_versions
+            .iter()
+            .any(|v| v == "v1")
+    {
+        "admission.k8s.io/v1"
+    } else if webhook
+        .admission_review_versions
+        .iter()
+        .any(|v| v == "v1beta1")
+    {
+        "admission.k8s.io/v1beta1"
+    } else {
+        "admission.k8s.io/v1"
     };
 
     let review = json!({
-        "apiVersion": "admission.k8s.io/v1",
+        "apiVersion": api_version,
         "kind": "AdmissionReview",
         "request": {
             "uid": req.uid,
@@ -817,29 +1092,64 @@ async fn call_webhook(
             .unwrap_or(DEFAULT_WEBHOOK_TIMEOUT_SECS)
             .clamp(1, 30),
     );
+    let header = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        target.path,
+        target.host_header,
+        body.len()
+    );
+
+    let ca_pem_opt = decode_ca_bundle_pem(webhook.client_config.ca_bundle.as_deref())?;
 
     let resp_bytes = tokio::time::timeout(timeout, async {
-        let mut stream = TcpStream::connect(host_port)
+        let tcp = TcpStream::connect(&target.connect_addr)
             .await
-            .map_err(|e| format!("connect {host_port}: {e}"))?;
-        let header = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream
-            .write_all(header.as_bytes())
-            .await
-            .map_err(|e| format!("write header: {e}"))?;
-        stream
-            .write_all(&body)
-            .await
-            .map_err(|e| format!("write body: {e}"))?;
-        let mut buf = Vec::new();
-        stream
-            .read_to_end(&mut buf)
-            .await
-            .map_err(|e| format!("read response: {e}"))?;
-        Ok::<Vec<u8>, String>(buf)
+            .map_err(|e| format!("connect {}: {e}", target.connect_addr))?;
+
+        if target.is_https {
+            let pem = ca_pem_opt
+                .as_deref()
+                .unwrap_or_else(|| crate::bootstrap::cluster_root_ca_pem());
+            let client_cfg = tachyk_security::build_ca_client_tls_config(pem)
+                .map_err(|e| format!("build webhook TLS config: {e}"))?;
+            let connector = tokio_rustls::TlsConnector::from(client_cfg);
+            let sni = rustls::pki_types::ServerName::try_from(target.sni_name.clone())
+                .map_err(|e| format!("invalid webhook TLS SNI '{}': {e}", target.sni_name))?;
+            let mut tls_stream = connector
+                .connect(sni, tcp)
+                .await
+                .map_err(|e| format!("TLS handshake {}: {e}", target.connect_addr))?;
+            tls_stream
+                .write_all(header.as_bytes())
+                .await
+                .map_err(|e| format!("write header: {e}"))?;
+            tls_stream
+                .write_all(&body)
+                .await
+                .map_err(|e| format!("write body: {e}"))?;
+            let mut buf = Vec::new();
+            tls_stream
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| format!("read response: {e}"))?;
+            Ok::<Vec<u8>, String>(buf)
+        } else {
+            let mut stream = tcp;
+            stream
+                .write_all(header.as_bytes())
+                .await
+                .map_err(|e| format!("write header: {e}"))?;
+            stream
+                .write_all(&body)
+                .await
+                .map_err(|e| format!("write body: {e}"))?;
+            let mut buf = Vec::new();
+            stream
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| format!("read response: {e}"))?;
+            Ok::<Vec<u8>, String>(buf)
+        }
     })
     .await
     .map_err(|_| format!("webhook timed out after {}s", timeout.as_secs()))??;
@@ -849,11 +1159,8 @@ async fn call_webhook(
         .position(|w| w == b"\r\n\r\n")
         .map(|i| i + 4)
         .ok_or_else(|| "malformed HTTP response from webhook".to_string())?;
-    let status_line = std::str::from_utf8(&resp_bytes[..body_start])
-        .unwrap_or("")
-        .lines()
-        .next()
-        .unwrap_or("");
+    let headers_str = std::str::from_utf8(&resp_bytes[..body_start]).unwrap_or("");
+    let status_line = headers_str.lines().next().unwrap_or("");
     let status_code: u16 = status_line
         .split_whitespace()
         .nth(1)
@@ -863,7 +1170,8 @@ async fn call_webhook(
         return Err(format!("webhook returned HTTP {status_code}"));
     }
 
-    let resp_json: Value = serde_json::from_slice(&resp_bytes[body_start..])
+    let decoded_body = decode_http_response_body(headers_str, &resp_bytes[body_start..])?;
+    let resp_json: Value = serde_json::from_slice(&decoded_body)
         .map_err(|e| format!("invalid AdmissionReview JSON: {e}"))?;
     let response = resp_json
         .get("response")
@@ -2403,5 +2711,209 @@ mod tests {
             }
             AdmissionDecision::Allow { .. } => panic!("expected deny"),
         }
+    }
+    #[test]
+    fn resolve_webhook_target_resolves_service_endpoints_and_cluster_ip_fallback() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+
+        let svc = json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "wh-svc", "namespace": "wh-ns" },
+            "spec": {
+                "clusterIP": "10.96.0.42",
+                "ports": [{ "name": "https", "port": 443, "targetPort": 8443 }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/services/wh-ns/wh-svc".to_vec(),
+                serde_json::to_vec(&svc).unwrap(),
+            )
+            .unwrap();
+
+        let cc = WebhookClientConfig {
+            url: None,
+            service: Some(WebhookServiceReference {
+                namespace: "wh-ns".to_string(),
+                name: "wh-svc".to_string(),
+                path: Some("mutate-pods".to_string()),
+                port: None,
+            }),
+            ca_bundle: None,
+        };
+
+        // Without Endpoints, falls back to Service ClusterIP:443.
+        let fallback = resolve_webhook_target(&cc, Some(&store)).unwrap();
+        assert!(fallback.is_https);
+        assert_eq!(fallback.connect_addr, "10.96.0.42:443");
+        assert_eq!(fallback.sni_name, "wh-svc.wh-ns.svc");
+        assert_eq!(fallback.path, "/mutate-pods");
+
+        // With ready Endpoints, resolves to Pod IP + targetPort 8443.
+        let ep = json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": { "name": "wh-svc", "namespace": "wh-ns" },
+            "subsets": [{
+                "addresses": [{ "ip": "127.0.0.1" }],
+                "ports": [{ "name": "https", "port": 8443 }]
+            }]
+        });
+        store
+            .put(
+                b"k8s/v1/endpoints/wh-ns/wh-svc".to_vec(),
+                serde_json::to_vec(&ep).unwrap(),
+            )
+            .unwrap();
+
+        let resolved = resolve_webhook_target(&cc, Some(&store)).unwrap();
+        assert!(resolved.is_https);
+        assert_eq!(resolved.connect_addr, "127.0.0.1:8443");
+        assert_eq!(resolved.sni_name, "wh-svc.wh-ns.svc");
+        assert_eq!(resolved.host_header, "wh-svc.wh-ns.svc:443");
+        assert_eq!(resolved.path, "/mutate-pods");
+    }
+
+    #[test]
+    fn decode_ca_bundle_pem_decodes_base64_and_rejects_invalid() {
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(pem.as_bytes());
+        assert_eq!(
+            decode_ca_bundle_pem(Some(&b64)).unwrap().as_deref(),
+            Some(pem)
+        );
+        assert_eq!(decode_ca_bundle_pem(None).unwrap(), None);
+        assert_eq!(decode_ca_bundle_pem(Some("   ")).unwrap(), None);
+        assert!(decode_ca_bundle_pem(Some("not-valid-base64!!!")).is_err());
+    }
+
+    #[tokio::test]
+    async fn mutating_webhook_via_client_config_service_https_with_ca_bundle_and_v1beta1() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+
+        // Generate a dedicated CA + server cert whose SAN covers kubernetes.default.svc.
+        let bundle = tachyk_security::generate_cluster_tls_bundle(&[]).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(bundle.server_config);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wh_port = listener.local_addr().unwrap().port();
+
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = tls.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            assert!(req_text.starts_with("POST /mutate HTTP/1.1"));
+            let body_pos = req_text.find("\r\n\r\n").unwrap() + 4;
+            let review: Value = serde_json::from_str(&req_text[body_pos..]).unwrap();
+            assert_eq!(review["apiVersion"], "admission.k8s.io/v1beta1");
+            let uid = review["request"]["uid"].as_str().unwrap();
+
+            let patch = json!([{
+                "op": "add",
+                "path": "/metadata/labels/mutated-by-svc",
+                "value": "true"
+            }]);
+            let patch_b64 = base64::engine::general_purpose::STANDARD
+                .encode(serde_json::to_vec(&patch).unwrap());
+            let resp_body = json!({
+                "apiVersion": "admission.k8s.io/v1beta1",
+                "kind": "AdmissionReview",
+                "response": {
+                    "uid": uid,
+                    "allowed": true,
+                    "patchType": "JSONPatch",
+                    "patch": patch_b64
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            tls.write_all(resp.as_bytes()).await.unwrap();
+            let _ = tls.shutdown().await;
+        });
+
+        let svc = json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "kubernetes", "namespace": "default" },
+            "spec": {
+                "clusterIP": "10.96.0.99",
+                "ports": [{ "name": "https", "port": 443, "targetPort": wh_port }]
+            }
+        });
+        let ep = json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": { "name": "kubernetes", "namespace": "default" },
+            "subsets": [{
+                "addresses": [{ "ip": "127.0.0.1" }],
+                "ports": [{ "name": "https", "port": wh_port }]
+            }]
+        });
+        store
+            .put(
+                b"k8s/v1/services/default/kubernetes".to_vec(),
+                serde_json::to_vec(&svc).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/v1/endpoints/default/kubernetes".to_vec(),
+                serde_json::to_vec(&ep).unwrap(),
+            )
+            .unwrap();
+
+        let ca_b64 = base64::engine::general_purpose::STANDARD
+            .encode(bundle.ca_cert_pem.as_bytes());
+        let reg = AdmissionRegistry::new();
+        let cfg = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "MutatingWebhookConfiguration",
+            "metadata": { "name": "svc-mutator" },
+            "webhooks": [{
+                "name": "mutate.wh-test.svc",
+                "admissionReviewVersions": ["v1beta1"],
+                "clientConfig": {
+                    "service": {
+                        "namespace": "default",
+                        "name": "kubernetes",
+                        "path": "/mutate",
+                        "port": 443
+                    },
+                    "caBundle": ca_b64
+                },
+                "rules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "operations": ["CREATE"],
+                    "resources": ["pods"]
+                }],
+                "failurePolicy": "Fail"
+            }]
+        });
+        reg.upsert_from_object(MUTATING_WEBHOOK_PLURAL, &cfg)
+            .unwrap();
+
+        let req = sample_pod_request(AdmissionOperation::Create);
+        match reg.admit_with_store(req, Some(&store)).await {
+            AdmissionDecision::Allow { mutated_object } => {
+                assert_eq!(
+                    mutated_object["metadata"]["labels"]["mutated-by-svc"],
+                    "true"
+                );
+            }
+            AdmissionDecision::Deny { message } => {
+                panic!("expected allow with mutation, got deny: {message}");
+            }
+        }
+        srv.await.unwrap();
     }
 }
