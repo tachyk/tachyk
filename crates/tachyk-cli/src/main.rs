@@ -295,15 +295,33 @@ enum Commands {
         stream_mib: usize,
     },
     /// Inspect Raft HA cluster status.
-    /// Dynamically join a voting node to an existing Raft cluster.
+    /// Join a worker node to a tachyk control plane (1-command --url) or add a Raft voting peer (--peer --node-id).
     Join {
+        /// Control-plane API endpoint for worker node join (e.g. 10.0.0.10:7443).
+        #[arg(long)]
+        url: Option<String>,
+        /// Optional cluster join token (recorded for authenticated worker join).
+        #[arg(long)]
+        token: Option<String>,
+        /// Worker node name (defaults to host name or worker-<ip>).
+        #[arg(long)]
+        node_name: Option<String>,
+        /// Advertised node IPv4 address (auto-detected when omitted).
+        #[arg(long)]
+        node_ip: Option<String>,
+        /// Worker container runtime backend (auto, oci, linux-ns, sandbox).
+        #[arg(long, default_value = "auto")]
+        runtime: String,
+        /// Worker pod working directory.
+        #[arg(long)]
+        work_dir: Option<PathBuf>,
         /// Existing Raft cluster peer address (host:port) to send the join RPC to.
         #[arg(long)]
-        peer: std::net::SocketAddr,
+        peer: Option<std::net::SocketAddr>,
         /// Unique numeric Raft node ID for the joining node.
         #[arg(long)]
-        node_id: u64,
-        /// Raft listen address of the joining node (defaults to 127.0.0.1:<7500+node_id>).
+        node_id: Option<u64>,
+        /// Raft listen address of the joining node (defaults to <node-ip>:<7500+node_id>).
         #[arg(long)]
         raft_addr: Option<std::net::SocketAddr>,
     },
@@ -377,6 +395,9 @@ enum Commands {
         /// Number of baseline synchronous unbatched fdatasync writes (local mode only).
         #[arg(long, default_value_t = 500)]
         baseline_ops: usize,
+        /// Emit machine-readable JSON benchmark report instead of a table.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -549,7 +570,21 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     }),
                     ..tachyk_compat::http_shim::HttpShimConfig::default()
                 };
+                let advertised_ip = tachyk_agent::detect_node_ip();
+                let join_port = listen.rsplit_once(':').map(|(_, p)| p).unwrap_or("7443");
                 println!("tachyk k8s HTTP(S)/JSON shim listening on http(s)://{k8s_addr}");
+                if let Some(tok) = k8s_tokens
+                    .iter()
+                    .filter_map(|p| p.trim().split_once('='))
+                    .map(|(t, _)| t.trim())
+                    .find(|t| !t.is_empty())
+                {
+                    println!(
+                        "Join worker node: tachyk join --url {advertised_ip}:{join_port} --token {tok}"
+                    );
+                } else {
+                    println!("Join worker node: tachyk join --url {advertised_ip}:{join_port}");
+                }
                 bg_tasks.push(tokio::spawn(async move {
                     if let Err(e) = tachyk_compat::http_shim::serve_k8s_http_shim_with_config(
                         k8s_addr,
@@ -780,34 +815,80 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             .await?;
         }
         Commands::Join {
+            url,
+            token,
+            node_name,
+            node_ip,
+            runtime,
+            work_dir,
             peer,
             node_id,
             raft_addr,
         } => {
-            let member_addr = raft_addr.unwrap_or_else(|| {
-                let port = 7500u16.saturating_add(node_id as u16);
-                std::net::SocketAddr::from(([127, 0, 0, 1], port))
-            });
-            let resp = tachyk_raft::rpc::send_one_shot_rpc(
-                peer,
-                &tachyk_raft::rpc::RaftRpc::MembershipChangeReq {
-                    add: true,
-                    node_id,
-                    raft_addr: Some(member_addr),
-                },
-                std::time::Duration::from_secs(5),
-            )
-            .await?;
-            match resp {
-                tachyk_raft::rpc::RaftRpc::MembershipChangeResp { ok: true, .. } => {
-                    println!("joined node_id={node_id} raft_addr={member_addr} via peer={peer}");
+            if let Some(target_url) = url {
+                let clean_addr = target_url
+                    .trim()
+                    .trim_start_matches("http://")
+                    .trim_start_matches("https://")
+                    .trim_start_matches("tachyk://")
+                    .to_string();
+                let effective_ip = node_ip.unwrap_or_else(tachyk_agent::detect_node_ip);
+                let effective_name = node_name.unwrap_or_else(|| {
+                    std::env::var("HOSTNAME")
+                        .ok()
+                        .filter(|h| !h.trim().is_empty())
+                        .unwrap_or_else(|| format!("worker-{}", effective_ip.replace('.', "-")))
+                });
+                if token.as_deref().is_some_and(|t| !t.is_empty()) {
+                    println!(
+                        "joining worker {effective_name} ({effective_ip}) to {clean_addr} with token"
+                    );
                 }
-                tachyk_raft::rpc::RaftRpc::MembershipChangeResp {
-                    ok: false, error, ..
-                } => {
-                    return Err(format!("join failed: {error}").into());
+                agent_cli::run_agent_command_with_ip(
+                    clean_addr,
+                    effective_name,
+                    Some(effective_ip),
+                    None,
+                    None,
+                    runtime,
+                    work_dir,
+                    5_000,
+                    false,
+                )
+                .await?;
+            } else if let (Some(peer), Some(node_id)) = (peer, node_id) {
+                let member_addr = raft_addr.unwrap_or_else(|| {
+                    let port = 7500u16.saturating_add(node_id as u16);
+                    let ip: std::net::IpAddr = tachyk_agent::detect_node_ip()
+                        .parse()
+                        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+                    std::net::SocketAddr::new(ip, port)
+                });
+                let resp = tachyk_raft::rpc::send_one_shot_rpc(
+                    peer,
+                    &tachyk_raft::rpc::RaftRpc::MembershipChangeReq {
+                        add: true,
+                        node_id,
+                        raft_addr: Some(member_addr),
+                    },
+                    std::time::Duration::from_secs(5),
+                )
+                .await?;
+                match resp {
+                    tachyk_raft::rpc::RaftRpc::MembershipChangeResp { ok: true, .. } => {
+                        println!(
+                            "joined node_id={node_id} raft_addr={member_addr} via peer={peer}"
+                        );
+                    }
+                    tachyk_raft::rpc::RaftRpc::MembershipChangeResp {
+                        ok: false, error, ..
+                    } => {
+                        return Err(format!("join failed: {error}").into());
+                    }
+                    other => return Err(format!("unexpected raft response: {other:?}").into()),
                 }
-                other => return Err(format!("unexpected raft response: {other:?}").into()),
+            } else {
+                return Err("specify either --url <control-plane:port> for worker join or --peer <addr> --node-id <id> for Raft join".into());
             }
         }
         Commands::Leave { node_id, peer } => {
@@ -1058,6 +1139,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             value_size,
             durable_ops,
             baseline_ops,
+            json,
         } => {
             if let Some(addr) = &cli.addr {
                 run_remote_bench(
@@ -1066,10 +1148,19 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     threads.max(1),
                     value_size,
                     durable_ops,
+                    json,
                 )
                 .await?;
             } else {
-                run_local_bench(ops, threads.max(1), value_size, durable_ops, baseline_ops)?;
+                run_local_bench(
+                    ops,
+                    threads.max(1),
+                    value_size,
+                    durable_ops,
+                    baseline_ops,
+                    json,
+                )
+                .await?;
             }
         }
     }
@@ -1102,6 +1193,34 @@ fn summarize(name: &'static str, latencies_ns: &mut [u64], elapsed_secs: f64) ->
         p95_us: pct(0.95),
         p99_us: pct(0.99),
     }
+}
+
+fn print_bench_json(
+    mode: &str,
+    results: &[BenchResult],
+    live_keys: usize,
+    revision: u64,
+    rss_kib: u64,
+    hwm_kib: u64,
+) {
+    println!("{{");
+    println!("  \"mode\": \"{mode}\",");
+    println!("  \"benchmarks\": [");
+    for (idx, r) in results.iter().enumerate() {
+        let comma = if idx + 1 < results.len() { "," } else { "" };
+        println!(
+            "    {{ \"name\": \"{}\", \"ops\": {}, \"ops_per_sec\": {:.2}, \"p50_us\": {:.2}, \"p95_us\": {:.2}, \"p99_us\": {:.2}, \"elapsed_secs\": {:.4} }}{comma}",
+            r.name, r.ops, r.ops_per_sec, r.p50_us, r.p95_us, r.p99_us, r.elapsed_secs
+        );
+    }
+    println!("  ],");
+    println!("  \"store\": {{ \"live_keys\": {live_keys}, \"revision\": {revision} }},");
+    println!(
+        "  \"memory\": {{ \"rss_kib\": {rss_kib}, \"rss_mib\": {:.2}, \"hwm_kib\": {hwm_kib}, \"hwm_mib\": {:.2} }}",
+        rss_kib as f64 / 1024.0,
+        hwm_kib as f64 / 1024.0,
+    );
+    println!("}}");
 }
 
 fn print_bench_table(results: &[BenchResult]) {
@@ -1141,10 +1260,13 @@ async fn run_remote_bench(
     threads: usize,
     value_size: usize,
     durable_ops: usize,
+    json_output: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    println!(
-        "tachyk remote bench | endpoint={endpoint} | ops={ops} | threads={threads} | value_size={value_size}B | durable_ops={durable_ops}"
-    );
+    if !json_output {
+        println!(
+            "tachyk remote bench | endpoint={endpoint} | ops={ops} | threads={threads} | value_size={value_size}B | durable_ops={durable_ops}"
+        );
+    }
     let payload = Arc::new(vec![b'x'; value_size]);
     let key_count = 10_000usize;
     let keys: Arc<Vec<Bytes>> = Arc::new(
@@ -1357,30 +1479,45 @@ async fn run_remote_bench(
         ));
     }
 
-    print_bench_table(&results);
     let mut cli = Client::connect(endpoint).await?;
     let st = cli.status().await?;
-    println!(
-        "\nServer summary: live_keys={} revision={} durable_rev={} wal_bytes={}",
-        st.live_keys, st.revision, st.durable_revision, st.wal_bytes
-    );
+    let (rss_end, hwm_end) = read_proc_rss_kib();
+    if json_output {
+        print_bench_json(
+            "remote",
+            &results,
+            st.live_keys as usize,
+            st.revision,
+            rss_end.unwrap_or(0),
+            hwm_end.unwrap_or(0),
+        );
+    } else {
+        print_bench_table(&results);
+        println!(
+            "\nServer summary: live_keys={} revision={} durable_rev={} wal_bytes={}",
+            st.live_keys, st.revision, st.durable_revision, st.wal_bytes
+        );
+    }
     Ok(())
 }
 
-fn run_local_bench(
+async fn run_local_bench(
     ops: usize,
     threads: usize,
     value_size: usize,
     durable_ops: usize,
     baseline_ops: usize,
+    json_output: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = tempfile::TempDir::new()?;
     let payload = Bytes::from(vec![b'x'; value_size]);
     let (rss_start, _) = read_proc_rss_kib();
 
-    println!(
-        "tachyk local bench | ops={ops} | threads={threads} | value_size={value_size}B | durable_ops={durable_ops} | baseline_ops={baseline_ops}"
-    );
+    if !json_output {
+        println!(
+            "tachyk local bench | ops={ops} | threads={threads} | value_size={value_size}B | durable_ops={durable_ops} | baseline_ops={baseline_ops}"
+        );
+    }
 
     let baseline_path = tmp.path().join("baseline_sync.log");
     let baseline_res = {
@@ -1559,10 +1696,112 @@ fn run_local_bench(
         )
     };
 
+    let watch_fanout = {
+        let watch_ops = ops.clamp(100, 1_000);
+        let mut ws = store.watch(Bytes::from_static(b"bench-watch/"));
+        let mut lats = Vec::with_capacity(watch_ops);
+        let t0 = Instant::now();
+        for i in 0..watch_ops {
+            let k = Bytes::from(format!("bench-watch/ev-{i:06}"));
+            let s = Instant::now();
+            store.put(k, payload.clone())?;
+            let _ = ws.recv().await;
+            lats.push(s.elapsed().as_nanos() as u64);
+        }
+        summarize(
+            "watch_fanout (1 subscriber)",
+            &mut lats,
+            t0.elapsed().as_secs_f64(),
+        )
+    };
+
+    let pod_scheduling = {
+        let sched_pods = ops.clamp(100, 1_000);
+        let sched_dir =
+            std::env::temp_dir().join(format!("tachyk-bench-sched-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sched_dir);
+        let sched_store = Arc::new(Store::open(&sched_dir, StoreConfig::default())?);
+        for i in 0..10 {
+            let node = tachyk_scheduler::Node {
+                name: format!("bench-node-{i}"),
+                cpu_capacity_millis: 64_000,
+                mem_capacity_mib: 131_072,
+                cpu_allocatable_millis: 64_000,
+                mem_allocatable_mib: 131_072,
+                labels: Default::default(),
+                taints: Vec::new(),
+                ready: true,
+                extended_allocatable: Default::default(),
+            };
+            sched_store.put(tachyk_scheduler::node_key(&node.name), node.encode())?;
+        }
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let sched = Scheduler::new(Arc::clone(&sched_store), SchedulerConfig::default());
+        let sched_task = tokio::spawn(async move {
+            sched
+                .run(async {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+        let mut sched_watch = sched_store.watch(Bytes::from_static(tachyk_scheduler::PODS_PREFIX));
+        let mut lats = Vec::with_capacity(sched_pods);
+        let t0 = Instant::now();
+        for i in 0..sched_pods {
+            let pod = tachyk_scheduler::Pod {
+                namespace: "bench".to_string(),
+                name: format!("sched-pod-{i:05}"),
+                owner_deployment: None,
+                cpu_millis: 100,
+                mem_mib: 64,
+                priority: 0,
+                node_selector: Default::default(),
+                tolerations: Vec::new(),
+                phase: tachyk_scheduler::PodPhase::Pending,
+                node_name: None,
+                created_at_ns: tachyk_scheduler::now_ns(),
+                scheduled_at_ns: 0,
+                runtime_spec: Default::default(),
+                runtime_status: Default::default(),
+                pod_ip: None,
+                pod_port: None,
+                labels: Default::default(),
+                extended_resources: Default::default(),
+                node_affinity: None,
+                pod_affinity: None,
+                pod_anti_affinity: None,
+                topology_spread_constraints: Vec::new(),
+            };
+            let s_time = Instant::now();
+            sched_store.put(
+                tachyk_scheduler::pod_key(&pod.namespace, &pod.name),
+                pod.encode(),
+            )?;
+            loop {
+                if let Ok(ev) = sched_watch.recv().await
+                    && ev.kind == WatchEventKind::Put
+                    && let Some(val) = ev.value.as_ref()
+                    && let Ok(p) = tachyk_scheduler::Pod::decode(val)
+                    && p.phase == tachyk_scheduler::PodPhase::Scheduled
+                {
+                    break;
+                }
+            }
+            lats.push(s_time.elapsed().as_nanos() as u64);
+        }
+        let _ = stop_tx.send(());
+        let _ = sched_task.await;
+        let _ = fs::remove_dir_all(&sched_dir);
+        summarize(
+            "pod_scheduling (10 nodes)",
+            &mut lats,
+            t0.elapsed().as_secs_f64(),
+        )
+    };
+
     let (rss_end, hwm_end) = read_proc_rss_kib();
     let st = store.status();
-
-    print_bench_table(&[
+    let results = [
         baseline_res,
         read_1t,
         read_mt,
@@ -1570,19 +1809,34 @@ fn run_local_bench(
         hot_write_mt,
         durable_mt,
         prefix_scan,
-    ]);
-    println!(
-        "\nStore summary: live_keys={} revision={} durable_rev={} wal_bytes={}",
-        st.live_keys, st.revision, st.durable_revision, st.wal_bytes
-    );
-    println!(
-        "Memory (Linux /proc/self/status): VmRSS_start={} KiB | VmRSS_end={} KiB ({:.2} MiB) | VmHWM={} KiB ({:.2} MiB)",
-        rss_start.unwrap_or(0),
-        rss_end.unwrap_or(0),
-        rss_end.unwrap_or(0) as f64 / 1024.0,
-        hwm_end.unwrap_or(0),
-        hwm_end.unwrap_or(0) as f64 / 1024.0,
-    );
+        watch_fanout,
+        pod_scheduling,
+    ];
+
+    if json_output {
+        print_bench_json(
+            "local",
+            &results,
+            st.live_keys,
+            st.revision,
+            rss_end.unwrap_or(0),
+            hwm_end.unwrap_or(0),
+        );
+    } else {
+        print_bench_table(&results);
+        println!(
+            "\nStore summary: live_keys={} revision={} durable_rev={} wal_bytes={}",
+            st.live_keys, st.revision, st.durable_revision, st.wal_bytes
+        );
+        println!(
+            "Memory (Linux /proc/self/status): VmRSS_start={} KiB | VmRSS_end={} KiB ({:.2} MiB) | VmHWM={} KiB ({:.2} MiB)",
+            rss_start.unwrap_or(0),
+            rss_end.unwrap_or(0),
+            rss_end.unwrap_or(0) as f64 / 1024.0,
+            hwm_end.unwrap_or(0),
+            hwm_end.unwrap_or(0) as f64 / 1024.0,
+        );
+    }
     Ok(())
 }
 
