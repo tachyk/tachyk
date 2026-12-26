@@ -281,10 +281,17 @@ impl NodeAgent {
             vol_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             vol_sync_tick.tick().await;
 
+            let mut reconcile_tick = tokio::time::interval(Duration::from_secs(2));
+            reconcile_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            reconcile_tick.tick().await;
+
             loop {
                 tokio::select! {
                     biased;
                     () = &mut shutdown => break 'reconnect,
+                    _ = reconcile_tick.tick() => {
+                        let _ = self.reconcile_all_pods().await;
+                    }
                     _ = vol_sync_tick.tick() => {
                         self.refresh_running_pod_volumes().await;
                     }
@@ -370,34 +377,65 @@ impl NodeAgent {
         let mut cli = Client::connect(&self.cfg.endpoint).await?;
         let entries = cli.list_prefix(PODS_PREFIX).await?;
 
+        let mut live_keys = std::collections::HashSet::new();
         let mut desired_keys = std::collections::HashSet::new();
+        let mut live_workdirs = std::collections::HashSet::new();
         for entry in entries {
             let key = String::from_utf8_lossy(&entry.key).into_owned();
             if let Ok(pod) = Pod::decode(&entry.value)
                 && pod.node_name.as_deref() == Some(self.cfg.node_name.as_str())
-                && matches!(
+            {
+                live_keys.insert(key.clone());
+                live_workdirs.insert(crate::runtime::pod_workdir_folder_name(
+                    &pod.namespace,
+                    &pod.name,
+                ));
+                if matches!(
                     pod.phase,
                     PodPhase::Scheduled | PodPhase::Starting | PodPhase::Running
-                )
-            {
-                desired_keys.insert(key.clone());
-                self.ensure_pod_running(key, pod).await;
+                ) {
+                    desired_keys.insert(key.clone());
+                    self.ensure_pod_running(key, pod).await;
+                }
             }
         }
 
-        // Stop any locally tracked pod that was deleted or evicted while disconnected/lagged.
-        let to_stop: Vec<String> = {
+        // Stop any locally tracked pod that was deleted, evicted, or transitioned to terminal.
+        let (to_delete, to_halt_only): (Vec<String>, Vec<String>) = {
             let guard = self.running.lock().await;
-            guard
-                .keys()
-                .filter(|k| !desired_keys.contains(*k))
-                .cloned()
-                .collect()
+            let mut del = Vec::new();
+            let mut halt = Vec::new();
+            for k in guard.keys() {
+                if !desired_keys.contains(k) {
+                    if live_keys.contains(k) {
+                        halt.push(k.clone());
+                    } else {
+                        del.push(k.clone());
+                    }
+                }
+            }
+            (del, halt)
         };
-        for k in to_stop {
-            self.stop_pod(&k).await;
+        if !to_delete.is_empty() {
+            self.stop_pods(to_delete).await;
         }
+        for k in to_halt_only {
+            self.stop_pod_containers_only(&k).await;
+        }
+
+        // Sweep any orphaned pod workdirs (and their OCI containers) left behind on disk.
+        self.sweep_orphaned_pod_workdirs(&live_workdirs).await;
         Ok(())
+    }
+
+    async fn sweep_orphaned_pod_workdirs(&self, live_workdirs: &std::collections::HashSet<String>) {
+        let work_dir = self.cfg.work_dir.clone();
+        let backend = self.backend.clone();
+        let live = live_workdirs.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            cleanup_orphaned_pod_workdirs_sync(&backend, &work_dir, &live);
+        })
+        .await;
     }
 
     async fn handle_pod_put(self: &Arc<Self>, key: String, pod: Pod) {
@@ -412,7 +450,10 @@ impl NodeAgent {
             PodPhase::Scheduled | PodPhase::Starting | PodPhase::Running => {
                 self.ensure_pod_running(key, pod).await;
             }
-            PodPhase::Pending | PodPhase::Succeeded | PodPhase::Failed => {}
+            PodPhase::Pending => {}
+            PodPhase::Succeeded | PodPhase::Failed => {
+                self.stop_pod_containers_only(&key).await;
+            }
         }
     }
 
@@ -444,15 +485,83 @@ impl NodeAgent {
     }
 
     async fn stop_pod(&self, key: &str) {
+        self.stop_pods(vec![key.to_string()]).await;
+    }
+
+    /// Cancels all specified pod tasks concurrently with a bounded shutdown timeout,
+    /// then cleans up their OCI containers, workdirs, and container status records.
+    async fn stop_pods(&self, keys: Vec<String>) {
+        let mut entries: Vec<(String, Option<RunningPodEntry>)> = Vec::with_capacity(keys.len());
+        {
+            let mut guard = self.running.lock().await;
+            for k in keys {
+                let entry = guard.remove(&k);
+                if let Some(ref e) = entry {
+                    let _ = e.cancel_tx.send(true);
+                }
+                entries.push((k, entry));
+            }
+        }
+
+        let wait_limit = self.cfg.grace_period + Duration::from_secs(2);
+        let mut join_set = tokio::task::JoinSet::new();
+        for (k, entry) in entries {
+            if let Some(mut e) = entry {
+                join_set.spawn(async move {
+                    if tokio::time::timeout(wait_limit, &mut e.handle)
+                        .await
+                        .is_err()
+                    {
+                        e.handle.abort();
+                    }
+                    k
+                });
+            } else {
+                join_set.spawn(async move { k });
+            }
+        }
+        let mut stopped_keys = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(k) = res {
+                stopped_keys.push(k);
+            }
+        }
+        for k in stopped_keys {
+            self.cleanup_pod_artifacts(&k).await;
+        }
+    }
+
+    /// Cancels an active pod task and force-stops its OCI containers when the pod transitions
+    /// to a terminal phase (e.g. DeadlineExceeded), preserving its workdir logs until deletion.
+    async fn stop_pod_containers_only(&self, key: &str) {
         let entry = {
             let mut guard = self.running.lock().await;
             guard.remove(key)
         };
-        if let Some(e) = entry {
+        if let Some(mut e) = entry {
             let _ = e.cancel_tx.send(true);
-            let _ = e.handle.await;
+            let wait_limit = self.cfg.grace_period + Duration::from_secs(2);
+            if tokio::time::timeout(wait_limit, &mut e.handle)
+                .await
+                .is_err()
+            {
+                e.handle.abort();
+            }
+            if let Some(rest) = key.strip_prefix("pods/")
+                && let Some((ns, name)) = rest.split_once('/')
+                && !ns.is_empty()
+                && !name.is_empty()
+            {
+                let backend = self.backend.clone();
+                let work_dir = self.cfg.work_dir.clone();
+                let ns = ns.to_string();
+                let name = name.to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::runtime::cleanup_pod_oci_containers(&backend, &work_dir, &ns, &name);
+                })
+                .await;
+            }
         }
-        self.cleanup_pod_artifacts(key).await;
     }
 
     async fn delete_raw_kv(&self, key: &str) {
@@ -483,8 +592,15 @@ impl NodeAgent {
         {
             let containers_key = format!("pod_containers/{ns}/{name}");
             self.delete_raw_kv(&containers_key).await;
-            crate::runtime::cleanup_pod_oci_containers(&self.backend, &self.cfg.work_dir, ns, name);
-            crate::runtime::cleanup_pod_workdir(&self.cfg.work_dir, ns, name);
+            let backend = self.backend.clone();
+            let work_dir = self.cfg.work_dir.clone();
+            let ns = ns.to_string();
+            let name = name.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::runtime::cleanup_pod_oci_containers(&backend, &work_dir, &ns, &name);
+                crate::runtime::cleanup_pod_workdir(&work_dir, &ns, &name);
+            })
+            .await;
         }
     }
 
@@ -501,7 +617,33 @@ impl NodeAgent {
         }
     }
 
+    /// Returns `false` when the server definitively reports that `key` no longer exists,
+    /// preventing in-flight agent tasks from resurrecting deleted pods in the store.
+    async fn pod_exists_in_store(&self, key: &str) -> bool {
+        let mut guard = self.status_client.lock().await;
+        if let Some(cli) = guard.as_mut() {
+            match cli.get(key.as_bytes()).await {
+                Ok(Some(_)) => return true,
+                Ok(None) => return false,
+                Err(_) => *guard = None,
+            }
+        }
+        if let Ok(mut cli) = Client::connect(&self.cfg.endpoint).await {
+            let exists = match cli.get(key.as_bytes()).await {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(_) => return true,
+            };
+            *guard = Some(cli);
+            return exists;
+        }
+        true
+    }
+
     async fn report_pod_status(&self, key: &str, pod: &Pod) {
+        if !self.pod_exists_in_store(key).await {
+            return;
+        }
         let encoded = pod.encode();
         let mut guard = self.status_client.lock().await;
         if let Some(cli) = guard.as_mut() {
@@ -595,6 +737,9 @@ impl NodeAgent {
             )
         };
 
+        if !self.pod_exists_in_store(pod_key).await {
+            return;
+        }
         let containers_key = format!("pod_containers/{ns}/{name}");
         if let Ok(encoded) = serde_json::to_vec(&snapshot) {
             self.report_raw_kv(&containers_key, &encoded).await;
@@ -1265,6 +1410,32 @@ impl NodeAgent {
     }
 }
 
+/// Sweeps any pod workdir under `work_dir` that is not in `live_workdirs` (excluding `oci-cache`),
+/// force-stopping recorded OCI containers and removing the orphaned directory.
+pub(crate) fn cleanup_orphaned_pod_workdirs_sync(
+    backend: &RuntimeBackendKind,
+    work_dir: &std::path::Path,
+    live_workdirs: &std::collections::HashSet<String>,
+) {
+    let Ok(entries) = std::fs::read_dir(work_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name == "oci-cache" || live_workdirs.contains(name) {
+            continue;
+        }
+        crate::runtime::cleanup_pod_dir_oci_containers(backend, &path);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+}
+
 /// Bounded exponential backoff for failed OCI image pulls (1s, 2s, 4s, 8s, 16s, capped at 30s).
 pub(crate) fn image_pull_backoff_delay(attempt: u32) -> Duration {
     const MAX_BACKOFF_SECS: u64 = 30;
@@ -1306,5 +1477,64 @@ mod image_pull_backoff_tests {
             .expect("backoff did not cancel promptly")
             .unwrap();
         assert!(cancelled);
+    }
+
+    #[test]
+    fn orphaned_pod_workdir_sweep_removes_stale_dirs_and_preserves_live_and_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("oci-cache");
+        let live_dir = dir.path().join("default_keep-pod");
+        let stale_dir = dir.path().join("ephemeral-ns_sample-webhook");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&live_dir).unwrap();
+        std::fs::create_dir_all(stale_dir.join("containers/webhook")).unwrap();
+        std::fs::write(stale_dir.join("containers/webhook/.oci-cid"), "stale-cid").unwrap();
+
+        let mut live = std::collections::HashSet::new();
+        live.insert("default_keep-pod".to_string());
+
+        cleanup_orphaned_pod_workdirs_sync(&RuntimeBackendKind::Sandbox, dir.path(), &live);
+
+        assert!(cache_dir.exists(), "oci-cache must be preserved");
+        assert!(live_dir.exists(), "live pod workdir must be preserved");
+        assert!(!stale_dir.exists(), "orphaned pod workdir must be removed");
+    }
+
+    #[tokio::test]
+    async fn stop_pods_cancels_tasks_and_cleans_up_workdirs_concurrently() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AgentConfig {
+            work_dir: dir.path().to_path_buf(),
+            grace_period: Duration::from_millis(50),
+            ..AgentConfig::default()
+        };
+        let agent = NodeAgent::new(cfg).unwrap();
+
+        let mut keys = Vec::new();
+        for i in 0..4 {
+            let name = format!("marker-{i}");
+            let key = format!("pods/ephemeral/{name}");
+            let pdir = crate::runtime::pod_workdir_path(dir.path(), "ephemeral", &name);
+            std::fs::create_dir_all(&pdir).unwrap();
+            let (cancel_tx, mut cancel_rx) = watch::channel(false);
+            let handle = tokio::spawn(async move {
+                let _ = cancel_rx.changed().await;
+            });
+            agent
+                .running
+                .lock()
+                .await
+                .insert(key.clone(), RunningPodEntry { cancel_tx, handle });
+            keys.push(key);
+        }
+
+        agent.stop_pods(keys).await;
+
+        assert!(agent.running.lock().await.is_empty());
+        for i in 0..4 {
+            let pdir =
+                crate::runtime::pod_workdir_path(dir.path(), "ephemeral", &format!("marker-{i}"));
+            assert!(!pdir.exists(), "stopped pod workdir must be removed");
+        }
     }
 }

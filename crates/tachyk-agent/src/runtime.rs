@@ -306,12 +306,16 @@ fn is_internal_control_env(k: &str) -> bool {
     INTERNAL_CONTROL_ENV_KEYS.contains(&k)
 }
 
-pub fn pod_workdir_path(work_root: &Path, namespace: &str, name: &str) -> PathBuf {
-    work_root.join(format!(
+pub fn pod_workdir_folder_name(namespace: &str, name: &str) -> String {
+    format!(
         "{}_{}",
         sanitize_path_component(namespace),
         sanitize_path_component(name)
-    ))
+    )
+}
+
+pub fn pod_workdir_path(work_root: &Path, namespace: &str, name: &str) -> PathBuf {
+    work_root.join(pod_workdir_folder_name(namespace, name))
 }
 
 /// Materializes Pod volumes under `<pod_workdir>/volumes/<volume_name>`.
@@ -1261,19 +1265,13 @@ fn collect_pod_oci_cids(pod_dir: &Path) -> Vec<String> {
 }
 
 /// Force-kills and deletes any recorded OCI containers (e.g. `crun`) and unmounts any
-/// overlayfs rootfs mounts belonging to a deleted pod before its bundle directory is removed.
-pub fn cleanup_pod_oci_containers(
-    backend: &RuntimeBackendKind,
-    work_root: &Path,
-    namespace: &str,
-    name: &str,
-) {
-    let pod_dir = pod_workdir_path(work_root, namespace, name);
+/// overlayfs rootfs mounts inside `pod_dir`.
+pub fn cleanup_pod_dir_oci_containers(backend: &RuntimeBackendKind, pod_dir: &Path) {
     if !pod_dir.exists() {
         return;
     }
     if let RuntimeBackendKind::Oci { binary, .. } = backend {
-        for cid in collect_pod_oci_cids(&pod_dir) {
+        for cid in collect_pod_oci_cids(pod_dir) {
             let _ = StdCommand::new(binary)
                 .args(["kill", &cid, "SIGKILL"])
                 .stdin(Stdio::null())
@@ -1290,7 +1288,16 @@ pub fn cleanup_pod_oci_containers(
     }
     // Unmount any overlay-merged rootfs directories in the pod workdir or container subdirs.
     let mut overlay_dirs = vec![pod_dir.join("overlay-merged")];
-    if let Ok(entries) = fs::read_dir(&pod_dir) {
+    if let Ok(entries) = fs::read_dir(pod_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                overlay_dirs.push(p.join("overlay-merged"));
+            }
+        }
+    }
+    let containers_dir = pod_dir.join("containers");
+    if let Ok(entries) = fs::read_dir(&containers_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
             if p.is_dir() {
@@ -1303,6 +1310,18 @@ pub fn cleanup_pod_oci_containers(
             unmount_overlay_rootfs(&ov);
         }
     }
+}
+
+/// Force-kills and deletes any recorded OCI containers (e.g. `crun`) and unmounts any
+/// overlayfs rootfs mounts belonging to a deleted pod before its bundle directory is removed.
+pub fn cleanup_pod_oci_containers(
+    backend: &RuntimeBackendKind,
+    work_root: &Path,
+    namespace: &str,
+    name: &str,
+) {
+    let pod_dir = pod_workdir_path(work_root, namespace, name);
+    cleanup_pod_dir_oci_containers(backend, &pod_dir);
 }
 
 /// Removes a deleted Pod's temporary bundle and volume workdir best-effort.
