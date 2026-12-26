@@ -68,6 +68,62 @@ pub enum AdmissionDecision {
     Deny { message: String },
 }
 
+fn value_matches_label_selector(labels: &Map<String, Value>, selector: &Value) -> bool {
+    let Some(sel_obj) = selector.as_object() else {
+        return true;
+    };
+    if sel_obj.is_empty() {
+        return true;
+    }
+    if let Some(ml) = sel_obj.get("matchLabels").and_then(Value::as_object) {
+        for (k, v) in ml {
+            if labels.get(k).and_then(Value::as_str) != v.as_str() {
+                return false;
+            }
+        }
+    }
+    if let Some(exprs) = sel_obj.get("matchExpressions").and_then(Value::as_array) {
+        for expr in exprs {
+            let Some(key) = expr.get("key").and_then(Value::as_str) else {
+                continue;
+            };
+            let op = expr.get("operator").and_then(Value::as_str).unwrap_or("");
+            let vals: Vec<&str> = expr
+                .get("values")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let actual = labels.get(key).and_then(Value::as_str);
+            let ok = match op {
+                "In" => actual.is_some_and(|v| vals.contains(&v)),
+                "NotIn" => actual.is_none_or(|v| !vals.contains(&v)),
+                "Exists" => actual.is_some(),
+                "DoesNotExist" => actual.is_none(),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn selector_is_non_empty(sel: Option<&Value>) -> bool {
+    let Some(obj) = sel.and_then(Value::as_object) else {
+        return false;
+    };
+    let has_ml = obj
+        .get("matchLabels")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty());
+    let has_me = obj
+        .get("matchExpressions")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    has_ml || has_me
+}
+
 /// Rule matching Kubernetes resource operations for webhooks and policies.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,10 +153,18 @@ impl RuleWithOperations {
                 .iter()
                 .any(|o| o == "*" || o.eq_ignore_ascii_case(req.operation.as_str()));
         let res_ok = self.resources.is_empty()
-            || self
-                .resources
-                .iter()
-                .any(|r| r == "*" || r == &req.resource);
+            || self.resources.iter().any(|r| {
+                if r == "*" || r == "*/*" || r == &req.resource {
+                    return true;
+                }
+                if let Some((base, sub)) = r.split_once('/')
+                    && sub == "*"
+                    && (base == "*" || base == req.resource)
+                {
+                    return true;
+                }
+                false
+            });
         group_ok && version_ok && op_ok && res_ok
     }
 }
@@ -134,6 +198,11 @@ pub struct WebhookConfig {
     pub timeout_seconds: Option<u64>,
     #[serde(default)]
     pub admission_review_versions: Vec<String>,
+    pub namespace_selector: Option<Value>,
+    pub object_selector: Option<Value>,
+    pub side_effects: Option<String>,
+    pub match_policy: Option<String>,
+    pub reinvocation_policy: Option<String>,
 }
 
 impl WebhookConfig {
@@ -143,8 +212,62 @@ impl WebhookConfig {
             .is_some_and(|p| p.eq_ignore_ascii_case("Ignore"))
     }
 
-    fn matches(&self, req: &AdmissionRequest) -> bool {
-        !self.rules.is_empty() && self.rules.iter().any(|r| r.matches(req))
+    fn matches_with_store(&self, req: &AdmissionRequest, store: Option<&Store>) -> bool {
+        if self.rules.is_empty() || !self.rules.iter().any(|r| r.matches(req)) {
+            return false;
+        }
+        // Check namespaceSelector if configured and non-empty.
+        if selector_is_non_empty(self.namespace_selector.as_ref()) {
+            let Some(sel) = self.namespace_selector.as_ref() else {
+                return false;
+            };
+            let Some(ns_name) = req.namespace.as_deref().filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            let mut ns_labels = Map::new();
+            ns_labels.insert(
+                "kubernetes.io/metadata.name".to_string(),
+                Value::String(ns_name.to_string()),
+            );
+            if let Some(st) = store {
+                let ns_key = format!("k8s/v1/namespaces/_cluster/{ns_name}");
+                if let Some(entry) = st.get(ns_key.as_bytes())
+                    && let Ok(ns_obj) = serde_json::from_slice::<Value>(&entry.value)
+                    && let Some(lbls) = ns_obj
+                        .get("metadata")
+                        .and_then(|m| m.get("labels"))
+                        .and_then(Value::as_object)
+                {
+                    for (k, v) in lbls {
+                        ns_labels.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            if !value_matches_label_selector(&ns_labels, sel) {
+                return false;
+            }
+        }
+        // Check objectSelector if configured and non-empty.
+        if selector_is_non_empty(self.object_selector.as_ref()) {
+            let Some(sel) = self.object_selector.as_ref() else {
+                return false;
+            };
+            let target_obj = if req.operation == AdmissionOperation::Delete {
+                req.old_object.as_ref().unwrap_or(&req.object)
+            } else {
+                &req.object
+            };
+            let empty_map = Map::new();
+            let obj_labels = target_obj
+                .get("metadata")
+                .and_then(|m| m.get("labels"))
+                .and_then(Value::as_object)
+                .unwrap_or(&empty_map);
+            if !value_matches_label_selector(obj_labels, sel) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -419,7 +542,7 @@ impl AdmissionRegistry {
             guard
                 .values()
                 .flat_map(|cfg| cfg.webhooks.iter())
-                .filter(|w| w.matches(&req))
+                .filter(|w| w.matches_with_store(&req, store))
                 .cloned()
                 .collect()
         };
@@ -505,7 +628,7 @@ impl AdmissionRegistry {
             guard
                 .values()
                 .flat_map(|cfg| cfg.webhooks.iter())
-                .filter(|w| w.matches(&req))
+                .filter(|w| w.matches_with_store(&req, store))
                 .cloned()
                 .collect()
         };
@@ -611,6 +734,69 @@ fn parse_webhooks(obj: &Value) -> Result<Vec<WebhookConfig>, String> {
             .map_err(|e| format!("invalid webhook entry: {e}"))?;
         if cfg.name.is_empty() {
             return Err("webhook.name is required".to_string());
+        }
+        if cfg.client_config.url.is_some() && cfg.client_config.service.is_some() {
+            return Err(format!(
+                "webhook '{}': clientConfig.url and clientConfig.service are mutually exclusive",
+                cfg.name
+            ));
+        }
+        if cfg.client_config.url.is_none() && cfg.client_config.service.is_none() {
+            return Err(format!(
+                "webhook '{}': clientConfig must specify either url or service",
+                cfg.name
+            ));
+        }
+        if let Some(ref fp) = cfg.failure_policy
+            && !matches!(fp.as_str(), "Fail" | "Ignore")
+        {
+            return Err(format!(
+                "webhook '{}': invalid failurePolicy '{fp}' (expected Fail or Ignore)",
+                cfg.name
+            ));
+        }
+        if let Some(ref mp) = cfg.match_policy
+            && !matches!(mp.as_str(), "Exact" | "Equivalent")
+        {
+            return Err(format!(
+                "webhook '{}': invalid matchPolicy '{mp}' (expected Exact or Equivalent)",
+                cfg.name
+            ));
+        }
+        if let Some(ref se) = cfg.side_effects
+            && !matches!(se.as_str(), "None" | "NoneOnDryRun")
+        {
+            return Err(format!(
+                "webhook '{}': invalid sideEffects '{se}' (must be None or NoneOnDryRun in v1)",
+                cfg.name
+            ));
+        }
+        if let Some(t) = cfg.timeout_seconds
+            && !(1..=30).contains(&t)
+        {
+            return Err(format!(
+                "webhook '{}': timeoutSeconds {t} must be between 1 and 30",
+                cfg.name
+            ));
+        }
+        if let Some(ref rp) = cfg.reinvocation_policy
+            && !matches!(rp.as_str(), "Never" | "IfNeeded")
+        {
+            return Err(format!(
+                "webhook '{}': invalid reinvocationPolicy '{rp}' (expected Never or IfNeeded)",
+                cfg.name
+            ));
+        }
+        if !cfg.admission_review_versions.is_empty()
+            && !cfg
+                .admission_review_versions
+                .iter()
+                .any(|v| v == "v1" || v == "v1beta1")
+        {
+            return Err(format!(
+                "webhook '{}': admissionReviewVersions must include v1 or v1beta1",
+                cfg.name
+            ));
         }
         out.push(cfg);
     }
@@ -2954,5 +3140,132 @@ mod tests {
             }
         }
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn webhook_namespace_and_object_selectors_filter_requests() {
+        let dir = std::env::temp_dir().join(format!(
+            "tachyk-adm-sel-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir, tachyk_store::StoreConfig::default()).unwrap();
+        let ns_a = json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": { "name": "ns-a", "labels": { "env": "prod" } }
+        });
+        let ns_b = json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": { "name": "ns-b", "labels": { "env": "dev" } }
+        });
+        store
+            .put(
+                b"k8s/v1/namespaces/_cluster/ns-a".to_vec(),
+                serde_json::to_vec(&ns_a).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/v1/namespaces/_cluster/ns-b".to_vec(),
+                serde_json::to_vec(&ns_b).unwrap(),
+            )
+            .unwrap();
+
+        let wh = WebhookConfig {
+            name: "filter.example.com".to_string(),
+            rules: vec![RuleWithOperations {
+                api_groups: vec!["".to_string()],
+                api_versions: vec!["v1".to_string()],
+                operations: vec!["CREATE".to_string()],
+                resources: vec!["configmaps".to_string()],
+            }],
+            client_config: WebhookClientConfig {
+                url: Some("https://127.0.0.1:8443/mutate".to_string()),
+                service: None,
+                ca_bundle: None,
+            },
+            namespace_selector: Some(json!({ "matchLabels": { "env": "prod" } })),
+            object_selector: Some(json!({
+                "matchExpressions": [{ "key": "skip-me", "operator": "DoesNotExist" }]
+            })),
+            ..WebhookConfig::default()
+        };
+
+        let matching_req = AdmissionRequest {
+            uid: "u1".to_string(),
+            operation: AdmissionOperation::Create,
+            group: "".to_string(),
+            version: "v1".to_string(),
+            resource: "configmaps".to_string(),
+            namespace: Some("ns-a".to_string()),
+            name: "cm1".to_string(),
+            object: json!({ "metadata": { "name": "cm1", "labels": { "app": "ok" } } }),
+            old_object: None,
+        };
+        assert!(wh.matches_with_store(&matching_req, Some(&store)));
+
+        // Wrong namespace label -> skipped
+        let wrong_ns = AdmissionRequest {
+            namespace: Some("ns-b".to_string()),
+            ..matching_req.clone()
+        };
+        assert!(!wh.matches_with_store(&wrong_ns, Some(&store)));
+
+        // Matching objectSelector exclusion ('skip-me') -> skipped
+        let skipped_obj = AdmissionRequest {
+            object: json!({ "metadata": { "name": "cm2", "labels": { "skip-me": "true" } } }),
+            ..matching_req
+        };
+        assert!(!wh.matches_with_store(&skipped_obj, Some(&store)));
+    }
+
+    #[test]
+    fn webhook_configuration_validation_rejects_invalid_fields() {
+        let invalid_side_effects = json!({
+            "webhooks": [{
+                "name": "bad.example.com",
+                "sideEffects": "Some",
+                "clientConfig": { "url": "https://127.0.0.1:8443/v" }
+            }]
+        });
+        assert!(parse_webhooks(&invalid_side_effects).is_err());
+
+        let invalid_timeout = json!({
+            "webhooks": [{
+                "name": "bad.example.com",
+                "timeoutSeconds": 0,
+                "clientConfig": { "url": "https://127.0.0.1:8443/v" }
+            }]
+        });
+        assert!(parse_webhooks(&invalid_timeout).is_err());
+
+        let both_url_and_svc = json!({
+            "webhooks": [{
+                "name": "bad.example.com",
+                "clientConfig": {
+                    "url": "https://127.0.0.1:8443/v",
+                    "service": { "namespace": "default", "name": "wh" }
+                }
+            }]
+        });
+        assert!(parse_webhooks(&both_url_and_svc).is_err());
+
+        let valid = json!({
+            "webhooks": [{
+                "name": "ok.example.com",
+                "sideEffects": "None",
+                "failurePolicy": "Fail",
+                "matchPolicy": "Equivalent",
+                "timeoutSeconds": 10,
+                "admissionReviewVersions": ["v1"],
+                "clientConfig": { "url": "https://127.0.0.1:8443/v" }
+            }]
+        });
+        assert!(parse_webhooks(&valid).is_ok());
     }
 }

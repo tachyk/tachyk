@@ -2835,15 +2835,15 @@ async fn dispatch_request(
                 },
                 _ => None,
             };
-            let start_offset: usize = match query.get("continue") {
+            let (continue_rv, start_offset): (Option<u64>, usize) = match query.get("continue") {
                 Some(tok) if !tok.is_empty() => match decode_continue_token(tok) {
-                    Ok((_rv, off)) => off,
+                    Ok((rv, off)) => (Some(rv), off),
                     Err(msg) => {
                         let err = k8s_status_error(410, "Expired", &msg);
                         return json_value_response(StatusCode::GONE, &err, version, keep_alive);
                     }
                 },
-                _ => 0,
+                _ => (None, 0),
             };
             let entries = store.list_prefix(prefix.as_bytes());
             let rev = store.status().revision;
@@ -2902,14 +2902,15 @@ async fn dispatch_request(
             }
 
             let total = matched.len();
+            let list_rv = continue_rv.unwrap_or(rev);
             let end_offset = match limit {
-                Some(n) => (start_offset + n).min(total),
-                None => total,
+                Some(n) if n > 0 => (start_offset + n).min(total),
+                _ => total,
             };
             let page = &matched[start_offset..end_offset];
             let (next_continue, remaining_count) = if end_offset < total {
                 (
-                    Some(encode_continue_token(rev, end_offset)),
+                    Some(encode_continue_token(list_rv, end_offset)),
                     Some(total - end_offset),
                 )
             } else {
@@ -2918,14 +2919,14 @@ async fn dispatch_request(
 
             if wants_table {
                 let table =
-                    build_table_response(page, rev, next_continue.as_deref(), remaining_count);
+                    build_table_response(page, list_rv, next_continue.as_deref(), remaining_count);
                 return json_value_response(StatusCode::OK, &table, version, keep_alive);
             }
 
             let mut list_meta = Map::new();
             list_meta.insert(
                 "resourceVersion".to_string(),
-                Value::String(rev.to_string()),
+                Value::String(list_rv.to_string()),
             );
             if let Some(tok) = next_continue {
                 list_meta.insert("continue".to_string(), Value::String(tok));
