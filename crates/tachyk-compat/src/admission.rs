@@ -890,9 +890,9 @@ fn resolve_service_backend(
                 .and_then(Value::as_array)
                 .and_then(|ports| {
                     if let Some(ref pn) = port_name
-                        && let Some(found) = ports.iter().find(|p| {
-                            p.get("name").and_then(Value::as_str) == Some(pn.as_str())
-                        })
+                        && let Some(found) = ports
+                            .iter()
+                            .find(|p| p.get("name").and_then(Value::as_str) == Some(pn.as_str()))
                     {
                         return found
                             .get("port")
@@ -1052,10 +1052,7 @@ async fn call_webhook(
     let target = resolve_webhook_target(&webhook.client_config, store)?;
 
     let api_version = if webhook.admission_review_versions.is_empty()
-        || webhook
-            .admission_review_versions
-            .iter()
-            .any(|v| v == "v1")
+        || webhook.admission_review_versions.iter().any(|v| v == "v1")
     {
         "admission.k8s.io/v1"
     } else if webhook
@@ -2871,8 +2868,8 @@ mod tests {
             )
             .unwrap();
 
-        let ca_b64 = base64::engine::general_purpose::STANDARD
-            .encode(bundle.ca_cert_pem.as_bytes());
+        let ca_b64 =
+            base64::engine::general_purpose::STANDARD.encode(bundle.ca_cert_pem.as_bytes());
         let reg = AdmissionRegistry::new();
         let cfg = json!({
             "apiVersion": "admissionregistration.k8s.io/v1",

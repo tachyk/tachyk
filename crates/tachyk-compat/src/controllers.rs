@@ -2526,11 +2526,7 @@ mod tests {
             },
             "status": { "phase": "Terminating" }
         });
-        put_json(
-            &store,
-            "k8s/v1/namespaces/_cluster/term-ns",
-            &mut term_ns,
-        );
+        put_json(&store, "k8s/v1/namespaces/_cluster/term-ns", &mut term_ns);
 
         let mut dep = json!({
             "apiVersion": "apps/v1",
@@ -2551,9 +2547,21 @@ mod tests {
             &mut dep,
         );
 
-        reconcile_workload(&store, &registry, "apps/v1", "deployments", "term-ns", "marker", ts);
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "deployments",
+            "term-ns",
+            "marker",
+            ts,
+        );
         assert!(
-            list_json(&store, &store_prefix("apps/v1", "replicasets", Some("term-ns"))).is_empty(),
+            list_json(
+                &store,
+                &store_prefix("apps/v1", "replicasets", Some("term-ns"))
+            )
+            .is_empty(),
             "terminating namespace must not reconcile Deployment into ReplicaSets"
         );
         assert!(
@@ -2581,7 +2589,15 @@ mod tests {
             &store_key("apps/v1", "replicasets", Some("term-ns"), "marker-rs"),
             &mut rs,
         );
-        reconcile_workload(&store, &registry, "apps/v1", "replicasets", "term-ns", "marker-rs", ts);
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "replicasets",
+            "term-ns",
+            "marker-rs",
+            ts,
+        );
         assert!(
             list_json(&store, &store_prefix("v1", "pods", Some("term-ns"))).is_empty(),
             "deleted namespace must not spawn pods"
@@ -2610,7 +2626,15 @@ mod tests {
             }
         });
         put_json(&store, &rs_key, &mut rs);
-        reconcile_workload(&store, &registry, "apps/v1", "replicasets", "default", "web-rs", ts);
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "replicasets",
+            "default",
+            "web-rs",
+            ts,
+        );
 
         let pods = list_json(&store, &store_prefix("v1", "pods", Some("default")));
         assert_eq!(pods.len(), 2);
@@ -2618,7 +2642,10 @@ mod tests {
         for (_, pod) in &pods {
             let pname = pod["metadata"]["name"].as_str().unwrap();
             store
-                .put(format!("pods/default/{pname}").into_bytes(), b"native".to_vec())
+                .put(
+                    format!("pods/default/{pname}").into_bytes(),
+                    b"native".to_vec(),
+                )
                 .unwrap();
         }
         assert_eq!(store.list_prefix(b"pods/default/").len(), 2);
@@ -2627,7 +2654,15 @@ mod tests {
         let mut rs0 = get_json(&store, &rs_key).unwrap();
         rs0["spec"]["replicas"] = json!(0);
         put_json(&store, &rs_key, &mut rs0);
-        reconcile_workload(&store, &registry, "apps/v1", "replicasets", "default", "web-rs", ts);
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "replicasets",
+            "default",
+            "web-rs",
+            ts,
+        );
 
         assert!(list_json(&store, &store_prefix("v1", "pods", Some("default"))).is_empty());
         assert!(

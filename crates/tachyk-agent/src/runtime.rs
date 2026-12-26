@@ -1643,7 +1643,10 @@ mod oci_tests {
 
         let mut cids = collect_pod_oci_cids(&pod_dir);
         cids.sort();
-        assert_eq!(cids, vec!["tachyk-app-2", "tachyk-root-1", "tachyk-sidecar-3"]);
+        assert_eq!(
+            cids,
+            vec!["tachyk-app-2", "tachyk-root-1", "tachyk-sidecar-3"]
+        );
 
         cleanup_pod_oci_containers(&RuntimeBackendKind::Sandbox, &tmp, "dep-ns", "web-0");
         cleanup_pod_workdir(&tmp, "dep-ns", "web-0");
