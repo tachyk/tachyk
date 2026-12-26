@@ -1760,6 +1760,116 @@ fn format_agent_container_status(st: &AgentContainerStatus, ts: &str) -> Value {
     })
 }
 
+/// Attaches `resources` and `allocatedResources` to a container status entry from its Pod spec
+/// container definition so InPlace Pod Resize clients never encounter nil `containerStatus.resources`.
+pub(crate) fn enrich_container_status_resources(status_obj: &mut Value, spec_container: &Value) {
+    let Some(sm) = status_obj.as_object_mut() else {
+        return;
+    };
+    let resources = spec_container
+        .get("resources")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if let Some(reqs) = resources
+        .get("requests")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+    {
+        sm.insert(
+            "allocatedResources".to_string(),
+            Value::Object(reqs.clone()),
+        );
+    }
+    sm.insert("resources".to_string(), resources);
+}
+
+fn build_aux_container_statuses(
+    k8s_pod: &Value,
+    spec_field: &str,
+    native_phase: PodPhase,
+    ts: &str,
+) -> Vec<Value> {
+    let Some(containers) = k8s_pod
+        .get("spec")
+        .and_then(|s| s.get(spec_field))
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    else {
+        return Vec::new();
+    };
+    let is_init = spec_field == "initContainers";
+    containers
+        .iter()
+        .map(|c| {
+            let cname = c.get("name").and_then(Value::as_str).unwrap_or("aux");
+            let cimage = c.get("image").and_then(Value::as_str).unwrap_or("");
+            let (ready, started, state) = if is_init {
+                match native_phase {
+                    PodPhase::Running | PodPhase::Succeeded => (
+                        true,
+                        true,
+                        json!({
+                            "terminated": {
+                                "exitCode": 0,
+                                "reason": "Completed",
+                                "startedAt": ts,
+                                "finishedAt": ts,
+                            }
+                        }),
+                    ),
+                    PodPhase::Failed => (
+                        false,
+                        false,
+                        json!({
+                            "terminated": {
+                                "exitCode": 1,
+                                "reason": "Error",
+                                "startedAt": ts,
+                                "finishedAt": ts,
+                            }
+                        }),
+                    ),
+                    _ => (
+                        false,
+                        false,
+                        json!({ "waiting": { "reason": "PodInitializing" } }),
+                    ),
+                }
+            } else {
+                match native_phase {
+                    PodPhase::Running => (true, true, json!({ "running": { "startedAt": ts } })),
+                    PodPhase::Succeeded | PodPhase::Failed => (
+                        false,
+                        false,
+                        json!({
+                            "terminated": {
+                                "exitCode": 0,
+                                "reason": "Completed",
+                                "finishedAt": ts,
+                            }
+                        }),
+                    ),
+                    _ => (
+                        false,
+                        false,
+                        json!({ "waiting": { "reason": "ContainerCreating" } }),
+                    ),
+                }
+            };
+            let mut st = json!({
+                "name": cname,
+                "image": cimage,
+                "ready": ready,
+                "started": started,
+                "restartCount": 0,
+                "state": state,
+            });
+            enrich_container_status_resources(&mut st, c);
+            st
+        })
+        .collect()
+}
+
 /// Projects native `tachyk-agent` Pod status transitions back into `k8s/v1/pods/<ns>/<name>`.
 pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> Option<Value> {
     let k8s_key = format!("k8s/v1/pods/{}/{}", native.namespace, native.name);
@@ -1805,7 +1915,11 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
         .cloned()
         .unwrap_or_default();
 
-    let c_statuses: Vec<Value> = if let Some(ref pcs) = per_container {
+    let spec_containers = k8s_pod
+        .get("spec")
+        .and_then(|s| s.get("containers"))
+        .and_then(Value::as_array);
+    let mut c_statuses: Vec<Value> = if let Some(ref pcs) = per_container {
         pcs.iter()
             .map(|st| format_agent_container_status(st, &ts))
             .collect()
@@ -1900,6 +2014,32 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
     upsert_condition(&mut conds, "ContainersReady", ready_str, &ts);
     upsert_condition(&mut conds, "Ready", ready_str, &ts);
     new_status.insert("conditions".to_string(), Value::Array(conds));
+    if let Some(specs) = spec_containers {
+        for cs in &mut c_statuses {
+            if let Some(cname) = cs.get("name").and_then(Value::as_str)
+                && let Some(sc) = specs
+                    .iter()
+                    .find(|c| c.get("name").and_then(Value::as_str) == Some(cname))
+            {
+                enrich_container_status_resources(cs, sc);
+            }
+        }
+    }
+    let init_statuses = build_aux_container_statuses(&k8s_pod, "initContainers", native.phase, &ts);
+    if !init_statuses.is_empty() {
+        new_status.insert(
+            "initContainerStatuses".to_string(),
+            Value::Array(init_statuses),
+        );
+    }
+    let eph_statuses =
+        build_aux_container_statuses(&k8s_pod, "ephemeralContainers", native.phase, &ts);
+    if !eph_statuses.is_empty() {
+        new_status.insert(
+            "ephemeralContainerStatuses".to_string(),
+            Value::Array(eph_statuses),
+        );
+    }
     new_status.insert("containerStatuses".to_string(), Value::Array(c_statuses));
 
     if let Some(root) = k8s_pod.as_object_mut() {
@@ -2723,6 +2863,58 @@ mod tests {
         assert_eq!(
             updated_native.runtime_status.reason.as_deref(),
             Some("DeadlineExceeded")
+        );
+    }
+
+    #[test]
+    fn projects_container_resources_init_and_ephemeral_statuses() {
+        let dir = std::env::temp_dir().join(format!("tachyk-pod-bridge-res-{}", now_ns()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir, tachyk_store::StoreConfig::default()).unwrap();
+
+        let k8s_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "resize-pod", "namespace": "default", "uid": "p-res-1" },
+            "spec": {
+                "initContainers": [{ "name": "init-db", "image": "busybox" }],
+                "containers": [{
+                    "name": "app",
+                    "image": "nginx",
+                    "resources": {
+                        "requests": { "cpu": "100m", "memory": "128Mi" },
+                        "limits": { "cpu": "250m", "memory": "256Mi" }
+                    }
+                }],
+                "ephemeralContainers": [{ "name": "debugger", "image": "busybox", "targetContainerName": "app" }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/default/resize-pod".to_vec(),
+                serde_json::to_vec(&k8s_pod).unwrap(),
+            )
+            .unwrap();
+
+        let native = Pod {
+            namespace: "default".to_string(),
+            name: "resize-pod".to_string(),
+            phase: PodPhase::Running,
+            pod_ip: Some("10.244.0.42".to_string()),
+            ..Pod::default()
+        };
+        let projected = project_native_pod_status_to_k8s(&store, &native).unwrap();
+        let cs = &projected["status"]["containerStatuses"][0];
+        assert_eq!(cs["resources"]["requests"]["cpu"], "100m");
+        assert_eq!(cs["resources"]["limits"]["memory"], "256Mi");
+        assert_eq!(cs["allocatedResources"]["cpu"], "100m");
+        assert_eq!(
+            projected["status"]["initContainerStatuses"][0]["state"]["terminated"]["exitCode"],
+            0
+        );
+        assert_eq!(
+            projected["status"]["ephemeralContainerStatuses"][0]["name"],
+            "debugger"
         );
     }
 }

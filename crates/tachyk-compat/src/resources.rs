@@ -1071,6 +1071,20 @@ pub(crate) fn api_resource_entries(meta: &ResourceMeta) -> Vec<Value> {
             "kind": "Eviction",
             "verbs": ["create"]
         }));
+        entries.push(json!({
+            "name": "pods/ephemeralcontainers",
+            "singularName": "",
+            "namespaced": true,
+            "kind": "Pod",
+            "verbs": ["get", "patch", "update"]
+        }));
+        entries.push(json!({
+            "name": "pods/resize",
+            "singularName": "",
+            "namespaced": true,
+            "kind": "Pod",
+            "verbs": ["get", "patch", "update"]
+        }));
     }
     if meta.api_version == "v1" && meta.plural == "services" {
         entries.push(json!({

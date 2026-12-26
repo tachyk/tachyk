@@ -899,6 +899,244 @@ fn decode_service(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), Strin
     Ok(())
 }
 
+fn decode_exec_action(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut command = Vec::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => command.push(Value::String(r.read_string()?)),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(json!({ "command": command }))
+}
+
+fn decode_http_get_action(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    let mut headers = Vec::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut m, "path", r.read_string()?),
+            (2, 2) => {
+                m.insert("port".to_string(), decode_int_or_string(r.read_bytes()?)?);
+            }
+            (3, 2) => insert_non_empty(&mut m, "host", r.read_string()?),
+            (4, 2) => insert_non_empty(&mut m, "scheme", r.read_string()?),
+            (5, 2) => {
+                let mut hr = PbReader::new(r.read_bytes()?);
+                let mut hm = Map::new();
+                while !hr.is_eof() {
+                    let (hf, hwt) = hr.read_tag()?;
+                    match (hf, hwt) {
+                        (1, 2) => insert_non_empty(&mut hm, "name", hr.read_string()?),
+                        (2, 2) => insert_non_empty(&mut hm, "value", hr.read_string()?),
+                        _ => hr.skip_field(hwt)?,
+                    }
+                }
+                if !hm.is_empty() {
+                    headers.push(Value::Object(hm));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    if !headers.is_empty() {
+        m.insert("httpHeaders".to_string(), Value::Array(headers));
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_tcp_socket_action(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                m.insert("port".to_string(), decode_int_or_string(r.read_bytes()?)?);
+            }
+            (2, 2) => insert_non_empty(&mut m, "host", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_lifecycle_handler(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                m.insert("exec".to_string(), decode_exec_action(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                m.insert(
+                    "httpGet".to_string(),
+                    decode_http_get_action(r.read_bytes()?)?,
+                );
+            }
+            (3, 2) => {
+                m.insert(
+                    "tcpSocket".to_string(),
+                    decode_tcp_socket_action(r.read_bytes()?)?,
+                );
+            }
+            (4, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut secs = 0i64;
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    if sf == 1 && swt == 0 {
+                        secs = sr.read_varint()? as i64;
+                    } else {
+                        sr.skip_field(swt)?;
+                    }
+                }
+                m.insert("sleep".to_string(), json!({ "seconds": secs }));
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_probe(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                let mut hr = PbReader::new(r.read_bytes()?);
+                while !hr.is_eof() {
+                    let (hf, hwt) = hr.read_tag()?;
+                    match (hf, hwt) {
+                        (1, 2) => {
+                            m.insert("exec".to_string(), decode_exec_action(hr.read_bytes()?)?);
+                        }
+                        (2, 2) => {
+                            m.insert(
+                                "httpGet".to_string(),
+                                decode_http_get_action(hr.read_bytes()?)?,
+                            );
+                        }
+                        (3, 2) => {
+                            m.insert(
+                                "tcpSocket".to_string(),
+                                decode_tcp_socket_action(hr.read_bytes()?)?,
+                            );
+                        }
+                        (4, 2) => {
+                            let mut gr = PbReader::new(hr.read_bytes()?);
+                            let mut gm = Map::new();
+                            while !gr.is_eof() {
+                                let (gf, gwt) = gr.read_tag()?;
+                                match (gf, gwt) {
+                                    (1, 0) => {
+                                        gm.insert(
+                                            "port".to_string(),
+                                            json!(gr.read_varint()? as i32),
+                                        );
+                                    }
+                                    (2, 2) => {
+                                        insert_non_empty(&mut gm, "service", gr.read_string()?)
+                                    }
+                                    _ => gr.skip_field(gwt)?,
+                                }
+                            }
+                            if !gm.is_empty() {
+                                m.insert("grpc".to_string(), Value::Object(gm));
+                            }
+                        }
+                        _ => hr.skip_field(hwt)?,
+                    }
+                }
+            }
+            (2, 0) => {
+                m.insert(
+                    "initialDelaySeconds".to_string(),
+                    json!(r.read_varint()? as i32),
+                );
+            }
+            (3, 0) => {
+                m.insert("timeoutSeconds".to_string(), json!(r.read_varint()? as i32));
+            }
+            (4, 0) => {
+                m.insert("periodSeconds".to_string(), json!(r.read_varint()? as i32));
+            }
+            (5, 0) => {
+                m.insert(
+                    "successThreshold".to_string(),
+                    json!(r.read_varint()? as i32),
+                );
+            }
+            (6, 0) => {
+                m.insert(
+                    "failureThreshold".to_string(),
+                    json!(r.read_varint()? as i32),
+                );
+            }
+            (7, 0) => {
+                m.insert(
+                    "terminationGracePeriodSeconds".to_string(),
+                    json!(r.read_varint()? as i64),
+                );
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_lifecycle(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                let h = decode_lifecycle_handler(r.read_bytes()?)?;
+                if !h.as_object().is_none_or(Map::is_empty) {
+                    m.insert("postStart".to_string(), h);
+                }
+            }
+            (2, 2) => {
+                let h = decode_lifecycle_handler(r.read_bytes()?)?;
+                if !h.as_object().is_none_or(Map::is_empty) {
+                    m.insert("preStop".to_string(), h);
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_ephemeral_container(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut ec = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                if let Value::Object(common) = decode_container(r.read_bytes()?)? {
+                    for (k, v) in common {
+                        ec.insert(k, v);
+                    }
+                }
+            }
+            (2, 2) => insert_non_empty(&mut ec, "targetContainerName", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(ec))
+}
+
 fn decode_container(buf: &[u8]) -> Result<Value, String> {
     let mut r = PbReader::new(buf);
     let mut c = Map::new();
@@ -908,6 +1146,7 @@ fn decode_container(buf: &[u8]) -> Result<Value, String> {
     let mut env = Vec::new();
     let mut env_from = Vec::new();
     let mut volume_mounts = Vec::new();
+    let mut resize_policy = Vec::new();
 
     while !r.is_eof() {
         let (f, wt) = r.read_tag()?;
@@ -1144,7 +1383,49 @@ fn decode_container(buf: &[u8]) -> Result<Value, String> {
                     volume_mounts.push(Value::Object(mm));
                 }
             }
+            (10, 2) => {
+                let p = decode_probe(r.read_bytes()?)?;
+                if !p.as_object().is_none_or(Map::is_empty) {
+                    c.insert("livenessProbe".to_string(), p);
+                }
+            }
+            (11, 2) => {
+                let p = decode_probe(r.read_bytes()?)?;
+                if !p.as_object().is_none_or(Map::is_empty) {
+                    c.insert("readinessProbe".to_string(), p);
+                }
+            }
+            (12, 2) => {
+                let lc = decode_lifecycle(r.read_bytes()?)?;
+                if !lc.as_object().is_none_or(Map::is_empty) {
+                    c.insert("lifecycle".to_string(), lc);
+                }
+            }
+            (13, 2) => insert_non_empty(&mut c, "terminationMessagePath", r.read_string()?),
             (14, 2) => insert_non_empty(&mut c, "imagePullPolicy", r.read_string()?),
+            (20, 2) => insert_non_empty(&mut c, "terminationMessagePolicy", r.read_string()?),
+            (22, 2) => {
+                let p = decode_probe(r.read_bytes()?)?;
+                if !p.as_object().is_none_or(Map::is_empty) {
+                    c.insert("startupProbe".to_string(), p);
+                }
+            }
+            (23, 2) => {
+                let mut rpr = PbReader::new(r.read_bytes()?);
+                let mut rpm = Map::new();
+                while !rpr.is_eof() {
+                    let (rf, rwt) = rpr.read_tag()?;
+                    match (rf, rwt) {
+                        (1, 2) => insert_non_empty(&mut rpm, "resourceName", rpr.read_string()?),
+                        (2, 2) => insert_non_empty(&mut rpm, "restartPolicy", rpr.read_string()?),
+                        _ => rpr.skip_field(rwt)?,
+                    }
+                }
+                if !rpm.is_empty() {
+                    resize_policy.push(Value::Object(rpm));
+                }
+            }
+            (24, 2) => insert_non_empty(&mut c, "restartPolicy", r.read_string()?),
             (15, 2) => {
                 let sc = decode_container_security_context(r.read_bytes()?)?;
                 if !sc.as_object().is_none_or(Map::is_empty) {
@@ -1188,6 +1469,9 @@ fn decode_container(buf: &[u8]) -> Result<Value, String> {
     }
     if !volume_mounts.is_empty() {
         c.insert("volumeMounts".to_string(), Value::Array(volume_mounts));
+    }
+    if !resize_policy.is_empty() {
+        c.insert("resizePolicy".to_string(), Value::Array(resize_policy));
     }
     Ok(Value::Object(c))
 }
@@ -3363,6 +3647,7 @@ fn decode_pod_spec(buf: &[u8]) -> Result<Value, String> {
     let mut volumes = Vec::new();
     let mut containers = Vec::new();
     let mut init_containers = Vec::new();
+    let mut ephemeral_containers = Vec::new();
     let mut node_selector = Map::new();
     let mut pull_secrets = Vec::new();
     let mut tolerations = Vec::new();
@@ -3422,6 +3707,7 @@ fn decode_pod_spec(buf: &[u8]) -> Result<Value, String> {
             (16, 2) => insert_non_empty(&mut spec, "hostname", sr.read_string()?),
             (17, 2) => insert_non_empty(&mut spec, "subdomain", sr.read_string()?),
             (20, 2) => init_containers.push(decode_container(sr.read_bytes()?)?),
+            (34, 2) => ephemeral_containers.push(decode_ephemeral_container(sr.read_bytes()?)?),
             (21, 0) => {
                 spec.insert(
                     "automountServiceAccountToken".to_string(),
@@ -3478,6 +3764,12 @@ fn decode_pod_spec(buf: &[u8]) -> Result<Value, String> {
     }
     if !containers.is_empty() {
         spec.insert("containers".to_string(), Value::Array(containers));
+    }
+    if !ephemeral_containers.is_empty() {
+        spec.insert(
+            "ephemeralContainers".to_string(),
+            Value::Array(ephemeral_containers),
+        );
     }
     if !node_selector.is_empty() {
         spec.insert("nodeSelector".to_string(), Value::Object(node_selector));
@@ -5606,5 +5898,83 @@ mod tests {
             "25%"
         );
         assert_eq!(dep["spec"]["strategy"]["rollingUpdate"]["maxSurge"], 2);
+    }
+
+    #[test]
+    fn decodes_pod_probes_lifecycle_termination_and_ephemeral_containers_protobuf() {
+        // ExecAction: command=["cat", "/tmp/health"]
+        let mut exec = Vec::new();
+        write_bytes_field(&mut exec, 1, b"cat");
+        write_bytes_field(&mut exec, 1, b"/tmp/health");
+        // ProbeHandler: exec(1)
+        let mut ph = Vec::new();
+        write_bytes_field(&mut ph, 1, &exec);
+        // Probe: handler(1), periodSeconds(4)=5, failureThreshold(6)=2
+        let mut probe = Vec::new();
+        write_bytes_field(&mut probe, 1, &ph);
+        write_varint_field(&mut probe, 4, 5);
+        write_varint_field(&mut probe, 6, 2);
+
+        // HTTPGetAction: path(1)="/echo", port(2)=IntOrString(8080)
+        let mut port_ios = Vec::new();
+        write_varint_field(&mut port_ios, 1, 0);
+        write_varint_field(&mut port_ios, 2, 8080);
+        let mut http_get = Vec::new();
+        write_bytes_field(&mut http_get, 1, b"/echo");
+        write_bytes_field(&mut http_get, 2, &port_ios);
+        // LifecycleHandler: httpGet(2)
+        let mut lh = Vec::new();
+        write_bytes_field(&mut lh, 2, &http_get);
+        // Lifecycle: postStart(1), preStop(2)
+        let mut lc = Vec::new();
+        write_bytes_field(&mut lc, 1, &lh);
+        write_bytes_field(&mut lc, 2, &lh);
+
+        // Container
+        let mut cont = Vec::new();
+        write_bytes_field(&mut cont, 1, b"app");
+        write_bytes_field(&mut cont, 2, b"busybox");
+        write_bytes_field(&mut cont, 10, &probe); // livenessProbe
+        write_bytes_field(&mut cont, 11, &probe); // readinessProbe
+        write_bytes_field(&mut cont, 12, &lc); // lifecycle
+        write_bytes_field(&mut cont, 13, b"/tmp/term-msg"); // terminationMessagePath
+        write_bytes_field(&mut cont, 20, b"FallbackToLogsOnError"); // terminationMessagePolicy
+        write_bytes_field(&mut cont, 22, &probe); // startupProbe
+
+        // EphemeralContainer: common(1)=Container, targetContainerName(2)="app"
+        let mut ec_common = Vec::new();
+        write_bytes_field(&mut ec_common, 1, b"dbg");
+        write_bytes_field(&mut ec_common, 2, b"busybox");
+        let mut ec = Vec::new();
+        write_bytes_field(&mut ec, 1, &ec_common);
+        write_bytes_field(&mut ec, 2, b"app");
+
+        // PodSpec
+        let mut spec = Vec::new();
+        write_bytes_field(&mut spec, 2, &cont);
+        write_bytes_field(&mut spec, 34, &ec);
+
+        let mut pod_raw = Vec::new();
+        write_bytes_field(&mut pod_raw, 1, &pb_object_meta("probe-pod", "default"));
+        write_bytes_field(&mut pod_raw, 2, &spec);
+
+        let pod = decode_k8s_protobuf(&wrap_unknown("v1", "Pod", &pod_raw), "v1", "Pod").unwrap();
+        let c0 = &pod["spec"]["containers"][0];
+        assert_eq!(
+            c0["livenessProbe"]["exec"]["command"],
+            json!(["cat", "/tmp/health"])
+        );
+        assert_eq!(c0["livenessProbe"]["periodSeconds"], 5);
+        assert_eq!(c0["readinessProbe"]["failureThreshold"], 2);
+        assert_eq!(c0["startupProbe"]["exec"]["command"][0], "cat");
+        assert_eq!(c0["lifecycle"]["postStart"]["httpGet"]["path"], "/echo");
+        assert_eq!(c0["lifecycle"]["preStop"]["httpGet"]["port"], 8080);
+        assert_eq!(c0["terminationMessagePath"], "/tmp/term-msg");
+        assert_eq!(c0["terminationMessagePolicy"], "FallbackToLogsOnError");
+        assert_eq!(pod["spec"]["ephemeralContainers"][0]["name"], "dbg");
+        assert_eq!(
+            pod["spec"]["ephemeralContainers"][0]["targetContainerName"],
+            "app"
+        );
     }
 }
