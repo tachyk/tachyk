@@ -271,10 +271,17 @@ impl NodeAgent {
             // Full state reconciliation on startup and after any watch-lag/reconnect.
             let _ = self.reconcile_all_pods().await;
 
+            let mut vol_sync_tick = tokio::time::interval(Duration::from_secs(1));
+            vol_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            vol_sync_tick.tick().await;
+
             loop {
                 tokio::select! {
                     biased;
                     () = &mut shutdown => break 'reconnect,
+                    _ = vol_sync_tick.tick() => {
+                        self.refresh_running_pod_volumes().await;
+                    }
                     ev = stream.recv() => {
                         match ev {
                             Ok(event) => {
@@ -308,6 +315,36 @@ impl NodeAgent {
         let _ = hb_handle.await;
         self.stop_all_pods().await;
         Ok(())
+    }
+
+    async fn refresh_running_pod_volumes(self: &Arc<Self>) {
+        let active_keys: Vec<String> = {
+            let guard = self.running.lock().await;
+            guard
+                .iter()
+                .filter(|(_, entry)| !entry.handle.is_finished())
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        if active_keys.is_empty() {
+            return;
+        }
+        let Ok(mut cli) = Client::connect(&self.cfg.endpoint).await else {
+            return;
+        };
+        for key in active_keys {
+            if let Ok(Some(raw)) = cli.get(key.as_bytes()).await
+                && let Ok(pod) = Pod::decode(&raw.value)
+            {
+                let volumes_dir =
+                    crate::runtime::pod_workdir_path(&self.cfg.work_dir, &pod.namespace, &pod.name)
+                        .join("volumes");
+                let _ = crate::runtime::materialize_volumes_from_env(
+                    &volumes_dir,
+                    &pod.runtime_spec.env,
+                );
+            }
+        }
     }
 
     async fn reconcile_all_pods(self: &Arc<Self>) -> Result<(), AgentError> {

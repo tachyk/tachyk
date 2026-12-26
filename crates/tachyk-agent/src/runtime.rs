@@ -340,37 +340,72 @@ pub fn materialize_pod_volumes(volumes_root: &Path, volumes: &[PodVolumeSpec]) -
             let bytes = BASE64_STD
                 .decode(&f.content_b64)
                 .unwrap_or_else(|_| f.content_b64.as_bytes().to_vec());
-            let tmp_name = format!(
-                ".{}.tmp-{}",
-                target
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("file"),
-                std::process::id()
-            );
-            let tmp_path = target.with_file_name(tmp_name);
-            fs::write(&tmp_path, &bytes)?;
-            #[cfg(unix)]
-            if let Some(mode) = f.mode {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode & 0o777));
+            let unchanged = fs::read(&target).is_ok_and(|cur| cur == bytes);
+            if !unchanged {
+                let tmp_name = format!(
+                    ".{}.tmp-{}",
+                    target
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file"),
+                    std::process::id()
+                );
+                let tmp_path = target.with_file_name(tmp_name);
+                fs::write(&tmp_path, &bytes)?;
+                #[cfg(unix)]
+                if let Some(mode) = f.mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode & 0o777));
+                }
+                fs::rename(&tmp_path, &target)?;
+            } else {
+                #[cfg(unix)]
+                if let Some(mode) = f.mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o777));
+                }
             }
-            fs::rename(&tmp_path, &target)?;
         }
-        // Remove stale top-level files that were dropped during a live update.
-        if let Ok(rd) = fs::read_dir(&vol_dir) {
-            for entry in rd.flatten() {
-                let fname = entry.file_name().to_string_lossy().into_owned();
-                if fname.starts_with('.') {
-                    continue;
-                }
-                if entry.path().is_file() && !expected.contains(&fname) {
-                    let _ = fs::remove_file(entry.path());
-                }
+        // Remove stale files (including nested KeyToPath files) dropped during a live update.
+        prune_stale_volume_files(&vol_dir, &vol_dir, &expected);
+    }
+    Ok(())
+}
+
+fn prune_stale_volume_files(
+    root: &Path,
+    dir: &Path,
+    expected: &std::collections::BTreeSet<String>,
+) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if fname.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            prune_stale_volume_files(root, &path, expected);
+            let is_empty = fs::read_dir(&path)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false);
+            if is_empty {
+                let _ = fs::remove_dir(&path);
+            }
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .ok()
+                .and_then(|p| p.to_str())
+                .unwrap_or("");
+            if !expected.contains(rel) {
+                let _ = fs::remove_file(&path);
             }
         }
     }
-    Ok(())
 }
 
 pub fn materialize_volumes_from_env(
@@ -1392,5 +1427,106 @@ mod oci_tests {
         assert!(!cfg.contains("TACHYK_POD_VOLUMES_DIR"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn materialize_pod_volumes_live_refresh_create_update_delete_and_downward_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let volumes_dir = dir.path().join("volumes");
+
+        // Initial state: optional secret missing (0 files), downwardAPI has label v1.
+        let initial = vec![
+            PodVolumeSpec {
+                name: "opt-secret".to_string(),
+                kind: "files".to_string(),
+                files: vec![],
+            },
+            PodVolumeSpec {
+                name: "podinfo".to_string(),
+                kind: "files".to_string(),
+                files: vec![PodVolumeFile {
+                    path: "labels".to_string(),
+                    content_b64: BASE64_STD.encode(b"app=\"v1\""),
+                    mode: Some(0o644),
+                }],
+            },
+        ];
+        materialize_pod_volumes(&volumes_dir, &initial).unwrap();
+        assert!(!volumes_dir.join("opt-secret/data-1").exists());
+        assert_eq!(
+            fs::read_to_string(volumes_dir.join("podinfo/labels")).unwrap(),
+            "app=\"v1\""
+        );
+
+        // Refresh 1: optional secret created with top-level and nested key, downwardAPI label updated.
+        let created = vec![
+            PodVolumeSpec {
+                name: "opt-secret".to_string(),
+                kind: "files".to_string(),
+                files: vec![
+                    PodVolumeFile {
+                        path: "data-1".to_string(),
+                        content_b64: BASE64_STD.encode(b"secret-value-1"),
+                        mode: Some(0o644),
+                    },
+                    PodVolumeFile {
+                        path: "nested/data-2".to_string(),
+                        content_b64: BASE64_STD.encode(b"secret-value-2"),
+                        mode: Some(0o644),
+                    },
+                ],
+            },
+            PodVolumeSpec {
+                name: "podinfo".to_string(),
+                kind: "files".to_string(),
+                files: vec![PodVolumeFile {
+                    path: "labels".to_string(),
+                    content_b64: BASE64_STD.encode(b"app=\"v2\""),
+                    mode: Some(0o644),
+                }],
+            },
+        ];
+        materialize_pod_volumes(&volumes_dir, &created).unwrap();
+        assert_eq!(
+            fs::read_to_string(volumes_dir.join("opt-secret/data-1")).unwrap(),
+            "secret-value-1"
+        );
+        assert_eq!(
+            fs::read_to_string(volumes_dir.join("opt-secret/nested/data-2")).unwrap(),
+            "secret-value-2"
+        );
+        assert_eq!(
+            fs::read_to_string(volumes_dir.join("podinfo/labels")).unwrap(),
+            "app=\"v2\""
+        );
+
+        // Refresh 2: data-1 updated, nested/data-2 deleted.
+        let updated = vec![
+            PodVolumeSpec {
+                name: "opt-secret".to_string(),
+                kind: "files".to_string(),
+                files: vec![PodVolumeFile {
+                    path: "data-1".to_string(),
+                    content_b64: BASE64_STD.encode(b"secret-value-updated"),
+                    mode: Some(0o644),
+                }],
+            },
+            PodVolumeSpec {
+                name: "podinfo".to_string(),
+                kind: "files".to_string(),
+                files: vec![PodVolumeFile {
+                    path: "labels".to_string(),
+                    content_b64: BASE64_STD.encode(b"app=\"v2\""),
+                    mode: Some(0o644),
+                }],
+            },
+        ];
+        materialize_pod_volumes(&volumes_dir, &updated).unwrap();
+        assert_eq!(
+            fs::read_to_string(volumes_dir.join("opt-secret/data-1")).unwrap(),
+            "secret-value-updated"
+        );
+        assert!(!volumes_dir.join("opt-secret/nested/data-2").exists());
+        assert!(!volumes_dir.join("opt-secret/nested").exists());
     }
 }

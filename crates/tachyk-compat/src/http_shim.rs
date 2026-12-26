@@ -38,8 +38,8 @@ use crate::patch::{
     parse_patch_payload,
 };
 use crate::pod_bridge::{
-    delete_bridged_native_pod, list_pods_for_node_proxy, schedule_and_bridge_k8s_pod,
-    schedule_pending_pods, spawn_native_pod_status_projector,
+    delete_bridged_native_pod, list_pods_for_node_proxy, refresh_namespace_pod_volumes,
+    schedule_and_bridge_k8s_pod, schedule_pending_pods, spawn_native_pod_status_projector,
 };
 use crate::policy_resources::{
     apply_and_validate_limit_ranges, check_pod_eviction_allowed, check_resource_quota,
@@ -3332,6 +3332,14 @@ fn sync_after_write(
         return;
     };
     match (group, plural) {
+        ("v1", "secrets" | "configmaps") => {
+            refresh_namespace_pod_volumes(
+                &state.store,
+                &state.token_signer,
+                state.listen_port,
+                ns_name,
+            );
+        }
         ("v1", "services") => {
             reconcile_service(
                 &state.store,
@@ -3419,6 +3427,14 @@ fn sync_after_delete(
         return;
     };
     match (group, plural) {
+        ("v1", "secrets" | "configmaps") => {
+            refresh_namespace_pod_volumes(
+                &state.store,
+                &state.token_signer,
+                state.listen_port,
+                ns_name,
+            );
+        }
         ("v1", "services") => {
             on_service_deleted(
                 &state.store,
