@@ -1733,6 +1733,25 @@ fn decode_downward_api_file(buf: &[u8]) -> Result<Value, String> {
                     m.insert("fieldRef".to_string(), Value::Object(fm));
                 }
             }
+            (3, 2) => {
+                let mut rf = PbReader::new(r.read_bytes()?);
+                let mut rfm = Map::new();
+                while !rf.is_eof() {
+                    let (rff, rfwt) = rf.read_tag()?;
+                    match (rff, rfwt) {
+                        (1, 2) => insert_non_empty(&mut rfm, "containerName", rf.read_string()?),
+                        (2, 2) => insert_non_empty(&mut rfm, "resource", rf.read_string()?),
+                        (3, 2) => {
+                            let q = decode_quantity(rf.read_bytes()?)?;
+                            insert_non_empty(&mut rfm, "divisor", q);
+                        }
+                        _ => rf.skip_field(rfwt)?,
+                    }
+                }
+                if !rfm.is_empty() {
+                    m.insert("resourceFieldRef".to_string(), Value::Object(rfm));
+                }
+            }
             (4, 0) => {
                 m.insert("mode".to_string(), json!(r.read_varint()? as i32));
             }
@@ -1816,7 +1835,7 @@ fn decode_volume(buf: &[u8]) -> Result<Value, String> {
                             }
                             v.insert("secret".to_string(), Value::Object(sm));
                         }
-                        (13, 2) => {
+                        (16, 2) => {
                             let mut dr = PbReader::new(sr.read_bytes()?);
                             let mut dm = Map::new();
                             let mut items = Vec::new();
@@ -6312,5 +6331,57 @@ mod tests {
         assert_eq!(ev1["reportingController"], "my-controller");
         assert_eq!(ev1["regarding"]["name"], "pod-1");
         assert_eq!(ev1["note"], "Container started");
+    }
+
+    #[test]
+    fn decodes_downward_api_volume_field_16_with_field_and_resource_refs_and_modes() {
+        let mut fr = Vec::new();
+        write_bytes_field(&mut fr, 1, b"v1");
+        write_bytes_field(&mut fr, 2, b"metadata.name");
+        let mut item1 = Vec::new();
+        write_bytes_field(&mut item1, 1, b"podname");
+        write_bytes_field(&mut item1, 2, &fr);
+        write_varint(&mut item1, (4 << 3) | 0);
+        write_varint(&mut item1, 0o400);
+
+        let mut rfr = Vec::new();
+        write_bytes_field(&mut rfr, 1, b"app");
+        write_bytes_field(&mut rfr, 2, b"limits.cpu");
+        let mut item2 = Vec::new();
+        write_bytes_field(&mut item2, 1, b"cpu_limit");
+        write_bytes_field(&mut item2, 3, &rfr);
+
+        let mut dapi = Vec::new();
+        write_bytes_field(&mut dapi, 1, &item1);
+        write_bytes_field(&mut dapi, 1, &item2);
+        write_varint(&mut dapi, (2 << 3) | 0);
+        write_varint(&mut dapi, 0o444);
+
+        let mut vsrc = Vec::new();
+        write_bytes_field(&mut vsrc, 16, &dapi);
+
+        let mut vol = Vec::new();
+        write_bytes_field(&mut vol, 1, b"podinfo");
+        write_bytes_field(&mut vol, 2, &vsrc);
+
+        let mut spec = Vec::new();
+        write_bytes_field(&mut spec, 1, &vol);
+
+        let mut meta = Vec::new();
+        write_bytes_field(&mut meta, 1, b"dapi-pod");
+
+        let mut pod_raw = Vec::new();
+        write_bytes_field(&mut pod_raw, 1, &meta);
+        write_bytes_field(&mut pod_raw, 2, &spec);
+
+        let pod = decode_k8s_protobuf(&wrap_unknown("v1", "Pod", &pod_raw), "v1", "Pod").unwrap();
+        let d = &pod["spec"]["volumes"][0]["downwardAPI"];
+        assert_eq!(d["defaultMode"], 0o444);
+        assert_eq!(d["items"][0]["path"], "podname");
+        assert_eq!(d["items"][0]["fieldRef"]["fieldPath"], "metadata.name");
+        assert_eq!(d["items"][0]["mode"], 0o400);
+        assert_eq!(d["items"][1]["path"], "cpu_limit");
+        assert_eq!(d["items"][1]["resourceFieldRef"]["containerName"], "app");
+        assert_eq!(d["items"][1]["resourceFieldRef"]["resource"], "limits.cpu");
     }
 }

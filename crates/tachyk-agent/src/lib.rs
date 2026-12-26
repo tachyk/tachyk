@@ -992,6 +992,13 @@ impl NodeAgent {
                     }
 
                     let mut c_pod = pod_state_c.lock().await.clone();
+                    for pod_key_env in ["TACHYK_VOLUMES_JSON", "TACHYK_HOST_ALIASES_JSON"] {
+                        if let Some(val) = c_pod.runtime_spec.env.get(pod_key_env) {
+                            c_env
+                                .entry(pod_key_env.to_string())
+                                .or_insert_with(|| val.clone());
+                        }
+                    }
                     c_pod.runtime_spec.command = c_spec.command.clone();
                     c_pod.runtime_spec.args = c_spec.args.clone();
                     c_pod.runtime_spec.env = c_env;
@@ -1067,21 +1074,47 @@ impl NodeAgent {
                         .publish_container_statuses(&key_c, &pod_state_c, &statuses_c)
                         .await;
 
-                    let exit_status = tokio::select! {
-                        biased;
-                        _ = cancel_c.changed() => {
-                            terminate_process_group(
-                                &mut child,
-                                pgid,
-                                agent.cfg.grace_period,
-                                oci_cleanup.as_ref(),
-                            ).await;
-                            if let Some(ref merged) = overlay_merged {
-                                unmount_overlay_rootfs(merged);
+                    let (p_ns_live, p_name_live) = {
+                        let p = pod_state_c.lock().await;
+                        (p.namespace.clone(), p.name.clone())
+                    };
+                    let mut log_tick = tokio::time::interval(Duration::from_millis(500));
+                    log_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    log_tick.tick().await;
+                    let mut last_synced_log_len = 0u64;
+                    let exit_status = loop {
+                        tokio::select! {
+                            biased;
+                            _ = cancel_c.changed() => {
+                                terminate_process_group(
+                                    &mut child,
+                                    pgid,
+                                    agent.cfg.grace_period,
+                                    oci_cleanup.as_ref(),
+                                ).await;
+                                if let Some(ref merged) = overlay_merged {
+                                    unmount_overlay_rootfs(merged);
+                                }
+                                return;
                             }
-                            return;
+                            res = child.wait() => break res,
+                            _ = log_tick.tick() => {
+                                if let Ok(md) = std::fs::metadata(&log_file)
+                                    && md.len() != last_synced_log_len
+                                    && md.len() > 0
+                                {
+                                    last_synced_log_len = md.len();
+                                    agent
+                                        .sync_container_log_to_store(
+                                            &p_ns_live,
+                                            &p_name_live,
+                                            &c_spec.name,
+                                            &log_file,
+                                        )
+                                        .await;
+                                }
+                            }
                         }
-                        res = child.wait() => res,
                     };
 
                     let (exit_code, wait_err) = match exit_status {

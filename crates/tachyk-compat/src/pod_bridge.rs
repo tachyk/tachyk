@@ -510,13 +510,28 @@ fn load_downward_api_entries(
             .get("mode")
             .and_then(Value::as_u64)
             .map(|m| m as u32)
-            .or(default_mode);
+            .or(default_mode)
+            .or(Some(0o644));
         if let Some(fp) = item
             .get("fieldRef")
             .and_then(|f| f.get("fieldPath"))
             .and_then(Value::as_str)
         {
             let val = resolve_pod_field_path(pod, ns, name, fp);
+            files.push(MaterializedFile {
+                path: path.to_string(),
+                content_b64: BASE64_STD.encode(val.as_bytes()),
+                mode,
+            });
+        } else if let Some(rfr) = item.get("resourceFieldRef").and_then(Value::as_object) {
+            let empty_c = json!({});
+            let first_c = pod
+                .get("spec")
+                .and_then(|s| s.get("containers"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .unwrap_or(&empty_c);
+            let val = resolve_resource_field_ref(pod, first_c, rfr);
             files.push(MaterializedFile {
                 path: path.to_string(),
                 content_b64: BASE64_STD.encode(val.as_bytes()),

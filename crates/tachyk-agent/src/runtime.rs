@@ -379,17 +379,18 @@ pub fn materialize_pod_volumes(volumes_root: &Path, volumes: &[PodVolumeSpec]) -
                 let tmp_path = target.with_file_name(tmp_name);
                 fs::write(&tmp_path, &bytes)?;
                 #[cfg(unix)]
-                if let Some(mode) = f.mode {
+                {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ =
-                        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode & 0o777));
+                    let effective_mode = f.mode.unwrap_or(0o644) & 0o777;
+                    let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(effective_mode));
                 }
                 fs::rename(&tmp_path, &target)?;
             } else {
                 #[cfg(unix)]
-                if let Some(mode) = f.mode {
+                {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o777));
+                    let effective_mode = f.mode.unwrap_or(0o644) & 0o777;
+                    let _ = fs::set_permissions(&target, fs::Permissions::from_mode(effective_mode));
                 }
             }
         }
@@ -1086,7 +1087,7 @@ pub fn build_oci_config_json(
       "destination": {},
       "type": "tmpfs",
       "source": "tmpfs",
-      "options": ["nosuid", "nodev", "mode=1777", "{access}"]
+      "options": ["nosuid", "nodev", "mode=0777", "{access}"]
     }}"#,
                     json_escape(&vm.mount_path),
                 ));
@@ -1099,6 +1100,11 @@ pub fn build_oci_config_json(
                     let candidate = vol_root.join(sp);
                     if !candidate.exists() {
                         let _ = fs::create_dir_all(&candidate);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o777));
+                        }
                     }
                     candidate
                 }
