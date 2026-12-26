@@ -7743,4 +7743,63 @@ mod tests {
         let _ = tx.send(());
         let _ = srv.await;
     }
+
+    #[tokio::test]
+    async fn pod_log_falls_back_to_store_synced_remote_worker_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let pod = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"remote-pod"},"spec":{"containers":[{"name":"app","image":"busybox"}]}}"#;
+        let (st, _) = http_req(addr, "POST", "/api/v1/namespaces/default/pods", Some(pod)).await;
+        assert_eq!(st, 201);
+
+        let statuses = json!([{
+            "name": "app",
+            "image": "busybox",
+            "state": "terminated",
+            "ready": false,
+            "started": false,
+            "restart_count": 0,
+            "exit_code": 0,
+            "log_path": "/nonexistent/remote-worker/output.log"
+        }]);
+        store
+            .put(
+                b"pod_containers/default/remote-pod".to_vec(),
+                serde_json::to_vec(&statuses).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"pod_logs/default/remote-pod/app".to_vec(),
+                br#"content of file "/etc/secret-volume/data-1": value-1"#.to_vec(),
+            )
+            .unwrap();
+
+        let (st, body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/remote-pod/log?container=app",
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(
+            body.contains("value-1"),
+            "expected remote synced log content, got: {body}"
+        );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
 }

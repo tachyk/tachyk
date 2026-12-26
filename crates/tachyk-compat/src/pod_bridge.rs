@@ -32,6 +32,8 @@ pub(crate) struct MaterializedFile {
 pub(crate) struct MaterializedVolume {
     pub name: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub medium: Option<String>,
     #[serde(default)]
     pub files: Vec<MaterializedFile>,
 }
@@ -585,10 +587,16 @@ pub(crate) fn resolve_pod_volumes(
                 continue;
             };
             existing_names.insert(vname.to_string());
-            if vol.get("emptyDir").is_some() {
+            if let Some(ed) = vol.get("emptyDir") {
+                let medium = ed
+                    .get("medium")
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.is_empty())
+                    .map(ToString::to_string);
                 volumes.push(MaterializedVolume {
                     name: vname.to_string(),
                     kind: "emptyDir".to_string(),
+                    medium,
                     files: Vec::new(),
                 });
             } else if let Some(cm) = vol.get("configMap").and_then(Value::as_object) {
@@ -604,6 +612,7 @@ pub(crate) fn resolve_pod_volumes(
                 volumes.push(MaterializedVolume {
                     name: vname.to_string(),
                     kind: "files".to_string(),
+                    medium: None,
                     files,
                 });
             } else if let Some(sec) = vol.get("secret").and_then(Value::as_object) {
@@ -625,6 +634,7 @@ pub(crate) fn resolve_pod_volumes(
                 volumes.push(MaterializedVolume {
                     name: vname.to_string(),
                     kind: "files".to_string(),
+                    medium: None,
                     files,
                 });
             } else if let Some(dapi) = vol.get("downwardAPI").and_then(Value::as_object) {
@@ -641,6 +651,7 @@ pub(crate) fn resolve_pod_volumes(
                 volumes.push(MaterializedVolume {
                     name: vname.to_string(),
                     kind: "files".to_string(),
+                    medium: None,
                     files,
                 });
             } else if let Some(proj) = vol.get("projected").and_then(Value::as_object) {
@@ -735,6 +746,7 @@ pub(crate) fn resolve_pod_volumes(
                 volumes.push(MaterializedVolume {
                     name: vname.to_string(),
                     kind: "files".to_string(),
+                    medium: None,
                     files: merged.into_values().collect(),
                 });
             }
@@ -752,6 +764,7 @@ pub(crate) fn resolve_pod_volumes(
         volumes.push(MaterializedVolume {
             name: AUTO_SA_VOLUME_NAME.to_string(),
             kind: "files".to_string(),
+            medium: None,
             files: vec![
                 MaterializedFile {
                     path: "token".to_string(),
@@ -773,6 +786,145 @@ pub(crate) fn resolve_pod_volumes(
     }
 
     Ok((volumes, automount))
+}
+
+fn parse_quantity_divisor(divisor: Option<&str>, is_cpu: bool) -> u64 {
+    let Some(d) = divisor.filter(|s| !s.is_empty()) else {
+        return 1;
+    };
+    if is_cpu {
+        parse_cpu_millicores(d).unwrap_or(1000).max(1)
+    } else {
+        parse_memory_bytes(d).unwrap_or(1).max(1)
+    }
+}
+
+fn resolve_resource_field_ref(
+    pod: &Value,
+    default_container: &Value,
+    rf: &Map<String, Value>,
+) -> String {
+    let resource = rf.get("resource").and_then(Value::as_str).unwrap_or("");
+    let container_name = rf
+        .get("containerName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let target = container_name
+        .and_then(|cname| {
+            pod.get("spec")
+                .and_then(|s| s.get("containers"))
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|c| c.get("name").and_then(Value::as_str) == Some(cname))
+                })
+        })
+        .unwrap_or(default_container);
+    let divisor = rf.get("divisor").and_then(Value::as_str);
+    let res_obj = target.get("resources");
+
+    let (section, key, is_cpu) = match resource {
+        "limits.cpu" => ("limits", "cpu", true),
+        "requests.cpu" => ("requests", "cpu", true),
+        "limits.memory" => ("limits", "memory", false),
+        "requests.memory" => ("requests", "memory", false),
+        "limits.ephemeral-storage" => ("limits", "ephemeral-storage", false),
+        "requests.ephemeral-storage" => ("requests", "ephemeral-storage", false),
+        _ => return "0".to_string(),
+    };
+
+    let raw = res_obj
+        .and_then(|r| r.get(section))
+        .and_then(|s| s.get(key))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            if section == "requests" {
+                res_obj
+                    .and_then(|r| r.get("limits"))
+                    .and_then(|s| s.get(key))
+                    .and_then(Value::as_str)
+            } else {
+                None
+            }
+        });
+
+    if is_cpu {
+        let millis = raw.and_then(parse_cpu_millicores).unwrap_or(1000);
+        let div_millis = if divisor.is_some() {
+            parse_quantity_divisor(divisor, true)
+        } else {
+            1000
+        };
+        let rounded = millis.div_ceil(div_millis);
+        rounded.to_string()
+    } else {
+        let bytes = raw.and_then(parse_memory_bytes).unwrap_or(0);
+        let div_bytes = parse_quantity_divisor(divisor, false);
+        let rounded = bytes.div_ceil(div_bytes);
+        rounded.to_string()
+    }
+}
+
+fn resolve_effective_security_context(pod: &Value, container: &Value) -> Option<Value> {
+    let pod_sc = pod
+        .get("spec")
+        .and_then(|s| s.get("securityContext"))
+        .and_then(Value::as_object);
+    let c_sc = container.get("securityContext").and_then(Value::as_object);
+    if pod_sc.is_none() && c_sc.is_none() {
+        return None;
+    }
+    let run_as_user = c_sc
+        .and_then(|s| s.get("runAsUser"))
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            pod_sc
+                .and_then(|s| s.get("runAsUser"))
+                .and_then(Value::as_i64)
+        });
+    let run_as_group = c_sc
+        .and_then(|s| s.get("runAsGroup"))
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            pod_sc
+                .and_then(|s| s.get("runAsGroup"))
+                .and_then(Value::as_i64)
+        });
+    let fs_group = pod_sc
+        .and_then(|s| s.get("fsGroup"))
+        .and_then(Value::as_i64);
+    let run_as_non_root = c_sc
+        .and_then(|s| s.get("runAsNonRoot"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            pod_sc
+                .and_then(|s| s.get("runAsNonRoot"))
+                .and_then(Value::as_bool)
+        });
+    let read_only_root_filesystem = c_sc
+        .and_then(|s| s.get("readOnlyRootFilesystem"))
+        .and_then(Value::as_bool);
+    let mut out = Map::new();
+    if let Some(v) = run_as_user {
+        out.insert("run_as_user".to_string(), json!(v));
+    }
+    if let Some(v) = run_as_group {
+        out.insert("run_as_group".to_string(), json!(v));
+    }
+    if let Some(v) = fs_group {
+        out.insert("fs_group".to_string(), json!(v));
+    }
+    if let Some(v) = run_as_non_root {
+        out.insert("run_as_non_root".to_string(), json!(v));
+    }
+    if let Some(v) = read_only_root_filesystem {
+        out.insert("read_only_root_filesystem".to_string(), json!(v));
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    }
 }
 
 fn resolve_container_env(
@@ -888,6 +1040,11 @@ fn resolve_container_env(
                 if let Some(fr) = vf.get("fieldRef").and_then(Value::as_object) {
                     let fp = fr.get("fieldPath").and_then(Value::as_str).unwrap_or("");
                     env.insert(ek.to_string(), resolve_pod_field_path(pod, ns, name, fp));
+                } else if let Some(rfr) = vf.get("resourceFieldRef").and_then(Value::as_object) {
+                    env.insert(
+                        ek.to_string(),
+                        resolve_resource_field_ref(pod, container, rfr),
+                    );
                 } else if let Some(cmr) = vf.get("configMapKeyRef").and_then(Value::as_object) {
                     let cm_name = cmr.get("name").and_then(Value::as_str).unwrap_or("");
                     let key = cmr.get("key").and_then(Value::as_str).unwrap_or("");
@@ -1217,13 +1374,18 @@ fn project_k8s_pod_to_native(
                     mem_bytes = mem_bytes.saturating_add(mem);
                 }
             }
-            let c_env = match resolve_container_env(store, ns, name, pod, c, api_port) {
+            let mut c_env = match resolve_container_env(store, ns, name, pod, c, api_port) {
                 Ok(e) => e,
                 Err(msg) => {
                     mark_pod_config_error(store, ns, name, pod, "CreateContainerConfigError", &msg);
                     return;
                 }
             };
+            if let Some(sc) = resolve_effective_security_context(pod, c)
+                && let Ok(sc_json) = serde_json::to_string(&sc)
+            {
+                c_env.insert("TACHYK_SECURITY_CONTEXT_JSON".to_string(), sc_json);
+            }
             let c_mounts = match resolve_container_mounts(c, &c_env, automount_sa) {
                 Ok(m) => m,
                 Err(msg) => {

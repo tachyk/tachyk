@@ -276,7 +276,23 @@ pub struct PodVolumeSpec {
     pub name: String,
     pub kind: String,
     #[serde(default)]
+    pub medium: Option<String>,
+    #[serde(default)]
     pub files: Vec<PodVolumeFile>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContainerSecurityContext {
+    #[serde(default)]
+    pub run_as_user: Option<i64>,
+    #[serde(default)]
+    pub run_as_group: Option<i64>,
+    #[serde(default)]
+    pub fs_group: Option<i64>,
+    #[serde(default)]
+    pub run_as_non_root: Option<bool>,
+    #[serde(default)]
+    pub read_only_root_filesystem: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -300,6 +316,7 @@ const INTERNAL_CONTROL_ENV_KEYS: &[&str] = &[
     "TACHYK_WORKDIR",
     "TACHYK_POD_VOLUMES_DIR",
     "TACHYK_COMBINED_LOG",
+    "TACHYK_SECURITY_CONTEXT_JSON",
 ];
 
 fn is_internal_control_env(k: &str) -> bool {
@@ -328,6 +345,11 @@ pub fn materialize_pod_volumes(volumes_root: &Path, volumes: &[PodVolumeSpec]) -
         let vol_dir = volumes_root.join(sanitize_path_component(&vol.name));
         fs::create_dir_all(&vol_dir)?;
         if vol.kind == "emptyDir" {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&vol_dir, fs::Permissions::from_mode(0o777));
+            }
             continue;
         }
         let mut expected = std::collections::BTreeSet::new();
@@ -974,7 +996,14 @@ pub fn build_oci_config_json(
                 .filter(|d| !d.is_empty())
         })
         .unwrap_or("/");
-    let root_readonly = !pod.runtime_spec.env.contains_key("TACHYK_ROOTFS");
+    let sec_ctx: ContainerSecurityContext = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_SECURITY_CONTEXT_JSON")
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    let root_readonly = !pod.runtime_spec.env.contains_key("TACHYK_ROOTFS")
+        || sec_ctx.read_only_root_filesystem.unwrap_or(false);
 
     let mut mounts = vec![
         r#"    {
@@ -1035,7 +1064,34 @@ pub fn build_oci_config_json(
                     .unwrap_or(work_mount_src)
                     .join("volumes")
             });
+        let vol_specs: Vec<PodVolumeSpec> = pod
+            .runtime_spec
+            .env
+            .get("TACHYK_VOLUMES_JSON")
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
         for vm in vol_mounts {
+            let is_memory_empty_dir = vm.sub_path.as_deref().is_none_or(str::is_empty)
+                && vol_specs.iter().any(|v| {
+                    v.name == vm.name
+                        && v.kind == "emptyDir"
+                        && v.medium
+                            .as_deref()
+                            .is_some_and(|m| m.eq_ignore_ascii_case("Memory"))
+                });
+            if is_memory_empty_dir {
+                let access = if vm.read_only { "ro" } else { "rw" };
+                mounts.push(format!(
+                    r#"    {{
+      "destination": {},
+      "type": "tmpfs",
+      "source": "tmpfs",
+      "options": ["nosuid", "nodev", "mode=1777", "{access}"]
+    }}"#,
+                    json_escape(&vm.mount_path),
+                ));
+                continue;
+            }
             let vol_root = volumes_dir.join(sanitize_path_component(&vm.name));
             let _ = fs::create_dir_all(&vol_root);
             let src = match vm.sub_path.as_deref().filter(|s| !s.is_empty()) {
@@ -1083,12 +1139,31 @@ pub fn build_oci_config_json(
         String::new()
     };
 
+    let oci_user_json = if euid == 0 {
+        let uid = sec_ctx
+            .run_as_user
+            .and_then(|u| u32::try_from(u).ok())
+            .unwrap_or(0);
+        let gid = sec_ctx
+            .run_as_group
+            .and_then(|g| u32::try_from(g).ok())
+            .or_else(|| sec_ctx.fs_group.and_then(|g| u32::try_from(g).ok()))
+            .unwrap_or(0);
+        if let Some(fsg) = sec_ctx.fs_group.and_then(|g| u32::try_from(g).ok()) {
+            format!(r#"{{ "uid": {uid}, "gid": {gid}, "additionalGids": [{fsg}] }}"#)
+        } else {
+            format!(r#"{{ "uid": {uid}, "gid": {gid} }}"#)
+        }
+    } else {
+        r#"{ "uid": 0, "gid": 0 }"#.to_string()
+    };
+
     format!(
         r#"{{
   "ociVersion": "1.0.2",
   "process": {{
     "terminal": false,
-    "user": {{ "uid": 0, "gid": 0 }},
+    "user": {},
     "args": [{}],
     "env": [{}],
     "cwd": {},
@@ -1109,6 +1184,7 @@ pub fn build_oci_config_json(
   }}
 }}
 "#,
+        oci_user_json,
         argv.join(", "),
         envs.join(", "),
         json_escape(cwd),
@@ -1489,11 +1565,13 @@ mod oci_tests {
             PodVolumeSpec {
                 name: "results".to_string(),
                 kind: "emptyDir".to_string(),
+                medium: None,
                 files: Vec::new(),
             },
             PodVolumeSpec {
                 name: "podinfo".to_string(),
                 kind: "files".to_string(),
+                medium: None,
                 files: vec![
                     PodVolumeFile {
                         path: "labels".to_string(),
@@ -1519,6 +1597,7 @@ mod oci_tests {
         let vols_updated = vec![PodVolumeSpec {
             name: "podinfo".to_string(),
             kind: "files".to_string(),
+            medium: None,
             files: vec![PodVolumeFile {
                 path: "labels".to_string(),
                 content_b64: BASE64_STD.encode(b"tier=\"backend\""),
@@ -1592,11 +1671,13 @@ mod oci_tests {
             PodVolumeSpec {
                 name: "opt-secret".to_string(),
                 kind: "files".to_string(),
+                medium: None,
                 files: vec![],
             },
             PodVolumeSpec {
                 name: "podinfo".to_string(),
                 kind: "files".to_string(),
+                medium: None,
                 files: vec![PodVolumeFile {
                     path: "labels".to_string(),
                     content_b64: BASE64_STD.encode(b"app=\"v1\""),
@@ -1616,6 +1697,7 @@ mod oci_tests {
             PodVolumeSpec {
                 name: "opt-secret".to_string(),
                 kind: "files".to_string(),
+                medium: None,
                 files: vec![
                     PodVolumeFile {
                         path: "data-1".to_string(),
@@ -1632,6 +1714,7 @@ mod oci_tests {
             PodVolumeSpec {
                 name: "podinfo".to_string(),
                 kind: "files".to_string(),
+                medium: None,
                 files: vec![PodVolumeFile {
                     path: "labels".to_string(),
                     content_b64: BASE64_STD.encode(b"app=\"v2\""),
@@ -1658,6 +1741,7 @@ mod oci_tests {
             PodVolumeSpec {
                 name: "opt-secret".to_string(),
                 kind: "files".to_string(),
+                medium: None,
                 files: vec![PodVolumeFile {
                     path: "data-1".to_string(),
                     content_b64: BASE64_STD.encode(b"secret-value-updated"),
@@ -1667,6 +1751,7 @@ mod oci_tests {
             PodVolumeSpec {
                 name: "podinfo".to_string(),
                 kind: "files".to_string(),
+                medium: None,
                 files: vec![PodVolumeFile {
                     path: "labels".to_string(),
                     content_b64: BASE64_STD.encode(b"app=\"v2\""),
@@ -1739,5 +1824,62 @@ mod oci_tests {
         assert!(h.len() <= 63);
         assert!(h.starts_with("upper-"));
         assert!(!h.ends_with('-'));
+    }
+
+    #[test]
+    fn oci_config_applies_security_context_and_memory_emptydir() {
+        let mut pod = sample_pod(BTreeMap::new());
+        pod.runtime_spec
+            .env
+            .insert("TACHYK_ROOTFS".to_string(), "/tmp/fake-rootfs".to_string());
+        pod.runtime_spec.env.insert(
+            "TACHYK_SECURITY_CONTEXT_JSON".to_string(),
+            r#"{"run_as_user":1000,"run_as_group":2000,"fs_group":3000,"read_only_root_filesystem":true}"#.to_string(),
+        );
+        pod.runtime_spec.env.insert(
+            "TACHYK_VOLUMES_JSON".to_string(),
+            serde_json::to_string(&vec![PodVolumeSpec {
+                name: "memvol".to_string(),
+                kind: "emptyDir".to_string(),
+                medium: Some("Memory".to_string()),
+                files: vec![],
+            }])
+            .unwrap(),
+        );
+        pod.runtime_spec.env.insert(
+            "TACHYK_MOUNTS_JSON".to_string(),
+            serde_json::to_string(&vec![ContainerVolumeMount {
+                name: "memvol".to_string(),
+                mount_path: "/cache".to_string(),
+                sub_path: None,
+                read_only: false,
+            }])
+            .unwrap(),
+        );
+
+        let cfg_str = build_oci_config_json(
+            "/tmp/fake-rootfs",
+            Path::new("/tmp/work"),
+            &[],
+            "/bin/sh",
+            &["-c".to_string(), "id".to_string()],
+            "node-1",
+            &pod,
+            0,
+            0,
+        );
+        let cfg: serde_json::Value = serde_json::from_str(&cfg_str).expect("valid OCI JSON");
+        assert_eq!(cfg["process"]["user"]["uid"], 1000);
+        assert_eq!(cfg["process"]["user"]["gid"], 2000);
+        assert_eq!(cfg["process"]["user"]["additionalGids"][0], 3000);
+        assert_eq!(cfg["root"]["readonly"], true);
+        assert!(!cfg_str.contains("TACHYK_SECURITY_CONTEXT_JSON"));
+        let mounts = cfg["mounts"].as_array().unwrap();
+        assert!(
+            mounts
+                .iter()
+                .any(|m| m["destination"] == "/cache" && m["type"] == "tmpfs"),
+            "expected tmpfs mount for Memory emptyDir: {cfg_str}"
+        );
     }
 }
