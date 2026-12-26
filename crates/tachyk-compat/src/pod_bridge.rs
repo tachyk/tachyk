@@ -2355,6 +2355,20 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
     };
 
     new_status.insert("phase".to_string(), Value::String(target_phase.to_string()));
+    if let Some(pod_gen) = k8s_pod
+        .get("metadata")
+        .and_then(|m| m.get("generation"))
+        .and_then(Value::as_i64)
+    {
+        new_status.insert("observedGeneration".to_string(), json!(pod_gen));
+    }
+    if let Some(pod_res) = k8s_pod
+        .get("spec")
+        .and_then(|s| s.get("resources"))
+        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+    {
+        new_status.insert("resources".to_string(), pod_res.clone());
+    }
     new_status
         .entry("qosClass".to_string())
         .or_insert_with(|| Value::String(compute_pod_qos_class(&k8s_pod).to_string()));
@@ -4030,6 +4044,46 @@ mod tests {
         assert_eq!(
             formatted["lastState"]["terminated"]["message"],
             "liveness probe failed"
+        );
+    }
+
+    #[test]
+    fn projects_pod_level_resources_and_observed_generation_to_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "pod-res", "namespace": "default", "generation": 4 },
+            "spec": {
+                "resources": {
+                    "limits": { "cpu": "100m", "memory": "100Mi" },
+                    "requests": { "cpu": "100m", "memory": "100Mi" }
+                },
+                "containers": [{ "name": "c", "image": "busybox" }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/default/pod-res".to_vec(),
+                serde_json::to_vec(&pod).unwrap(),
+            )
+            .unwrap();
+
+        let native = Pod {
+            name: "pod-res".to_string(),
+            namespace: "default".to_string(),
+            node_name: Some("node-1".to_string()),
+            pod_ip: Some("10.244.0.12".to_string()),
+            phase: PodPhase::Running,
+            ..Pod::default()
+        };
+        let projected = project_native_pod_status_to_k8s(&store, &native).unwrap();
+        assert_eq!(projected["status"]["observedGeneration"], 4);
+        assert_eq!(projected["status"]["resources"]["limits"]["cpu"], "100m");
+        assert_eq!(
+            projected["status"]["resources"]["requests"]["memory"],
+            "100Mi"
         );
     }
 }
