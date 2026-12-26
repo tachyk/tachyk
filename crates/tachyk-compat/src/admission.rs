@@ -65,8 +65,39 @@ pub struct AdmissionRequest {
 /// Result of running the admission chain (mutating + validating).
 #[derive(Debug, Clone, PartialEq)]
 pub enum AdmissionDecision {
-    Allow { mutated_object: Value },
-    Deny { message: String },
+    Allow {
+        mutated_object: Value,
+    },
+    Deny {
+        message: String,
+        status_code: u16,
+        reason: String,
+    },
+}
+
+impl AdmissionDecision {
+    fn deny_forbidden(message: String) -> Self {
+        Self::Deny {
+            message,
+            status_code: 403,
+            reason: "Forbidden".to_string(),
+        }
+    }
+
+    fn deny_policy(message: String, rule_reason: Option<&str>) -> Self {
+        let (status_code, reason) = match rule_reason {
+            Some("Unauthorized") => (401, "Unauthorized"),
+            Some("Forbidden") => (403, "Forbidden"),
+            Some("BadRequest") => (400, "BadRequest"),
+            Some("Invalid") | None | Some("") => (422, "Invalid"),
+            Some(other) => (422, other),
+        };
+        Self::Deny {
+            message,
+            status_code,
+            reason: reason.to_string(),
+        }
+    }
 }
 
 fn value_matches_label_selector(labels: &Map<String, Value>, selector: &Value) -> bool {
@@ -320,6 +351,8 @@ pub struct PolicyValidation {
     pub expression: String,
     pub message: Option<String>,
     pub message_expression: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -686,30 +719,24 @@ impl AdmissionRegistry {
                         && let Err(e) = apply_json_patch(&mut req.object, &ops)
                         && !webhook.fail_open()
                     {
-                        return AdmissionDecision::Deny {
-                            message: format!(
-                                "mutating webhook '{}' produced invalid JSONPatch: {e}",
-                                webhook.name
-                            ),
-                        };
+                        return AdmissionDecision::deny_forbidden(format!(
+                            "mutating webhook '{}' produced invalid JSONPatch: {e}",
+                            webhook.name
+                        ));
                     }
                 }
                 Ok(WebhookOutcome::Deny { message }) => {
-                    return AdmissionDecision::Deny {
-                        message: format!(
-                            "admission webhook '{}' denied the request: {message}",
-                            webhook.name
-                        ),
-                    };
+                    return AdmissionDecision::deny_forbidden(format!(
+                        "admission webhook '{}' denied the request: {message}",
+                        webhook.name
+                    ));
                 }
                 Err(e) => {
                     if !webhook.fail_open() {
-                        return AdmissionDecision::Deny {
-                            message: format!(
-                                "failed calling mutating webhook '{}': {e}",
-                                webhook.name
-                            ),
-                        };
+                        return AdmissionDecision::deny_forbidden(format!(
+                            "failed calling mutating webhook '{}': {e}",
+                            webhook.name
+                        ));
                     }
                 }
             }
@@ -744,12 +771,10 @@ impl AdmissionRegistry {
                 if let Err(e) = apply_policy_mutation(mutation, &mut req)
                     && !policy.fail_open()
                 {
-                    return AdmissionDecision::Deny {
-                        message: format!(
-                            "MutatingAdmissionPolicy '{}' mutation failed: {e}",
-                            policy.name
-                        ),
-                    };
+                    return AdmissionDecision::deny_forbidden(format!(
+                        "MutatingAdmissionPolicy '{}' mutation failed: {e}",
+                        policy.name
+                    ));
                 }
             }
         }
@@ -769,21 +794,17 @@ impl AdmissionRegistry {
             match call_webhook(webhook, &req, store).await {
                 Ok(WebhookOutcome::Allow { .. }) => {}
                 Ok(WebhookOutcome::Deny { message }) => {
-                    return AdmissionDecision::Deny {
-                        message: format!(
-                            "admission webhook '{}' denied the request: {message}",
-                            webhook.name
-                        ),
-                    };
+                    return AdmissionDecision::deny_forbidden(format!(
+                        "admission webhook '{}' denied the request: {message}",
+                        webhook.name
+                    ));
                 }
                 Err(e) => {
                     if !webhook.fail_open() {
-                        return AdmissionDecision::Deny {
-                            message: format!(
-                                "failed calling validating webhook '{}': {e}",
-                                webhook.name
-                            ),
-                        };
+                        return AdmissionDecision::deny_forbidden(format!(
+                            "failed calling validating webhook '{}': {e}",
+                            webhook.name
+                        ));
                     }
                 }
             }
@@ -804,7 +825,7 @@ impl AdmissionRegistry {
                         .filter(|b| b.policy_name == p.name)
                         .collect();
                     if bound.is_empty() {
-                        true
+                        false
                     } else {
                         bound.iter().any(|b| b.denies() && b.matches(&req, store))
                     }
@@ -826,12 +847,13 @@ impl AdmissionRegistry {
                             }
                             Err(e) => {
                                 if !policy.fail_open() {
-                                    return AdmissionDecision::Deny {
-                                        message: format!(
+                                    return AdmissionDecision::deny_policy(
+                                        format!(
                                             "ValidatingAdmissionPolicy '{}' CEL variable '{}' evaluation error: {e}",
                                             policy.name, v.name
                                         ),
-                                    };
+                                        None,
+                                    );
                                 }
                             }
                         }
@@ -854,31 +876,34 @@ impl AdmissionRegistry {
                                     format!("failed expression: {}", rule.expression)
                                 })
                             };
-                            return AdmissionDecision::Deny {
-                                message: format!(
+                            return AdmissionDecision::deny_policy(
+                                format!(
                                     "ValidatingAdmissionPolicy '{}' failed validation: {msg}",
                                     policy.name
                                 ),
-                            };
+                                rule.reason.as_deref(),
+                            );
                         }
                         Ok(other) => {
                             if !policy.fail_open() {
-                                return AdmissionDecision::Deny {
-                                    message: format!(
+                                return AdmissionDecision::deny_policy(
+                                    format!(
                                         "ValidatingAdmissionPolicy '{}' expression did not return bool (got {:?})",
                                         policy.name, other
                                     ),
-                                };
+                                    None,
+                                );
                             }
                         }
                         Err(e) => {
                             if !policy.fail_open() {
-                                return AdmissionDecision::Deny {
-                                    message: format!(
+                                return AdmissionDecision::deny_policy(
+                                    format!(
                                         "ValidatingAdmissionPolicy '{}' CEL evaluation error: {e}",
                                         policy.name
                                     ),
-                                };
+                                    None,
+                                );
                             }
                         }
                     }
@@ -3420,6 +3445,26 @@ mod tests {
         reg.upsert_from_object(VALIDATING_POLICY_PLURAL, &policy)
             .unwrap();
 
+        // An unbound ValidatingAdmissionPolicy must not deny requests.
+        let mut unbound_bad_req = sample_pod_request(AdmissionOperation::Create);
+        unbound_bad_req.object["spec"]["containers"][0]["image"] = json!("nginx:latest");
+        assert!(matches!(
+            reg.admit(unbound_bad_req).await,
+            AdmissionDecision::Allow { .. }
+        ));
+
+        let binding = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "metadata": { "name": "no-latest-tag-binding" },
+            "spec": {
+                "policyName": "no-latest-tag",
+                "validationActions": ["Deny"]
+            }
+        });
+        reg.upsert_from_object(VALIDATING_POLICY_BINDING_PLURAL, &binding)
+            .unwrap();
+
         let ok_req = sample_pod_request(AdmissionOperation::Create);
         assert!(matches!(
             reg.admit(ok_req).await,
@@ -3429,7 +3474,13 @@ mod tests {
         let mut bad_req = sample_pod_request(AdmissionOperation::Create);
         bad_req.object["spec"]["containers"][0]["image"] = json!("nginx:latest");
         match reg.admit(bad_req).await {
-            AdmissionDecision::Deny { message } => {
+            AdmissionDecision::Deny {
+                message,
+                status_code,
+                reason,
+            } => {
+                assert_eq!(status_code, 422);
+                assert_eq!(reason, "Invalid");
                 assert!(message.contains("must not use :latest tag"));
             }
             AdmissionDecision::Allow { .. } => panic!("expected deny"),
@@ -3656,7 +3707,7 @@ mod tests {
                     "true"
                 );
             }
-            AdmissionDecision::Deny { message } => {
+            AdmissionDecision::Deny { message, .. } => {
                 panic!("expected allow with mutation, got deny: {message}");
             }
         }

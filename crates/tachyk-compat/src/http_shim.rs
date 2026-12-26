@@ -3,9 +3,9 @@ use crate::admission::{
     AdmissionRegistry, AdmissionRequest,
 };
 use crate::api_machinery::{
-    accepts_table, build_aggregated_discovery_apis, build_aggregated_discovery_core,
-    build_table_response, decode_continue_token, encode_continue_token,
-    negotiate_aggregated_discovery, parse_dry_run, validate_strict_fields,
+    accepts_only_table, accepts_table, build_aggregated_discovery_apis,
+    build_aggregated_discovery_core, build_table_response, decode_continue_token,
+    encode_continue_token, negotiate_aggregated_discovery, parse_dry_run, validate_strict_fields,
 };
 use crate::auth_review::{
     TokenSigner, build_token_request_response, evaluate_self_subject_rules_review,
@@ -20,7 +20,10 @@ use crate::controllers::{
     reconcile_on_pod_deleted, reconcile_on_pod_event, reconcile_on_replicaset_deleted,
     reconcile_workload,
 };
-use crate::crd::{CRD_GROUP_VERSION, CRD_PLURAL, CrdRegistry, populate_crd_status};
+use crate::crd::{
+    CRD_GROUP_VERSION, CRD_PLURAL, CrdRegistry, apply_schema_defaults, populate_crd_status,
+    validate_cr_against_schema,
+};
 use crate::lifecycle::{
     FOREGROUND_DELETION_FINALIZER, PropagationPolicy, add_finalizer, cascade_delete_dependents,
     extract_owner_uids, extract_uid, has_deletion_timestamp, has_finalizers,
@@ -3119,13 +3122,18 @@ async fn dispatch_request(
             let entries = store.list_prefix(prefix.as_bytes());
             let rev = store.status().revision;
             let wants_table = accepts_table(accept_header.as_deref());
+            let crd_read_schema = state
+                .crds
+                .lookup_entry(&route.group, route.plural)
+                .and_then(|e| e.schema);
 
-            // Fast path: no pagination, no table rendering, no selectors.
+            // Fast path: no pagination, no table rendering, no selectors, no CRD defaulting.
             if limit.is_none()
                 && start_offset == 0
                 && !wants_table
                 && selector.is_empty()
                 && field_selector.is_empty()
+                && crd_read_schema.is_none()
             {
                 let approx_len = 128 + entries.iter().map(|e| e.value.len() + 1).sum::<usize>();
                 let mut buf = Vec::with_capacity(approx_len);
@@ -3154,12 +3162,18 @@ async fn dispatch_request(
             let mut matched: Vec<Value> = Vec::with_capacity(entries.len());
             for e in &entries {
                 let raw = trim_ascii_bytes(&e.value);
-                if let Ok(obj) = serde_json::from_slice::<Value>(raw)
+                if let Ok(mut obj) = serde_json::from_slice::<Value>(raw)
                     && obj.is_object()
-                    && (selector.is_empty() || matches_label_selector(&obj, selector))
-                    && (field_selector.is_empty() || matches_field_selector(&obj, field_selector))
                 {
-                    matched.push(obj);
+                    if let Some(ref schema) = crd_read_schema {
+                        apply_schema_defaults(&mut obj, schema);
+                    }
+                    if (selector.is_empty() || matches_label_selector(&obj, selector))
+                        && (field_selector.is_empty()
+                            || matches_field_selector(&obj, field_selector))
+                    {
+                        matched.push(obj);
+                    }
                 }
             }
 
@@ -3223,11 +3237,25 @@ async fn dispatch_request(
             match store.get(key.as_bytes()) {
                 Some(e) => {
                     let raw = trim_ascii_bytes(&e.value);
+                    let crd_read_schema = state
+                        .crds
+                        .lookup_entry(&route.group, route.plural)
+                        .and_then(|entry| entry.schema);
                     if accepts_table(accept_header.as_deref()) {
-                        let obj: Value = serde_json::from_slice(raw).unwrap_or_else(|_| json!({}));
+                        let mut obj: Value =
+                            serde_json::from_slice(raw).unwrap_or_else(|_| json!({}));
+                        if let Some(ref schema) = crd_read_schema {
+                            apply_schema_defaults(&mut obj, schema);
+                        }
                         let table =
                             build_table_response(&[obj], store.status().revision, None, None);
                         return json_value_response(StatusCode::OK, &table, version, keep_alive);
+                    }
+                    if let Some(ref schema) = crd_read_schema
+                        && let Ok(mut obj) = serde_json::from_slice::<Value>(raw)
+                    {
+                        apply_schema_defaults(&mut obj, schema);
+                        return json_value_response(StatusCode::OK, &obj, version, keep_alive);
                     }
                     if is_json_object(raw) {
                         json_bytes_response(
@@ -3256,6 +3284,24 @@ async fn dispatch_request(
             }
         }
         ("POST", None) => {
+            let is_review_endpoint = (route.group == "authentication.k8s.io/v1"
+                && route.plural == "tokenreviews")
+                || (route.group == "authorization.k8s.io/v1"
+                    && matches!(
+                        route.plural,
+                        "subjectaccessreviews"
+                            | "selfsubjectaccessreviews"
+                            | "localsubjectaccessreviews"
+                            | "selfsubjectrulesreviews"
+                    ));
+            if is_review_endpoint && accepts_only_table(accept_header.as_deref()) {
+                let err = k8s_status_error(
+                    406,
+                    "NotAcceptable",
+                    "only the following media types are accepted: application/json, application/vnd.kubernetes.protobuf",
+                );
+                return json_value_response(StatusCode::NOT_ACCEPTABLE, &err, version, keep_alive);
+            }
             if route.group == "authentication.k8s.io/v1" && route.plural == "tokenreviews" {
                 let review_body: Value = match decode_request_body(
                     content_type.as_deref(),
@@ -3391,6 +3437,8 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
                 }
             };
+            let crd_entry = state.crds.lookup_entry(&route.group, route.plural);
+            let crd_schema_arg = crd_entry.as_ref().map(|e| e.schema.as_ref());
             if let Err(msg) = validate_strict_fields(
                 &query,
                 &obj,
@@ -3403,9 +3451,22 @@ async fn dispatch_request(
                 } else {
                     Some(&body_bytes)
                 },
+                crd_schema_arg,
             ) {
                 let err = k8s_status_error(400, "BadRequest", &msg);
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            }
+            if let Some(Some(schema)) = crd_schema_arg {
+                apply_schema_defaults(&mut obj, schema);
+                if let Err(msg) = validate_cr_against_schema(&obj, schema, "") {
+                    let err = k8s_status_error(422, "Invalid", &msg);
+                    return json_value_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        &err,
+                        version,
+                        keep_alive,
+                    );
+                }
             }
             let ns = if meta.namespaced {
                 if let Some(url_ns) = route.namespace
@@ -3486,9 +3547,14 @@ async fn dispatch_request(
                 .await
             {
                 AdmissionDecision::Allow { mutated_object } => mutated_object,
-                AdmissionDecision::Deny { message } => {
-                    let err = k8s_status_error(403, "Forbidden", &message);
-                    return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+                AdmissionDecision::Deny {
+                    message,
+                    status_code,
+                    reason,
+                } => {
+                    let err = k8s_status_error(status_code, &reason, &message);
+                    let code = StatusCode::from_u16(status_code).unwrap_or(StatusCode::FORBIDDEN);
+                    return json_value_response(code, &err, version, keep_alive);
                 }
             };
             if route.group == "v1" && route.plural == "pods" {
@@ -3587,13 +3653,27 @@ async fn dispatch_request(
             }
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
             let is_crd = route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL;
+            let mut post_rev = 0u64;
             if let Ok(rec) = store.put(key.clone().into_bytes(), encoded.clone()) {
+                post_rev = rec.revision;
                 set_resource_version(&mut obj, rec.revision);
             }
-            if is_crd {
-                // Emit a subsequent MODIFIED watch event carrying Established=True so clients
-                // watching from the POST response resourceVersion observe CRD establishment.
-                let _ = store.put(key.into_bytes(), encoded);
+            if is_crd && post_rev > 0 {
+                // Emit a follow-up MODIFIED watch event carrying Established=True shortly after
+                // POST returns so clients opening a watch either from the POST resourceVersion or
+                // without a resourceVersion (e.g., CreateNewV1CustomResourceDefinitionWatchUnsafe)
+                // reliably observe CRD establishment.
+                let delayed_store = Arc::clone(&state.store);
+                let delayed_key = key.into_bytes();
+                let delayed_encoded = encoded;
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    if let Some(cur) = delayed_store.get(&delayed_key)
+                        && cur.mod_revision == post_rev
+                    {
+                        let _ = delayed_store.put(delayed_key, delayed_encoded);
+                    }
+                });
             }
             if route.group == "v1" && route.plural == "namespaces" {
                 ensure_default_service_account(store, &name);
@@ -3622,6 +3702,8 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
                 }
             };
+            let crd_entry = state.crds.lookup_entry(&route.group, route.plural);
+            let crd_schema_arg = crd_entry.as_ref().map(|e| e.schema.as_ref());
             if let Err(msg) = validate_strict_fields(
                 &query,
                 &obj,
@@ -3634,9 +3716,22 @@ async fn dispatch_request(
                 } else {
                     Some(&body_bytes)
                 },
+                crd_schema_arg,
             ) {
                 let err = k8s_status_error(400, "BadRequest", &msg);
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            }
+            if let Some(Some(schema)) = crd_schema_arg {
+                apply_schema_defaults(&mut obj, schema);
+                if let Err(msg) = validate_cr_against_schema(&obj, schema, "") {
+                    let err = k8s_status_error(422, "Invalid", &msg);
+                    return json_value_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        &err,
+                        version,
+                        keep_alive,
+                    );
+                }
             }
             if let Some(body_name) = obj
                 .get("metadata")
@@ -3769,9 +3864,14 @@ async fn dispatch_request(
                 .await
             {
                 AdmissionDecision::Allow { mutated_object } => mutated_object,
-                AdmissionDecision::Deny { message } => {
-                    let err = k8s_status_error(403, "Forbidden", &message);
-                    return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+                AdmissionDecision::Deny {
+                    message,
+                    status_code,
+                    reason,
+                } => {
+                    let err = k8s_status_error(status_code, &reason, &message);
+                    let code = StatusCode::from_u16(status_code).unwrap_or(StatusCode::FORBIDDEN);
+                    return json_value_response(code, &err, version, keep_alive);
                 }
             };
             let should_bump_gen = old_spec_for_gen.as_ref() != obj.get("spec")
@@ -3987,11 +4087,18 @@ async fn dispatch_request(
                 .await
             {
                 AdmissionDecision::Allow { mutated_object } => mutated_object,
-                AdmissionDecision::Deny { message } => {
-                    let err = k8s_status_error(403, "Forbidden", &message);
-                    return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+                AdmissionDecision::Deny {
+                    message,
+                    status_code,
+                    reason,
+                } => {
+                    let err = k8s_status_error(status_code, &reason, &message);
+                    let code = StatusCode::from_u16(status_code).unwrap_or(StatusCode::FORBIDDEN);
+                    return json_value_response(code, &err, version, keep_alive);
                 }
             };
+            let crd_entry = state.crds.lookup_entry(&route.group, route.plural);
+            let crd_schema_arg = crd_entry.as_ref().map(|e| e.schema.as_ref());
             if let Err(msg) = validate_strict_fields(
                 &query,
                 &obj,
@@ -4004,9 +4111,22 @@ async fn dispatch_request(
                 } else {
                     Some(&body_bytes)
                 },
+                crd_schema_arg,
             ) {
                 let err = k8s_status_error(400, "BadRequest", &msg);
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            }
+            if let Some(Some(schema)) = crd_schema_arg {
+                apply_schema_defaults(&mut obj, schema);
+                if let Err(msg) = validate_cr_against_schema(&obj, schema, "") {
+                    let err = k8s_status_error(422, "Invalid", &msg);
+                    return json_value_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        &err,
+                        version,
+                        keep_alive,
+                    );
+                }
             }
             let should_bump_gen = !created
                 && (old_spec_for_gen.as_ref() != obj.get("spec")
@@ -5977,6 +6097,24 @@ mod tests {
         .await;
         assert_eq!(st, 201);
 
+        let binding = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "metadata": { "name": "require-app-label-binding" },
+            "spec": {
+                "policyName": "require-app-label",
+                "validationActions": ["Deny"]
+            }
+        });
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicybindings",
+            Some(&binding.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201);
+
         // 2. Register MutatingWebhookConfiguration
         let mwh = json!({
             "apiVersion": "admissionregistration.k8s.io/v1",
@@ -6045,7 +6183,7 @@ mod tests {
             Some(&bad_pod.to_string()),
         )
         .await;
-        assert_eq!(st, 403, "{body}");
+        assert_eq!(st, 422, "{body}");
         assert!(
             body.contains("pods must carry metadata.labels.app"),
             "{body}"
@@ -8838,6 +8976,165 @@ mod tests {
         assert_eq!(st3, 200, "{body3}");
         let patched_spec: Value = serde_json::from_str(&body3).unwrap();
         assert_eq!(patched_spec["metadata"]["generation"], 2);
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn api_machinery_table_406_crd_defaults_enum_and_delayed_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener_with_config(
+                listener,
+                store,
+                HttpShimConfig::default(),
+                async move {
+                    let _ = rx.await;
+                },
+            )
+            .await;
+        });
+
+        // 1. Table Accept without JSON fallback on SelfSubjectAccessReview returns 406 NotAcceptable.
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let ssar_body = r#"{"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectAccessReview","spec":{"nonResourceAttributes":{"path":"/","verb":"get"}}}"#;
+        let raw_req = format!(
+            "POST /apis/authorization.k8s.io/v1/selfsubjectaccessreviews HTTP/1.1
+Host: localhost
+Content-Type: application/json
+Accept: application/json;as=Table;v=v1;g=meta.k8s.io
+Content-Length: {}
+Connection: close
+
+{}",
+            ssar_body.len(),
+            ssar_body
+        );
+        s.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut resp_buf = Vec::new();
+        s.read_to_end(&mut resp_buf).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 406"),
+            "expected 406 Not Acceptable for Table on SSAR: {resp_str}"
+        );
+
+        // 2. CRD POST emits delayed MODIFIED watch event even when client watches WITHOUT resourceVersion.
+        let crd_body = json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": { "name": "widgets.demo.example.com" },
+            "spec": {
+                "group": "demo.example.com",
+                "names": { "plural": "widgets", "singular": "widget", "kind": "Widget" },
+                "scope": "Namespaced",
+                "versions": [{
+                    "name": "v1",
+                    "served": true,
+                    "storage": true,
+                    "schema": {
+                        "openAPIV3Schema": {
+                            "type": "object",
+                            "properties": {
+                                "spec": {
+                                    "type": "object",
+                                    "properties": {
+                                        "tier": { "type": "string", "enum": ["free", "pro"] },
+                                        "replicas": { "type": "integer", "default": 3 }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }]
+            }
+        });
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            Some(&crd_body.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        let mut ws = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let wreq = "GET /apis/apiextensions.k8s.io/v1/customresourcedefinitions?watch=true&fieldSelector=metadata.name%3Dwidgets.demo.example.com&timeoutSeconds=1 HTTP/1.1
+Host: localhost
+Connection: close
+
+";
+        ws.write_all(wreq.as_bytes()).await.unwrap();
+        let mut wbuf = Vec::new();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ws.read_to_end(&mut wbuf))
+            .await;
+        let wout = String::from_utf8_lossy(&wbuf);
+        assert!(
+            wout.contains(r#""type":"MODIFIED""#) && wout.contains("Established"),
+            "expected delayed MODIFIED Established event on no-RV CRD watch: {wout}"
+        );
+
+        // 3. Invalid enum value on CR is rejected with 422 Invalid.
+        let bad_cr = json!({
+            "apiVersion": "demo.example.com/v1",
+            "kind": "Widget",
+            "metadata": { "name": "bad-enum" },
+            "spec": { "tier": "enterprise" }
+        });
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/apis/demo.example.com/v1/namespaces/default/widgets",
+            Some(&bad_cr.to_string()),
+        )
+        .await;
+        assert_eq!(st, 422);
+
+        // 4. Valid CR receives schema defaults on write and on read from storage.
+        let good_cr = json!({
+            "apiVersion": "demo.example.com/v1",
+            "kind": "Widget",
+            "metadata": { "name": "ok-widget" },
+            "spec": { "tier": "pro" }
+        });
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/apis/demo.example.com/v1/namespaces/default/widgets",
+            Some(&good_cr.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201, "create CR failed: {body}");
+        let created: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created["spec"]["replicas"], json!(3));
+
+        // Update CRD schema to add a new default and verify read-from-storage applies it.
+        let mut crd_v2 = crd_body.clone();
+        crd_v2["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+            ["region"] = json!({ "type": "string", "default": "eu-central" });
+        let (st, _) = http_req(
+            addr,
+            "PUT",
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/widgets.demo.example.com",
+            Some(&crd_v2.to_string()),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let (st, got_body) = http_req(
+            addr,
+            "GET",
+            "/apis/demo.example.com/v1/namespaces/default/widgets/ok-widget",
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let got: Value = serde_json::from_str(&got_body).unwrap();
+        assert_eq!(got["spec"]["region"], json!("eu-central"));
 
         let _ = tx.send(());
         let _ = srv.await;

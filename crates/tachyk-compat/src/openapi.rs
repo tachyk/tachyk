@@ -27,6 +27,8 @@ struct OpenApiResource {
     description: Option<String>,
     required: Vec<String>,
     extra_properties: Map<String, Value>,
+    is_schemaless_crd: bool,
+    preserve_unknown_fields: bool,
 }
 
 fn reverse_group(group: &str) -> String {
@@ -160,6 +162,8 @@ fn from_builtin(res: &BuiltinResource) -> OpenApiResource {
         description: None,
         required: Vec::new(),
         extra_properties: builtin_extra_properties(res),
+        is_schemaless_crd: false,
+        preserve_unknown_fields: false,
     }
 }
 
@@ -184,6 +188,12 @@ fn from_crd(entry: &CrdEntry) -> OpenApiResource {
                 .collect()
         })
         .unwrap_or_default();
+    let preserve_unknown_fields = entry
+        .schema
+        .as_ref()
+        .and_then(|s| s.get("x-kubernetes-preserve-unknown-fields"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if let Some(schema) = &entry.schema
         && let Some(props) = schema.get("properties").and_then(Value::as_object)
     {
@@ -194,12 +204,8 @@ fn from_crd(entry: &CrdEntry) -> OpenApiResource {
             extra_properties.insert(k.clone(), v.clone());
         }
     }
-    if extra_properties.is_empty() && entry.schema.is_none() {
-        extra_properties.insert("spec".to_string(), json!({ "type": "object" }));
-        if entry.has_status {
-            extra_properties.insert("status".to_string(), json!({ "type": "object" }));
-        }
-    }
+    let is_schemaless_crd = entry.schema.is_none()
+        || (preserve_unknown_fields && extra_properties.is_empty() && description.is_none());
     OpenApiResource {
         group: entry.group.clone(),
         version: entry.version.clone(),
@@ -214,33 +220,47 @@ fn from_crd(entry: &CrdEntry) -> OpenApiResource {
         description,
         required,
         extra_properties,
+        is_schemaless_crd,
+        preserve_unknown_fields,
     }
 }
 
 fn add_resource_definitions(defs: &mut Map<String, Value>, res: &OpenApiResource) {
-    let mut props = Map::new();
-    props.insert("apiVersion".to_string(), json!({ "type": "string" }));
-    props.insert("kind".to_string(), json!({ "type": "string" }));
-    props.insert(
-        "metadata".to_string(),
-        json!({ "$ref": "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta" }),
-    );
-    for (k, v) in &res.extra_properties {
-        props.insert(k.clone(), v.clone());
-    }
-    let desc = res.description.clone().unwrap_or_else(|| {
-        format!(
-            "{} represents a Kubernetes {} resource.",
-            res.kind, res.kind
-        )
-    });
     let mut def_obj = Map::new();
-    def_obj.insert("description".to_string(), Value::String(desc));
     def_obj.insert("type".to_string(), Value::String("object".to_string()));
-    if !res.required.is_empty() {
-        def_obj.insert("required".to_string(), json!(res.required));
+    if res.is_schemaless_crd {
+        if let Some(ref desc) = res.description {
+            def_obj.insert("description".to_string(), Value::String(desc.clone()));
+        }
+    } else {
+        let mut props = Map::new();
+        props.insert("apiVersion".to_string(), json!({ "type": "string" }));
+        props.insert("kind".to_string(), json!({ "type": "string" }));
+        props.insert(
+            "metadata".to_string(),
+            json!({ "$ref": "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta" }),
+        );
+        for (k, v) in &res.extra_properties {
+            props.insert(k.clone(), v.clone());
+        }
+        let desc = res.description.clone().unwrap_or_else(|| {
+            format!(
+                "{} represents a Kubernetes {} resource.",
+                res.kind, res.kind
+            )
+        });
+        def_obj.insert("description".to_string(), Value::String(desc));
+        if !res.required.is_empty() {
+            def_obj.insert("required".to_string(), json!(res.required));
+        }
+        def_obj.insert("properties".to_string(), Value::Object(props));
     }
-    def_obj.insert("properties".to_string(), Value::Object(props));
+    if res.preserve_unknown_fields {
+        def_obj.insert(
+            "x-kubernetes-preserve-unknown-fields".to_string(),
+            Value::Bool(true),
+        );
+    }
     def_obj.insert(
         "x-kubernetes-group-version-kind".to_string(),
         json!([{
@@ -778,18 +798,32 @@ pub(crate) fn build_openapi_v3_gv(crds: &CrdRegistry, gv_path: &str) -> Option<V
             obj_props.insert(k.clone(), v.clone());
         }
 
-        schemas.insert(
-            res.def_name.clone(),
-            json!({
-                "type": "object",
-                "properties": Value::Object(obj_props),
-                "x-kubernetes-group-version-kind": [{
-                    "group": res.group,
-                    "version": res.version,
-                    "kind": res.kind,
-                }]
-            }),
+        let mut v3_def = Map::new();
+        v3_def.insert("type".to_string(), Value::String("object".to_string()));
+        if let Some(ref desc) = res.description {
+            v3_def.insert("description".to_string(), Value::String(desc.clone()));
+        }
+        if !res.required.is_empty() {
+            v3_def.insert("required".to_string(), json!(res.required));
+        }
+        if !res.is_schemaless_crd {
+            v3_def.insert("properties".to_string(), Value::Object(obj_props));
+        }
+        if res.preserve_unknown_fields {
+            v3_def.insert(
+                "x-kubernetes-preserve-unknown-fields".to_string(),
+                Value::Bool(true),
+            );
+        }
+        v3_def.insert(
+            "x-kubernetes-group-version-kind".to_string(),
+            json!([{
+                "group": res.group,
+                "version": res.version,
+                "kind": res.kind,
+            }]),
         );
+        schemas.insert(res.def_name.clone(), Value::Object(v3_def));
         schemas.insert(
             res.list_def_name.clone(),
             json!({
