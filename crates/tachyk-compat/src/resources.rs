@@ -496,6 +496,19 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         has_scale: false,
         short_names: &[],
     },
+    BuiltinResource {
+        group: "authorization.k8s.io",
+        version: "v1",
+        api_version: "authorization.k8s.io/v1",
+        plural: "selfsubjectrulesreviews",
+        singular: "selfsubjectrulesreview",
+        kind: "SelfSubjectRulesReview",
+        list_kind: "SelfSubjectRulesReviewList",
+        namespaced: false,
+        has_status: false,
+        has_scale: false,
+        short_names: &[],
+    },
     // certificates.k8s.io/v1
     BuiltinResource {
         group: "certificates.k8s.io",

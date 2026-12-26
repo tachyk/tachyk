@@ -742,7 +742,11 @@ pub(crate) fn resolve_pod_volumes(
     }
 
     let automount = should_automount_sa_token(store, ns, pod, sa_name);
-    if automount && !existing_names.contains(AUTO_SA_VOLUME_NAME) {
+    if automount
+        && !existing_names
+            .iter()
+            .any(|n| n.starts_with(AUTO_SA_VOLUME_NAME))
+    {
         let jwt = token_signer.sign_sa_token(ns, sa_name, &sa_uid, Some(name), pod_uid, None, None);
         let ca_pem = ca_crt_for_namespace(store, ns);
         volumes.push(MaterializedVolume {
