@@ -301,6 +301,39 @@ pub struct PodProbeConfig {
     pub readiness: Option<ProbeSpec>,
 }
 
+impl PodProbeConfig {
+    /// Rewrites any `Exec` probe action to run inside the OCI container via `<oci_bin> exec <cid> -- <cmd...>`.
+    pub fn rewrite_exec_for_oci(&mut self, oci_bin: &std::path::Path, cid: &str) {
+        let bin = oci_bin.to_string_lossy().into_owned();
+        let rewrite = |spec: &mut ProbeSpec| {
+            if let ProbeAction::Exec {
+                command,
+                working_dir,
+                ..
+            } = &mut spec.action
+                && !command.is_empty()
+            {
+                let mut wrapped = Vec::with_capacity(command.len() + 3);
+                wrapped.push(bin.clone());
+                wrapped.push("exec".to_string());
+                wrapped.push(cid.to_string());
+                wrapped.append(command);
+                *command = wrapped;
+                *working_dir = None;
+            }
+        };
+        if let Some(s) = self.startup.as_mut() {
+            rewrite(s);
+        }
+        if let Some(s) = self.liveness.as_mut() {
+            rewrite(s);
+        }
+        if let Some(s) = self.readiness.as_mut() {
+            rewrite(s);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeCheckOutcome {
     pub success: bool,
@@ -453,6 +486,8 @@ async fn http_get_tls(
     let url = format!("https://{host}:{port}{req_path}");
     let client = reqwest::Client::builder()
         .timeout(timeout)
+        .danger_accept_invalid_certs(true)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("https client init failed: {e}"))?;
     let mut req = client.get(&url);
@@ -1007,5 +1042,53 @@ mod tests {
             .unwrap();
         assert!(!state.is_alive());
         assert!(!state.is_ready());
+    }
+
+    #[test]
+    fn rewrite_exec_for_oci_wraps_exec_probes_with_oci_exec() {
+        let mut cfg = PodProbeConfig {
+            startup: None,
+            liveness: Some(ProbeSpec::new(ProbeAction::Exec {
+                command: vec!["cat".to_string(), "/tmp/healthy".to_string()],
+                env: BTreeMap::new(),
+                working_dir: Some(PathBuf::from("/app")),
+            })),
+            readiness: Some(ProbeSpec::new(ProbeAction::HttpGet {
+                host: "127.0.0.1".to_string(),
+                port: 8443,
+                path: "/readyz".to_string(),
+                scheme: HttpScheme::Https,
+                headers: BTreeMap::new(),
+            })),
+        };
+        cfg.rewrite_exec_for_oci(std::path::Path::new("/usr/bin/crun"), "ctr-123");
+        match &cfg.liveness.as_ref().unwrap().action {
+            ProbeAction::Exec {
+                command,
+                working_dir,
+                ..
+            } => {
+                assert_eq!(
+                    command,
+                    &vec![
+                        "/usr/bin/crun".to_string(),
+                        "exec".to_string(),
+                        "ctr-123".to_string(),
+                        "cat".to_string(),
+                        "/tmp/healthy".to_string()
+                    ]
+                );
+                assert!(working_dir.is_none());
+            }
+            other => panic!("expected Exec action, got {other:?}"),
+        }
+        assert!(matches!(
+            cfg.readiness.as_ref().unwrap().action,
+            ProbeAction::HttpGet {
+                scheme: HttpScheme::Https,
+                port: 8443,
+                ..
+            }
+        ));
     }
 }

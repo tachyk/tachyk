@@ -1347,12 +1347,15 @@ impl NodeAgent {
             let stderr_log = spawned.stderr_log;
 
             // Start configured pod probes and register live readiness state.
-            let probe_cfg: PodProbeConfig = pod
+            let mut probe_cfg: PodProbeConfig = pod
                 .runtime_spec
                 .env
                 .get("TACHYK_PROBES_JSON")
                 .and_then(|raw| serde_json::from_str(raw).ok())
                 .unwrap_or_default();
+            if let Some((bin, cid)) = &oci_cleanup {
+                probe_cfg.rewrite_exec_for_oci(bin, cid);
+            }
             let has_probes = probe_cfg.startup.is_some()
                 || probe_cfg.liveness.is_some()
                 || probe_cfg.readiness.is_some();
@@ -1595,6 +1598,32 @@ impl NodeAgent {
                 } else {
                     PodPhase::Failed
                 };
+                if has_probes {
+                    let status_vec = vec![ContainerRuntimeStatus {
+                        name: container_name.clone(),
+                        image: container_image.clone(),
+                        state: "terminated".to_string(),
+                        ready: false,
+                        started: false,
+                        restart_count: pod.runtime_status.restarts,
+                        exit_code: Some(exit_code),
+                        reason: pod.runtime_status.reason.clone(),
+                        message: pod.runtime_status.message.clone(),
+                        started_at_ms: pod.runtime_status.started_at_ms,
+                        finished_at_ms: pod.runtime_status.finished_at_ms,
+                        log_path: Some(stderr_log.to_string_lossy().into_owned()),
+                        oci_binary: None,
+                        oci_container_id: None,
+                        oci_root: None,
+                    }];
+                    if let Ok(raw) = serde_json::to_vec(&status_vec) {
+                        self.report_raw_kv(
+                            &format!("pod_containers/{}/{}", pod.namespace, pod.name),
+                            &raw,
+                        )
+                        .await;
+                    }
+                }
                 self.report_pod_status(&key, &pod).await;
                 return;
             }
