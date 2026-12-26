@@ -559,3 +559,103 @@ async fn agent_e2e_multi_container_shared_emptydir_and_per_container_status() {
     let _ = stop_cp.send(());
     cp_handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn deleting_running_pod_stops_containers_and_cleans_artifacts() {
+    let (dir, ep, stop_cp, cp_handle) = start_control_plane(256).await;
+
+    let work_dir = dir.path().join("agent-work-cleanup");
+    let cfg = AgentConfig {
+        endpoint: ep.clone(),
+        node_name: "node-cleanup".to_string(),
+        cpu_millis: Some(2000),
+        mem_mib: Some(2048),
+        runtime_mode: RuntimeMode::Sandbox,
+        work_dir: work_dir.clone(),
+        heartbeat_interval: Duration::from_millis(100),
+        grace_period: Duration::from_millis(200),
+        ..AgentConfig::default()
+    };
+    let agent = NodeAgent::new(cfg).unwrap();
+    let (stop_ag, ag_rx) = oneshot::channel::<()>();
+    let ag_handle = tokio::spawn(async move {
+        agent
+            .run(async move {
+                let _ = ag_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let containers_json = serde_json::json!([
+        {
+            "name": "sleeper",
+            "image": "",
+            "command": ["/bin/sh", "-c", "sleep 30"],
+            "args": [],
+            "env": {},
+            "volume_mounts": []
+        }
+    ])
+    .to_string();
+    let mut env = BTreeMap::new();
+    env.insert("TACHYK_CONTAINERS_JSON".to_string(), containers_json);
+
+    let pod = Pod {
+        namespace: "cleanup-ns".to_string(),
+        name: "long-pod".to_string(),
+        cpu_millis: 100,
+        mem_mib: 64,
+        phase: PodPhase::Scheduled,
+        node_name: Some("node-cleanup".to_string()),
+        runtime_spec: PodRuntimeSpec {
+            command: vec!["/bin/sh".to_string(), "-c".to_string(), "sleep 30".to_string()],
+            env,
+            restart_policy: RestartPolicy::Never,
+            ..PodRuntimeSpec::default()
+        },
+        ..Pod::default()
+    };
+    let key = pod_key("cleanup-ns", "long-pod");
+    let mut cli = Client::connect(&ep).await.unwrap();
+    cli.put(key.as_bytes(), &pod.encode(), false).await.unwrap();
+
+    let _ = wait_for_pod_phase(&ep, &key, PodPhase::Running, Duration::from_secs(5)).await;
+    assert!(
+        cli.get(b"pod_containers/cleanup-ns/long-pod")
+            .await
+            .unwrap()
+            .is_some(),
+        "pod_containers record must exist while running"
+    );
+    let pod_dir = tachyk_agent::runtime::pod_workdir_path(&work_dir, "cleanup-ns", "long-pod");
+    assert!(pod_dir.exists(), "pod workdir must exist while running");
+
+    // Delete the Pod and verify container stops, pod_containers is removed, and workdir is cleaned.
+    cli.delete(key.as_bytes(), false).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let cs_gone = cli
+            .get(b"pod_containers/cleanup-ns/long-pod")
+            .await
+            .unwrap()
+            .is_none();
+        if cs_gone && !pod_dir.exists() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pod cleanup did not complete in time (cs_gone={cs_gone}, pod_dir_exists={})",
+            pod_dir.exists()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let _ = stop_ag.send(());
+    ag_handle.await.unwrap();
+    let _ = stop_cp.send(());
+    cp_handle.await.unwrap();
+}

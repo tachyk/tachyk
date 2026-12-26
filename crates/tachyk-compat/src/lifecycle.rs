@@ -153,12 +153,19 @@ fn object_owned_by(obj: &Value, parent_uid: &str) -> bool {
         })
 }
 
-fn cleanup_side_registries(key: &str, crds: &CrdRegistry, admission: &AdmissionRegistry) {
+fn cleanup_side_registries(
+    store: &Store,
+    key: &str,
+    crds: &CrdRegistry,
+    admission: &AdmissionRegistry,
+) {
     let Some(rest) = key.strip_prefix("k8s/") else {
         return;
     };
     let parts: Vec<&str> = rest.split('/').collect();
-    if parts.len() == 4
+    if parts.len() == 4 && parts[0] == "v1" && parts[1] == "pods" {
+        crate::pod_bridge::delete_bridged_native_pod(store, parts[2], parts[3]);
+    } else if parts.len() == 4
         && parts[0] == "admissionregistration.k8s.io"
         && (parts[1] == "v1" || parts[1] == "v1beta1")
     {
@@ -215,7 +222,7 @@ pub(crate) fn cascade_delete_dependents(
                     queue.push_back(dep_uid);
                 }
                 let _ = store.delete(&entry.key);
-                cleanup_side_registries(&key_str, crds, admission);
+                cleanup_side_registries(store, &key_str, crds, admission);
             }
         }
     }
@@ -257,7 +264,7 @@ pub(crate) fn purge_namespace_resources(
             remaining += 1;
         } else {
             let _ = store.delete(&entry.key);
-            cleanup_side_registries(&key_str, crds, admission);
+            cleanup_side_registries(store, &key_str, crds, admission);
         }
     }
 
@@ -347,7 +354,7 @@ pub(crate) fn try_finalize_foreground_owners(
                 let key_str = String::from_utf8_lossy(&entry.key).into_owned();
                 if !has_finalizers(&obj) {
                     let _ = store.delete(&entry.key);
-                    cleanup_side_registries(&key_str, crds, admission);
+                    cleanup_side_registries(store, &key_str, crds, admission);
                     let grand_owners = extract_owner_uids(&obj);
                     try_finalize_foreground_owners(store, crds, admission, &grand_owners);
                 } else {
@@ -451,5 +458,46 @@ mod tests {
         assert!(is_protected_namespace("kube-public"));
         assert!(is_protected_namespace("kube-node-lease"));
         assert!(!is_protected_namespace("team-a"));
+    }
+
+    #[test]
+    fn purge_namespace_resources_removes_bridged_native_pods_and_containers() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let crds = CrdRegistry::new();
+        let admission = AdmissionRegistry::new();
+
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "conformance-pod", "namespace": "conformance" }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/conformance/conformance-pod".to_vec(),
+                serde_json::to_vec(&pod).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(b"pods/conformance/conformance-pod".to_vec(), b"native".to_vec())
+            .unwrap();
+        store
+            .put(
+                b"pod_containers/conformance/conformance-pod".to_vec(),
+                b"[]".to_vec(),
+            )
+            .unwrap();
+
+        let remaining = purge_namespace_resources(
+            &store,
+            &crds,
+            &admission,
+            "conformance",
+            "2026-12-23T00:00:01Z",
+        );
+        assert_eq!(remaining, 0);
+        assert!(store.get(b"k8s/v1/pods/conformance/conformance-pod").is_none());
+        assert!(store.get(b"pods/conformance/conformance-pod").is_none());
+        assert!(store.get(b"pod_containers/conformance/conformance-pod").is_none());
     }
 }

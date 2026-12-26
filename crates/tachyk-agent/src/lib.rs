@@ -338,18 +338,31 @@ impl NodeAgent {
         let Ok(mut cli) = Client::connect(&self.cfg.endpoint).await else {
             return;
         };
+        let mut deleted_keys = Vec::new();
         for key in active_keys {
-            if let Ok(Some(raw)) = cli.get(key.as_bytes()).await
-                && let Ok(pod) = Pod::decode(&raw.value)
-            {
-                let volumes_dir =
-                    crate::runtime::pod_workdir_path(&self.cfg.work_dir, &pod.namespace, &pod.name)
+            match cli.get(key.as_bytes()).await {
+                Ok(Some(raw)) => {
+                    if let Ok(pod) = Pod::decode(&raw.value) {
+                        let volumes_dir = crate::runtime::pod_workdir_path(
+                            &self.cfg.work_dir,
+                            &pod.namespace,
+                            &pod.name,
+                        )
                         .join("volumes");
-                let _ = crate::runtime::materialize_volumes_from_env(
-                    &volumes_dir,
-                    &pod.runtime_spec.env,
-                );
+                        let _ = crate::runtime::materialize_volumes_from_env(
+                            &volumes_dir,
+                            &pod.runtime_spec.env,
+                        );
+                    }
+                }
+                Ok(None) => {
+                    deleted_keys.push(key);
+                }
+                Err(_) => {}
             }
+        }
+        for key in deleted_keys {
+            self.stop_pod(&key).await;
         }
     }
 
@@ -438,6 +451,39 @@ impl NodeAgent {
         if let Some(e) = entry {
             let _ = e.cancel_tx.send(true);
             let _ = e.handle.await;
+        }
+        self.cleanup_pod_artifacts(key).await;
+    }
+
+    async fn delete_raw_kv(&self, key: &str) {
+        let mut guard = self.status_client.lock().await;
+        if let Some(cli) = guard.as_mut() {
+            if cli
+                .delete(key.as_bytes(), self.cfg.durable_status_updates)
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            *guard = None;
+        }
+        if let Ok(mut cli) = Client::connect(&self.cfg.endpoint).await {
+            let _ = cli
+                .delete(key.as_bytes(), self.cfg.durable_status_updates)
+                .await;
+            *guard = Some(cli);
+        }
+    }
+
+    async fn cleanup_pod_artifacts(&self, key: &str) {
+        if let Some(rest) = key.strip_prefix("pods/")
+            && let Some((ns, name)) = rest.split_once('/')
+            && !ns.is_empty()
+            && !name.is_empty()
+        {
+            let containers_key = format!("pod_containers/{ns}/{name}");
+            self.delete_raw_kv(&containers_key).await;
+            crate::runtime::cleanup_pod_workdir(&self.cfg.work_dir, ns, name);
         }
     }
 
