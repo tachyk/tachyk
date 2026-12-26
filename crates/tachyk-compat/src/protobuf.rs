@@ -3039,6 +3039,8 @@ fn decode_pod_disruption_budget(raw: &[u8], root: &mut Map<String, Value>) -> Re
             (3, 2) => {
                 let mut sr = PbReader::new(r.read_bytes()?);
                 let mut status = Map::new();
+                let mut disrupted_pods = Map::new();
+                let mut conditions = Vec::new();
                 while !sr.is_eof() {
                     let (sf, swt) = sr.read_tag()?;
                     match (sf, swt) {
@@ -3047,6 +3049,27 @@ fn decode_pod_disruption_budget(raw: &[u8], root: &mut Map<String, Value>) -> Re
                                 "observedGeneration".to_string(),
                                 json!(sr.read_varint()? as i64),
                             );
+                        }
+                        (2, 2) => {
+                            let mut er = PbReader::new(sr.read_bytes()?);
+                            let mut k = String::new();
+                            let mut v: Option<String> = None;
+                            while !er.is_eof() {
+                                let (ef, ewt) = er.read_tag()?;
+                                match (ef, ewt) {
+                                    (1, 2) => k = er.read_string()?,
+                                    (2, 2) => v = decode_time_rfc3339(er.read_bytes()?)?,
+                                    _ => er.skip_field(ewt)?,
+                                }
+                            }
+                            if !k.is_empty() {
+                                disrupted_pods.insert(
+                                    k,
+                                    Value::String(
+                                        v.unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string()),
+                                    ),
+                                );
+                            }
                         }
                         (3, 0) => {
                             status.insert(
@@ -3072,8 +3095,53 @@ fn decode_pod_disruption_budget(raw: &[u8], root: &mut Map<String, Value>) -> Re
                                 json!(sr.read_varint()? as i32),
                             );
                         }
+                        (7, 2) => {
+                            let mut cr = PbReader::new(sr.read_bytes()?);
+                            let mut cond = Map::new();
+                            while !cr.is_eof() {
+                                let (cf, cwt) = cr.read_tag()?;
+                                match (cf, cwt) {
+                                    (1, 2) => {
+                                        insert_non_empty(&mut cond, "type", cr.read_string()?)
+                                    }
+                                    (2, 2) => {
+                                        insert_non_empty(&mut cond, "status", cr.read_string()?)
+                                    }
+                                    (3, 0) => {
+                                        cond.insert(
+                                            "observedGeneration".to_string(),
+                                            json!(cr.read_varint()? as i64),
+                                        );
+                                    }
+                                    (4, 2) => {
+                                        if let Some(ts) = decode_time_rfc3339(cr.read_bytes()?)? {
+                                            cond.insert(
+                                                "lastTransitionTime".to_string(),
+                                                Value::String(ts),
+                                            );
+                                        }
+                                    }
+                                    (5, 2) => {
+                                        insert_non_empty(&mut cond, "reason", cr.read_string()?)
+                                    }
+                                    (6, 2) => {
+                                        insert_non_empty(&mut cond, "message", cr.read_string()?)
+                                    }
+                                    _ => cr.skip_field(cwt)?,
+                                }
+                            }
+                            if !cond.is_empty() {
+                                conditions.push(Value::Object(cond));
+                            }
+                        }
                         _ => sr.skip_field(swt)?,
                     }
+                }
+                if !disrupted_pods.is_empty() {
+                    status.insert("disruptedPods".to_string(), Value::Object(disrupted_pods));
+                }
+                if !conditions.is_empty() {
+                    status.insert("conditions".to_string(), Value::Array(conditions));
                 }
                 if !status.is_empty() {
                     root.insert("status".to_string(), Value::Object(status));
@@ -6196,6 +6264,7 @@ fn decode_validating_admission_policy(
             (3, 2) => {
                 let mut sr = PbReader::new(r.read_bytes()?);
                 let mut status = Map::new();
+                let mut conditions = Vec::new();
                 while !sr.is_eof() {
                     let (sf, swt) = sr.read_tag()?;
                     match (sf, swt) {
@@ -6205,8 +6274,88 @@ fn decode_validating_admission_policy(
                                 json!(sr.read_varint()? as i64),
                             );
                         }
+                        (2, 2) => {
+                            let mut tr = PbReader::new(sr.read_bytes()?);
+                            let mut warnings = Vec::new();
+                            while !tr.is_eof() {
+                                let (tf, twt) = tr.read_tag()?;
+                                match (tf, twt) {
+                                    (1, 2) => {
+                                        let mut wr = PbReader::new(tr.read_bytes()?);
+                                        let mut w = Map::new();
+                                        while !wr.is_eof() {
+                                            let (wf, wwt) = wr.read_tag()?;
+                                            match (wf, wwt) {
+                                                (1, 2) => insert_non_empty(
+                                                    &mut w,
+                                                    "fieldRef",
+                                                    wr.read_string()?,
+                                                ),
+                                                (2, 2) => insert_non_empty(
+                                                    &mut w,
+                                                    "warning",
+                                                    wr.read_string()?,
+                                                ),
+                                                _ => wr.skip_field(wwt)?,
+                                            }
+                                        }
+                                        if !w.is_empty() {
+                                            warnings.push(Value::Object(w));
+                                        }
+                                    }
+                                    _ => tr.skip_field(twt)?,
+                                }
+                            }
+                            let mut tc = Map::new();
+                            if !warnings.is_empty() {
+                                tc.insert("expressionWarnings".to_string(), Value::Array(warnings));
+                            }
+                            status.insert("typeChecking".to_string(), Value::Object(tc));
+                        }
+                        (3, 2) => {
+                            let mut cr = PbReader::new(sr.read_bytes()?);
+                            let mut cond = Map::new();
+                            while !cr.is_eof() {
+                                let (cf, cwt) = cr.read_tag()?;
+                                match (cf, cwt) {
+                                    (1, 2) => {
+                                        insert_non_empty(&mut cond, "type", cr.read_string()?)
+                                    }
+                                    (2, 2) => {
+                                        insert_non_empty(&mut cond, "status", cr.read_string()?)
+                                    }
+                                    (3, 0) => {
+                                        cond.insert(
+                                            "observedGeneration".to_string(),
+                                            json!(cr.read_varint()? as i64),
+                                        );
+                                    }
+                                    (4, 2) => {
+                                        if let Some(ts) = decode_time_rfc3339(cr.read_bytes()?)? {
+                                            cond.insert(
+                                                "lastTransitionTime".to_string(),
+                                                Value::String(ts),
+                                            );
+                                        }
+                                    }
+                                    (5, 2) => {
+                                        insert_non_empty(&mut cond, "reason", cr.read_string()?)
+                                    }
+                                    (6, 2) => {
+                                        insert_non_empty(&mut cond, "message", cr.read_string()?)
+                                    }
+                                    _ => cr.skip_field(cwt)?,
+                                }
+                            }
+                            if !cond.is_empty() {
+                                conditions.push(Value::Object(cond));
+                            }
+                        }
                         _ => sr.skip_field(swt)?,
                     }
+                }
+                if !conditions.is_empty() {
+                    status.insert("conditions".to_string(), Value::Array(conditions));
                 }
                 if !status.is_empty() {
                     root.insert("status".to_string(), Value::Object(status));

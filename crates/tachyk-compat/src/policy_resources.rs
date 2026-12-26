@@ -842,14 +842,43 @@ fn compute_pdb_status(pdb: &Value, pods: &[Value]) -> Value {
     {
         status.insert("disruptedPods".to_string(), Value::Object(dp.clone()));
     }
-    if let Some(conds) = pdb
+    let mut conds: Vec<Value> = pdb
         .get("status")
         .and_then(|s| s.get("conditions"))
         .and_then(Value::as_array)
-        && !conds.is_empty()
+        .cloned()
+        .unwrap_or_default();
+    let (da_status, da_reason) = if disruptions_allowed > 0 {
+        ("True", "SufficientPods")
+    } else if expected_pods == 0 {
+        ("False", "NoPods")
+    } else {
+        ("False", "InsufficientPods")
+    };
+    let da_cond = json!({
+        "type": "DisruptionAllowed",
+        "status": da_status,
+        "observedGeneration": observed_gen,
+        "reason": da_reason,
+        "message": ""
+    });
+    if let Some(existing) = conds
+        .iter_mut()
+        .find(|c| c.get("type").and_then(Value::as_str) == Some("DisruptionAllowed"))
     {
-        status.insert("conditions".to_string(), Value::Array(conds.clone()));
+        if let Some(lt) = existing.get("lastTransitionTime").cloned()
+            && let Some(m) = da_cond.clone().as_object().cloned()
+        {
+            let mut updated = m;
+            updated.insert("lastTransitionTime".to_string(), lt);
+            *existing = Value::Object(updated);
+        } else {
+            *existing = da_cond;
+        }
+    } else {
+        conds.push(da_cond);
     }
+    status.insert("conditions".to_string(), Value::Array(conds));
     Value::Object(status)
 }
 

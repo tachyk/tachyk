@@ -43,6 +43,8 @@ fn node_internal_ip(store: &Store, node_name: Option<&str>) -> String {
 
 const AUTO_SA_VOLUME_NAME: &str = "kube-api-access";
 pub(crate) const POD_CONTAINERS_PREFIX: &str = "pod_containers/";
+pub(crate) const POD_EPHEMERAL_SPECS_PREFIX: &str = "pod_ephemeral_specs/";
+pub(crate) const POD_EPHEMERAL_STATUSES_PREFIX: &str = "pod_ephemeral_statuses/";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct MaterializedFile {
@@ -89,6 +91,19 @@ pub(crate) struct ResolvedContainerSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct AgentContainerLastTerminated {
+    pub exit_code: i32,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub finished_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct AgentContainerStatus {
     pub name: String,
     pub image: String,
@@ -117,10 +132,131 @@ pub(crate) struct AgentContainerStatus {
     pub oci_container_id: Option<String>,
     #[serde(default)]
     pub oci_root: Option<String>,
+    #[serde(default)]
+    pub last_terminated: Option<AgentContainerLastTerminated>,
 }
 
 pub(crate) fn pod_containers_key(ns: &str, name: &str) -> String {
     format!("{POD_CONTAINERS_PREFIX}{ns}/{name}")
+}
+
+pub(crate) fn pod_ephemeral_specs_key(ns: &str, name: &str) -> String {
+    format!("{POD_EPHEMERAL_SPECS_PREFIX}{ns}/{name}")
+}
+
+pub(crate) fn pod_ephemeral_statuses_key(ns: &str, name: &str) -> String {
+    format!("{POD_EPHEMERAL_STATUSES_PREFIX}{ns}/{name}")
+}
+
+/// Resolves `spec.ephemeralContainers` into agent-executable `ResolvedContainerSpec` entries
+/// and stores them under `pod_ephemeral_specs/<ns>/<name>` for `tachyk-agent` to run.
+pub(crate) fn sync_ephemeral_container_specs(
+    store: &Store,
+    ns: &str,
+    name: &str,
+    pod: &Value,
+    api_port: u16,
+) {
+    let Some(ecs) = pod
+        .get("spec")
+        .and_then(|s| s.get("ephemeralContainers"))
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    else {
+        return;
+    };
+    let automount_sa = pod
+        .get("spec")
+        .and_then(|s| s.get("automountServiceAccountToken"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let enable_service_links = pod
+        .get("spec")
+        .and_then(|s| s.get("enableServiceLinks"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let svc_env = if enable_service_links {
+        collect_service_link_env(store, ns)
+    } else {
+        BTreeMap::new()
+    };
+
+    let mut resolved = Vec::with_capacity(ecs.len());
+    for ec in ecs {
+        let mut c_env =
+            resolve_container_env(store, ns, name, pod, ec, api_port).unwrap_or_default();
+        for (k, v) in &svc_env {
+            c_env.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        if let Some(sc) = resolve_effective_security_context(pod, ec)
+            && let Ok(sc_json) = serde_json::to_string(&sc)
+        {
+            c_env.insert("TACHYK_SECURITY_CONTEXT_JSON".to_string(), sc_json);
+        }
+        if let Some(tp) = ec
+            .get("terminationMessagePath")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            c_env.insert("TACHYK_TERM_MSG_PATH".to_string(), tp.to_string());
+        }
+        if let Some(tpol) = ec
+            .get("terminationMessagePolicy")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            c_env.insert("TACHYK_TERM_MSG_POLICY".to_string(), tpol.to_string());
+        }
+        let c_mounts = resolve_container_mounts(ec, &c_env, automount_sa).unwrap_or_default();
+        let c_cmd: Vec<String> = ec
+            .get("command")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| expand_k8s_vars(s, &c_env))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let c_args: Vec<String> = ec
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| expand_k8s_vars(s, &c_env))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let c_name = ec
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("debug")
+            .to_string();
+        let c_image = ec
+            .get("image")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let c_workdir = ec
+            .get("workingDir")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        resolved.push(ResolvedContainerSpec {
+            name: c_name,
+            image: c_image,
+            command: c_cmd,
+            args: c_args,
+            env: c_env,
+            working_dir: c_workdir,
+            volume_mounts: c_mounts,
+        });
+    }
+    if let Ok(raw) = serde_json::to_vec(&resolved) {
+        let key = pod_ephemeral_specs_key(ns, name);
+        let _ = store.put(key.into_bytes(), raw);
+    }
 }
 
 fn is_node_ready_and_schedulable(node: &Value) -> bool {
@@ -1498,6 +1634,26 @@ fn project_k8s_pod_to_native(
             {
                 c_env.insert("TACHYK_SECURITY_CONTEXT_JSON".to_string(), sc_json);
             }
+            if let Some(probes_json) = serialize_k8s_container_probes(c) {
+                c_env.insert("TACHYK_PROBES_JSON".to_string(), probes_json);
+            }
+            if let Some(lc_json) = serialize_k8s_container_lifecycle(c) {
+                c_env.insert("TACHYK_LIFECYCLE_JSON".to_string(), lc_json);
+            }
+            if let Some(tp) = c
+                .get("terminationMessagePath")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                c_env.insert("TACHYK_TERM_MSG_PATH".to_string(), tp.to_string());
+            }
+            if let Some(tpol) = c
+                .get("terminationMessagePolicy")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                c_env.insert("TACHYK_TERM_MSG_POLICY".to_string(), tpol.to_string());
+            }
             let c_mounts = match resolve_container_mounts(c, &c_env, automount_sa) {
                 Ok(m) => m,
                 Err(msg) => {
@@ -1911,6 +2067,29 @@ fn format_agent_container_status(st: &AgentContainerStatus, ts: &str) -> Value {
             json!({ "waiting": Value::Object(waiting) })
         }
     };
+    let last_state = if let Some(ref lt) = st.last_terminated {
+        let mut term = Map::new();
+        term.insert("exitCode".to_string(), json!(lt.exit_code));
+        term.insert(
+            "reason".to_string(),
+            Value::String(lt.reason.clone().unwrap_or_else(|| {
+                if lt.exit_code == 0 {
+                    "Completed".to_string()
+                } else {
+                    "Error".to_string()
+                }
+            })),
+        );
+        if let Some(ref msg) = lt.message
+            && !msg.is_empty()
+        {
+            term.insert("message".to_string(), Value::String(msg.clone()));
+        }
+        term.insert("finishedAt".to_string(), Value::String(ts.to_string()));
+        json!({ "terminated": Value::Object(term) })
+    } else {
+        json!({})
+    };
     json!({
         "name": st.name,
         "image": st.image,
@@ -1918,6 +2097,7 @@ fn format_agent_container_status(st: &AgentContainerStatus, ts: &str) -> Value {
         "started": st.started,
         "restartCount": st.restart_count,
         "state": state,
+        "lastState": last_state,
     })
 }
 
@@ -2175,6 +2355,20 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
     };
 
     new_status.insert("phase".to_string(), Value::String(target_phase.to_string()));
+    if let Some(pod_gen) = k8s_pod
+        .get("metadata")
+        .and_then(|m| m.get("generation"))
+        .and_then(Value::as_i64)
+    {
+        new_status.insert("observedGeneration".to_string(), json!(pod_gen));
+    }
+    if let Some(pod_res) = k8s_pod
+        .get("spec")
+        .and_then(|s| s.get("resources"))
+        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+    {
+        new_status.insert("resources".to_string(), pod_res.clone());
+    }
     new_status
         .entry("qosClass".to_string())
         .or_insert_with(|| Value::String(compute_pod_qos_class(&k8s_pod).to_string()));
@@ -2225,8 +2419,18 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
             Value::Array(init_statuses),
         );
     }
-    let eph_statuses =
-        build_aux_container_statuses(&k8s_pod, "ephemeralContainers", native.phase, &ts);
+    let eph_key = pod_ephemeral_statuses_key(&native.namespace, &native.name);
+    let eph_statuses = if let Some(entry) = store.get(eph_key.as_bytes())
+        && let Ok(agent_eph) = serde_json::from_slice::<Vec<AgentContainerStatus>>(&entry.value)
+        && !agent_eph.is_empty()
+    {
+        agent_eph
+            .iter()
+            .map(|st| format_agent_container_status(st, &ts))
+            .collect()
+    } else {
+        build_aux_container_statuses(&k8s_pod, "ephemeralContainers", native.phase, &ts)
+    };
     if !eph_statuses.is_empty() {
         new_status.insert(
             "ephemeralContainerStatuses".to_string(),
@@ -2719,7 +2923,8 @@ fn convert_k8s_probe(container: &Value, probe: &Value) -> Option<Value> {
         json!({ "TcpSocket": { "host": host, "port": port } })
     } else if let Some(grpc) = probe.get("grpc").and_then(Value::as_object) {
         let port = grpc.get("port").and_then(Value::as_u64).unwrap_or(80) as u16;
-        json!({ "TcpSocket": { "host": "127.0.0.1", "port": port } })
+        let service = grpc.get("service").and_then(Value::as_str).unwrap_or("");
+        json!({ "Grpc": { "host": "127.0.0.1", "port": port, "service": service } })
     } else {
         let exec = probe.get("exec").and_then(Value::as_object)?;
         let cmd: Vec<String> = exec
@@ -3779,5 +3984,106 @@ mod tests {
         let running = project_native_pod_status_to_k8s(&store, &native).unwrap();
         assert_eq!(running["status"]["containerStatuses"][0]["started"], true);
         assert_eq!(running["status"]["containerStatuses"][0]["ready"], false);
+    }
+
+    #[test]
+    fn per_container_probes_lifecycle_term_msg_and_last_state_project_correctly() {
+        let container = json!({
+            "name": "app",
+            "image": "busybox",
+            "livenessProbe": {
+                "grpc": { "port": 50051, "service": "liveness" },
+                "initialDelaySeconds": 5,
+                "periodSeconds": 2
+            },
+            "lifecycle": {
+                "postStart": { "httpGet": { "path": "/started", "port": 8080 } },
+                "preStop": { "exec": { "command": ["/bin/sh", "-c", "echo bye"] } }
+            },
+            "terminationMessagePath": "/tmp/term-msg",
+            "terminationMessagePolicy": "FallbackToLogsOnError"
+        });
+        let probes_raw = serialize_k8s_container_probes(&container).unwrap();
+        let probes: Value = serde_json::from_str(&probes_raw).unwrap();
+        assert_eq!(probes["liveness"]["action"]["Grpc"]["port"], 50051);
+        assert_eq!(probes["liveness"]["action"]["Grpc"]["service"], "liveness");
+        assert_eq!(probes["liveness"]["initial_delay_seconds"], 5);
+
+        let lc_raw = serialize_k8s_container_lifecycle(&container).unwrap();
+        let lc: Value = serde_json::from_str(&lc_raw).unwrap();
+        assert_eq!(lc["post_start"]["action"]["HttpGet"]["path"], "/started");
+        assert_eq!(lc["pre_stop"]["action"]["Exec"]["command"][0], "/bin/sh");
+
+        let st = AgentContainerStatus {
+            name: "app".to_string(),
+            image: "busybox".to_string(),
+            state: "running".to_string(),
+            ready: true,
+            started: true,
+            restart_count: 1,
+            exit_code: None,
+            reason: None,
+            message: None,
+            started_at_ms: 2000,
+            finished_at_ms: 0,
+            log_path: None,
+            oci_binary: None,
+            oci_container_id: None,
+            oci_root: None,
+            last_terminated: Some(AgentContainerLastTerminated {
+                exit_code: 137,
+                reason: Some("Error".to_string()),
+                message: Some("liveness probe failed".to_string()),
+                started_at_ms: 1000,
+                finished_at_ms: 1500,
+            }),
+        };
+        let formatted = format_agent_container_status(&st, "2026-12-24T00:00:00Z");
+        assert_eq!(formatted["restartCount"], 1);
+        assert_eq!(formatted["lastState"]["terminated"]["exitCode"], 137);
+        assert_eq!(
+            formatted["lastState"]["terminated"]["message"],
+            "liveness probe failed"
+        );
+    }
+
+    #[test]
+    fn projects_pod_level_resources_and_observed_generation_to_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "pod-res", "namespace": "default", "generation": 4 },
+            "spec": {
+                "resources": {
+                    "limits": { "cpu": "100m", "memory": "100Mi" },
+                    "requests": { "cpu": "100m", "memory": "100Mi" }
+                },
+                "containers": [{ "name": "c", "image": "busybox" }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/default/pod-res".to_vec(),
+                serde_json::to_vec(&pod).unwrap(),
+            )
+            .unwrap();
+
+        let native = Pod {
+            name: "pod-res".to_string(),
+            namespace: "default".to_string(),
+            node_name: Some("node-1".to_string()),
+            pod_ip: Some("10.244.0.12".to_string()),
+            phase: PodPhase::Running,
+            ..Pod::default()
+        };
+        let projected = project_native_pod_status_to_k8s(&store, &native).unwrap();
+        assert_eq!(projected["status"]["observedGeneration"], 4);
+        assert_eq!(projected["status"]["resources"]["limits"]["cpu"], "100m");
+        assert_eq!(
+            projected["status"]["resources"]["requests"]["memory"],
+            "100Mi"
+        );
     }
 }

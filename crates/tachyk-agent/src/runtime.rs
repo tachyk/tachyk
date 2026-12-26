@@ -1063,28 +1063,51 @@ pub fn build_oci_config_json(
         .env
         .get("TACHYK_HOST_NETWORK")
         .is_some_and(|v| v == "true");
-    if work_mount_src.is_dir() && !is_host_network {
-        let hosts_path = work_mount_src.join("hosts");
-        let pod_ip = pod.pod_ip.as_deref().unwrap_or("127.0.0.1");
-        let mut hosts_content = format!(
-            "# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{pod_ip}\t{oci_hostname}\n"
-        );
-        if let Some(raw_ha) = pod.runtime_spec.env.get("TACHYK_HOST_ALIASES_JSON")
-            && let Ok(aliases) = serde_json::from_str::<Vec<PodHostAlias>>(raw_ha)
-            && !aliases.is_empty()
-        {
-            hosts_content.push_str("# Entries added by HostAliases.\n");
-            for alias in aliases {
-                if !alias.ip.is_empty() && !alias.hostnames.is_empty() {
-                    hosts_content.push_str(&format!(
-                        "{}\t{}\n",
-                        alias.ip,
-                        alias.hostnames.join("\t")
-                    ));
+    let pod_shared_dir = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_POD_VOLUMES_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| work_mount_src.to_path_buf());
+    if pod_shared_dir.is_dir() && !is_host_network {
+        let hosts_path = pod_shared_dir.join("hosts");
+        let hosts_ready = if hosts_path.exists() {
+            true
+        } else {
+            let pod_ip = pod.pod_ip.as_deref().unwrap_or("127.0.0.1");
+            let mut hosts_content = format!(
+                "# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{pod_ip}\t{oci_hostname}\n"
+            );
+            if let Some(raw_ha) = pod.runtime_spec.env.get("TACHYK_HOST_ALIASES_JSON")
+                && let Ok(aliases) = serde_json::from_str::<Vec<PodHostAlias>>(raw_ha)
+                && !aliases.is_empty()
+            {
+                hosts_content.push_str("# Entries added by HostAliases.\n");
+                for alias in aliases {
+                    if !alias.ip.is_empty() && !alias.hostnames.is_empty() {
+                        hosts_content.push_str(&format!(
+                            "{}\t{}\n",
+                            alias.ip,
+                            alias.hostnames.join("\t")
+                        ));
+                    }
                 }
             }
-        }
-        if fs::write(&hosts_path, hosts_content.as_bytes()).is_ok() {
+            if fs::write(&hosts_path, hosts_content.as_bytes()).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&hosts_path, fs::Permissions::from_mode(0o666));
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if hosts_ready {
             mounts.push(format!(
                 r#"    {{
       "destination": "/etc/hosts",
@@ -1192,6 +1215,11 @@ pub fn build_oci_config_json(
             .map(String::as_str)
             .filter(|s| !s.is_empty() && s.starts_with('/'))
             .unwrap_or("/dev/termination-log");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(work_mount_src, fs::Permissions::from_mode(0o777));
+        }
         let term_log_path = work_mount_src.join("termination-log");
         if fs::write(&term_log_path, b"").is_ok() {
             #[cfg(unix)]
@@ -1268,21 +1296,9 @@ pub fn build_oci_config_json(
                 continue;
             }
             let vol_root = volumes_dir.join(sanitize_path_component(&vm.name));
-            let _ = fs::create_dir_all(&vol_root);
+            ensure_world_writable_dir(&vol_root, None);
             let src = match vm.sub_path.as_deref().filter(|s| !s.is_empty()) {
-                Some(sp) => {
-                    let candidate = vol_root.join(sp);
-                    if !candidate.exists() {
-                        let _ = fs::create_dir_all(&candidate);
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ =
-                                fs::set_permissions(&candidate, fs::Permissions::from_mode(0o777));
-                        }
-                    }
-                    candidate
-                }
+                Some(sp) => ensure_world_writable_dir(&vol_root, Some(sp)),
                 None => vol_root,
             };
             let access = if vm.read_only { "ro" } else { "rw" };
@@ -1393,6 +1409,36 @@ pub fn build_oci_config_json(
         ),
         mappings_block
     )
+}
+
+/// Creates `root` and (optionally) every relative directory component in `sub_path`,
+/// setting mode `0o777` on newly created or existing directories so non-root containers
+/// can traverse and write into `subPath` / `subPathExpr` mounts regardless of host umask.
+pub(crate) fn ensure_world_writable_dir(root: &Path, sub_path: Option<&str>) -> PathBuf {
+    let _ = fs::create_dir_all(root);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(root, fs::Permissions::from_mode(0o777));
+    }
+    let Some(sp) = sub_path.filter(|s| !s.is_empty()) else {
+        return root.to_path_buf();
+    };
+    let mut cur = root.to_path_buf();
+    for comp in Path::new(sp).components() {
+        if let std::path::Component::Normal(part) = comp {
+            cur.push(part);
+            if !cur.exists() {
+                let _ = fs::create_dir(&cur);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&cur, fs::Permissions::from_mode(0o777));
+                }
+            }
+        }
+    }
+    cur
 }
 
 /// Sanitizes a pod name into a valid Linux/RFC 1123 hostname (`<= 63` ASCII bytes,
@@ -2113,5 +2159,75 @@ mod oci_tests {
         let hosts = fs::read_to_string(dir.path().join("hosts")).unwrap();
         assert!(hosts.contains("127.0.0.1\tlocalhost"));
         assert!(hosts.contains("123.45.67.89\tfoo\tbar"));
+    }
+
+    #[test]
+    fn shared_pod_hosts_file_and_world_writable_subpath_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let pod_dir = dir.path().join("pod-1");
+        let vol_dir = pod_dir.join("volumes");
+        let c1_dir = pod_dir.join("containers").join("c1");
+        let c2_dir = pod_dir.join("containers").join("c2");
+        fs::create_dir_all(&vol_dir).unwrap();
+        fs::create_dir_all(&c1_dir).unwrap();
+        fs::create_dir_all(&c2_dir).unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "TACHYK_POD_VOLUMES_DIR".to_string(),
+            vol_dir.to_string_lossy().into_owned(),
+        );
+        let pod = Pod {
+            name: "test-pod".to_string(),
+            namespace: "default".to_string(),
+            pod_ip: Some("10.244.0.55".to_string()),
+            runtime_spec: tachyk_scheduler::PodRuntimeSpec {
+                command: vec!["/bin/true".to_string()],
+                env,
+                ..Default::default()
+            },
+            ..Pod::default()
+        };
+
+        let cfg1 = build_oci_config_json(
+            "rootfs",
+            &c1_dir,
+            &[],
+            "/bin/true",
+            &[],
+            "node-1",
+            &pod,
+            0,
+            0,
+        );
+        let cfg2 = build_oci_config_json(
+            "rootfs",
+            &c2_dir,
+            &[],
+            "/bin/true",
+            &[],
+            "node-1",
+            &pod,
+            0,
+            0,
+        );
+        let expected_hosts = pod_dir.join("hosts").to_string_lossy().into_owned();
+        assert!(
+            cfg1.contains(&expected_hosts),
+            "c1 should mount pod-level hosts"
+        );
+        assert!(
+            cfg2.contains(&expected_hosts),
+            "c2 should mount same pod-level hosts"
+        );
+
+        let nested = ensure_world_writable_dir(&vol_dir.join("data"), Some("sub/dir/leaf"));
+        assert!(nested.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o777);
+        }
     }
 }

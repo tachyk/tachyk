@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tachyk_security::rbac::{RbacEngine, Verb};
+use tachyk_store::Store;
 
 const DEFAULT_ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
 const DEFAULT_EXPIRATION_SECS: i64 = 3600;
@@ -418,10 +419,201 @@ fn map_review_verb(verb: &str) -> Option<Verb> {
     }
 }
 
+fn subject_matches_binding(subject: &str, groups: &[String], binding: &Value) -> bool {
+    let Some(subjects) = binding.get("subjects").and_then(Value::as_array) else {
+        return false;
+    };
+    for s in subjects {
+        let kind = s.get("kind").and_then(Value::as_str).unwrap_or("");
+        let name = s.get("name").and_then(Value::as_str).unwrap_or("");
+        let ns = s.get("namespace").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "User" => {
+                if !subject.is_empty() && name == subject {
+                    return true;
+                }
+            }
+            "ServiceAccount" => {
+                let sa_user = if ns.is_empty() {
+                    format!("system:serviceaccount:default:{name}")
+                } else {
+                    format!("system:serviceaccount:{ns}:{name}")
+                };
+                if !subject.is_empty() && (subject == sa_user || subject == name) {
+                    return true;
+                }
+            }
+            "Group" => {
+                if groups.iter().any(|g| g == name)
+                    || (name == "system:authenticated" && !subject.is_empty())
+                    || (name == "system:serviceaccounts"
+                        && subject.starts_with("system:serviceaccount:"))
+                {
+                    return true;
+                }
+                if let Some(rest) = subject.strip_prefix("system:serviceaccount:")
+                    && let Some((sa_ns, _)) = rest.split_once(':')
+                    && name == format!("system:serviceaccounts:{sa_ns}")
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn rule_allows(
+    rule: &Value,
+    api_group: &str,
+    resource: &str,
+    verb: &str,
+    resource_name: &str,
+) -> bool {
+    let verbs_ok = rule
+        .get("verbs")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|v| v == "*" || v.eq_ignore_ascii_case(verb))
+        });
+    if !verbs_ok {
+        return false;
+    }
+    let groups_ok = rule
+        .get("apiGroups")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|g| g == "*" || g == api_group)
+        });
+    if !groups_ok {
+        return false;
+    }
+    let res_ok = rule
+        .get("resources")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|r| r == "*" || r == resource)
+        });
+    if !res_ok {
+        return false;
+    }
+    if let Some(rnames) = rule.get("resourceNames").and_then(Value::as_array)
+        && !rnames.is_empty()
+    {
+        return !resource_name.is_empty()
+            && rnames
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|rn| rn == resource_name);
+    }
+    true
+}
+
+fn role_allows(
+    role: &Value,
+    api_group: &str,
+    resource: &str,
+    verb: &str,
+    resource_name: &str,
+) -> bool {
+    role.get("rules")
+        .and_then(Value::as_array)
+        .is_some_and(|rules| {
+            rules
+                .iter()
+                .any(|r| rule_allows(r, api_group, resource, verb, resource_name))
+        })
+}
+
+/// Evaluates Kubernetes `Role`/`RoleBinding`/`ClusterRole`/`ClusterRoleBinding`
+/// objects persisted in `store` for the given subject and resource attributes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_k8s_rbac_from_store(
+    store: &Store,
+    subject: &str,
+    groups: &[String],
+    api_group: &str,
+    resource: &str,
+    verb: &str,
+    namespace: Option<&str>,
+    resource_name: &str,
+) -> bool {
+    if subject.is_empty() && groups.is_empty() {
+        return false;
+    }
+    // 1. Check ClusterRoleBindings
+    for entry in store.list_prefix(b"k8s/rbac.authorization.k8s.io/v1/clusterrolebindings/") {
+        let Ok(crb) = serde_json::from_slice::<Value>(&entry.value) else {
+            continue;
+        };
+        if !subject_matches_binding(subject, groups, &crb) {
+            continue;
+        }
+        let Some(role_name) = crb
+            .get("roleRef")
+            .and_then(|r| r.get("name"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let cr_key = format!("k8s/rbac.authorization.k8s.io/v1/clusterroles/_cluster/{role_name}");
+        if let Some(cr_entry) = store.get(cr_key.as_bytes())
+            && let Ok(cr) = serde_json::from_slice::<Value>(&cr_entry.value)
+            && role_allows(&cr, api_group, resource, verb, resource_name)
+        {
+            return true;
+        }
+    }
+    // 2. Check namespaced RoleBindings when a namespace is specified
+    if let Some(ns) = namespace.filter(|s| !s.is_empty()) {
+        let rb_prefix = format!("k8s/rbac.authorization.k8s.io/v1/rolebindings/{ns}/");
+        for entry in store.list_prefix(rb_prefix.as_bytes()) {
+            let Ok(rb) = serde_json::from_slice::<Value>(&entry.value) else {
+                continue;
+            };
+            if !subject_matches_binding(subject, groups, &rb) {
+                continue;
+            }
+            let role_kind = rb
+                .get("roleRef")
+                .and_then(|r| r.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("Role");
+            let Some(role_name) = rb
+                .get("roleRef")
+                .and_then(|r| r.get("name"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let role_key = if role_kind == "ClusterRole" {
+                format!("k8s/rbac.authorization.k8s.io/v1/clusterroles/_cluster/{role_name}")
+            } else {
+                format!("k8s/rbac.authorization.k8s.io/v1/roles/{ns}/{role_name}")
+            };
+            if let Some(r_entry) = store.get(role_key.as_bytes())
+                && let Ok(role) = serde_json::from_slice::<Value>(&r_entry.value)
+                && role_allows(&role, api_group, resource, verb, resource_name)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Evaluates `SubjectAccessReview`, `SelfSubjectAccessReview`, and `LocalSubjectAccessReview`
-/// against `tachyk_security::rbac::RbacEngine`.
+/// against `tachyk_security::rbac::RbacEngine` and Kubernetes RBAC objects in `store`.
 pub(crate) fn evaluate_subject_access_review(
     rbac: &Arc<RbacEngine>,
+    store: Option<&Store>,
     caller_subject: &str,
     body: &Value,
     kind: &str,
@@ -469,6 +661,7 @@ pub(crate) fn evaluate_subject_access_review(
             ));
         }
         let effective_ns = url_namespace.or(req_ns);
+        let api_group = ra.get("group").and_then(Value::as_str).unwrap_or("");
         let verb_str = ra.get("verb").and_then(Value::as_str).unwrap_or("");
         let resource = ra.get("resource").and_then(Value::as_str).unwrap_or("*");
         let name = ra.get("name").and_then(Value::as_str).unwrap_or("");
@@ -493,6 +686,22 @@ pub(crate) fn evaluate_subject_access_review(
                 allowed = true;
                 reason =
                     format!("RBAC: allowed group \"{matched_group}\" to {verb_str} {resource}");
+            } else if store.is_some_and(|st| {
+                evaluate_k8s_rbac_from_store(
+                    st,
+                    &subject,
+                    &groups,
+                    api_group,
+                    resource,
+                    verb_str,
+                    effective_ns,
+                    name,
+                )
+            }) {
+                allowed = true;
+                reason = format!(
+                    "RBAC: allowed user \"{subject}\" to {verb_str} {resource} via Kubernetes RoleBinding"
+                );
             } else {
                 reason = format!(
                     "RBAC: user \"{subject}\" is not allowed to {verb_str} resource \"{resource}\""
@@ -684,9 +893,15 @@ mod tests {
                 }
             }
         });
-        let allow_res =
-            evaluate_subject_access_review(&rbac, "admin", &allow_req, "SubjectAccessReview", None)
-                .expect("review");
+        let allow_res = evaluate_subject_access_review(
+            &rbac,
+            None,
+            "admin",
+            &allow_req,
+            "SubjectAccessReview",
+            None,
+        )
+        .expect("review");
         assert_eq!(allow_res["status"]["allowed"], true);
         assert_eq!(allow_res["status"]["denied"], false);
 
@@ -700,9 +915,15 @@ mod tests {
                 }
             }
         });
-        let deny_res =
-            evaluate_subject_access_review(&rbac, "admin", &deny_req, "SubjectAccessReview", None)
-                .expect("review");
+        let deny_res = evaluate_subject_access_review(
+            &rbac,
+            None,
+            "admin",
+            &deny_req,
+            "SubjectAccessReview",
+            None,
+        )
+        .expect("review");
         assert_eq!(deny_res["status"]["allowed"], false);
         assert_eq!(deny_res["status"]["denied"], true);
     }
