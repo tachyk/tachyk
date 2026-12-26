@@ -89,6 +89,19 @@ pub(crate) struct ResolvedContainerSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct AgentContainerLastTerminated {
+    pub exit_code: i32,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub finished_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct AgentContainerStatus {
     pub name: String,
     pub image: String,
@@ -117,6 +130,8 @@ pub(crate) struct AgentContainerStatus {
     pub oci_container_id: Option<String>,
     #[serde(default)]
     pub oci_root: Option<String>,
+    #[serde(default)]
+    pub last_terminated: Option<AgentContainerLastTerminated>,
 }
 
 pub(crate) fn pod_containers_key(ns: &str, name: &str) -> String {
@@ -1498,6 +1513,26 @@ fn project_k8s_pod_to_native(
             {
                 c_env.insert("TACHYK_SECURITY_CONTEXT_JSON".to_string(), sc_json);
             }
+            if let Some(probes_json) = serialize_k8s_container_probes(c) {
+                c_env.insert("TACHYK_PROBES_JSON".to_string(), probes_json);
+            }
+            if let Some(lc_json) = serialize_k8s_container_lifecycle(c) {
+                c_env.insert("TACHYK_LIFECYCLE_JSON".to_string(), lc_json);
+            }
+            if let Some(tp) = c
+                .get("terminationMessagePath")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                c_env.insert("TACHYK_TERM_MSG_PATH".to_string(), tp.to_string());
+            }
+            if let Some(tpol) = c
+                .get("terminationMessagePolicy")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                c_env.insert("TACHYK_TERM_MSG_POLICY".to_string(), tpol.to_string());
+            }
             let c_mounts = match resolve_container_mounts(c, &c_env, automount_sa) {
                 Ok(m) => m,
                 Err(msg) => {
@@ -1911,6 +1946,29 @@ fn format_agent_container_status(st: &AgentContainerStatus, ts: &str) -> Value {
             json!({ "waiting": Value::Object(waiting) })
         }
     };
+    let last_state = if let Some(ref lt) = st.last_terminated {
+        let mut term = Map::new();
+        term.insert("exitCode".to_string(), json!(lt.exit_code));
+        term.insert(
+            "reason".to_string(),
+            Value::String(lt.reason.clone().unwrap_or_else(|| {
+                if lt.exit_code == 0 {
+                    "Completed".to_string()
+                } else {
+                    "Error".to_string()
+                }
+            })),
+        );
+        if let Some(ref msg) = lt.message
+            && !msg.is_empty()
+        {
+            term.insert("message".to_string(), Value::String(msg.clone()));
+        }
+        term.insert("finishedAt".to_string(), Value::String(ts.to_string()));
+        json!({ "terminated": Value::Object(term) })
+    } else {
+        json!({})
+    };
     json!({
         "name": st.name,
         "image": st.image,
@@ -1918,6 +1976,7 @@ fn format_agent_container_status(st: &AgentContainerStatus, ts: &str) -> Value {
         "started": st.started,
         "restartCount": st.restart_count,
         "state": state,
+        "lastState": last_state,
     })
 }
 
@@ -2719,7 +2778,8 @@ fn convert_k8s_probe(container: &Value, probe: &Value) -> Option<Value> {
         json!({ "TcpSocket": { "host": host, "port": port } })
     } else if let Some(grpc) = probe.get("grpc").and_then(Value::as_object) {
         let port = grpc.get("port").and_then(Value::as_u64).unwrap_or(80) as u16;
-        json!({ "TcpSocket": { "host": "127.0.0.1", "port": port } })
+        let service = grpc.get("service").and_then(Value::as_str).unwrap_or("");
+        json!({ "Grpc": { "host": "127.0.0.1", "port": port, "service": service } })
     } else {
         let exec = probe.get("exec").and_then(Value::as_object)?;
         let cmd: Vec<String> = exec
@@ -3779,5 +3839,66 @@ mod tests {
         let running = project_native_pod_status_to_k8s(&store, &native).unwrap();
         assert_eq!(running["status"]["containerStatuses"][0]["started"], true);
         assert_eq!(running["status"]["containerStatuses"][0]["ready"], false);
+    }
+
+    #[test]
+    fn per_container_probes_lifecycle_term_msg_and_last_state_project_correctly() {
+        let container = json!({
+            "name": "app",
+            "image": "busybox",
+            "livenessProbe": {
+                "grpc": { "port": 50051, "service": "liveness" },
+                "initialDelaySeconds": 5,
+                "periodSeconds": 2
+            },
+            "lifecycle": {
+                "postStart": { "httpGet": { "path": "/started", "port": 8080 } },
+                "preStop": { "exec": { "command": ["/bin/sh", "-c", "echo bye"] } }
+            },
+            "terminationMessagePath": "/tmp/term-msg",
+            "terminationMessagePolicy": "FallbackToLogsOnError"
+        });
+        let probes_raw = serialize_k8s_container_probes(&container).unwrap();
+        let probes: Value = serde_json::from_str(&probes_raw).unwrap();
+        assert_eq!(probes["liveness"]["action"]["Grpc"]["port"], 50051);
+        assert_eq!(probes["liveness"]["action"]["Grpc"]["service"], "liveness");
+        assert_eq!(probes["liveness"]["initial_delay_seconds"], 5);
+
+        let lc_raw = serialize_k8s_container_lifecycle(&container).unwrap();
+        let lc: Value = serde_json::from_str(&lc_raw).unwrap();
+        assert_eq!(lc["post_start"]["action"]["HttpGet"]["path"], "/started");
+        assert_eq!(lc["pre_stop"]["action"]["Exec"]["command"][0], "/bin/sh");
+
+        let st = AgentContainerStatus {
+            name: "app".to_string(),
+            image: "busybox".to_string(),
+            state: "running".to_string(),
+            ready: true,
+            started: true,
+            restart_count: 1,
+            exit_code: None,
+            reason: None,
+            message: None,
+            started_at_ms: 2000,
+            finished_at_ms: 0,
+            log_path: None,
+            oci_binary: None,
+            oci_container_id: None,
+            oci_root: None,
+            last_terminated: Some(AgentContainerLastTerminated {
+                exit_code: 137,
+                reason: Some("Error".to_string()),
+                message: Some("liveness probe failed".to_string()),
+                started_at_ms: 1000,
+                finished_at_ms: 1500,
+            }),
+        };
+        let formatted = format_agent_container_status(&st, "2026-12-24T00:00:00Z");
+        assert_eq!(formatted["restartCount"], 1);
+        assert_eq!(formatted["lastState"]["terminated"]["exitCode"], 137);
+        assert_eq!(
+            formatted["lastState"]["terminated"]["message"],
+            "liveness probe failed"
+        );
     }
 }

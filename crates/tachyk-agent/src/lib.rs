@@ -110,6 +110,19 @@ pub struct ContainerSpecInput {
     pub volume_mounts: Vec<ContainerVolumeMount>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContainerLastTerminated {
+    pub exit_code: i32,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub finished_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContainerRuntimeStatus {
     pub name: String,
@@ -139,6 +152,8 @@ pub struct ContainerRuntimeStatus {
     pub oci_container_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oci_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_terminated: Option<ContainerLastTerminated>,
 }
 
 struct RunningPodEntry {
@@ -776,7 +791,13 @@ impl NodeAgent {
                     None
                 }
             });
-            let message = failed_c.and_then(|c| c.message.clone());
+            let message = failed_c.and_then(|c| c.message.clone()).or_else(|| {
+                if phase == PodPhase::Succeeded {
+                    snapshot.iter().find_map(|c| c.message.clone())
+                } else {
+                    None
+                }
+            });
             (
                 p.namespace.clone(),
                 p.name.clone(),
@@ -887,6 +908,7 @@ impl NodeAgent {
                     oci_binary: None,
                     oci_container_id: None,
                     oci_root: None,
+                    last_terminated: None,
                 }
             })
             .collect();
@@ -993,7 +1015,16 @@ impl NodeAgent {
                     }
 
                     let mut c_pod = pod_state_c.lock().await.clone();
-                    for pod_key_env in ["TACHYK_VOLUMES_JSON", "TACHYK_HOST_ALIASES_JSON"] {
+                    for pod_key_env in [
+                        "TACHYK_VOLUMES_JSON",
+                        "TACHYK_HOST_ALIASES_JSON",
+                        "TACHYK_HOST_NETWORK",
+                        "TACHYK_DNS_CONFIG_JSON",
+                        "TACHYK_PROBES_JSON",
+                        "TACHYK_LIFECYCLE_JSON",
+                        "TACHYK_TERM_MSG_PATH",
+                        "TACHYK_TERM_MSG_POLICY",
+                    ] {
                         if let Some(val) = c_pod.runtime_spec.env.get(pod_key_env) {
                             c_env
                                 .entry(pod_key_env.to_string())
@@ -1044,21 +1075,69 @@ impl NodeAgent {
 
                     let mut child = spawned.child;
                     let pgid = spawned.pgid;
+                    let c_spawn_workdir = spawned.workdir;
                     let oci_cleanup = spawned.oci_cleanup;
                     let overlay_merged = spawned.overlay_merged;
                     let log_file = spawned.stderr_log;
+
+                    let mut lifecycle_cfg: PodLifecycleConfig = c_pod
+                        .runtime_spec
+                        .env
+                        .get("TACHYK_LIFECYCLE_JSON")
+                        .and_then(|raw| serde_json::from_str(raw).ok())
+                        .unwrap_or_default();
+                    if let Some((bin, cid)) = &oci_cleanup {
+                        lifecycle_cfg.rewrite_exec_for_oci(bin, cid);
+                    }
+                    if let Some(post_start) = lifecycle_cfg.post_start.clone() {
+                        tokio::spawn(async move {
+                            let _ =
+                                execute_lifecycle_hook(&post_start, Duration::from_secs(10)).await;
+                        });
+                    }
+
+                    let mut probe_cfg: PodProbeConfig = c_pod
+                        .runtime_spec
+                        .env
+                        .get("TACHYK_PROBES_JSON")
+                        .and_then(|raw| serde_json::from_str(raw).ok())
+                        .unwrap_or_default();
+                    if let Some((bin, cid)) = &oci_cleanup {
+                        probe_cfg.rewrite_exec_for_oci(bin, cid);
+                    }
+                    let has_probes = probe_cfg.startup.is_some()
+                        || probe_cfg.liveness.is_some()
+                        || probe_cfg.readiness.is_some();
+                    let probe_key = format!("{key_c}/{}", c_spec.name);
+                    let readiness_state = agent.readiness.register(&probe_key, &probe_cfg).await;
+                    let mut probe_sub = readiness_state.subscribe();
+                    let (probe_cancel_tx, probe_cancel_rx) = watch::channel(false);
+                    let probe_handle = if has_probes {
+                        Some(ProbeRunner::spawn(
+                            probe_cfg,
+                            Arc::clone(&readiness_state),
+                            probe_cancel_rx,
+                        ))
+                    } else {
+                        None
+                    };
+
+                    let initial_snap = probe_sub.borrow().clone();
+                    let mut last_ready = !has_probes || initial_snap.ready;
+                    let mut last_started = !has_probes || initial_snap.started;
+                    let started_at_ms = now_ms();
 
                     {
                         let mut guard = statuses_c.lock().await;
                         if let Some(st) = guard.get_mut(idx) {
                             st.state = "running".to_string();
-                            st.ready = true;
-                            st.started = true;
+                            st.ready = last_ready;
+                            st.started = last_started;
                             st.restart_count = restarts;
                             st.exit_code = None;
                             st.reason = None;
                             st.message = None;
-                            st.started_at_ms = now_ms();
+                            st.started_at_ms = started_at_ms;
                             st.log_path = Some(log_file.to_string_lossy().into_owned());
                             if let Some((ref bin, ref cid)) = oci_cleanup {
                                 st.oci_binary = Some(bin.to_string_lossy().into_owned());
@@ -1083,10 +1162,20 @@ impl NodeAgent {
                     log_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     log_tick.tick().await;
                     let mut last_synced_log_len = 0u64;
+                    let mut liveness_killed = false;
                     let exit_status = loop {
                         tokio::select! {
                             biased;
                             _ = cancel_c.changed() => {
+                                let _ = probe_cancel_tx.send(true);
+                                if let Some(h) = probe_handle {
+                                    let _ = h.await;
+                                }
+                                if let Some(ref pre_stop) = lifecycle_cfg.pre_stop {
+                                    let hook_timeout = agent.cfg.grace_period.max(Duration::from_secs(5));
+                                    let _ = execute_lifecycle_hook(pre_stop, hook_timeout).await;
+                                }
+                                agent.readiness.remove(&probe_key).await;
                                 terminate_process_group(
                                     &mut child,
                                     pgid,
@@ -1097,6 +1186,40 @@ impl NodeAgent {
                                     unmount_overlay_rootfs(merged);
                                 }
                                 return;
+                            }
+                            changed = probe_sub.changed(), if has_probes => {
+                                if changed.is_err() {
+                                    continue;
+                                }
+                                let st_now = probe_sub.borrow().clone();
+                                if !st_now.alive {
+                                    liveness_killed = true;
+                                    if let Some(ref pre_stop) = lifecycle_cfg.pre_stop {
+                                        let hook_timeout = agent.cfg.grace_period.max(Duration::from_secs(5));
+                                        let _ = execute_lifecycle_hook(pre_stop, hook_timeout).await;
+                                    }
+                                    terminate_process_group(
+                                        &mut child,
+                                        pgid,
+                                        agent.cfg.grace_period,
+                                        oci_cleanup.as_ref(),
+                                    ).await;
+                                    break Err(std::io::Error::other("liveness probe failed"));
+                                }
+                                if st_now.ready != last_ready || st_now.started != last_started {
+                                    last_ready = st_now.ready;
+                                    last_started = st_now.started;
+                                    {
+                                        let mut guard = statuses_c.lock().await;
+                                        if let Some(st) = guard.get_mut(idx) {
+                                            st.ready = last_ready;
+                                            st.started = last_started;
+                                        }
+                                    }
+                                    agent
+                                        .publish_container_statuses(&key_c, &pod_state_c, &statuses_c)
+                                        .await;
+                                }
                             }
                             res = child.wait() => break res,
                             _ = log_tick.tick() => {
@@ -1118,10 +1241,38 @@ impl NodeAgent {
                         }
                     };
 
+                    let _ = probe_cancel_tx.send(true);
+                    if let Some(h) = probe_handle {
+                        let _ = h.await;
+                    }
+                    agent.readiness.remove(&probe_key).await;
+
                     let (exit_code, wait_err) = match exit_status {
                         Ok(st) => (st.code().unwrap_or(-1), None),
                         Err(err) => (-1, Some(err.to_string())),
                     };
+
+                    let term_msg_path = c_pod
+                        .runtime_spec
+                        .env
+                        .get("TACHYK_TERM_MSG_PATH")
+                        .map(String::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("/dev/termination-log");
+                    let term_msg_policy = c_pod
+                        .runtime_spec
+                        .env
+                        .get("TACHYK_TERM_MSG_POLICY")
+                        .map(String::as_str)
+                        .unwrap_or("File");
+                    let term_message = read_termination_message(
+                        &c_spawn_workdir,
+                        overlay_merged.as_deref(),
+                        term_msg_path,
+                        term_msg_policy,
+                        exit_code,
+                        &log_file,
+                    );
 
                     if let Some((bin, cid)) = &oci_cleanup {
                         let _ = std::process::Command::new(bin)
@@ -1135,7 +1286,7 @@ impl NodeAgent {
                     }
 
                     let (reason, message) = if exit_code == 0 {
-                        ("Completed".to_string(), None)
+                        ("Completed".to_string(), term_message)
                     } else {
                         let log_tail = std::fs::read_to_string(&log_file)
                             .ok()
@@ -1158,7 +1309,16 @@ impl NodeAgent {
                             "tachyk-agent [ERROR] pod={key_c} container={} stage=exit exit_code={exit_code} message={diag}",
                             c_spec.name
                         );
-                        ("Error".to_string(), Some(diag))
+                        ("Error".to_string(), term_message.or(Some(diag)))
+                    };
+
+                    let finished_at_ms = now_ms();
+                    let last_term = ContainerLastTerminated {
+                        exit_code,
+                        reason: Some(reason.clone()),
+                        message: message.clone(),
+                        started_at_ms,
+                        finished_at_ms,
                     };
 
                     {
@@ -1171,7 +1331,7 @@ impl NodeAgent {
                             st.exit_code = Some(exit_code);
                             st.reason = Some(reason);
                             st.message = message;
-                            st.finished_at_ms = now_ms();
+                            st.finished_at_ms = finished_at_ms;
                             st.oci_binary = None;
                             st.oci_container_id = None;
                             st.oci_root = None;
@@ -1192,13 +1352,32 @@ impl NodeAgent {
 
                     let should_restart = match restart_policy {
                         RestartPolicy::Never => false,
-                        RestartPolicy::OnFailure => exit_code != 0,
+                        RestartPolicy::OnFailure => exit_code != 0 || liveness_killed,
                         RestartPolicy::Always => true,
                     };
                     if !should_restart {
                         return;
                     }
                     restarts = restarts.saturating_add(1);
+                    {
+                        let mut guard = statuses_c.lock().await;
+                        if let Some(st) = guard.get_mut(idx) {
+                            st.state = "waiting".to_string();
+                            st.ready = false;
+                            st.started = false;
+                            st.restart_count = restarts;
+                            st.reason = Some(if restarts > 1 {
+                                "CrashLoopBackOff".to_string()
+                            } else {
+                                "ContainerCreating".to_string()
+                            });
+                            st.last_terminated = Some(last_term);
+                        }
+                    }
+                    agent
+                        .publish_container_statuses(&key_c, &pod_state_c, &statuses_c)
+                        .await;
+
                     let exp = restarts.min(5);
                     let backoff_ms = (50u64.saturating_mul(1u64 << exp)).min(1000);
                     tokio::select! {
@@ -1426,6 +1605,7 @@ impl NodeAgent {
                         .map(|(b, _)| b.to_string_lossy().into_owned()),
                     oci_container_id: oci_cleanup.as_ref().map(|(_, id)| id.clone()),
                     oci_root: None,
+                    last_terminated: None,
                 }];
                 if let Ok(raw) = serde_json::to_vec(&status_vec) {
                     self.report_raw_kv(
@@ -1497,6 +1677,7 @@ impl NodeAgent {
                                 oci_binary: oci_cleanup.as_ref().map(|(b, _)| b.to_string_lossy().into_owned()),
                                 oci_container_id: oci_cleanup.as_ref().map(|(_, id)| id.clone()),
                                 oci_root: None,
+                                last_terminated: None,
                             }];
                             if let Ok(raw) = serde_json::to_vec(&status_vec) {
                                 self.report_raw_kv(
@@ -1653,6 +1834,7 @@ impl NodeAgent {
                         oci_binary: None,
                         oci_container_id: None,
                         oci_root: None,
+                        last_terminated: None,
                     }];
                     if let Ok(raw) = serde_json::to_vec(&status_vec) {
                         self.report_raw_kv(
@@ -1703,6 +1885,49 @@ pub(crate) fn cleanup_orphaned_pod_workdirs_sync(
         crate::runtime::cleanup_pod_dir_oci_containers(backend, &path);
         let _ = std::fs::remove_dir_all(&path);
     }
+}
+
+/// Reads a container's termination message from its workdir bind-mount, overlay rootfs,
+/// or (when `FallbackToLogsOnError` is set and `exit_code != 0`) from the container log tail.
+pub(crate) fn read_termination_message(
+    container_workdir: &std::path::Path,
+    overlay_merged: Option<&std::path::Path>,
+    term_msg_path: &str,
+    term_msg_policy: &str,
+    exit_code: i32,
+    log_file: &std::path::Path,
+) -> Option<String> {
+    let truncate_4k = |bytes: Vec<u8>| -> Option<String> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let slice = if bytes.len() > 4096 {
+            &bytes[bytes.len() - 4096..]
+        } else {
+            &bytes[..]
+        };
+        Some(String::from_utf8_lossy(slice).into_owned())
+    };
+
+    let workdir_term_log = container_workdir.join("termination-log");
+    let mut term_message = std::fs::read(&workdir_term_log)
+        .ok()
+        .and_then(truncate_4k)
+        .or_else(|| {
+            overlay_merged.and_then(|merged| {
+                let rel = term_msg_path.trim_start_matches('/');
+                std::fs::read(merged.join(rel)).ok().and_then(truncate_4k)
+            })
+        });
+
+    if term_message.is_none()
+        && exit_code != 0
+        && term_msg_policy == "FallbackToLogsOnError"
+        && let Ok(bytes) = std::fs::read(log_file)
+    {
+        term_message = truncate_4k(bytes);
+    }
+    term_message
 }
 
 /// Bounded exponential backoff for failed OCI image pulls (1s, 2s, 4s, 8s, 16s, capped at 30s).
@@ -1805,5 +2030,50 @@ mod image_pull_backoff_tests {
                 crate::runtime::pod_workdir_path(dir.path(), "ephemeral", &format!("marker-{i}"));
             assert!(!pdir.exists(), "stopped pod workdir must be removed");
         }
+    }
+}
+
+#[cfg(test)]
+mod w7_node_tests {
+    use super::*;
+
+    #[test]
+    fn termination_message_reads_file_on_success_and_falls_back_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let term_log = dir.path().join("termination-log");
+        let output_log = dir.path().join("output.log");
+        std::fs::write(&term_log, b"OK").unwrap();
+        std::fs::write(&output_log, b"stderr line\n").unwrap();
+
+        let msg_ok = read_termination_message(
+            dir.path(),
+            None,
+            "/dev/termination-log",
+            "FallbackToLogsOnError",
+            0,
+            &output_log,
+        );
+        assert_eq!(msg_ok.as_deref(), Some("OK"));
+
+        std::fs::write(&term_log, b"").unwrap();
+        let msg_fallback = read_termination_message(
+            dir.path(),
+            None,
+            "/dev/termination-log",
+            "FallbackToLogsOnError",
+            1,
+            &output_log,
+        );
+        assert_eq!(msg_fallback.as_deref(), Some("stderr line\n"));
+
+        let msg_file_only = read_termination_message(
+            dir.path(),
+            None,
+            "/dev/termination-log",
+            "File",
+            1,
+            &output_log,
+        );
+        assert_eq!(msg_file_only, None);
     }
 }
