@@ -549,7 +549,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     }),
                     ..tachyk_compat::http_shim::HttpShimConfig::default()
                 };
-                println!("tachyk k8s HTTP/JSON shim listening on http://{k8s_addr}");
+                println!("tachyk k8s HTTP(S)/JSON shim listening on http(s)://{k8s_addr}");
                 bg_tasks.push(tokio::spawn(async move {
                     if let Err(e) = tachyk_compat::http_shim::serve_k8s_http_shim_with_config(
                         k8s_addr,
