@@ -88,21 +88,49 @@ pub(crate) fn ensure_default_service_account(store: &Store, namespace: &str) {
     put_if_missing(store, &key, obj);
 }
 
-pub(crate) fn cluster_root_ca_pem() -> &'static str {
-    static CA_PEM: OnceLock<String> = OnceLock::new();
-    CA_PEM
-        .get_or_init(|| {
-            tachyk_security::generate_root_ca_pem().unwrap_or_else(|_| {
-                "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0Z3VS5JJcds3xfn/ygWy\n-----END CERTIFICATE-----\n".to_string()
-            })
-        })
-        .as_str()
+pub(crate) fn cluster_tls_bundle() -> &'static tachyk_security::ClusterTlsBundle {
+    static TLS_BUNDLE: OnceLock<tachyk_security::ClusterTlsBundle> = OnceLock::new();
+    TLS_BUNDLE.get_or_init(|| {
+        tachyk_security::generate_cluster_tls_bundle(&[])
+            .expect("failed to generate cluster TLS CA and leaf server certificate")
+    })
 }
 
-/// Ensures the `kube-root-ca.crt` `v1/ConfigMap` exists in `namespace`. Idempotent.
+pub(crate) fn cluster_root_ca_pem() -> &'static str {
+    cluster_tls_bundle().ca_cert_pem.as_str()
+}
+
+pub(crate) fn cluster_tls_server_config() -> Arc<rustls::ServerConfig> {
+    Arc::clone(&cluster_tls_bundle().server_config)
+}
+
+/// Ensures the `kube-root-ca.crt` `v1/ConfigMap` exists in `namespace` and matches
+/// the active cluster Root CA certificate. Idempotent.
 pub(crate) fn ensure_kube_root_ca_configmap(store: &Store, namespace: &str) {
     let key = format!("k8s/v1/configmaps/{namespace}/kube-root-ca.crt");
-    if store.get(key.as_bytes()).is_some() {
+    let ca_pem = cluster_root_ca_pem();
+    if let Some(existing) = store.get(key.as_bytes()) {
+        if let Ok(mut obj) = serde_json::from_slice::<Value>(&existing.value) {
+            let current = obj
+                .get("data")
+                .and_then(|d| d.get("ca.crt"))
+                .and_then(Value::as_str);
+            if current == Some(ca_pem) {
+                return;
+            }
+            if let Some(root) = obj.as_object_mut() {
+                root.insert("data".to_string(), json!({ "ca.crt": ca_pem }));
+                if let Some(md) = root.get_mut("metadata").and_then(Value::as_object_mut) {
+                    md.insert(
+                        "resourceVersion".to_string(),
+                        Value::String((store.current_revision() + 1).to_string()),
+                    );
+                }
+            }
+            if let Ok(encoded) = serde_json::to_vec(&obj) {
+                let _ = store.put(key.into_bytes(), encoded);
+            }
+        }
         return;
     }
     let ts = now_rfc3339();

@@ -1011,13 +1011,14 @@ where
     let pod_proj_stop = spawn_native_pod_status_projector(Arc::clone(&store));
     let watch_hub = WatchHub::new();
     let pump_stop = watch_hub.spawn_pump(Arc::clone(&store), Arc::clone(&crds));
-    let tls_acceptor = config.tls_config.as_ref().map(|cfg| {
+    let explicit_tls_acceptor = config.tls_config.as_ref().map(|cfg| {
         let mut srv_cfg = (**cfg).clone();
         if srv_cfg.alpn_protocols.is_empty() {
             srv_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         }
         TlsAcceptor::from(Arc::new(srv_cfg))
     });
+    let auto_tls_acceptor = TlsAcceptor::from(crate::bootstrap::cluster_tls_server_config());
     let net_allocator = ServiceNetworkAllocator::new(&config.service_cidr);
     net_allocator.seed_from_store(&store);
     bootstrap_net_registry(&store, &config.endpoint_registry);
@@ -1043,10 +1044,11 @@ where
                 if let Ok((stream, _)) = res {
                     let _ = stream.set_nodelay(true);
                     let st = Arc::clone(&state);
-                    let acceptor = tls_acceptor.clone();
+                    let explicit_acc = explicit_tls_acceptor.clone();
+                    let auto_acc = auto_tls_acceptor.clone();
                     tokio::spawn(async move {
                         let builder = AutoConnBuilder::new(TokioExecutor::new());
-                        if let Some(acc) = acceptor {
+                        if let Some(acc) = explicit_acc {
                             if let Ok(tls_stream) = acc.accept(stream).await {
                                 let peer_subject: Option<Arc<str>> = tls_stream
                                     .get_ref()
@@ -1062,17 +1064,43 @@ where
                                         Ok::<_, Infallible>(handle_request(req, st, peer).await)
                                     }
                                 });
-                                let _ =
-                                    builder.serve_connection_with_upgrades(TokioIo::new(tls_stream), svc).await;
+                                let _ = builder
+                                    .serve_connection_with_upgrades(TokioIo::new(tls_stream), svc)
+                                    .await;
                             }
                         } else {
-                            let svc = service_fn(move |req: Request<Incoming>| {
-                                let st = Arc::clone(&st);
-                                async move {
-                                    Ok::<_, Infallible>(handle_request(req, st, None).await)
+                            // Peek the first byte: 0x16 indicates a TLS Handshake record (ClientHello).
+                            let mut peek_buf = [0u8; 1];
+                            let is_tls = matches!(
+                                stream.peek(&mut peek_buf).await,
+                                Ok(1) if peek_buf[0] == 0x16
+                            );
+                            if is_tls {
+                                if let Ok(tls_stream) = auto_acc.accept(stream).await {
+                                    let svc = service_fn(move |req: Request<Incoming>| {
+                                        let st = Arc::clone(&st);
+                                        async move {
+                                            Ok::<_, Infallible>(handle_request(req, st, None).await)
+                                        }
+                                    });
+                                    let _ = builder
+                                        .serve_connection_with_upgrades(
+                                            TokioIo::new(tls_stream),
+                                            svc,
+                                        )
+                                        .await;
                                 }
-                            });
-                            let _ = builder.serve_connection_with_upgrades(TokioIo::new(stream), svc).await;
+                            } else {
+                                let svc = service_fn(move |req: Request<Incoming>| {
+                                    let st = Arc::clone(&st);
+                                    async move {
+                                        Ok::<_, Infallible>(handle_request(req, st, None).await)
+                                    }
+                                });
+                                let _ = builder
+                                    .serve_connection_with_upgrades(TokioIo::new(stream), svc)
+                                    .await;
+                            }
                         }
                     });
                 }
@@ -6367,6 +6395,75 @@ mod tests {
         .await;
         assert_eq!(st_s, 200);
         assert_eq!(body_s, "sidecar-ok\n");
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn k8s_http_shim_dual_http_and_https_with_cluster_ca() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // 1. Plain HTTP GET /version succeeds on the listener.
+        let (st_http, body_http) = http_req(addr, "GET", "/version", None).await;
+        assert_eq!(st_http, 200, "plain HTTP /version failed: {body_http}");
+        let v_http: Value = serde_json::from_str(&body_http).unwrap();
+        assert_eq!(v_http["major"], "1");
+
+        // 2. Fetch the cluster Root CA from kube-root-ca.crt ConfigMap.
+        let (st_cm, cm_body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/configmaps/kube-root-ca.crt",
+            None,
+        )
+        .await;
+        assert_eq!(st_cm, 200, "kube-root-ca.crt lookup failed: {cm_body}");
+        let cm: Value = serde_json::from_str(&cm_body).unwrap();
+        let ca_pem = cm["data"]["ca.crt"]
+            .as_str()
+            .expect("kube-root-ca.crt missing data.ca.crt");
+
+        // 3. Connect via HTTPS to the SAME listener, verifying the server cert strictly
+        //    against kube-root-ca.crt for both IP (127.0.0.1) and DNS (kubernetes.default.svc).
+        let client_cfg = tachyk_security::build_ca_client_tls_config(ca_pem)
+            .expect("failed to build client TLS config from kube-root-ca.crt");
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+
+        for server_name in ["127.0.0.1", "kubernetes.default.svc"] {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let sni = rustls::pki_types::ServerName::try_from(server_name.to_string()).unwrap();
+            let mut tls = connector
+                .connect(sni, tcp)
+                .await
+                .unwrap_or_else(|e| panic!("TLS handshake failed for {server_name}: {e}"));
+            let req = format!(
+                "GET /version HTTP/1.1\r\nHost: {server_name}\r\nConnection: close\r\n\r\n"
+            );
+            tls.write_all(req.as_bytes()).await.unwrap();
+            tls.flush().await.unwrap();
+            let mut resp = Vec::new();
+            tls.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.starts_with("HTTP/1.1 200 OK"),
+                "HTTPS /version failed for {server_name}: {text}"
+            );
+            let body_start = text.find("\r\n\r\n").unwrap() + 4;
+            let v_https: Value = serde_json::from_str(&text[body_start..]).unwrap();
+            assert_eq!(v_https["major"], "1");
+        }
 
         let _ = tx.send(());
         let _ = srv.await;

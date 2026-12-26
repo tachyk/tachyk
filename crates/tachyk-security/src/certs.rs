@@ -36,6 +36,112 @@ pub fn generate_root_ca_pem() -> Result<String, SecurityError> {
     Ok(ca_cert.pem())
 }
 
+/// Self-contained cluster Root CA PEM and leaf server TLS configuration.
+#[derive(Clone)]
+pub struct ClusterTlsBundle {
+    pub ca_cert_pem: String,
+    pub server_config: Arc<ServerConfig>,
+}
+
+fn detect_host_ip() -> Option<IpAddr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("1.1.1.1:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_unspecified() || ip.is_loopback() {
+        None
+    } else {
+        Some(ip)
+    }
+}
+
+/// Generates a self-signed cluster Root CA and a leaf server certificate signed by that CA
+/// with SANs covering loopback, `10.96.0.1`, `kubernetes.default.svc.cluster.local`,
+/// any non-unspecified `extra_ips`, and the detected primary host IP.
+pub fn generate_cluster_tls_bundle(
+    extra_ips: &[IpAddr],
+) -> Result<ClusterTlsBundle, SecurityError> {
+    let ca_params = build_ca_params();
+    let ca_key = KeyPair::generate()?;
+    let ca_cert = ca_params.self_signed(&ca_key)?;
+    let ca_cert_pem = ca_cert.pem();
+
+    let mut srv_params = CertificateParams::default();
+    let mut srv_dn = DistinguishedName::new();
+    srv_dn.push(DnType::CommonName, "kube-apiserver");
+    srv_params.distinguished_name = srv_dn;
+
+    let mut sans = vec![
+        SanType::DnsName("localhost".try_into()?),
+        SanType::DnsName("kubernetes".try_into()?),
+        SanType::DnsName("kubernetes.default".try_into()?),
+        SanType::DnsName("kubernetes.default.svc".try_into()?),
+        SanType::DnsName("kubernetes.default.svc.cluster.local".try_into()?),
+    ];
+    let mut ips = vec![
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::new(10, 96, 0, 1)),
+    ];
+    if let Some(host_ip) = detect_host_ip()
+        && !ips.contains(&host_ip)
+    {
+        ips.push(host_ip);
+    }
+    for &ip in extra_ips {
+        if !ip.is_unspecified() && !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    for ip in ips {
+        sans.push(SanType::IpAddress(ip));
+    }
+    srv_params.subject_alt_names = sans;
+    srv_params.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::KeyEncipherment,
+    ];
+    srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+
+    let srv_key = KeyPair::generate()?;
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key)?;
+
+    let cert_chain = vec![srv_cert.der().clone()];
+    let key_der =
+        PrivateKeyDer::try_from(srv_key.serialize_der()).map_err(|_| SecurityError::MissingKey)?;
+
+    let provider = aws_lc_rs_provider();
+    let mut cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
+        .with_no_client_auth()
+        .with_single_cert(cert_chain, key_der)?;
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
+    Ok(ClusterTlsBundle {
+        ca_cert_pem,
+        server_config: Arc::new(cfg),
+    })
+}
+
+/// Builds a TLS `ClientConfig` trusting only the PEM-encoded CA certificates in `ca_pem`.
+pub fn build_ca_client_tls_config(ca_pem: &str) -> Result<Arc<ClientConfig>, SecurityError> {
+    let mut reader = BufReader::new(ca_pem.as_bytes());
+    let ca_certs: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>()?;
+    if ca_certs.is_empty() {
+        return Err(SecurityError::MissingCert);
+    }
+    let mut roots = RootCertStore::empty();
+    for c in ca_certs {
+        roots.add(c)?;
+    }
+    let provider = aws_lc_rs_provider();
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
 /// Generates a self-contained cluster PKI in `out_dir` with zero external `openssl` dependency:
 /// - `ca.crt` / `ca.key` (Root CA)
 /// - `server.crt` / `server.key` (SANs: localhost, 127.0.0.1, ::1, tachyk.local)
