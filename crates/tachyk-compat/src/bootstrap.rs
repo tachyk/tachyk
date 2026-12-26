@@ -268,6 +268,56 @@ pub(crate) fn bootstrap_cluster_resources(store: &Store) {
         }]
     });
     put_if_missing(store, eps_key, eps_obj);
+
+    // Bootstrap default networking.k8s.io/v1 ServiceCIDR ("kubernetes") and IPAddress for default/kubernetes
+    let cidr_key = "k8s/networking.k8s.io/v1/servicecidrs/_cluster/kubernetes";
+    let cidr_obj = json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "ServiceCIDR",
+        "metadata": {
+            "name": "kubernetes",
+            "uid": synthetic_uid("servicecidr:kubernetes"),
+            "creationTimestamp": ts,
+        },
+        "spec": {
+            "cidrs": [crate::networking::DEFAULT_SERVICE_CIDR]
+        },
+        "status": {
+            "conditions": [{
+                "type": "Ready",
+                "status": "True",
+                "lastTransitionTime": ts,
+                "reason": "Ready",
+                "message": "Kubernetes default ServiceCIDR is ready"
+            }]
+        }
+    });
+    put_if_missing(store, cidr_key, cidr_obj);
+
+    let ip_key =
+        format!("k8s/networking.k8s.io/v1/ipaddresses/_cluster/{KUBERNETES_SERVICE_CLUSTER_IP}");
+    let ip_obj = json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "IPAddress",
+        "metadata": {
+            "name": KUBERNETES_SERVICE_CLUSTER_IP,
+            "uid": synthetic_uid(&format!("ipaddress:{KUBERNETES_SERVICE_CLUSTER_IP}")),
+            "creationTimestamp": ts,
+            "labels": {
+                "kubernetes.io/service-name": "kubernetes",
+                "kubernetes.io/service-namespace": "default"
+            }
+        },
+        "spec": {
+            "parentRef": {
+                "group": "",
+                "resource": "services",
+                "namespace": "default",
+                "name": "kubernetes"
+            }
+        }
+    });
+    put_if_missing(store, &ip_key, ip_obj);
 }
 
 fn format_cpu_quantity(millis: u64) -> String {

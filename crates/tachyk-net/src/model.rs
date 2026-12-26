@@ -30,6 +30,7 @@ pub enum LbPolicy {
     #[default]
     RoundRobin = 1,
     LeastConn = 2,
+    ClientIp = 3,
 }
 
 impl LbPolicy {
@@ -37,6 +38,7 @@ impl LbPolicy {
         match v {
             1 => Ok(Self::RoundRobin),
             2 => Ok(Self::LeastConn),
+            3 => Ok(Self::ClientIp),
             _ => Err(NetModelError::Malformed("invalid lb policy")),
         }
     }
@@ -49,6 +51,7 @@ impl FromStr for LbPolicy {
         match s.to_ascii_lowercase().as_str() {
             "round-robin" | "roundrobin" | "rr" => Ok(Self::RoundRobin),
             "least-conn" | "leastconn" | "lc" => Ok(Self::LeastConn),
+            "client-ip" | "clientip" => Ok(Self::ClientIp),
             other => Err(format!(
                 "unknown lb policy '{other}' (expected: round-robin, least-conn)"
             )),
@@ -61,6 +64,7 @@ impl fmt::Display for LbPolicy {
         match self {
             Self::RoundRobin => f.write_str("round-robin"),
             Self::LeastConn => f.write_str("least-conn"),
+            Self::ClientIp => f.write_str("client-ip"),
         }
     }
 }
