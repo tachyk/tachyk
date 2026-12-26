@@ -2140,7 +2140,7 @@ mod tests {
             )
             .unwrap();
 
-        let mut pod = json!({
+        let pod = json!({
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": { "name": "bin-env-pod", "namespace": "default" },
@@ -2188,7 +2188,7 @@ mod tests {
             6443,
             "default",
             "bin-env-pod",
-            &mut pod,
+            &pod,
             "node-1",
         );
         assert_ne!(
