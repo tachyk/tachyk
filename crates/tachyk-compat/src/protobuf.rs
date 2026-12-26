@@ -2076,6 +2076,112 @@ fn decode_volume(buf: &[u8]) -> Result<Value, String> {
                                                         Value::Object(tm),
                                                     );
                                                 }
+                                                (5, 2) => {
+                                                    let mut cr = PbReader::new(vpr.read_bytes()?);
+                                                    let mut cm = Map::new();
+                                                    while !cr.is_eof() {
+                                                        let (cf, cwt) = cr.read_tag()?;
+                                                        match (cf, cwt) {
+                                                            (1, 2) => insert_non_empty(
+                                                                &mut cm,
+                                                                "name",
+                                                                cr.read_string()?,
+                                                            ),
+                                                            (2, 2) => insert_non_empty(
+                                                                &mut cm,
+                                                                "signerName",
+                                                                cr.read_string()?,
+                                                            ),
+                                                            (3, 2) => {
+                                                                cm.insert(
+                                                                    "labelSelector".to_string(),
+                                                                    decode_label_selector(
+                                                                        cr.read_bytes()?,
+                                                                    )?,
+                                                                );
+                                                            }
+                                                            (4, 0) => {
+                                                                cm.insert(
+                                                                    "optional".to_string(),
+                                                                    Value::Bool(
+                                                                        cr.read_varint()? != 0,
+                                                                    ),
+                                                                );
+                                                            }
+                                                            (5, 2) => insert_non_empty(
+                                                                &mut cm,
+                                                                "path",
+                                                                cr.read_string()?,
+                                                            ),
+                                                            _ => cr.skip_field(cwt)?,
+                                                        }
+                                                    }
+                                                    src.insert(
+                                                        "clusterTrustBundle".to_string(),
+                                                        Value::Object(cm),
+                                                    );
+                                                }
+                                                (6, 2) => {
+                                                    let mut pr = PbReader::new(vpr.read_bytes()?);
+                                                    let mut pm = Map::new();
+                                                    let mut user_ann = Map::new();
+                                                    while !pr.is_eof() {
+                                                        let (pf, pwt) = pr.read_tag()?;
+                                                        match (pf, pwt) {
+                                                            (1, 2) => insert_non_empty(
+                                                                &mut pm,
+                                                                "signerName",
+                                                                pr.read_string()?,
+                                                            ),
+                                                            (2, 2) => insert_non_empty(
+                                                                &mut pm,
+                                                                "keyType",
+                                                                pr.read_string()?,
+                                                            ),
+                                                            (3, 0) => {
+                                                                pm.insert(
+                                                                    "maxExpirationSeconds"
+                                                                        .to_string(),
+                                                                    json!(pr.read_varint()? as i32),
+                                                                );
+                                                            }
+                                                            (4, 2) => insert_non_empty(
+                                                                &mut pm,
+                                                                "credentialBundlePath",
+                                                                pr.read_string()?,
+                                                            ),
+                                                            (5, 2) => insert_non_empty(
+                                                                &mut pm,
+                                                                "keyPath",
+                                                                pr.read_string()?,
+                                                            ),
+                                                            (6, 2) => insert_non_empty(
+                                                                &mut pm,
+                                                                "certificateChainPath",
+                                                                pr.read_string()?,
+                                                            ),
+                                                            (7, 2) => {
+                                                                let (k, v) =
+                                                                    read_map_string_string(
+                                                                        pr.read_bytes()?,
+                                                                    )?;
+                                                                user_ann
+                                                                    .insert(k, Value::String(v));
+                                                            }
+                                                            _ => pr.skip_field(pwt)?,
+                                                        }
+                                                    }
+                                                    if !user_ann.is_empty() {
+                                                        pm.insert(
+                                                            "userAnnotations".to_string(),
+                                                            Value::Object(user_ann),
+                                                        );
+                                                    }
+                                                    src.insert(
+                                                        "podCertificate".to_string(),
+                                                        Value::Object(pm),
+                                                    );
+                                                }
                                                 _ => vpr.skip_field(vpwt)?,
                                             }
                                         }

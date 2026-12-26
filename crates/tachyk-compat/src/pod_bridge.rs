@@ -816,6 +816,18 @@ pub(crate) fn resolve_pod_volumes(
                                 merged.insert(f.path.clone(), f);
                             }
                         }
+                        if let Some(ctb) = src.get("clusterTrustBundle").and_then(Value::as_object)
+                        {
+                            for f in load_cluster_trust_bundle_entries(store, ctb, default_mode)? {
+                                merged.insert(f.path.clone(), f);
+                            }
+                        }
+                        if let Some(pc) = src.get("podCertificate").and_then(Value::as_object) {
+                            for f in load_pod_certificate_entries(pod, ns, name, pc, default_mode)?
+                            {
+                                merged.insert(f.path.clone(), f);
+                            }
+                        }
                     }
                 }
                 volumes.push(MaterializedVolume {
@@ -2716,6 +2728,219 @@ fn serialize_k8s_container_probes(container: &Value) -> Option<String> {
     .ok()
 }
 
+fn ctb_matches_label_selector(ctb: &Value, selector: &Value) -> bool {
+    let Some(sel_obj) = selector.as_object() else {
+        return false;
+    };
+    let labels = ctb
+        .get("metadata")
+        .and_then(|m| m.get("labels"))
+        .and_then(Value::as_object);
+    if let Some(ml) = sel_obj.get("matchLabels").and_then(Value::as_object) {
+        for (k, v) in ml {
+            if labels.and_then(|l| l.get(k)) != Some(v) {
+                return false;
+            }
+        }
+    }
+    if let Some(exprs) = sel_obj.get("matchExpressions").and_then(Value::as_array) {
+        for expr in exprs {
+            let key = expr.get("key").and_then(Value::as_str).unwrap_or("");
+            let op = expr.get("operator").and_then(Value::as_str).unwrap_or("");
+            let vals: Vec<&str> = expr
+                .get("values")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let actual = labels.and_then(|l| l.get(key)).and_then(Value::as_str);
+            let ok = match op {
+                "In" => actual.is_some_and(|v| vals.contains(&v)),
+                "NotIn" => actual.is_none_or(|v| !vals.contains(&v)),
+                "Exists" => actual.is_some(),
+                "DoesNotExist" => actual.is_none(),
+                _ => true,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn load_cluster_trust_bundle_entries(
+    store: &Store,
+    ctb_src: &Map<String, Value>,
+    default_mode: Option<u32>,
+) -> Result<Vec<MaterializedFile>, String> {
+    let path = ctb_src
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("trust-bundle.pem");
+    let optional = ctb_src
+        .get("optional")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let target_name = ctb_src
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let target_signer = ctb_src
+        .get("signerName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let label_selector = ctb_src.get("labelSelector");
+
+    let mut matched_bundles: Vec<(String, String)> = Vec::new();
+    for prefix in [
+        "k8s/certificates.k8s.io/v1/clustertrustbundles/_cluster/",
+        "k8s/certificates.k8s.io/v1beta1/clustertrustbundles/_cluster/",
+    ] {
+        for entry in store.list_prefix(prefix.as_bytes()) {
+            let Ok(obj) = serde_json::from_slice::<Value>(&entry.value) else {
+                continue;
+            };
+            let cname = obj
+                .get("metadata")
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let signer = obj
+                .get("spec")
+                .and_then(|s| s.get("signerName"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let bundle = obj
+                .get("spec")
+                .and_then(|s| s.get("trustBundle"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if let Some(want_name) = target_name {
+                if cname == want_name {
+                    matched_bundles.push((cname.to_string(), bundle.to_string()));
+                }
+            } else if let Some(want_signer) = target_signer
+                && signer == want_signer
+                && let Some(sel) = label_selector
+                && !sel.is_null()
+                && ctb_matches_label_selector(&obj, sel)
+            {
+                matched_bundles.push((cname.to_string(), bundle.to_string()));
+            }
+        }
+    }
+
+    if matched_bundles.is_empty() {
+        if optional {
+            return Ok(vec![MaterializedFile {
+                path: path.to_string(),
+                content_b64: BASE64_STD.encode(b""),
+                mode: default_mode,
+            }]);
+        }
+        return Err(format!(
+            "missing required ClusterTrustBundle (name={:?}, signerName={:?})",
+            target_name, target_signer
+        ));
+    }
+
+    matched_bundles.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut combined = String::new();
+    for (_, b) in matched_bundles {
+        let trimmed = b.trim();
+        if !trimmed.is_empty() {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(trimmed);
+            combined.push('\n');
+        }
+    }
+    Ok(vec![MaterializedFile {
+        path: path.to_string(),
+        content_b64: BASE64_STD.encode(combined.as_bytes()),
+        mode: default_mode,
+    }])
+}
+
+fn load_pod_certificate_entries(
+    pod: &Value,
+    ns: &str,
+    pod_name: &str,
+    pc_src: &Map<String, Value>,
+    default_mode: Option<u32>,
+) -> Result<Vec<MaterializedFile>, String> {
+    let signer_name = pc_src
+        .get("signerName")
+        .and_then(Value::as_str)
+        .unwrap_or("kubernetes.io/kube-apiserver-client");
+    let max_exp = pc_src
+        .get("maxExpirationSeconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(86_400);
+    let sa_name = pod
+        .get("spec")
+        .and_then(|s| s.get("serviceAccountName"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let mut user_ann = BTreeMap::new();
+    if let Some(m) = pc_src.get("userAnnotations").and_then(Value::as_object) {
+        for (k, v) in m {
+            if let Some(s) = v.as_str() {
+                user_ann.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    let issued = tachyk_security::issue_pod_certificate_pem(
+        signer_name,
+        ns,
+        pod_name,
+        sa_name,
+        max_exp,
+        &user_ann,
+    )
+    .map_err(|e| format!("failed to issue PodCertificate: {e}"))?;
+
+    let mut files = Vec::new();
+    if let Some(bundle_path) = pc_src
+        .get("credentialBundlePath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let bundle = format!("{}{}", issued.private_key_pem, issued.cert_chain_pem);
+        files.push(MaterializedFile {
+            path: bundle_path.to_string(),
+            content_b64: BASE64_STD.encode(bundle.as_bytes()),
+            mode: default_mode,
+        });
+    }
+    if let Some(key_path) = pc_src
+        .get("keyPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        files.push(MaterializedFile {
+            path: key_path.to_string(),
+            content_b64: BASE64_STD.encode(issued.private_key_pem.as_bytes()),
+            mode: default_mode,
+        });
+    }
+    if let Some(chain_path) = pc_src
+        .get("certificateChainPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        files.push(MaterializedFile {
+            path: chain_path.to_string(),
+            content_b64: BASE64_STD.encode(issued.cert_chain_pem.as_bytes()),
+            mode: default_mode,
+        });
+    }
+    Ok(files)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3345,5 +3570,96 @@ mod tests {
             resolve_resource_field_ref(&pod, &pod["spec"]["containers"][0], &rf),
             "1"
         );
+    }
+
+    #[test]
+    fn projects_cluster_trust_bundle_and_pod_certificate_volumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let signer = TokenSigner::new_random();
+
+        let ctb = json!({
+            "apiVersion": "certificates.k8s.io/v1",
+            "kind": "ClusterTrustBundle",
+            "metadata": { "name": "ctb-1", "labels": { "env": "test" } },
+            "spec": {
+                "signerName": "example.com/signer",
+                "trustBundle": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+            }
+        });
+        store
+            .put(
+                b"k8s/certificates.k8s.io/v1/clustertrustbundles/_cluster/ctb-1".to_vec(),
+                serde_json::to_vec(&ctb).unwrap(),
+            )
+            .unwrap();
+
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "p1", "namespace": "default" },
+            "spec": {
+                "containers": [{ "name": "c", "image": "busybox" }],
+                "volumes": [{
+                    "name": "certs",
+                    "projected": {
+                        "sources": [
+                            {
+                                "clusterTrustBundle": {
+                                    "signerName": "example.com/signer",
+                                    "labelSelector": { "matchLabels": { "env": "test" } },
+                                    "path": "ca.pem"
+                                }
+                            },
+                            {
+                                "podCertificate": {
+                                    "signerName": "example.com/signer",
+                                    "maxExpirationSeconds": 3600,
+                                    "credentialBundlePath": "bundle.pem",
+                                    "userAnnotations": { "spiffe-path": "custom/workload" }
+                                }
+                            }
+                        ]
+                    }
+                }]
+            }
+        });
+        let (vols, _) = resolve_pod_volumes(&store, &signer, "default", "p1", &pod).unwrap();
+        let cert_vol = vols.iter().find(|v| v.name == "certs").unwrap();
+        let ca_file = cert_vol.files.iter().find(|f| f.path == "ca.pem").unwrap();
+        let ca_text = String::from_utf8(BASE64_STD.decode(&ca_file.content_b64).unwrap()).unwrap();
+        assert!(ca_text.contains("BEGIN CERTIFICATE"));
+        let bundle_file = cert_vol
+            .files
+            .iter()
+            .find(|f| f.path == "bundle.pem")
+            .unwrap();
+        let bundle_text =
+            String::from_utf8(BASE64_STD.decode(&bundle_file.content_b64).unwrap()).unwrap();
+        assert!(bundle_text.contains("BEGIN PRIVATE KEY"));
+        assert!(bundle_text.contains("BEGIN CERTIFICATE"));
+
+        // Missing required CTB returns Err
+        let bad_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "p2", "namespace": "default" },
+            "spec": {
+                "containers": [{ "name": "c", "image": "busybox" }],
+                "volumes": [{
+                    "name": "missing",
+                    "projected": {
+                        "sources": [{
+                            "clusterTrustBundle": {
+                                "name": "does-not-exist",
+                                "optional": false,
+                                "path": "ca.pem"
+                            }
+                        }]
+                    }
+                }]
+            }
+        });
+        assert!(resolve_pod_volumes(&store, &signer, "default", "p2", &bad_pod).is_err());
     }
 }

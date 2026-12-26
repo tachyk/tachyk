@@ -1489,6 +1489,42 @@ fn validate_pod_sysctls(pod: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_pod_certificate_volumes(pod: &Value) -> Result<(), String> {
+    let Some(volumes) = pod
+        .get("spec")
+        .and_then(|s| s.get("volumes"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(());
+    };
+    for vol in volumes {
+        let Some(sources) = vol
+            .get("projected")
+            .and_then(|p| p.get("sources"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for src in sources {
+            if let Some(pc) = src.get("podCertificate").and_then(Value::as_object)
+                && let Some(max_exp) = pc.get("maxExpirationSeconds").and_then(Value::as_i64)
+            {
+                if max_exp < 3600 {
+                    return Err(format!(
+                        "Pod is invalid: spec.volumes.projected.sources.podCertificate.maxExpirationSeconds: Invalid value: {max_exp}: must be greater than or equal to 3600"
+                    ));
+                }
+                if max_exp > 7_862_400 {
+                    return Err(format!(
+                        "Pod is invalid: spec.volumes.projected.sources.podCertificate.maxExpirationSeconds: Invalid value: {max_exp}: must be less than or equal to 7862400"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_and_apply_runtime_class(store: &Store, pod: &mut Value) -> Result<(), String> {
     let Some(rc_name) = pod
         .get("spec")
@@ -3431,7 +3467,9 @@ async fn dispatch_request(
                 );
             }
             if route.group == "v1" && route.plural == "pods" {
-                if let Err(msg) = validate_pod_sysctls(&obj) {
+                if let Err(msg) =
+                    validate_pod_sysctls(&obj).and_then(|()| validate_pod_certificate_volumes(&obj))
+                {
                     let err = k8s_status_error(422, "Invalid", &msg);
                     return json_value_response(
                         StatusCode::UNPROCESSABLE_ENTITY,
@@ -4313,6 +4351,22 @@ fn sync_after_write(
     };
     match (group, plural) {
         ("v1", "secrets" | "configmaps") => {
+            if plural == "configmaps" && name == "kube-root-ca.crt" {
+                let ns_key = storage_key("v1", "namespaces", None, ns_name);
+                let is_terminating = state
+                    .store
+                    .get(ns_key.as_bytes())
+                    .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+                    .is_some_and(|n| {
+                        n.get("status")
+                            .and_then(|s| s.get("phase"))
+                            .and_then(Value::as_str)
+                            == Some("Terminating")
+                    });
+                if !is_terminating {
+                    ensure_kube_root_ca_configmap(&state.store, ns_name);
+                }
+            }
             refresh_namespace_pod_volumes(
                 &state.store,
                 &state.token_signer,
@@ -4412,6 +4466,22 @@ fn sync_after_delete(
     };
     match (group, plural) {
         ("v1", "secrets" | "configmaps") => {
+            if plural == "configmaps" && name == "kube-root-ca.crt" {
+                let ns_key = storage_key("v1", "namespaces", None, ns_name);
+                let is_terminating = state
+                    .store
+                    .get(ns_key.as_bytes())
+                    .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+                    .is_some_and(|n| {
+                        n.get("status")
+                            .and_then(|s| s.get("phase"))
+                            .and_then(Value::as_str)
+                            == Some("Terminating")
+                    });
+                if !is_terminating {
+                    ensure_kube_root_ca_configmap(&state.store, ns_name);
+                }
+            }
             refresh_namespace_pod_volumes(
                 &state.store,
                 &state.token_signer,
