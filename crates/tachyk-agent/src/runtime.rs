@@ -1945,7 +1945,7 @@ mod oci_tests {
             mounts
                 .iter()
                 .any(|m| m["destination"] == "/cache" && m["type"] == "tmpfs"),
-            "expected tmpfs mount for Memory emptyDir: {cfg_str}"
+            "expected tmpfs mount for Memory emptyDir"
         );
     }
 
