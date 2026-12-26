@@ -301,6 +301,74 @@ pub struct PodProbeConfig {
     pub readiness: Option<ProbeSpec>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleHookHandler {
+    #[serde(default)]
+    pub action: Option<ProbeAction>,
+    #[serde(default)]
+    pub sleep_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PodLifecycleConfig {
+    #[serde(default)]
+    pub post_start: Option<LifecycleHookHandler>,
+    #[serde(default)]
+    pub pre_stop: Option<LifecycleHookHandler>,
+}
+
+impl PodLifecycleConfig {
+    pub fn rewrite_exec_for_oci(&mut self, oci_bin: &std::path::Path, cid: &str) {
+        let bin = oci_bin.to_string_lossy().into_owned();
+        let rewrite = |handler: &mut LifecycleHookHandler| {
+            if let Some(ProbeAction::Exec {
+                command,
+                working_dir,
+                ..
+            }) = handler.action.as_mut()
+                && !command.is_empty()
+            {
+                let mut wrapped = Vec::with_capacity(command.len() + 3);
+                wrapped.push(bin.clone());
+                wrapped.push("exec".to_string());
+                wrapped.push(cid.to_string());
+                wrapped.append(command);
+                *command = wrapped;
+                *working_dir = None;
+            }
+        };
+        if let Some(h) = self.post_start.as_mut() {
+            rewrite(h);
+        }
+        if let Some(h) = self.pre_stop.as_mut() {
+            rewrite(h);
+        }
+    }
+}
+
+pub async fn execute_lifecycle_hook(
+    handler: &LifecycleHookHandler,
+    timeout: Duration,
+) -> ProbeCheckOutcome {
+    if let Some(secs) = handler.sleep_seconds {
+        let dur = Duration::from_secs(secs).min(timeout);
+        tokio::time::sleep(dur).await;
+        return ProbeCheckOutcome {
+            success: true,
+            detail: format!("sleep {secs}s ok"),
+            latency_ms: dur.as_millis() as u64,
+        };
+    }
+    if let Some(ref action) = handler.action {
+        return execute_probe(action, timeout).await;
+    }
+    ProbeCheckOutcome {
+        success: true,
+        detail: "empty lifecycle hook".to_string(),
+        latency_ms: 0,
+    }
+}
+
 impl PodProbeConfig {
     /// Rewrites any `Exec` probe action to run inside the OCI container via `<oci_bin> exec <cid> -- <cmd...>`.
     pub fn rewrite_exec_for_oci(&mut self, oci_bin: &std::path::Path, cid: &str) {
