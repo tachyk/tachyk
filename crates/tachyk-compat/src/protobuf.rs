@@ -356,6 +356,7 @@ pub(crate) fn decode_k8s_protobuf(
         "Status" => decode_status(raw, &mut root)?,
         "Eviction" => decode_eviction(raw, &mut root)?,
         "TokenRequest" => decode_token_request(raw, &mut root)?,
+        "TokenReview" => decode_token_review(raw, &mut root)?,
         "Lease" => decode_lease(raw, &mut root)?,
         "Event" => decode_event(raw, &mut root)?,
         "ResourceQuota" => decode_resource_quota(raw, &mut root)?,
@@ -2762,6 +2763,41 @@ fn decode_token_request(raw: &[u8], root: &mut Map<String, Value>) -> Result<(),
                                 json!(sr.read_varint()? as i64),
                             );
                         }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !audiences.is_empty() {
+                    spec.insert("audiences".to_string(), Value::Array(audiences));
+                }
+                if !spec.is_empty() {
+                    root.insert("spec".to_string(), Value::Object(spec));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_token_review(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                let mut audiences = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => {
+                            spec.insert("token".to_string(), Value::String(sr.read_string()?));
+                        }
+                        (2, 2) => audiences.push(Value::String(sr.read_string()?)),
                         _ => sr.skip_field(swt)?,
                     }
                 }

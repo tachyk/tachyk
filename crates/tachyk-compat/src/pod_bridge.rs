@@ -1574,6 +1574,19 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
     let k8s_key = format!("k8s/v1/pods/{}/{}", native.namespace, native.name);
     let entry = store.get(k8s_key.as_bytes())?;
     let mut k8s_pod = serde_json::from_slice::<Value>(&entry.value).ok()?;
+    if k8s_pod
+        .get("status")
+        .and_then(|s| s.get("phase"))
+        .and_then(Value::as_str)
+        == Some("Failed")
+        && k8s_pod
+            .get("status")
+            .and_then(|s| s.get("reason"))
+            .and_then(Value::as_str)
+            == Some("DeadlineExceeded")
+    {
+        return None;
+    }
 
     let target_phase = match native.phase {
         PodPhase::Pending | PodPhase::Scheduled | PodPhase::Starting => "Pending",
@@ -1715,6 +1728,153 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
     None
 }
 
+/// Terminates any non-terminal Pod whose `spec.activeDeadlineSeconds` has elapsed since
+/// `status.startTime` (or `metadata.creationTimestamp`), setting `status.phase = "Failed"`
+/// and `status.reason = "DeadlineExceeded"` and marking the native pod `Failed` so the
+/// node agent stops its containers.
+pub(crate) fn enforce_pod_active_deadlines(
+    store: &Store,
+    endpoint_registry: &tachyk_net::EndpointRegistry,
+    now_secs: i64,
+) -> usize {
+    const DEADLINE_MSG: &str = "Pod was active on the node longer than the specified deadline";
+    let ts = now_rfc3339();
+    let mut terminated = 0usize;
+
+    for entry in store.list_prefix(b"k8s/v1/pods/") {
+        let Ok(mut pod) = serde_json::from_slice::<Value>(&entry.value) else {
+            continue;
+        };
+        let phase = pod
+            .get("status")
+            .and_then(|s| s.get("phase"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if phase == "Succeeded" || phase == "Failed" {
+            continue;
+        }
+        let Some(deadline_secs) = pod
+            .get("spec")
+            .and_then(|s| s.get("activeDeadlineSeconds"))
+            .and_then(Value::as_i64)
+            .filter(|&d| d >= 0)
+        else {
+            continue;
+        };
+        let start_str = pod
+            .get("status")
+            .and_then(|s| s.get("startTime"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                pod.get("metadata")
+                    .and_then(|m| m.get("creationTimestamp"))
+                    .and_then(Value::as_str)
+            });
+        let Some(start_secs) = start_str.and_then(crate::controllers::parse_rfc3339_epoch_secs)
+        else {
+            continue;
+        };
+        if now_secs < start_secs.saturating_add(deadline_secs) {
+            continue;
+        }
+
+        let ns = pod
+            .get("metadata")
+            .and_then(|m| m.get("namespace"))
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+            .to_string();
+        let name = pod
+            .get("metadata")
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+
+        let mut new_status = pod
+            .get("status")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        new_status.insert("phase".to_string(), Value::String("Failed".to_string()));
+        new_status.insert(
+            "reason".to_string(),
+            Value::String("DeadlineExceeded".to_string()),
+        );
+        new_status.insert(
+            "message".to_string(),
+            Value::String(DEADLINE_MSG.to_string()),
+        );
+
+        let mut conds = new_status
+            .get("conditions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        upsert_condition(&mut conds, "ContainersReady", "False", &ts);
+        upsert_condition(&mut conds, "Ready", "False", &ts);
+        new_status.insert("conditions".to_string(), Value::Array(conds));
+
+        if let Some(cstats) = new_status
+            .get_mut("containerStatuses")
+            .and_then(Value::as_array_mut)
+        {
+            for cs in cstats.iter_mut() {
+                if let Some(obj) = cs.as_object_mut() {
+                    obj.insert("ready".to_string(), json!(false));
+                    obj.insert("started".to_string(), json!(false));
+                    obj.insert(
+                        "state".to_string(),
+                        json!({
+                            "terminated": {
+                                "exitCode": 137,
+                                "reason": "DeadlineExceeded",
+                                "message": DEADLINE_MSG,
+                                "finishedAt": ts,
+                            }
+                        }),
+                    );
+                }
+            }
+        }
+
+        if let Some(root) = pod.as_object_mut() {
+            root.insert("status".to_string(), Value::Object(new_status));
+            if let Some(md) = root.get_mut("metadata").and_then(Value::as_object_mut) {
+                md.insert(
+                    "resourceVersion".to_string(),
+                    Value::String((store.current_revision() + 1).to_string()),
+                );
+            }
+        }
+
+        if let Ok(encoded) = serde_json::to_vec(&pod) {
+            let _ = store.put(entry.key.clone(), encoded);
+        }
+
+        let nkey = pod_key(&ns, &name);
+        if let Some(nentry) = store.get(nkey.as_bytes())
+            && let Ok(mut native) = Pod::decode(&nentry.value)
+            && !matches!(native.phase, PodPhase::Succeeded | PodPhase::Failed)
+        {
+            native.phase = PodPhase::Failed;
+            native.runtime_status.exit_code = Some(137);
+            native.runtime_status.reason = Some("DeadlineExceeded".to_string());
+            native.runtime_status.message = Some(DEADLINE_MSG.to_string());
+            let _ = store.put(nkey.into_bytes(), native.encode());
+        }
+
+        crate::networking::on_pod_changed(store, endpoint_registry, &ns, &pod, &ts);
+        crate::controllers::reconcile_on_pod_event(store, endpoint_registry, &ns, &pod, &ts);
+        terminated += 1;
+    }
+
+    terminated
+}
+
 /// Spawns a background watcher that projects native `tachyk-agent` Pod status updates
 /// from `pods/<ns>/<name>` and `pod_containers/<ns>/<name>` back into `k8s/v1/pods/<ns>/<name>`
 /// and triggers owning workload controllers (e.g. Jobs, ReplicaSets) to reconcile.
@@ -1728,10 +1888,19 @@ pub(crate) fn spawn_native_pod_status_projector(
     let mut watch_pods = store.watch(PODS_PREFIX.to_vec());
     let mut watch_containers = store.watch(POD_CONTAINERS_PREFIX.as_bytes().to_vec());
     tokio::spawn(async move {
+        let mut deadline_tick = tokio::time::interval(std::time::Duration::from_millis(500));
+        deadline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
                 _ = &mut stop_rx => break,
+                _ = deadline_tick.tick() => {
+                    let now_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
+                    enforce_pod_active_deadlines(&store, &endpoint_registry, now_secs);
+                }
                 res = watch_pods.recv() => {
                     let Ok(ev) = res else {
                         continue;
@@ -2253,5 +2422,102 @@ mod tests {
         assert_eq!(cenv.get("SEC_data-binary-1"), Some(&expected_lossy));
         assert_eq!(cenv.get("SEC_plain-key").map(String::as_str), Some("hello"));
         assert!(!cenv.contains_key("OPT_MISSING"));
+    }
+
+    #[test]
+    fn active_deadline_seconds_update_terminates_running_pod_with_deadline_exceeded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let registry = tachyk_net::EndpointRegistry::new();
+
+        let pod_key_k8s = b"k8s/v1/pods/default/deadline-pod".to_vec();
+        let mut pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "deadline-pod",
+                "namespace": "default",
+                "uid": "uid-dl-1",
+                "creationTimestamp": "2026-12-24T00:00:00Z"
+            },
+            "spec": {
+                "containers": [{ "name": "pause", "image": "pause:3.10" }]
+            },
+            "status": {
+                "phase": "Running",
+                "startTime": "2026-12-24T00:00:00Z",
+                "podIP": "127.0.0.1",
+                "conditions": [
+                    { "type": "Ready", "status": "True" },
+                    { "type": "ContainersReady", "status": "True" }
+                ],
+                "containerStatuses": [{
+                    "name": "pause",
+                    "image": "pause:3.10",
+                    "ready": true,
+                    "started": true,
+                    "state": { "running": { "startedAt": "2026-12-24T00:00:00Z" } }
+                }]
+            }
+        });
+        store
+            .put(pod_key_k8s.clone(), serde_json::to_vec(&pod).unwrap())
+            .unwrap();
+
+        let native = Pod {
+            namespace: "default".to_string(),
+            name: "deadline-pod".to_string(),
+            phase: PodPhase::Running,
+            ..Pod::default()
+        };
+        store
+            .put(
+                pod_key("default", "deadline-pod").into_bytes(),
+                native.encode(),
+            )
+            .unwrap();
+
+        let start_epoch =
+            crate::controllers::parse_rfc3339_epoch_secs("2026-12-24T00:00:00Z").unwrap();
+
+        assert_eq!(
+            enforce_pod_active_deadlines(&store, &registry, start_epoch + 10),
+            0
+        );
+
+        pod["spec"]["activeDeadlineSeconds"] = json!(5);
+        store
+            .put(pod_key_k8s.clone(), serde_json::to_vec(&pod).unwrap())
+            .unwrap();
+
+        assert_eq!(
+            enforce_pod_active_deadlines(&store, &registry, start_epoch + 4),
+            0
+        );
+        assert_eq!(
+            enforce_pod_active_deadlines(&store, &registry, start_epoch + 5),
+            1
+        );
+        let updated: Value =
+            serde_json::from_slice(&store.get(&pod_key_k8s).unwrap().value).unwrap();
+        assert_eq!(updated["status"]["phase"], json!("Failed"));
+        assert_eq!(updated["status"]["reason"], json!("DeadlineExceeded"));
+        assert_eq!(
+            updated["status"]["containerStatuses"][0]["state"]["terminated"]["reason"],
+            json!("DeadlineExceeded")
+        );
+
+        let updated_native = Pod::decode(
+            &store
+                .get(pod_key("default", "deadline-pod").as_bytes())
+                .unwrap()
+                .value,
+        )
+        .unwrap();
+        assert_eq!(updated_native.phase, PodPhase::Failed);
+        assert_eq!(
+            updated_native.runtime_status.reason.as_deref(),
+            Some("DeadlineExceeded")
+        );
     }
 }
