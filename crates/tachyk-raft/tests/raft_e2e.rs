@@ -2,14 +2,52 @@ use bytes::Bytes;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tachyk_raft::{PeerConfig, RaftCommand, RaftConfig, RaftNode, Role};
+use tachyk_raft::{PeerConfig, RaftCommand, RaftConfig, RaftError, RaftNode, Role};
 use tachyk_store::{Store, StoreConfig};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 
+// Ports are taken from below the ephemeral range and stay reserved while a
+// listener is held, so parallel tests cannot be handed the same port between
+// allocation and the node actually binding it.
+struct PortPool {
+    next: u16,
+    held: Vec<std::net::TcpListener>,
+}
+
+fn port_pool() -> &'static std::sync::Mutex<PortPool> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<PortPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        std::sync::Mutex::new(PortPool {
+            next: 21000,
+            held: Vec::new(),
+        })
+    })
+}
+
 fn free_addr() -> SocketAddr {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap()
+    let mut pool = port_pool().lock().unwrap();
+    loop {
+        let port = pool.next;
+        pool.next = port.checked_add(1).expect("test port range exhausted");
+        assert!(port < 32768, "test port range exhausted");
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            let addr = listener.local_addr().unwrap();
+            pool.held.push(listener);
+            return addr;
+        }
+    }
+}
+
+fn release_addr(addr: SocketAddr) {
+    let mut pool = port_pool().lock().unwrap();
+    if let Some(i) = pool
+        .held
+        .iter()
+        .position(|l| l.local_addr().map(|a| a.port()).ok() == Some(addr.port()))
+    {
+        pool.held.swap_remove(i);
+    }
 }
 
 struct TestNode {
@@ -46,6 +84,7 @@ impl TestNode {
             max_in_flight_appends: 4,
         };
         let raft = RaftNode::open(cfg, Arc::clone(&store)).unwrap();
+        release_addr(addr);
         let (tx, rx) = oneshot::channel::<()>();
         let bg = Arc::clone(&raft);
         let h = tokio::spawn(async move {
@@ -84,7 +123,21 @@ async fn wait_for_leader(nodes: &[TestNode], timeout: Duration) -> usize {
             .map(|(i, _)| i)
             .collect();
         if leaders.len() == 1 {
-            return leaders[0];
+            // A node can report Leader before followers have applied the first
+            // heartbeat. Until then a follower has no leader_id and forwarding
+            // a write returns NoLeader, so wait until every member agrees.
+            let leader_id = nodes[leaders[0]].raft.node_id();
+            let leader_term = nodes[leaders[0]].raft.status().term;
+            let followers_know_leader = nodes.iter().enumerate().all(|(i, n)| {
+                if i == leaders[0] {
+                    return true;
+                }
+                let st = n.raft.status();
+                st.role != Role::Leader && st.leader_id == Some(leader_id) && st.term == leader_term
+            });
+            if followers_know_leader {
+                return leaders[0];
+            }
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -92,6 +145,22 @@ async fn wait_for_leader(nodes: &[TestNode], timeout: Duration) -> usize {
             leaders
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn propose_with_retry(
+    node: &RaftNode,
+    cmd: RaftCommand,
+    durable: bool,
+) -> Result<(u64, u64), RaftError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match node.propose(cmd.clone(), durable).await {
+            Err(RaftError::NoLeader) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => return other,
+        }
     }
 }
 
@@ -127,8 +196,7 @@ async fn raft_e2e_3node_election_replication_and_follower_forwarding() {
         tasks.push(tokio::spawn(async move {
             let k = Bytes::from(format!("k/{i:03}"));
             let v = Bytes::from(format!("v/{i:03}"));
-            target
-                .propose(RaftCommand::Put { key: k, value: v }, true)
+            propose_with_retry(&target, RaftCommand::Put { key: k, value: v }, true)
                 .await
                 .unwrap();
         }));
@@ -139,16 +207,15 @@ async fn raft_e2e_3node_election_replication_and_follower_forwarding() {
 
     // Delete a few keys
     for i in 0..5usize {
-        nodes[leader_idx]
-            .raft
-            .propose(
-                RaftCommand::Delete {
-                    key: Bytes::from(format!("k/{i:03}")),
-                },
-                true,
-            )
-            .await
-            .unwrap();
+        propose_with_retry(
+            &nodes[leader_idx].raft,
+            RaftCommand::Delete {
+                key: Bytes::from(format!("k/{i:03}")),
+            },
+            true,
+        )
+        .await
+        .unwrap();
     }
 
     // Wait briefly for follower commit application and verify identical state on all 3 nodes
