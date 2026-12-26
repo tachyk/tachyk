@@ -1916,6 +1916,177 @@ async fn dispatch_request(
             )
             .await;
         }
+        if route.group == "v1"
+            && route.plural == "pods"
+            && matches!(sub, "ephemeralcontainers" | "resize")
+        {
+            let (Some(ns), Some(name)) = (route.namespace, route.name) else {
+                let err =
+                    k8s_status_error(400, "BadRequest", "namespace and pod name are required");
+                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            };
+            let key = storage_key("v1", "pods", Some(ns), name);
+            let Some(existing_entry) = store.get(key.as_bytes()) else {
+                let err = k8s_status_error(404, "NotFound", &format!("pods \"{name}\" not found"));
+                return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+            };
+            let mut pod_obj: Value =
+                serde_json::from_slice(&existing_entry.value).unwrap_or_else(|_| json!({}));
+            if method == Method::GET {
+                return json_value_response(StatusCode::OK, &pod_obj, version, keep_alive);
+            }
+            if method != Method::PUT && method != Method::PATCH {
+                let err = k8s_status_error(405, "MethodNotAllowed", "method not allowed");
+                return json_value_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    &err,
+                    version,
+                    keep_alive,
+                );
+            }
+            let incoming = if method == Method::PATCH {
+                let patch_kind = match PatchKind::from_content_type(content_type.as_deref()) {
+                    Ok(k) => k,
+                    Err(msg) => {
+                        let err = k8s_status_error(415, "UnsupportedMediaType", &msg);
+                        return json_value_response(
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                };
+                let patch_val: Value = match parse_patch_payload(patch_kind, &body_bytes) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        let err = k8s_status_error(400, "BadRequest", &msg);
+                        return json_value_response(
+                            StatusCode::BAD_REQUEST,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                };
+                let mut patched = pod_obj.clone();
+                match patch_kind {
+                    PatchKind::StrategicMergePatch => {
+                        apply_strategic_merge_patch(&mut patched, &patch_val);
+                    }
+                    _ => {
+                        apply_merge_patch(&mut patched, &patch_val);
+                    }
+                }
+                patched
+            } else {
+                match decode_request_body(content_type.as_deref(), &body_bytes, "v1", "Pod") {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        let err = k8s_status_error(400, "BadRequest", &msg);
+                        return json_value_response(
+                            StatusCode::BAD_REQUEST,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                }
+            };
+            let ts = rfc3339_now();
+            if sub == "ephemeralcontainers" {
+                if let Some(ecs) = incoming
+                    .get("spec")
+                    .and_then(|s| s.get("ephemeralContainers"))
+                    .cloned()
+                {
+                    if let Some(spec) = pod_obj.as_object_mut().and_then(|r| {
+                        r.entry("spec".to_string())
+                            .or_insert_with(|| json!({}))
+                            .as_object_mut()
+                    }) {
+                        spec.insert("ephemeralContainers".to_string(), ecs.clone());
+                    }
+                    if let Some(arr) = ecs.as_array() {
+                        let eph_statuses: Vec<Value> = arr
+                            .iter()
+                            .map(|ec| {
+                                let ename =
+                                    ec.get("name").and_then(Value::as_str).unwrap_or("debug");
+                                let eimg = ec.get("image").and_then(Value::as_str).unwrap_or("");
+                                json!({
+                                    "name": ename,
+                                    "image": eimg,
+                                    "ready": true,
+                                    "started": true,
+                                    "restartCount": 0,
+                                    "state": { "running": { "startedAt": ts } }
+                                })
+                            })
+                            .collect();
+                        if let Some(st) = pod_obj.as_object_mut().and_then(|r| {
+                            r.entry("status".to_string())
+                                .or_insert_with(|| json!({}))
+                                .as_object_mut()
+                        }) {
+                            st.insert(
+                                "ephemeralContainerStatuses".to_string(),
+                                Value::Array(eph_statuses),
+                            );
+                        }
+                    }
+                }
+            } else if let Some(new_containers) = incoming
+                .get("spec")
+                .and_then(|s| s.get("containers"))
+                .and_then(Value::as_array)
+            {
+                // /resize updates container resources in spec and reflects them in status.containerStatuses
+                if let Some(spec_containers) = pod_obj
+                    .get_mut("spec")
+                    .and_then(|s| s.get_mut("containers"))
+                    .and_then(Value::as_array_mut)
+                {
+                    for nc in new_containers {
+                        if let Some(cname) = nc.get("name").and_then(Value::as_str)
+                            && let Some(new_res) = nc.get("resources")
+                            && let Some(sc) = spec_containers
+                                .iter_mut()
+                                .find(|c| c.get("name").and_then(Value::as_str) == Some(cname))
+                            && let Some(scm) = sc.as_object_mut()
+                        {
+                            scm.insert("resources".to_string(), new_res.clone());
+                        }
+                    }
+                }
+                let updated_spec_containers = pod_obj
+                    .get("spec")
+                    .and_then(|s| s.get("containers"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(c_statuses) = pod_obj
+                    .get_mut("status")
+                    .and_then(|s| s.get_mut("containerStatuses"))
+                    .and_then(Value::as_array_mut)
+                {
+                    for cs in c_statuses {
+                        if let Some(cname) = cs.get("name").and_then(Value::as_str)
+                            && let Some(sc) = updated_spec_containers
+                                .iter()
+                                .find(|c| c.get("name").and_then(Value::as_str) == Some(cname))
+                        {
+                            crate::pod_bridge::enrich_container_status_resources(cs, sc);
+                        }
+                    }
+                }
+            }
+            let encoded = serde_json::to_vec(&pod_obj).unwrap_or_default();
+            if let Ok(rec) = store.put(key.into_bytes(), encoded) {
+                set_resource_version(&mut pod_obj, rec.revision);
+            }
+            return json_value_response(StatusCode::OK, &pod_obj, version, keep_alive);
+        }
         if route.group == "v1" && route.plural == "pods" && sub == "eviction" {
             if method != Method::POST {
                 let err = k8s_status_error(405, "MethodNotAllowed", "method not allowed");
