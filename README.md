@@ -4,6 +4,7 @@
 [![CI](https://github.com/tachyk/tachyk/actions/workflows/ci.yml/badge.svg)](https://github.com/tachyk/tachyk/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/tachyk/tachyk)](https://github.com/tachyk/tachyk/releases)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/18816/badge)](https://www.bestpractices.dev/projects/18816)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/tachyk/tachyk/badge)](https://scorecard.dev/viewer/?uri=github.com/tachyk/tachyk)
 
 RAM-first, Kubernetes-compatible container orchestrator in Rust.
 
