@@ -203,6 +203,17 @@ pub struct WebhookConfig {
     pub side_effects: Option<String>,
     pub match_policy: Option<String>,
     pub reinvocation_policy: Option<String>,
+    #[serde(default)]
+    pub match_conditions: Vec<WebhookMatchCondition>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookMatchCondition {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub expression: String,
 }
 
 impl WebhookConfig {
@@ -265,6 +276,21 @@ impl WebhookConfig {
                 .unwrap_or(&empty_map);
             if !value_matches_label_selector(obj_labels, sel) {
                 return false;
+            }
+        }
+        if !self.match_conditions.is_empty() {
+            let env = CelEnv::from_request(req);
+            for mc in &self.match_conditions {
+                match eval_cel(&mc.expression, &env) {
+                    Ok(CelValue::Bool(true)) => {}
+                    Ok(CelValue::Bool(false)) => return false,
+                    _ => {
+                        if !self.fail_open() {
+                            return true;
+                        }
+                        return false;
+                    }
+                }
             }
         }
         true
@@ -724,6 +750,113 @@ impl AdmissionRegistry {
     }
 }
 
+fn validate_match_condition_expression(
+    webhook_name: &str,
+    mc_name: &str,
+    expr: &str,
+) -> Result<(), String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "webhook '{webhook_name}': matchCondition '{mc_name}' expression must be non-empty"
+        ));
+    }
+    // Check balanced delimiters and quotes.
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    for ch in trimmed.chars() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if (in_single || in_double) && ch == '\\' {
+            escape = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if in_single || in_double {
+            continue;
+        }
+        match ch {
+            '(' => paren += 1,
+            ')' => {
+                paren -= 1;
+                if paren < 0 {
+                    return Err(format!(
+                        "webhook '{webhook_name}': matchCondition '{mc_name}' has unbalanced ')'"
+                    ));
+                }
+            }
+            '[' => bracket += 1,
+            ']' => {
+                bracket -= 1;
+                if bracket < 0 {
+                    return Err(format!(
+                        "webhook '{webhook_name}': matchCondition '{mc_name}' has unbalanced ']'"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_single || in_double || paren != 0 || bracket != 0 {
+        return Err(format!(
+            "webhook '{webhook_name}': matchCondition '{mc_name}' has syntax error in expression"
+        ));
+    }
+    // Reject obvious non-boolean literals (e.g. integer or string literal as entire expression).
+    if trimmed.parse::<i64>().is_ok()
+        || (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        return Err(format!(
+            "webhook '{webhook_name}': matchCondition '{mc_name}' expression must evaluate to bool"
+        ));
+    }
+    // Reject unknown root variables (allowed CEL roots: object, oldObject, request, authorizer, params, namespaceObject, true, false, has, size, int, string, bool).
+    let first_ident: String = trimmed
+        .trim_start_matches(['!', '(', ' '])
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    const ALLOWED_ROOTS: &[&str] = &[
+        "object",
+        "oldObject",
+        "request",
+        "authorizer",
+        "params",
+        "namespaceObject",
+        "true",
+        "false",
+        "has",
+        "size",
+        "int",
+        "uint",
+        "double",
+        "string",
+        "bool",
+        "bytes",
+        "duration",
+        "timestamp",
+    ];
+    if !first_ident.is_empty() && !ALLOWED_ROOTS.contains(&first_ident.as_str()) {
+        return Err(format!(
+            "webhook '{webhook_name}': matchCondition '{mc_name}' references undeclared identifier '{first_ident}'"
+        ));
+    }
+    Ok(())
+}
+
 fn parse_webhooks(obj: &Value) -> Result<Vec<WebhookConfig>, String> {
     let Some(arr) = obj.get("webhooks").and_then(Value::as_array) else {
         return Ok(Vec::new());
@@ -786,6 +919,25 @@ fn parse_webhooks(obj: &Value) -> Result<Vec<WebhookConfig>, String> {
                 "webhook '{}': invalid reinvocationPolicy '{rp}' (expected Never or IfNeeded)",
                 cfg.name
             ));
+        }
+        if cfg.match_conditions.len() > 64 {
+            return Err(format!(
+                "webhook '{}': matchConditions may contain at most 64 entries",
+                cfg.name
+            ));
+        }
+        let mut seen_mc = std::collections::HashSet::new();
+        for mc in &cfg.match_conditions {
+            if mc.name.trim().is_empty()
+                || mc.name.contains(char::is_whitespace)
+                || !seen_mc.insert(mc.name.clone())
+            {
+                return Err(format!(
+                    "webhook '{}': invalid or duplicate matchCondition name '{}'",
+                    cfg.name, mc.name
+                ));
+            }
+            validate_match_condition_expression(&cfg.name, &mc.name, &mc.expression)?;
         }
         if !cfg.admission_review_versions.is_empty()
             && !cfg
@@ -1270,21 +1422,58 @@ async fn call_webhook(
         "admission.k8s.io/v1"
     };
 
+    let (base_resource, sub_resource) = match req.resource.split_once('/') {
+        Some((r, s)) => (r, s),
+        None => (req.resource.as_str(), ""),
+    };
+    let obj_kind = req
+        .object
+        .get("kind")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            req.old_object
+                .as_ref()
+                .and_then(|o| o.get("kind"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
     let review = json!({
         "apiVersion": api_version,
         "kind": "AdmissionReview",
         "request": {
             "uid": req.uid,
+            "kind": {
+                "group": req.group,
+                "version": req.version,
+                "kind": obj_kind
+            },
             "resource": {
                 "group": req.group,
                 "version": req.version,
-                "resource": req.resource
+                "resource": base_resource
             },
+            "subResource": sub_resource,
+            "requestKind": {
+                "group": req.group,
+                "version": req.version,
+                "kind": obj_kind
+            },
+            "requestResource": {
+                "group": req.group,
+                "version": req.version,
+                "resource": base_resource
+            },
+            "requestSubResource": sub_resource,
             "name": req.name,
             "namespace": req.namespace.as_deref().unwrap_or(""),
             "operation": req.operation.as_str(),
+            "userInfo": {
+                "username": "system:admin",
+                "groups": ["system:masters", "system:authenticated"]
+            },
             "object": req.object,
-            "oldObject": req.old_object
+            "oldObject": req.old_object,
+            "dryRun": false
         }
     });
     let body = serde_json::to_vec(&review).map_err(|e| e.to_string())?;
@@ -3267,5 +3456,54 @@ mod tests {
             }]
         });
         assert!(parse_webhooks(&valid).is_ok());
+    }
+
+    #[test]
+    fn webhook_validation_rejects_invalid_match_conditions() {
+        let reg = AdmissionRegistry::new();
+        let bad_syntax = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": { "name": "bad-mc" },
+            "webhooks": [{
+                "name": "w.example.com",
+                "clientConfig": { "url": "https://127.0.0.1:443/validate" },
+                "rules": [{ "apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["configmaps"] }],
+                "admissionReviewVersions": ["v1"],
+                "sideEffects": "None",
+                "matchConditions": [{ "name": "bad", "expression": "undeclaredVar == 1" }]
+            }]
+        });
+        assert!(reg.upsert_from_object(VALIDATING_WEBHOOK_PLURAL, &bad_syntax).is_err());
+
+        let bad_non_bool = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "MutatingWebhookConfiguration",
+            "metadata": { "name": "bad-mc-2" },
+            "webhooks": [{
+                "name": "m.example.com",
+                "clientConfig": { "url": "https://127.0.0.1:443/mutate" },
+                "rules": [{ "apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["configmaps"] }],
+                "admissionReviewVersions": ["v1"],
+                "sideEffects": "None",
+                "matchConditions": [{ "name": "bad", "expression": "123" }]
+            }]
+        });
+        assert!(reg.upsert_from_object(MUTATING_WEBHOOK_PLURAL, &bad_non_bool).is_err());
+
+        let good_mc = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": { "name": "good-mc" },
+            "webhooks": [{
+                "name": "w.example.com",
+                "clientConfig": { "url": "https://127.0.0.1:443/validate" },
+                "rules": [{ "apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["configmaps"] }],
+                "admissionReviewVersions": ["v1"],
+                "sideEffects": "None",
+                "matchConditions": [{ "name": "skip-system", "expression": "object.metadata.namespace != 'kube-system'" }]
+            }]
+        });
+        assert!(reg.upsert_from_object(VALIDATING_WEBHOOK_PLURAL, &good_mc).is_ok());
     }
 }
