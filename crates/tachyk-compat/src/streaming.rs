@@ -1080,20 +1080,45 @@ where
     let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
 }
 
-fn parse_proxy_name(raw_name: &str) -> (&str, Option<u16>) {
-    // Supports "name", "name:port", "http:name:port", "https:name:port"
+fn parse_proxy_name(raw_name: &str) -> (&str, &str, Option<&str>) {
+    // Supports "name", "name:port", "name:portname", "http:name", "https:name",
+    // "http:name:port", "https:name:portname"
     let parts: Vec<&str> = raw_name.split(':').collect();
     match parts.as_slice() {
-        [name] => (name, None),
+        [name] => ("http", name, None),
         [a, b] => {
-            if let Ok(port) = b.parse::<u16>() {
-                (a, Some(port))
+            if a.eq_ignore_ascii_case("http") || a.eq_ignore_ascii_case("https") {
+                (a, b, None)
             } else {
-                (b, None)
+                ("http", a, Some(*b).filter(|s| !s.is_empty()))
             }
         }
-        [_scheme, name, port_str] => (name, port_str.parse::<u16>().ok()),
-        _ => (raw_name, None),
+        [scheme, name, port_str] => (scheme, name, Some(*port_str).filter(|s| !s.is_empty())),
+        _ => ("http", raw_name, None),
+    }
+}
+
+fn match_service_port_entry<'a>(
+    svc_obj: &'a Value,
+    explicit_port: Option<&str>,
+) -> Option<&'a Value> {
+    let ports = svc_obj
+        .get("spec")
+        .and_then(|s| s.get("ports"))
+        .and_then(Value::as_array)?;
+    match explicit_port {
+        Some(ep) => {
+            if let Ok(num) = ep.parse::<u64>() {
+                ports
+                    .iter()
+                    .find(|p| p.get("port").and_then(Value::as_u64) == Some(num))
+            } else {
+                ports
+                    .iter()
+                    .find(|p| p.get("name").and_then(Value::as_str) == Some(ep))
+            }
+        }
+        None => ports.first(),
     }
 }
 
@@ -1101,7 +1126,7 @@ fn resolve_service_proxy_target(
     store: &Store,
     ns: &str,
     svc_name: &str,
-    explicit_port: Option<u16>,
+    explicit_port: Option<&str>,
 ) -> Result<SocketAddr, (StatusCode, &'static str, String)> {
     let svc_key = format!("k8s/v1/services/{ns}/{svc_name}");
     let Some(svc_entry) = store.get(svc_key.as_bytes()) else {
@@ -1112,6 +1137,52 @@ fn resolve_service_proxy_target(
         ));
     };
     let svc_obj = serde_json::from_slice::<Value>(&svc_entry.value).unwrap_or_else(|_| json!({}));
+
+    let matched_svc_port = match_service_port_entry(&svc_obj, explicit_port);
+    let desired_port_name: Option<&str> = matched_svc_port
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| explicit_port.filter(|ep| ep.parse::<u16>().is_err()));
+    let desired_target_port_num: Option<u16> = matched_svc_port
+        .and_then(|p| {
+            p.get("targetPort")
+                .and_then(Value::as_u64)
+                .or_else(|| p.get("port").and_then(Value::as_u64))
+        })
+        .map(|p| p as u16)
+        .or_else(|| explicit_port.and_then(|ep| ep.parse::<u16>().ok()));
+
+    let pick_endpoint_port = |ports: &[Value]| -> Option<u16> {
+        if let Some(pname) = desired_port_name
+            && let Some(found) = ports
+                .iter()
+                .find(|p| p.get("name").and_then(Value::as_str) == Some(pname))
+                .and_then(|p| p.get("port"))
+                .and_then(Value::as_u64)
+        {
+            return Some(found as u16);
+        }
+        if let Some(tnum) = desired_target_port_num {
+            if let Some(found) = ports
+                .iter()
+                .find(|p| p.get("port").and_then(Value::as_u64) == Some(u64::from(tnum)))
+                .and_then(|p| p.get("port"))
+                .and_then(Value::as_u64)
+            {
+                return Some(found as u16);
+            }
+            if matched_svc_port.is_some() {
+                return Some(tnum);
+            }
+        }
+        ports
+            .first()
+            .and_then(|p| p.get("port"))
+            .and_then(Value::as_u64)
+            .map(|p| p as u16)
+            .or(desired_target_port_num)
+    };
 
     // 1. Check Endpoints object
     let ep_key = format!("k8s/v1/endpoints/{ns}/{svc_name}");
@@ -1127,15 +1198,11 @@ fn resolve_service_proxy_target(
                 .and_then(|a| a.get("ip"))
                 .and_then(Value::as_str)
                 .and_then(|s| s.parse::<IpAddr>().ok());
-            let port = explicit_port.or_else(|| {
-                subset
-                    .get("ports")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                    .and_then(|p| p.get("port"))
-                    .and_then(Value::as_u64)
-                    .map(|p| p as u16)
-            });
+            let port = subset
+                .get("ports")
+                .and_then(Value::as_array)
+                .and_then(|arr| pick_endpoint_port(arr))
+                .or(desired_target_port_num);
             if let (Some(ip), Some(port)) = (ip, port) {
                 return Ok(SocketAddr::new(ip, port));
             }
@@ -1157,15 +1224,11 @@ fn resolve_service_proxy_target(
         if !matches_svc {
             continue;
         }
-        let port = explicit_port.or_else(|| {
-            slice_obj
-                .get("ports")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(|p| p.get("port"))
-                .and_then(Value::as_u64)
-                .map(|p| p as u16)
-        });
+        let port = slice_obj
+            .get("ports")
+            .and_then(Value::as_array)
+            .and_then(|arr| pick_endpoint_port(arr))
+            .or(desired_target_port_num);
         if let Some(endpoints) = slice_obj.get("endpoints").and_then(Value::as_array) {
             for ep in endpoints {
                 let ready = ep
@@ -1196,21 +1259,9 @@ fn resolve_service_proxy_target(
         .and_then(Value::as_object)
         && !selector.is_empty()
     {
-        let target_port = explicit_port
-            .or_else(|| {
-                svc_obj
-                    .get("spec")
-                    .and_then(|s| s.get("ports"))
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                    .and_then(|p| {
-                        p.get("targetPort")
-                            .and_then(Value::as_u64)
-                            .or_else(|| p.get("port").and_then(Value::as_u64))
-                    })
-                    .map(|p| p as u16)
-            })
-            .unwrap_or(80);
+        let target_port_name = matched_svc_port
+            .and_then(|p| p.get("targetPort"))
+            .and_then(Value::as_str);
         let pod_prefix = format!("k8s/v1/pods/{ns}/");
         for entry in store.list_prefix(pod_prefix.as_bytes()) {
             let Ok(pod_obj) = serde_json::from_slice::<Value>(&entry.value) else {
@@ -1234,6 +1285,10 @@ fn resolve_service_proxy_target(
                 .and_then(Value::as_str)
                 .and_then(|s| s.parse::<IpAddr>().ok())
             {
+                let target_port = target_port_name
+                    .and_then(|tp| resolve_pod_named_port(&pod_obj, tp))
+                    .or(desired_target_port_num)
+                    .unwrap_or(80);
                 return Ok(SocketAddr::new(ip, target_port));
             }
         }
@@ -1246,11 +1301,30 @@ fn resolve_service_proxy_target(
     ))
 }
 
+fn resolve_pod_named_port(pod_obj: &Value, port_name: &str) -> Option<u16> {
+    let containers = pod_obj
+        .get("spec")
+        .and_then(|s| s.get("containers"))
+        .and_then(Value::as_array)?;
+    for c in containers {
+        if let Some(ports) = c.get("ports").and_then(Value::as_array) {
+            for p in ports {
+                if p.get("name").and_then(Value::as_str) == Some(port_name)
+                    && let Some(cp) = p.get("containerPort").and_then(Value::as_u64)
+                {
+                    return Some(cp as u16);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn resolve_pod_proxy_target(
     store: &Store,
     ns: &str,
     pod_name: &str,
-    explicit_port: Option<u16>,
+    explicit_port: Option<&str>,
 ) -> Result<SocketAddr, (StatusCode, &'static str, String)> {
     let pod_key = format!("k8s/v1/pods/{ns}/{pod_name}");
     let Some(entry) = store.get(pod_key.as_bytes()) else {
@@ -1274,6 +1348,11 @@ fn resolve_pod_proxy_target(
         ));
     };
     let port = explicit_port
+        .and_then(|ep| {
+            ep.parse::<u16>()
+                .ok()
+                .or_else(|| resolve_pod_named_port(&pod_obj, ep))
+        })
         .or_else(|| {
             pod_obj
                 .get("spec")
@@ -1304,7 +1383,7 @@ pub(crate) async fn handle_resource_proxy(
     body: &[u8],
     version: Version,
 ) -> Response<ShimBody> {
-    let (name, explicit_port) = parse_proxy_name(raw_name);
+    let (scheme, name, explicit_port) = parse_proxy_name(raw_name);
     let target = match plural {
         "services" => resolve_service_proxy_target(store, ns, name, explicit_port),
         "pods" => resolve_pod_proxy_target(store, ns, name, explicit_port),
@@ -1331,6 +1410,7 @@ pub(crate) async fn handle_resource_proxy(
         path_and_query.push_str(q);
     }
 
+    let _ = scheme;
     let mut stream =
         match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target_addr)).await {
             Ok(Ok(s)) => s,
@@ -1450,9 +1530,24 @@ mod tests {
 
     #[test]
     fn parse_proxy_name_handles_scheme_and_port() {
-        assert_eq!(parse_proxy_name("web"), ("web", None));
-        assert_eq!(parse_proxy_name("web:8080"), ("web", Some(8080)));
-        assert_eq!(parse_proxy_name("http:web:8080"), ("web", Some(8080)));
+        assert_eq!(parse_proxy_name("my-svc"), ("http", "my-svc", None));
+        assert_eq!(
+            parse_proxy_name("my-svc:8080"),
+            ("http", "my-svc", Some("8080"))
+        );
+        assert_eq!(
+            parse_proxy_name("my-svc:portname1"),
+            ("http", "my-svc", Some("portname1"))
+        );
+        assert_eq!(
+            parse_proxy_name("http:my-svc:9000"),
+            ("http", "my-svc", Some("9000"))
+        );
+        assert_eq!(
+            parse_proxy_name("http:my-svc:portname1"),
+            ("http", "my-svc", Some("portname1"))
+        );
+        assert_eq!(parse_proxy_name("https:my-svc"), ("https", "my-svc", None));
     }
 }
 

@@ -1390,7 +1390,7 @@ impl NodeAgent {
                 .get("TACHYK_IMAGE")
                 .cloned()
                 .unwrap_or_default();
-            if has_probes {
+            {
                 let status_vec = vec![ContainerRuntimeStatus {
                     name: container_name.clone(),
                     image: container_image.clone(),
@@ -1598,7 +1598,7 @@ impl NodeAgent {
                 } else {
                     PodPhase::Failed
                 };
-                if has_probes {
+                {
                     let status_vec = vec![ContainerRuntimeStatus {
                         name: container_name.clone(),
                         image: container_image.clone(),
