@@ -479,7 +479,10 @@ mod tests {
             )
             .unwrap();
         store
-            .put(b"pods/conformance/conformance-pod".to_vec(), b"native".to_vec())
+            .put(
+                b"pods/conformance/conformance-pod".to_vec(),
+                b"native".to_vec(),
+            )
             .unwrap();
         store
             .put(
@@ -496,8 +499,16 @@ mod tests {
             "2026-12-23T00:00:01Z",
         );
         assert_eq!(remaining, 0);
-        assert!(store.get(b"k8s/v1/pods/conformance/conformance-pod").is_none());
+        assert!(
+            store
+                .get(b"k8s/v1/pods/conformance/conformance-pod")
+                .is_none()
+        );
         assert!(store.get(b"pods/conformance/conformance-pod").is_none());
-        assert!(store.get(b"pod_containers/conformance/conformance-pod").is_none());
+        assert!(
+            store
+                .get(b"pod_containers/conformance/conformance-pod")
+                .is_none()
+        );
     }
 }
