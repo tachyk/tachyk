@@ -408,6 +408,40 @@ pub(crate) fn try_finalize_foreground_owners(
     }
 }
 
+/// Removes `ownerReferences` entries referencing `deleted_owner_uid` from all objects in the store
+/// when a parent is deleted with `PropagationPolicy::Orphan`.
+pub(crate) fn orphan_dependents(store: &Store, deleted_owner_uid: &str) {
+    if deleted_owner_uid.is_empty() {
+        return;
+    }
+    for entry in store.list_prefix(b"k8s/") {
+        let Ok(mut obj) = serde_json::from_slice::<Value>(&entry.value) else {
+            continue;
+        };
+        let changed = if let Some(refs) = obj
+            .get_mut("metadata")
+            .and_then(|m| m.get_mut("ownerReferences"))
+            .and_then(Value::as_array_mut)
+        {
+            let before = refs.len();
+            refs.retain(|r| r.get("uid").and_then(Value::as_str) != Some(deleted_owner_uid));
+            let after = refs.len();
+            if after == 0
+                && before > 0
+                && let Some(md) = obj.get_mut("metadata").and_then(Value::as_object_mut)
+            {
+                md.remove("ownerReferences");
+            }
+            after != before
+        } else {
+            false
+        };
+        if changed && let Ok(encoded) = serde_json::to_vec(&obj) {
+            let _ = store.put(entry.key, encoded);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

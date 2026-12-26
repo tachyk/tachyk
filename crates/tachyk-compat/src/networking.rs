@@ -588,7 +588,7 @@ pub(crate) fn reconcile_service(
             "resourceVersion": (store.status().revision + 1).to_string(),
             "labels": {
                 "kubernetes.io/service-name": svc_name,
-                "endpointslice.kubernetes.io/managed-by": "tachyk-endpointslice-controller"
+                "endpointslice.kubernetes.io/managed-by": "endpointslice-controller.k8s.io"
             },
             "ownerReferences": owner_refs
         },
