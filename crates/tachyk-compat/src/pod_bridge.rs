@@ -1,8 +1,12 @@
 //! Bridges Kubernetes HTTP-shim Pods (`k8s/v1/pods/<ns>/<name>`) with cluster
 //! node scheduling and the native `tachyk-agent` binary store (`pods/<ns>/<name>`).
 
-use crate::bootstrap::now_rfc3339;
+use crate::auth_review::TokenSigner;
+use crate::bootstrap::{cluster_root_ca_pem, now_rfc3339};
 use crate::policy_resources::{parse_cpu_millicores, parse_memory_bytes};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -11,6 +15,81 @@ use tachyk_scheduler::{
 };
 use tachyk_store::{Store, WatchEventKind};
 use tokio::sync::oneshot;
+
+const SA_MOUNT_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
+const AUTO_SA_VOLUME_NAME: &str = "kube-api-access";
+pub(crate) const POD_CONTAINERS_PREFIX: &str = "pod_containers/";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct MaterializedFile {
+    pub path: String,
+    pub content_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct MaterializedVolume {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub files: Vec<MaterializedFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ResolvedVolumeMount {
+    pub name: String,
+    pub mount_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_path: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ResolvedContainerSpec {
+    pub name: String,
+    pub image: String,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub volume_mounts: Vec<ResolvedVolumeMount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct AgentContainerStatus {
+    pub name: String,
+    pub image: String,
+    pub state: String,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub started: bool,
+    #[serde(default)]
+    pub restart_count: u32,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub finished_at_ms: u64,
+    #[serde(default)]
+    pub log_path: Option<String>,
+}
+
+pub(crate) fn pod_containers_key(ns: &str, name: &str) -> String {
+    format!("{POD_CONTAINERS_PREFIX}{ns}/{name}")
+}
 
 fn is_node_ready_and_schedulable(node: &Value) -> bool {
     if node
@@ -99,15 +178,867 @@ fn upsert_condition(conditions: &mut Vec<Value>, cond_type: &str, status: &str, 
     }));
 }
 
-fn project_k8s_pod_to_native(store: &Store, ns: &str, name: &str, pod: &Value, node_name: &str) {
+fn expand_k8s_vars(input: &str, env: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                out.push('$');
+                i += 2;
+                continue;
+            }
+            if i + 1 < bytes.len()
+                && bytes[i + 1] == b'('
+                && let Some(close_rel) = input[i + 2..].find(')')
+            {
+                let var_name = &input[i + 2..i + 2 + close_rel];
+                if let Some(val) = env.get(var_name) {
+                    out.push_str(val);
+                } else {
+                    out.push_str(&input[i..i + 2 + close_rel + 1]);
+                }
+                i += 2 + close_rel + 1;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub(crate) fn validate_sub_path(sub_path: &str) -> Result<(), String> {
+    if sub_path.is_empty() {
+        return Ok(());
+    }
+    if sub_path.starts_with('/') || sub_path.starts_with('\\') {
+        return Err(format!("subPath {sub_path:?} must not be an absolute path"));
+    }
+    if sub_path.contains('`') {
+        return Err(format!("subPath {sub_path:?} must not contain backticks"));
+    }
+    for comp in sub_path.split(['/', '\\']) {
+        if comp == ".." {
+            return Err(format!("subPath {sub_path:?} must not contain '..'"));
+        }
+    }
+    Ok(())
+}
+
+fn format_downward_map(map: Option<&Map<String, Value>>) -> String {
+    let Some(m) = map else {
+        return String::new();
+    };
+    let mut sorted: BTreeMap<&str, &str> = BTreeMap::new();
+    for (k, v) in m {
+        if let Some(s) = v.as_str() {
+            sorted.insert(k.as_str(), s);
+        }
+    }
+    let mut lines = Vec::with_capacity(sorted.len());
+    for (k, v) in sorted {
+        let escaped = serde_json::to_string(v).unwrap_or_else(|_| format!("\"{v}\""));
+        lines.push(format!("{k}={escaped}"));
+    }
+    lines.join("\n")
+}
+
+fn resolve_pod_field_path(pod: &Value, ns: &str, name: &str, field_path: &str) -> String {
+    match field_path {
+        "metadata.name" => name.to_string(),
+        "metadata.namespace" => ns.to_string(),
+        "metadata.uid" => pod
+            .get("metadata")
+            .and_then(|m| m.get("uid"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        "metadata.labels" => format_downward_map(
+            pod.get("metadata")
+                .and_then(|m| m.get("labels"))
+                .and_then(Value::as_object),
+        ),
+        "metadata.annotations" => format_downward_map(
+            pod.get("metadata")
+                .and_then(|m| m.get("annotations"))
+                .and_then(Value::as_object),
+        ),
+        "spec.nodeName" => pod
+            .get("spec")
+            .and_then(|s| s.get("nodeName"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        "spec.serviceAccountName" => pod
+            .get("spec")
+            .and_then(|s| s.get("serviceAccountName"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string(),
+        "status.podIP" => pod
+            .get("status")
+            .and_then(|s| s.get("podIP"))
+            .and_then(Value::as_str)
+            .unwrap_or("127.0.0.1")
+            .to_string(),
+        "status.hostIP" => pod
+            .get("status")
+            .and_then(|s| s.get("hostIP"))
+            .and_then(Value::as_str)
+            .unwrap_or("127.0.0.1")
+            .to_string(),
+        other => {
+            if let Some(key) = other
+                .strip_prefix("metadata.labels['")
+                .and_then(|s| s.strip_suffix("']"))
+            {
+                return pod
+                    .get("metadata")
+                    .and_then(|m| m.get("labels"))
+                    .and_then(|l| l.get(key))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+            }
+            if let Some(key) = other
+                .strip_prefix("metadata.annotations['")
+                .and_then(|s| s.strip_suffix("']"))
+            {
+                return pod
+                    .get("metadata")
+                    .and_then(|m| m.get("annotations"))
+                    .and_then(|a| a.get(key))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+            }
+            String::new()
+        }
+    }
+}
+
+fn load_configmap_entries(
+    store: &Store,
+    ns: &str,
+    cm_name: &str,
+    items: Option<&[Value]>,
+    default_mode: Option<u32>,
+    optional: bool,
+) -> Result<Vec<MaterializedFile>, String> {
+    let key = format!("k8s/v1/configmaps/{ns}/{cm_name}");
+    let Some(entry) = store.get(key.as_bytes()) else {
+        if optional {
+            return Ok(Vec::new());
+        }
+        return Err(format!("configmap \"{cm_name}\" not found"));
+    };
+    let cm: Value = serde_json::from_slice(&entry.value)
+        .map_err(|e| format!("invalid configmap {cm_name}: {e}"))?;
+    let mut raw_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    if let Some(data) = cm.get("data").and_then(Value::as_object) {
+        for (k, v) in data {
+            if let Some(s) = v.as_str() {
+                raw_map.insert(k.clone(), s.as_bytes().to_vec());
+            }
+        }
+    }
+    if let Some(bdata) = cm.get("binaryData").and_then(Value::as_object) {
+        for (k, v) in bdata {
+            if let Some(s) = v.as_str()
+                && let Ok(bytes) = BASE64_STD.decode(s)
+            {
+                raw_map.insert(k.clone(), bytes);
+            }
+        }
+    }
+    project_key_map(
+        &raw_map,
+        items,
+        default_mode,
+        optional,
+        "configmap",
+        cm_name,
+    )
+}
+
+fn load_secret_entries(
+    store: &Store,
+    ns: &str,
+    secret_name: &str,
+    items: Option<&[Value]>,
+    default_mode: Option<u32>,
+    optional: bool,
+) -> Result<Vec<MaterializedFile>, String> {
+    let key = format!("k8s/v1/secrets/{ns}/{secret_name}");
+    let Some(entry) = store.get(key.as_bytes()) else {
+        if optional {
+            return Ok(Vec::new());
+        }
+        return Err(format!("secret \"{secret_name}\" not found"));
+    };
+    let sec: Value = serde_json::from_slice(&entry.value)
+        .map_err(|e| format!("invalid secret {secret_name}: {e}"))?;
+    let mut raw_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    if let Some(data) = sec.get("data").and_then(Value::as_object) {
+        for (k, v) in data {
+            if let Some(s) = v.as_str() {
+                let bytes = BASE64_STD
+                    .decode(s)
+                    .unwrap_or_else(|_| s.as_bytes().to_vec());
+                raw_map.insert(k.clone(), bytes);
+            }
+        }
+    }
+    if let Some(sdata) = sec.get("stringData").and_then(Value::as_object) {
+        for (k, v) in sdata {
+            if let Some(s) = v.as_str() {
+                raw_map.insert(k.clone(), s.as_bytes().to_vec());
+            }
+        }
+    }
+    project_key_map(
+        &raw_map,
+        items,
+        default_mode,
+        optional,
+        "secret",
+        secret_name,
+    )
+}
+
+fn project_key_map(
+    raw_map: &BTreeMap<String, Vec<u8>>,
+    items: Option<&[Value]>,
+    default_mode: Option<u32>,
+    optional: bool,
+    kind_label: &str,
+    obj_name: &str,
+) -> Result<Vec<MaterializedFile>, String> {
+    let mut files = Vec::new();
+    if let Some(item_list) = items
+        && !item_list.is_empty()
+    {
+        for item in item_list {
+            let key = item.get("key").and_then(Value::as_str).unwrap_or("");
+            let path = item
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(key);
+            let mode = item
+                .get("mode")
+                .and_then(Value::as_u64)
+                .map(|m| m as u32)
+                .or(default_mode);
+            if let Some(bytes) = raw_map.get(key) {
+                files.push(MaterializedFile {
+                    path: path.to_string(),
+                    content_b64: BASE64_STD.encode(bytes),
+                    mode,
+                });
+            } else if !optional {
+                return Err(format!(
+                    "key \"{key}\" not found in {kind_label} \"{obj_name}\""
+                ));
+            }
+        }
+    } else {
+        for (k, bytes) in raw_map {
+            files.push(MaterializedFile {
+                path: k.clone(),
+                content_b64: BASE64_STD.encode(bytes),
+                mode: default_mode,
+            });
+        }
+    }
+    Ok(files)
+}
+
+fn load_downward_api_entries(
+    pod: &Value,
+    ns: &str,
+    name: &str,
+    items: &[Value],
+    default_mode: Option<u32>,
+) -> Vec<MaterializedFile> {
+    let mut files = Vec::new();
+    for item in items {
+        let Some(path) = item
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let mode = item
+            .get("mode")
+            .and_then(Value::as_u64)
+            .map(|m| m as u32)
+            .or(default_mode);
+        if let Some(fp) = item
+            .get("fieldRef")
+            .and_then(|f| f.get("fieldPath"))
+            .and_then(Value::as_str)
+        {
+            let val = resolve_pod_field_path(pod, ns, name, fp);
+            files.push(MaterializedFile {
+                path: path.to_string(),
+                content_b64: BASE64_STD.encode(val.as_bytes()),
+                mode,
+            });
+        }
+    }
+    files
+}
+
+fn should_automount_sa_token(store: &Store, ns: &str, pod: &Value, sa_name: &str) -> bool {
+    if let Some(flag) = pod
+        .get("spec")
+        .and_then(|s| s.get("automountServiceAccountToken"))
+        .and_then(Value::as_bool)
+    {
+        return flag;
+    }
+    let sa_key = format!("k8s/v1/serviceaccounts/{ns}/{sa_name}");
+    if let Some(entry) = store.get(sa_key.as_bytes())
+        && let Ok(sa) = serde_json::from_slice::<Value>(&entry.value)
+        && let Some(flag) = sa
+            .get("automountServiceAccountToken")
+            .and_then(Value::as_bool)
+    {
+        return flag;
+    }
+    true
+}
+
+fn sa_uid_from_store(store: &Store, ns: &str, sa_name: &str) -> String {
+    let sa_key = format!("k8s/v1/serviceaccounts/{ns}/{sa_name}");
+    store
+        .get(sa_key.as_bytes())
+        .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+        .and_then(|v| {
+            v.get("metadata")
+                .and_then(|m| m.get("uid"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
+        .unwrap_or_default()
+}
+
+fn ca_crt_for_namespace(store: &Store, ns: &str) -> String {
+    let cm_key = format!("k8s/v1/configmaps/{ns}/kube-root-ca.crt");
+    store
+        .get(cm_key.as_bytes())
+        .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+        .and_then(|v| {
+            v.get("data")
+                .and_then(|d| d.get("ca.crt"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| cluster_root_ca_pem().to_string())
+}
+
+pub(crate) fn resolve_pod_volumes(
+    store: &Store,
+    token_signer: &TokenSigner,
+    ns: &str,
+    name: &str,
+    pod: &Value,
+) -> Result<(Vec<MaterializedVolume>, bool), String> {
+    let sa_name = pod
+        .get("spec")
+        .and_then(|s| s.get("serviceAccountName"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let sa_uid = sa_uid_from_store(store, ns, sa_name);
+    let pod_uid = pod
+        .get("metadata")
+        .and_then(|m| m.get("uid"))
+        .and_then(Value::as_str);
+
+    let mut volumes = Vec::new();
+    let mut existing_names = std::collections::BTreeSet::new();
+
+    if let Some(vols) = pod
+        .get("spec")
+        .and_then(|s| s.get("volumes"))
+        .and_then(Value::as_array)
+    {
+        for vol in vols {
+            let Some(vname) = vol
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            existing_names.insert(vname.to_string());
+            if vol.get("emptyDir").is_some() {
+                volumes.push(MaterializedVolume {
+                    name: vname.to_string(),
+                    kind: "emptyDir".to_string(),
+                    files: Vec::new(),
+                });
+            } else if let Some(cm) = vol.get("configMap").and_then(Value::as_object) {
+                let cm_name = cm.get("name").and_then(Value::as_str).unwrap_or("");
+                let items = cm.get("items").and_then(Value::as_array).map(Vec::as_slice);
+                let default_mode = cm
+                    .get("defaultMode")
+                    .and_then(Value::as_u64)
+                    .map(|m| m as u32);
+                let optional = cm.get("optional").and_then(Value::as_bool).unwrap_or(false);
+                let files =
+                    load_configmap_entries(store, ns, cm_name, items, default_mode, optional)?;
+                volumes.push(MaterializedVolume {
+                    name: vname.to_string(),
+                    kind: "files".to_string(),
+                    files,
+                });
+            } else if let Some(sec) = vol.get("secret").and_then(Value::as_object) {
+                let sec_name = sec.get("secretName").and_then(Value::as_str).unwrap_or("");
+                let items = sec
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice);
+                let default_mode = sec
+                    .get("defaultMode")
+                    .and_then(Value::as_u64)
+                    .map(|m| m as u32);
+                let optional = sec
+                    .get("optional")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let files =
+                    load_secret_entries(store, ns, sec_name, items, default_mode, optional)?;
+                volumes.push(MaterializedVolume {
+                    name: vname.to_string(),
+                    kind: "files".to_string(),
+                    files,
+                });
+            } else if let Some(dapi) = vol.get("downwardAPI").and_then(Value::as_object) {
+                let items = dapi
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let default_mode = dapi
+                    .get("defaultMode")
+                    .and_then(Value::as_u64)
+                    .map(|m| m as u32);
+                let files = load_downward_api_entries(pod, ns, name, items, default_mode);
+                volumes.push(MaterializedVolume {
+                    name: vname.to_string(),
+                    kind: "files".to_string(),
+                    files,
+                });
+            } else if let Some(proj) = vol.get("projected").and_then(Value::as_object) {
+                let default_mode = proj
+                    .get("defaultMode")
+                    .and_then(Value::as_u64)
+                    .map(|m| m as u32);
+                let mut merged: BTreeMap<String, MaterializedFile> = BTreeMap::new();
+                if let Some(sources) = proj.get("sources").and_then(Value::as_array) {
+                    for src in sources {
+                        if let Some(sat) = src.get("serviceAccountToken").and_then(Value::as_object)
+                        {
+                            let path = sat
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("token");
+                            let audience = sat.get("audience").and_then(Value::as_str);
+                            let exp = sat.get("expirationSeconds").and_then(Value::as_i64);
+                            let jwt = token_signer.sign_sa_token(
+                                ns,
+                                sa_name,
+                                &sa_uid,
+                                Some(name),
+                                pod_uid,
+                                audience,
+                                exp,
+                            );
+                            merged.insert(
+                                path.to_string(),
+                                MaterializedFile {
+                                    path: path.to_string(),
+                                    content_b64: BASE64_STD.encode(jwt.as_bytes()),
+                                    mode: default_mode.or(Some(0o644)),
+                                },
+                            );
+                        }
+                        if let Some(cm) = src.get("configMap").and_then(Value::as_object) {
+                            let cm_name = cm.get("name").and_then(Value::as_str).unwrap_or("");
+                            let items =
+                                cm.get("items").and_then(Value::as_array).map(Vec::as_slice);
+                            let optional =
+                                cm.get("optional").and_then(Value::as_bool).unwrap_or(false);
+                            for f in load_configmap_entries(
+                                store,
+                                ns,
+                                cm_name,
+                                items,
+                                default_mode,
+                                optional,
+                            )? {
+                                merged.insert(f.path.clone(), f);
+                            }
+                        }
+                        if let Some(sec) = src.get("secret").and_then(Value::as_object) {
+                            let sec_name = sec
+                                .get("name")
+                                .or_else(|| sec.get("secretName"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let items = sec
+                                .get("items")
+                                .and_then(Value::as_array)
+                                .map(Vec::as_slice);
+                            let optional = sec
+                                .get("optional")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            for f in load_secret_entries(
+                                store,
+                                ns,
+                                sec_name,
+                                items,
+                                default_mode,
+                                optional,
+                            )? {
+                                merged.insert(f.path.clone(), f);
+                            }
+                        }
+                        if let Some(dapi) = src.get("downwardAPI").and_then(Value::as_object) {
+                            let items = dapi
+                                .get("items")
+                                .and_then(Value::as_array)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            for f in load_downward_api_entries(pod, ns, name, items, default_mode) {
+                                merged.insert(f.path.clone(), f);
+                            }
+                        }
+                    }
+                }
+                volumes.push(MaterializedVolume {
+                    name: vname.to_string(),
+                    kind: "files".to_string(),
+                    files: merged.into_values().collect(),
+                });
+            }
+        }
+    }
+
+    let automount = should_automount_sa_token(store, ns, pod, sa_name);
+    if automount && !existing_names.contains(AUTO_SA_VOLUME_NAME) {
+        let jwt = token_signer.sign_sa_token(ns, sa_name, &sa_uid, Some(name), pod_uid, None, None);
+        let ca_pem = ca_crt_for_namespace(store, ns);
+        volumes.push(MaterializedVolume {
+            name: AUTO_SA_VOLUME_NAME.to_string(),
+            kind: "files".to_string(),
+            files: vec![
+                MaterializedFile {
+                    path: "token".to_string(),
+                    content_b64: BASE64_STD.encode(jwt.as_bytes()),
+                    mode: Some(0o644),
+                },
+                MaterializedFile {
+                    path: "ca.crt".to_string(),
+                    content_b64: BASE64_STD.encode(ca_pem.as_bytes()),
+                    mode: Some(0o644),
+                },
+                MaterializedFile {
+                    path: "namespace".to_string(),
+                    content_b64: BASE64_STD.encode(ns.as_bytes()),
+                    mode: Some(0o644),
+                },
+            ],
+        });
+    }
+
+    Ok((volumes, automount))
+}
+
+fn resolve_container_env(
+    store: &Store,
+    ns: &str,
+    name: &str,
+    pod: &Value,
+    container: &Value,
+    api_port: u16,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut env = BTreeMap::new();
+    env.insert(
+        "KUBERNETES_SERVICE_HOST".to_string(),
+        "127.0.0.1".to_string(),
+    );
+    env.insert("KUBERNETES_SERVICE_PORT".to_string(), api_port.to_string());
+    env.insert(
+        "KUBERNETES_SERVICE_PORT_HTTPS".to_string(),
+        api_port.to_string(),
+    );
+
+    if let Some(ev_arr) = container.get("env").and_then(Value::as_array) {
+        for e in ev_arr {
+            let Some(ek) = e
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if let Some(ev) = e.get("value").and_then(Value::as_str) {
+                let expanded = expand_k8s_vars(ev, &env);
+                env.insert(ek.to_string(), expanded);
+            } else if let Some(vf) = e.get("valueFrom").and_then(Value::as_object) {
+                if let Some(fr) = vf.get("fieldRef").and_then(Value::as_object) {
+                    let fp = fr.get("fieldPath").and_then(Value::as_str).unwrap_or("");
+                    env.insert(ek.to_string(), resolve_pod_field_path(pod, ns, name, fp));
+                } else if let Some(cmr) = vf.get("configMapKeyRef").and_then(Value::as_object) {
+                    let cm_name = cmr.get("name").and_then(Value::as_str).unwrap_or("");
+                    let key = cmr.get("key").and_then(Value::as_str).unwrap_or("");
+                    let optional = cmr
+                        .get("optional")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let cm_key = format!("k8s/v1/configmaps/{ns}/{cm_name}");
+                    let val = store
+                        .get(cm_key.as_bytes())
+                        .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+                        .and_then(|v| {
+                            v.get("data")
+                                .and_then(|d| d.get(key))
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                        });
+                    match val {
+                        Some(v) => {
+                            env.insert(ek.to_string(), v);
+                        }
+                        None if !optional => {
+                            return Err(format!(
+                                "couldn't find key {key} in ConfigMap {ns}/{cm_name}"
+                            ));
+                        }
+                        None => {}
+                    }
+                } else if let Some(sr) = vf.get("secretKeyRef").and_then(Value::as_object) {
+                    let sec_name = sr.get("name").and_then(Value::as_str).unwrap_or("");
+                    let key = sr.get("key").and_then(Value::as_str).unwrap_or("");
+                    let optional = sr.get("optional").and_then(Value::as_bool).unwrap_or(false);
+                    let sec_key = format!("k8s/v1/secrets/{ns}/{sec_name}");
+                    let val = store
+                        .get(sec_key.as_bytes())
+                        .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+                        .and_then(|v| {
+                            v.get("data")
+                                .and_then(|d| d.get(key))
+                                .and_then(Value::as_str)
+                                .and_then(|b64| BASE64_STD.decode(b64).ok())
+                                .and_then(|b| String::from_utf8(b).ok())
+                        });
+                    match val {
+                        Some(v) => {
+                            env.insert(ek.to_string(), v);
+                        }
+                        None if !optional => {
+                            return Err(format!(
+                                "couldn't find key {key} in Secret {ns}/{sec_name}"
+                            ));
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(env)
+}
+
+fn resolve_container_mounts(
+    container: &Value,
+    env: &BTreeMap<String, String>,
+    automount_sa: bool,
+) -> Result<Vec<ResolvedVolumeMount>, String> {
+    let mut mounts = Vec::new();
+    let mut has_sa_mount = false;
+    if let Some(vms) = container.get("volumeMounts").and_then(Value::as_array) {
+        for vm in vms {
+            let Some(vname) = vm
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(mpath) = vm
+                .get("mountPath")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if mpath == SA_MOUNT_PATH {
+                has_sa_mount = true;
+            }
+            let read_only = vm.get("readOnly").and_then(Value::as_bool).unwrap_or(false);
+            let sub_path = if let Some(expr) = vm
+                .get("subPathExpr")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let expanded = expand_k8s_vars(expr, env);
+                validate_sub_path(&expanded)?;
+                Some(expanded)
+            } else if let Some(sp) = vm
+                .get("subPath")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                validate_sub_path(sp)?;
+                Some(sp.to_string())
+            } else {
+                None
+            };
+            mounts.push(ResolvedVolumeMount {
+                name: vname.to_string(),
+                mount_path: mpath.to_string(),
+                sub_path,
+                read_only,
+            });
+        }
+    }
+    if automount_sa && !has_sa_mount {
+        mounts.push(ResolvedVolumeMount {
+            name: AUTO_SA_VOLUME_NAME.to_string(),
+            mount_path: SA_MOUNT_PATH.to_string(),
+            sub_path: None,
+            read_only: true,
+        });
+    }
+    Ok(mounts)
+}
+
+fn mark_pod_config_error(
+    store: &Store,
+    ns: &str,
+    name: &str,
+    pod: &Value,
+    reason: &str,
+    msg: &str,
+) {
+    let mut updated = pod.clone();
+    let ts = now_rfc3339();
+    let mut c_statuses = Vec::new();
+    if let Some(containers) = updated
+        .get("spec")
+        .and_then(|s| s.get("containers"))
+        .and_then(Value::as_array)
+    {
+        for c in containers {
+            let cname = c
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("main")
+                .to_string();
+            let cimage = c
+                .get("image")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            c_statuses.push(json!({
+                "name": cname,
+                "image": cimage,
+                "ready": false,
+                "started": false,
+                "restartCount": 0,
+                "state": {
+                    "waiting": {
+                        "reason": reason,
+                        "message": msg,
+                    }
+                }
+            }));
+        }
+    }
+    if let Some(root) = updated.as_object_mut() {
+        let status = root
+            .entry("status".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(stm) = status.as_object_mut() {
+            stm.insert("phase".to_string(), Value::String("Pending".to_string()));
+            stm.insert("containerStatuses".to_string(), Value::Array(c_statuses));
+            let mut conds = stm
+                .get("conditions")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            upsert_condition(&mut conds, "PodScheduled", "True", &ts);
+            upsert_condition(&mut conds, "ContainersReady", "False", &ts);
+            upsert_condition(&mut conds, "Ready", "False", &ts);
+            stm.insert("conditions".to_string(), Value::Array(conds));
+        }
+        if let Some(md) = root.get_mut("metadata").and_then(Value::as_object_mut) {
+            md.insert(
+                "resourceVersion".to_string(),
+                Value::String((store.current_revision() + 1).to_string()),
+            );
+        }
+    }
+    let k8s_key = format!("k8s/v1/pods/{ns}/{name}");
+    if let Ok(encoded) = serde_json::to_vec(&updated) {
+        let _ = store.put(k8s_key.into_bytes(), encoded);
+    }
+}
+
+fn project_k8s_pod_to_native(
+    store: &Store,
+    token_signer: &TokenSigner,
+    api_port: u16,
+    ns: &str,
+    name: &str,
+    pod: &Value,
+    node_name: &str,
+) {
     let nkey = pod_key(ns, name);
     if let Some(existing) = store.get(nkey.as_bytes())
-        && let Ok(ex_pod) = Pod::decode(&existing.value)
+        && let Ok(mut ex_pod) = Pod::decode(&existing.value)
         && ex_pod.node_name.as_deref() == Some(node_name)
         && ex_pod.phase != PodPhase::Pending
     {
+        // Pod is already running/scheduled on this node; propagate live downwardAPI /
+        // projected volume updates (e.g. label or annotation modifications) without restarting.
+        if let Ok((volumes, _)) = resolve_pod_volumes(store, token_signer, ns, name, pod)
+            && let Ok(vol_json) = serde_json::to_string(&volumes)
+            && ex_pod
+                .runtime_spec
+                .env
+                .get("TACHYK_VOLUMES_JSON")
+                .map(String::as_str)
+                != Some(vol_json.as_str())
+        {
+            ex_pod
+                .runtime_spec
+                .env
+                .insert("TACHYK_VOLUMES_JSON".to_string(), vol_json);
+            let _ = store.put(nkey.into_bytes(), ex_pod.encode().to_vec());
+        }
         return;
     }
+
+    let (volumes, automount_sa) = match resolve_pod_volumes(store, token_signer, ns, name, pod) {
+        Ok(v) => v,
+        Err(msg) => {
+            mark_pod_config_error(store, ns, name, pod, "CreateContainerConfigError", &msg);
+            return;
+        }
+    };
 
     let mut labels = BTreeMap::new();
     if let Some(lbls) = pod
@@ -150,6 +1081,7 @@ fn project_k8s_pod_to_native(store: &Store, ns: &str, name: &str, pod: &Value, n
     let mut env = BTreeMap::new();
     let mut cpu_millis = 0u64;
     let mut mem_bytes = 0u64;
+    let mut resolved_containers = Vec::new();
 
     if let Some(containers) = pod
         .get("spec")
@@ -173,38 +1105,92 @@ fn project_k8s_pod_to_native(store: &Store, ns: &str, name: &str, pod: &Value, n
                     mem_bytes = mem_bytes.saturating_add(mem);
                 }
             }
+            let c_env = match resolve_container_env(store, ns, name, pod, c, api_port) {
+                Ok(e) => e,
+                Err(msg) => {
+                    mark_pod_config_error(store, ns, name, pod, "CreateContainerConfigError", &msg);
+                    return;
+                }
+            };
+            let c_mounts = match resolve_container_mounts(c, &c_env, automount_sa) {
+                Ok(m) => m,
+                Err(msg) => {
+                    mark_pod_config_error(store, ns, name, pod, "CreateContainerConfigError", &msg);
+                    return;
+                }
+            };
+            let c_cmd: Vec<String> = c
+                .get("command")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| expand_k8s_vars(s, &c_env))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let c_args: Vec<String> = c
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| expand_k8s_vars(s, &c_env))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let c_name = c
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("main")
+                .to_string();
+            let c_image = c
+                .get("image")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let c_workdir = c
+                .get("workingDir")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            resolved_containers.push(ResolvedContainerSpec {
+                name: c_name,
+                image: c_image,
+                command: c_cmd,
+                args: c_args,
+                env: c_env,
+                working_dir: c_workdir,
+                volume_mounts: c_mounts,
+            });
         }
-        if let Some(first) = containers.first() {
-            if let Some(cmd) = first.get("command").and_then(Value::as_array) {
-                for item in cmd {
-                    if let Some(s) = item.as_str() {
-                        command.push(s.to_string());
-                    }
-                }
-            }
-            if let Some(a) = first.get("args").and_then(Value::as_array) {
-                for item in a {
-                    if let Some(s) = item.as_str() {
-                        args.push(s.to_string());
-                    }
-                }
-            }
-            if let Some(ev_arr) = first.get("env").and_then(Value::as_array) {
-                for e in ev_arr {
-                    if let Some(ek) = e.get("name").and_then(Value::as_str)
-                        && let Some(ev) = e.get("value").and_then(Value::as_str)
-                    {
-                        env.insert(ek.to_string(), ev.to_string());
-                    }
-                }
-            }
-            if let Some(img) = first.get("image").and_then(Value::as_str)
-                && !img.is_empty()
-            {
+
+        if let Some(first) = resolved_containers.first() {
+            command = first.command.clone();
+            args = first.args.clone();
+            env = first.env.clone();
+            if !first.image.is_empty() {
                 env.entry("TACHYK_IMAGE".to_string())
-                    .or_insert_with(|| img.to_string());
+                    .or_insert_with(|| first.image.clone());
+            }
+            if !first.volume_mounts.is_empty()
+                && let Ok(mj) = serde_json::to_string(&first.volume_mounts)
+            {
+                env.insert("TACHYK_MOUNTS_JSON".to_string(), mj);
             }
         }
+    }
+
+    if !volumes.is_empty()
+        && let Ok(vj) = serde_json::to_string(&volumes)
+    {
+        env.insert("TACHYK_VOLUMES_JSON".to_string(), vj);
+    }
+    if !resolved_containers.is_empty()
+        && let Ok(cj) = serde_json::to_string(&resolved_containers)
+    {
+        env.insert("TACHYK_CONTAINERS_JSON".to_string(), cj);
     }
 
     let now = now_ns();
@@ -233,7 +1219,14 @@ fn project_k8s_pod_to_native(store: &Store, ns: &str, name: &str, pod: &Value, n
 
 /// Schedules an unbound K8s Pod onto an available Ready Node (if one exists) and
 /// projects the bound Pod into the native `pods/<ns>/<name>` store for `tachyk-agent`.
-pub(crate) fn schedule_and_bridge_k8s_pod(store: &Store, ns: &str, name: &str, pod: &Value) {
+pub(crate) fn schedule_and_bridge_k8s_pod(
+    store: &Store,
+    token_signer: &TokenSigner,
+    api_port: u16,
+    ns: &str,
+    name: &str,
+    pod: &Value,
+) {
     if pod
         .get("metadata")
         .and_then(|m| m.get("deletionTimestamp"))
@@ -258,7 +1251,7 @@ pub(crate) fn schedule_and_bridge_k8s_pod(store: &Store, ns: &str, name: &str, p
         .filter(|s| !s.is_empty());
 
     if let Some(node_name) = existing_node {
-        project_k8s_pod_to_native(store, ns, name, pod, node_name);
+        project_k8s_pod_to_native(store, token_signer, api_port, ns, name, pod, node_name);
         return;
     }
 
@@ -310,16 +1303,25 @@ pub(crate) fn schedule_and_bridge_k8s_pod(store: &Store, ns: &str, name: &str, p
     if let Ok(encoded) = serde_json::to_vec(&updated) {
         let _ = store.put(k8s_key.into_bytes(), encoded);
     }
-    project_k8s_pod_to_native(store, ns, name, &updated, &chosen_node);
+    project_k8s_pod_to_native(
+        store,
+        token_signer,
+        api_port,
+        ns,
+        name,
+        &updated,
+        &chosen_node,
+    );
 }
 
 /// Removes the bridged native `pods/<ns>/<name>` entry when a K8s Pod is deleted.
 pub(crate) fn delete_bridged_native_pod(store: &Store, ns: &str, name: &str) {
     let _ = store.delete(pod_key(ns, name).as_bytes());
+    let _ = store.delete(pod_containers_key(ns, name).as_bytes());
 }
 
 /// Schedules any pending unscheduled K8s Pods after a new Ready Node joins.
-pub(crate) fn schedule_pending_pods(store: &Store) {
+pub(crate) fn schedule_pending_pods(store: &Store, token_signer: &TokenSigner, api_port: u16) {
     for entry in store.list_prefix(b"k8s/v1/pods/") {
         let Ok(pod) = serde_json::from_slice::<Value>(&entry.value) else {
             continue;
@@ -344,8 +1346,60 @@ pub(crate) fn schedule_pending_pods(store: &Store) {
         else {
             continue;
         };
-        schedule_and_bridge_k8s_pod(store, ns, name, &pod);
+        schedule_and_bridge_k8s_pod(store, token_signer, api_port, ns, name, &pod);
     }
+}
+
+fn format_agent_container_status(st: &AgentContainerStatus, ts: &str) -> Value {
+    let state = match st.state.as_str() {
+        "running" => json!({ "running": { "startedAt": ts } }),
+        "terminated" => {
+            let mut term = Map::new();
+            term.insert("exitCode".to_string(), json!(st.exit_code.unwrap_or(0)));
+            term.insert(
+                "reason".to_string(),
+                Value::String(st.reason.clone().unwrap_or_else(|| {
+                    if st.exit_code.unwrap_or(0) == 0 {
+                        "Completed".to_string()
+                    } else {
+                        "Error".to_string()
+                    }
+                })),
+            );
+            if let Some(ref msg) = st.message
+                && !msg.is_empty()
+            {
+                term.insert("message".to_string(), Value::String(msg.clone()));
+            }
+            term.insert("finishedAt".to_string(), Value::String(ts.to_string()));
+            json!({ "terminated": Value::Object(term) })
+        }
+        _ => {
+            let mut waiting = Map::new();
+            waiting.insert(
+                "reason".to_string(),
+                Value::String(
+                    st.reason
+                        .clone()
+                        .unwrap_or_else(|| "ContainerCreating".to_string()),
+                ),
+            );
+            if let Some(ref msg) = st.message
+                && !msg.is_empty()
+            {
+                waiting.insert("message".to_string(), Value::String(msg.clone()));
+            }
+            json!({ "waiting": Value::Object(waiting) })
+        }
+    };
+    json!({
+        "name": st.name,
+        "image": st.image,
+        "ready": st.ready,
+        "started": st.started,
+        "restartCount": st.restart_count,
+        "state": state,
+    })
 }
 
 /// Projects native `tachyk-agent` Pod status transitions back into `k8s/v1/pods/<ns>/<name>`.
@@ -364,9 +1418,19 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) {
         PodPhase::Succeeded => "Succeeded",
         PodPhase::Failed => "Failed",
     };
-    let is_ready = native.phase == PodPhase::Running;
-    let ready_str = if is_ready { "True" } else { "False" };
     let ts = now_rfc3339();
+
+    let per_container: Option<Vec<AgentContainerStatus>> = store
+        .get(pod_containers_key(&native.namespace, &native.name).as_bytes())
+        .and_then(|e| serde_json::from_slice::<Vec<AgentContainerStatus>>(&e.value).ok())
+        .filter(|v| !v.is_empty());
+
+    let is_ready = if let Some(ref pcs) = per_container {
+        native.phase == PodPhase::Running && pcs.iter().all(|c| c.ready)
+    } else {
+        native.phase == PodPhase::Running
+    };
+    let ready_str = if is_ready { "True" } else { "False" };
 
     let mut new_status = k8s_pod
         .get("status")
@@ -374,38 +1438,73 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) {
         .cloned()
         .unwrap_or_default();
 
-    let old_phase = new_status
-        .get("phase")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let old_ready = new_status
-        .get("conditions")
-        .and_then(Value::as_array)
-        .and_then(|arr| {
-            arr.iter()
-                .find(|c| c.get("type").and_then(Value::as_str) == Some("Ready"))
-        })
-        .and_then(|c| c.get("status"))
-        .and_then(Value::as_str)
-        == Some(ready_str);
-
-    let existing_term_msg = new_status
-        .get("containerStatuses")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(|cs| cs.get("state"))
-        .and_then(|st| st.get("terminated"))
-        .and_then(|t| t.get("message"))
-        .and_then(Value::as_str);
-    let target_msg = native.runtime_status.message.as_deref();
-    if old_phase == target_phase
-        && old_ready
-        && new_status.contains_key("containerStatuses")
-        && existing_term_msg == target_msg
-    {
-        return;
-    }
+    let c_statuses: Vec<Value> = if let Some(ref pcs) = per_container {
+        pcs.iter()
+            .map(|st| format_agent_container_status(st, &ts))
+            .collect()
+    } else {
+        let mut list = Vec::new();
+        if let Some(containers) = k8s_pod
+            .get("spec")
+            .and_then(|s| s.get("containers"))
+            .and_then(Value::as_array)
+        {
+            for c in containers {
+                let cname = c
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("main")
+                    .to_string();
+                let cimage = c
+                    .get("image")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let state = match native.phase {
+                    PodPhase::Running => json!({ "running": { "startedAt": ts } }),
+                    PodPhase::Succeeded => json!({
+                        "terminated": {
+                            "exitCode": native.runtime_status.exit_code.unwrap_or(0),
+                            "reason": "Completed",
+                            "finishedAt": ts,
+                        }
+                    }),
+                    PodPhase::Failed => {
+                        let mut term = Map::new();
+                        term.insert(
+                            "exitCode".to_string(),
+                            json!(native.runtime_status.exit_code.unwrap_or(1)),
+                        );
+                        term.insert(
+                            "reason".to_string(),
+                            Value::String(
+                                native
+                                    .runtime_status
+                                    .reason
+                                    .clone()
+                                    .unwrap_or_else(|| "Error".to_string()),
+                            ),
+                        );
+                        if let Some(ref msg) = native.runtime_status.message {
+                            term.insert("message".to_string(), Value::String(msg.clone()));
+                        }
+                        term.insert("finishedAt".to_string(), Value::String(ts.clone()));
+                        json!({ "terminated": Value::Object(term) })
+                    }
+                    _ => json!({ "waiting": { "reason": "ContainerCreating" } }),
+                };
+                list.push(json!({
+                    "name": cname,
+                    "image": cimage,
+                    "ready": is_ready,
+                    "started": is_ready,
+                    "restartCount": native.runtime_status.restarts,
+                    "state": state,
+                }));
+            }
+        }
+        list
+    };
 
     new_status.insert("phase".to_string(), Value::String(target_phase.to_string()));
     new_status
@@ -434,70 +1533,7 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) {
     upsert_condition(&mut conds, "ContainersReady", ready_str, &ts);
     upsert_condition(&mut conds, "Ready", ready_str, &ts);
     new_status.insert("conditions".to_string(), Value::Array(conds));
-
-    let mut c_statuses = Vec::new();
-    if let Some(containers) = k8s_pod
-        .get("spec")
-        .and_then(|s| s.get("containers"))
-        .and_then(Value::as_array)
-    {
-        for c in containers {
-            let cname = c
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("main")
-                .to_string();
-            let cimage = c
-                .get("image")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let state = match native.phase {
-                PodPhase::Running => json!({ "running": { "startedAt": ts } }),
-                PodPhase::Succeeded => json!({
-                    "terminated": {
-                        "exitCode": native.runtime_status.exit_code.unwrap_or(0),
-                        "reason": "Completed",
-                        "finishedAt": ts,
-                    }
-                }),
-                PodPhase::Failed => {
-                    let mut term = Map::new();
-                    term.insert(
-                        "exitCode".to_string(),
-                        json!(native.runtime_status.exit_code.unwrap_or(1)),
-                    );
-                    term.insert(
-                        "reason".to_string(),
-                        Value::String(
-                            native
-                                .runtime_status
-                                .reason
-                                .clone()
-                                .unwrap_or_else(|| "Error".to_string()),
-                        ),
-                    );
-                    if let Some(ref msg) = native.runtime_status.message {
-                        term.insert("message".to_string(), Value::String(msg.clone()));
-                    }
-                    term.insert("finishedAt".to_string(), Value::String(ts.clone()));
-                    json!({ "terminated": Value::Object(term) })
-                }
-                _ => json!({ "waiting": { "reason": "ContainerCreating" } }),
-            };
-            c_statuses.push(json!({
-                "name": cname,
-                "image": cimage,
-                "ready": is_ready,
-                "started": is_ready,
-                "restartCount": native.runtime_status.restarts,
-                "state": state,
-            }));
-        }
-    }
-    if !c_statuses.is_empty() {
-        new_status.insert("containerStatuses".to_string(), Value::Array(c_statuses));
-    }
+    new_status.insert("containerStatuses".to_string(), Value::Array(c_statuses));
 
     if let Some(root) = k8s_pod.as_object_mut() {
         root.insert("status".to_string(), Value::Object(new_status));
@@ -508,28 +1544,44 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) {
             );
         }
     }
+
     if let Ok(encoded) = serde_json::to_vec(&k8s_pod) {
         let _ = store.put(k8s_key.into_bytes(), encoded);
     }
 }
 
 /// Spawns a background watcher that projects native `tachyk-agent` Pod status updates
-/// from `pods/<ns>/<name>` back into `k8s/v1/pods/<ns>/<name>`.
+/// from `pods/<ns>/<name>` and `pod_containers/<ns>/<name>` back into `k8s/v1/pods/<ns>/<name>`.
 pub(crate) fn spawn_native_pod_status_projector(store: Arc<Store>) -> oneshot::Sender<()> {
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-    let mut watch = store.watch(PODS_PREFIX.to_vec());
+    let mut watch_pods = store.watch(PODS_PREFIX.to_vec());
+    let mut watch_containers = store.watch(POD_CONTAINERS_PREFIX.as_bytes().to_vec());
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 biased;
                 _ = &mut stop_rx => break,
-                res = watch.recv() => {
+                res = watch_pods.recv() => {
                     let Ok(ev) = res else {
                         continue;
                     };
                     if ev.kind == WatchEventKind::Put
                         && let Some(raw) = ev.value
                         && let Ok(pod) = Pod::decode(&raw)
+                    {
+                        project_native_pod_status_to_k8s(&store, &pod);
+                    }
+                }
+                res = watch_containers.recv() => {
+                    let Ok(ev) = res else {
+                        continue;
+                    };
+                    if ev.kind == WatchEventKind::Put
+                        && let Ok(k) = std::str::from_utf8(&ev.key)
+                        && let Some(rest) = k.strip_prefix(POD_CONTAINERS_PREFIX)
+                        && let Some((ns, name)) = rest.split_once('/')
+                        && let Some(entry) = store.get(pod_key(ns, name).as_bytes())
+                        && let Ok(pod) = Pod::decode(&entry.value)
                     {
                         project_native_pod_status_to_k8s(&store, &pod);
                     }
@@ -566,4 +1618,221 @@ pub(crate) fn list_pods_for_node_proxy(store: &Store, raw_node_name: &str) -> Va
         },
         "items": items,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bootstrap::{ensure_default_service_account, ensure_kube_root_ca_configmap};
+    use tachyk_store::StoreConfig;
+
+    fn seed_ready_node(store: &Store, name: &str) {
+        let node = json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": { "name": name },
+            "status": {
+                "conditions": [{ "type": "Ready", "status": "True" }]
+            }
+        });
+        let key = format!("k8s/v1/nodes/_cluster/{name}");
+        store
+            .put(key.into_bytes(), serde_json::to_vec(&node).unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn resolves_sa_automount_projected_volumes_env_and_live_downward_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let signer = TokenSigner::new_random();
+        seed_ready_node(&store, "node-1");
+        ensure_default_service_account(&store, "default");
+        ensure_kube_root_ca_configmap(&store, "default");
+
+        let cm = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": { "name": "app-cfg", "namespace": "default" },
+            "data": { "mode": "prod" }
+        });
+        store
+            .put(
+                b"k8s/v1/configmaps/default/app-cfg".to_vec(),
+                serde_json::to_vec(&cm).unwrap(),
+            )
+            .unwrap();
+
+        let sec = json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": { "name": "app-sec", "namespace": "default" },
+            "data": { "pw": BASE64_STD.encode(b"hunter2") }
+        });
+        store
+            .put(
+                b"k8s/v1/secrets/default/app-sec".to_vec(),
+                serde_json::to_vec(&sec).unwrap(),
+            )
+            .unwrap();
+
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "web-1",
+                "namespace": "default",
+                "uid": "uid-web-1",
+                "labels": { "app": "web", "v": "1" }
+            },
+            "spec": {
+                "volumes": [
+                    { "name": "shared", "emptyDir": {} },
+                    {
+                        "name": "proj",
+                        "projected": {
+                            "sources": [
+                                { "serviceAccountToken": { "path": "my-token", "audience": "api", "expirationSeconds": 1200 } },
+                                { "configMap": { "name": "app-cfg" } },
+                                { "secret": { "name": "app-sec" } },
+                                { "downwardAPI": { "items": [{ "path": "labels", "fieldRef": { "fieldPath": "metadata.labels" } }] } }
+                            ]
+                        }
+                    }
+                ],
+                "containers": [{
+                    "name": "c1",
+                    "image": "busybox",
+                    "volumeMounts": [
+                        { "name": "shared", "mountPath": "/tmp/results" },
+                        { "name": "proj", "mountPath": "/var/proj", "readOnly": true }
+                    ]
+                }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/default/web-1".to_vec(),
+                serde_json::to_vec(&pod).unwrap(),
+            )
+            .unwrap();
+
+        schedule_and_bridge_k8s_pod(&store, &signer, 6443, "default", "web-1", &pod);
+
+        let native_entry = store.get(pod_key("default", "web-1").as_bytes()).unwrap();
+        let native = Pod::decode(&native_entry.value).unwrap();
+        assert_eq!(
+            native
+                .runtime_spec
+                .env
+                .get("KUBERNETES_SERVICE_HOST")
+                .map(String::as_str),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            native
+                .runtime_spec
+                .env
+                .get("KUBERNETES_SERVICE_PORT")
+                .map(String::as_str),
+            Some("6443")
+        );
+
+        let vols: Vec<MaterializedVolume> =
+            serde_json::from_str(native.runtime_spec.env.get("TACHYK_VOLUMES_JSON").unwrap())
+                .unwrap();
+        let sa_vol = vols.iter().find(|v| v.name == AUTO_SA_VOLUME_NAME).unwrap();
+        let sa_tok_file = sa_vol.files.iter().find(|f| f.path == "token").unwrap();
+        let sa_jwt =
+            String::from_utf8(BASE64_STD.decode(&sa_tok_file.content_b64).unwrap()).unwrap();
+        let claims = signer.verify_jwt(&sa_jwt).unwrap();
+        assert_eq!(claims["sub"], "system:serviceaccount:default:default");
+
+        let proj_vol = vols.iter().find(|v| v.name == "proj").unwrap();
+        let pw_file = proj_vol.files.iter().find(|f| f.path == "pw").unwrap();
+        assert_eq!(BASE64_STD.decode(&pw_file.content_b64).unwrap(), b"hunter2");
+        let lbl_file = proj_vol.files.iter().find(|f| f.path == "labels").unwrap();
+        let lbl_txt = String::from_utf8(BASE64_STD.decode(&lbl_file.content_b64).unwrap()).unwrap();
+        assert!(lbl_txt.contains("v=\"1\""));
+
+        // Live label update propagates into TACHYK_VOLUMES_JSON without resetting native pod
+        let mut updated_pod = pod.clone();
+        updated_pod["spec"]["nodeName"] = json!("node-1");
+        updated_pod["metadata"]["labels"]["v"] = json!("2");
+        schedule_and_bridge_k8s_pod(&store, &signer, 6443, "default", "web-1", &updated_pod);
+        let native_after = Pod::decode(
+            &store
+                .get(pod_key("default", "web-1").as_bytes())
+                .unwrap()
+                .value,
+        )
+        .unwrap();
+        let vols_after: Vec<MaterializedVolume> = serde_json::from_str(
+            native_after
+                .runtime_spec
+                .env
+                .get("TACHYK_VOLUMES_JSON")
+                .unwrap(),
+        )
+        .unwrap();
+        let proj_after = vols_after.iter().find(|v| v.name == "proj").unwrap();
+        let lbl_after = proj_after
+            .files
+            .iter()
+            .find(|f| f.path == "labels")
+            .unwrap();
+        let lbl_after_txt =
+            String::from_utf8(BASE64_STD.decode(&lbl_after.content_b64).unwrap()).unwrap();
+        assert!(lbl_after_txt.contains("v=\"2\""));
+    }
+
+    #[test]
+    fn rejects_invalid_subpath_expr_and_keeps_pod_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let signer = TokenSigner::new_random();
+        seed_ready_node(&store, "node-1");
+
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "bad-subpath", "namespace": "default" },
+            "spec": {
+                "volumes": [{ "name": "workdir1", "emptyDir": {} }],
+                "containers": [{
+                    "name": "c1",
+                    "image": "busybox",
+                    "env": [{ "name": "POD_NAME", "value": ".." }],
+                    "volumeMounts": [{
+                        "name": "workdir1",
+                        "mountPath": "/logscontainer",
+                        "subPathExpr": "$(POD_NAME)"
+                    }]
+                }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/default/bad-subpath".to_vec(),
+                serde_json::to_vec(&pod).unwrap(),
+            )
+            .unwrap();
+
+        schedule_and_bridge_k8s_pod(&store, &signer, 6443, "default", "bad-subpath", &pod);
+
+        // Must NOT be projected to native pod for execution
+        assert!(
+            store
+                .get(pod_key("default", "bad-subpath").as_bytes())
+                .is_none()
+        );
+        let saved: Value =
+            serde_json::from_slice(&store.get(b"k8s/v1/pods/default/bad-subpath").unwrap().value)
+                .unwrap();
+        assert_eq!(saved["status"]["phase"], "Pending");
+        assert_eq!(
+            saved["status"]["containerStatuses"][0]["state"]["waiting"]["reason"],
+            "CreateContainerConfigError"
+        );
+    }
 }

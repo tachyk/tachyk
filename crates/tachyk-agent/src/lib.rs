@@ -319,6 +319,15 @@ impl NodeAgent {
         let mut guard = self.running.lock().await;
         if let Some(existing) = guard.get(&key) {
             if !existing.handle.is_finished() {
+                // Propagate live downwardAPI / projected volume updates into the running pod's
+                // bind-mounted volumes directory without restarting the pod.
+                let volumes_dir =
+                    crate::runtime::pod_workdir_path(&self.cfg.work_dir, &pod.namespace, &pod.name)
+                        .join("volumes");
+                let _ = crate::runtime::materialize_volumes_from_env(
+                    &volumes_dir,
+                    &pod.runtime_spec.env,
+                );
                 return;
             }
             guard.remove(&key);

@@ -45,7 +45,60 @@ impl TokenSigner {
         format!("{signing_input}.{sig_b64}")
     }
 
-    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sign_sa_token(
+        &self,
+        namespace: &str,
+        sa_name: &str,
+        sa_uid: &str,
+        pod_name: Option<&str>,
+        pod_uid: Option<&str>,
+        audience: Option<&str>,
+        expiration_seconds: Option<i64>,
+    ) -> String {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let ttl = expiration_seconds
+            .unwrap_or(DEFAULT_EXPIRATION_SECS)
+            .clamp(MIN_EXPIRATION_SECS, MAX_EXPIRATION_SECS);
+        let exp_secs = now_secs.saturating_add(ttl);
+        let aud = audience
+            .filter(|a| !a.is_empty())
+            .unwrap_or(&self.issuer)
+            .to_string();
+        let mut k8s_claim = json!({
+            "namespace": namespace,
+            "serviceaccount": {
+                "name": sa_name,
+                "uid": sa_uid,
+            }
+        });
+        if let Some(pn) = pod_name
+            && !pn.is_empty()
+            && let Some(obj) = k8s_claim.as_object_mut()
+        {
+            obj.insert(
+                "pod".to_string(),
+                json!({
+                    "name": pn,
+                    "uid": pod_uid.unwrap_or(""),
+                }),
+            );
+        }
+        let payload = json!({
+            "aud": [aud],
+            "exp": exp_secs,
+            "iat": now_secs,
+            "iss": self.issuer,
+            "kubernetes.io": k8s_claim,
+            "nbf": now_secs,
+            "sub": format!("system:serviceaccount:{namespace}:{sa_name}"),
+        });
+        self.sign_jwt(&payload)
+    }
+
     pub(crate) fn verify_jwt(&self, token: &str) -> Result<Value, String> {
         let parts: Vec<&str> = token.split('.').collect();
         if parts.len() != 3 {

@@ -1,3 +1,7 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io;
@@ -259,6 +263,127 @@ fn sanitize_path_component(s: &str) -> String {
         .collect()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PodVolumeFile {
+    pub path: String,
+    pub content_b64: String,
+    #[serde(default)]
+    pub mode: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PodVolumeSpec {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub files: Vec<PodVolumeFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContainerVolumeMount {
+    pub name: String,
+    pub mount_path: String,
+    #[serde(default)]
+    pub sub_path: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+const INTERNAL_CONTROL_ENV_KEYS: &[&str] = &[
+    "TACHYK_ROOTFS",
+    "TACHYK_IMAGE",
+    "TACHYK_VOLUMES_JSON",
+    "TACHYK_MOUNTS_JSON",
+    "TACHYK_CONTAINERS_JSON",
+    "TACHYK_INIT_CONTAINERS_JSON",
+    "TACHYK_PROBES_JSON",
+    "TACHYK_WORKDIR",
+    "TACHYK_POD_VOLUMES_DIR",
+];
+
+fn is_internal_control_env(k: &str) -> bool {
+    INTERNAL_CONTROL_ENV_KEYS.contains(&k)
+}
+
+pub fn pod_workdir_path(work_root: &Path, namespace: &str, name: &str) -> PathBuf {
+    work_root.join(format!(
+        "{}_{}",
+        sanitize_path_component(namespace),
+        sanitize_path_component(name)
+    ))
+}
+
+/// Materializes Pod volumes under `<pod_workdir>/volumes/<volume_name>`.
+/// For `emptyDir`, ensures the directory exists without disturbing existing data.
+/// For `files` volumes (configMap/secret/downwardAPI/projected/serviceAccount),
+/// writes files atomically so running containers observe live downwardAPI updates.
+pub fn materialize_pod_volumes(volumes_root: &Path, volumes: &[PodVolumeSpec]) -> io::Result<()> {
+    fs::create_dir_all(volumes_root)?;
+    for vol in volumes {
+        let vol_dir = volumes_root.join(sanitize_path_component(&vol.name));
+        fs::create_dir_all(&vol_dir)?;
+        if vol.kind == "emptyDir" {
+            continue;
+        }
+        let mut expected = std::collections::BTreeSet::new();
+        for f in &vol.files {
+            let rel = f.path.trim_start_matches('/');
+            if rel.is_empty() || rel.split('/').any(|c| c == "..") {
+                continue;
+            }
+            expected.insert(rel.to_string());
+            let target = vol_dir.join(rel);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let bytes = BASE64_STD
+                .decode(&f.content_b64)
+                .unwrap_or_else(|_| f.content_b64.as_bytes().to_vec());
+            let tmp_name = format!(
+                ".{}.tmp-{}",
+                target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file"),
+                std::process::id()
+            );
+            let tmp_path = target.with_file_name(tmp_name);
+            fs::write(&tmp_path, &bytes)?;
+            #[cfg(unix)]
+            if let Some(mode) = f.mode {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode & 0o777));
+            }
+            fs::rename(&tmp_path, &target)?;
+        }
+        // Remove stale top-level files that were dropped during a live update.
+        if let Ok(rd) = fs::read_dir(&vol_dir) {
+            for entry in rd.flatten() {
+                let fname = entry.file_name().to_string_lossy().into_owned();
+                if fname.starts_with('.') {
+                    continue;
+                }
+                if entry.path().is_file() && !expected.contains(&fname) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn materialize_volumes_from_env(
+    volumes_root: &Path,
+    env: &BTreeMap<String, String>,
+) -> io::Result<()> {
+    let Some(raw) = env.get("TACHYK_VOLUMES_JSON") else {
+        return Ok(());
+    };
+    let volumes: Vec<PodVolumeSpec> = serde_json::from_str(raw)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    materialize_pod_volumes(volumes_root, &volumes)
+}
+
 /// Spawns a pod workload using the active runtime backend with isolated workdir,
 /// sanitized environment, resource limits, process-group isolation, and log capture.
 pub fn spawn_pod_process(
@@ -267,13 +392,31 @@ pub fn spawn_pod_process(
     node_name: &str,
     pod: &Pod,
 ) -> io::Result<SpawnedPodProcess> {
-    let dir_name = format!(
-        "{}_{}",
-        sanitize_path_component(&pod.namespace),
-        sanitize_path_component(&pod.name)
-    );
-    let workdir = work_root.join(&dir_name);
-    fs::create_dir_all(&workdir)?;
+    let workdir = pod_workdir_path(work_root, &pod.namespace, &pod.name);
+    let volumes_dir = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_POD_VOLUMES_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workdir.join("volumes"));
+    spawn_pod_process_in_workdir(backend, work_root, &workdir, &volumes_dir, node_name, pod)
+}
+
+pub fn spawn_pod_process_in_workdir(
+    backend: &RuntimeBackendKind,
+    work_root: &Path,
+    workdir: &Path,
+    volumes_dir: &Path,
+    node_name: &str,
+    pod: &Pod,
+) -> io::Result<SpawnedPodProcess> {
+    let dir_name = workdir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| sanitize_path_component(&pod.name));
+    fs::create_dir_all(workdir)?;
+    materialize_volumes_from_env(volumes_dir, &pod.runtime_spec.env)?;
 
     let stdout_log = workdir.join("stdout.log");
     let stderr_log = workdir.join("stderr.log");
@@ -321,14 +464,14 @@ pub fn spawn_pod_process(
             let seq = OCI_CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
             let cid = format!("tachyk-{}-{}-{seq}", dir_name, std::process::id());
             let prepared = write_oci_config_with_template(
-                work_root, &workdir, &program, &full_args, node_name, pod,
+                work_root, workdir, &program, &full_args, node_name, pod,
             )?;
             if prepared.mounted_overlay {
                 overlay_merged = Some(prepared.root_path);
             }
             oci_cleanup = Some((binary.clone(), cid.clone()));
             let mut c = Command::new(binary);
-            c.args(["run", "--bundle"]).arg(&workdir).arg(&cid);
+            c.args(["run", "--bundle"]).arg(workdir).arg(&cid);
             c
         }
         RuntimeBackendKind::LinuxNs { uts_ipc } => {
@@ -347,7 +490,7 @@ pub fn spawn_pod_process(
         }
     };
 
-    cmd.current_dir(&workdir)
+    cmd.current_dir(workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))
@@ -356,13 +499,15 @@ pub fn spawn_pod_process(
             "PATH",
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         )
-        .env("HOME", &workdir)
+        .env("HOME", workdir)
         .env("TACHYK_POD_NAME", &pod.name)
         .env("TACHYK_POD_NAMESPACE", &pod.namespace)
         .env("TACHYK_NODE_NAME", node_name);
 
     for (k, v) in &pod.runtime_spec.env {
-        cmd.env(k, v);
+        if !is_internal_control_env(k) {
+            cmd.env(k, v);
+        }
     }
 
     let mem_limit_mib = pod.mem_mib;
@@ -417,7 +562,7 @@ pub fn spawn_pod_process(
         child,
         pid,
         pgid,
-        workdir,
+        workdir: workdir.to_path_buf(),
         stdout_log,
         stderr_log,
         backend_name: backend.as_str(),
@@ -758,14 +903,22 @@ pub fn build_oci_config_json(
         }
     }
     for (k, v) in &pod.runtime_spec.env {
-        if k != "TACHYK_ROOTFS" {
+        if !is_internal_control_env(k) {
             envs.push(json_escape(&format!("{k}={v}")));
         }
     }
-    let cwd = img_cfg
-        .as_ref()
-        .map(|c| c.working_dir.as_str())
+    let cwd = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_WORKDIR")
+        .map(String::as_str)
         .filter(|d| !d.is_empty())
+        .or_else(|| {
+            img_cfg
+                .as_ref()
+                .map(|c| c.working_dir.as_str())
+                .filter(|d| !d.is_empty())
+        })
         .unwrap_or("/");
     let root_readonly = !pod.runtime_spec.env.contains_key("TACHYK_ROOTFS");
 
@@ -811,6 +964,48 @@ pub fn build_oci_config_json(
       "options": ["rbind", "ro"]
     }}"#
         ));
+    }
+
+    if let Some(mounts_raw) = pod.runtime_spec.env.get("TACHYK_MOUNTS_JSON")
+        && let Ok(vol_mounts) = serde_json::from_str::<Vec<ContainerVolumeMount>>(mounts_raw)
+    {
+        let volumes_dir = pod
+            .runtime_spec
+            .env
+            .get("TACHYK_POD_VOLUMES_DIR")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                work_mount_src
+                    .parent()
+                    .unwrap_or(work_mount_src)
+                    .join("volumes")
+            });
+        for vm in vol_mounts {
+            let vol_root = volumes_dir.join(sanitize_path_component(&vm.name));
+            let _ = fs::create_dir_all(&vol_root);
+            let src = match vm.sub_path.as_deref().filter(|s| !s.is_empty()) {
+                Some(sp) => {
+                    let candidate = vol_root.join(sp);
+                    if !candidate.exists() {
+                        let _ = fs::create_dir_all(&candidate);
+                    }
+                    candidate
+                }
+                None => vol_root,
+            };
+            let access = if vm.read_only { "ro" } else { "rw" };
+            mounts.push(format!(
+                r#"    {{
+      "destination": {},
+      "type": "bind",
+      "source": {},
+      "options": ["rbind", "{access}"]
+    }}"#,
+                json_escape(&vm.mount_path),
+                json_escape(&src.to_string_lossy()),
+            ));
+        }
     }
 
     let mut namespaces = vec![
@@ -1078,6 +1273,109 @@ mod oci_tests {
         } else {
             assert_eq!(ov.root_path, tpl_dir);
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn materializes_pod_volumes_and_emits_oci_bind_mounts() {
+        let tmp = std::env::temp_dir().join(format!("tachyk-vol-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let volumes_dir = tmp.join("volumes");
+
+        let vols = vec![
+            PodVolumeSpec {
+                name: "results".to_string(),
+                kind: "emptyDir".to_string(),
+                files: Vec::new(),
+            },
+            PodVolumeSpec {
+                name: "podinfo".to_string(),
+                kind: "files".to_string(),
+                files: vec![
+                    PodVolumeFile {
+                        path: "labels".to_string(),
+                        content_b64: BASE64_STD.encode(b"tier=\"frontend\""),
+                        mode: Some(0o644),
+                    },
+                    PodVolumeFile {
+                        path: "token".to_string(),
+                        content_b64: BASE64_STD.encode(b"jwt.payload.sig"),
+                        mode: Some(0o600),
+                    },
+                ],
+            },
+        ];
+        materialize_pod_volumes(&volumes_dir, &vols).unwrap();
+        assert!(volumes_dir.join("results").is_dir());
+        assert_eq!(
+            fs::read_to_string(volumes_dir.join("podinfo/labels")).unwrap(),
+            "tier=\"frontend\""
+        );
+
+        // Live downwardAPI update atomically updates file and cleans up removed file
+        let vols_updated = vec![PodVolumeSpec {
+            name: "podinfo".to_string(),
+            kind: "files".to_string(),
+            files: vec![PodVolumeFile {
+                path: "labels".to_string(),
+                content_b64: BASE64_STD.encode(b"tier=\"backend\""),
+                mode: Some(0o644),
+            }],
+        }];
+        materialize_pod_volumes(&volumes_dir, &vols_updated).unwrap();
+        assert_eq!(
+            fs::read_to_string(volumes_dir.join("podinfo/labels")).unwrap(),
+            "tier=\"backend\""
+        );
+        assert!(!volumes_dir.join("podinfo/token").exists());
+
+        // OCI config.json emits bind mounts and strips internal TACHYK_*_JSON control env vars
+        let mounts = vec![
+            ContainerVolumeMount {
+                name: "results".to_string(),
+                mount_path: "/tmp/results".to_string(),
+                sub_path: None,
+                read_only: false,
+            },
+            ContainerVolumeMount {
+                name: "podinfo".to_string(),
+                mount_path: "/etc/podinfo".to_string(),
+                sub_path: Some("labels".to_string()),
+                read_only: true,
+            },
+        ];
+        let mut env = BTreeMap::new();
+        env.insert(
+            "KUBERNETES_SERVICE_HOST".to_string(),
+            "127.0.0.1".to_string(),
+        );
+        env.insert("KUBERNETES_SERVICE_PORT".to_string(), "6443".to_string());
+        env.insert(
+            "TACHYK_MOUNTS_JSON".to_string(),
+            serde_json::to_string(&mounts).unwrap(),
+        );
+        env.insert(
+            "TACHYK_POD_VOLUMES_DIR".to_string(),
+            volumes_dir.to_string_lossy().into_owned(),
+        );
+        let pod = sample_pod(env);
+        let cfg = build_oci_config_json(
+            "rootfs",
+            &tmp.join("work"),
+            &[],
+            "/bin/true",
+            &[],
+            "node-1",
+            &pod,
+            0,
+            0,
+        );
+        assert!(cfg.contains(r#""destination": "/tmp/results""#));
+        assert!(cfg.contains(r#""destination": "/etc/podinfo""#));
+        assert!(cfg.contains(r#""KUBERNETES_SERVICE_HOST=127.0.0.1""#));
+        assert!(!cfg.contains("TACHYK_MOUNTS_JSON"));
+        assert!(!cfg.contains("TACHYK_POD_VOLUMES_DIR"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
