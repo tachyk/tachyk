@@ -251,7 +251,7 @@ pub struct SpawnedPodProcess {
     pub overlay_merged: Option<PathBuf>,
 }
 
-fn sanitize_path_component(s: &str) -> String {
+pub(crate) fn sanitize_path_component(s: &str) -> String {
     s.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
@@ -299,6 +299,7 @@ const INTERNAL_CONTROL_ENV_KEYS: &[&str] = &[
     "TACHYK_PROBES_JSON",
     "TACHYK_WORKDIR",
     "TACHYK_POD_VOLUMES_DIR",
+    "TACHYK_COMBINED_LOG",
 ];
 
 fn is_internal_control_env(k: &str) -> bool {
@@ -418,10 +419,23 @@ pub fn spawn_pod_process_in_workdir(
     fs::create_dir_all(workdir)?;
     materialize_volumes_from_env(volumes_dir, &pod.runtime_spec.env)?;
 
-    let stdout_log = workdir.join("stdout.log");
-    let stderr_log = workdir.join("stderr.log");
-    let stdout_file = File::create(&stdout_log)?;
-    let stderr_file = File::create(&stderr_log)?;
+    let combined_log = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_COMBINED_LOG")
+        .is_some_and(|v| v == "1");
+    let (stdout_log, stderr_log, stdout_file, stderr_file) = if combined_log {
+        let out_log = workdir.join("output.log");
+        let f1 = File::create(&out_log)?;
+        let f2 = f1.try_clone()?;
+        (out_log.clone(), out_log, f1, f2)
+    } else {
+        let out_log = workdir.join("stdout.log");
+        let err_log = workdir.join("stderr.log");
+        let f1 = File::create(&out_log)?;
+        let f2 = File::create(&err_log)?;
+        (out_log, err_log, f1, f2)
+    };
 
     // Load optional OCI image config (Entrypoint/Cmd/Env/WorkingDir) when using a pulled rootfs.
     let img_cfg = pod

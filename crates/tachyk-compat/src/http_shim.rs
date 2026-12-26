@@ -6272,4 +6272,103 @@ mod tests {
         let _ = tx.send(());
         let _ = srv.await;
     }
+
+    #[tokio::test]
+    async fn pod_log_reads_per_container_files_with_tail_and_follow() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let pod_body = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "multi-pod", "namespace": "default" },
+            "spec": {
+                "containers": [
+                    { "name": "worker", "image": "busybox" },
+                    { "name": "sidecar", "image": "busybox" }
+                ]
+            }
+        })
+        .to_string();
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(&pod_body),
+        )
+        .await;
+        assert_eq!(st, 201, "pod create failed: {body}");
+
+        let worker_log = dir.path().join("worker.log");
+        let sidecar_log = dir.path().join("sidecar.log");
+        std::fs::write(&worker_log, "line1\nline2\nline3\n").unwrap();
+        std::fs::write(&sidecar_log, "sidecar-ok\n").unwrap();
+
+        let statuses = serde_json::json!([
+            {
+                "name": "worker",
+                "image": "busybox",
+                "state": "terminated",
+                "ready": false,
+                "started": false,
+                "restart_count": 0,
+                "exit_code": 0,
+                "reason": "Completed",
+                "log_path": worker_log.to_string_lossy()
+            },
+            {
+                "name": "sidecar",
+                "image": "busybox",
+                "state": "terminated",
+                "ready": false,
+                "started": false,
+                "restart_count": 0,
+                "exit_code": 2,
+                "reason": "Error",
+                "message": "sidecar exited 2",
+                "log_path": sidecar_log.to_string_lossy()
+            }
+        ]);
+        store
+            .put(
+                b"pod_containers/default/multi-pod".to_vec(),
+                serde_json::to_vec(&statuses).unwrap(),
+            )
+            .unwrap();
+
+        // Tail 2 lines from worker container
+        let (st_w, body_w) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/multi-pod/log?container=worker&tailLines=2",
+            None,
+        )
+        .await;
+        assert_eq!(st_w, 200);
+        assert_eq!(body_w, "line2\nline3\n");
+
+        // Follow on terminated sidecar returns content and closes cleanly
+        let (st_s, body_s) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/multi-pod/log?container=sidecar&follow=true",
+            None,
+        )
+        .await;
+        assert_eq!(st_s, 200);
+        assert_eq!(body_s, "sidecar-ok\n");
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
 }

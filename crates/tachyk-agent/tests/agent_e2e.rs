@@ -452,3 +452,110 @@ async fn agent_hardening_watch_lag_resync_recovery() {
     let _ = stop_cp.send(());
     cp_handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn agent_e2e_multi_container_shared_emptydir_and_per_container_status() {
+    let (_dir, ep, stop_cp, cp_handle) = start_control_plane(4096).await;
+    let work = TempDir::new().unwrap();
+
+    let agent = NodeAgent::new(AgentConfig {
+        endpoint: ep.clone(),
+        node_name: "node-multi".to_string(),
+        cpu_millis: Some(4000),
+        mem_mib: Some(4096),
+        runtime_mode: RuntimeMode::Sandbox,
+        work_dir: work.path().to_path_buf(),
+        ..AgentConfig::default()
+    })
+    .unwrap();
+
+    let (stop_ag, ag_rx) = oneshot::channel::<()>();
+    let ag_clone = Arc::clone(&agent);
+    let ag_handle = tokio::spawn(async move {
+        ag_clone
+            .run(async {
+                let _ = ag_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let shared_dir = work.path().join("default_multi-pod/volumes/results");
+    let shared_path = shared_dir.to_string_lossy().into_owned();
+    let volumes_json = serde_json::json!([
+        { "name": "results", "kind": "emptyDir", "files": [] }
+    ])
+    .to_string();
+    let containers_json = serde_json::json!([
+        {
+            "name": "writer",
+            "image": "",
+            "command": ["/bin/sh"],
+            "args": ["-c", format!("echo from-writer > {shared_path}/msg.txt && echo writer-done")],
+            "env": {},
+            "volume_mounts": []
+        },
+        {
+            "name": "reader",
+            "image": "",
+            "command": ["/bin/sh"],
+            "args": ["-c", format!("for i in 1 2 3 4 5 6 7 8 9 10; do [ -f {shared_path}/msg.txt ] && break; sleep 0.05; done; cat {shared_path}/msg.txt; exit 7")],
+            "env": {},
+            "volume_mounts": []
+        }
+    ])
+    .to_string();
+
+    let mut env = BTreeMap::new();
+    env.insert("TACHYK_VOLUMES_JSON".to_string(), volumes_json);
+    env.insert("TACHYK_CONTAINERS_JSON".to_string(), containers_json);
+
+    let pod = Pod {
+        namespace: "default".to_string(),
+        name: "multi-pod".to_string(),
+        cpu_millis: 100,
+        mem_mib: 64,
+        phase: PodPhase::Pending,
+        created_at_ns: now_ns(),
+        runtime_spec: PodRuntimeSpec {
+            command: vec![],
+            args: vec![],
+            env,
+            restart_policy: RestartPolicy::Never,
+        },
+        ..Pod::default()
+    };
+    let key = pod.key();
+    let mut cli = Client::connect(&ep).await.unwrap();
+    cli.put(key.as_bytes(), &pod.encode(), false).await.unwrap();
+
+    // Pod should end in Failed because reader exited 7 while writer exited 0.
+    let done = wait_for_pod_phase(&ep, &key, PodPhase::Failed, Duration::from_secs(5)).await;
+    assert_eq!(done.runtime_status.exit_code, Some(7));
+
+    let raw_cs = cli
+        .get(b"pod_containers/default/multi-pod")
+        .await
+        .unwrap()
+        .expect("pod_containers entry must exist");
+    let statuses: Vec<tachyk_agent::ContainerRuntimeStatus> =
+        serde_json::from_slice(&raw_cs.value).unwrap();
+    assert_eq!(statuses.len(), 2);
+    assert_eq!(statuses[0].name, "writer");
+    assert_eq!(statuses[0].state, "terminated");
+    assert_eq!(statuses[0].exit_code, Some(0));
+    assert_eq!(statuses[1].name, "reader");
+    assert_eq!(statuses[1].state, "terminated");
+    assert_eq!(statuses[1].exit_code, Some(7));
+
+    let w_log = std::fs::read_to_string(statuses[0].log_path.as_ref().unwrap()).unwrap();
+    let r_log = std::fs::read_to_string(statuses[1].log_path.as_ref().unwrap()).unwrap();
+    assert!(w_log.contains("writer-done"));
+    assert!(r_log.contains("from-writer"));
+
+    let _ = stop_ag.send(());
+    ag_handle.await.unwrap();
+    let _ = stop_cp.send(());
+    cp_handle.await.unwrap();
+}

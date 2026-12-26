@@ -276,8 +276,46 @@ fn json_err_response(
     resp
 }
 
-pub(crate) async fn handle_pod_log(
+fn resolve_container_log_info(
     store: &Store,
+    ns: &str,
+    name: &str,
+    container: Option<&str>,
+) -> Option<(String, bool)> {
+    let key = crate::pod_bridge::pod_containers_key(ns, name);
+    let entry = store.get(key.as_bytes())?;
+    let statuses: Vec<crate::pod_bridge::AgentContainerStatus> =
+        serde_json::from_slice(&entry.value).ok()?;
+    let target = match container.filter(|c| !c.is_empty()) {
+        Some(cname) => statuses.iter().find(|s| s.name == cname),
+        None => statuses.first(),
+    }?;
+    let path = target.log_path.clone()?;
+    let terminated = target.state == "terminated";
+    Some((path, terminated))
+}
+
+fn format_file_log_bytes(raw: &str, tail_lines: Option<usize>) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let Some(n) = tail_lines else {
+        return raw.to_string();
+    };
+    if n == 0 {
+        return String::new();
+    }
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines.len().saturating_sub(n);
+    let mut out = lines[start..].join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+pub(crate) async fn handle_pod_log(
+    store: &Arc<Store>,
     log_registry: &Arc<PodLogRegistry>,
     ns: &str,
     name: &str,
@@ -318,6 +356,85 @@ pub(crate) async fn handle_pod_log(
     } else {
         None
     };
+
+    // Prefer disk-backed container logs written by tachyk-agent when no in-memory buffer exists.
+    if buf.is_none()
+        && let Some((log_path, initially_terminated)) =
+            resolve_container_log_info(store, ns, name, container)
+    {
+        if !log_query.follow || initially_terminated {
+            let raw = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let body_text = format_file_log_bytes(&raw, log_query.tail_lines);
+            let mut resp = Response::new(ShimBody::Full(Some(Bytes::from(body_text))));
+            *resp.status_mut() = StatusCode::OK;
+            *resp.version_mut() = version;
+            resp.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            return resp;
+        }
+
+        // Follow mode: stream existing content and poll until container terminates.
+        let (tx, body_rx) = mpsc::channel::<Bytes>(64);
+        let containers_key = crate::pod_bridge::pod_containers_key(ns, name);
+        let cname_owned = container.map(ToString::to_string);
+        let store_clone = Arc::clone(store);
+        let tail_lines = log_query.tail_lines;
+        tokio::spawn(async move {
+            let mut offset = 0usize;
+            if let Ok(initial) = std::fs::read(&log_path) {
+                offset = initial.len();
+                let text = String::from_utf8_lossy(&initial);
+                let out = format_file_log_bytes(&text, tail_lines);
+                if !out.is_empty() && tx.send(Bytes::from(out)).await.is_err() {
+                    return;
+                }
+            }
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if let Ok(bytes) = std::fs::read(&log_path)
+                    && bytes.len() > offset
+                {
+                    let chunk = Bytes::copy_from_slice(&bytes[offset..]);
+                    offset = bytes.len();
+                    if tx.send(chunk).await.is_err() {
+                        return;
+                    }
+                }
+                let terminated = store_clone
+                    .get(containers_key.as_bytes())
+                    .and_then(|e| {
+                        serde_json::from_slice::<Vec<crate::pod_bridge::AgentContainerStatus>>(
+                            &e.value,
+                        )
+                        .ok()
+                    })
+                    .and_then(|statuses| match cname_owned.as_deref() {
+                        Some(cn) if !cn.is_empty() => statuses.into_iter().find(|s| s.name == cn),
+                        _ => statuses.into_iter().next(),
+                    })
+                    .is_some_and(|s| s.state == "terminated");
+                if terminated {
+                    // Drain any final bytes written right before termination.
+                    if let Ok(bytes) = std::fs::read(&log_path)
+                        && bytes.len() > offset
+                    {
+                        let _ = tx.send(Bytes::copy_from_slice(&bytes[offset..])).await;
+                    }
+                    break;
+                }
+            }
+        });
+        let mut resp = Response::new(ShimBody::Stream(body_rx));
+        *resp.status_mut() = StatusCode::OK;
+        *resp.version_mut() = version;
+        resp.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        return resp;
+    }
 
     if log_query.follow {
         let buffer = match buf {
@@ -376,7 +493,6 @@ pub(crate) async fn handle_pod_log(
     );
     resp
 }
-
 pub(crate) fn handle_pod_exec_or_attach(
     mut req: Request<Incoming>,
     store: &Store,

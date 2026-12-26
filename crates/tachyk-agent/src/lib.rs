@@ -12,9 +12,12 @@ use crate::probes::{
     InitContainerSpec, PodProbeConfig, PodReadinessRegistry, ProbeRunner, run_init_containers,
 };
 use crate::runtime::{
-    HostResources, RuntimeBackendKind, RuntimeCapabilities, RuntimeMode, detect_host_resources,
-    spawn_pod_process, terminate_process_group, unmount_overlay_rootfs,
+    ContainerVolumeMount, HostResources, RuntimeBackendKind, RuntimeCapabilities, RuntimeMode,
+    detect_host_resources, materialize_volumes_from_env, pod_workdir_path, sanitize_path_component,
+    spawn_pod_process, spawn_pod_process_in_workdir, terminate_process_group,
+    unmount_overlay_rootfs,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
@@ -64,6 +67,48 @@ impl Default for AgentConfig {
             durable_status_updates: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerSpecInput {
+    pub name: String,
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub volume_mounts: Vec<ContainerVolumeMount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerRuntimeStatus {
+    pub name: String,
+    pub image: String,
+    pub state: String,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub started: bool,
+    #[serde(default)]
+    pub restart_count: u32,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub finished_at_ms: u64,
+    #[serde(default)]
+    pub log_path: Option<String>,
 }
 
 struct RunningPodEntry {
@@ -389,12 +434,434 @@ impl NodeAgent {
         }
     }
 
+    async fn report_raw_kv(&self, key: &str, value: &[u8]) {
+        let mut guard = self.status_client.lock().await;
+        if let Some(cli) = guard.as_mut() {
+            if cli
+                .put(key.as_bytes(), value, self.cfg.durable_status_updates)
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            *guard = None;
+        }
+        if let Ok(mut cli) = Client::connect(&self.cfg.endpoint).await {
+            let _ = cli
+                .put(key.as_bytes(), value, self.cfg.durable_status_updates)
+                .await;
+            *guard = Some(cli);
+        }
+    }
+
+    async fn publish_container_statuses(
+        &self,
+        pod_key: &str,
+        pod_state: &Mutex<Pod>,
+        statuses: &Mutex<Vec<ContainerRuntimeStatus>>,
+    ) {
+        let snapshot: Vec<ContainerRuntimeStatus> = statuses.lock().await.clone();
+        let (ns, name, agg_phase, first_exit, first_reason, first_msg) = {
+            let p = pod_state.lock().await;
+            let any_running = snapshot.iter().any(|c| c.state == "running");
+            let any_waiting = snapshot.iter().any(|c| c.state == "waiting");
+            let all_terminated =
+                !snapshot.is_empty() && snapshot.iter().all(|c| c.state == "terminated");
+            let phase = if any_running {
+                PodPhase::Running
+            } else if all_terminated {
+                if snapshot.iter().all(|c| c.exit_code == Some(0)) {
+                    PodPhase::Succeeded
+                } else {
+                    PodPhase::Failed
+                }
+            } else if any_waiting {
+                PodPhase::Starting
+            } else {
+                p.phase
+            };
+            let failed_c = snapshot
+                .iter()
+                .find(|c| c.state == "terminated" && c.exit_code.unwrap_or(0) != 0);
+            let exit_code =
+                failed_c
+                    .and_then(|c| c.exit_code)
+                    .or(if all_terminated { Some(0) } else { None });
+            let reason = failed_c.and_then(|c| c.reason.clone()).or_else(|| {
+                if phase == PodPhase::Succeeded {
+                    Some("Completed".to_string())
+                } else {
+                    None
+                }
+            });
+            let message = failed_c.and_then(|c| c.message.clone());
+            (
+                p.namespace.clone(),
+                p.name.clone(),
+                phase,
+                exit_code,
+                reason,
+                message,
+            )
+        };
+
+        let containers_key = format!("pod_containers/{ns}/{name}");
+        if let Ok(encoded) = serde_json::to_vec(&snapshot) {
+            self.report_raw_kv(&containers_key, &encoded).await;
+        }
+
+        let pod_snapshot = {
+            let mut p = pod_state.lock().await;
+            p.phase = agg_phase;
+            p.runtime_status.runtime_backend = Some(self.backend.as_str());
+            if let Some(ec) = first_exit {
+                p.runtime_status.exit_code = Some(ec);
+            }
+            p.runtime_status.reason = first_reason;
+            p.runtime_status.message = first_msg;
+            if matches!(agg_phase, PodPhase::Succeeded | PodPhase::Failed) {
+                p.runtime_status.finished_at_ms = now_ms();
+                p.runtime_status.pid = None;
+            } else if agg_phase == PodPhase::Running && p.runtime_status.started_at_ms == 0 {
+                p.runtime_status.started_at_ms = now_ms();
+            }
+            p.clone()
+        };
+        self.report_pod_status(pod_key, &pod_snapshot).await;
+    }
+
+    async fn run_multi_container_pod_lifecycle(
+        self: Arc<Self>,
+        key: String,
+        mut pod: Pod,
+        containers: Vec<ContainerSpecInput>,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) {
+        if *cancel_rx.borrow() {
+            return;
+        }
+
+        let pod_workdir = pod_workdir_path(&self.cfg.work_dir, &pod.namespace, &pod.name);
+        let volumes_dir = pod_workdir.join("volumes");
+        if let Err(err) = materialize_volumes_from_env(&volumes_dir, &pod.runtime_spec.env) {
+            let msg = format!("failed to materialize pod volumes: {err}");
+            eprintln!("tachyk-agent [ERROR] pod={key} stage=volumes error={err}");
+            pod.phase = PodPhase::Failed;
+            pod.runtime_status.exit_code = Some(-1);
+            pod.runtime_status.reason = Some("CreateContainerConfigError".to_string());
+            pod.runtime_status.message = Some(msg);
+            pod.runtime_status.finished_at_ms = now_ms();
+            self.report_pod_status(&key, &pod).await;
+            return;
+        }
+
+        // Execute initContainers sequentially if specified in pod env.
+        if let Some(init_json) = pod.runtime_spec.env.get("TACHYK_INIT_CONTAINERS_JSON")
+            && let Ok(init_specs) = serde_json::from_str::<Vec<InitContainerSpec>>(init_json)
+            && !init_specs.is_empty()
+            && let Err(err) = run_init_containers(
+                &init_specs,
+                pod.runtime_spec.restart_policy,
+                3,
+                &mut cancel_rx,
+            )
+            .await
+        {
+            let msg = format!("init container failed: {err}");
+            eprintln!("tachyk-agent [ERROR] pod={key} stage=init_container error={err}");
+            pod.phase = PodPhase::Failed;
+            pod.runtime_status.exit_code = Some(-1);
+            pod.runtime_status.reason = Some("InitContainerError".to_string());
+            pod.runtime_status.message = Some(msg);
+            pod.runtime_status.finished_at_ms = now_ms();
+            self.report_pod_status(&key, &pod).await;
+            return;
+        }
+
+        let restart_policy = pod.runtime_spec.restart_policy;
+        let initial_statuses: Vec<ContainerRuntimeStatus> = containers
+            .iter()
+            .map(|c| {
+                let c_dir = pod_workdir
+                    .join("containers")
+                    .join(sanitize_path_component(&c.name));
+                let log_path = c_dir.join("output.log").to_string_lossy().into_owned();
+                ContainerRuntimeStatus {
+                    name: c.name.clone(),
+                    image: c.image.clone(),
+                    state: "waiting".to_string(),
+                    ready: false,
+                    started: false,
+                    restart_count: 0,
+                    exit_code: None,
+                    reason: Some("ContainerCreating".to_string()),
+                    message: None,
+                    started_at_ms: 0,
+                    finished_at_ms: 0,
+                    log_path: Some(log_path),
+                }
+            })
+            .collect();
+
+        let pod_state = Arc::new(Mutex::new(pod));
+        let statuses = Arc::new(Mutex::new(initial_statuses));
+        self.publish_container_statuses(&key, &pod_state, &statuses)
+            .await;
+
+        let mut handles = Vec::with_capacity(containers.len());
+        for (idx, c_spec) in containers.into_iter().enumerate() {
+            let agent = Arc::clone(&self);
+            let key_c = key.clone();
+            let pod_state_c = Arc::clone(&pod_state);
+            let statuses_c = Arc::clone(&statuses);
+            let mut cancel_c = cancel_rx.clone();
+            let c_workdir = pod_workdir
+                .join("containers")
+                .join(sanitize_path_component(&c_spec.name));
+            let vol_dir_c = volumes_dir.clone();
+
+            let h = tokio::spawn(async move {
+                let mut restarts: u32 = 0;
+                loop {
+                    if *cancel_c.borrow() {
+                        return;
+                    }
+                    let mut c_env = c_spec.env.clone();
+                    c_env.insert("TACHYK_COMBINED_LOG".to_string(), "1".to_string());
+                    c_env.insert(
+                        "TACHYK_POD_VOLUMES_DIR".to_string(),
+                        vol_dir_c.to_string_lossy().into_owned(),
+                    );
+                    if let Some(ref wd) = c_spec.working_dir {
+                        c_env.insert("TACHYK_WORKDIR".to_string(), wd.clone());
+                    }
+                    if !c_spec.volume_mounts.is_empty()
+                        && let Ok(mj) = serde_json::to_string(&c_spec.volume_mounts)
+                    {
+                        c_env.insert("TACHYK_MOUNTS_JSON".to_string(), mj);
+                    }
+
+                    // Pull OCI image if specified and TACHYK_ROOTFS not pre-set.
+                    if !c_env.contains_key("TACHYK_ROOTFS") && !c_spec.image.is_empty() {
+                        let cache_dir = agent.cfg.work_dir.join("oci-cache");
+                        match crate::oci_image::pull_image(&c_spec.image, &cache_dir).await {
+                            Ok(rootfs) => {
+                                c_env.insert(
+                                    "TACHYK_ROOTFS".to_string(),
+                                    rootfs.display().to_string(),
+                                );
+                            }
+                            Err(err) => {
+                                let msg =
+                                    format!("failed to pull/unpack image {}: {err}", c_spec.image);
+                                eprintln!(
+                                    "tachyk-agent [ERROR] pod={key_c} container={} stage=image_pull image={} error={err}",
+                                    c_spec.name, c_spec.image
+                                );
+                                {
+                                    let mut guard = statuses_c.lock().await;
+                                    if let Some(st) = guard.get_mut(idx) {
+                                        st.state = "terminated".to_string();
+                                        st.ready = false;
+                                        st.started = false;
+                                        st.exit_code = Some(-1);
+                                        st.reason = Some("ImagePullError".to_string());
+                                        st.message = Some(msg);
+                                        st.finished_at_ms = now_ms();
+                                    }
+                                }
+                                agent
+                                    .publish_container_statuses(&key_c, &pod_state_c, &statuses_c)
+                                    .await;
+                                return;
+                            }
+                        }
+                    }
+
+                    let mut c_pod = pod_state_c.lock().await.clone();
+                    c_pod.runtime_spec.command = c_spec.command.clone();
+                    c_pod.runtime_spec.args = c_spec.args.clone();
+                    c_pod.runtime_spec.env = c_env;
+
+                    let spawned = match spawn_pod_process_in_workdir(
+                        &agent.backend,
+                        &agent.cfg.work_dir,
+                        &c_workdir,
+                        &vol_dir_c,
+                        &agent.cfg.node_name,
+                        &c_pod,
+                    ) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            let msg = format!(
+                                "failed to spawn container {} on backend {}: {err}",
+                                c_spec.name,
+                                agent.backend.as_str()
+                            );
+                            eprintln!(
+                                "tachyk-agent [ERROR] pod={key_c} container={} stage=spawn error={err}",
+                                c_spec.name
+                            );
+                            {
+                                let mut guard = statuses_c.lock().await;
+                                if let Some(st) = guard.get_mut(idx) {
+                                    st.state = "terminated".to_string();
+                                    st.ready = false;
+                                    st.started = false;
+                                    st.exit_code = Some(-1);
+                                    st.reason = Some("CreateContainerError".to_string());
+                                    st.message = Some(msg);
+                                    st.finished_at_ms = now_ms();
+                                }
+                            }
+                            agent
+                                .publish_container_statuses(&key_c, &pod_state_c, &statuses_c)
+                                .await;
+                            return;
+                        }
+                    };
+
+                    let mut child = spawned.child;
+                    let pgid = spawned.pgid;
+                    let oci_cleanup = spawned.oci_cleanup;
+                    let overlay_merged = spawned.overlay_merged;
+                    let log_file = spawned.stderr_log;
+
+                    {
+                        let mut guard = statuses_c.lock().await;
+                        if let Some(st) = guard.get_mut(idx) {
+                            st.state = "running".to_string();
+                            st.ready = true;
+                            st.started = true;
+                            st.restart_count = restarts;
+                            st.exit_code = None;
+                            st.reason = None;
+                            st.message = None;
+                            st.started_at_ms = now_ms();
+                            st.log_path = Some(log_file.to_string_lossy().into_owned());
+                        }
+                    }
+                    agent
+                        .publish_container_statuses(&key_c, &pod_state_c, &statuses_c)
+                        .await;
+
+                    let exit_status = tokio::select! {
+                        biased;
+                        _ = cancel_c.changed() => {
+                            terminate_process_group(
+                                &mut child,
+                                pgid,
+                                agent.cfg.grace_period,
+                                oci_cleanup.as_ref(),
+                            ).await;
+                            if let Some(ref merged) = overlay_merged {
+                                unmount_overlay_rootfs(merged);
+                            }
+                            return;
+                        }
+                        res = child.wait() => res,
+                    };
+
+                    let (exit_code, wait_err) = match exit_status {
+                        Ok(st) => (st.code().unwrap_or(-1), None),
+                        Err(err) => (-1, Some(err.to_string())),
+                    };
+
+                    if let Some((bin, cid)) = &oci_cleanup {
+                        let _ = std::process::Command::new(bin)
+                            .args(["delete", "-f", cid])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                    if let Some(ref merged) = overlay_merged {
+                        unmount_overlay_rootfs(merged);
+                    }
+
+                    let (reason, message) = if exit_code == 0 {
+                        ("Completed".to_string(), None)
+                    } else {
+                        let log_tail = std::fs::read_to_string(&log_file)
+                            .ok()
+                            .map(|s| {
+                                let trimmed = s.trim();
+                                if trimmed.len() > 512 {
+                                    trimmed[trimmed.len() - 512..].to_string()
+                                } else {
+                                    trimmed.to_string()
+                                }
+                            })
+                            .filter(|s| !s.is_empty());
+                        let diag = match (wait_err, log_tail) {
+                            (Some(we), Some(le)) => format!("{we}; output: {le}"),
+                            (Some(we), None) => we,
+                            (None, Some(le)) => le,
+                            (None, None) => format!("container exited with code {exit_code}"),
+                        };
+                        eprintln!(
+                            "tachyk-agent [ERROR] pod={key_c} container={} stage=exit exit_code={exit_code} message={diag}",
+                            c_spec.name
+                        );
+                        ("Error".to_string(), Some(diag))
+                    };
+
+                    {
+                        let mut guard = statuses_c.lock().await;
+                        if let Some(st) = guard.get_mut(idx) {
+                            st.state = "terminated".to_string();
+                            st.ready = false;
+                            st.started = false;
+                            st.restart_count = restarts;
+                            st.exit_code = Some(exit_code);
+                            st.reason = Some(reason);
+                            st.message = message;
+                            st.finished_at_ms = now_ms();
+                        }
+                    }
+                    agent
+                        .publish_container_statuses(&key_c, &pod_state_c, &statuses_c)
+                        .await;
+
+                    let should_restart = match restart_policy {
+                        RestartPolicy::Never => false,
+                        RestartPolicy::OnFailure => exit_code != 0,
+                        RestartPolicy::Always => true,
+                    };
+                    if !should_restart {
+                        return;
+                    }
+                    restarts = restarts.saturating_add(1);
+                    let exp = restarts.min(5);
+                    let backoff_ms = (50u64.saturating_mul(1u64 << exp)).min(1000);
+                    tokio::select! {
+                        biased;
+                        _ = cancel_c.changed() => return,
+                        () = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    }
+                }
+            });
+            handles.push(h);
+        }
+
+        for h in handles {
+            let _ = h.await;
+        }
+    }
+
     async fn run_pod_lifecycle(
         self: Arc<Self>,
         key: String,
         mut pod: Pod,
         mut cancel_rx: watch::Receiver<bool>,
     ) {
+        if let Some(raw_containers) = pod.runtime_spec.env.get("TACHYK_CONTAINERS_JSON")
+            && let Ok(containers) = serde_json::from_str::<Vec<ContainerSpecInput>>(raw_containers)
+            && !containers.is_empty()
+        {
+            self.run_multi_container_pod_lifecycle(key, pod, containers, cancel_rx)
+                .await;
+            return;
+        }
         loop {
             if *cancel_rx.borrow() {
                 return;
