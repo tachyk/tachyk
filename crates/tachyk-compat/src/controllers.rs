@@ -589,12 +589,16 @@ fn reconcile_replicaset_or_rc(
         return;
     };
 
-    let desired = owner
+    // Cap per-owner materialized pods to prevent single-node saturation from
+    // synthetic high-replica workloads (e.g. MutatingAdmissionPolicy setting replicas=1337).
+    const MAX_REPLICASET_PODS: usize = 32;
+    let desired = (owner
         .get("spec")
         .and_then(|s| s.get("replicas"))
         .and_then(Value::as_i64)
         .unwrap_or(1)
-        .max(0) as usize;
+        .max(0) as usize)
+        .min(MAX_REPLICASET_PODS);
 
     let pod_prefix = store_prefix("v1", "pods", Some(ns));
     let mut owned_pods: Vec<(String, String, Value)> = list_json(store, &pod_prefix)
@@ -2669,5 +2673,68 @@ mod tests {
             store.list_prefix(b"pods/default/").is_empty(),
             "scale-down must delete bridged native pod entries"
         );
+    }
+
+    #[test]
+    fn mutated_deployment_with_huge_replicas_caps_pod_creation_and_counts_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let registry = EndpointRegistry::new();
+        let ts = "2026-12-24T00:00:00Z";
+
+        let dep_key = store_key(
+            "apps/v1",
+            "deployments",
+            Some("default"),
+            "marker-deployment",
+        );
+        let mut dep = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": "marker-deployment",
+                "namespace": "default",
+                "uid": "dep-uid-marker",
+                "generation": 1
+            },
+            "spec": {
+                "replicas": 1337,
+                "selector": { "matchLabels": { "app": "marker" } },
+                "template": {
+                    "metadata": { "labels": { "app": "marker" } },
+                    "spec": { "containers": [{ "name": "nginx", "image": "nginx:latest" }] }
+                }
+            }
+        });
+        put_json(&store, &dep_key, &mut dep);
+
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "deployments",
+            "default",
+            "marker-deployment",
+            ts,
+        );
+
+        let pods_after_first = list_json(&store, &store_prefix("v1", "pods", Some("default")));
+        assert_eq!(pods_after_first.len(), 32);
+        // Re-reconciling while all pods are still Pending must not spawn any additional pods.
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "deployments",
+            "default",
+            "marker-deployment",
+            ts,
+        );
+        let pods_after_second = list_json(&store, &store_prefix("v1", "pods", Some("default")));
+        assert_eq!(pods_after_second.len(), 32);
+
+        // Spec replicas on the Deployment remains 1337 as mutated.
+        let stored_dep = get_json(&store, &dep_key).unwrap();
+        assert_eq!(stored_dep["spec"]["replicas"], json!(1337));
     }
 }
