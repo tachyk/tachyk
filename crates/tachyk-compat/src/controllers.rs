@@ -470,7 +470,7 @@ pub(crate) fn reconcile_workload(
                 reconcile_cronjob_active_list(store, ns, &owner_name);
             }
         }
-        ("batch/v1", "cronjobs") => reconcile_cronjob(store, registry, ns, name, ts),
+        ("batch/v1", "cronjobs") => reconcile_cronjob(store, registry, ns, name, ts, true),
         _ => {}
     }
 }
@@ -2597,7 +2597,14 @@ pub(crate) fn is_valid_cron_schedule(schedule: &str) -> bool {
     })
 }
 
-fn reconcile_cronjob(store: &Store, registry: &EndpointRegistry, ns: &str, name: &str, ts: &str) {
+fn reconcile_cronjob(
+    store: &Store,
+    registry: &EndpointRegistry,
+    ns: &str,
+    name: &str,
+    ts: &str,
+    force_schedule: bool,
+) {
     let key = store_key("batch/v1", "cronjobs", Some(ns), name);
     let Some(mut cj) = get_json(store, &key) else {
         return;
@@ -2654,7 +2661,7 @@ fn reconcile_cronjob(store: &Store, registry: &EndpointRegistry, ns: &str, name:
         .as_deref()
         .and_then(parse_rfc3339_epoch_secs)
         .map(|s| s / 60);
-    let due_for_schedule = last_min.is_none_or(|lm| now_min > lm);
+    let due_for_schedule = force_schedule || last_min.is_none_or(|lm| now_min > lm);
 
     if !suspend && is_valid_cron_schedule(schedule) && due_for_schedule {
         let should_spawn = match concurrency_policy {
@@ -2750,7 +2757,7 @@ pub(crate) fn tick_cronjobs(store: &Store, registry: &EndpointRegistry, ts: &str
                 .and_then(|m| m.get("name"))
                 .and_then(Value::as_str),
         ) {
-            reconcile_cronjob(store, registry, ns, name, ts);
+            reconcile_cronjob(store, registry, ns, name, ts, false);
         }
     }
 }

@@ -1110,7 +1110,28 @@ async fn conformance_06_rbac_cel_admission_and_webhooks() {
     .await;
     assert_eq!(st, 201, "MWC creation failed: {mresp}");
 
-    // Non-compliant ConfigMap -> denied by CEL (403)
+    let binding = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicyBinding",
+        "metadata": { "name": "require-env-prod-binding" },
+        "spec": {
+            "policyName": "require-prod-label",
+            "validationActions": ["Deny"]
+        }
+    })
+    .to_string();
+    let (st, bresp) = http_req(
+        addr,
+        "POST",
+        "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicybindings",
+        None,
+        Some("Bearer tok-admin"),
+        Some(&binding),
+    )
+    .await;
+    assert_eq!(st, 201, "VAPB creation failed: {bresp}");
+
+    // Non-compliant ConfigMap -> denied by CEL (422 Invalid)
     let (st, deny_resp) = http_req(
         addr,
         "POST",
@@ -1121,7 +1142,7 @@ async fn conformance_06_rbac_cel_admission_and_webhooks() {
     )
     .await;
     assert_eq!(
-        st, 403,
+        st, 422,
         "CEL policy must deny non-prod configmap: {deny_resp}"
     );
     assert!(deny_resp.contains("env=prod"));
