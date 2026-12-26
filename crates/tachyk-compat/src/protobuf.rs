@@ -361,6 +361,7 @@ pub(crate) fn decode_k8s_protobuf(
         "ResourceQuota" => decode_resource_quota(raw, &mut root)?,
         "Deployment" => decode_deployment(raw, &mut root)?,
         "ReplicaSet" => decode_replicaset(raw, &mut root)?,
+        "Job" => decode_job(raw, &mut root)?,
         "Scale" => decode_scale(raw, &mut root)?,
         "CustomResourceDefinition" => decode_custom_resource_definition(raw, &mut root)?,
         "MutatingAdmissionPolicy" => decode_mutating_admission_policy(raw, &mut root)?,
@@ -3158,6 +3159,215 @@ fn decode_mutating_admission_policy_binding(
     Ok(())
 }
 
+fn decode_success_policy_rule(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut m, "succeededIndexes", r.read_string()?),
+            (2, 0) => {
+                m.insert("succeededCount".to_string(), json!(r.read_varint()? as i32));
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_success_policy(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut rules = Vec::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                let rule = decode_success_policy_rule(r.read_bytes()?)?;
+                if rule.as_object().is_some_and(|o| !o.is_empty()) {
+                    rules.push(rule);
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    let mut m = Map::new();
+    if !rules.is_empty() {
+        m.insert("rules".to_string(), Value::Array(rules));
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_job_condition(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut m, "type", r.read_string()?),
+            (2, 2) => insert_non_empty(&mut m, "status", r.read_string()?),
+            (3, 2) => {
+                if let Some(ts) = decode_time_rfc3339(r.read_bytes()?)? {
+                    m.insert("lastProbeTime".to_string(), Value::String(ts));
+                }
+            }
+            (4, 2) => {
+                if let Some(ts) = decode_time_rfc3339(r.read_bytes()?)? {
+                    m.insert("lastTransitionTime".to_string(), Value::String(ts));
+                }
+            }
+            (5, 2) => insert_non_empty(&mut m, "reason", r.read_string()?),
+            (6, 2) => insert_non_empty(&mut m, "message", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_job(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 0) => {
+                            spec.insert("parallelism".to_string(), json!(sr.read_varint()? as i32));
+                        }
+                        (2, 0) => {
+                            spec.insert("completions".to_string(), json!(sr.read_varint()? as i32));
+                        }
+                        (3, 0) => {
+                            spec.insert(
+                                "activeDeadlineSeconds".to_string(),
+                                json!(sr.read_varint()? as i64),
+                            );
+                        }
+                        (4, 2) => {
+                            let sel = decode_label_selector(sr.read_bytes()?)?;
+                            if sel.as_object().is_some_and(|o| !o.is_empty()) {
+                                spec.insert("selector".to_string(), sel);
+                            }
+                        }
+                        (5, 0) => {
+                            spec.insert(
+                                "manualSelector".to_string(),
+                                Value::Bool(sr.read_varint()? != 0),
+                            );
+                        }
+                        (6, 2) => {
+                            spec.insert(
+                                "template".to_string(),
+                                decode_pod_template_spec(sr.read_bytes()?)?,
+                            );
+                        }
+                        (7, 0) => {
+                            spec.insert(
+                                "backoffLimit".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (8, 0) => {
+                            spec.insert(
+                                "ttlSecondsAfterFinished".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (9, 2) => insert_non_empty(&mut spec, "completionMode", sr.read_string()?),
+                        (10, 0) => {
+                            spec.insert("suspend".to_string(), Value::Bool(sr.read_varint()? != 0));
+                        }
+                        (12, 0) => {
+                            spec.insert(
+                                "backoffLimitPerIndex".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (13, 0) => {
+                            spec.insert(
+                                "maxFailedIndexes".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (14, 2) => {
+                            insert_non_empty(&mut spec, "podReplacementPolicy", sr.read_string()?)
+                        }
+                        (15, 2) => insert_non_empty(&mut spec, "managedBy", sr.read_string()?),
+                        (16, 2) => {
+                            let sp = decode_success_policy(sr.read_bytes()?)?;
+                            if sp.as_object().is_some_and(|o| !o.is_empty()) {
+                                spec.insert("successPolicy".to_string(), sp);
+                            }
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !spec.is_empty() {
+                    root.insert("spec".to_string(), Value::Object(spec));
+                }
+            }
+            (3, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut status = Map::new();
+                let mut conditions = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => conditions.push(decode_job_condition(sr.read_bytes()?)?),
+                        (2, 2) => {
+                            if let Some(ts) = decode_time_rfc3339(sr.read_bytes()?)? {
+                                status.insert("startTime".to_string(), Value::String(ts));
+                            }
+                        }
+                        (3, 2) => {
+                            if let Some(ts) = decode_time_rfc3339(sr.read_bytes()?)? {
+                                status.insert("completionTime".to_string(), Value::String(ts));
+                            }
+                        }
+                        (4, 0) => {
+                            status.insert("active".to_string(), json!(sr.read_varint()? as i32));
+                        }
+                        (5, 0) => {
+                            status.insert("succeeded".to_string(), json!(sr.read_varint()? as i32));
+                        }
+                        (6, 0) => {
+                            status.insert("failed".to_string(), json!(sr.read_varint()? as i32));
+                        }
+                        (7, 2) => {
+                            insert_non_empty(&mut status, "completedIndexes", sr.read_string()?)
+                        }
+                        (9, 0) => {
+                            status.insert("ready".to_string(), json!(sr.read_varint()? as i32));
+                        }
+                        (10, 2) => {
+                            insert_non_empty(&mut status, "failedIndexes", sr.read_string()?)
+                        }
+                        (11, 0) => {
+                            status
+                                .insert("terminating".to_string(), json!(sr.read_varint()? as i32));
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !conditions.is_empty() {
+                    status.insert("conditions".to_string(), Value::Array(conditions));
+                }
+                if !status.is_empty() {
+                    root.insert("status".to_string(), Value::Object(status));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
 fn decode_match_condition(buf: &[u8]) -> Result<Value, String> {
     let mut r = PbReader::new(buf);
     let mut m = Map::new();
@@ -3874,5 +4084,101 @@ mod tests {
         assert_eq!(w["clientConfig"]["caBundle"], BASE64_STD.encode(raw_ca));
         assert_eq!(w["objectSelector"]["matchLabels"]["env"], "prod");
         assert_eq!(w["matchConditions"][0]["name"], "only-create");
+    }
+
+    #[test]
+    fn decode_batch_v1_job_protobuf_with_indexed_mode_and_success_policy() {
+        let meta = pb_object_meta("indexed-sp-job", "default");
+
+        let mut container = Vec::new();
+        write_bytes_field(&mut container, 1, b"worker");
+        write_bytes_field(&mut container, 2, b"registry.k8s.io/busybox:1.36");
+        let mut pod_spec = Vec::new();
+        write_bytes_field(&mut pod_spec, 2, &container);
+        write_bytes_field(&mut pod_spec, 3, b"Never");
+        let mut tpl = Vec::new();
+        write_bytes_field(&mut tpl, 2, &pod_spec);
+
+        let mut sp_rule = Vec::new();
+        write_bytes_field(&mut sp_rule, 1, b"0,2-3");
+        write_varint(&mut sp_rule, 2 << 3);
+        write_varint(&mut sp_rule, 2);
+        let mut sp = Vec::new();
+        write_bytes_field(&mut sp, 1, &sp_rule);
+
+        let mut spec = Vec::new();
+        write_varint(&mut spec, 1 << 3);
+        write_varint(&mut spec, 3); // parallelism = 3
+        write_varint(&mut spec, 2 << 3);
+        write_varint(&mut spec, 4); // completions = 4
+        write_bytes_field(&mut spec, 6, &tpl);
+        write_varint(&mut spec, 7 << 3);
+        write_varint(&mut spec, 2); // backoffLimit = 2
+        write_bytes_field(&mut spec, 9, b"Indexed");
+        write_varint(&mut spec, 10 << 3);
+        write_varint(&mut spec, 0); // suspend = false
+        write_bytes_field(&mut spec, 16, &sp);
+
+        let mut cond = Vec::new();
+        write_bytes_field(&mut cond, 1, b"SuccessCriteriaMet");
+        write_bytes_field(&mut cond, 2, b"True");
+        write_bytes_field(&mut cond, 5, b"SuccessPolicy");
+
+        let mut start_time = Vec::new();
+        write_varint(&mut start_time, 1 << 3);
+        write_varint(&mut start_time, 1_766_520_000);
+
+        let mut status = Vec::new();
+        write_bytes_field(&mut status, 1, &cond);
+        write_bytes_field(&mut status, 2, &start_time);
+        write_varint(&mut status, 4 << 3);
+        write_varint(&mut status, 1); // active
+        write_varint(&mut status, 5 << 3);
+        write_varint(&mut status, 2); // succeeded
+        write_bytes_field(&mut status, 7, b"0,2");
+        write_varint(&mut status, 9 << 3);
+        write_varint(&mut status, 1); // ready
+        write_varint(&mut status, 11 << 3);
+        write_varint(&mut status, 0); // terminating
+
+        let mut job_raw = Vec::new();
+        write_bytes_field(&mut job_raw, 1, &meta);
+        write_bytes_field(&mut job_raw, 2, &spec);
+        write_bytes_field(&mut job_raw, 3, &status);
+
+        let wire = wrap_unknown("batch/v1", "Job", &job_raw);
+        let decoded = decode_k8s_protobuf(&wire, "batch/v1", "Job")
+            .expect("batch/v1 Job protobuf with successPolicy must decode");
+
+        assert_eq!(decoded["metadata"]["name"], "indexed-sp-job");
+        assert_eq!(decoded["spec"]["parallelism"], 3);
+        assert_eq!(decoded["spec"]["completions"], 4);
+        assert_eq!(decoded["spec"]["backoffLimit"], 2);
+        assert_eq!(decoded["spec"]["completionMode"], "Indexed");
+        assert_eq!(decoded["spec"]["suspend"], false);
+        assert_eq!(
+            decoded["spec"]["successPolicy"]["rules"][0]["succeededIndexes"],
+            "0,2-3"
+        );
+        assert_eq!(
+            decoded["spec"]["successPolicy"]["rules"][0]["succeededCount"],
+            2
+        );
+        assert_eq!(
+            decoded["spec"]["template"]["spec"]["containers"][0]["name"],
+            "worker"
+        );
+        assert_eq!(decoded["status"]["active"], 1);
+        assert_eq!(decoded["status"]["succeeded"], 2);
+        assert_eq!(decoded["status"]["ready"], 1);
+        assert_eq!(decoded["status"]["completedIndexes"], "0,2");
+        assert_eq!(
+            decoded["status"]["conditions"][0]["type"],
+            "SuccessCriteriaMet"
+        );
+        assert_eq!(
+            decoded["status"]["conditions"][0]["reason"],
+            "SuccessPolicy"
+        );
     }
 }
