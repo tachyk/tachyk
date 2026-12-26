@@ -8,7 +8,10 @@ pub mod proxy;
 pub mod registry;
 pub mod sockmap;
 
-pub use dns::{DNS_TYPE_A, DNS_TYPE_SRV, DnsServer, build_dns_query, handle_dns_packet};
+pub use dns::{
+    DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_CNAME, DNS_TYPE_SRV, DnsServer, build_dns_query,
+    handle_dns_packet,
+};
 pub use gateway::{
     Gateway, GatewayClass, GatewayListener, GatewayRouter, HttpBackendRef, HttpHeaderMatch,
     HttpPathMatch, HttpRoute, HttpRouteMatch, HttpRouteRule, ParentReference, PathMatchType,

@@ -362,12 +362,27 @@ pub(crate) fn decode_k8s_protobuf(
         }
         "SelfSubjectRulesReview" => decode_self_subject_rules_review(raw, &mut root)?,
         "Lease" => decode_lease(raw, &mut root)?,
-        "Event" => decode_event(raw, &mut root)?,
+        "Event" => {
+            if eff_api_version == "events.k8s.io/v1" {
+                decode_events_v1_event(raw, &mut root)?;
+            } else {
+                decode_event(raw, &mut root)?;
+            }
+        }
+        "LimitRange" => decode_limit_range(raw, &mut root)?,
         "ResourceQuota" => decode_resource_quota(raw, &mut root)?,
         "Deployment" => decode_deployment(raw, &mut root)?,
         "ReplicaSet" => decode_replicaset(raw, &mut root)?,
+        "StatefulSet" => decode_statefulset(raw, &mut root)?,
+        "DaemonSet" => decode_daemonset(raw, &mut root)?,
+        "ReplicationController" => decode_replication_controller(raw, &mut root)?,
+        "ControllerRevision" => decode_controller_revision(raw, &mut root)?,
+        "PodDisruptionBudget" => decode_pod_disruption_budget(raw, &mut root)?,
         "Job" => decode_job(raw, &mut root)?,
+        "CronJob" => decode_cronjob(raw, &mut root)?,
         "Scale" => decode_scale(raw, &mut root)?,
+        "Endpoints" => decode_endpoints(raw, &mut root)?,
+        "EndpointSlice" => decode_endpoint_slice(raw, &mut root)?,
         "CustomResourceDefinition" => decode_custom_resource_definition(raw, &mut root)?,
         "MutatingAdmissionPolicy" => decode_mutating_admission_policy(raw, &mut root)?,
         "MutatingAdmissionPolicyBinding" => {
@@ -375,6 +390,17 @@ pub(crate) fn decode_k8s_protobuf(
         }
         "ValidatingWebhookConfiguration" => decode_webhook_configuration(raw, &mut root, false)?,
         "MutatingWebhookConfiguration" => decode_webhook_configuration(raw, &mut root, true)?,
+        "PriorityLevelConfiguration" => decode_priority_level_configuration(raw, &mut root)?,
+        "FlowSchema" => decode_flow_schema(raw, &mut root)?,
+        "ValidatingAdmissionPolicy" => decode_validating_admission_policy(raw, &mut root)?,
+        "ValidatingAdmissionPolicyBinding" => {
+            decode_validating_admission_policy_binding(raw, &mut root)?
+        }
+        "CertificateSigningRequest" => decode_csr(raw, &mut root)?,
+        "Ingress" => decode_ingress(raw, &mut root)?,
+        "RuntimeClass" => decode_runtime_class(raw, &mut root)?,
+        "ClusterTrustBundle" => decode_cluster_trust_bundle(raw, &mut root)?,
+        "PodCertificateRequest" => decode_pod_certificate_request(raw, &mut root)?,
         _ => decode_generic_metadata_only(raw, &mut root)?,
     }
 
@@ -447,11 +473,11 @@ fn decode_time_rfc3339(buf: &[u8]) -> Result<Option<String>, String> {
             _ => r.skip_field(wt)?,
         }
     }
-    if secs <= 0 {
+    if secs == 0 || secs <= -62_135_596_800 {
         return Ok(None);
     }
-    let days = secs / 86_400;
-    let rem = (secs % 86_400) as u64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400) as u64;
     let hour = rem / 3600;
     let min = (rem % 3600) / 60;
     let sec = rem % 60;
@@ -467,6 +493,42 @@ fn decode_time_rfc3339(buf: &[u8]) -> Result<Option<String>, String> {
     let year = if m <= 2 { y + 1 } else { y };
     Ok(Some(format!(
         "{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z"
+    )))
+}
+
+fn decode_micro_time_rfc3339(buf: &[u8]) -> Result<Option<String>, String> {
+    let mut r = PbReader::new(buf);
+    let mut secs: i64 = 0;
+    let mut nanos: i32 = 0;
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 0) => secs = r.read_varint()? as i64,
+            (2, 0) => nanos = r.read_varint()? as i32,
+            _ => r.skip_field(wt)?,
+        }
+    }
+    if (secs == 0 && nanos == 0) || (secs <= -62_135_596_800 && nanos <= 0) {
+        return Ok(None);
+    }
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400) as u64;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let micros = (nanos.max(0) as u32) / 1000;
+    Ok(Some(format!(
+        "{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{micros:06}Z"
     )))
 }
 
@@ -891,6 +953,244 @@ fn decode_service(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), Strin
     Ok(())
 }
 
+fn decode_exec_action(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut command = Vec::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => command.push(Value::String(r.read_string()?)),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(json!({ "command": command }))
+}
+
+fn decode_http_get_action(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    let mut headers = Vec::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut m, "path", r.read_string()?),
+            (2, 2) => {
+                m.insert("port".to_string(), decode_int_or_string(r.read_bytes()?)?);
+            }
+            (3, 2) => insert_non_empty(&mut m, "host", r.read_string()?),
+            (4, 2) => insert_non_empty(&mut m, "scheme", r.read_string()?),
+            (5, 2) => {
+                let mut hr = PbReader::new(r.read_bytes()?);
+                let mut hm = Map::new();
+                while !hr.is_eof() {
+                    let (hf, hwt) = hr.read_tag()?;
+                    match (hf, hwt) {
+                        (1, 2) => insert_non_empty(&mut hm, "name", hr.read_string()?),
+                        (2, 2) => insert_non_empty(&mut hm, "value", hr.read_string()?),
+                        _ => hr.skip_field(hwt)?,
+                    }
+                }
+                if !hm.is_empty() {
+                    headers.push(Value::Object(hm));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    if !headers.is_empty() {
+        m.insert("httpHeaders".to_string(), Value::Array(headers));
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_tcp_socket_action(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                m.insert("port".to_string(), decode_int_or_string(r.read_bytes()?)?);
+            }
+            (2, 2) => insert_non_empty(&mut m, "host", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_lifecycle_handler(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                m.insert("exec".to_string(), decode_exec_action(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                m.insert(
+                    "httpGet".to_string(),
+                    decode_http_get_action(r.read_bytes()?)?,
+                );
+            }
+            (3, 2) => {
+                m.insert(
+                    "tcpSocket".to_string(),
+                    decode_tcp_socket_action(r.read_bytes()?)?,
+                );
+            }
+            (4, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut secs = 0i64;
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    if sf == 1 && swt == 0 {
+                        secs = sr.read_varint()? as i64;
+                    } else {
+                        sr.skip_field(swt)?;
+                    }
+                }
+                m.insert("sleep".to_string(), json!({ "seconds": secs }));
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_probe(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                let mut hr = PbReader::new(r.read_bytes()?);
+                while !hr.is_eof() {
+                    let (hf, hwt) = hr.read_tag()?;
+                    match (hf, hwt) {
+                        (1, 2) => {
+                            m.insert("exec".to_string(), decode_exec_action(hr.read_bytes()?)?);
+                        }
+                        (2, 2) => {
+                            m.insert(
+                                "httpGet".to_string(),
+                                decode_http_get_action(hr.read_bytes()?)?,
+                            );
+                        }
+                        (3, 2) => {
+                            m.insert(
+                                "tcpSocket".to_string(),
+                                decode_tcp_socket_action(hr.read_bytes()?)?,
+                            );
+                        }
+                        (4, 2) => {
+                            let mut gr = PbReader::new(hr.read_bytes()?);
+                            let mut gm = Map::new();
+                            while !gr.is_eof() {
+                                let (gf, gwt) = gr.read_tag()?;
+                                match (gf, gwt) {
+                                    (1, 0) => {
+                                        gm.insert(
+                                            "port".to_string(),
+                                            json!(gr.read_varint()? as i32),
+                                        );
+                                    }
+                                    (2, 2) => {
+                                        insert_non_empty(&mut gm, "service", gr.read_string()?)
+                                    }
+                                    _ => gr.skip_field(gwt)?,
+                                }
+                            }
+                            if !gm.is_empty() {
+                                m.insert("grpc".to_string(), Value::Object(gm));
+                            }
+                        }
+                        _ => hr.skip_field(hwt)?,
+                    }
+                }
+            }
+            (2, 0) => {
+                m.insert(
+                    "initialDelaySeconds".to_string(),
+                    json!(r.read_varint()? as i32),
+                );
+            }
+            (3, 0) => {
+                m.insert("timeoutSeconds".to_string(), json!(r.read_varint()? as i32));
+            }
+            (4, 0) => {
+                m.insert("periodSeconds".to_string(), json!(r.read_varint()? as i32));
+            }
+            (5, 0) => {
+                m.insert(
+                    "successThreshold".to_string(),
+                    json!(r.read_varint()? as i32),
+                );
+            }
+            (6, 0) => {
+                m.insert(
+                    "failureThreshold".to_string(),
+                    json!(r.read_varint()? as i32),
+                );
+            }
+            (7, 0) => {
+                m.insert(
+                    "terminationGracePeriodSeconds".to_string(),
+                    json!(r.read_varint()? as i64),
+                );
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_lifecycle(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                let h = decode_lifecycle_handler(r.read_bytes()?)?;
+                if !h.as_object().is_none_or(Map::is_empty) {
+                    m.insert("postStart".to_string(), h);
+                }
+            }
+            (2, 2) => {
+                let h = decode_lifecycle_handler(r.read_bytes()?)?;
+                if !h.as_object().is_none_or(Map::is_empty) {
+                    m.insert("preStop".to_string(), h);
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_ephemeral_container(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut ec = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                if let Value::Object(common) = decode_container(r.read_bytes()?)? {
+                    for (k, v) in common {
+                        ec.insert(k, v);
+                    }
+                }
+            }
+            (2, 2) => insert_non_empty(&mut ec, "targetContainerName", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(ec))
+}
+
 fn decode_container(buf: &[u8]) -> Result<Value, String> {
     let mut r = PbReader::new(buf);
     let mut c = Map::new();
@@ -900,6 +1200,7 @@ fn decode_container(buf: &[u8]) -> Result<Value, String> {
     let mut env = Vec::new();
     let mut env_from = Vec::new();
     let mut volume_mounts = Vec::new();
+    let mut resize_policy = Vec::new();
 
     while !r.is_eof() {
         let (f, wt) = r.read_tag()?;
@@ -1136,7 +1437,49 @@ fn decode_container(buf: &[u8]) -> Result<Value, String> {
                     volume_mounts.push(Value::Object(mm));
                 }
             }
+            (10, 2) => {
+                let p = decode_probe(r.read_bytes()?)?;
+                if !p.as_object().is_none_or(Map::is_empty) {
+                    c.insert("livenessProbe".to_string(), p);
+                }
+            }
+            (11, 2) => {
+                let p = decode_probe(r.read_bytes()?)?;
+                if !p.as_object().is_none_or(Map::is_empty) {
+                    c.insert("readinessProbe".to_string(), p);
+                }
+            }
+            (12, 2) => {
+                let lc = decode_lifecycle(r.read_bytes()?)?;
+                if !lc.as_object().is_none_or(Map::is_empty) {
+                    c.insert("lifecycle".to_string(), lc);
+                }
+            }
+            (13, 2) => insert_non_empty(&mut c, "terminationMessagePath", r.read_string()?),
             (14, 2) => insert_non_empty(&mut c, "imagePullPolicy", r.read_string()?),
+            (20, 2) => insert_non_empty(&mut c, "terminationMessagePolicy", r.read_string()?),
+            (22, 2) => {
+                let p = decode_probe(r.read_bytes()?)?;
+                if !p.as_object().is_none_or(Map::is_empty) {
+                    c.insert("startupProbe".to_string(), p);
+                }
+            }
+            (23, 2) => {
+                let mut rpr = PbReader::new(r.read_bytes()?);
+                let mut rpm = Map::new();
+                while !rpr.is_eof() {
+                    let (rf, rwt) = rpr.read_tag()?;
+                    match (rf, rwt) {
+                        (1, 2) => insert_non_empty(&mut rpm, "resourceName", rpr.read_string()?),
+                        (2, 2) => insert_non_empty(&mut rpm, "restartPolicy", rpr.read_string()?),
+                        _ => rpr.skip_field(rwt)?,
+                    }
+                }
+                if !rpm.is_empty() {
+                    resize_policy.push(Value::Object(rpm));
+                }
+            }
+            (24, 2) => insert_non_empty(&mut c, "restartPolicy", r.read_string()?),
             (15, 2) => {
                 let sc = decode_container_security_context(r.read_bytes()?)?;
                 if !sc.as_object().is_none_or(Map::is_empty) {
@@ -1180,6 +1523,9 @@ fn decode_container(buf: &[u8]) -> Result<Value, String> {
     }
     if !volume_mounts.is_empty() {
         c.insert("volumeMounts".to_string(), Value::Array(volume_mounts));
+    }
+    if !resize_policy.is_empty() {
+        c.insert("resizePolicy".to_string(), Value::Array(resize_policy));
     }
     Ok(Value::Object(c))
 }
@@ -1398,6 +1744,25 @@ fn decode_downward_api_file(buf: &[u8]) -> Result<Value, String> {
                     m.insert("fieldRef".to_string(), Value::Object(fm));
                 }
             }
+            (3, 2) => {
+                let mut rf = PbReader::new(r.read_bytes()?);
+                let mut rfm = Map::new();
+                while !rf.is_eof() {
+                    let (rff, rfwt) = rf.read_tag()?;
+                    match (rff, rfwt) {
+                        (1, 2) => insert_non_empty(&mut rfm, "containerName", rf.read_string()?),
+                        (2, 2) => insert_non_empty(&mut rfm, "resource", rf.read_string()?),
+                        (3, 2) => {
+                            let q = decode_quantity(rf.read_bytes()?)?;
+                            insert_non_empty(&mut rfm, "divisor", q);
+                        }
+                        _ => rf.skip_field(rfwt)?,
+                    }
+                }
+                if !rfm.is_empty() {
+                    m.insert("resourceFieldRef".to_string(), Value::Object(rfm));
+                }
+            }
             (4, 0) => {
                 m.insert("mode".to_string(), json!(r.read_varint()? as i32));
             }
@@ -1481,7 +1846,7 @@ fn decode_volume(buf: &[u8]) -> Result<Value, String> {
                             }
                             v.insert("secret".to_string(), Value::Object(sm));
                         }
-                        (13, 2) => {
+                        (16, 2) => {
                             let mut dr = PbReader::new(sr.read_bytes()?);
                             let mut dm = Map::new();
                             let mut items = Vec::new();
@@ -1823,6 +2188,34 @@ fn decode_deployment(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), St
                                         "type",
                                         str_r.read_string()?,
                                     ),
+                                    (2, 2) => {
+                                        let mut rur = PbReader::new(str_r.read_bytes()?);
+                                        let mut ru = Map::new();
+                                        while !rur.is_eof() {
+                                            let (rf, rwt) = rur.read_tag()?;
+                                            match (rf, rwt) {
+                                                (1, 2) => {
+                                                    ru.insert(
+                                                        "maxUnavailable".to_string(),
+                                                        decode_int_or_string(rur.read_bytes()?)?,
+                                                    );
+                                                }
+                                                (2, 2) => {
+                                                    ru.insert(
+                                                        "maxSurge".to_string(),
+                                                        decode_int_or_string(rur.read_bytes()?)?,
+                                                    );
+                                                }
+                                                _ => rur.skip_field(rwt)?,
+                                            }
+                                        }
+                                        if !ru.is_empty() {
+                                            strategy.insert(
+                                                "rollingUpdate".to_string(),
+                                                Value::Object(ru),
+                                            );
+                                        }
+                                    }
                                     _ => str_r.skip_field(stwt)?,
                                 }
                             }
@@ -2033,6 +2426,844 @@ fn decode_workload_condition(buf: &[u8]) -> Result<Value, String> {
         }
     }
     Ok(Value::Object(cond))
+}
+
+fn decode_statefulset(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 0) => {
+                            spec.insert("replicas".to_string(), json!(sr.read_varint()? as i32));
+                        }
+                        (2, 2) => {
+                            spec.insert(
+                                "selector".to_string(),
+                                decode_label_selector(sr.read_bytes()?)?,
+                            );
+                        }
+                        (3, 2) => {
+                            spec.insert(
+                                "template".to_string(),
+                                decode_pod_template_spec(sr.read_bytes()?)?,
+                            );
+                        }
+                        (5, 2) => insert_non_empty(&mut spec, "serviceName", sr.read_string()?),
+                        (6, 2) => {
+                            insert_non_empty(&mut spec, "podManagementPolicy", sr.read_string()?)
+                        }
+                        (7, 2) => {
+                            let mut ur = PbReader::new(sr.read_bytes()?);
+                            let mut strat = Map::new();
+                            while !ur.is_eof() {
+                                let (uf, uwt) = ur.read_tag()?;
+                                match (uf, uwt) {
+                                    (1, 2) => {
+                                        insert_non_empty(&mut strat, "type", ur.read_string()?)
+                                    }
+                                    (2, 2) => {
+                                        let mut rur = PbReader::new(ur.read_bytes()?);
+                                        let mut ru = Map::new();
+                                        while !rur.is_eof() {
+                                            let (rf, rwt) = rur.read_tag()?;
+                                            match (rf, rwt) {
+                                                (1, 0) => {
+                                                    ru.insert(
+                                                        "partition".to_string(),
+                                                        json!(rur.read_varint()? as i32),
+                                                    );
+                                                }
+                                                (2, 2) => {
+                                                    ru.insert(
+                                                        "maxUnavailable".to_string(),
+                                                        decode_int_or_string(rur.read_bytes()?)?,
+                                                    );
+                                                }
+                                                _ => rur.skip_field(rwt)?,
+                                            }
+                                        }
+                                        if !ru.is_empty() {
+                                            strat.insert(
+                                                "rollingUpdate".to_string(),
+                                                Value::Object(ru),
+                                            );
+                                        }
+                                    }
+                                    _ => ur.skip_field(uwt)?,
+                                }
+                            }
+                            if !strat.is_empty() {
+                                spec.insert("updateStrategy".to_string(), Value::Object(strat));
+                            }
+                        }
+                        (8, 0) => {
+                            spec.insert(
+                                "revisionHistoryLimit".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (9, 0) => {
+                            spec.insert(
+                                "minReadySeconds".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !spec.is_empty() {
+                    root.insert("spec".to_string(), Value::Object(spec));
+                }
+            }
+            (3, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut status = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 0) => {
+                            status.insert(
+                                "observedGeneration".to_string(),
+                                json!(sr.read_varint()? as i64),
+                            );
+                        }
+                        (2, 0) => {
+                            status.insert("replicas".to_string(), json!(sr.read_varint()? as i32));
+                        }
+                        (3, 0) => {
+                            status.insert(
+                                "readyReplicas".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (4, 0) => {
+                            status.insert(
+                                "currentReplicas".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (5, 0) => {
+                            status.insert(
+                                "updatedReplicas".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (6, 2) => {
+                            insert_non_empty(&mut status, "currentRevision", sr.read_string()?)
+                        }
+                        (7, 2) => {
+                            insert_non_empty(&mut status, "updateRevision", sr.read_string()?)
+                        }
+                        (8, 0) => {
+                            status.insert(
+                                "collisionCount".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (10, 0) => {
+                            status.insert(
+                                "availableReplicas".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !status.is_empty() {
+                    root.insert("status".to_string(), Value::Object(status));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_daemonset(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => {
+                            spec.insert(
+                                "selector".to_string(),
+                                decode_label_selector(sr.read_bytes()?)?,
+                            );
+                        }
+                        (2, 2) => {
+                            spec.insert(
+                                "template".to_string(),
+                                decode_pod_template_spec(sr.read_bytes()?)?,
+                            );
+                        }
+                        (3, 2) => {
+                            let mut ur = PbReader::new(sr.read_bytes()?);
+                            let mut strat = Map::new();
+                            while !ur.is_eof() {
+                                let (uf, uwt) = ur.read_tag()?;
+                                match (uf, uwt) {
+                                    (1, 2) => {
+                                        insert_non_empty(&mut strat, "type", ur.read_string()?)
+                                    }
+                                    (2, 2) => {
+                                        let mut rur = PbReader::new(ur.read_bytes()?);
+                                        let mut ru = Map::new();
+                                        while !rur.is_eof() {
+                                            let (rf, rwt) = rur.read_tag()?;
+                                            match (rf, rwt) {
+                                                (1, 2) => {
+                                                    ru.insert(
+                                                        "maxUnavailable".to_string(),
+                                                        decode_int_or_string(rur.read_bytes()?)?,
+                                                    );
+                                                }
+                                                (2, 2) => {
+                                                    ru.insert(
+                                                        "maxSurge".to_string(),
+                                                        decode_int_or_string(rur.read_bytes()?)?,
+                                                    );
+                                                }
+                                                _ => rur.skip_field(rwt)?,
+                                            }
+                                        }
+                                        if !ru.is_empty() {
+                                            strat.insert(
+                                                "rollingUpdate".to_string(),
+                                                Value::Object(ru),
+                                            );
+                                        }
+                                    }
+                                    _ => ur.skip_field(uwt)?,
+                                }
+                            }
+                            if !strat.is_empty() {
+                                spec.insert("updateStrategy".to_string(), Value::Object(strat));
+                            }
+                        }
+                        (4, 0) => {
+                            spec.insert(
+                                "minReadySeconds".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (6, 0) => {
+                            spec.insert(
+                                "revisionHistoryLimit".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !spec.is_empty() {
+                    root.insert("spec".to_string(), Value::Object(spec));
+                }
+            }
+            (3, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut status = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 0) => {
+                            status.insert(
+                                "currentNumberScheduled".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (2, 0) => {
+                            status.insert(
+                                "numberMisscheduled".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (3, 0) => {
+                            status.insert(
+                                "desiredNumberScheduled".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (4, 0) => {
+                            status
+                                .insert("numberReady".to_string(), json!(sr.read_varint()? as i32));
+                        }
+                        (5, 0) => {
+                            status.insert(
+                                "observedGeneration".to_string(),
+                                json!(sr.read_varint()? as i64),
+                            );
+                        }
+                        (6, 0) => {
+                            status.insert(
+                                "updatedNumberScheduled".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (7, 0) => {
+                            status.insert(
+                                "numberAvailable".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (8, 0) => {
+                            status.insert(
+                                "numberUnavailable".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !status.is_empty() {
+                    root.insert("status".to_string(), Value::Object(status));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_replication_controller(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                let mut selector = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 0) => {
+                            spec.insert("replicas".to_string(), json!(sr.read_varint()? as i32));
+                        }
+                        (2, 2) => {
+                            let (k, v) = read_map_string_string(sr.read_bytes()?)?;
+                            selector.insert(k, Value::String(v));
+                        }
+                        (3, 2) => {
+                            spec.insert(
+                                "template".to_string(),
+                                decode_pod_template_spec(sr.read_bytes()?)?,
+                            );
+                        }
+                        (4, 0) => {
+                            spec.insert(
+                                "minReadySeconds".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !selector.is_empty() {
+                    spec.insert("selector".to_string(), Value::Object(selector));
+                }
+                if !spec.is_empty() {
+                    root.insert("spec".to_string(), Value::Object(spec));
+                }
+            }
+            (3, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut status = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 0) => {
+                            status.insert("replicas".to_string(), json!(sr.read_varint()? as i32));
+                        }
+                        (2, 0) => {
+                            status.insert(
+                                "fullyLabeledReplicas".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (3, 0) => {
+                            status.insert(
+                                "observedGeneration".to_string(),
+                                json!(sr.read_varint()? as i64),
+                            );
+                        }
+                        (4, 0) => {
+                            status.insert(
+                                "readyReplicas".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (5, 0) => {
+                            status.insert(
+                                "availableReplicas".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !status.is_empty() {
+                    root.insert("status".to_string(), Value::Object(status));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_controller_revision(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut dr = PbReader::new(r.read_bytes()?);
+                while !dr.is_eof() {
+                    let (df, dwt) = dr.read_tag()?;
+                    if df == 1 && dwt == 2 {
+                        let raw_json = dr.read_bytes()?;
+                        if let Ok(val) = serde_json::from_slice::<Value>(raw_json) {
+                            root.insert("data".to_string(), val);
+                        }
+                    } else {
+                        dr.skip_field(dwt)?;
+                    }
+                }
+            }
+            (3, 0) => {
+                root.insert("revision".to_string(), json!(r.read_varint()? as i64));
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_pod_disruption_budget(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => {
+                            spec.insert(
+                                "minAvailable".to_string(),
+                                decode_int_or_string(sr.read_bytes()?)?,
+                            );
+                        }
+                        (2, 2) => {
+                            spec.insert(
+                                "selector".to_string(),
+                                decode_label_selector(sr.read_bytes()?)?,
+                            );
+                        }
+                        (3, 2) => {
+                            spec.insert(
+                                "maxUnavailable".to_string(),
+                                decode_int_or_string(sr.read_bytes()?)?,
+                            );
+                        }
+                        (4, 2) => insert_non_empty(
+                            &mut spec,
+                            "unhealthyPodEvictionPolicy",
+                            sr.read_string()?,
+                        ),
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !spec.is_empty() {
+                    root.insert("spec".to_string(), Value::Object(spec));
+                }
+            }
+            (3, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut status = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 0) => {
+                            status.insert(
+                                "observedGeneration".to_string(),
+                                json!(sr.read_varint()? as i64),
+                            );
+                        }
+                        (3, 0) => {
+                            status.insert(
+                                "disruptionsAllowed".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (4, 0) => {
+                            status.insert(
+                                "currentHealthy".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (5, 0) => {
+                            status.insert(
+                                "desiredHealthy".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (6, 0) => {
+                            status.insert(
+                                "expectedPods".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !status.is_empty() {
+                    root.insert("status".to_string(), Value::Object(status));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_cronjob(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => insert_non_empty(&mut spec, "schedule", sr.read_string()?),
+                        (2, 0) => {
+                            spec.insert(
+                                "startingDeadlineSeconds".to_string(),
+                                json!(sr.read_varint()? as i64),
+                            );
+                        }
+                        (3, 2) => {
+                            insert_non_empty(&mut spec, "concurrencyPolicy", sr.read_string()?)
+                        }
+                        (4, 0) => {
+                            spec.insert("suspend".to_string(), Value::Bool(sr.read_varint()? != 0));
+                        }
+                        (5, 2) => {
+                            let mut jtr = PbReader::new(sr.read_bytes()?);
+                            let mut jt = Map::new();
+                            while !jtr.is_eof() {
+                                let (jf, jwt) = jtr.read_tag()?;
+                                match (jf, jwt) {
+                                    (1, 2) => {
+                                        jt.insert(
+                                            "metadata".to_string(),
+                                            decode_object_meta(jtr.read_bytes()?)?,
+                                        );
+                                    }
+                                    (2, 2) => {
+                                        let mut job_root = Map::new();
+                                        // Wrap as field 2 of Job so decode_job parses JobSpec
+                                        let bytes = jtr.read_bytes()?;
+                                        let mut wrapped = Vec::with_capacity(bytes.len() + 10);
+                                        wrapped.push(0x12);
+                                        let mut len = bytes.len();
+                                        loop {
+                                            let b = (len & 0x7f) as u8;
+                                            len >>= 7;
+                                            if len == 0 {
+                                                wrapped.push(b);
+                                                break;
+                                            }
+                                            wrapped.push(b | 0x80);
+                                        }
+                                        wrapped.extend_from_slice(bytes);
+                                        decode_job(&wrapped, &mut job_root)?;
+                                        if let Some(js) = job_root.remove("spec") {
+                                            jt.insert("spec".to_string(), js);
+                                        }
+                                    }
+                                    _ => jtr.skip_field(jwt)?,
+                                }
+                            }
+                            if !jt.is_empty() {
+                                spec.insert("jobTemplate".to_string(), Value::Object(jt));
+                            }
+                        }
+                        (6, 0) => {
+                            spec.insert(
+                                "successfulJobsHistoryLimit".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (7, 0) => {
+                            spec.insert(
+                                "failedJobsHistoryLimit".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (8, 2) => insert_non_empty(&mut spec, "timeZone", sr.read_string()?),
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !spec.is_empty() {
+                    root.insert("spec".to_string(), Value::Object(spec));
+                }
+            }
+            (3, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut status = Map::new();
+                let mut active = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => active.push(decode_object_ref(sr.read_bytes()?)?),
+                        (4, 2) => {
+                            if let Some(ts) = decode_time_rfc3339(sr.read_bytes()?)? {
+                                status.insert("lastScheduleTime".to_string(), Value::String(ts));
+                            }
+                        }
+                        (5, 2) => {
+                            if let Some(ts) = decode_time_rfc3339(sr.read_bytes()?)? {
+                                status.insert("lastSuccessfulTime".to_string(), Value::String(ts));
+                            }
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !active.is_empty() {
+                    status.insert("active".to_string(), Value::Array(active));
+                }
+                if !status.is_empty() {
+                    root.insert("status".to_string(), Value::Object(status));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_endpoints(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    let mut subsets = Vec::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut subset = Map::new();
+                let mut addresses = Vec::new();
+                let mut not_ready = Vec::new();
+                let mut ports = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) | (2, 2) => {
+                            let mut ar = PbReader::new(sr.read_bytes()?);
+                            let mut addr = Map::new();
+                            while !ar.is_eof() {
+                                let (af, awt) = ar.read_tag()?;
+                                match (af, awt) {
+                                    (1, 2) => insert_non_empty(&mut addr, "ip", ar.read_string()?),
+                                    (3, 2) => {
+                                        insert_non_empty(&mut addr, "hostname", ar.read_string()?)
+                                    }
+                                    (4, 2) => {
+                                        insert_non_empty(&mut addr, "nodeName", ar.read_string()?)
+                                    }
+                                    _ => ar.skip_field(awt)?,
+                                }
+                            }
+                            if !addr.is_empty() {
+                                if sf == 1 {
+                                    addresses.push(Value::Object(addr));
+                                } else {
+                                    not_ready.push(Value::Object(addr));
+                                }
+                            }
+                        }
+                        (3, 2) => {
+                            let mut pr = PbReader::new(sr.read_bytes()?);
+                            let mut port = Map::new();
+                            while !pr.is_eof() {
+                                let (pf, pwt) = pr.read_tag()?;
+                                match (pf, pwt) {
+                                    (1, 2) => {
+                                        insert_non_empty(&mut port, "name", pr.read_string()?)
+                                    }
+                                    (2, 0) => {
+                                        port.insert(
+                                            "port".to_string(),
+                                            json!(pr.read_varint()? as i32),
+                                        );
+                                    }
+                                    (3, 2) => {
+                                        insert_non_empty(&mut port, "protocol", pr.read_string()?)
+                                    }
+                                    (4, 2) => insert_non_empty(
+                                        &mut port,
+                                        "appProtocol",
+                                        pr.read_string()?,
+                                    ),
+                                    _ => pr.skip_field(pwt)?,
+                                }
+                            }
+                            if !port.is_empty() {
+                                ports.push(Value::Object(port));
+                            }
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !addresses.is_empty() {
+                    subset.insert("addresses".to_string(), Value::Array(addresses));
+                }
+                if !not_ready.is_empty() {
+                    subset.insert("notReadyAddresses".to_string(), Value::Array(not_ready));
+                }
+                if !ports.is_empty() {
+                    subset.insert("ports".to_string(), Value::Array(ports));
+                }
+                subsets.push(Value::Object(subset));
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    if !subsets.is_empty() {
+        root.insert("subsets".to_string(), Value::Array(subsets));
+    }
+    Ok(())
+}
+
+fn decode_endpoint_slice(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    let mut endpoints = Vec::new();
+    let mut ports = Vec::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut er = PbReader::new(r.read_bytes()?);
+                let mut ep = Map::new();
+                let mut addrs = Vec::new();
+                while !er.is_eof() {
+                    let (ef, ewt) = er.read_tag()?;
+                    match (ef, ewt) {
+                        (1, 2) => addrs.push(Value::String(er.read_string()?)),
+                        (2, 2) => {
+                            let mut cr = PbReader::new(er.read_bytes()?);
+                            let mut cond = Map::new();
+                            while !cr.is_eof() {
+                                let (cf, cwt) = cr.read_tag()?;
+                                match (cf, cwt) {
+                                    (1, 0) => {
+                                        cond.insert(
+                                            "ready".to_string(),
+                                            Value::Bool(cr.read_varint()? != 0),
+                                        );
+                                    }
+                                    (2, 0) => {
+                                        cond.insert(
+                                            "serving".to_string(),
+                                            Value::Bool(cr.read_varint()? != 0),
+                                        );
+                                    }
+                                    (3, 0) => {
+                                        cond.insert(
+                                            "terminating".to_string(),
+                                            Value::Bool(cr.read_varint()? != 0),
+                                        );
+                                    }
+                                    _ => cr.skip_field(cwt)?,
+                                }
+                            }
+                            if !cond.is_empty() {
+                                ep.insert("conditions".to_string(), Value::Object(cond));
+                            }
+                        }
+                        (3, 2) => insert_non_empty(&mut ep, "hostname", er.read_string()?),
+                        (6, 2) => insert_non_empty(&mut ep, "nodeName", er.read_string()?),
+                        _ => er.skip_field(ewt)?,
+                    }
+                }
+                if !addrs.is_empty() {
+                    ep.insert("addresses".to_string(), Value::Array(addrs));
+                }
+                if !ep.is_empty() {
+                    endpoints.push(Value::Object(ep));
+                }
+            }
+            (3, 2) => {
+                let mut pr = PbReader::new(r.read_bytes()?);
+                let mut port = Map::new();
+                while !pr.is_eof() {
+                    let (pf, pwt) = pr.read_tag()?;
+                    match (pf, pwt) {
+                        (1, 2) => insert_non_empty(&mut port, "name", pr.read_string()?),
+                        (2, 2) => insert_non_empty(&mut port, "protocol", pr.read_string()?),
+                        (3, 0) => {
+                            port.insert("port".to_string(), json!(pr.read_varint()? as i32));
+                        }
+                        (4, 2) => insert_non_empty(&mut port, "appProtocol", pr.read_string()?),
+                        _ => pr.skip_field(pwt)?,
+                    }
+                }
+                if !port.is_empty() {
+                    ports.push(Value::Object(port));
+                }
+            }
+            (4, 2) => insert_non_empty(root, "addressType", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    if !endpoints.is_empty() {
+        root.insert("endpoints".to_string(), Value::Array(endpoints));
+    }
+    if !ports.is_empty() {
+        root.insert("ports".to_string(), Value::Array(ports));
+    }
+    Ok(())
 }
 
 fn decode_scale(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
@@ -2505,6 +3736,67 @@ fn decode_custom_resource_definition(
                     root.insert("spec".to_string(), Value::Object(spec));
                 }
             }
+            (3, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut status = Map::new();
+                let mut conditions = Vec::new();
+                let mut stored_versions = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => {
+                            let mut cr = PbReader::new(sr.read_bytes()?);
+                            let mut c = Map::new();
+                            while !cr.is_eof() {
+                                let (cf, cwt) = cr.read_tag()?;
+                                match (cf, cwt) {
+                                    (1, 2) => c.insert(
+                                        "type".to_string(),
+                                        Value::String(cr.read_string()?),
+                                    ),
+                                    (2, 2) => c.insert(
+                                        "status".to_string(),
+                                        Value::String(cr.read_string()?),
+                                    ),
+                                    (3, 2) => {
+                                        if let Some(ts) = decode_time_rfc3339(cr.read_bytes()?)? {
+                                            c.insert(
+                                                "lastTransitionTime".to_string(),
+                                                Value::String(ts),
+                                            );
+                                        }
+                                        None
+                                    }
+                                    (4, 2) => c.insert(
+                                        "reason".to_string(),
+                                        Value::String(cr.read_string()?),
+                                    ),
+                                    (5, 2) => c.insert(
+                                        "message".to_string(),
+                                        Value::String(cr.read_string()?),
+                                    ),
+                                    _ => {
+                                        cr.skip_field(cwt)?;
+                                        None
+                                    }
+                                };
+                            }
+                            conditions.push(Value::Object(c));
+                        }
+                        (3, 2) => stored_versions.push(Value::String(sr.read_string()?)),
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !conditions.is_empty() {
+                    status.insert("conditions".to_string(), Value::Array(conditions));
+                }
+                if !stored_versions.is_empty() {
+                    status.insert("storedVersions".to_string(), Value::Array(stored_versions));
+                }
+                if !status.is_empty() {
+                    root.insert("status".to_string(), Value::Object(status));
+                }
+            }
             _ => r.skip_field(wt)?,
         }
     }
@@ -2517,9 +3809,11 @@ fn decode_pod_spec(buf: &[u8]) -> Result<Value, String> {
     let mut volumes = Vec::new();
     let mut containers = Vec::new();
     let mut init_containers = Vec::new();
+    let mut ephemeral_containers = Vec::new();
     let mut node_selector = Map::new();
     let mut pull_secrets = Vec::new();
     let mut tolerations = Vec::new();
+    let mut host_aliases = Vec::new();
 
     while !sr.is_eof() {
         let (sf, swt) = sr.read_tag()?;
@@ -2576,6 +3870,7 @@ fn decode_pod_spec(buf: &[u8]) -> Result<Value, String> {
             (16, 2) => insert_non_empty(&mut spec, "hostname", sr.read_string()?),
             (17, 2) => insert_non_empty(&mut spec, "subdomain", sr.read_string()?),
             (20, 2) => init_containers.push(decode_container(sr.read_bytes()?)?),
+            (34, 2) => ephemeral_containers.push(decode_ephemeral_container(sr.read_bytes()?)?),
             (21, 0) => {
                 spec.insert(
                     "automountServiceAccountToken".to_string(),
@@ -2611,6 +3906,25 @@ fn decode_pod_spec(buf: &[u8]) -> Result<Value, String> {
                     spec.insert("securityContext".to_string(), sc);
                 }
             }
+            (23, 2) => {
+                let mut hr = PbReader::new(sr.read_bytes()?);
+                let mut hm = Map::new();
+                let mut hostnames = Vec::new();
+                while !hr.is_eof() {
+                    let (hf, hwt) = hr.read_tag()?;
+                    match (hf, hwt) {
+                        (1, 2) => insert_non_empty(&mut hm, "ip", hr.read_string()?),
+                        (2, 2) => hostnames.push(Value::String(hr.read_string()?)),
+                        _ => hr.skip_field(hwt)?,
+                    }
+                }
+                if !hostnames.is_empty() {
+                    hm.insert("hostnames".to_string(), Value::Array(hostnames));
+                }
+                if !hm.is_empty() {
+                    host_aliases.push(Value::Object(hm));
+                }
+            }
             (24, 2) => insert_non_empty(&mut spec, "priorityClassName", sr.read_string()?),
             (39, 2) => {
                 let res = decode_resource_requirements(sr.read_bytes()?)?;
@@ -2633,6 +3947,12 @@ fn decode_pod_spec(buf: &[u8]) -> Result<Value, String> {
     if !containers.is_empty() {
         spec.insert("containers".to_string(), Value::Array(containers));
     }
+    if !ephemeral_containers.is_empty() {
+        spec.insert(
+            "ephemeralContainers".to_string(),
+            Value::Array(ephemeral_containers),
+        );
+    }
     if !node_selector.is_empty() {
         spec.insert("nodeSelector".to_string(), Value::Object(node_selector));
     }
@@ -2641,6 +3961,9 @@ fn decode_pod_spec(buf: &[u8]) -> Result<Value, String> {
     }
     if !tolerations.is_empty() {
         spec.insert("tolerations".to_string(), Value::Array(tolerations));
+    }
+    if !host_aliases.is_empty() {
+        spec.insert("hostAliases".to_string(), Value::Array(host_aliases));
     }
     Ok(Value::Object(spec))
 }
@@ -3188,6 +4511,18 @@ fn decode_lease(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String>
                                 json!(sr.read_varint()? as i32),
                             );
                         }
+                        (3, 2) => {
+                            if let Some(ts) = decode_micro_time_rfc3339(sr.read_bytes()?)? {
+                                spec.insert("acquireTime".to_string(), Value::String(ts));
+                            }
+                        }
+                        (4, 2) => {
+                            if let Some(ts) = decode_micro_time_rfc3339(sr.read_bytes()?)? {
+                                spec.insert("renewTime".to_string(), Value::String(ts));
+                            }
+                        }
+                        (6, 2) => insert_non_empty(&mut spec, "strategy", sr.read_string()?),
+                        (7, 2) => insert_non_empty(&mut spec, "preferredHolder", sr.read_string()?),
                         (5, 0) => {
                             spec.insert(
                                 "leaseTransitions".to_string(),
@@ -3207,6 +4542,43 @@ fn decode_lease(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String>
     Ok(())
 }
 
+fn decode_event_source(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut m, "component", r.read_string()?),
+            (2, 2) => insert_non_empty(&mut m, "host", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_event_series(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 0) => {
+                let count = r.read_varint()? as i32;
+                if count != 0 {
+                    m.insert("count".to_string(), json!(count));
+                }
+            }
+            (2, 2) => {
+                if let Some(ts) = decode_micro_time_rfc3339(r.read_bytes()?)? {
+                    m.insert("lastObservedTime".to_string(), Value::String(ts));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
 fn decode_event(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
     let mut r = PbReader::new(raw);
     while !r.is_eof() {
@@ -3223,6 +4595,22 @@ fn decode_event(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String>
             }
             (3, 2) => insert_non_empty(root, "reason", r.read_string()?),
             (4, 2) => insert_non_empty(root, "message", r.read_string()?),
+            (5, 2) => {
+                let src = decode_event_source(r.read_bytes()?)?;
+                if src.as_object().is_some_and(|m| !m.is_empty()) {
+                    root.insert("source".to_string(), src);
+                }
+            }
+            (6, 2) => {
+                if let Some(ts) = decode_time_rfc3339(r.read_bytes()?)? {
+                    root.insert("firstTimestamp".to_string(), Value::String(ts));
+                }
+            }
+            (7, 2) => {
+                if let Some(ts) = decode_time_rfc3339(r.read_bytes()?)? {
+                    root.insert("lastTimestamp".to_string(), Value::String(ts));
+                }
+            }
             (8, 0) => {
                 let count = r.read_varint()? as i32;
                 if count != 0 {
@@ -3230,6 +4618,166 @@ fn decode_event(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String>
                 }
             }
             (9, 2) => insert_non_empty(root, "type", r.read_string()?),
+            (10, 2) => {
+                if let Some(ts) = decode_micro_time_rfc3339(r.read_bytes()?)? {
+                    root.insert("eventTime".to_string(), Value::String(ts));
+                }
+            }
+            (11, 2) => {
+                let series = decode_event_series(r.read_bytes()?)?;
+                if series.as_object().is_some_and(|m| !m.is_empty()) {
+                    root.insert("series".to_string(), series);
+                }
+            }
+            (12, 2) => insert_non_empty(root, "action", r.read_string()?),
+            (13, 2) => {
+                root.insert("related".to_string(), decode_object_ref(r.read_bytes()?)?);
+            }
+            (14, 2) => insert_non_empty(root, "reportingComponent", r.read_string()?),
+            (15, 2) => insert_non_empty(root, "reportingInstance", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_events_v1_event(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                if let Some(ts) = decode_micro_time_rfc3339(r.read_bytes()?)? {
+                    root.insert("eventTime".to_string(), Value::String(ts));
+                }
+            }
+            (3, 2) => {
+                let series = decode_event_series(r.read_bytes()?)?;
+                if series.as_object().is_some_and(|m| !m.is_empty()) {
+                    root.insert("series".to_string(), series);
+                }
+            }
+            (4, 2) => insert_non_empty(root, "reportingController", r.read_string()?),
+            (5, 2) => insert_non_empty(root, "reportingInstance", r.read_string()?),
+            (6, 2) => insert_non_empty(root, "action", r.read_string()?),
+            (7, 2) => insert_non_empty(root, "reason", r.read_string()?),
+            (8, 2) => {
+                root.insert("regarding".to_string(), decode_object_ref(r.read_bytes()?)?);
+            }
+            (9, 2) => {
+                root.insert("related".to_string(), decode_object_ref(r.read_bytes()?)?);
+            }
+            (10, 2) => insert_non_empty(root, "note", r.read_string()?),
+            (11, 2) => insert_non_empty(root, "type", r.read_string()?),
+            (12, 2) => {
+                let src = decode_event_source(r.read_bytes()?)?;
+                if src.as_object().is_some_and(|m| !m.is_empty()) {
+                    root.insert("deprecatedSource".to_string(), src);
+                }
+            }
+            (13, 2) => {
+                if let Some(ts) = decode_time_rfc3339(r.read_bytes()?)? {
+                    root.insert("deprecatedFirstTimestamp".to_string(), Value::String(ts));
+                }
+            }
+            (14, 2) => {
+                if let Some(ts) = decode_time_rfc3339(r.read_bytes()?)? {
+                    root.insert("deprecatedLastTimestamp".to_string(), Value::String(ts));
+                }
+            }
+            (15, 0) => {
+                let count = r.read_varint()? as i32;
+                if count != 0 {
+                    root.insert("deprecatedCount".to_string(), json!(count));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_limit_range_item(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    let mut max_map = Map::new();
+    let mut min_map = Map::new();
+    let mut default_map = Map::new();
+    let mut default_req_map = Map::new();
+    let mut max_ratio_map = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut m, "type", r.read_string()?),
+            (2, 2) => {
+                let (k, q) = read_map_string_quantity(r.read_bytes()?)?;
+                max_map.insert(k, Value::String(q));
+            }
+            (3, 2) => {
+                let (k, q) = read_map_string_quantity(r.read_bytes()?)?;
+                min_map.insert(k, Value::String(q));
+            }
+            (4, 2) => {
+                let (k, q) = read_map_string_quantity(r.read_bytes()?)?;
+                default_map.insert(k, Value::String(q));
+            }
+            (5, 2) => {
+                let (k, q) = read_map_string_quantity(r.read_bytes()?)?;
+                default_req_map.insert(k, Value::String(q));
+            }
+            (6, 2) => {
+                let (k, q) = read_map_string_quantity(r.read_bytes()?)?;
+                max_ratio_map.insert(k, Value::String(q));
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    if !max_map.is_empty() {
+        m.insert("max".to_string(), Value::Object(max_map));
+    }
+    if !min_map.is_empty() {
+        m.insert("min".to_string(), Value::Object(min_map));
+    }
+    if !default_map.is_empty() {
+        m.insert("default".to_string(), Value::Object(default_map));
+    }
+    if !default_req_map.is_empty() {
+        m.insert("defaultRequest".to_string(), Value::Object(default_req_map));
+    }
+    if !max_ratio_map.is_empty() {
+        m.insert(
+            "maxLimitRequestRatio".to_string(),
+            Value::Object(max_ratio_map),
+        );
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_limit_range(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut limits = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => limits.push(decode_limit_range_item(sr.read_bytes()?)?),
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                let mut spec = Map::new();
+                spec.insert("limits".to_string(), Value::Array(limits));
+                root.insert("spec".to_string(), Value::Object(spec));
+            }
             _ => r.skip_field(wt)?,
         }
     }
@@ -3913,6 +5461,1046 @@ fn decode_webhook_configuration(
     Ok(())
 }
 
+fn decode_priority_level_configuration(
+    raw: &[u8],
+    root: &mut Map<String, Value>,
+) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => insert_non_empty(&mut spec, "type", sr.read_string()?),
+                        (2, 2) => {
+                            let mut lr = PbReader::new(sr.read_bytes()?);
+                            let mut limited = Map::new();
+                            while !lr.is_eof() {
+                                let (lf, lwt) = lr.read_tag()?;
+                                match (lf, lwt) {
+                                    (1, 0) => {
+                                        limited.insert(
+                                            "nominalConcurrencyShares".to_string(),
+                                            json!(lr.read_varint()? as i32),
+                                        );
+                                    }
+                                    (2, 2) => {
+                                        let mut rr = PbReader::new(lr.read_bytes()?);
+                                        let mut lresp = Map::new();
+                                        while !rr.is_eof() {
+                                            let (rf, rwt) = rr.read_tag()?;
+                                            match (rf, rwt) {
+                                                (1, 2) => insert_non_empty(
+                                                    &mut lresp,
+                                                    "type",
+                                                    rr.read_string()?,
+                                                ),
+                                                (2, 2) => {
+                                                    let mut qr = PbReader::new(rr.read_bytes()?);
+                                                    let mut queuing = Map::new();
+                                                    while !qr.is_eof() {
+                                                        let (qf, qwt) = qr.read_tag()?;
+                                                        match (qf, qwt) {
+                                                            (1, 0) => {
+                                                                queuing.insert(
+                                                                    "queues".to_string(),
+                                                                    json!(qr.read_varint()? as i32),
+                                                                );
+                                                            }
+                                                            (2, 0) => {
+                                                                queuing.insert(
+                                                                    "handSize".to_string(),
+                                                                    json!(qr.read_varint()? as i32),
+                                                                );
+                                                            }
+                                                            (3, 0) => {
+                                                                queuing.insert(
+                                                                    "queueLengthLimit".to_string(),
+                                                                    json!(qr.read_varint()? as i32),
+                                                                );
+                                                            }
+                                                            _ => qr.skip_field(qwt)?,
+                                                        }
+                                                    }
+                                                    if !queuing.is_empty() {
+                                                        lresp.insert(
+                                                            "queuing".to_string(),
+                                                            Value::Object(queuing),
+                                                        );
+                                                    }
+                                                }
+                                                _ => rr.skip_field(rwt)?,
+                                            }
+                                        }
+                                        if !lresp.is_empty() {
+                                            limited.insert(
+                                                "limitResponse".to_string(),
+                                                Value::Object(lresp),
+                                            );
+                                        }
+                                    }
+                                    (3, 0) => {
+                                        limited.insert(
+                                            "lendablePercent".to_string(),
+                                            json!(lr.read_varint()? as i32),
+                                        );
+                                    }
+                                    (4, 0) => {
+                                        limited.insert(
+                                            "borrowingLimitPercent".to_string(),
+                                            json!(lr.read_varint()? as i32),
+                                        );
+                                    }
+                                    (5, 0) => {
+                                        limited.insert(
+                                            "nominalConcurrencyShares".to_string(),
+                                            json!(lr.read_varint()? as i32),
+                                        );
+                                    }
+                                    _ => lr.skip_field(lwt)?,
+                                }
+                            }
+                            if !limited.is_empty() {
+                                spec.insert("limited".to_string(), Value::Object(limited));
+                            }
+                        }
+                        (3, 2) => {
+                            let mut er = PbReader::new(sr.read_bytes()?);
+                            let mut exempt = Map::new();
+                            while !er.is_eof() {
+                                let (ef, ewt) = er.read_tag()?;
+                                match (ef, ewt) {
+                                    (1, 0) => {
+                                        exempt.insert(
+                                            "nominalConcurrencyShares".to_string(),
+                                            json!(er.read_varint()? as i32),
+                                        );
+                                    }
+                                    (2, 0) => {
+                                        exempt.insert(
+                                            "lendablePercent".to_string(),
+                                            json!(er.read_varint()? as i32),
+                                        );
+                                    }
+                                    _ => er.skip_field(ewt)?,
+                                }
+                            }
+                            spec.insert("exempt".to_string(), Value::Object(exempt));
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !spec.is_empty() {
+                    root.insert("spec".to_string(), Value::Object(spec));
+                }
+            }
+            (3, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut conditions = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    if sf == 1 && swt == 2 {
+                        conditions.push(decode_workload_condition(sr.read_bytes()?)?);
+                    } else {
+                        sr.skip_field(swt)?;
+                    }
+                }
+                if !conditions.is_empty() {
+                    root.insert("status".to_string(), json!({ "conditions": conditions }));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_flow_schema(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                let mut rules = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => {
+                            let mut pr = PbReader::new(sr.read_bytes()?);
+                            let mut name = String::new();
+                            while !pr.is_eof() {
+                                let (pf, pwt) = pr.read_tag()?;
+                                if pf == 1 && pwt == 2 {
+                                    name = pr.read_string()?;
+                                } else {
+                                    pr.skip_field(pwt)?;
+                                }
+                            }
+                            if !name.is_empty() {
+                                spec.insert(
+                                    "priorityLevelConfiguration".to_string(),
+                                    json!({ "name": name }),
+                                );
+                            }
+                        }
+                        (2, 0) => {
+                            spec.insert(
+                                "matchingPrecedence".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (3, 2) => {
+                            let mut dr = PbReader::new(sr.read_bytes()?);
+                            let mut ty = String::new();
+                            while !dr.is_eof() {
+                                let (df, dwt) = dr.read_tag()?;
+                                if df == 1 && dwt == 2 {
+                                    ty = dr.read_string()?;
+                                } else {
+                                    dr.skip_field(dwt)?;
+                                }
+                            }
+                            if !ty.is_empty() {
+                                spec.insert(
+                                    "distinguisherMethod".to_string(),
+                                    json!({ "type": ty }),
+                                );
+                            }
+                        }
+                        (4, 2) => {
+                            let mut rr = PbReader::new(sr.read_bytes()?);
+                            let mut rule = Map::new();
+                            let mut subjects = Vec::new();
+                            let mut res_rules = Vec::new();
+                            let mut non_res_rules = Vec::new();
+                            while !rr.is_eof() {
+                                let (rf, rwt) = rr.read_tag()?;
+                                match (rf, rwt) {
+                                    (1, 2) => {
+                                        let mut subr = PbReader::new(rr.read_bytes()?);
+                                        let mut sub = Map::new();
+                                        while !subr.is_eof() {
+                                            let (subf, subwt) = subr.read_tag()?;
+                                            match (subf, subwt) {
+                                                (1, 2) => insert_non_empty(
+                                                    &mut sub,
+                                                    "kind",
+                                                    subr.read_string()?,
+                                                ),
+                                                (2, 2) => {
+                                                    let n = decode_local_object_ref(
+                                                        subr.read_bytes()?,
+                                                    )?;
+                                                    if !n.is_empty() {
+                                                        sub.insert(
+                                                            "user".to_string(),
+                                                            json!({ "name": n }),
+                                                        );
+                                                    }
+                                                }
+                                                (3, 2) => {
+                                                    let n = decode_local_object_ref(
+                                                        subr.read_bytes()?,
+                                                    )?;
+                                                    if !n.is_empty() {
+                                                        sub.insert(
+                                                            "group".to_string(),
+                                                            json!({ "name": n }),
+                                                        );
+                                                    }
+                                                }
+                                                (4, 2) => {
+                                                    let mut sar = PbReader::new(subr.read_bytes()?);
+                                                    let mut sa = Map::new();
+                                                    while !sar.is_eof() {
+                                                        let (saf, sawt) = sar.read_tag()?;
+                                                        match (saf, sawt) {
+                                                            (1, 2) => insert_non_empty(
+                                                                &mut sa,
+                                                                "namespace",
+                                                                sar.read_string()?,
+                                                            ),
+                                                            (2, 2) => insert_non_empty(
+                                                                &mut sa,
+                                                                "name",
+                                                                sar.read_string()?,
+                                                            ),
+                                                            _ => sar.skip_field(sawt)?,
+                                                        }
+                                                    }
+                                                    if !sa.is_empty() {
+                                                        sub.insert(
+                                                            "serviceAccount".to_string(),
+                                                            Value::Object(sa),
+                                                        );
+                                                    }
+                                                }
+                                                _ => subr.skip_field(subwt)?,
+                                            }
+                                        }
+                                        subjects.push(Value::Object(sub));
+                                    }
+                                    (2, 2) => {
+                                        let mut rpr = PbReader::new(rr.read_bytes()?);
+                                        let mut verbs = Vec::new();
+                                        let mut api_groups = Vec::new();
+                                        let mut resources = Vec::new();
+                                        let mut namespaces = Vec::new();
+                                        let mut cluster_scope = false;
+                                        while !rpr.is_eof() {
+                                            let (rpf, rpwt) = rpr.read_tag()?;
+                                            match (rpf, rpwt) {
+                                                (1, 2) => {
+                                                    verbs.push(Value::String(rpr.read_string()?))
+                                                }
+                                                (2, 2) => api_groups
+                                                    .push(Value::String(rpr.read_string()?)),
+                                                (3, 2) => resources
+                                                    .push(Value::String(rpr.read_string()?)),
+                                                (4, 0) => cluster_scope = rpr.read_varint()? != 0,
+                                                (5, 2) => namespaces
+                                                    .push(Value::String(rpr.read_string()?)),
+                                                _ => rpr.skip_field(rpwt)?,
+                                            }
+                                        }
+                                        let mut rpo = Map::new();
+                                        if !verbs.is_empty() {
+                                            rpo.insert("verbs".to_string(), Value::Array(verbs));
+                                        }
+                                        if !api_groups.is_empty() {
+                                            rpo.insert(
+                                                "apiGroups".to_string(),
+                                                Value::Array(api_groups),
+                                            );
+                                        }
+                                        if !resources.is_empty() {
+                                            rpo.insert(
+                                                "resources".to_string(),
+                                                Value::Array(resources),
+                                            );
+                                        }
+                                        if cluster_scope {
+                                            rpo.insert(
+                                                "clusterScope".to_string(),
+                                                Value::Bool(true),
+                                            );
+                                        }
+                                        if !namespaces.is_empty() {
+                                            rpo.insert(
+                                                "namespaces".to_string(),
+                                                Value::Array(namespaces),
+                                            );
+                                        }
+                                        res_rules.push(Value::Object(rpo));
+                                    }
+                                    (3, 2) => {
+                                        let mut nrpr = PbReader::new(rr.read_bytes()?);
+                                        let mut verbs = Vec::new();
+                                        let mut urls = Vec::new();
+                                        while !nrpr.is_eof() {
+                                            let (nf, nwt) = nrpr.read_tag()?;
+                                            match (nf, nwt) {
+                                                (1, 2) => {
+                                                    verbs.push(Value::String(nrpr.read_string()?))
+                                                }
+                                                (2, 2) => {
+                                                    urls.push(Value::String(nrpr.read_string()?))
+                                                }
+                                                _ => nrpr.skip_field(nwt)?,
+                                            }
+                                        }
+                                        let mut nrpo = Map::new();
+                                        if !verbs.is_empty() {
+                                            nrpo.insert("verbs".to_string(), Value::Array(verbs));
+                                        }
+                                        if !urls.is_empty() {
+                                            nrpo.insert(
+                                                "nonResourceURLs".to_string(),
+                                                Value::Array(urls),
+                                            );
+                                        }
+                                        non_res_rules.push(Value::Object(nrpo));
+                                    }
+                                    _ => rr.skip_field(rwt)?,
+                                }
+                            }
+                            if !subjects.is_empty() {
+                                rule.insert("subjects".to_string(), Value::Array(subjects));
+                            }
+                            if !res_rules.is_empty() {
+                                rule.insert("resourceRules".to_string(), Value::Array(res_rules));
+                            }
+                            if !non_res_rules.is_empty() {
+                                rule.insert(
+                                    "nonResourceRules".to_string(),
+                                    Value::Array(non_res_rules),
+                                );
+                            }
+                            rules.push(Value::Object(rule));
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !rules.is_empty() {
+                    spec.insert("rules".to_string(), Value::Array(rules));
+                }
+                if !spec.is_empty() {
+                    root.insert("spec".to_string(), Value::Object(spec));
+                }
+            }
+            (3, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut conditions = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    if sf == 1 && swt == 2 {
+                        conditions.push(decode_workload_condition(sr.read_bytes()?)?);
+                    } else {
+                        sr.skip_field(swt)?;
+                    }
+                }
+                if !conditions.is_empty() {
+                    root.insert("status".to_string(), json!({ "conditions": conditions }));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_validating_admission_policy(
+    raw: &[u8],
+    root: &mut Map<String, Value>,
+) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                let mut validations = Vec::new();
+                let mut audit_annotations = Vec::new();
+                let mut match_conditions = Vec::new();
+                let mut variables = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => {
+                            let mut pr = PbReader::new(sr.read_bytes()?);
+                            let mut pk = Map::new();
+                            while !pr.is_eof() {
+                                let (pf, pwt) = pr.read_tag()?;
+                                match (pf, pwt) {
+                                    (1, 2) => {
+                                        insert_non_empty(&mut pk, "apiVersion", pr.read_string()?)
+                                    }
+                                    (2, 2) => insert_non_empty(&mut pk, "kind", pr.read_string()?),
+                                    _ => pr.skip_field(pwt)?,
+                                }
+                            }
+                            if !pk.is_empty() {
+                                spec.insert("paramKind".to_string(), Value::Object(pk));
+                            }
+                        }
+                        (2, 2) => {
+                            spec.insert(
+                                "matchConstraints".to_string(),
+                                decode_match_resources(sr.read_bytes()?)?,
+                            );
+                        }
+                        (3, 2) => {
+                            let mut vr = PbReader::new(sr.read_bytes()?);
+                            let mut v = Map::new();
+                            while !vr.is_eof() {
+                                let (vf, vwt) = vr.read_tag()?;
+                                match (vf, vwt) {
+                                    (1, 2) => {
+                                        insert_non_empty(&mut v, "expression", vr.read_string()?)
+                                    }
+                                    (2, 2) => {
+                                        insert_non_empty(&mut v, "message", vr.read_string()?)
+                                    }
+                                    (3, 2) => insert_non_empty(&mut v, "reason", vr.read_string()?),
+                                    (4, 2) => insert_non_empty(
+                                        &mut v,
+                                        "messageExpression",
+                                        vr.read_string()?,
+                                    ),
+                                    _ => vr.skip_field(vwt)?,
+                                }
+                            }
+                            validations.push(Value::Object(v));
+                        }
+                        (4, 2) => insert_non_empty(&mut spec, "failurePolicy", sr.read_string()?),
+                        (5, 2) => {
+                            let mut ar = PbReader::new(sr.read_bytes()?);
+                            let mut a = Map::new();
+                            while !ar.is_eof() {
+                                let (af, awt) = ar.read_tag()?;
+                                match (af, awt) {
+                                    (1, 2) => insert_non_empty(&mut a, "key", ar.read_string()?),
+                                    (2, 2) => insert_non_empty(
+                                        &mut a,
+                                        "valueExpression",
+                                        ar.read_string()?,
+                                    ),
+                                    _ => ar.skip_field(awt)?,
+                                }
+                            }
+                            audit_annotations.push(Value::Object(a));
+                        }
+                        (6, 2) => match_conditions.push(decode_match_condition(sr.read_bytes()?)?),
+                        (7, 2) => {
+                            let mut vr = PbReader::new(sr.read_bytes()?);
+                            let mut v = Map::new();
+                            while !vr.is_eof() {
+                                let (vf, vwt) = vr.read_tag()?;
+                                match (vf, vwt) {
+                                    (1, 2) => insert_non_empty(&mut v, "name", vr.read_string()?),
+                                    (2, 2) => {
+                                        insert_non_empty(&mut v, "expression", vr.read_string()?)
+                                    }
+                                    _ => vr.skip_field(vwt)?,
+                                }
+                            }
+                            variables.push(Value::Object(v));
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !validations.is_empty() {
+                    spec.insert("validations".to_string(), Value::Array(validations));
+                }
+                if !audit_annotations.is_empty() {
+                    spec.insert(
+                        "auditAnnotations".to_string(),
+                        Value::Array(audit_annotations),
+                    );
+                }
+                if !match_conditions.is_empty() {
+                    spec.insert(
+                        "matchConditions".to_string(),
+                        Value::Array(match_conditions),
+                    );
+                }
+                if !variables.is_empty() {
+                    spec.insert("variables".to_string(), Value::Array(variables));
+                }
+                root.insert("spec".to_string(), Value::Object(spec));
+            }
+            (3, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut status = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 0) => {
+                            status.insert(
+                                "observedGeneration".to_string(),
+                                json!(sr.read_varint()? as i64),
+                            );
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !status.is_empty() {
+                    root.insert("status".to_string(), Value::Object(status));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_validating_admission_policy_binding(
+    raw: &[u8],
+    root: &mut Map<String, Value>,
+) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                let mut actions = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => insert_non_empty(&mut spec, "policyName", sr.read_string()?),
+                        (2, 2) => {
+                            let mut pr = PbReader::new(sr.read_bytes()?);
+                            let mut pref = Map::new();
+                            while !pr.is_eof() {
+                                let (pf, pwt) = pr.read_tag()?;
+                                match (pf, pwt) {
+                                    (1, 2) => {
+                                        insert_non_empty(&mut pref, "name", pr.read_string()?)
+                                    }
+                                    (2, 2) => {
+                                        insert_non_empty(&mut pref, "namespace", pr.read_string()?)
+                                    }
+                                    (3, 2) => {
+                                        pref.insert(
+                                            "selector".to_string(),
+                                            decode_label_selector(pr.read_bytes()?)?,
+                                        );
+                                    }
+                                    (4, 2) => insert_non_empty(
+                                        &mut pref,
+                                        "parameterNotFoundAction",
+                                        pr.read_string()?,
+                                    ),
+                                    _ => pr.skip_field(pwt)?,
+                                }
+                            }
+                            if !pref.is_empty() {
+                                spec.insert("paramRef".to_string(), Value::Object(pref));
+                            }
+                        }
+                        (3, 2) => {
+                            spec.insert(
+                                "matchResources".to_string(),
+                                decode_match_resources(sr.read_bytes()?)?,
+                            );
+                        }
+                        (4, 2) => actions.push(Value::String(sr.read_string()?)),
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !actions.is_empty() {
+                    spec.insert("validationActions".to_string(), Value::Array(actions));
+                }
+                root.insert("spec".to_string(), Value::Object(spec));
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_csr(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                let mut usages = Vec::new();
+                let mut groups = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => {
+                            let bytes = sr.read_bytes()?;
+                            spec.insert(
+                                "request".to_string(),
+                                Value::String(BASE64_STD.encode(bytes)),
+                            );
+                        }
+                        (2, 2) => usages.push(Value::String(sr.read_string()?)),
+                        (3, 2) => insert_non_empty(&mut spec, "username", sr.read_string()?),
+                        (4, 2) => insert_non_empty(&mut spec, "uid", sr.read_string()?),
+                        (5, 2) => groups.push(Value::String(sr.read_string()?)),
+                        (7, 2) => insert_non_empty(&mut spec, "signerName", sr.read_string()?),
+                        (8, 0) => {
+                            spec.insert(
+                                "expirationSeconds".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !usages.is_empty() {
+                    spec.insert("usages".to_string(), Value::Array(usages));
+                }
+                if !groups.is_empty() {
+                    spec.insert("groups".to_string(), Value::Array(groups));
+                }
+                if !spec.is_empty() {
+                    root.insert("spec".to_string(), Value::Object(spec));
+                }
+            }
+            (3, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut status = Map::new();
+                let mut conditions = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => {
+                            let mut cr = PbReader::new(sr.read_bytes()?);
+                            let mut c = Map::new();
+                            while !cr.is_eof() {
+                                let (cf, cwt) = cr.read_tag()?;
+                                match (cf, cwt) {
+                                    (1, 2) => insert_non_empty(&mut c, "type", cr.read_string()?),
+                                    (2, 2) => insert_non_empty(&mut c, "reason", cr.read_string()?),
+                                    (3, 2) => {
+                                        insert_non_empty(&mut c, "message", cr.read_string()?)
+                                    }
+                                    (4, 2) => {
+                                        if let Some(ts) = decode_time_rfc3339(cr.read_bytes()?)? {
+                                            c.insert(
+                                                "lastUpdateTime".to_string(),
+                                                Value::String(ts),
+                                            );
+                                        }
+                                    }
+                                    (5, 2) => insert_non_empty(&mut c, "status", cr.read_string()?),
+                                    (6, 2) => {
+                                        if let Some(ts) = decode_time_rfc3339(cr.read_bytes()?)? {
+                                            c.insert(
+                                                "lastTransitionTime".to_string(),
+                                                Value::String(ts),
+                                            );
+                                        }
+                                    }
+                                    _ => cr.skip_field(cwt)?,
+                                }
+                            }
+                            conditions.push(Value::Object(c));
+                        }
+                        (2, 2) => {
+                            let bytes = sr.read_bytes()?;
+                            status.insert(
+                                "certificate".to_string(),
+                                Value::String(BASE64_STD.encode(bytes)),
+                            );
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !conditions.is_empty() {
+                    status.insert("conditions".to_string(), Value::Array(conditions));
+                }
+                if !status.is_empty() {
+                    root.insert("status".to_string(), Value::Object(status));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_ingress(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (4, 2) => {
+                            insert_non_empty(&mut spec, "ingressClassName", sr.read_string()?)
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !spec.is_empty() {
+                    root.insert("spec".to_string(), Value::Object(spec));
+                }
+            }
+            (3, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut status = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    if sf == 1 && swt == 2 {
+                        let mut lbr = PbReader::new(sr.read_bytes()?);
+                        let mut ingress_list = Vec::new();
+                        while !lbr.is_eof() {
+                            let (lf, lwt) = lbr.read_tag()?;
+                            if lf == 1 && lwt == 2 {
+                                let mut ir = PbReader::new(lbr.read_bytes()?);
+                                let mut item = Map::new();
+                                let mut ports = Vec::new();
+                                while !ir.is_eof() {
+                                    let (inf, inwt) = ir.read_tag()?;
+                                    match (inf, inwt) {
+                                        (1, 2) => {
+                                            insert_non_empty(&mut item, "ip", ir.read_string()?)
+                                        }
+                                        (2, 2) => insert_non_empty(
+                                            &mut item,
+                                            "hostname",
+                                            ir.read_string()?,
+                                        ),
+                                        (3, 2) => {
+                                            let mut pr = PbReader::new(ir.read_bytes()?);
+                                            let mut p = Map::new();
+                                            while !pr.is_eof() {
+                                                let (pf, pwt) = pr.read_tag()?;
+                                                match (pf, pwt) {
+                                                    (1, 0) => {
+                                                        p.insert(
+                                                            "port".to_string(),
+                                                            json!(pr.read_varint()? as i32),
+                                                        );
+                                                    }
+                                                    (2, 2) => insert_non_empty(
+                                                        &mut p,
+                                                        "protocol",
+                                                        pr.read_string()?,
+                                                    ),
+                                                    (3, 2) => insert_non_empty(
+                                                        &mut p,
+                                                        "error",
+                                                        pr.read_string()?,
+                                                    ),
+                                                    _ => pr.skip_field(pwt)?,
+                                                }
+                                            }
+                                            ports.push(Value::Object(p));
+                                        }
+                                        _ => ir.skip_field(inwt)?,
+                                    }
+                                }
+                                if !ports.is_empty() {
+                                    item.insert("ports".to_string(), Value::Array(ports));
+                                }
+                                ingress_list.push(Value::Object(item));
+                            } else {
+                                lbr.skip_field(lwt)?;
+                            }
+                        }
+                        status.insert(
+                            "loadBalancer".to_string(),
+                            json!({ "ingress": ingress_list }),
+                        );
+                    } else {
+                        sr.skip_field(swt)?;
+                    }
+                }
+                if !status.is_empty() {
+                    root.insert("status".to_string(), Value::Object(status));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_runtime_class(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => insert_non_empty(root, "handler", r.read_string()?),
+            (3, 2) => {
+                let mut or = PbReader::new(r.read_bytes()?);
+                let mut pod_fixed = Map::new();
+                while !or.is_eof() {
+                    let (of, owt) = or.read_tag()?;
+                    if of == 1 && owt == 2 {
+                        let (k, q) = read_map_string_quantity(or.read_bytes()?)?;
+                        pod_fixed.insert(k, Value::String(q));
+                    } else {
+                        or.skip_field(owt)?;
+                    }
+                }
+                if !pod_fixed.is_empty() {
+                    root.insert(
+                        "overhead".to_string(),
+                        json!({ "podFixed": Value::Object(pod_fixed) }),
+                    );
+                }
+            }
+            (4, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut sched = Map::new();
+                let mut node_sel = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    if sf == 1 && swt == 2 {
+                        let (k, v) = read_map_string_string(sr.read_bytes()?)?;
+                        node_sel.insert(k, Value::String(v));
+                    } else {
+                        sr.skip_field(swt)?;
+                    }
+                }
+                if !node_sel.is_empty() {
+                    sched.insert("nodeSelector".to_string(), Value::Object(node_sel));
+                }
+                if !sched.is_empty() {
+                    root.insert("scheduling".to_string(), Value::Object(sched));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_cluster_trust_bundle(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => insert_non_empty(&mut spec, "signerName", sr.read_string()?),
+                        (2, 2) => insert_non_empty(&mut spec, "trustBundle", sr.read_string()?),
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !spec.is_empty() {
+                    root.insert("spec".to_string(), Value::Object(spec));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_pod_certificate_request(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                let mut user_ann = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => insert_non_empty(&mut spec, "podName", sr.read_string()?),
+                        (2, 2) => insert_non_empty(&mut spec, "podUID", sr.read_string()?),
+                        (3, 2) => {
+                            insert_non_empty(&mut spec, "serviceAccountName", sr.read_string()?)
+                        }
+                        (4, 2) => {
+                            insert_non_empty(&mut spec, "serviceAccountUID", sr.read_string()?)
+                        }
+                        (5, 2) => insert_non_empty(&mut spec, "nodeName", sr.read_string()?),
+                        (6, 2) => insert_non_empty(&mut spec, "nodeUID", sr.read_string()?),
+                        (7, 0) => {
+                            spec.insert(
+                                "maxExpirationSeconds".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (8, 2) => insert_non_empty(&mut spec, "signerName", sr.read_string()?),
+                        (9, 2) => {
+                            spec.insert(
+                                "pkixPublicKey".to_string(),
+                                Value::String(BASE64_STD.encode(sr.read_bytes()?)),
+                            );
+                        }
+                        (10, 2) => {
+                            spec.insert(
+                                "proofOfPossession".to_string(),
+                                Value::String(BASE64_STD.encode(sr.read_bytes()?)),
+                            );
+                        }
+                        (11, 2) => {
+                            let (k, v) = read_map_string_string(sr.read_bytes()?)?;
+                            user_ann.insert(k, Value::String(v));
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !user_ann.is_empty() {
+                    spec.insert(
+                        "unverifiedUserAnnotations".to_string(),
+                        Value::Object(user_ann),
+                    );
+                }
+                if !spec.is_empty() {
+                    root.insert("spec".to_string(), Value::Object(spec));
+                }
+            }
+            (3, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut status = Map::new();
+                let mut conditions = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => conditions.push(decode_workload_condition(sr.read_bytes()?)?),
+                        (2, 2) => {
+                            insert_non_empty(&mut status, "certificateChain", sr.read_string()?)
+                        }
+                        (3, 2) => {
+                            if let Some(ts) = decode_time_rfc3339(sr.read_bytes()?)? {
+                                status.insert("notBefore".to_string(), Value::String(ts));
+                            }
+                        }
+                        (4, 2) => {
+                            if let Some(ts) = decode_time_rfc3339(sr.read_bytes()?)? {
+                                status.insert("beginRefreshAt".to_string(), Value::String(ts));
+                            }
+                        }
+                        (5, 2) => {
+                            if let Some(ts) = decode_time_rfc3339(sr.read_bytes()?)? {
+                                status.insert("notAfter".to_string(), Value::String(ts));
+                            }
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !conditions.is_empty() {
+                    status.insert("conditions".to_string(), Value::Array(conditions));
+                }
+                if !status.is_empty() {
+                    root.insert("status".to_string(), Value::Object(status));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4476,6 +7064,86 @@ mod tests {
     }
 
     #[test]
+    fn decodes_flowcontrol_vap_csr_lease_ingress_and_runtimeclass_protobuf() {
+        // PriorityLevelConfiguration with spec.limited.nominalConcurrencyShares = 42
+        let mut limited = Vec::new();
+        write_varint_field(&mut limited, 5, 42);
+        let mut plc_spec = Vec::new();
+        write_bytes_field(&mut plc_spec, 1, b"Limited");
+        write_bytes_field(&mut plc_spec, 2, &limited);
+        let mut plc_raw = Vec::new();
+        let mut meta = Vec::new();
+        write_bytes_field(&mut meta, 1, b"plc-1");
+        write_bytes_field(&mut plc_raw, 1, &meta);
+        write_bytes_field(&mut plc_raw, 2, &plc_spec);
+        let plc_env = wrap_unknown(
+            "flowcontrol.apiserver.k8s.io/v1",
+            "PriorityLevelConfiguration",
+            &plc_raw,
+        );
+        let plc = decode_k8s_protobuf(&plc_env, "", "").unwrap();
+        assert_eq!(plc["spec"]["type"], "Limited");
+        assert_eq!(plc["spec"]["limited"]["nominalConcurrencyShares"], 42);
+
+        // FlowSchema with spec.matchingPrecedence = 9000
+        let mut fs_spec = Vec::new();
+        write_varint_field(&mut fs_spec, 2, 9000);
+        let mut fs_raw = Vec::new();
+        write_bytes_field(&mut fs_raw, 1, &meta);
+        write_bytes_field(&mut fs_raw, 2, &fs_spec);
+        let fs_env = wrap_unknown("flowcontrol.apiserver.k8s.io/v1", "FlowSchema", &fs_raw);
+        let fs = decode_k8s_protobuf(&fs_env, "", "").unwrap();
+        assert_eq!(fs["spec"]["matchingPrecedence"], 9000);
+
+        // ValidatingAdmissionPolicyBinding with validationActions = ["Deny"]
+        let mut vapb_spec = Vec::new();
+        write_bytes_field(&mut vapb_spec, 1, b"my-policy");
+        write_bytes_field(&mut vapb_spec, 4, b"Deny");
+        let mut vapb_raw = Vec::new();
+        write_bytes_field(&mut vapb_raw, 1, &meta);
+        write_bytes_field(&mut vapb_raw, 2, &vapb_spec);
+        let vapb_env = wrap_unknown(
+            "admissionregistration.k8s.io/v1",
+            "ValidatingAdmissionPolicyBinding",
+            &vapb_raw,
+        );
+        let vapb = decode_k8s_protobuf(&vapb_env, "", "").unwrap();
+        assert_eq!(vapb["spec"]["policyName"], "my-policy");
+        assert_eq!(vapb["spec"]["validationActions"][0], "Deny");
+
+        // Lease with pre-1970 MicroTime (0001-01-01T00:00:02.000000Z)
+        let mut ts_msg = Vec::new();
+        write_varint_field(&mut ts_msg, 1, (-62_135_596_798i64) as u64);
+        let mut lease_spec = Vec::new();
+        write_bytes_field(&mut lease_spec, 1, b"holder");
+        write_varint_field(&mut lease_spec, 2, 30);
+        write_bytes_field(&mut lease_spec, 3, &ts_msg);
+        let mut lease_raw = Vec::new();
+        write_bytes_field(&mut lease_raw, 1, &meta);
+        write_bytes_field(&mut lease_raw, 2, &lease_spec);
+        let lease_env = wrap_unknown("coordination.k8s.io/v1", "Lease", &lease_raw);
+        let lease = decode_k8s_protobuf(&lease_env, "", "").unwrap();
+        assert_eq!(lease["spec"]["acquireTime"], "0001-01-01T00:00:02.000000Z");
+
+        // RuntimeClass with overhead.podFixed.cpu = "10m"
+        let mut qty = Vec::new();
+        write_bytes_field(&mut qty, 1, b"10m");
+        let mut entry = Vec::new();
+        write_bytes_field(&mut entry, 1, b"cpu");
+        write_bytes_field(&mut entry, 2, &qty);
+        let mut overhead = Vec::new();
+        write_bytes_field(&mut overhead, 1, &entry);
+        let mut rc_raw = Vec::new();
+        write_bytes_field(&mut rc_raw, 1, &meta);
+        write_bytes_field(&mut rc_raw, 2, b"crun");
+        write_bytes_field(&mut rc_raw, 3, &overhead);
+        let rc_env = wrap_unknown("node.k8s.io/v1", "RuntimeClass", &rc_raw);
+        let rc = decode_k8s_protobuf(&rc_env, "", "").unwrap();
+        assert_eq!(rc["handler"], "crun");
+        assert_eq!(rc["overhead"]["podFixed"]["cpu"], "10m");
+    }
+
+    #[test]
     fn decode_batch_v1_job_protobuf_with_indexed_mode_and_success_policy() {
         let meta = pb_object_meta("indexed-sp-job", "default");
 
@@ -4681,6 +7349,328 @@ mod tests {
         assert_eq!(
             c["env"][0]["valueFrom"]["resourceFieldRef"]["resource"],
             "limits.cpu"
+        );
+    }
+
+    #[test]
+    fn decodes_statefulset_pdb_rc_and_deployment_rolling_update_protobuf() {
+        // StatefulSet: metadata(1), spec(2): replicas(1)=3, serviceName(5)="db"
+        let mut sts_spec = Vec::new();
+        write_varint_field(&mut sts_spec, 1, 3);
+        write_bytes_field(&mut sts_spec, 5, b"db");
+        let mut sts_raw = Vec::new();
+        write_bytes_field(&mut sts_raw, 1, &pb_object_meta("db", "default"));
+        write_bytes_field(&mut sts_raw, 2, &sts_spec);
+        let sts = decode_k8s_protobuf(
+            &wrap_unknown("apps/v1", "StatefulSet", &sts_raw),
+            "apps/v1",
+            "StatefulSet",
+        )
+        .unwrap();
+        assert_eq!(sts["spec"]["replicas"], 3);
+        assert_eq!(sts["spec"]["serviceName"], "db");
+
+        // PodDisruptionBudget: metadata(1), spec(2): minAvailable(1)=IntOrString(intVal=2)
+        let mut ios = Vec::new();
+        write_varint_field(&mut ios, 1, 0);
+        write_varint_field(&mut ios, 2, 2);
+        let mut pdb_spec = Vec::new();
+        write_bytes_field(&mut pdb_spec, 1, &ios);
+        let mut pdb_raw = Vec::new();
+        write_bytes_field(&mut pdb_raw, 1, &pb_object_meta("my-pdb", "default"));
+        write_bytes_field(&mut pdb_raw, 2, &pdb_spec);
+        let pdb = decode_k8s_protobuf(
+            &wrap_unknown("policy/v1", "PodDisruptionBudget", &pdb_raw),
+            "policy/v1",
+            "PodDisruptionBudget",
+        )
+        .unwrap();
+        assert_eq!(pdb["spec"]["minAvailable"], 2);
+
+        // ReplicationController: metadata(1), spec(2): replicas(1)=2
+        let mut rc_spec = Vec::new();
+        write_varint_field(&mut rc_spec, 1, 2);
+        let mut rc_raw = Vec::new();
+        write_bytes_field(&mut rc_raw, 1, &pb_object_meta("my-rc", "default"));
+        write_bytes_field(&mut rc_raw, 2, &rc_spec);
+        let rc = decode_k8s_protobuf(
+            &wrap_unknown("v1", "ReplicationController", &rc_raw),
+            "v1",
+            "ReplicationController",
+        )
+        .unwrap();
+        assert_eq!(rc["spec"]["replicas"], 2);
+
+        // Deployment with RollingUpdate maxSurge/maxUnavailable
+        let mut max_unavail = Vec::new();
+        write_varint_field(&mut max_unavail, 1, 1); // String
+        write_bytes_field(&mut max_unavail, 3, b"25%");
+        let mut ru = Vec::new();
+        write_bytes_field(&mut ru, 1, &max_unavail);
+        write_bytes_field(&mut ru, 2, &ios);
+        let mut strat = Vec::new();
+        write_bytes_field(&mut strat, 1, b"RollingUpdate");
+        write_bytes_field(&mut strat, 2, &ru);
+        let mut dep_spec = Vec::new();
+        write_varint_field(&mut dep_spec, 1, 4);
+        write_bytes_field(&mut dep_spec, 4, &strat);
+        let mut dep_raw = Vec::new();
+        write_bytes_field(&mut dep_raw, 1, &pb_object_meta("web", "default"));
+        write_bytes_field(&mut dep_raw, 2, &dep_spec);
+        let dep = decode_k8s_protobuf(
+            &wrap_unknown("apps/v1", "Deployment", &dep_raw),
+            "apps/v1",
+            "Deployment",
+        )
+        .unwrap();
+        assert_eq!(
+            dep["spec"]["strategy"]["rollingUpdate"]["maxUnavailable"],
+            "25%"
+        );
+        assert_eq!(dep["spec"]["strategy"]["rollingUpdate"]["maxSurge"], 2);
+    }
+
+    #[test]
+    fn decodes_pod_probes_lifecycle_termination_and_ephemeral_containers_protobuf() {
+        // ExecAction: command=["cat", "/tmp/health"]
+        let mut exec = Vec::new();
+        write_bytes_field(&mut exec, 1, b"cat");
+        write_bytes_field(&mut exec, 1, b"/tmp/health");
+        // ProbeHandler: exec(1)
+        let mut ph = Vec::new();
+        write_bytes_field(&mut ph, 1, &exec);
+        // Probe: handler(1), periodSeconds(4)=5, failureThreshold(6)=2
+        let mut probe = Vec::new();
+        write_bytes_field(&mut probe, 1, &ph);
+        write_varint_field(&mut probe, 4, 5);
+        write_varint_field(&mut probe, 6, 2);
+
+        // HTTPGetAction: path(1)="/echo", port(2)=IntOrString(8080)
+        let mut port_ios = Vec::new();
+        write_varint_field(&mut port_ios, 1, 0);
+        write_varint_field(&mut port_ios, 2, 8080);
+        let mut http_get = Vec::new();
+        write_bytes_field(&mut http_get, 1, b"/echo");
+        write_bytes_field(&mut http_get, 2, &port_ios);
+        // LifecycleHandler: httpGet(2)
+        let mut lh = Vec::new();
+        write_bytes_field(&mut lh, 2, &http_get);
+        // Lifecycle: postStart(1), preStop(2)
+        let mut lc = Vec::new();
+        write_bytes_field(&mut lc, 1, &lh);
+        write_bytes_field(&mut lc, 2, &lh);
+
+        // Container
+        let mut cont = Vec::new();
+        write_bytes_field(&mut cont, 1, b"app");
+        write_bytes_field(&mut cont, 2, b"busybox");
+        write_bytes_field(&mut cont, 10, &probe); // livenessProbe
+        write_bytes_field(&mut cont, 11, &probe); // readinessProbe
+        write_bytes_field(&mut cont, 12, &lc); // lifecycle
+        write_bytes_field(&mut cont, 13, b"/tmp/term-msg"); // terminationMessagePath
+        write_bytes_field(&mut cont, 20, b"FallbackToLogsOnError"); // terminationMessagePolicy
+        write_bytes_field(&mut cont, 22, &probe); // startupProbe
+
+        // EphemeralContainer: common(1)=Container, targetContainerName(2)="app"
+        let mut ec_common = Vec::new();
+        write_bytes_field(&mut ec_common, 1, b"dbg");
+        write_bytes_field(&mut ec_common, 2, b"busybox");
+        let mut ec = Vec::new();
+        write_bytes_field(&mut ec, 1, &ec_common);
+        write_bytes_field(&mut ec, 2, b"app");
+
+        // PodSpec
+        let mut spec = Vec::new();
+        write_bytes_field(&mut spec, 2, &cont);
+        write_bytes_field(&mut spec, 34, &ec);
+
+        let mut pod_raw = Vec::new();
+        write_bytes_field(&mut pod_raw, 1, &pb_object_meta("probe-pod", "default"));
+        write_bytes_field(&mut pod_raw, 2, &spec);
+
+        let pod = decode_k8s_protobuf(&wrap_unknown("v1", "Pod", &pod_raw), "v1", "Pod").unwrap();
+        let c0 = &pod["spec"]["containers"][0];
+        assert_eq!(
+            c0["livenessProbe"]["exec"]["command"],
+            json!(["cat", "/tmp/health"])
+        );
+        assert_eq!(c0["livenessProbe"]["periodSeconds"], 5);
+        assert_eq!(c0["readinessProbe"]["failureThreshold"], 2);
+        assert_eq!(c0["startupProbe"]["exec"]["command"][0], "cat");
+        assert_eq!(c0["lifecycle"]["postStart"]["httpGet"]["path"], "/echo");
+        assert_eq!(c0["lifecycle"]["preStop"]["httpGet"]["port"], 8080);
+        assert_eq!(c0["terminationMessagePath"], "/tmp/term-msg");
+        assert_eq!(c0["terminationMessagePolicy"], "FallbackToLogsOnError");
+        assert_eq!(pod["spec"]["ephemeralContainers"][0]["name"], "dbg");
+        assert_eq!(
+            pod["spec"]["ephemeralContainers"][0]["targetContainerName"],
+            "app"
+        );
+    }
+
+    #[test]
+    fn decodes_limit_range_and_events_v1_and_core_event_series_protobuf() {
+        // LimitRange with spec.limits[0] { type: "Container", default: { cpu: "500m" }, defaultRequest: { memory: "128Mi" } }
+        let mut qty_cpu = Vec::new();
+        write_bytes_field(&mut qty_cpu, 1, b"500m");
+        let mut map_cpu = Vec::new();
+        write_bytes_field(&mut map_cpu, 1, b"cpu");
+        write_bytes_field(&mut map_cpu, 2, &qty_cpu);
+
+        let mut qty_mem = Vec::new();
+        write_bytes_field(&mut qty_mem, 1, b"128Mi");
+        let mut map_mem = Vec::new();
+        write_bytes_field(&mut map_mem, 1, b"memory");
+        write_bytes_field(&mut map_mem, 2, &qty_mem);
+
+        let mut item = Vec::new();
+        write_bytes_field(&mut item, 1, b"Container");
+        write_bytes_field(&mut item, 4, &map_cpu);
+        write_bytes_field(&mut item, 5, &map_mem);
+
+        let mut lr_spec = Vec::new();
+        write_bytes_field(&mut lr_spec, 1, &item);
+
+        let mut meta = Vec::new();
+        write_bytes_field(&mut meta, 1, b"my-limits");
+
+        let mut lr_raw = Vec::new();
+        write_bytes_field(&mut lr_raw, 1, &meta);
+        write_bytes_field(&mut lr_raw, 2, &lr_spec);
+
+        let lr = decode_k8s_protobuf(
+            &wrap_unknown("v1", "LimitRange", &lr_raw),
+            "v1",
+            "LimitRange",
+        )
+        .unwrap();
+        assert_eq!(lr["metadata"]["name"], "my-limits");
+        assert_eq!(lr["spec"]["limits"][0]["type"], "Container");
+        assert_eq!(lr["spec"]["limits"][0]["default"]["cpu"], "500m");
+        assert_eq!(lr["spec"]["limits"][0]["defaultRequest"]["memory"], "128Mi");
+
+        // v1.Event with series { count: 100, lastObservedTime: 1505828956s }
+        let mut mt = Vec::new();
+        write_varint(&mut mt, 1 << 3);
+        write_varint(&mut mt, 1505828956);
+        let mut series = Vec::new();
+        write_varint(&mut series, 1 << 3);
+        write_varint(&mut series, 100);
+        write_bytes_field(&mut series, 2, &mt);
+
+        let mut ev_raw = Vec::new();
+        write_bytes_field(&mut ev_raw, 1, &meta);
+        write_bytes_field(&mut ev_raw, 3, b"Test");
+        write_bytes_field(&mut ev_raw, 9, b"Normal");
+        write_bytes_field(&mut ev_raw, 11, &series);
+
+        let ev = decode_k8s_protobuf(&wrap_unknown("v1", "Event", &ev_raw), "v1", "Event").unwrap();
+        assert_eq!(ev["series"]["count"], 100);
+        assert!(
+            ev["series"]["lastObservedTime"]
+                .as_str()
+                .unwrap()
+                .starts_with("2017-09-19T13:49:16")
+        );
+
+        // events.k8s.io/v1.Event with regarding + note + reportingController
+        let mut obj_ref = Vec::new();
+        write_bytes_field(&mut obj_ref, 1, b"Pod");
+        write_bytes_field(&mut obj_ref, 2, b"default");
+        write_bytes_field(&mut obj_ref, 3, b"pod-1");
+        let mut ev1_raw = Vec::new();
+        write_bytes_field(&mut ev1_raw, 1, &meta);
+        write_bytes_field(&mut ev1_raw, 4, b"my-controller");
+        write_bytes_field(&mut ev1_raw, 7, b"Started");
+        write_bytes_field(&mut ev1_raw, 8, &obj_ref);
+        write_bytes_field(&mut ev1_raw, 10, b"Container started");
+        write_bytes_field(&mut ev1_raw, 11, b"Normal");
+
+        let ev1 = decode_k8s_protobuf(
+            &wrap_unknown("events.k8s.io/v1", "Event", &ev1_raw),
+            "events.k8s.io/v1",
+            "Event",
+        )
+        .unwrap();
+        assert_eq!(ev1["reportingController"], "my-controller");
+        assert_eq!(ev1["regarding"]["name"], "pod-1");
+        assert_eq!(ev1["note"], "Container started");
+    }
+
+    #[test]
+    fn decodes_downward_api_volume_field_16_with_field_and_resource_refs_and_modes() {
+        let mut fr = Vec::new();
+        write_bytes_field(&mut fr, 1, b"v1");
+        write_bytes_field(&mut fr, 2, b"metadata.name");
+        let mut item1 = Vec::new();
+        write_bytes_field(&mut item1, 1, b"podname");
+        write_bytes_field(&mut item1, 2, &fr);
+        write_varint(&mut item1, 4 << 3);
+        write_varint(&mut item1, 0o400);
+
+        let mut rfr = Vec::new();
+        write_bytes_field(&mut rfr, 1, b"app");
+        write_bytes_field(&mut rfr, 2, b"limits.cpu");
+        let mut item2 = Vec::new();
+        write_bytes_field(&mut item2, 1, b"cpu_limit");
+        write_bytes_field(&mut item2, 3, &rfr);
+
+        let mut dapi = Vec::new();
+        write_bytes_field(&mut dapi, 1, &item1);
+        write_bytes_field(&mut dapi, 1, &item2);
+        write_varint(&mut dapi, 2 << 3);
+        write_varint(&mut dapi, 0o444);
+
+        let mut vsrc = Vec::new();
+        write_bytes_field(&mut vsrc, 16, &dapi);
+
+        let mut vol = Vec::new();
+        write_bytes_field(&mut vol, 1, b"podinfo");
+        write_bytes_field(&mut vol, 2, &vsrc);
+
+        let mut spec = Vec::new();
+        write_bytes_field(&mut spec, 1, &vol);
+
+        let mut meta = Vec::new();
+        write_bytes_field(&mut meta, 1, b"dapi-pod");
+
+        let mut pod_raw = Vec::new();
+        write_bytes_field(&mut pod_raw, 1, &meta);
+        write_bytes_field(&mut pod_raw, 2, &spec);
+
+        let pod = decode_k8s_protobuf(&wrap_unknown("v1", "Pod", &pod_raw), "v1", "Pod").unwrap();
+        let d = &pod["spec"]["volumes"][0]["downwardAPI"];
+        assert_eq!(d["defaultMode"], 0o444);
+        assert_eq!(d["items"][0]["path"], "podname");
+        assert_eq!(d["items"][0]["fieldRef"]["fieldPath"], "metadata.name");
+        assert_eq!(d["items"][0]["mode"], 0o400);
+        assert_eq!(d["items"][1]["path"], "cpu_limit");
+        assert_eq!(d["items"][1]["resourceFieldRef"]["containerName"], "app");
+        assert_eq!(d["items"][1]["resourceFieldRef"]["resource"], "limits.cpu");
+    }
+
+    #[test]
+    fn decodes_pod_host_aliases_protobuf() {
+        let mut ha = Vec::new();
+        write_bytes_field(&mut ha, 1, b"123.45.67.89");
+        write_bytes_field(&mut ha, 2, b"foo");
+        write_bytes_field(&mut ha, 2, b"bar");
+
+        let mut spec = Vec::new();
+        write_bytes_field(&mut spec, 23, &ha);
+
+        let mut meta = Vec::new();
+        write_bytes_field(&mut meta, 1, b"ha-pod");
+
+        let mut pod_raw = Vec::new();
+        write_bytes_field(&mut pod_raw, 1, &meta);
+        write_bytes_field(&mut pod_raw, 2, &spec);
+
+        let pod = decode_k8s_protobuf(&wrap_unknown("v1", "Pod", &pod_raw), "v1", "Pod").unwrap();
+        assert_eq!(pod["spec"]["hostAliases"][0]["ip"], "123.45.67.89");
+        assert_eq!(
+            pod["spec"]["hostAliases"][0]["hostnames"],
+            json!(["foo", "bar"])
         );
     }
 }

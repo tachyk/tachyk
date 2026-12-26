@@ -268,6 +268,56 @@ pub(crate) fn bootstrap_cluster_resources(store: &Store) {
         }]
     });
     put_if_missing(store, eps_key, eps_obj);
+
+    // Bootstrap default networking.k8s.io/v1 ServiceCIDR ("kubernetes") and IPAddress for default/kubernetes
+    let cidr_key = "k8s/networking.k8s.io/v1/servicecidrs/_cluster/kubernetes";
+    let cidr_obj = json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "ServiceCIDR",
+        "metadata": {
+            "name": "kubernetes",
+            "uid": synthetic_uid("servicecidr:kubernetes"),
+            "creationTimestamp": ts,
+        },
+        "spec": {
+            "cidrs": [crate::networking::DEFAULT_SERVICE_CIDR]
+        },
+        "status": {
+            "conditions": [{
+                "type": "Ready",
+                "status": "True",
+                "lastTransitionTime": ts,
+                "reason": "Ready",
+                "message": "Kubernetes default ServiceCIDR is ready"
+            }]
+        }
+    });
+    put_if_missing(store, cidr_key, cidr_obj);
+
+    let ip_key =
+        format!("k8s/networking.k8s.io/v1/ipaddresses/_cluster/{KUBERNETES_SERVICE_CLUSTER_IP}");
+    let ip_obj = json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "IPAddress",
+        "metadata": {
+            "name": KUBERNETES_SERVICE_CLUSTER_IP,
+            "uid": synthetic_uid(&format!("ipaddress:{KUBERNETES_SERVICE_CLUSTER_IP}")),
+            "creationTimestamp": ts,
+            "labels": {
+                "kubernetes.io/service-name": "kubernetes",
+                "kubernetes.io/service-namespace": "default"
+            }
+        },
+        "spec": {
+            "parentRef": {
+                "group": "",
+                "resource": "services",
+                "namespace": "default",
+                "name": "kubernetes"
+            }
+        }
+    });
+    put_if_missing(store, &ip_key, ip_obj);
 }
 
 fn format_cpu_quantity(millis: u64) -> String {
@@ -295,6 +345,27 @@ fn taint_effect_str(eff: TaintEffect) -> &'static str {
 
 /// Projects a native `tachyk-agent` binary `Node` into `k8s/v1/nodes/_cluster/<name>`.
 /// Avoids redundant store writes on unchanged heartbeats.
+/// Detects the preferred non-loopback IPv4 address for local Node/Pod advertisement.
+pub(crate) fn detect_local_node_ip() -> String {
+    if let Ok(ip) = std::env::var("TACHYK_NODE_IP") {
+        let trimmed = ip.trim();
+        if !trimmed.is_empty() && trimmed.parse::<std::net::IpAddr>().is_ok() {
+            return trimmed.to_string();
+        }
+    }
+    for target in ["8.8.8.8:80", "1.1.1.1:80"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(target).is_ok()
+            && let Ok(local) = sock.local_addr()
+            && !local.ip().is_loopback()
+            && !local.ip().is_unspecified()
+        {
+            return local.ip().to_string();
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
 pub(crate) fn project_native_node(
     store: &Store,
     node: &Node,
@@ -303,6 +374,12 @@ pub(crate) fn project_native_node(
 ) {
     let key = format!("k8s/v1/nodes/_cluster/{}", node.name);
     let ready_str = if node.ready { "True" } else { "False" };
+    let node_ip = node
+        .labels
+        .get("tachyk.io/node-ip")
+        .filter(|ip| !ip.is_empty())
+        .cloned()
+        .unwrap_or_else(detect_local_node_ip);
     let cpu_cap = format_cpu_quantity(node.cpu_capacity_millis);
     let mem_cap = format_mem_quantity(node.mem_capacity_mib);
     let cpu_alloc = format_cpu_quantity(node.cpu_allocatable_millis);
@@ -499,7 +576,7 @@ pub(crate) fn project_native_node(
                 }
             ],
             "addresses": [
-                { "type": "InternalIP", "address": "127.0.0.1" },
+                { "type": "InternalIP", "address": node_ip },
                 { "type": "Hostname", "address": node.name },
             ],
             "nodeInfo": {

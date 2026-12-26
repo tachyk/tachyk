@@ -443,12 +443,14 @@ pub(crate) async fn handle_pod_log(
             resolve_container_log_info(store, ns, name, container)
     {
         if !log_query.follow || initially_terminated {
-            let raw = std::fs::read_to_string(&log_path)
+            let raw = std::fs::read(&log_path)
                 .ok()
-                .filter(|s| !s.is_empty())
+                .filter(|b| !b.is_empty())
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .or_else(|| read_synced_pod_log(store, ns, name, container))
                 .unwrap_or_default();
             let body_text = format_file_log_bytes(&raw, log_query.tail_lines);
+            let len = body_text.len();
             let mut resp = Response::new(ShimBody::Full(Some(Bytes::from(body_text))));
             *resp.status_mut() = StatusCode::OK;
             *resp.version_mut() = version;
@@ -456,18 +458,41 @@ pub(crate) async fn handle_pod_log(
                 CONTENT_TYPE,
                 HeaderValue::from_static("text/plain; charset=utf-8"),
             );
+            if let Ok(hv) = HeaderValue::from_str(&len.to_string()) {
+                resp.headers_mut().insert(http::header::CONTENT_LENGTH, hv);
+            }
             return resp;
         }
 
-        // Follow mode: stream existing content and poll until container terminates.
+        // Follow mode: stream existing content and poll local file or store-synced remote logs until termination.
         let (tx, body_rx) = mpsc::channel::<Bytes>(64);
         let containers_key = crate::pod_bridge::pod_containers_key(ns, name);
         let cname_owned = container.map(ToString::to_string);
+        let ns_owned = ns.to_string();
+        let name_owned = name.to_string();
         let store_clone = Arc::clone(store);
         let tail_lines = log_query.tail_lines;
         tokio::spawn(async move {
+            let read_current =
+                |st: &Store, lp: &str, ns: &str, nm: &str, cn: Option<&str>| -> Vec<u8> {
+                    if let Ok(bytes) = std::fs::read(lp)
+                        && !bytes.is_empty()
+                    {
+                        return bytes;
+                    }
+                    read_synced_pod_log(st, ns, nm, cn)
+                        .map(String::into_bytes)
+                        .unwrap_or_default()
+                };
             let mut offset = 0usize;
-            if let Ok(initial) = std::fs::read(&log_path) {
+            let initial = read_current(
+                &store_clone,
+                &log_path,
+                &ns_owned,
+                &name_owned,
+                cname_owned.as_deref(),
+            );
+            if !initial.is_empty() {
                 offset = initial.len();
                 let text = String::from_utf8_lossy(&initial);
                 let out = format_file_log_bytes(&text, tail_lines);
@@ -477,9 +502,14 @@ pub(crate) async fn handle_pod_log(
             }
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                if let Ok(bytes) = std::fs::read(&log_path)
-                    && bytes.len() > offset
-                {
+                let bytes = read_current(
+                    &store_clone,
+                    &log_path,
+                    &ns_owned,
+                    &name_owned,
+                    cname_owned.as_deref(),
+                );
+                if bytes.len() > offset {
                     let chunk = Bytes::copy_from_slice(&bytes[offset..]);
                     offset = bytes.len();
                     if tx.send(chunk).await.is_err() {
@@ -500,11 +530,17 @@ pub(crate) async fn handle_pod_log(
                     })
                     .is_some_and(|s| s.state == "terminated");
                 if terminated {
-                    // Drain any final bytes written right before termination.
-                    if let Ok(bytes) = std::fs::read(&log_path)
-                        && bytes.len() > offset
-                    {
-                        let _ = tx.send(Bytes::copy_from_slice(&bytes[offset..])).await;
+                    let final_bytes = read_current(
+                        &store_clone,
+                        &log_path,
+                        &ns_owned,
+                        &name_owned,
+                        cname_owned.as_deref(),
+                    );
+                    if final_bytes.len() > offset {
+                        let _ = tx
+                            .send(Bytes::copy_from_slice(&final_bytes[offset..]))
+                            .await;
                     }
                     break;
                 }
@@ -517,6 +553,26 @@ pub(crate) async fn handle_pod_log(
             CONTENT_TYPE,
             HeaderValue::from_static("text/plain; charset=utf-8"),
         );
+        return resp;
+    }
+
+    if buf.is_none()
+        && !log_query.follow
+        && let Some(raw) = read_synced_pod_log(store, ns, name, container)
+        && !raw.is_empty()
+    {
+        let body_text = format_file_log_bytes(&raw, log_query.tail_lines);
+        let len = body_text.len();
+        let mut resp = Response::new(ShimBody::Full(Some(Bytes::from(body_text))));
+        *resp.status_mut() = StatusCode::OK;
+        *resp.version_mut() = version;
+        resp.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        if let Ok(hv) = HeaderValue::from_str(&len.to_string()) {
+            resp.headers_mut().insert(http::header::CONTENT_LENGTH, hv);
+        }
         return resp;
     }
 

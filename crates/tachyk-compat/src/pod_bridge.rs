@@ -2,7 +2,7 @@
 //! node scheduling and the native `tachyk-agent` binary store (`pods/<ns>/<name>`).
 
 use crate::auth_review::TokenSigner;
-use crate::bootstrap::{cluster_root_ca_pem, now_rfc3339};
+use crate::bootstrap::{cluster_root_ca_pem, detect_local_node_ip, now_rfc3339};
 use crate::policy_resources::{parse_cpu_millicores, parse_memory_bytes};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -17,6 +17,30 @@ use tachyk_store::{Store, WatchEventKind};
 use tokio::sync::oneshot;
 
 const SA_MOUNT_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
+
+fn node_internal_ip(store: &Store, node_name: Option<&str>) -> String {
+    if let Some(nn) = node_name.filter(|s| !s.is_empty()) {
+        let key = format!("k8s/v1/nodes/_cluster/{nn}");
+        if let Some(entry) = store.get(key.as_bytes())
+            && let Ok(node) = serde_json::from_slice::<Value>(&entry.value)
+            && let Some(addrs) = node
+                .get("status")
+                .and_then(|st| st.get("addresses"))
+                .and_then(Value::as_array)
+        {
+            for addr in addrs {
+                if addr.get("type").and_then(Value::as_str) == Some("InternalIP")
+                    && let Some(ip) = addr.get("address").and_then(Value::as_str)
+                    && !ip.is_empty()
+                {
+                    return ip.to_string();
+                }
+            }
+        }
+    }
+    detect_local_node_ip()
+}
+
 const AUTO_SA_VOLUME_NAME: &str = "kube-api-access";
 pub(crate) const POD_CONTAINERS_PREFIX: &str = "pod_containers/";
 
@@ -293,12 +317,48 @@ fn resolve_pod_field_path(pod: &Value, ns: &str, name: &str, field_path: &str) -
             .and_then(Value::as_str)
             .unwrap_or("127.0.0.1")
             .to_string(),
+        "status.podIPs" => pod
+            .get("status")
+            .and_then(|s| s.get("podIPs"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|e| e.get("ip").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                pod.get("status")
+                    .and_then(|s| s.get("podIP"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("127.0.0.1")
+                    .to_string()
+            }),
         "status.hostIP" => pod
             .get("status")
             .and_then(|s| s.get("hostIP"))
             .and_then(Value::as_str)
             .unwrap_or("127.0.0.1")
             .to_string(),
+        "status.hostIPs" => pod
+            .get("status")
+            .and_then(|s| s.get("hostIPs"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|e| e.get("ip").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                pod.get("status")
+                    .and_then(|s| s.get("hostIP"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("127.0.0.1")
+                    .to_string()
+            }),
         other => {
             if let Some(key) = other
                 .strip_prefix("metadata.labels['")
@@ -486,13 +546,28 @@ fn load_downward_api_entries(
             .get("mode")
             .and_then(Value::as_u64)
             .map(|m| m as u32)
-            .or(default_mode);
+            .or(default_mode)
+            .or(Some(0o644));
         if let Some(fp) = item
             .get("fieldRef")
             .and_then(|f| f.get("fieldPath"))
             .and_then(Value::as_str)
         {
             let val = resolve_pod_field_path(pod, ns, name, fp);
+            files.push(MaterializedFile {
+                path: path.to_string(),
+                content_b64: BASE64_STD.encode(val.as_bytes()),
+                mode,
+            });
+        } else if let Some(rfr) = item.get("resourceFieldRef").and_then(Value::as_object) {
+            let empty_c = json!({});
+            let first_c = pod
+                .get("spec")
+                .and_then(|s| s.get("containers"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .unwrap_or(&empty_c);
+            let val = resolve_resource_field_ref(pod, first_c, rfr);
             files.push(MaterializedFile {
                 path: path.to_string(),
                 content_b64: BASE64_STD.encode(val.as_bytes()),
@@ -858,7 +933,16 @@ fn resolve_resource_field_ref(
         let rounded = millis.div_ceil(div_millis);
         rounded.to_string()
     } else {
-        let bytes = raw.and_then(parse_memory_bytes).unwrap_or(0);
+        let default_bytes = if section == "limits" {
+            match key {
+                "memory" => 4 * 1024 * 1024 * 1024u64,
+                "ephemeral-storage" => 10 * 1024 * 1024 * 1024u64,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let bytes = raw.and_then(parse_memory_bytes).unwrap_or(default_bytes);
         let div_bytes = parse_quantity_divisor(divisor, false);
         let rounded = bytes.div_ceil(div_bytes);
         rounded.to_string()
@@ -904,6 +988,12 @@ fn resolve_effective_security_context(pod: &Value, container: &Value) -> Option<
     let read_only_root_filesystem = c_sc
         .and_then(|s| s.get("readOnlyRootFilesystem"))
         .and_then(Value::as_bool);
+    let privileged = c_sc
+        .and_then(|s| s.get("privileged"))
+        .and_then(Value::as_bool);
+    let allow_privilege_escalation = c_sc
+        .and_then(|s| s.get("allowPrivilegeEscalation"))
+        .and_then(Value::as_bool);
     let mut out = Map::new();
     if let Some(v) = run_as_user {
         out.insert("run_as_user".to_string(), json!(v));
@@ -919,6 +1009,12 @@ fn resolve_effective_security_context(pod: &Value, container: &Value) -> Option<
     }
     if let Some(v) = read_only_root_filesystem {
         out.insert("read_only_root_filesystem".to_string(), json!(v));
+    }
+    if let Some(v) = privileged {
+        out.insert("privileged".to_string(), json!(v));
+    }
+    if let Some(v) = allow_privilege_escalation {
+        out.insert("allow_privilege_escalation".to_string(), json!(v));
     }
     if out.is_empty() {
         None
@@ -1461,6 +1557,15 @@ fn project_k8s_pod_to_native(
     {
         env.insert("TACHYK_VOLUMES_JSON".to_string(), vj);
     }
+    if let Some(ha) = pod
+        .get("spec")
+        .and_then(|s| s.get("hostAliases"))
+        .and_then(Value::as_array)
+        && !ha.is_empty()
+        && let Ok(haj) = serde_json::to_string(ha)
+    {
+        env.insert("TACHYK_HOST_ALIASES_JSON".to_string(), haj);
+    }
     if !resolved_containers.is_empty()
         && let Ok(cj) = serde_json::to_string(&resolved_containers)
     {
@@ -1553,8 +1658,9 @@ pub(crate) fn schedule_and_bridge_k8s_pod(
             {
                 stm.insert("phase".to_string(), Value::String("Pending".to_string()));
             }
+            let host_ip = node_internal_ip(store, Some(&chosen_node));
             stm.entry("hostIP".to_string())
-                .or_insert_with(|| Value::String("127.0.0.1".to_string()));
+                .or_insert_with(|| Value::String(host_ip));
             stm.entry("startTime".to_string())
                 .or_insert_with(|| Value::String(ts.clone()));
             let mut conds = stm
@@ -1735,6 +1841,116 @@ fn format_agent_container_status(st: &AgentContainerStatus, ts: &str) -> Value {
     })
 }
 
+/// Attaches `resources` and `allocatedResources` to a container status entry from its Pod spec
+/// container definition so InPlace Pod Resize clients never encounter nil `containerStatus.resources`.
+pub(crate) fn enrich_container_status_resources(status_obj: &mut Value, spec_container: &Value) {
+    let Some(sm) = status_obj.as_object_mut() else {
+        return;
+    };
+    let resources = spec_container
+        .get("resources")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if let Some(reqs) = resources
+        .get("requests")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+    {
+        sm.insert(
+            "allocatedResources".to_string(),
+            Value::Object(reqs.clone()),
+        );
+    }
+    sm.insert("resources".to_string(), resources);
+}
+
+fn build_aux_container_statuses(
+    k8s_pod: &Value,
+    spec_field: &str,
+    native_phase: PodPhase,
+    ts: &str,
+) -> Vec<Value> {
+    let Some(containers) = k8s_pod
+        .get("spec")
+        .and_then(|s| s.get(spec_field))
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    else {
+        return Vec::new();
+    };
+    let is_init = spec_field == "initContainers";
+    containers
+        .iter()
+        .map(|c| {
+            let cname = c.get("name").and_then(Value::as_str).unwrap_or("aux");
+            let cimage = c.get("image").and_then(Value::as_str).unwrap_or("");
+            let (ready, started, state) = if is_init {
+                match native_phase {
+                    PodPhase::Running | PodPhase::Succeeded => (
+                        true,
+                        true,
+                        json!({
+                            "terminated": {
+                                "exitCode": 0,
+                                "reason": "Completed",
+                                "startedAt": ts,
+                                "finishedAt": ts,
+                            }
+                        }),
+                    ),
+                    PodPhase::Failed => (
+                        false,
+                        false,
+                        json!({
+                            "terminated": {
+                                "exitCode": 1,
+                                "reason": "Error",
+                                "startedAt": ts,
+                                "finishedAt": ts,
+                            }
+                        }),
+                    ),
+                    _ => (
+                        false,
+                        false,
+                        json!({ "waiting": { "reason": "PodInitializing" } }),
+                    ),
+                }
+            } else {
+                match native_phase {
+                    PodPhase::Running => (true, true, json!({ "running": { "startedAt": ts } })),
+                    PodPhase::Succeeded | PodPhase::Failed => (
+                        false,
+                        false,
+                        json!({
+                            "terminated": {
+                                "exitCode": 0,
+                                "reason": "Completed",
+                                "finishedAt": ts,
+                            }
+                        }),
+                    ),
+                    _ => (
+                        false,
+                        false,
+                        json!({ "waiting": { "reason": "ContainerCreating" } }),
+                    ),
+                }
+            };
+            let mut st = json!({
+                "name": cname,
+                "image": cimage,
+                "ready": ready,
+                "started": started,
+                "restartCount": 0,
+                "state": state,
+            });
+            enrich_container_status_resources(&mut st, c);
+            st
+        })
+        .collect()
+}
+
 /// Projects native `tachyk-agent` Pod status transitions back into `k8s/v1/pods/<ns>/<name>`.
 pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> Option<Value> {
     let k8s_key = format!("k8s/v1/pods/{}/{}", native.namespace, native.name);
@@ -1780,7 +1996,11 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
         .cloned()
         .unwrap_or_default();
 
-    let c_statuses: Vec<Value> = if let Some(ref pcs) = per_container {
+    let spec_containers = k8s_pod
+        .get("spec")
+        .and_then(|s| s.get("containers"))
+        .and_then(Value::as_array);
+    let mut c_statuses: Vec<Value> = if let Some(ref pcs) = per_container {
         pcs.iter()
             .map(|st| format_agent_container_status(st, &ts))
             .collect()
@@ -1875,6 +2095,32 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
     upsert_condition(&mut conds, "ContainersReady", ready_str, &ts);
     upsert_condition(&mut conds, "Ready", ready_str, &ts);
     new_status.insert("conditions".to_string(), Value::Array(conds));
+    if let Some(specs) = spec_containers {
+        for cs in &mut c_statuses {
+            if let Some(cname) = cs.get("name").and_then(Value::as_str)
+                && let Some(sc) = specs
+                    .iter()
+                    .find(|c| c.get("name").and_then(Value::as_str) == Some(cname))
+            {
+                enrich_container_status_resources(cs, sc);
+            }
+        }
+    }
+    let init_statuses = build_aux_container_statuses(&k8s_pod, "initContainers", native.phase, &ts);
+    if !init_statuses.is_empty() {
+        new_status.insert(
+            "initContainerStatuses".to_string(),
+            Value::Array(init_statuses),
+        );
+    }
+    let eph_statuses =
+        build_aux_container_statuses(&k8s_pod, "ephemeralContainers", native.phase, &ts);
+    if !eph_statuses.is_empty() {
+        new_status.insert(
+            "ephemeralContainerStatuses".to_string(),
+            Value::Array(eph_statuses),
+        );
+    }
     new_status.insert("containerStatuses".to_string(), Value::Array(c_statuses));
 
     if let Some(root) = k8s_pod.as_object_mut() {
@@ -2698,6 +2944,58 @@ mod tests {
         assert_eq!(
             updated_native.runtime_status.reason.as_deref(),
             Some("DeadlineExceeded")
+        );
+    }
+
+    #[test]
+    fn projects_container_resources_init_and_ephemeral_statuses() {
+        let dir = std::env::temp_dir().join(format!("tachyk-pod-bridge-res-{}", now_ns()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir, tachyk_store::StoreConfig::default()).unwrap();
+
+        let k8s_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "resize-pod", "namespace": "default", "uid": "p-res-1" },
+            "spec": {
+                "initContainers": [{ "name": "init-db", "image": "busybox" }],
+                "containers": [{
+                    "name": "app",
+                    "image": "nginx",
+                    "resources": {
+                        "requests": { "cpu": "100m", "memory": "128Mi" },
+                        "limits": { "cpu": "250m", "memory": "256Mi" }
+                    }
+                }],
+                "ephemeralContainers": [{ "name": "debugger", "image": "busybox", "targetContainerName": "app" }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/default/resize-pod".to_vec(),
+                serde_json::to_vec(&k8s_pod).unwrap(),
+            )
+            .unwrap();
+
+        let native = Pod {
+            namespace: "default".to_string(),
+            name: "resize-pod".to_string(),
+            phase: PodPhase::Running,
+            pod_ip: Some("10.244.0.42".to_string()),
+            ..Pod::default()
+        };
+        let projected = project_native_pod_status_to_k8s(&store, &native).unwrap();
+        let cs = &projected["status"]["containerStatuses"][0];
+        assert_eq!(cs["resources"]["requests"]["cpu"], "100m");
+        assert_eq!(cs["resources"]["limits"]["memory"], "256Mi");
+        assert_eq!(cs["allocatedResources"]["cpu"], "100m");
+        assert_eq!(
+            projected["status"]["initContainerStatuses"][0]["state"]["terminated"]["exitCode"],
+            0
+        );
+        assert_eq!(
+            projected["status"]["ephemeralContainerStatuses"][0]["name"],
+            "debugger"
         );
     }
 }
