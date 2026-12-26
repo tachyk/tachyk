@@ -903,11 +903,12 @@ impl ShimMetrics {
 
 struct ShimState {
     store: Arc<Store>,
+    listen_port: u16,
     watch_hub: Arc<WatchHub>,
     crds: Arc<CrdRegistry>,
     admission: Arc<AdmissionRegistry>,
     net_allocator: ServiceNetworkAllocator,
-    token_signer: TokenSigner,
+    token_signer: Arc<TokenSigner>,
     default_rbac: Arc<RbacEngine>,
     metrics: ShimMetrics,
     config: HttpShimConfig,
@@ -1003,7 +1004,10 @@ where
     let admission = AdmissionRegistry::new();
     admission.load_from_store(&store);
     bootstrap_cluster_resources(&store);
-    let node_proj_stop = spawn_native_node_projector(Arc::clone(&store));
+    let listen_port = listener.local_addr().map(|a| a.port()).unwrap_or(6443);
+    let token_signer = Arc::new(TokenSigner::new_random());
+    let node_proj_stop =
+        spawn_native_node_projector(Arc::clone(&store), Arc::clone(&token_signer), listen_port);
     let pod_proj_stop = spawn_native_pod_status_projector(Arc::clone(&store));
     let watch_hub = WatchHub::new();
     let pump_stop = watch_hub.spawn_pump(Arc::clone(&store), Arc::clone(&crds));
@@ -1019,11 +1023,12 @@ where
     bootstrap_net_registry(&store, &config.endpoint_registry);
     let state = Arc::new(ShimState {
         store,
+        listen_port,
         watch_hub,
         crds,
         admission,
         net_allocator,
-        token_signer: TokenSigner::new_random(),
+        token_signer,
         default_rbac: RbacEngine::with_default_roles(),
         metrics: ShimMetrics::default(),
         config,
@@ -1195,6 +1200,7 @@ fn wants_keep_alive(req: &Request<Incoming>) -> bool {
 fn authenticate_request(
     req: &Request<Incoming>,
     auth: &HttpAuthConfig,
+    token_signer: &TokenSigner,
     peer_subject: Option<&str>,
 ) -> Option<String> {
     if let Some(raw_auth) = req
@@ -1206,7 +1212,18 @@ fn authenticate_request(
             .strip_prefix("Bearer ")
             .or_else(|| raw_auth.strip_prefix("bearer "))
             .map(str::trim)?;
-        return auth.bearer_tokens.get(token).cloned();
+        if let Some(subj) = auth.bearer_tokens.get(token) {
+            return Some(subj.clone());
+        }
+        if let Ok(claims) = token_signer.verify_jwt(token)
+            && let Some(sub) = claims
+                .get("sub")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        {
+            return Some(sub.to_string());
+        }
+        return None;
     }
     if let Some(cn) = peer_subject
         && !cn.is_empty()
@@ -1481,7 +1498,9 @@ async fn dispatch_request(
     // Optional AuthN + RBAC enforcement on Kubernetes resource endpoints.
     let mut caller_subject = String::from("admin");
     if let Some(auth) = state.config.auth.as_ref() {
-        let Some(subject) = authenticate_request(&req, auth, peer_subject.as_deref()) else {
+        let Some(subject) =
+            authenticate_request(&req, auth, &state.token_signer, peer_subject.as_deref())
+        else {
             let err = k8s_status_error(
                 401,
                 "Unauthorized",
@@ -3277,7 +3296,7 @@ fn sync_after_write(
         }
     }
     if group == "v1" && plural == "nodes" {
-        schedule_pending_pods(&state.store);
+        schedule_pending_pods(&state.store, &state.token_signer, state.listen_port);
         reconcile_on_node_event(&state.store, &state.config.endpoint_registry, &ts);
         return;
     }
@@ -3296,7 +3315,14 @@ fn sync_after_write(
             );
         }
         ("v1", "pods") => {
-            schedule_and_bridge_k8s_pod(&state.store, ns_name, name, obj);
+            schedule_and_bridge_k8s_pod(
+                &state.store,
+                &state.token_signer,
+                state.listen_port,
+                ns_name,
+                name,
+                obj,
+            );
             on_pod_changed(
                 &state.store,
                 &state.config.endpoint_registry,

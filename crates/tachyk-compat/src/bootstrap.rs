@@ -1,6 +1,7 @@
 //! Cluster bootstrap resources, default ServiceAccount creation, and native
 //! `tachyk-agent` Node projection into the Kubernetes HTTP shim store.
 
+use crate::auth_review::TokenSigner;
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, OnceLock};
 use tachyk_scheduler::{NODES_PREFIX, Node, TaintEffect};
@@ -87,7 +88,7 @@ pub(crate) fn ensure_default_service_account(store: &Store, namespace: &str) {
     put_if_missing(store, &key, obj);
 }
 
-fn cluster_root_ca_pem() -> &'static str {
+pub(crate) fn cluster_root_ca_pem() -> &'static str {
     static CA_PEM: OnceLock<String> = OnceLock::new();
     CA_PEM
         .get_or_init(|| {
@@ -266,7 +267,12 @@ fn taint_effect_str(eff: TaintEffect) -> &'static str {
 
 /// Projects a native `tachyk-agent` binary `Node` into `k8s/v1/nodes/_cluster/<name>`.
 /// Avoids redundant store writes on unchanged heartbeats.
-pub(crate) fn project_native_node(store: &Store, node: &Node) {
+pub(crate) fn project_native_node(
+    store: &Store,
+    node: &Node,
+    token_signer: &TokenSigner,
+    api_port: u16,
+) {
     let key = format!("k8s/v1/nodes/_cluster/{}", node.name);
     let ready_str = if node.ready { "True" } else { "False" };
     let cpu_cap = format_cpu_quantity(node.cpu_capacity_millis);
@@ -483,17 +489,21 @@ pub(crate) fn project_native_node(store: &Store, node: &Node) {
         let _ = store.put(key.into_bytes(), encoded);
     }
     if node.ready {
-        crate::pod_bridge::schedule_pending_pods(store);
+        crate::pod_bridge::schedule_pending_pods(store, token_signer, api_port);
     }
 }
 
 /// Projects all currently registered native `nodes/` entries and spawns a background
 /// watcher that projects subsequent `tachyk-agent` registrations and removals into
 /// `k8s/v1/nodes/_cluster/<name>`.
-pub(crate) fn spawn_native_node_projector(store: Arc<Store>) -> oneshot::Sender<()> {
+pub(crate) fn spawn_native_node_projector(
+    store: Arc<Store>,
+    token_signer: Arc<TokenSigner>,
+    api_port: u16,
+) -> oneshot::Sender<()> {
     for entry in store.list_prefix(NODES_PREFIX) {
         if let Ok(node) = Node::decode(&entry.value) {
-            project_native_node(&store, &node);
+            project_native_node(&store, &node, &token_signer, api_port);
         }
     }
 
@@ -513,7 +523,7 @@ pub(crate) fn spawn_native_node_projector(store: Arc<Store>) -> oneshot::Sender<
                             if let Some(raw) = ev.value
                                 && let Ok(node) = Node::decode(&raw)
                             {
-                                project_native_node(&store, &node);
+                                project_native_node(&store, &node, &token_signer, api_port);
                             }
                         }
                         WatchEventKind::Delete => {
@@ -582,7 +592,11 @@ mod tests {
     async fn native_node_projector_syncs_agent_node_and_dedups_heartbeats() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
-        let stop = spawn_native_node_projector(Arc::clone(&store));
+        let stop = spawn_native_node_projector(
+            Arc::clone(&store),
+            Arc::new(TokenSigner::new_random()),
+            6443,
+        );
 
         let mut labels = BTreeMap::new();
         labels.insert(
