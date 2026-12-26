@@ -1147,6 +1147,15 @@ pub async fn terminate_process_group(
     grace_period: Duration,
     oci_cleanup: Option<&(PathBuf, String)>,
 ) {
+    if let Some((bin, cid)) = oci_cleanup {
+        let _ = StdCommand::new(bin)
+            .args(["kill", cid, "SIGTERM"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
     #[cfg(unix)]
     if pgid > 0 {
         unsafe {
@@ -1158,6 +1167,14 @@ pub async fn terminate_process_group(
         .await
         .is_err()
     {
+        if let Some((bin, cid)) = oci_cleanup {
+            let _ = StdCommand::new(bin)
+                .args(["kill", cid, "SIGKILL"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         #[cfg(unix)]
         if pgid > 0 {
             unsafe {
@@ -1170,11 +1187,24 @@ pub async fn terminate_process_group(
 
     if let Some((bin, cid)) = oci_cleanup {
         let _ = StdCommand::new(bin)
+            .args(["kill", cid, "SIGKILL"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = StdCommand::new(bin)
             .args(["delete", "-f", cid])
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
+}
+
+/// Removes a deleted Pod's temporary bundle and volume workdir best-effort.
+pub fn cleanup_pod_workdir(work_root: &Path, namespace: &str, name: &str) {
+    let dir = pod_workdir_path(work_root, namespace, name);
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[cfg(test)]
