@@ -85,6 +85,12 @@ pub(crate) struct AgentContainerStatus {
     pub finished_at_ms: u64,
     #[serde(default)]
     pub log_path: Option<String>,
+    #[serde(default)]
+    pub oci_binary: Option<String>,
+    #[serde(default)]
+    pub oci_container_id: Option<String>,
+    #[serde(default)]
+    pub oci_root: Option<String>,
 }
 
 pub(crate) fn pod_containers_key(ns: &str, name: &str) -> String {

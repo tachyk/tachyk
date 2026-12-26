@@ -276,6 +276,65 @@ fn json_err_response(
     resp
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OciExecTarget {
+    pub binary: String,
+    pub container_id: String,
+    pub root: Option<String>,
+}
+
+pub(crate) fn resolve_container_exec_target(
+    store: &Store,
+    ns: &str,
+    name: &str,
+    container: Option<&str>,
+) -> Option<OciExecTarget> {
+    let key = crate::pod_bridge::pod_containers_key(ns, name);
+    let entry = store.get(key.as_bytes())?;
+    let statuses: Vec<crate::pod_bridge::AgentContainerStatus> =
+        serde_json::from_slice(&entry.value).ok()?;
+    let target = match container.filter(|c| !c.is_empty()) {
+        Some(cname) => statuses.iter().find(|s| s.name == cname),
+        None => statuses.first(),
+    }?;
+    if target.state == "terminated" {
+        return None;
+    }
+    let binary = target
+        .oci_binary
+        .as_deref()
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let container_id = target
+        .oci_container_id
+        .as_deref()
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let root = target
+        .oci_root
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    Some(OciExecTarget {
+        binary,
+        container_id,
+        root,
+    })
+}
+
+pub(crate) fn build_oci_exec_command(target: &OciExecTarget, command: &[String]) -> Vec<String> {
+    let mut argv = Vec::with_capacity(command.len() + 5);
+    argv.push(target.binary.clone());
+    if let Some(ref root) = target.root {
+        argv.push("--root".to_string());
+        argv.push(root.clone());
+    }
+    argv.push("exec".to_string());
+    argv.push(target.container_id.clone());
+    argv.extend(command.iter().cloned());
+    argv
+}
+
 fn resolve_container_log_info(
     store: &Store,
     ns: &str,
@@ -552,6 +611,12 @@ pub(crate) fn handle_pod_exec_or_attach(
         }
     }
 
+    let exec_target = if is_attach {
+        None
+    } else {
+        resolve_container_exec_target(store, ns, name, container.as_deref())
+    };
+
     let on_upgrade = hyper::upgrade::on(&mut req);
     let logs = Arc::clone(log_registry);
     let ns_owned = ns.to_string();
@@ -565,7 +630,7 @@ pub(crate) fn handle_pod_exec_or_attach(
         if is_attach {
             run_attach_session(&mut ws, &logs, &ns_owned, &name_owned, container.as_deref()).await;
         } else {
-            run_exec_session(&mut ws, command, stdin, stdout, stderr).await;
+            run_exec_session(&mut ws, command, exec_target, stdin, stdout, stderr).await;
         }
     });
 
@@ -589,6 +654,7 @@ pub(crate) fn handle_pod_exec_or_attach(
 async fn run_exec_session<IO>(
     ws: &mut IO,
     command: Vec<String>,
+    exec_target: Option<OciExecTarget>,
     stdin: bool,
     stdout: bool,
     stderr: bool,
@@ -608,7 +674,11 @@ async fn run_exec_session<IO>(
         return;
     }
 
-    let mut req = ExecRequest::new(command);
+    let effective_command = match exec_target {
+        Some(ref target) => build_oci_exec_command(target, &command),
+        None => command,
+    };
+    let mut req = ExecRequest::new(effective_command);
     req.stdin = stdin;
     req.stdout = stdout;
     req.stderr = stderr;
@@ -1302,5 +1372,122 @@ mod tests {
         assert_eq!(parse_proxy_name("web"), ("web", None));
         assert_eq!(parse_proxy_name("web:8080"), ("web", Some(8080)));
         assert_eq!(parse_proxy_name("http:web:8080"), ("web", Some(8080)));
+    }
+}
+
+#[cfg(test)]
+mod exec_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_multi_container_oci_exec_target_by_name_and_default() {
+        let dir = std::env::temp_dir().join(format!("tachyk-exec-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir, tachyk_store::StoreConfig::default()).unwrap();
+        let statuses = json!([
+            {
+                "name": "conformance-container",
+                "image": "registry.k8s.io/conformance:v1.38.0",
+                "state": "terminated",
+                "ready": false,
+                "started": false,
+                "oci_binary": "/usr/bin/crun",
+                "oci_container_id": "tachyk-conformance-1-1"
+            },
+            {
+                "name": "output-container",
+                "image": "registry.k8s.io/e2e-test-images/busybox:1.37.0-1",
+                "state": "running",
+                "ready": true,
+                "started": true,
+                "oci_binary": "/usr/bin/crun",
+                "oci_container_id": "tachyk-output-1-2",
+                "oci_root": "/run/crun-custom"
+            }
+        ]);
+        store
+            .put(
+                crate::pod_bridge::pod_containers_key("conformance", "e2e-conformance-test")
+                    .into_bytes(),
+                serde_json::to_vec(&statuses).unwrap(),
+            )
+            .unwrap();
+
+        // Explicit container=output-container resolves its live OCI target.
+        let out = resolve_container_exec_target(
+            &store,
+            "conformance",
+            "e2e-conformance-test",
+            Some("output-container"),
+        )
+        .expect("output-container must resolve");
+        assert_eq!(out.binary, "/usr/bin/crun");
+        assert_eq!(out.container_id, "tachyk-output-1-2");
+        assert_eq!(out.root.as_deref(), Some("/run/crun-custom"));
+
+        // Terminated container returns None so exec does not target a dead container.
+        assert!(
+            resolve_container_exec_target(
+                &store,
+                "conformance",
+                "e2e-conformance-test",
+                Some("conformance-container"),
+            )
+            .is_none()
+        );
+
+        // Missing container name returns None.
+        assert!(
+            resolve_container_exec_target(
+                &store,
+                "conformance",
+                "e2e-conformance-test",
+                Some("nonexistent"),
+            )
+            .is_none()
+        );
+
+        // Synthetic pod without pod_containers record returns None (safe fallback).
+        assert!(resolve_container_exec_target(&store, "default", "synthetic-pod", None).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builds_crun_exec_argv_with_and_without_custom_root() {
+        let cmd = vec!["cat".to_string(), "/tmp/results/e2e.log".to_string()];
+
+        let default_root = OciExecTarget {
+            binary: "/usr/bin/crun".to_string(),
+            container_id: "tachyk-output-container-42-2".to_string(),
+            root: None,
+        };
+        assert_eq!(
+            build_oci_exec_command(&default_root, &cmd),
+            vec![
+                "/usr/bin/crun",
+                "exec",
+                "tachyk-output-container-42-2",
+                "cat",
+                "/tmp/results/e2e.log",
+            ]
+        );
+
+        let custom_root = OciExecTarget {
+            binary: "/usr/bin/crun".to_string(),
+            container_id: "tachyk-output-container-42-2".to_string(),
+            root: Some("/var/run/tachyk-crun".to_string()),
+        };
+        assert_eq!(
+            build_oci_exec_command(&custom_root, &cmd),
+            vec![
+                "/usr/bin/crun",
+                "--root",
+                "/var/run/tachyk-crun",
+                "exec",
+                "tachyk-output-container-42-2",
+                "cat",
+                "/tmp/results/e2e.log",
+            ]
+        );
     }
 }
