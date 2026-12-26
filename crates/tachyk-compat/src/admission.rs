@@ -828,6 +828,24 @@ fn host_without_port(host_port: &str) -> String {
     }
 }
 
+/// Returns true for synthetic cluster Service CIDRs (`10.96.0.0/12`) and Pod CIDRs
+/// (`10.244.0.0/16`) that are not bound on host interfaces in single-node host-network mode.
+fn is_synthetic_cluster_ip(ip: &str) -> bool {
+    let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let [a, b, _, _] = v4.octets();
+    (a == 10 && (96..=111).contains(&b)) || (a == 10 && b == 244)
+}
+
+fn connect_host_for_backend_ip(ip: &str) -> String {
+    if is_synthetic_cluster_ip(ip) {
+        "127.0.0.1".to_string()
+    } else {
+        ip.to_string()
+    }
+}
+
 fn resolve_service_backend(
     store: &Store,
     ns: &str,
@@ -907,7 +925,7 @@ fn resolve_service_backend(
                 })
                 .or(numeric_target_port)
                 .unwrap_or(svc_port);
-            return Ok((ip.to_string(), ep_port));
+            return Ok((connect_host_for_backend_ip(ip), ep_port));
         }
     }
 
@@ -919,7 +937,8 @@ fn resolve_service_backend(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty() && *s != "None")
     {
-        return Ok((cip.to_string(), svc_port));
+        let target_port = numeric_target_port.unwrap_or(svc_port);
+        return Ok((connect_host_for_backend_ip(cip), target_port));
     }
 
     Err(format!(
@@ -2741,12 +2760,35 @@ mod tests {
             ca_bundle: None,
         };
 
-        // Without Endpoints, falls back to Service ClusterIP:443.
+        // Without Endpoints, synthetic ClusterIP routes to loopback with targetPort 8443 while keeping SNI.
         let fallback = resolve_webhook_target(&cc, Some(&store)).unwrap();
         assert!(fallback.is_https);
-        assert_eq!(fallback.connect_addr, "10.96.0.42:443");
+        assert_eq!(fallback.connect_addr, "127.0.0.1:8443");
         assert_eq!(fallback.sni_name, "wh-svc.wh-ns.svc");
+        assert_eq!(fallback.host_header, "wh-svc.wh-ns.svc:443");
         assert_eq!(fallback.path, "/mutate-pods");
+
+        // With a synthetic Pod IP Endpoint (10.244.0.15), also routes to loopback while keeping SNI.
+        let synth_ep = json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": { "name": "wh-svc", "namespace": "wh-ns" },
+            "subsets": [{
+                "addresses": [{ "ip": "10.244.0.15" }],
+                "ports": [{ "name": "https", "port": 8443 }]
+            }]
+        });
+        store
+            .put(
+                b"k8s/v1/endpoints/wh-ns/wh-svc".to_vec(),
+                serde_json::to_vec(&synth_ep).unwrap(),
+            )
+            .unwrap();
+        let synth_resolved = resolve_webhook_target(&cc, Some(&store)).unwrap();
+        assert!(synth_resolved.is_https);
+        assert_eq!(synth_resolved.connect_addr, "127.0.0.1:8443");
+        assert_eq!(synth_resolved.sni_name, "wh-svc.wh-ns.svc");
+        assert_eq!(synth_resolved.host_header, "wh-svc.wh-ns.svc:443");
 
         // With ready Endpoints, resolves to Pod IP + targetPort 8443.
         let ep = json!({

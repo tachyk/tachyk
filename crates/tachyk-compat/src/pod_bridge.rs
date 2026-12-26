@@ -1911,6 +1911,13 @@ pub(crate) fn spawn_native_pod_status_projector(
                         && let Some(k8s_pod) = project_native_pod_status_to_k8s(&store, &pod)
                     {
                         let ts = now_rfc3339();
+                        crate::networking::on_pod_changed(
+                            &store,
+                            &endpoint_registry,
+                            &pod.namespace,
+                            &k8s_pod,
+                            &ts,
+                        );
                         crate::controllers::reconcile_on_pod_event(
                             &store,
                             &endpoint_registry,
@@ -1934,6 +1941,13 @@ pub(crate) fn spawn_native_pod_status_projector(
                         && let Some(k8s_pod) = project_native_pod_status_to_k8s(&store, &pod)
                     {
                         let ts = now_rfc3339();
+                        crate::networking::on_pod_changed(
+                            &store,
+                            &endpoint_registry,
+                            &pod.namespace,
+                            &k8s_pod,
+                            &ts,
+                        );
                         crate::controllers::reconcile_on_pod_event(
                             &store,
                             &endpoint_registry,
