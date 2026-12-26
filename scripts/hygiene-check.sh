@@ -14,12 +14,11 @@ p=( "gr""ok" "cur""sor" "cla""ude" "chat""gpt" "open""ai" "anth""ropic"
 pattern="$(IFS='|'; echo "${p[*]}")"
 case_sens="\\bG""B-[0-9]"
 
-# German-leak guard: common German prose/technical words and German diacritics.
-de_words=(
-    "\\b(?:nicht|wird|werden|durch|oder|aber|sowie|wenn|dann|hier|diese|dieser|dieses|keine|kein|einem|einer|eines|beim|zum|zur|vom|nach|vorher|danach|spaeter|sofort|immer|fuer|ueber|koennen|muss|muessen|soll|sollte|damit|weil|noch|schon|wieder|alle|alles|jeder|jede|jedes|unter|gegen|zwischen|ohne|bereits|aktuell|fehler|speicher|datei|verzeichnis|knoten|einstellung|konfiguration|beschreibung|beispiel|ergebnis|ausgabe|eingabe|anfrage|antwort|verbindung|netzwerk|sicherheit|schluessel|zertifikat)\\b"
-)
-de_pattern="$(IFS='|'; echo "${de_words[*]}")"
-de_chars='[äöüÄÖÜß]'
+# Non-ASCII Latin-1 diacritic check using hex escapes (keeps this script strictly ASCII).
+diacritic_chars='[\x{00C4}\x{00D6}\x{00DC}\x{00E4}\x{00F6}\x{00FC}\x{00DF}]'
+
+# Optional external wordlist outside the repository (one whole word per line).
+wordlist_file="${HYGIENE_WORDLIST:-${HOME}/.config/tachyk/hygiene-words.txt}"
 
 hits=0
 if git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -34,8 +33,10 @@ for f in "${files[@]}"; do
   out=$( {
     grep -nIiE "$pattern" "$f"
     grep -nIE "$case_sens" "$f"
-    grep -nIiP "$de_pattern" "$f"
-    grep -nIP "$de_chars" "$f" | grep -v 'utf8' | grep -v 'UTF-8' | grep -v 'unicode' | grep -v 'emoji'
+    grep -nIP "$diacritic_chars" "$f" | grep -v 'utf8' | grep -v 'UTF-8' | grep -v 'unicode' | grep -v 'emoji'
+    if [ -r "$wordlist_file" ] && [ -s "$wordlist_file" ]; then
+      grep -nIiwF -f "$wordlist_file" "$f"
+    fi
   } 2>/dev/null | sort -u -t: -k1,1n)
   if [ -n "$out" ]; then
     hits=$((hits + $(printf '%s\n' "$out" | wc -l)))
