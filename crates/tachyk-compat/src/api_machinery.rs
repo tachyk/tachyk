@@ -359,6 +359,7 @@ fn allowed_top_level_fields(kind: &str) -> &'static [&'static str] {
             "apiVersion",
             "kind",
             "metadata",
+            "spec",
             "signerName",
             "trustBundle",
         ],

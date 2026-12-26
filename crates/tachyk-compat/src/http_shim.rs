@@ -294,6 +294,7 @@ fn matches_label_selector(obj: &Value, selector: &str) -> bool {
 
 fn lookup_dotted_field<'a>(obj: &'a Value, path: &str) -> Option<std::borrow::Cow<'a, str>> {
     use std::borrow::Cow;
+    let path = path.strip_prefix('.').unwrap_or(path);
     let mut cur = obj;
     for seg in path.split('.') {
         match cur.get(seg) {
@@ -342,7 +343,11 @@ fn matches_field_selector(obj: &Value, selector: &str) -> bool {
     true
 }
 
-fn check_resource_version_conflict(existing: &Value, incoming: &Value) -> Result<(), String> {
+fn check_resource_version_conflict(
+    existing_mod_rev: u64,
+    existing: &Value,
+    incoming: &Value,
+) -> Result<(), String> {
     let incoming_rv = incoming
         .get("metadata")
         .and_then(|m| m.get("resourceVersion"))
@@ -351,14 +356,19 @@ fn check_resource_version_conflict(existing: &Value, incoming: &Value) -> Result
     if incoming_rv.is_empty() {
         return Ok(());
     }
-    let existing_rv = existing
-        .get("metadata")
-        .and_then(|m| m.get("resourceVersion"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !existing_rv.is_empty() && incoming_rv != existing_rv {
+    let existing_rv_owned = if existing_mod_rev > 0 {
+        existing_mod_rev.to_string()
+    } else {
+        existing
+            .get("metadata")
+            .and_then(|m| m.get("resourceVersion"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    if !existing_rv_owned.is_empty() && incoming_rv != existing_rv_owned {
         return Err(format!(
-            "the object has been modified; please apply your changes to the latest version and try again (supplied resourceVersion={incoming_rv}, current={existing_rv})"
+            "the object has been modified; please apply your changes to the latest version and try again (supplied resourceVersion={incoming_rv}, current={existing_rv_owned})"
         ));
     }
     Ok(())
@@ -517,6 +527,7 @@ struct BroadcastWatchEvent {
     is_delete: bool,
     frame: Arc<Bytes>,
     raw_object: Option<Bytes>,
+    prev_object: Option<Bytes>,
 }
 
 struct WatchHub {
@@ -638,9 +649,9 @@ impl WatchHub {
                                         std::borrow::Cow::Borrowed(trimmed)
                                     };
                                 let raw_obj = Bytes::copy_from_slice(&synced_bytes);
-                                let is_new = live_objects
-                                    .insert(key_str.clone(), raw_obj.clone())
-                                    .is_none();
+                                let prev_object =
+                                    live_objects.insert(key_str.clone(), raw_obj.clone());
+                                let is_new = prev_object.is_none();
                                 let event_type: &[u8] = if is_new {
                                     br#"{"type":"ADDED","object":"#
                                 } else {
@@ -657,6 +668,7 @@ impl WatchHub {
                                     is_delete: false,
                                     frame,
                                     raw_object: Some(raw_obj),
+                                    prev_object,
                                 }));
                             }
                             WatchEventKind::Delete => {
@@ -664,8 +676,8 @@ impl WatchHub {
                                 let Some((meta, ns, name)) = parse_storage_key(&key_str, &crds) else {
                                     continue;
                                 };
-                                let del_obj = if let Some(prev) = prev_raw
-                                    && let Ok(mut parsed) = serde_json::from_slice::<Value>(&prev)
+                                let del_obj = if let Some(ref prev) = prev_raw
+                                    && let Ok(mut parsed) = serde_json::from_slice::<Value>(prev)
                                 {
                                     set_resource_version(&mut parsed, ev.revision);
                                     parsed
@@ -703,6 +715,7 @@ impl WatchHub {
                                     is_delete: true,
                                     frame,
                                     raw_object: Some(raw_del),
+                                    prev_object: prev_raw,
                                 }));
                             }
                         }
@@ -2413,7 +2426,9 @@ async fn dispatch_request(
                     };
                     let mut obj: Value =
                         serde_json::from_slice(&existing.value).unwrap_or_else(|_| json!({}));
-                    if let Err(msg) = check_resource_version_conflict(&obj, &incoming) {
+                    if let Err(msg) =
+                        check_resource_version_conflict(existing.mod_revision, &obj, &incoming)
+                    {
                         let err = k8s_status_error(409, "Conflict", &msg);
                         return json_value_response(
                             StatusCode::CONFLICT,
@@ -2679,7 +2694,9 @@ async fn dispatch_request(
                 };
                 let mut obj: Value =
                     serde_json::from_slice(&existing.value).unwrap_or_else(|_| json!({}));
-                if let Err(msg) = check_resource_version_conflict(&obj, &incoming) {
+                if let Err(msg) =
+                    check_resource_version_conflict(existing.mod_revision, &obj, &incoming)
+                {
                     let err = k8s_status_error(409, "Conflict", &msg);
                     return json_value_response(StatusCode::CONFLICT, &err, version, keep_alive);
                 }
@@ -3486,7 +3503,9 @@ async fn dispatch_request(
             };
             let old_obj = serde_json::from_slice::<Value>(&existing_entry.value).ok();
             if let Some(ref old) = old_obj {
-                if let Err(msg) = check_resource_version_conflict(old, &obj) {
+                if let Err(msg) =
+                    check_resource_version_conflict(existing_entry.mod_revision, old, &obj)
+                {
                     let err = k8s_status_error(409, "Conflict", &msg);
                     return json_value_response(StatusCode::CONFLICT, &err, version, keep_alive);
                 }
@@ -4529,11 +4548,23 @@ fn start_watch_stream(
                         }
                     }
                 }
+                let mut seen_hist_keys: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 for ev in hist_events {
                     if ev.revision <= last_sent_rev {
                         continue;
                     }
                     if has_filters {
+                        if seen_hist_keys.insert(ev.key.clone())
+                            && !matched_keys.contains(&ev.key)
+                            && let Some(ref prev) = ev.prev_object
+                            && let Ok(prev_obj) = serde_json::from_slice::<Value>(prev)
+                            && (selector.is_empty() || matches_label_selector(&prev_obj, &selector))
+                            && (field_selector.is_empty()
+                                || matches_field_selector(&prev_obj, &field_selector))
+                        {
+                            matched_keys.insert(ev.key.clone());
+                        }
                         let now_matches =
                             watch_event_matches_filters(&ev, &selector, &field_selector);
                         if ev.is_delete {
