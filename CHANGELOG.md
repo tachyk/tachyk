@@ -25,6 +25,9 @@ All notable changes are documented here. Format follows
 - Live container startup, liveness, and readiness probe execution (HTTP, HTTPS with TLS skip-verify and `aws-lc-rs` provider initialization, TCP, and OCI `exec`), `postStart`/`preStop` lifecycle hooks, `dnsConfig` `/etc/resolv.conf` mounting, and OCI container status tracking for `pods/exec` and named-port resource `/proxy` in `tachyk-agent` and `tachyk-compat`.
 - Security and conformance hardening across admission and workload controllers: `AdmissionReview` `kind`/`subResource`/`userInfo` population, CEL `matchConditions` compilation/evaluation, cross-node webhook backend resolution via Pod `status.hostIP`, Job `podFailurePolicy` / `backoffLimitPerIndex` / `failedIndexes`, PDB `disruptedPods`, `Orphan` ownerReference handling, `EndpointSlice` `managed-by` labels, Pod sysctl / `PodInitializing` / spec-only `generation` semantics, and non-negative POSIX WebSocket `exec` exit codes.
 
+### Changed
+- CI skips `cargo fmt`, `cargo clippy`, and `cargo test` in the `check` job for pull requests that only change Markdown files or files under `docs/`. CodeQL does not run on those pull requests either; pushes to `main` and the weekly scan are unchanged.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
