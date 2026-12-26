@@ -3433,12 +3433,9 @@ mod tests {
         write_bytes_field(&mut bin_sec_raw, 1, &pb_object_meta("bin-sec", "default"));
         write_bytes_field(&mut bin_sec_raw, 2, &bkv);
         write_bytes_field(&mut bin_sec_raw, 3, b"Opaque");
-        let bin_sec_val = decode_k8s_protobuf(
-            &wrap_unknown("v1", "Secret", &bin_sec_raw),
-            "v1",
-            "Secret",
-        )
-        .unwrap();
+        let bin_sec_val =
+            decode_k8s_protobuf(&wrap_unknown("v1", "Secret", &bin_sec_raw), "v1", "Secret")
+                .unwrap();
         assert_eq!(
             bin_sec_val["data"]["data-binary-1"],
             BASE64_STD.encode([0x00u8, 0x01, 0xff, 0xfe])

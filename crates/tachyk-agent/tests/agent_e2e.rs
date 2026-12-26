@@ -611,7 +611,11 @@ async fn deleting_running_pod_stops_containers_and_cleans_artifacts() {
         phase: PodPhase::Scheduled,
         node_name: Some("node-cleanup".to_string()),
         runtime_spec: PodRuntimeSpec {
-            command: vec!["/bin/sh".to_string(), "-c".to_string(), "sleep 30".to_string()],
+            command: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "sleep 30".to_string(),
+            ],
             env,
             restart_policy: RestartPolicy::Never,
             ..PodRuntimeSpec::default()

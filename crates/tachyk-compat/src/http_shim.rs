@@ -3320,14 +3320,8 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
                 }
             };
-            let selector = query
-                .get("labelSelector")
-                .map(String::as_str)
-                .unwrap_or("");
-            let field_selector = query
-                .get("fieldSelector")
-                .map(String::as_str)
-                .unwrap_or("");
+            let selector = query.get("labelSelector").map(String::as_str).unwrap_or("");
+            let field_selector = query.get("fieldSelector").map(String::as_str).unwrap_or("");
             let prefix = storage_prefix(&route.group, route.plural, route.namespace);
             let entries = store.list_prefix(prefix.as_bytes());
             let ts = rfc3339_now();
@@ -3433,7 +3427,15 @@ async fn dispatch_request(
                 if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
                     state.crds.remove_by_crd_name(&obj_name);
                 }
-                sync_after_delete(&state, &route.group, route.plural, obj_ns, &obj_name, &obj, &ts);
+                sync_after_delete(
+                    &state,
+                    &route.group,
+                    route.plural,
+                    obj_ns,
+                    &obj_name,
+                    &obj,
+                    &ts,
+                );
                 if policy != PropagationPolicy::Orphan
                     && let Some(uid) = deleted_uid
                 {
@@ -6944,7 +6946,10 @@ mod tests {
         assert_eq!(st2, 201, "generateName create 2 failed: {resp2}");
         let obj2: Value = serde_json::from_str(&resp2).unwrap();
         let name2 = obj2["metadata"]["name"].as_str().unwrap();
-        assert_ne!(name1, name2, "consecutive generateName creates must produce unique names");
+        assert_ne!(
+            name1, name2,
+            "consecutive generateName creates must produce unique names"
+        );
 
         // 2. DeleteCollection with labelSelector=suite=mapb-e2e deletes only matching binding.
         let (st_del, resp_del) = http_req(
@@ -6976,7 +6981,13 @@ mod tests {
                 "data": { "k": "v" }
             })
             .to_string();
-            let (st, b) = http_req(addr, "POST", "/api/v1/namespaces/default/configmaps", Some(&cm)).await;
+            let (st, b) = http_req(
+                addr,
+                "POST",
+                "/api/v1/namespaces/default/configmaps",
+                Some(&cm),
+            )
+            .await;
             assert_eq!(st, 201, "cm create failed: {b}");
         }
         let (st_cm_del, cm_del_body) = http_req(
@@ -6986,13 +6997,28 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(st_cm_del, 200, "namespaced DeleteCollection failed: {cm_del_body}");
+        assert_eq!(
+            st_cm_del, 200,
+            "namespaced DeleteCollection failed: {cm_del_body}"
+        );
         let cm_list: Value = serde_json::from_str(&cm_del_body).unwrap();
         assert_eq!(cm_list["items"].as_array().unwrap().len(), 1);
         assert_eq!(cm_list["items"][0]["metadata"]["name"], "cm-del-1");
-        let (st_cm_gone, _) = http_req(addr, "GET", "/api/v1/namespaces/default/configmaps/cm-del-1", None).await;
+        let (st_cm_gone, _) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/configmaps/cm-del-1",
+            None,
+        )
+        .await;
         assert_eq!(st_cm_gone, 404);
-        let (st_cm_keep, _) = http_req(addr, "GET", "/api/v1/namespaces/default/configmaps/cm-keep-1", None).await;
+        let (st_cm_keep, _) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/configmaps/cm-keep-1",
+            None,
+        )
+        .await;
         assert_eq!(st_cm_keep, 200);
 
         let _ = tx.send(());

@@ -2182,7 +2182,15 @@ mod tests {
             }
         });
 
-        project_k8s_pod_to_native(&store, &signer, 6443, "default", "bin-env-pod", &mut pod, "node-1");
+        project_k8s_pod_to_native(
+            &store,
+            &signer,
+            6443,
+            "default",
+            "bin-env-pod",
+            &mut pod,
+            "node-1",
+        );
         assert_ne!(
             pod.pointer("/status/phase").and_then(Value::as_str),
             Some("Failed"),

@@ -573,8 +573,7 @@ mod tests {
             }),
         }];
 
-        let resolved =
-            resolve_container_env(&env_from, &env_vars, &ctx, None, &lookup).unwrap();
+        let resolved = resolve_container_env(&env_from, &env_vars, &ctx, None, &lookup).unwrap();
         let expected = String::from_utf8_lossy(&binary).into_owned();
         assert_eq!(resolved["BIN_ENV"], expected);
         assert_eq!(resolved["FROM_data-binary-1"], expected);
