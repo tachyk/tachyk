@@ -161,6 +161,31 @@ impl ServiceNetworkAllocator {
         }
     }
 
+    /// Ensures Service network fields are allocated on update/patch, including transitions from
+    /// `type: ExternalName` to `ClusterIP`, `NodePort`, or `LoadBalancer`.
+    pub(crate) fn allocate_for_service_update(&self, old_svc_type: Option<&str>, obj: &mut Value) {
+        let new_svc_type = obj
+            .get("spec")
+            .and_then(|s| s.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("ClusterIP");
+        if old_svc_type == Some("ExternalName")
+            && matches!(new_svc_type, "ClusterIP" | "NodePort" | "LoadBalancer")
+            && let Some(spec_map) = obj.get_mut("spec").and_then(Value::as_object_mut)
+        {
+            let cur_cip = spec_map
+                .get("clusterIP")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if cur_cip.is_empty() || cur_cip.eq_ignore_ascii_case("None") {
+                spec_map.remove("clusterIP");
+                spec_map.remove("clusterIPs");
+            }
+        }
+        self.allocate_for_service(obj);
+    }
+
     fn alloc_ip(&self) -> Option<Ipv4Addr> {
         let mut st = self.state.lock();
         let max_hosts = self.host_mask.saturating_sub(1).max(1);
@@ -694,5 +719,43 @@ mod tests {
         alloc.allocate_for_service(&mut np);
         assert_eq!(np["spec"]["clusterIP"], "10.96.0.2");
         assert_eq!(np["spec"]["ports"][0]["nodePort"], 30000);
+    }
+    #[test]
+    fn service_external_name_to_cluster_ip_allocates_cluster_ip_and_cluster_ips() {
+        let alloc = ServiceNetworkAllocator::new("10.96.0.0/24");
+
+        // Initial ExternalName service gets no ClusterIP.
+        let mut svc = json!({
+            "metadata": { "name": "ext-svc", "namespace": "default" },
+            "spec": {
+                "type": "ExternalName",
+                "externalName": "example.com"
+            }
+        });
+        alloc.allocate_for_service(&mut svc);
+        assert!(svc["spec"].get("clusterIP").is_none());
+
+        // Transition ExternalName -> ClusterIP with empty clusterIP.
+        svc["spec"]["type"] = json!("ClusterIP");
+        svc["spec"]["ports"] = json!([{ "port": 80 }]);
+        alloc.allocate_for_service_update(Some("ExternalName"), &mut svc);
+        let cip1 = svc["spec"]["clusterIP"].as_str().unwrap().to_string();
+        assert_eq!(cip1, "10.96.0.1");
+        assert_eq!(svc["spec"]["clusterIPs"], json!(["10.96.0.1"]));
+
+        // Transition ExternalName -> NodePort with clusterIP: "None" also allocates a valid ClusterIP + nodePort.
+        let mut svc2 = json!({
+            "metadata": { "name": "ext-svc-2", "namespace": "default" },
+            "spec": {
+                "type": "NodePort",
+                "clusterIP": "None",
+                "ports": [{ "port": 8080 }]
+            }
+        });
+        alloc.allocate_for_service_update(Some("ExternalName"), &mut svc2);
+        assert_eq!(svc2["spec"]["clusterIP"], "10.96.0.2");
+        assert_eq!(svc2["spec"]["clusterIPs"], json!(["10.96.0.2"]));
+        let np = svc2["spec"]["ports"][0]["nodePort"].as_u64().unwrap();
+        assert!((NODE_PORT_MIN as u64..=NODE_PORT_MAX as u64).contains(&np));
     }
 }
