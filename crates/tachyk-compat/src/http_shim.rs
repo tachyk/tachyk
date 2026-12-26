@@ -2674,16 +2674,6 @@ async fn dispatch_request(
                 let err = k8s_status_error(400, "BadRequest", &msg);
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
             }
-            let name = obj
-                .get("metadata")
-                .and_then(|m| m.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if name.is_empty() {
-                let err = k8s_status_error(400, "BadRequest", "metadata.name is required");
-                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
-            }
             let ns = if meta.namespaced {
                 if let Some(url_ns) = route.namespace
                     && let Some(body_ns) = obj
@@ -2706,6 +2696,35 @@ async fn dispatch_request(
             } else {
                 None
             };
+            let mut name = obj
+                .get("metadata")
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() {
+                let gen_prefix = obj
+                    .get("metadata")
+                    .and_then(|m| m.get("generateName"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if gen_prefix.is_empty() {
+                    let err = k8s_status_error(400, "BadRequest", "metadata.name is required");
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+                for _ in 0..16 {
+                    let candidate = generate_k8s_name(&gen_prefix);
+                    let candidate_key = storage_key(&route.group, route.plural, ns, &candidate);
+                    if store.get(candidate_key.as_bytes()).is_none() {
+                        name = candidate;
+                        break;
+                    }
+                }
+                if name.is_empty() {
+                    name = generate_k8s_name(&gen_prefix);
+                }
+            }
             let key = storage_key(&route.group, route.plural, ns, &name);
             if store.get(key.as_bytes()).is_some() {
                 let err = k8s_status_error(
@@ -3286,6 +3305,158 @@ async fn dispatch_request(
             });
             json_value_response(StatusCode::OK, &status, version, keep_alive)
         }
+        ("DELETE", None) => {
+            let dry_run = match parse_dry_run(&query) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let err = k8s_status_error(400, "BadRequest", &msg);
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            };
+            let policy = match PropagationPolicy::parse(&query, &body_bytes) {
+                Ok(p) => p,
+                Err(msg) => {
+                    let err = k8s_status_error(400, "BadRequest", &msg);
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            };
+            let selector = query
+                .get("labelSelector")
+                .map(String::as_str)
+                .unwrap_or("");
+            let field_selector = query
+                .get("fieldSelector")
+                .map(String::as_str)
+                .unwrap_or("");
+            let prefix = storage_prefix(&route.group, route.plural, route.namespace);
+            let entries = store.list_prefix(prefix.as_bytes());
+            let ts = rfc3339_now();
+            let mut deleted_items: Vec<Value> = Vec::new();
+
+            for entry in entries {
+                let raw = trim_ascii_bytes(&entry.value);
+                let Ok(mut obj) = serde_json::from_slice::<Value>(raw) else {
+                    continue;
+                };
+                if !obj.is_object() {
+                    continue;
+                }
+                if (!selector.is_empty() && !matches_label_selector(&obj, selector))
+                    || (!field_selector.is_empty() && !matches_field_selector(&obj, field_selector))
+                {
+                    continue;
+                }
+                let obj_name = obj
+                    .get("metadata")
+                    .and_then(|m| m.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if obj_name.is_empty() {
+                    continue;
+                }
+                if route.group == "v1"
+                    && route.plural == "namespaces"
+                    && is_protected_namespace(&obj_name)
+                {
+                    continue;
+                }
+                let obj_ns_owned = if meta.namespaced {
+                    obj.get("metadata")
+                        .and_then(|m| m.get("namespace"))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .or_else(|| route.namespace.map(ToString::to_string))
+                } else {
+                    None
+                };
+                let obj_ns = obj_ns_owned.as_deref();
+
+                if dry_run {
+                    if has_finalizers(&obj) {
+                        set_deletion_timestamp(&mut obj, &ts);
+                    }
+                    deleted_items.push(obj);
+                    continue;
+                }
+
+                if route.group == "v1" && route.plural == "namespaces" {
+                    set_deletion_timestamp(&mut obj, &ts);
+                    set_namespace_phase(&mut obj, "Terminating");
+                    let remaining = purge_namespace_resources(
+                        store,
+                        &state.crds,
+                        &state.admission,
+                        &obj_name,
+                        &ts,
+                    );
+                    if has_finalizers(&obj) || remaining > 0 {
+                        let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+                        if let Ok(rec) = store.put(entry.key.clone(), encoded) {
+                            set_resource_version(&mut obj, rec.revision);
+                        }
+                    } else {
+                        let _ = store.delete(&entry.key);
+                    }
+                    deleted_items.push(obj);
+                    continue;
+                }
+
+                if policy == PropagationPolicy::Foreground
+                    && let Some(uid) = extract_uid(&obj)
+                {
+                    let has_remaining_deps =
+                        cascade_delete_dependents(store, &state.crds, &state.admission, &uid, &ts);
+                    if has_remaining_deps {
+                        add_finalizer(&mut obj, FOREGROUND_DELETION_FINALIZER);
+                    }
+                }
+
+                if has_finalizers(&obj) {
+                    set_deletion_timestamp(&mut obj, &ts);
+                    let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+                    if let Ok(rec) = store.put(entry.key.clone(), encoded) {
+                        set_resource_version(&mut obj, rec.revision);
+                    }
+                    deleted_items.push(obj);
+                    continue;
+                }
+
+                let owner_uids = extract_owner_uids(&obj);
+                let deleted_uid = extract_uid(&obj);
+                let _ = store.delete(&entry.key);
+                if route.group == ADMISSION_GROUP_VERSION
+                    || route.group == ADMISSION_BETA_GROUP_VERSION
+                {
+                    state.admission.remove_by_name(route.plural, &obj_name);
+                }
+                if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
+                    state.crds.remove_by_crd_name(&obj_name);
+                }
+                sync_after_delete(&state, &route.group, route.plural, obj_ns, &obj_name, &obj, &ts);
+                if policy != PropagationPolicy::Orphan
+                    && let Some(uid) = deleted_uid
+                {
+                    cascade_delete_dependents(store, &state.crds, &state.admission, &uid, &ts);
+                }
+                if let Some(ns_name) = obj_ns {
+                    try_finalize_terminating_namespace(store, ns_name);
+                }
+                try_finalize_foreground_owners(store, &state.crds, &state.admission, &owner_uids);
+                deleted_items.push(obj);
+            }
+
+            let rev = store.status().revision;
+            let list_resp = json!({
+                "apiVersion": meta.api_version,
+                "kind": meta.list_kind,
+                "metadata": {
+                    "resourceVersion": rev.to_string(),
+                },
+                "items": deleted_items,
+            });
+            json_value_response(StatusCode::OK, &list_resp, version, keep_alive)
+        }
         _ => {
             let err = k8s_status_error(405, "MethodNotAllowed", "method not allowed");
             json_value_response(StatusCode::METHOD_NOT_ALLOWED, &err, version, keep_alive)
@@ -3756,6 +3927,28 @@ fn start_watch_stream(
         version,
         false,
     )
+}
+
+fn generate_k8s_name(prefix: &str) -> String {
+    const ALPHABET: &[u8] = b"bcdfghjklmnpqrstvwxz2456789";
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut suffix = String::with_capacity(5);
+    for _ in 0..5 {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let idx = (z as usize) % ALPHABET.len();
+        suffix.push(ALPHABET[idx] as char);
+    }
+    format!("{prefix}{suffix}")
 }
 
 fn enrich_object(obj: &mut Value, meta: &ResourceMeta, ns: Option<&str>, name: &str, rev: u64) {
@@ -6694,6 +6887,113 @@ mod tests {
         )
         .await;
         assert_eq!(st_dp, 200);
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn k8s_http_shim_generate_name_and_delete_collection_with_label_selector() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let mapb_url = "/apis/admissionregistration.k8s.io/v1/mutatingadmissionpolicybindings";
+
+        // 1. Create two MutatingAdmissionPolicyBindings using metadata.generateName only.
+        let body_match = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "MutatingAdmissionPolicyBinding",
+            "metadata": {
+                "generateName": "e2e-example-mapb-",
+                "labels": { "suite": "mapb-e2e" }
+            },
+            "spec": { "policyName": "pol-a" }
+        })
+        .to_string();
+        let (st1, resp1) = http_req(addr, "POST", mapb_url, Some(&body_match)).await;
+        assert_eq!(st1, 201, "generateName create 1 failed: {resp1}");
+        let obj1: Value = serde_json::from_str(&resp1).unwrap();
+        let name1 = obj1["metadata"]["name"].as_str().unwrap();
+        assert!(
+            name1.starts_with("e2e-example-mapb-") && name1.len() == "e2e-example-mapb-".len() + 5,
+            "unexpected generated name1: {name1}"
+        );
+        assert_eq!(obj1["metadata"]["generateName"], "e2e-example-mapb-");
+
+        let body_keep = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "MutatingAdmissionPolicyBinding",
+            "metadata": {
+                "generateName": "e2e-example-mapb-",
+                "labels": { "suite": "keep-me" }
+            },
+            "spec": { "policyName": "pol-b" }
+        })
+        .to_string();
+        let (st2, resp2) = http_req(addr, "POST", mapb_url, Some(&body_keep)).await;
+        assert_eq!(st2, 201, "generateName create 2 failed: {resp2}");
+        let obj2: Value = serde_json::from_str(&resp2).unwrap();
+        let name2 = obj2["metadata"]["name"].as_str().unwrap();
+        assert_ne!(name1, name2, "consecutive generateName creates must produce unique names");
+
+        // 2. DeleteCollection with labelSelector=suite=mapb-e2e deletes only matching binding.
+        let (st_del, resp_del) = http_req(
+            addr,
+            "DELETE",
+            "/apis/admissionregistration.k8s.io/v1/mutatingadmissionpolicybindings?labelSelector=suite%3Dmapb-e2e",
+            None,
+        )
+        .await;
+        assert_eq!(st_del, 200, "DeleteCollection failed: {resp_del}");
+        let del_list: Value = serde_json::from_str(&resp_del).unwrap();
+        assert_eq!(del_list["kind"], "MutatingAdmissionPolicyBindingList");
+        let deleted_items = del_list["items"].as_array().unwrap();
+        assert_eq!(deleted_items.len(), 1);
+        assert_eq!(deleted_items[0]["metadata"]["name"], name1);
+
+        // 3. Verify deleted binding is 404 and non-matching binding survived.
+        let (st_gone, _) = http_req(addr, "GET", &format!("{mapb_url}/{name1}"), None).await;
+        assert_eq!(st_gone, 404);
+        let (st_keep, _) = http_req(addr, "GET", &format!("{mapb_url}/{name2}"), None).await;
+        assert_eq!(st_keep, 200);
+
+        // 4. Namespaced DeleteCollection on ConfigMaps with labelSelector.
+        for (cm_name, tier) in [("cm-del-1", "ephemeral"), ("cm-keep-1", "durable")] {
+            let cm = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": { "name": cm_name, "labels": { "tier": tier } },
+                "data": { "k": "v" }
+            })
+            .to_string();
+            let (st, b) = http_req(addr, "POST", "/api/v1/namespaces/default/configmaps", Some(&cm)).await;
+            assert_eq!(st, 201, "cm create failed: {b}");
+        }
+        let (st_cm_del, cm_del_body) = http_req(
+            addr,
+            "DELETE",
+            "/api/v1/namespaces/default/configmaps?labelSelector=tier%3Dephemeral",
+            None,
+        )
+        .await;
+        assert_eq!(st_cm_del, 200, "namespaced DeleteCollection failed: {cm_del_body}");
+        let cm_list: Value = serde_json::from_str(&cm_del_body).unwrap();
+        assert_eq!(cm_list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(cm_list["items"][0]["metadata"]["name"], "cm-del-1");
+        let (st_cm_gone, _) = http_req(addr, "GET", "/api/v1/namespaces/default/configmaps/cm-del-1", None).await;
+        assert_eq!(st_cm_gone, 404);
+        let (st_cm_keep, _) = http_req(addr, "GET", "/api/v1/namespaces/default/configmaps/cm-keep-1", None).await;
+        assert_eq!(st_cm_keep, 200);
 
         let _ = tx.send(());
         let _ = srv.await;

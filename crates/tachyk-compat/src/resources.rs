@@ -711,7 +711,7 @@ pub(crate) fn api_resource_entries(meta: &ResourceMeta) -> Vec<Value> {
         "singularName": meta.singular,
         "namespaced": meta.namespaced,
         "kind": meta.kind,
-        "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]
+        "verbs": ["get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"]
     });
     if !meta.short_names.is_empty()
         && let Some(obj) = main.as_object_mut()
