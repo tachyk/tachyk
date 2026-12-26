@@ -724,7 +724,17 @@ fn build_initial_events_end_bookmark_frame(meta: &ResourceMeta, rev: u64) -> Byt
     Bytes::from(buf)
 }
 
-fn build_added_frame(raw_obj: &[u8]) -> Bytes {
+fn build_added_frame(raw_obj: &[u8], rev: u64) -> Bytes {
+    if let Ok(mut obj) = serde_json::from_slice::<Value>(raw_obj) {
+        set_resource_version(&mut obj, rev);
+        let ev = json!({
+            "type": "ADDED",
+            "object": obj,
+        });
+        let mut buf = serde_json::to_vec(&ev).unwrap_or_default();
+        buf.push(b'\n');
+        return Bytes::from(buf);
+    }
     let mut buf = Vec::with_capacity(raw_obj.len() + 30);
     buf.extend_from_slice(br#"{"type":"ADDED","object":"#);
     buf.extend_from_slice(raw_obj);
@@ -3731,8 +3741,10 @@ fn start_watch_stream(
         };
         let has_filters = !selector.is_empty() || !field_selector.is_empty();
 
-        // 1. K8s 1.38 WatchListClient (sendInitialEvents=true) or resourceVersion resume replay.
+        // 1. K8s 1.38 WatchListClient (sendInitialEvents=true), initial ADDED snapshot
+        // (no resourceVersion or resourceVersion=0), or resourceVersion=N resume replay.
         if send_initial_events {
+            let snapshot_rev = state.store.current_revision();
             let mut initial_items: Vec<(u64, Bytes)> = Vec::new();
             let entries = state.store.list_prefix(prefix.as_bytes());
             for entry in entries {
@@ -3751,7 +3763,7 @@ fn start_watch_stream(
                         continue;
                     }
                 }
-                initial_items.push((entry.mod_revision, build_added_frame(raw)));
+                initial_items.push((entry.mod_revision, build_added_frame(raw, entry.mod_revision)));
             }
             initial_items.sort_by_key(|(rev, _)| *rev);
             for (rev, frame) in initial_items {
@@ -3762,7 +3774,7 @@ fn start_watch_stream(
                     last_sent_rev = rev;
                 }
             }
-            let current_rev = state.store.current_revision();
+            let current_rev = state.store.current_revision().max(snapshot_rev);
             if current_rev > last_sent_rev {
                 last_sent_rev = current_rev;
             }
@@ -3770,9 +3782,11 @@ fn start_watch_stream(
             if tx.send(bm).await.is_err() {
                 return;
             }
-        } else if let Some(min_rev) = requested_rv {
+        } else {
+            let min_rev = requested_rv.unwrap_or(0);
             if min_rev == 0 {
-                // resourceVersion=0: emit current matching objects as ADDED frames.
+                // No resourceVersion or resourceVersion=0: emit current matching objects as ADDED frames.
+                let snapshot_rev = state.store.current_revision();
                 let mut replay_items: Vec<(u64, Bytes)> = Vec::new();
                 for entry in state.store.list_prefix(prefix.as_bytes()) {
                     let raw = trim_ascii_bytes(&entry.value);
@@ -3790,7 +3804,7 @@ fn start_watch_stream(
                             continue;
                         }
                     }
-                    replay_items.push((entry.mod_revision, build_added_frame(raw)));
+                    replay_items.push((entry.mod_revision, build_added_frame(raw, entry.mod_revision)));
                 }
                 replay_items.sort_by_key(|(rev, _)| *rev);
                 for (rev, frame) in replay_items {
@@ -3800,6 +3814,9 @@ fn start_watch_stream(
                     if rev > last_sent_rev {
                         last_sent_rev = rev;
                     }
+                }
+                if snapshot_rev > last_sent_rev {
+                    last_sent_rev = snapshot_rev;
                 }
             } else {
                 // resourceVersion=N (N > 0): replay exact ADDED/MODIFIED/DELETED history from WatchHub.
@@ -3847,7 +3864,7 @@ fn start_watch_stream(
                             continue;
                         }
                     }
-                    unpumped.push((entry.mod_revision, build_added_frame(raw)));
+                    unpumped.push((entry.mod_revision, build_added_frame(raw, entry.mod_revision)));
                 }
                 unpumped.sort_by_key(|(rev, _)| *rev);
                 for (rev, frame) in unpumped {
@@ -3894,9 +3911,7 @@ fn start_watch_stream(
                             if !ev.key.starts_with(&prefix) {
                                 continue;
                             }
-                            if (send_initial_events || requested_rv.is_some())
-                                && ev.revision <= last_sent_rev
-                            {
+                            if ev.revision <= last_sent_rev {
                                 continue;
                             }
                             if has_filters
@@ -7026,6 +7041,126 @@ mod tests {
         )
         .await;
         assert_eq!(st_cm_keep, 200);
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+    #[tokio::test]
+    async fn watch_without_resource_version_emits_initial_added_snapshot_with_field_selector() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // Create two pods before opening the watch: one target pod with Running phase and a
+        // terminated container (matching hydrophone FetchExitCode), plus a distractor pod.
+        let target_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "e2e-conformance-pod",
+                "namespace": "default",
+                "labels": { "app": "hydrophone" }
+            },
+            "spec": {
+                "containers": [{ "name": "conformance-container", "image": "registry.k8s.io/conformance:v1.38.0" }]
+            }
+        });
+        let (st1, b1) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(&target_pod.to_string()),
+        )
+        .await;
+        assert_eq!(st1, 201, "create target pod failed: {b1}");
+
+        // Update target pod status to Running with a terminated container.
+        let pod_status = json!({
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{
+                    "name": "conformance-container",
+                    "ready": false,
+                    "state": {
+                        "terminated": {
+                            "exitCode": 0,
+                            "reason": "Completed"
+                        }
+                    }
+                }]
+            }
+        });
+        let (st_sub, b_sub) = http_req(
+            addr,
+            "PATCH",
+            "/api/v1/namespaces/default/pods/e2e-conformance-pod/status",
+            Some(&pod_status.to_string()),
+        )
+        .await;
+        assert_eq!(st_sub, 200, "patch pod status failed: {b_sub}");
+
+        let other_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "other-pod", "namespace": "default" },
+            "spec": { "containers": [{ "name": "c", "image": "busybox" }] }
+        });
+        let (st2, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(&other_pod.to_string()),
+        )
+        .await;
+        assert_eq!(st2, 201);
+
+        // Open a watch WITHOUT resourceVersion and with fieldSelector=metadata.name=e2e-conformance-pod.
+        let mut ws = TcpStream::connect(addr).await.unwrap();
+        ws.write_all(
+            b"GET /api/v1/namespaces/default/pods?watch=1&fieldSelector=metadata.name%3De2e-conformance-pod&timeoutSeconds=1 HTTP/1.1\r\nHost: localhost\r\nAccept: application/vnd.kubernetes.protobuf,application/json\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+        let mut raw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), ws.read_to_end(&mut raw))
+            .await
+            .expect("watch timed out")
+            .unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        let events: Vec<Value> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+            .filter(|v| v.get("type").is_some())
+            .collect();
+
+        assert_eq!(
+            events.len(),
+            1,
+            "expected exactly 1 initial ADDED event for matching pod, got: {events:?}"
+        );
+        assert_eq!(events[0]["type"], "ADDED");
+        assert_eq!(events[0]["object"]["metadata"]["name"], "e2e-conformance-pod");
+        assert_eq!(events[0]["object"]["status"]["phase"], "Running");
+        assert_eq!(
+            events[0]["object"]["status"]["containerStatuses"][0]["state"]["terminated"]["exitCode"],
+            0
+        );
+        assert!(
+            events[0]["object"]["metadata"]["resourceVersion"]
+                .as_str()
+                .is_some_and(|rv| !rv.is_empty()),
+            "initial ADDED event must carry non-empty resourceVersion"
+        );
 
         let _ = tx.send(());
         let _ = srv.await;
