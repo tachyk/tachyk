@@ -2403,16 +2403,68 @@ fn decode_pod(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
             (3, 2) => {
                 let mut sr = PbReader::new(r.read_bytes()?);
                 let mut status = Map::new();
+                let mut conditions = Vec::new();
                 while !sr.is_eof() {
                     let (sf, swt) = sr.read_tag()?;
                     match (sf, swt) {
                         (1, 2) => insert_non_empty(&mut status, "phase", sr.read_string()?),
-                        (4, 2) => insert_non_empty(&mut status, "message", sr.read_string()?),
-                        (5, 2) => insert_non_empty(&mut status, "reason", sr.read_string()?),
-                        (6, 2) => insert_non_empty(&mut status, "hostIP", sr.read_string()?),
-                        (7, 2) => insert_non_empty(&mut status, "podIP", sr.read_string()?),
+                        (2, 2) => {
+                            let mut cr = PbReader::new(sr.read_bytes()?);
+                            let mut cm = Map::new();
+                            while !cr.is_eof() {
+                                let (cf, cwt) = cr.read_tag()?;
+                                match (cf, cwt) {
+                                    (1, 2) => insert_non_empty(&mut cm, "type", cr.read_string()?),
+                                    (2, 2) => {
+                                        insert_non_empty(&mut cm, "status", cr.read_string()?)
+                                    }
+                                    (3, 2) => {
+                                        if let Some(ts) = decode_time_rfc3339(cr.read_bytes()?)? {
+                                            cm.insert(
+                                                "lastProbeTime".to_string(),
+                                                Value::String(ts),
+                                            );
+                                        }
+                                    }
+                                    (4, 2) => {
+                                        if let Some(ts) = decode_time_rfc3339(cr.read_bytes()?)? {
+                                            cm.insert(
+                                                "lastTransitionTime".to_string(),
+                                                Value::String(ts),
+                                            );
+                                        }
+                                    }
+                                    (5, 2) => {
+                                        insert_non_empty(&mut cm, "reason", cr.read_string()?)
+                                    }
+                                    (6, 2) => {
+                                        insert_non_empty(&mut cm, "message", cr.read_string()?)
+                                    }
+                                    _ => cr.skip_field(cwt)?,
+                                }
+                            }
+                            if !cm.is_empty() {
+                                conditions.push(Value::Object(cm));
+                            }
+                        }
+                        (3, 2) => insert_non_empty(&mut status, "message", sr.read_string()?),
+                        (4, 2) => insert_non_empty(&mut status, "reason", sr.read_string()?),
+                        (5, 2) => insert_non_empty(&mut status, "hostIP", sr.read_string()?),
+                        (6, 2) => insert_non_empty(&mut status, "podIP", sr.read_string()?),
+                        (7, 2) => {
+                            if let Some(ts) = decode_time_rfc3339(sr.read_bytes()?)? {
+                                status.insert("startTime".to_string(), Value::String(ts));
+                            }
+                        }
+                        (9, 2) => insert_non_empty(&mut status, "qosClass", sr.read_string()?),
+                        (11, 2) => {
+                            insert_non_empty(&mut status, "nominatedNodeName", sr.read_string()?)
+                        }
                         _ => sr.skip_field(swt)?,
                     }
+                }
+                if !conditions.is_empty() {
+                    status.insert("conditions".to_string(), Value::Array(conditions));
                 }
                 if !status.is_empty() {
                     root.insert("status".to_string(), Value::Object(status));
@@ -3085,5 +3137,105 @@ mod tests {
             decoded["status"]["conditions"][0]["message"],
             "Set from e2e test"
         );
+    }
+
+    #[test]
+    fn decode_pod_protobuf_update_with_start_time_and_projected_downward_api() {
+        fn wf_varint(out: &mut Vec<u8>, field_num: u32, v: u64) {
+            write_varint(out, u64::from(field_num) << 3);
+            write_varint(out, v);
+        }
+        fn wrap_envelope(api_version: &str, kind: &str, raw: &[u8]) -> Vec<u8> {
+            let mut tm = Vec::new();
+            write_bytes_field(&mut tm, 1, api_version.as_bytes());
+            write_bytes_field(&mut tm, 2, kind.as_bytes());
+            let mut env = Vec::from(K8S_PROTOBUF_MAGIC);
+            write_bytes_field(&mut env, 1, &tm);
+            write_bytes_field(&mut env, 2, raw);
+            env
+        }
+
+        // ObjectMeta with updated labels.
+        let mut lbl_entry = Vec::new();
+        write_bytes_field(&mut lbl_entry, 1, b"key1");
+        write_bytes_field(&mut lbl_entry, 2, b"value1-updated");
+
+        let mut meta = Vec::new();
+        write_bytes_field(&mut meta, 1, b"labelsupdate-pod");
+        write_bytes_field(&mut meta, 3, b"default");
+        write_bytes_field(&mut meta, 5, b"uid-1234");
+        write_bytes_field(&mut meta, 6, b"42");
+        write_bytes_field(&mut meta, 11, &lbl_entry);
+
+        // Projected downwardAPI volume referencing metadata.labels.
+        let mut field_ref = Vec::new();
+        write_bytes_field(&mut field_ref, 1, b"v1");
+        write_bytes_field(&mut field_ref, 2, b"metadata.labels");
+
+        let mut dapi_file = Vec::new();
+        write_bytes_field(&mut dapi_file, 1, b"labels");
+        write_bytes_field(&mut dapi_file, 2, &field_ref);
+
+        let mut dapi_proj = Vec::new();
+        write_bytes_field(&mut dapi_proj, 1, &dapi_file);
+
+        let mut vol_proj = Vec::new();
+        write_bytes_field(&mut vol_proj, 2, &dapi_proj);
+
+        let mut proj_src = Vec::new();
+        write_bytes_field(&mut proj_src, 1, &vol_proj);
+
+        let mut vol_src = Vec::new();
+        write_bytes_field(&mut vol_src, 26, &proj_src);
+
+        let mut vol = Vec::new();
+        write_bytes_field(&mut vol, 1, b"podinfo");
+        write_bytes_field(&mut vol, 2, &vol_src);
+
+        let mut spec = Vec::new();
+        write_bytes_field(&mut spec, 1, &vol);
+
+        // PodStatus with startTime (field 7 = meta.v1.Time, non-UTF8 varint bytes at index 1).
+        let mut start_time = Vec::new();
+        wf_varint(&mut start_time, 1, 1_766_520_000);
+
+        let mut cond = Vec::new();
+        write_bytes_field(&mut cond, 1, b"Ready");
+        write_bytes_field(&mut cond, 2, b"True");
+
+        let mut status = Vec::new();
+        write_bytes_field(&mut status, 1, b"Running");
+        write_bytes_field(&mut status, 2, &cond);
+        write_bytes_field(&mut status, 5, b"127.0.0.1");
+        write_bytes_field(&mut status, 6, b"10.244.0.5");
+        write_bytes_field(&mut status, 7, &start_time);
+
+        let mut pod_raw = Vec::new();
+        write_bytes_field(&mut pod_raw, 1, &meta);
+        write_bytes_field(&mut pod_raw, 2, &spec);
+        write_bytes_field(&mut pod_raw, 3, &status);
+
+        let wire = wrap_envelope("v1", "Pod", &pod_raw);
+        let decoded = decode_k8s_protobuf(&wire, "v1", "Pod")
+            .expect("Pod protobuf update with startTime must decode without UTF-8 error");
+
+        assert_eq!(decoded["metadata"]["name"], "labelsupdate-pod");
+        assert_eq!(decoded["metadata"]["labels"]["key1"], "value1-updated");
+        assert_eq!(
+            decoded["spec"]["volumes"][0]["projected"]["sources"][0]["downwardAPI"]["items"][0]["fieldRef"]
+                ["fieldPath"],
+            "metadata.labels"
+        );
+        assert_eq!(decoded["status"]["phase"], "Running");
+        assert_eq!(decoded["status"]["hostIP"], "127.0.0.1");
+        assert_eq!(decoded["status"]["podIP"], "10.244.0.5");
+        assert!(
+            decoded["status"]["startTime"]
+                .as_str()
+                .is_some_and(|s| s.ends_with('Z')),
+            "expected RFC3339 startTime, got {:?}",
+            decoded["status"]["startTime"]
+        );
+        assert_eq!(decoded["status"]["conditions"][0]["type"], "Ready");
     }
 }
