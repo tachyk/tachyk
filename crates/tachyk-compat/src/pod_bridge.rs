@@ -1012,22 +1012,33 @@ fn project_k8s_pod_to_native(
         && ex_pod.node_name.as_deref() == Some(node_name)
         && ex_pod.phase != PodPhase::Pending
     {
-        // Pod is already running/scheduled on this node; propagate live downwardAPI /
-        // projected volume updates (e.g. label or annotation modifications) without restarting.
-        if let Ok((volumes, _)) = resolve_pod_volumes(store, token_signer, ns, name, pod)
-            && let Ok(vol_json) = serde_json::to_string(&volumes)
-            && ex_pod
+        // Pod is already running/scheduled on this node; propagate live secret, configMap,
+        // downwardAPI, and projected volume updates without restarting.
+        if let Ok((mut volumes, _)) = resolve_pod_volumes(store, token_signer, ns, name, pod) {
+            if let Some(prev_sa) = ex_pod
                 .runtime_spec
                 .env
                 .get("TACHYK_VOLUMES_JSON")
-                .map(String::as_str)
-                != Some(vol_json.as_str())
-        {
-            ex_pod
-                .runtime_spec
-                .env
-                .insert("TACHYK_VOLUMES_JSON".to_string(), vol_json);
-            let _ = store.put(nkey.into_bytes(), ex_pod.encode().to_vec());
+                .and_then(|raw| serde_json::from_str::<Vec<MaterializedVolume>>(raw).ok())
+                .and_then(|prev| prev.into_iter().find(|v| v.name == AUTO_SA_VOLUME_NAME))
+                && let Some(cur_sa) = volumes.iter_mut().find(|v| v.name == AUTO_SA_VOLUME_NAME)
+            {
+                *cur_sa = prev_sa;
+            }
+            if let Ok(vol_json) = serde_json::to_string(&volumes)
+                && ex_pod
+                    .runtime_spec
+                    .env
+                    .get("TACHYK_VOLUMES_JSON")
+                    .map(String::as_str)
+                    != Some(vol_json.as_str())
+            {
+                ex_pod
+                    .runtime_spec
+                    .env
+                    .insert("TACHYK_VOLUMES_JSON".to_string(), vol_json);
+                let _ = store.put(nkey.into_bytes(), ex_pod.encode().to_vec());
+            }
         }
         return;
     }
@@ -1312,6 +1323,47 @@ pub(crate) fn schedule_and_bridge_k8s_pod(
         &updated,
         &chosen_node,
     );
+}
+
+/// Re-resolves and propagates live volume snapshots (Secret, ConfigMap, projected, downwardAPI)
+/// for all active Pods in `ns` after a Secret or ConfigMap mutation or deletion.
+pub(crate) fn refresh_namespace_pod_volumes(
+    store: &Store,
+    token_signer: &TokenSigner,
+    api_port: u16,
+    ns: &str,
+) {
+    let prefix = format!("k8s/v1/pods/{ns}/");
+    for entry in store.list_prefix(prefix.as_bytes()) {
+        let Ok(pod) = serde_json::from_slice::<Value>(&entry.value) else {
+            continue;
+        };
+        let phase = pod
+            .get("status")
+            .and_then(|s| s.get("phase"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(phase, "Succeeded" | "Failed") {
+            continue;
+        }
+        let Some(node_name) = pod
+            .get("spec")
+            .and_then(|s| s.get("nodeName"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(name) = pod
+            .get("metadata")
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        project_k8s_pod_to_native(store, token_signer, api_port, ns, name, &pod, node_name);
+    }
 }
 
 /// Removes the bridged native `pods/<ns>/<name>` entry when a K8s Pod is deleted.
@@ -1834,5 +1886,134 @@ mod tests {
             saved["status"]["containerStatuses"][0]["state"]["waiting"]["reason"],
             "CreateContainerConfigError"
         );
+    }
+
+    #[test]
+    fn refresh_namespace_pod_volumes_propagates_optional_secret_and_configmap_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let signer = TokenSigner::new_random();
+
+        // Register a ready node so the pod schedules immediately.
+        let node = json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": { "name": "node-1" },
+            "status": {
+                "conditions": [{ "type": "Ready", "status": "True" }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/nodes/_cluster/node-1".to_vec(),
+                serde_json::to_vec(&node).unwrap(),
+            )
+            .unwrap();
+
+        // Create Pod referencing an optional Secret that does not exist yet.
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "sec-watch-pod",
+                "namespace": "default",
+                "labels": { "env": "initial" }
+            },
+            "spec": {
+                "volumes": [
+                    {
+                        "name": "opt-sec",
+                        "secret": {
+                            "secretName": "late-secret",
+                            "optional": true
+                        }
+                    }
+                ],
+                "containers": [{
+                    "name": "app",
+                    "image": "busybox",
+                    "volumeMounts": [{
+                        "name": "opt-sec",
+                        "mountPath": "/etc/secret-volumes/create"
+                    }]
+                }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/default/sec-watch-pod".to_vec(),
+                serde_json::to_vec(&pod).unwrap(),
+            )
+            .unwrap();
+        schedule_and_bridge_k8s_pod(&store, &signer, 6443, "default", "sec-watch-pod", &pod);
+
+        // Simulate agent transitioning pod to Running.
+        let nkey = pod_key("default", "sec-watch-pod");
+        let mut native_pod = Pod::decode(&store.get(nkey.as_bytes()).unwrap().value).unwrap();
+        native_pod.phase = PodPhase::Running;
+        store
+            .put(nkey.as_bytes().to_vec(), native_pod.encode().to_vec())
+            .unwrap();
+
+        let vols_before: Vec<MaterializedVolume> = serde_json::from_str(
+            native_pod
+                .runtime_spec
+                .env
+                .get("TACHYK_VOLUMES_JSON")
+                .unwrap(),
+        )
+        .unwrap();
+        let sec_vol = vols_before.iter().find(|v| v.name == "opt-sec").unwrap();
+        assert!(sec_vol.files.is_empty());
+
+        // Create the optional Secret after Pod start and trigger namespace refresh.
+        let secret = json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": { "name": "late-secret", "namespace": "default" },
+            "data": { "data-1": BASE64_STD.encode(b"value-1") }
+        });
+        store
+            .put(
+                b"k8s/v1/secrets/default/late-secret".to_vec(),
+                serde_json::to_vec(&secret).unwrap(),
+            )
+            .unwrap();
+        refresh_namespace_pod_volumes(&store, &signer, 6443, "default");
+
+        let native_after = Pod::decode(&store.get(nkey.as_bytes()).unwrap().value).unwrap();
+        let vols_after: Vec<MaterializedVolume> = serde_json::from_str(
+            native_after
+                .runtime_spec
+                .env
+                .get("TACHYK_VOLUMES_JSON")
+                .unwrap(),
+        )
+        .unwrap();
+        let sec_vol_after = vols_after.iter().find(|v| v.name == "opt-sec").unwrap();
+        assert_eq!(sec_vol_after.files.len(), 1);
+        assert_eq!(sec_vol_after.files[0].path, "data-1");
+        assert_eq!(
+            BASE64_STD
+                .decode(&sec_vol_after.files[0].content_b64)
+                .unwrap(),
+            b"value-1"
+        );
+
+        // Delete the optional Secret and verify refresh removes the file.
+        let _ = store.delete(b"k8s/v1/secrets/default/late-secret");
+        refresh_namespace_pod_volumes(&store, &signer, 6443, "default");
+
+        let native_deleted = Pod::decode(&store.get(nkey.as_bytes()).unwrap().value).unwrap();
+        let vols_deleted: Vec<MaterializedVolume> = serde_json::from_str(
+            native_deleted
+                .runtime_spec
+                .env
+                .get("TACHYK_VOLUMES_JSON")
+                .unwrap(),
+        )
+        .unwrap();
+        let sec_vol_deleted = vols_deleted.iter().find(|v| v.name == "opt-sec").unwrap();
+        assert!(sec_vol_deleted.files.is_empty());
     }
 }
