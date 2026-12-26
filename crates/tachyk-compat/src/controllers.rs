@@ -1464,7 +1464,7 @@ fn reconcile_daemonset(store: &Store, registry: &EndpointRegistry, ns: &str, nam
 // Job & CronJob
 // ---------------------------------------------------------------------------
 
-fn parse_rfc3339_epoch_secs(ts: &str) -> Option<i64> {
+pub(crate) fn parse_rfc3339_epoch_secs(ts: &str) -> Option<i64> {
     let s = ts.strip_suffix('Z')?;
     let (date, time) = s.split_once('T')?;
     let mut dp = date.split('-');

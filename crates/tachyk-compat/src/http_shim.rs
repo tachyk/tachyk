@@ -9,6 +9,7 @@ use crate::api_machinery::{
 };
 use crate::auth_review::{
     TokenSigner, build_token_request_response, evaluate_subject_access_review,
+    evaluate_token_review,
 };
 use crate::bootstrap::{
     bootstrap_cluster_resources, ensure_default_service_account, ensure_kube_root_ca_configmap,
@@ -2614,6 +2615,34 @@ async fn dispatch_request(
             }
         }
         ("POST", None) => {
+            if route.group == "authentication.k8s.io/v1" && route.plural == "tokenreviews" {
+                let review_body: Value = match decode_request_body(
+                    content_type.as_deref(),
+                    &body_bytes,
+                    &meta.api_version,
+                    &meta.kind,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                        return json_value_response(
+                            StatusCode::BAD_REQUEST,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                };
+                return match evaluate_token_review(&state.token_signer, &review_body) {
+                    Ok(resp) => {
+                        json_value_response(StatusCode::CREATED, &resp, version, keep_alive)
+                    }
+                    Err(msg) => {
+                        let err = k8s_status_error(400, "BadRequest", &msg);
+                        json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive)
+                    }
+                };
+            }
             if route.group == "authorization.k8s.io/v1"
                 && matches!(
                     route.plural,

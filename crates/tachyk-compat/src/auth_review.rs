@@ -251,6 +251,161 @@ pub(crate) fn build_token_request_response(
     }))
 }
 
+/// Handles `POST /apis/authentication.k8s.io/v1/tokenreviews` (`authentication.k8s.io/v1` `TokenReview`).
+pub(crate) fn evaluate_token_review(
+    signer: &TokenSigner,
+    req_body: &Value,
+) -> Result<Value, String> {
+    let spec = req_body.get("spec").cloned().unwrap_or_else(|| json!({}));
+    let token = spec
+        .get("token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let requested_audiences: Vec<String> = spec
+        .get("audiences")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let metadata = req_body
+        .get("metadata")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let unauthenticated = |err_msg: &str| {
+        json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenReview",
+            "metadata": metadata,
+            "spec": spec,
+            "status": {
+                "authenticated": false,
+                "user": {},
+                "error": err_msg,
+            }
+        })
+    };
+
+    if token.is_empty() {
+        return Ok(unauthenticated("token must not be empty"));
+    }
+
+    let claims = match signer.verify_jwt(token) {
+        Ok(c) => c,
+        Err(e) => return Ok(unauthenticated(&e)),
+    };
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    if let Some(exp) = claims.get("exp").and_then(Value::as_i64)
+        && now_secs >= exp
+    {
+        return Ok(unauthenticated("token has expired"));
+    }
+    if let Some(nbf) = claims.get("nbf").and_then(Value::as_i64)
+        && now_secs < nbf
+    {
+        return Ok(unauthenticated("token is not yet valid"));
+    }
+
+    let token_audiences: Vec<String> = match claims.get("aud") {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
+        _ => Vec::new(),
+    };
+
+    if !requested_audiences.is_empty()
+        && !requested_audiences
+            .iter()
+            .any(|req_aud| token_audiences.iter().any(|t_aud| t_aud == req_aud))
+    {
+        return Ok(unauthenticated("token audience mismatch"));
+    }
+
+    let k8s_claim = claims.get("kubernetes.io");
+    let ns = k8s_claim
+        .and_then(|k| k.get("namespace"))
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    let sa_name = k8s_claim
+        .and_then(|k| k.get("serviceaccount"))
+        .and_then(|sa| sa.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    let sa_uid = k8s_claim
+        .and_then(|k| k.get("serviceaccount"))
+        .and_then(|sa| sa.get("uid"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let username = claims
+        .get("sub")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("system:serviceaccount:{ns}:{sa_name}"));
+
+    let mut extra = serde_json::Map::new();
+    if let Some(pod) = k8s_claim.and_then(|k| k.get("pod")) {
+        if let Some(pname) = pod.get("name").and_then(Value::as_str)
+            && !pname.is_empty()
+        {
+            extra.insert(
+                "authentication.kubernetes.io/pod-name".to_string(),
+                json!([pname]),
+            );
+        }
+        if let Some(puid) = pod.get("uid").and_then(Value::as_str)
+            && !puid.is_empty()
+        {
+            extra.insert(
+                "authentication.kubernetes.io/pod-uid".to_string(),
+                json!([puid]),
+            );
+        }
+    }
+
+    let mut user = json!({
+        "username": username,
+        "uid": sa_uid,
+        "groups": [
+            "system:serviceaccounts",
+            format!("system:serviceaccounts:{ns}"),
+            "system:authenticated",
+        ],
+    });
+    if !extra.is_empty()
+        && let Some(uobj) = user.as_object_mut()
+    {
+        uobj.insert("extra".to_string(), Value::Object(extra));
+    }
+
+    Ok(json!({
+        "apiVersion": "authentication.k8s.io/v1",
+        "kind": "TokenReview",
+        "metadata": metadata,
+        "spec": spec,
+        "status": {
+            "authenticated": true,
+            "user": user,
+            "audiences": token_audiences,
+        }
+    }))
+}
+
 fn map_review_verb(verb: &str) -> Option<Verb> {
     match verb.to_ascii_lowercase().as_str() {
         "get" => Some(Verb::Get),
@@ -455,5 +610,75 @@ mod tests {
                 .expect("review");
         assert_eq!(deny_res["status"]["allowed"], false);
         assert_eq!(deny_res["status"]["denied"], true);
+    }
+
+    #[test]
+    fn token_review_validates_minted_sa_token_and_rejects_invalid_or_wrong_audience() {
+        let signer = TokenSigner::new_random();
+        let req = json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenRequest",
+            "spec": {
+                "audiences": ["custom-aud"],
+                "expirationSeconds": 1200,
+                "boundObjectRef": {
+                    "kind": "Pod",
+                    "name": "app-pod",
+                    "uid": "pod-uid-42"
+                }
+            }
+        });
+        let issued =
+            build_token_request_response(&signer, "ns-auth", "bot-sa", "sa-uid-99", &req).unwrap();
+        let token = issued["status"]["token"].as_str().unwrap();
+
+        let review_ok = evaluate_token_review(
+            &signer,
+            &json!({
+                "apiVersion": "authentication.k8s.io/v1",
+                "kind": "TokenReview",
+                "spec": {
+                    "token": token,
+                    "audiences": ["custom-aud"]
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(review_ok["status"]["authenticated"], json!(true));
+        assert_eq!(
+            review_ok["status"]["user"]["username"],
+            json!("system:serviceaccount:ns-auth:bot-sa")
+        );
+        assert_eq!(review_ok["status"]["user"]["uid"], json!("sa-uid-99"));
+        assert_eq!(
+            review_ok["status"]["user"]["extra"]["authentication.kubernetes.io/pod-name"],
+            json!(["app-pod"])
+        );
+        assert_eq!(review_ok["status"]["audiences"], json!(["custom-aud"]));
+
+        let review_wrong_aud = evaluate_token_review(
+            &signer,
+            &json!({
+                "apiVersion": "authentication.k8s.io/v1",
+                "kind": "TokenReview",
+                "spec": {
+                    "token": token,
+                    "audiences": ["other-aud"]
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(review_wrong_aud["status"]["authenticated"], json!(false));
+
+        let review_bad_sig = evaluate_token_review(
+            &signer,
+            &json!({
+                "apiVersion": "authentication.k8s.io/v1",
+                "kind": "TokenReview",
+                "spec": { "token": "not.a.validjwt" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(review_bad_sig["status"]["authenticated"], json!(false));
     }
 }
