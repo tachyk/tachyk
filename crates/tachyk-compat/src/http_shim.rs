@@ -1306,7 +1306,7 @@ async fn handle_request(
 ) -> Response<ShimBody> {
     let start = Instant::now();
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
+    let path = normalize_request_path(req.uri().path()).to_string();
     let resource = classify_resource_label(&path);
     let resp = dispatch_request(req, Arc::clone(&state), peer_subject).await;
     state
@@ -1315,7 +1315,73 @@ async fn handle_request(
     resp
 }
 
+fn normalize_request_path(raw: &str) -> &str {
+    if raw.contains("/proxy/") {
+        return raw;
+    }
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() { "/" } else { trimmed }
+}
+
+fn validate_configmap_or_secret(
+    plural: &str,
+    obj: &Value,
+    old_obj: Option<&Value>,
+) -> Result<(), String> {
+    if plural != "configmaps" && plural != "secrets" {
+        return Ok(());
+    }
+    if plural == "configmaps" {
+        let mut seen = std::collections::BTreeSet::new();
+        for field in ["data", "binaryData"] {
+            if let Some(map) = obj.get(field).and_then(Value::as_object) {
+                for key in map.keys() {
+                    if key.is_empty() {
+                        return Err(format!(
+                            "ConfigMap is invalid: {field}: Invalid value: \"\": a valid config key must consist of alphanumeric characters, '-', '_' or '.'"
+                        ));
+                    }
+                    if !key
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    {
+                        return Err(format!(
+                            "ConfigMap is invalid: {field}[{key}]: Invalid value: \"{key}\": a valid config key must consist of alphanumeric characters, '-', '_' or '.'"
+                        ));
+                    }
+                    if !seen.insert(key.as_str()) {
+                        return Err(format!(
+                            "ConfigMap is invalid: binaryData[{key}]: Invalid value: \"{key}\": duplicate of key present in data"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(old) = old_obj
+        && old.get("immutable").and_then(Value::as_bool) == Some(true)
+    {
+        if obj.get("immutable").and_then(Value::as_bool) != Some(true) {
+            return Err("immutable: Forbidden: field is immutable when set to true".to_string());
+        }
+        let fields: &[&str] = if plural == "secrets" {
+            &["data", "stringData"]
+        } else {
+            &["data", "binaryData"]
+        };
+        for field in fields {
+            if obj.get(*field) != old.get(*field) {
+                return Err(format!(
+                    "{field}: Forbidden: field is immutable when immutable is set"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn classify_resource_label(path: &str) -> &'static str {
+    let path = normalize_request_path(path);
     match path {
         "/metrics" => "metrics",
         "/healthz" | "/livez" | "/readyz" => "health",
@@ -1337,7 +1403,7 @@ async fn dispatch_request(
     let version = req.version();
     let keep_alive = wants_keep_alive(&req);
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
+    let path = normalize_request_path(req.uri().path()).to_string();
     let query = parse_query(req.uri().query().unwrap_or(""));
     let content_type = req
         .headers()
@@ -2802,6 +2868,17 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
                 }
             };
+            if route.group == "v1"
+                && let Err(msg) = validate_configmap_or_secret(route.plural, &obj, None)
+            {
+                let err = k8s_status_error(422, "Invalid", &msg);
+                return json_value_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &err,
+                    version,
+                    keep_alive,
+                );
+            }
             if route.group == "v1" && route.plural == "pods" {
                 if let Err(msg) = resolve_pod_priority(store, &mut obj) {
                     let err = k8s_status_error(403, "Forbidden", &msg);
@@ -2981,6 +3058,17 @@ async fn dispatch_request(
             } else {
                 None
             };
+            if route.group == "v1"
+                && let Err(msg) = validate_configmap_or_secret(route.plural, &obj, old_obj.as_ref())
+            {
+                let err = k8s_status_error(422, "Invalid", &msg);
+                return json_value_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &err,
+                    version,
+                    keep_alive,
+                );
+            }
             let (adm_group, adm_ver) = split_group_version(&route.group);
             let adm_req = AdmissionRequest {
                 uid: format!("update-{}-{}", store.status().revision + 1, name),
@@ -3171,6 +3259,17 @@ async fn dispatch_request(
             } else {
                 AdmissionOperation::Update
             };
+            if route.group == "v1"
+                && let Err(msg) = validate_configmap_or_secret(route.plural, &obj, old_obj.as_ref())
+            {
+                let err = k8s_status_error(422, "Invalid", &msg);
+                return json_value_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &err,
+                    version,
+                    keep_alive,
+                );
+            }
             let adm_req = AdmissionRequest {
                 uid: format!("patch-{}-{}", store.status().revision + 1, name),
                 operation: adm_op,
@@ -7245,6 +7344,143 @@ mod tests {
                 .is_some_and(|rv| !rv.is_empty()),
             "initial ADDED event must carry non-empty resourceVersion"
         );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn trailing_slash_discovery_and_k8s_138_builtin_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        for path in [
+            "/api/",
+            "/apis/",
+            "/api/v1/",
+            "/apis/storage.k8s.io/v1/",
+            "/apis/resource.k8s.io/v1/",
+            "/apis/certificates.k8s.io/v1/",
+            "/apis/node.k8s.io/v1/",
+            "/apis/events.k8s.io/v1/",
+            "/apis/networking.k8s.io/v1/",
+        ] {
+            let (st, body) = http_req(addr, "GET", path, None).await;
+            assert_eq!(
+                st, 200,
+                "trailing-slash discovery failed for {path}: {body}"
+            );
+        }
+
+        let (st, cert_list) = http_req(addr, "GET", "/apis/certificates.k8s.io/v1", None).await;
+        assert_eq!(st, 200);
+        assert!(cert_list.contains("clustertrustbundles"));
+        assert!(cert_list.contains("podcertificaterequests"));
+
+        let (st, res_list) = http_req(addr, "GET", "/apis/resource.k8s.io/v1", None).await;
+        assert_eq!(st, 200);
+        assert!(res_list.contains("deviceclasses"));
+        assert!(res_list.contains("devicetaintrules"));
+
+        let (st, storage_list) = http_req(addr, "GET", "/apis/storage.k8s.io/v1", None).await;
+        assert_eq!(st, 200);
+        assert!(storage_list.contains("csidrivers"));
+        assert!(storage_list.contains("csistoragecapacities"));
+
+        let ctb_body = r#"{"apiVersion":"certificates.k8s.io/v1","kind":"ClusterTrustBundle","metadata":{"name":"test-ctb"},"spec":{"signerName":"example.com/signer","trustBundle":"---"}}"#;
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/apis/certificates.k8s.io/v1/clustertrustbundles",
+            Some(ctb_body),
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        let rc_body = r#"{"apiVersion":"node.k8s.io/v1","kind":"RuntimeClass","metadata":{"name":"crun-fast"},"handler":"crun"}"#;
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/apis/node.k8s.io/v1/runtimeclasses",
+            Some(rc_body),
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn configmap_empty_key_and_immutable_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let bad_cm = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"bad-cm"},"data":{"":"oops"}}"#;
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some(bad_cm),
+        )
+        .await;
+        assert_eq!(
+            st, 422,
+            "expected 422 for empty ConfigMap key, got {st}: {body}"
+        );
+        assert!(body.contains("Invalid"));
+
+        let imm_cm = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"imm-cm"},"immutable":true,"data":{"k":"v1"}}"#;
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some(imm_cm),
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        let mut_cm = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"imm-cm"},"immutable":true,"data":{"k":"v2"}}"#;
+        let (st, body) = http_req(
+            addr,
+            "PUT",
+            "/api/v1/namespaces/default/configmaps/imm-cm",
+            Some(mut_cm),
+        )
+        .await;
+        assert_eq!(
+            st, 422,
+            "expected 422 for immutable ConfigMap update, got {st}: {body}"
+        );
+        assert!(body.contains("Invalid"));
+
+        let unimm_cm = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"imm-cm"},"immutable":false,"data":{"k":"v1"}}"#;
+        let (st, _) = http_req(
+            addr,
+            "PUT",
+            "/api/v1/namespaces/default/configmaps/imm-cm",
+            Some(unimm_cm),
+        )
+        .await;
+        assert_eq!(st, 422);
 
         let _ = tx.send(());
         let _ = srv.await;
