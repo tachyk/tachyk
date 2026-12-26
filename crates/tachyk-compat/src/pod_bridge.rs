@@ -317,12 +317,48 @@ fn resolve_pod_field_path(pod: &Value, ns: &str, name: &str, field_path: &str) -
             .and_then(Value::as_str)
             .unwrap_or("127.0.0.1")
             .to_string(),
+        "status.podIPs" => pod
+            .get("status")
+            .and_then(|s| s.get("podIPs"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|e| e.get("ip").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                pod.get("status")
+                    .and_then(|s| s.get("podIP"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("127.0.0.1")
+                    .to_string()
+            }),
         "status.hostIP" => pod
             .get("status")
             .and_then(|s| s.get("hostIP"))
             .and_then(Value::as_str)
             .unwrap_or("127.0.0.1")
             .to_string(),
+        "status.hostIPs" => pod
+            .get("status")
+            .and_then(|s| s.get("hostIPs"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|e| e.get("ip").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                pod.get("status")
+                    .and_then(|s| s.get("hostIP"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("127.0.0.1")
+                    .to_string()
+            }),
         other => {
             if let Some(key) = other
                 .strip_prefix("metadata.labels['")
@@ -897,7 +933,16 @@ fn resolve_resource_field_ref(
         let rounded = millis.div_ceil(div_millis);
         rounded.to_string()
     } else {
-        let bytes = raw.and_then(parse_memory_bytes).unwrap_or(0);
+        let default_bytes = if section == "limits" {
+            match key {
+                "memory" => 4 * 1024 * 1024 * 1024u64,
+                "ephemeral-storage" => 10 * 1024 * 1024 * 1024u64,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let bytes = raw.and_then(parse_memory_bytes).unwrap_or(default_bytes);
         let div_bytes = parse_quantity_divisor(divisor, false);
         let rounded = bytes.div_ceil(div_bytes);
         rounded.to_string()
@@ -943,6 +988,12 @@ fn resolve_effective_security_context(pod: &Value, container: &Value) -> Option<
     let read_only_root_filesystem = c_sc
         .and_then(|s| s.get("readOnlyRootFilesystem"))
         .and_then(Value::as_bool);
+    let privileged = c_sc
+        .and_then(|s| s.get("privileged"))
+        .and_then(Value::as_bool);
+    let allow_privilege_escalation = c_sc
+        .and_then(|s| s.get("allowPrivilegeEscalation"))
+        .and_then(Value::as_bool);
     let mut out = Map::new();
     if let Some(v) = run_as_user {
         out.insert("run_as_user".to_string(), json!(v));
@@ -958,6 +1009,12 @@ fn resolve_effective_security_context(pod: &Value, container: &Value) -> Option<
     }
     if let Some(v) = read_only_root_filesystem {
         out.insert("read_only_root_filesystem".to_string(), json!(v));
+    }
+    if let Some(v) = privileged {
+        out.insert("privileged".to_string(), json!(v));
+    }
+    if let Some(v) = allow_privilege_escalation {
+        out.insert("allow_privilege_escalation".to_string(), json!(v));
     }
     if out.is_empty() {
         None
@@ -1499,6 +1556,15 @@ fn project_k8s_pod_to_native(
         && let Ok(vj) = serde_json::to_string(&volumes)
     {
         env.insert("TACHYK_VOLUMES_JSON".to_string(), vj);
+    }
+    if let Some(ha) = pod
+        .get("spec")
+        .and_then(|s| s.get("hostAliases"))
+        .and_then(Value::as_array)
+        && !ha.is_empty()
+        && let Ok(haj) = serde_json::to_string(ha)
+    {
+        env.insert("TACHYK_HOST_ALIASES_JSON".to_string(), haj);
     }
     if !resolved_containers.is_empty()
         && let Ok(cj) = serde_json::to_string(&resolved_containers)
