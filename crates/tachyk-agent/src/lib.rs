@@ -686,6 +686,29 @@ impl NodeAgent {
         }
     }
 
+    async fn sync_container_log_to_store(
+        &self,
+        namespace: &str,
+        pod_name: &str,
+        container_name: &str,
+        log_path: &std::path::Path,
+    ) {
+        const MAX_SYNCED_LOG_BYTES: usize = 256 * 1024;
+        let Ok(bytes) = std::fs::read(log_path) else {
+            return;
+        };
+        if bytes.is_empty() {
+            return;
+        }
+        let slice = if bytes.len() > MAX_SYNCED_LOG_BYTES {
+            &bytes[bytes.len() - MAX_SYNCED_LOG_BYTES..]
+        } else {
+            &bytes[..]
+        };
+        let log_key = format!("pod_logs/{namespace}/{pod_name}/{container_name}");
+        self.report_raw_kv(&log_key, slice).await;
+    }
+
     async fn publish_container_statuses(
         &self,
         pod_key: &str,
@@ -1093,6 +1116,15 @@ impl NodeAgent {
                             st.oci_container_id = None;
                             st.oci_root = None;
                         }
+                    }
+                    {
+                        let (p_ns, p_name) = {
+                            let p = pod_state_c.lock().await;
+                            (p.namespace.clone(), p.name.clone())
+                        };
+                        agent
+                            .sync_container_log_to_store(&p_ns, &p_name, &c_spec.name, &log_file)
+                            .await;
                     }
                     agent
                         .publish_container_statuses(&key_c, &pod_state_c, &statuses_c)

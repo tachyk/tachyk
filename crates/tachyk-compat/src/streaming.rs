@@ -335,6 +335,27 @@ pub(crate) fn build_oci_exec_command(target: &OciExecTarget, command: &[String])
     argv
 }
 
+fn read_synced_pod_log(
+    store: &Store,
+    ns: &str,
+    name: &str,
+    container: Option<&str>,
+) -> Option<String> {
+    if let Some(c) = container.filter(|s| !s.is_empty()) {
+        let key = format!("pod_logs/{ns}/{name}/{c}");
+        if let Some(entry) = store.get(key.as_bytes()) {
+            return Some(String::from_utf8_lossy(&entry.value).into_owned());
+        }
+        return None;
+    }
+    let prefix = format!("pod_logs/{ns}/{name}/");
+    store
+        .list_prefix(prefix.as_bytes())
+        .into_iter()
+        .next()
+        .map(|entry| String::from_utf8_lossy(&entry.value).into_owned())
+}
+
 fn resolve_container_log_info(
     store: &Store,
     ns: &str,
@@ -422,7 +443,11 @@ pub(crate) async fn handle_pod_log(
             resolve_container_log_info(store, ns, name, container)
     {
         if !log_query.follow || initially_terminated {
-            let raw = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let raw = std::fs::read_to_string(&log_path)
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| read_synced_pod_log(store, ns, name, container))
+                .unwrap_or_default();
             let body_text = format_file_log_bytes(&raw, log_query.tail_lines);
             let mut resp = Response::new(ShimBody::Full(Some(Bytes::from(body_text))));
             *resp.status_mut() = StatusCode::OK;
