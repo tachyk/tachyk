@@ -518,6 +518,7 @@ pub fn spawn_pod_process_in_workdir(
             if prepared.mounted_overlay {
                 overlay_merged = Some(prepared.root_path);
             }
+            let _ = fs::write(workdir.join(".oci-cid"), cid.as_bytes());
             oci_cleanup = Some((binary.clone(), cid.clone()));
             let mut c = Command::new(binary);
             c.args(["run", "--bundle"]).arg(workdir).arg(&cid);
@@ -1201,6 +1202,74 @@ pub async fn terminate_process_group(
     }
 }
 
+/// Collects all recorded OCI container IDs (`.oci-cid`) under a pod's workdir (root and `c-*` subdirs).
+fn collect_pod_oci_cids(pod_dir: &Path) -> Vec<String> {
+    let mut cids = Vec::new();
+    let mut dirs = vec![pod_dir.to_path_buf()];
+    if let Ok(entries) = fs::read_dir(pod_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+    }
+    for d in dirs {
+        if let Ok(raw) = fs::read_to_string(d.join(".oci-cid")) {
+            let cid = raw.trim();
+            if !cid.is_empty() {
+                cids.push(cid.to_string());
+            }
+        }
+    }
+    cids
+}
+
+/// Force-kills and deletes any recorded OCI containers (e.g. `crun`) and unmounts any
+/// overlayfs rootfs mounts belonging to a deleted pod before its bundle directory is removed.
+pub fn cleanup_pod_oci_containers(
+    backend: &RuntimeBackendKind,
+    work_root: &Path,
+    namespace: &str,
+    name: &str,
+) {
+    let pod_dir = pod_workdir_path(work_root, namespace, name);
+    if !pod_dir.exists() {
+        return;
+    }
+    if let RuntimeBackendKind::Oci { binary, .. } = backend {
+        for cid in collect_pod_oci_cids(&pod_dir) {
+            let _ = StdCommand::new(binary)
+                .args(["kill", &cid, "SIGKILL"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = StdCommand::new(binary)
+                .args(["delete", "-f", &cid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    // Unmount any overlay-merged rootfs directories in the pod workdir or container subdirs.
+    let mut overlay_dirs = vec![pod_dir.join("overlay-merged")];
+    if let Ok(entries) = fs::read_dir(&pod_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                overlay_dirs.push(p.join("overlay-merged"));
+            }
+        }
+    }
+    for ov in overlay_dirs {
+        if ov.exists() {
+            unmount_overlay_rootfs(&ov);
+        }
+    }
+}
+
 /// Removes a deleted Pod's temporary bundle and volume workdir best-effort.
 pub fn cleanup_pod_workdir(work_root: &Path, namespace: &str, name: &str) {
     let dir = pod_workdir_path(work_root, namespace, name);
@@ -1558,5 +1627,27 @@ mod oci_tests {
         );
         assert!(!volumes_dir.join("opt-secret/nested/data-2").exists());
         assert!(!volumes_dir.join("opt-secret/nested").exists());
+    }
+    #[test]
+    fn cleanup_pod_oci_containers_collects_root_and_subdir_cids_and_cleans_workdir() {
+        let tmp = std::env::temp_dir().join(format!("tachyk-cid-clean-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let pod_dir = pod_workdir_path(&tmp, "dep-ns", "web-0");
+        let c1_dir = pod_dir.join("c-app");
+        let c2_dir = pod_dir.join("c-sidecar");
+        fs::create_dir_all(&c1_dir).unwrap();
+        fs::create_dir_all(&c2_dir).unwrap();
+        fs::write(pod_dir.join(".oci-cid"), "tachyk-root-1").unwrap();
+        fs::write(c1_dir.join(".oci-cid"), "tachyk-app-2").unwrap();
+        fs::write(c2_dir.join(".oci-cid"), "tachyk-sidecar-3").unwrap();
+
+        let mut cids = collect_pod_oci_cids(&pod_dir);
+        cids.sort();
+        assert_eq!(cids, vec!["tachyk-app-2", "tachyk-root-1", "tachyk-sidecar-3"]);
+
+        cleanup_pod_oci_containers(&RuntimeBackendKind::Sandbox, &tmp, "dep-ns", "web-0");
+        cleanup_pod_workdir(&tmp, "dep-ns", "web-0");
+        assert!(!pod_dir.exists());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

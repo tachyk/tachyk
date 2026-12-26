@@ -390,6 +390,26 @@ pub(crate) fn extract_scale_replicas(scale: &Value) -> Result<i64, String> {
     Ok(n)
 }
 
+/// Returns true if `ns` is active (not terminating and not deleted from a bootstrapped store).
+pub(crate) fn namespace_is_active(store: &Store, ns: &str) -> bool {
+    let ns_key = format!("k8s/v1/namespaces/_cluster/{ns}");
+    if let Some(ns_obj) = get_json(store, &ns_key) {
+        if has_deletion_timestamp(&ns_obj) {
+            return false;
+        }
+        if ns_obj
+            .get("status")
+            .and_then(|s| s.get("phase"))
+            .and_then(Value::as_str)
+            == Some("Terminating")
+        {
+            return false;
+        }
+        return true;
+    }
+    store.list_prefix(b"k8s/v1/namespaces/_cluster/").is_empty()
+}
+
 /// Reconciles a workload object after a create or update.
 pub(crate) fn reconcile_workload(
     store: &Store,
@@ -400,6 +420,9 @@ pub(crate) fn reconcile_workload(
     name: &str,
     ts: &str,
 ) {
+    if !namespace_is_active(store, ns) {
+        return;
+    }
     match (group, plural) {
         ("apps/v1", "deployments") => reconcile_deployment(store, registry, ns, name, ts),
         ("apps/v1", "replicasets") => {
@@ -460,6 +483,9 @@ pub(crate) fn reconcile_on_pod_event(
     pod: &Value,
     ts: &str,
 ) {
+    if !namespace_is_active(store, ns) {
+        return;
+    }
     let Some((av, kind, owner_name)) = extract_controller_owner(pod) else {
         return;
     };
@@ -543,6 +569,9 @@ fn reconcile_replicaset_or_rc(
     name: &str,
     ts: &str,
 ) {
+    if !namespace_is_active(store, ns) {
+        return;
+    }
     let key = store_key(api_version, plural, Some(ns), name);
     let Some(mut owner) = get_json(store, &key) else {
         return;
@@ -625,6 +654,7 @@ fn reconcile_replicaset_or_rc(
         for _ in 0..to_delete {
             if let Some((pname, pkey, _)) = owned_pods.pop() {
                 let _ = store.delete(pkey.as_bytes());
+                crate::pod_bridge::delete_bridged_native_pod(store, ns, &pname);
                 on_pod_deleted(store, registry, ns, &pname, ts);
             }
         }
@@ -703,6 +733,9 @@ fn reconcile_deployment(
     name: &str,
     ts: &str,
 ) {
+    if !namespace_is_active(store, ns) {
+        return;
+    }
     let key = store_key("apps/v1", "deployments", Some(ns), name);
     let Some(mut dep) = get_json(store, &key) else {
         return;
@@ -1256,6 +1289,7 @@ fn reconcile_statefulset(
     excess.sort_by_key(|a| std::cmp::Reverse(a.0));
     for (_, pname, pkey) in excess {
         let _ = store.delete(pkey.as_bytes());
+        crate::pod_bridge::delete_bridged_native_pod(store, ns, &pname);
         on_pod_deleted(store, registry, ns, &pname, ts);
     }
 
@@ -1368,6 +1402,7 @@ fn reconcile_daemonset(store: &Store, registry: &EndpointRegistry, ns: &str, nam
             .to_string();
         if !target_nodes.contains(&node_name) || existing_by_node.contains_key(&node_name) {
             let _ = store.delete(pkey.as_bytes());
+            crate::pod_bridge::delete_bridged_native_pod(store, ns, &pname);
             on_pod_deleted(store, registry, ns, &pname, ts);
         } else {
             existing_by_node.insert(node_name, (pname, pkey, pod));
@@ -1700,6 +1735,9 @@ fn populate_job_defaults(job: &mut Value, name: &str, job_uid: &str) {
 }
 
 fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &str, ts: &str) {
+    if !namespace_is_active(store, ns) {
+        return;
+    }
     let key = store_key("batch/v1", "jobs", Some(ns), name);
     let Some(mut job) = get_json(store, &key) else {
         return;
@@ -2459,5 +2497,142 @@ mod tests {
         assert!(conds.iter().any(|c| {
             c["type"] == "Complete" && c["status"] == "True" && c["reason"] == "SuccessPolicy"
         }));
+    }
+    #[test]
+    fn controllers_skip_reconciliation_for_terminating_or_deleted_namespace() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let registry = EndpointRegistry::new();
+        let ts = "2026-12-23T23:00:00Z";
+
+        // Seed default (Active) and test-ns (Terminating).
+        let mut default_ns = json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": { "name": "default" },
+            "status": { "phase": "Active" }
+        });
+        put_json(
+            &store,
+            "k8s/v1/namespaces/_cluster/default",
+            &mut default_ns,
+        );
+        let mut term_ns = json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": "term-ns",
+                "deletionTimestamp": ts
+            },
+            "status": { "phase": "Terminating" }
+        });
+        put_json(
+            &store,
+            "k8s/v1/namespaces/_cluster/term-ns",
+            &mut term_ns,
+        );
+
+        let mut dep = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": { "name": "marker", "namespace": "term-ns", "uid": "dep-uid-term" },
+            "spec": {
+                "replicas": 2,
+                "selector": { "matchLabels": { "app": "marker" } },
+                "template": {
+                    "metadata": { "labels": { "app": "marker" } },
+                    "spec": { "containers": [{ "name": "nginx", "image": "nginx:latest" }] }
+                }
+            }
+        });
+        put_json(
+            &store,
+            &store_key("apps/v1", "deployments", Some("term-ns"), "marker"),
+            &mut dep,
+        );
+
+        reconcile_workload(&store, &registry, "apps/v1", "deployments", "term-ns", "marker", ts);
+        assert!(
+            list_json(&store, &store_prefix("apps/v1", "replicasets", Some("term-ns"))).is_empty(),
+            "terminating namespace must not reconcile Deployment into ReplicaSets"
+        );
+        assert!(
+            list_json(&store, &store_prefix("v1", "pods", Some("term-ns"))).is_empty(),
+            "terminating namespace must not spawn pods"
+        );
+
+        // Now delete term-ns completely; reconciliation for a missing namespace must also be a no-op.
+        let _ = store.delete(b"k8s/v1/namespaces/_cluster/term-ns");
+        let mut rs = json!({
+            "apiVersion": "apps/v1",
+            "kind": "ReplicaSet",
+            "metadata": { "name": "marker-rs", "namespace": "term-ns", "uid": "rs-uid-term" },
+            "spec": {
+                "replicas": 1,
+                "selector": { "matchLabels": { "app": "marker" } },
+                "template": {
+                    "metadata": { "labels": { "app": "marker" } },
+                    "spec": { "containers": [{ "name": "nginx", "image": "nginx:latest" }] }
+                }
+            }
+        });
+        put_json(
+            &store,
+            &store_key("apps/v1", "replicasets", Some("term-ns"), "marker-rs"),
+            &mut rs,
+        );
+        reconcile_workload(&store, &registry, "apps/v1", "replicasets", "term-ns", "marker-rs", ts);
+        assert!(
+            list_json(&store, &store_prefix("v1", "pods", Some("term-ns"))).is_empty(),
+            "deleted namespace must not spawn pods"
+        );
+    }
+
+    #[test]
+    fn replicaset_scale_down_deletes_bridged_native_pods() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let registry = EndpointRegistry::new();
+        let ts = "2026-12-23T23:00:00Z";
+
+        let rs_key = store_key("apps/v1", "replicasets", Some("default"), "web-rs");
+        let mut rs = json!({
+            "apiVersion": "apps/v1",
+            "kind": "ReplicaSet",
+            "metadata": { "name": "web-rs", "namespace": "default", "uid": "rs-scale-uid" },
+            "spec": {
+                "replicas": 2,
+                "selector": { "matchLabels": { "app": "web" } },
+                "template": {
+                    "metadata": { "labels": { "app": "web" } },
+                    "spec": { "containers": [{ "name": "c", "image": "busybox" }] }
+                }
+            }
+        });
+        put_json(&store, &rs_key, &mut rs);
+        reconcile_workload(&store, &registry, "apps/v1", "replicasets", "default", "web-rs", ts);
+
+        let pods = list_json(&store, &store_prefix("v1", "pods", Some("default")));
+        assert_eq!(pods.len(), 2);
+        // Simulate bridged native pods in store.
+        for (_, pod) in &pods {
+            let pname = pod["metadata"]["name"].as_str().unwrap();
+            store
+                .put(format!("pods/default/{pname}").into_bytes(), b"native".to_vec())
+                .unwrap();
+        }
+        assert_eq!(store.list_prefix(b"pods/default/").len(), 2);
+
+        // Scale down to 0.
+        let mut rs0 = get_json(&store, &rs_key).unwrap();
+        rs0["spec"]["replicas"] = json!(0);
+        put_json(&store, &rs_key, &mut rs0);
+        reconcile_workload(&store, &registry, "apps/v1", "replicasets", "default", "web-rs", ts);
+
+        assert!(list_json(&store, &store_prefix("v1", "pods", Some("default"))).is_empty());
+        assert!(
+            store.list_prefix(b"pods/default/").is_empty(),
+            "scale-down must delete bridged native pod entries"
+        );
     }
 }

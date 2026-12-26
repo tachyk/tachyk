@@ -230,7 +230,25 @@ pub(crate) fn cascade_delete_dependents(
     remaining_dependents
 }
 
+fn is_workload_controller_key(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("k8s/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() < 4 {
+        return false;
+    }
+    matches!(
+        (parts[0], parts[1], parts[2]),
+        ("apps", "v1", "deployments" | "replicasets" | "statefulsets" | "daemonsets")
+            | ("batch", "v1", "jobs" | "cronjobs")
+    ) || (parts[0] == "v1" && parts[1] == "replicationcontrollers")
+}
+
 /// Deletes all namespaced resources inside `ns_name`, respecting finalizers.
+/// Workload controllers are purged first so concurrent status projections cannot recreate pods,
+/// and all native bridged pod entries under `pods/{ns_name}/` and `pod_containers/{ns_name}/`
+/// are unconditionally removed so the node agent stops every container in the namespace.
 /// Returns the count of resources that remain in `ns_name` due to finalizers.
 pub(crate) fn purge_namespace_resources(
     store: &Store,
@@ -240,10 +258,11 @@ pub(crate) fn purge_namespace_resources(
     ts: &str,
 ) -> usize {
     let entries = store.list_prefix(b"k8s/");
-    let mut remaining = 0usize;
+    let mut controllers = Vec::new();
+    let mut others = Vec::new();
 
     for entry in entries {
-        let Ok(mut obj) = serde_json::from_slice::<Value>(&entry.value) else {
+        let Ok(obj) = serde_json::from_slice::<Value>(&entry.value) else {
             continue;
         };
         let is_in_ns = obj
@@ -255,17 +274,37 @@ pub(crate) fn purge_namespace_resources(
             continue;
         }
         let key_str = String::from_utf8_lossy(&entry.key).into_owned();
+        if is_workload_controller_key(&key_str) {
+            controllers.push((entry.key, key_str, obj));
+        } else {
+            others.push((entry.key, key_str, obj));
+        }
+    }
+
+    let mut remaining = 0usize;
+    for (key, key_str, mut obj) in controllers.into_iter().chain(others.into_iter()) {
         if has_finalizers(&obj) {
             if !has_deletion_timestamp(&obj) {
                 set_deletion_timestamp(&mut obj, ts);
                 let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-                let _ = store.put(entry.key.clone(), encoded);
+                let _ = store.put(key, encoded);
             }
             remaining += 1;
         } else {
-            let _ = store.delete(&entry.key);
+            let _ = store.delete(&key);
             cleanup_side_registries(store, &key_str, crds, admission);
         }
+    }
+
+    // Purge any remaining native bridged pod/container records for this namespace so
+    // tachyk-agent tears down every container even if a K8s Pod record was already gone.
+    let native_pod_prefix = format!("pods/{ns_name}/");
+    for entry in store.list_prefix(native_pod_prefix.as_bytes()) {
+        let _ = store.delete(&entry.key);
+    }
+    let native_containers_prefix = format!("pod_containers/{ns_name}/");
+    for entry in store.list_prefix(native_containers_prefix.as_bytes()) {
+        let _ = store.delete(&entry.key);
     }
 
     remaining
@@ -510,5 +549,98 @@ mod tests {
                 .get(b"pod_containers/conformance/conformance-pod")
                 .is_none()
         );
+    }
+    #[test]
+    fn purge_namespace_resources_deletes_controllers_pods_and_orphaned_native_pods() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let crds = CrdRegistry::new();
+        let admission = AdmissionRegistry::new();
+
+        let dep = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": { "name": "marker", "namespace": "ephemeral-ns" }
+        });
+        let rs = json!({
+            "apiVersion": "apps/v1",
+            "kind": "ReplicaSet",
+            "metadata": { "name": "marker-rs", "namespace": "ephemeral-ns" }
+        });
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "marker-pod", "namespace": "ephemeral-ns" }
+        });
+        let keep_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "keep-pod", "namespace": "other-ns" }
+        });
+        store
+            .put(
+                b"k8s/apps/v1/deployments/ephemeral-ns/marker".to_vec(),
+                serde_json::to_vec(&dep).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/apps/v1/replicasets/ephemeral-ns/marker-rs".to_vec(),
+                serde_json::to_vec(&rs).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/v1/pods/ephemeral-ns/marker-pod".to_vec(),
+                serde_json::to_vec(&pod).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/v1/pods/other-ns/keep-pod".to_vec(),
+                serde_json::to_vec(&keep_pod).unwrap(),
+            )
+            .unwrap();
+        // Seed both a bridged native pod and an orphaned native pod in ephemeral-ns.
+        store
+            .put(b"pods/ephemeral-ns/marker-pod".to_vec(), b"native1".to_vec())
+            .unwrap();
+        store
+            .put(b"pods/ephemeral-ns/orphan-pod".to_vec(), b"native2".to_vec())
+            .unwrap();
+        store
+            .put(
+                b"pod_containers/ephemeral-ns/orphan-pod".to_vec(),
+                b"[]".to_vec(),
+            )
+            .unwrap();
+        store
+            .put(b"pods/other-ns/keep-pod".to_vec(), b"keep".to_vec())
+            .unwrap();
+
+        let remaining = purge_namespace_resources(
+            &store,
+            &crds,
+            &admission,
+            "ephemeral-ns",
+            "2026-12-23T23:00:00Z",
+        );
+        assert_eq!(remaining, 0);
+        assert!(store.list_prefix(b"pods/ephemeral-ns/").is_empty());
+        assert!(store.list_prefix(b"pod_containers/ephemeral-ns/").is_empty());
+        assert!(
+            store
+                .get(b"k8s/apps/v1/deployments/ephemeral-ns/marker")
+                .is_none()
+        );
+        assert!(
+            store
+                .get(b"k8s/apps/v1/replicasets/ephemeral-ns/marker-rs")
+                .is_none()
+        );
+        assert!(store.get(b"k8s/v1/pods/ephemeral-ns/marker-pod").is_none());
+        // Other namespace untouched.
+        assert!(store.get(b"k8s/v1/pods/other-ns/keep-pod").is_some());
+        assert!(store.get(b"pods/other-ns/keep-pod").is_some());
     }
 }
