@@ -28,8 +28,9 @@ use crate::lifecycle::{
     try_finalize_foreground_owners, try_finalize_terminating_namespace,
 };
 use crate::networking::{
-    DEFAULT_SERVICE_CIDR, ServiceNetworkAllocator, bootstrap_net_registry, on_pod_changed,
-    on_pod_deleted, on_service_deleted, reconcile_service,
+    DEFAULT_SERVICE_CIDR, ServiceNetworkAllocator, bootstrap_net_registry,
+    delete_mirrored_endpoint_slice, mirror_custom_endpoints, on_pod_changed, on_pod_deleted,
+    on_service_deleted, reconcile_service,
 };
 use crate::openapi::{
     build_openapi_v2, build_openapi_v3_gv, build_openapi_v3_index, compute_openapi_etag,
@@ -3877,6 +3878,9 @@ fn sync_after_write(
                 &ts,
             );
         }
+        ("v1", "endpoints") => {
+            mirror_custom_endpoints(&state.store, ns_name, name, obj, &ts);
+        }
         ("v1", "pods") => {
             schedule_and_bridge_k8s_pod(
                 &state.store,
@@ -3972,6 +3976,9 @@ fn sync_after_delete(
                 name,
                 obj,
             );
+        }
+        ("v1", "endpoints") => {
+            delete_mirrored_endpoint_slice(&state.store, ns_name, name);
         }
         ("v1", "pods") => {
             delete_bridged_native_pod(&state.store, ns_name, name);
