@@ -1110,7 +1110,7 @@ pub fn build_oci_config_json(
         json_escape(cwd),
         json_escape(root_path),
         root_readonly,
-        json_escape(&pod.name),
+        json_escape(&sanitize_oci_hostname(&pod.name)),
         mounts.join(
             ",
 "
@@ -1121,6 +1121,41 @@ pub fn build_oci_config_json(
         ),
         mappings_block
     )
+}
+
+/// Sanitizes a pod name into a valid Linux/RFC 1123 hostname (`<= 63` ASCII bytes,
+/// lowercase alphanumeric plus `-` and `.`, trimmed of leading/trailing `-` and `.`,
+/// falling back to `"pod"` if empty) so `crun` `sethostname(2)` never fails with `EINVAL`.
+pub(crate) fn sanitize_oci_hostname(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(63));
+    let mut prev_dot = false;
+    for ch in raw.chars() {
+        let lc = ch.to_ascii_lowercase();
+        if lc.is_ascii_lowercase() || lc.is_ascii_digit() || lc == '-' {
+            cleaned.push(lc);
+            prev_dot = false;
+        } else if lc == '.' {
+            if !prev_dot {
+                cleaned.push('.');
+                prev_dot = true;
+            }
+        } else {
+            cleaned.push('-');
+            prev_dot = false;
+        }
+    }
+    let trimmed = cleaned.trim_matches(|c| c == '-' || c == '.');
+    let truncated = if trimmed.len() > 63 {
+        &trimmed[..63]
+    } else {
+        trimmed
+    };
+    let final_name = truncated.trim_matches(|c| c == '-' || c == '.');
+    if final_name.is_empty() {
+        "pod".to_string()
+    } else {
+        final_name.to_string()
+    }
 }
 
 fn json_escape(s: &str) -> String {
@@ -1643,14 +1678,44 @@ mod oci_tests {
 
         let mut cids = collect_pod_oci_cids(&pod_dir);
         cids.sort();
-        assert_eq!(
-            cids,
-            vec!["tachyk-app-2", "tachyk-root-1", "tachyk-sidecar-3"]
-        );
+        assert_eq!(cids, vec!["tachyk-app-2", "tachyk-root-1", "tachyk-sidecar-3"]);
 
         cleanup_pod_oci_containers(&RuntimeBackendKind::Sandbox, &tmp, "dep-ns", "web-0");
         cleanup_pod_workdir(&tmp, "dep-ns", "web-0");
         assert!(!pod_dir.exists());
         let _ = fs::remove_dir_all(&tmp);
+    }
+    #[test]
+    fn sanitize_oci_hostname_enforces_linux_rfc1123_limits_and_fallback() {
+        assert_eq!(sanitize_oci_hostname("web-0"), "web-0");
+        assert_eq!(sanitize_oci_hostname("My_Pod.Name!"), "my-pod.name");
+        assert_eq!(sanitize_oci_hostname("---...---"), "pod");
+        assert_eq!(sanitize_oci_hostname(""), "pod");
+        let long_name = format!("{}-end", "a".repeat(70));
+        let sanitized = sanitize_oci_hostname(&long_name);
+        assert!(sanitized.len() <= 63);
+        assert!(!sanitized.starts_with('-'));
+        assert!(!sanitized.ends_with('-'));
+        assert!(!sanitized.starts_with('.'));
+        assert!(!sanitized.ends_with('.'));
+
+        let mut pod = sample_pod(BTreeMap::new());
+        pod.name = format!("UPPER_{}_trailing-", "x".repeat(65));
+        let cfg = build_oci_config_json(
+            "rootfs",
+            Path::new("/tmp"),
+            &[],
+            "/bin/true",
+            &[],
+            "node-1",
+            &pod,
+            0,
+            0,
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&cfg).unwrap();
+        let h = parsed["hostname"].as_str().unwrap();
+        assert!(h.len() <= 63);
+        assert!(h.starts_with("upper-"));
+        assert!(!h.ends_with('-'));
     }
 }

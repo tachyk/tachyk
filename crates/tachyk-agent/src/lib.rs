@@ -780,11 +780,7 @@ impl NodeAgent {
                                         }
                                     }
                                     agent
-                                        .publish_container_statuses(
-                                            &key_c,
-                                            &pod_state_c,
-                                            &statuses_c,
-                                        )
+                                        .publish_container_statuses(&key_c, &pod_state_c, &statuses_c)
                                         .await;
                                     tokio::select! {
                                         biased;
