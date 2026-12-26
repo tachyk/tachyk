@@ -283,16 +283,36 @@ pub(crate) struct OciExecTarget {
     pub root: Option<String>,
 }
 
+fn load_pod_and_ephemeral_statuses(
+    store: &Store,
+    ns: &str,
+    name: &str,
+) -> Vec<crate::pod_bridge::AgentContainerStatus> {
+    let mut statuses = Vec::new();
+    let key = crate::pod_bridge::pod_containers_key(ns, name);
+    if let Some(entry) = store.get(key.as_bytes())
+        && let Ok(mut list) =
+            serde_json::from_slice::<Vec<crate::pod_bridge::AgentContainerStatus>>(&entry.value)
+    {
+        statuses.append(&mut list);
+    }
+    let eph_key = crate::pod_bridge::pod_ephemeral_statuses_key(ns, name);
+    if let Some(entry) = store.get(eph_key.as_bytes())
+        && let Ok(mut list) =
+            serde_json::from_slice::<Vec<crate::pod_bridge::AgentContainerStatus>>(&entry.value)
+    {
+        statuses.append(&mut list);
+    }
+    statuses
+}
+
 pub(crate) fn resolve_container_exec_target(
     store: &Store,
     ns: &str,
     name: &str,
     container: Option<&str>,
 ) -> Option<OciExecTarget> {
-    let key = crate::pod_bridge::pod_containers_key(ns, name);
-    let entry = store.get(key.as_bytes())?;
-    let statuses: Vec<crate::pod_bridge::AgentContainerStatus> =
-        serde_json::from_slice(&entry.value).ok()?;
+    let statuses = load_pod_and_ephemeral_statuses(store, ns, name);
     let target = match container.filter(|c| !c.is_empty()) {
         Some(cname) => statuses.iter().find(|s| s.name == cname),
         None => statuses.first(),
@@ -362,10 +382,7 @@ fn resolve_container_log_info(
     name: &str,
     container: Option<&str>,
 ) -> Option<(String, bool)> {
-    let key = crate::pod_bridge::pod_containers_key(ns, name);
-    let entry = store.get(key.as_bytes())?;
-    let statuses: Vec<crate::pod_bridge::AgentContainerStatus> =
-        serde_json::from_slice(&entry.value).ok()?;
+    let statuses = load_pod_and_ephemeral_statuses(store, ns, name);
     let target = match container.filter(|c| !c.is_empty()) {
         Some(cname) => statuses.iter().find(|s| s.name == cname),
         None => statuses.first(),
@@ -395,6 +412,7 @@ fn format_file_log_bytes(raw: &str, tail_lines: Option<usize>) -> String {
 }
 
 pub(crate) async fn handle_pod_log(
+    mut req: Request<Incoming>,
     store: &Arc<Store>,
     log_registry: &Arc<PodLogRegistry>,
     ns: &str,
@@ -423,6 +441,147 @@ pub(crate) async fn handle_pod_log(
             .is_some_and(|v| v == "true" || v == "1"),
         follow: query.get("follow").is_some_and(|v| v == "true" || v == "1"),
     };
+
+    if is_websocket_upgrade(&req) {
+        let client_key = req
+            .headers()
+            .get(SEC_WEBSOCKET_KEY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let accept_key = websocket_accept_key(&client_key);
+        let negotiated = negotiate_subprotocol(
+            req.headers()
+                .get(SEC_WEBSOCKET_PROTOCOL)
+                .and_then(|v| v.to_str().ok()),
+            &["binary.k8s.io", "base64.binary.k8s.io"],
+        );
+        let on_upgrade = hyper::upgrade::on(&mut req);
+        let store_clone = Arc::clone(store);
+        let logs = Arc::clone(log_registry);
+        let ns_owned = ns.to_string();
+        let name_owned = name.to_string();
+        let container_owned = container.map(ToString::to_string);
+        let tail_lines = log_query.tail_lines;
+        let follow = log_query.follow;
+        let timestamps = log_query.timestamps;
+
+        tokio::spawn(async move {
+            let Ok(upgraded) = on_upgrade.await else {
+                return;
+            };
+            let mut ws = TokioIo::new(upgraded);
+            let opcode = if negotiated == Some("binary.k8s.io") {
+                WS_OP_BINARY
+            } else {
+                WS_OP_TEXT
+            };
+            let use_base64 = negotiated == Some("base64.binary.k8s.io");
+
+            let registry_key = match container_owned.as_deref() {
+                Some(c) if !c.is_empty() => format!("pods/{ns_owned}/{name_owned}/{c}"),
+                _ => format!("pods/{ns_owned}/{name_owned}"),
+            };
+            let buf = if let Some(b) = logs.get(&registry_key).await {
+                Some(b)
+            } else if container_owned.is_some() {
+                logs.get(&format!("pods/{ns_owned}/{name_owned}")).await
+            } else {
+                None
+            };
+
+            let send_chunk = |data: &[u8]| -> Vec<u8> {
+                if use_base64 {
+                    base64::engine::general_purpose::STANDARD
+                        .encode(data)
+                        .into_bytes()
+                } else {
+                    data.to_vec()
+                }
+            };
+
+            if let Some(b) = buf {
+                if follow {
+                    let (snapshot, mut rx) = b.follow(&log_query);
+                    for line in snapshot {
+                        let mut out = line.into_bytes();
+                        out.push(b'\n');
+                        let payload = send_chunk(&out);
+                        if write_ws_frame(&mut ws, opcode, &payload).await.is_err() {
+                            return;
+                        }
+                    }
+                    while let Ok(entry) = rx.recv().await {
+                        let mut out = entry.format_line(timestamps).into_bytes();
+                        out.push(b'\n');
+                        let payload = send_chunk(&out);
+                        if write_ws_frame(&mut ws, opcode, &payload).await.is_err() {
+                            return;
+                        }
+                    }
+                } else {
+                    let lines = b.query(&log_query);
+                    if !lines.is_empty() {
+                        let mut s = lines.join("\n");
+                        s.push('\n');
+                        let payload = send_chunk(s.as_bytes());
+                        let _ = write_ws_frame(&mut ws, opcode, &payload).await;
+                    }
+                }
+            } else {
+                let raw = if let Some((log_path, _)) = resolve_container_log_info(
+                    &store_clone,
+                    &ns_owned,
+                    &name_owned,
+                    container_owned.as_deref(),
+                ) {
+                    std::fs::read(&log_path)
+                        .ok()
+                        .filter(|b| !b.is_empty())
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .or_else(|| {
+                            read_synced_pod_log(
+                                &store_clone,
+                                &ns_owned,
+                                &name_owned,
+                                container_owned.as_deref(),
+                            )
+                        })
+                        .unwrap_or_default()
+                } else {
+                    read_synced_pod_log(
+                        &store_clone,
+                        &ns_owned,
+                        &name_owned,
+                        container_owned.as_deref(),
+                    )
+                    .unwrap_or_default()
+                };
+                let body_text = format_file_log_bytes(&raw, tail_lines);
+                if !body_text.is_empty() {
+                    let payload = send_chunk(body_text.as_bytes());
+                    let _ = write_ws_frame(&mut ws, opcode, &payload).await;
+                }
+            }
+            let _ = write_ws_frame(&mut ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
+        });
+
+        let mut resp = Response::new(ShimBody::Full(None));
+        *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+        *resp.version_mut() = version;
+        resp.headers_mut()
+            .insert(UPGRADE, HeaderValue::from_static("websocket"));
+        resp.headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+        if let Ok(val) = HeaderValue::from_str(&accept_key) {
+            resp.headers_mut().insert(SEC_WEBSOCKET_ACCEPT, val);
+        }
+        if let Some(proto) = negotiated {
+            resp.headers_mut()
+                .insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(proto));
+        }
+        return resp;
+    }
 
     let registry_key = match container {
         Some(c) if !c.is_empty() => format!("pods/{ns}/{name}/{c}"),
@@ -711,7 +870,18 @@ pub(crate) fn handle_pod_exec_or_attach(
         if is_attach {
             run_attach_session(&mut ws, &logs, &ns_owned, &name_owned, container.as_deref()).await;
         } else {
-            run_exec_session(&mut ws, command, exec_target, stdin, stdout, stderr).await;
+            let send_v4_status =
+                matches!(negotiated, Some("v4.channel.k8s.io" | "v5.channel.k8s.io"));
+            run_exec_session(
+                &mut ws,
+                command,
+                exec_target,
+                stdin,
+                stdout,
+                stderr,
+                send_v4_status,
+            )
+            .await;
         }
     });
 
@@ -749,6 +919,7 @@ async fn run_exec_session<IO>(
     stdin: bool,
     stdout: bool,
     stderr: bool,
+    send_v4_status: bool,
 ) where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -843,26 +1014,31 @@ async fn run_exec_session<IO>(
     }
 
     let normalized_exit = normalize_k8s_exit_code(exit_code);
-    let status_json = if normalized_exit == 0 {
-        json!({
-            "metadata": {},
-            "status": "Success"
-        })
-    } else {
-        json!({
-            "metadata": {},
-            "status": "Failure",
-            "message": format!("command terminated with exit code {normalized_exit}"),
-            "reason": "NonZeroExitCode",
-            "details": {
-                "causes": [{
-                    "reason": "ExitCode",
-                    "message": normalized_exit.to_string()
-                }]
-            }
-        })
-    };
-    let _ = write_ws_channel_frame(ws, CHANNEL_ERROR, status_json.to_string().as_bytes()).await;
+    if send_v4_status {
+        let status_json = if normalized_exit == 0 {
+            json!({
+                "metadata": {},
+                "status": "Success"
+            })
+        } else {
+            json!({
+                "metadata": {},
+                "status": "Failure",
+                "message": format!("command terminated with exit code {normalized_exit}"),
+                "reason": "NonZeroExitCode",
+                "details": {
+                    "causes": [{
+                        "reason": "ExitCode",
+                        "message": normalized_exit.to_string()
+                    }]
+                }
+            })
+        };
+        let _ = write_ws_channel_frame(ws, CHANNEL_ERROR, status_json.to_string().as_bytes()).await;
+    } else if normalized_exit != 0 {
+        let msg = format!("command terminated with exit code {normalized_exit}");
+        let _ = write_ws_channel_frame(ws, CHANNEL_ERROR, msg.as_bytes()).await;
+    }
     let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
 }
 
@@ -1837,5 +2013,115 @@ mod exec_tests {
         assert_eq!(normalize_k8s_exit_code(-124), 124);
         assert_eq!(normalize_k8s_exit_code(-1), 1);
         assert_eq!(normalize_k8s_exit_code(-999), 255);
+    }
+
+    #[tokio::test]
+    async fn exec_v1_omits_status_frame_on_exit_zero_while_v4_sends_it() {
+        let (mut client_v1, mut server_v1) = tokio::io::duplex(4096);
+        let cmd = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "printf polo".to_string(),
+        ];
+        let srv = tokio::spawn(async move {
+            run_exec_session(&mut server_v1, cmd, None, false, true, true, false).await;
+        });
+        let mut frames_v1 = Vec::new();
+        while let Ok(Some((op, payload))) = read_ws_frame(&mut client_v1).await {
+            if op == WS_OP_CLOSE {
+                break;
+            }
+            frames_v1.push(payload);
+        }
+        let _ = srv.await;
+        assert!(!frames_v1.is_empty(), "expected stdout frame on v1");
+        assert!(
+            frames_v1.iter().all(|f| f.first() == Some(&CHANNEL_STDOUT)),
+            "v1 exec must not emit CHANNEL_ERROR on exit 0: {:?}",
+            frames_v1
+        );
+
+        let (mut client_v4, mut server_v4) = tokio::io::duplex(4096);
+        let cmd4 = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "printf polo".to_string(),
+        ];
+        let srv4 = tokio::spawn(async move {
+            run_exec_session(&mut server_v4, cmd4, None, false, true, true, true).await;
+        });
+        let mut frames_v4 = Vec::new();
+        while let Ok(Some((op, payload))) = read_ws_frame(&mut client_v4).await {
+            if op == WS_OP_CLOSE {
+                break;
+            }
+            frames_v4.push(payload);
+        }
+        let _ = srv4.await;
+        assert!(
+            frames_v4.iter().any(|f| f.first() == Some(&CHANNEL_ERROR)),
+            "v4 exec must emit CHANNEL_ERROR status frame on exit 0"
+        );
+    }
+
+    #[test]
+    fn ephemeral_container_log_and_exec_target_resolve_from_ephemeral_statuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "target-pod", "namespace": "default" },
+            "spec": {
+                "containers": [{ "name": "main", "image": "busybox" }],
+                "ephemeralContainers": [{
+                    "name": "debugger",
+                    "image": "busybox",
+                    "command": ["sh", "-c", "echo polo"]
+                }]
+            }
+        });
+        crate::pod_bridge::sync_ephemeral_container_specs(
+            &store,
+            "default",
+            "target-pod",
+            &pod,
+            6443,
+        );
+        let specs_key = crate::pod_bridge::pod_ephemeral_specs_key("default", "target-pod");
+        let raw_specs = store
+            .get(specs_key.as_bytes())
+            .expect("ephemeral specs stored");
+        let specs: Value = serde_json::from_slice(&raw_specs.value).unwrap();
+        assert_eq!(specs[0]["name"], "debugger");
+        assert_eq!(specs[0]["command"][2], "echo polo");
+
+        let eph_statuses = json!([{
+            "name": "debugger",
+            "image": "busybox",
+            "state": "running",
+            "ready": true,
+            "started": true,
+            "log_path": "/tmp/debugger.log",
+            "oci_binary": "/usr/bin/crun",
+            "oci_container_id": "tachyk-eph-debugger"
+        }]);
+        store
+            .put(
+                crate::pod_bridge::pod_ephemeral_statuses_key("default", "target-pod").into_bytes(),
+                serde_json::to_vec(&eph_statuses).unwrap(),
+            )
+            .unwrap();
+
+        let (lp, terminated) =
+            resolve_container_log_info(&store, "default", "target-pod", Some("debugger"))
+                .expect("ephemeral log info");
+        assert_eq!(lp, "/tmp/debugger.log");
+        assert!(!terminated);
+
+        let target =
+            resolve_container_exec_target(&store, "default", "target-pod", Some("debugger"))
+                .expect("ephemeral exec target");
+        assert_eq!(target.container_id, "tachyk-eph-debugger");
     }
 }

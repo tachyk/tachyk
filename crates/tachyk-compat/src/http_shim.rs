@@ -2028,6 +2028,7 @@ async fn dispatch_request(
         match sub {
             "log" if method == Method::GET => {
                 return handle_pod_log(
+                    req,
                     &state.store,
                     &state.config.log_registry,
                     ns,
@@ -2239,6 +2240,13 @@ async fn dispatch_request(
                             );
                         }
                     }
+                    crate::pod_bridge::sync_ephemeral_container_specs(
+                        &state.store,
+                        ns,
+                        name,
+                        &pod_obj,
+                        state.listen_port,
+                    );
                 }
             } else if let Some(new_containers) = incoming
                 .get("spec")
