@@ -367,9 +367,8 @@ pub(crate) fn decode_k8s_protobuf(
         "MutatingAdmissionPolicyBinding" => {
             decode_mutating_admission_policy_binding(raw, &mut root)?
         }
-        "ValidatingWebhookConfiguration" | "MutatingWebhookConfiguration" => {
-            decode_webhook_configuration(raw, &mut root)?
-        }
+        "ValidatingWebhookConfiguration" => decode_webhook_configuration(raw, &mut root, false)?,
+        "MutatingWebhookConfiguration" => decode_webhook_configuration(raw, &mut root, true)?,
         _ => decode_generic_metadata_only(raw, &mut root)?,
     }
 
@@ -3159,7 +3158,63 @@ fn decode_mutating_admission_policy_binding(
     Ok(())
 }
 
-fn decode_webhook_configuration(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+fn decode_match_condition(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut m, "name", r.read_string()?),
+            (2, 2) => insert_non_empty(&mut m, "expression", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_webhook_client_config(buf: &[u8]) -> Result<Value, String> {
+    let mut cr = PbReader::new(buf);
+    let mut cc = Map::new();
+    while !cr.is_eof() {
+        let (cf, cwt) = cr.read_tag()?;
+        match (cf, cwt) {
+            (1, 2) => {
+                let mut svr = PbReader::new(cr.read_bytes()?);
+                let mut svm = Map::new();
+                while !svr.is_eof() {
+                    let (svf, svwt) = svr.read_tag()?;
+                    match (svf, svwt) {
+                        (1, 2) => insert_non_empty(&mut svm, "namespace", svr.read_string()?),
+                        (2, 2) => insert_non_empty(&mut svm, "name", svr.read_string()?),
+                        (3, 2) => insert_non_empty(&mut svm, "path", svr.read_string()?),
+                        (4, 0) => {
+                            svm.insert("port".to_string(), json!(svr.read_varint()? as i32));
+                        }
+                        _ => svr.skip_field(svwt)?,
+                    }
+                }
+                if !svm.is_empty() {
+                    cc.insert("service".to_string(), Value::Object(svm));
+                }
+            }
+            (2, 2) => {
+                let ca = cr.read_bytes()?;
+                if !ca.is_empty() {
+                    cc.insert("caBundle".to_string(), Value::String(BASE64_STD.encode(ca)));
+                }
+            }
+            (3, 2) => insert_non_empty(&mut cc, "url", cr.read_string()?),
+            _ => cr.skip_field(cwt)?,
+        }
+    }
+    Ok(Value::Object(cc))
+}
+
+fn decode_webhook_configuration(
+    raw: &[u8],
+    root: &mut Map<String, Value>,
+    is_mutating: bool,
+) -> Result<(), String> {
     let mut r = PbReader::new(raw);
     let mut webhooks = Vec::new();
     while !r.is_eof() {
@@ -3173,65 +3228,15 @@ fn decode_webhook_configuration(raw: &[u8], root: &mut Map<String, Value>) -> Re
                 let mut wm = Map::new();
                 let mut rules = Vec::new();
                 let mut review_versions = Vec::new();
+                let mut match_conditions = Vec::new();
                 while !wr.is_eof() {
                     let (wf, wwt) = wr.read_tag()?;
                     match (wf, wwt) {
                         (1, 2) => insert_non_empty(&mut wm, "name", wr.read_string()?),
                         (2, 2) => {
-                            let mut cr = PbReader::new(wr.read_bytes()?);
-                            let mut cc = Map::new();
-                            while !cr.is_eof() {
-                                let (cf, cwt) = cr.read_tag()?;
-                                match (cf, cwt) {
-                                    (1, 2) => insert_non_empty(&mut cc, "url", cr.read_string()?),
-                                    (2, 2) => {
-                                        let mut svr = PbReader::new(cr.read_bytes()?);
-                                        let mut svm = Map::new();
-                                        while !svr.is_eof() {
-                                            let (svf, svwt) = svr.read_tag()?;
-                                            match (svf, svwt) {
-                                                (1, 2) => insert_non_empty(
-                                                    &mut svm,
-                                                    "namespace",
-                                                    svr.read_string()?,
-                                                ),
-                                                (2, 2) => insert_non_empty(
-                                                    &mut svm,
-                                                    "name",
-                                                    svr.read_string()?,
-                                                ),
-                                                (3, 2) => insert_non_empty(
-                                                    &mut svm,
-                                                    "path",
-                                                    svr.read_string()?,
-                                                ),
-                                                (4, 0) => {
-                                                    svm.insert(
-                                                        "port".to_string(),
-                                                        json!(svr.read_varint()? as i32),
-                                                    );
-                                                }
-                                                _ => svr.skip_field(svwt)?,
-                                            }
-                                        }
-                                        if !svm.is_empty() {
-                                            cc.insert("service".to_string(), Value::Object(svm));
-                                        }
-                                    }
-                                    (3, 2) => {
-                                        let ca = cr.read_bytes()?;
-                                        if !ca.is_empty() {
-                                            cc.insert(
-                                                "caBundle".to_string(),
-                                                Value::String(BASE64_STD.encode(ca)),
-                                            );
-                                        }
-                                    }
-                                    _ => cr.skip_field(cwt)?,
-                                }
-                            }
-                            if !cc.is_empty() {
-                                wm.insert("clientConfig".to_string(), Value::Object(cc));
+                            let cc = decode_webhook_client_config(wr.read_bytes()?)?;
+                            if cc.as_object().is_some_and(|o| !o.is_empty()) {
+                                wm.insert("clientConfig".to_string(), cc);
                             }
                         }
                         (3, 2) => rules.push(decode_rule_with_operations(wr.read_bytes()?)?),
@@ -3251,10 +3256,31 @@ fn decode_webhook_configuration(raw: &[u8], root: &mut Map<String, Value>) -> Re
                         }
                         (8, 2) => review_versions.push(Value::String(wr.read_string()?)),
                         (9, 2) => insert_non_empty(&mut wm, "matchPolicy", wr.read_string()?),
-                        (10, 2) => {
+                        (10, 2) if is_mutating => {
+                            insert_non_empty(&mut wm, "reinvocationPolicy", wr.read_string()?)
+                        }
+                        (10, 2) if !is_mutating => {
                             let sel = decode_label_selector(wr.read_bytes()?)?;
                             if sel.as_object().is_some_and(|o| !o.is_empty()) {
                                 wm.insert("objectSelector".to_string(), sel);
+                            }
+                        }
+                        (11, 2) if is_mutating => {
+                            let sel = decode_label_selector(wr.read_bytes()?)?;
+                            if sel.as_object().is_some_and(|o| !o.is_empty()) {
+                                wm.insert("objectSelector".to_string(), sel);
+                            }
+                        }
+                        (11, 2) if !is_mutating => {
+                            let mc = decode_match_condition(wr.read_bytes()?)?;
+                            if mc.as_object().is_some_and(|o| !o.is_empty()) {
+                                match_conditions.push(mc);
+                            }
+                        }
+                        (12, 2) if is_mutating => {
+                            let mc = decode_match_condition(wr.read_bytes()?)?;
+                            if mc.as_object().is_some_and(|o| !o.is_empty()) {
+                                match_conditions.push(mc);
                             }
                         }
                         _ => wr.skip_field(wwt)?,
@@ -3267,6 +3293,12 @@ fn decode_webhook_configuration(raw: &[u8], root: &mut Map<String, Value>) -> Re
                     wm.insert(
                         "admissionReviewVersions".to_string(),
                         Value::Array(review_versions),
+                    );
+                }
+                if !match_conditions.is_empty() {
+                    wm.insert(
+                        "matchConditions".to_string(),
+                        Value::Array(match_conditions),
                     );
                 }
                 if !wm.is_empty() {
@@ -3695,5 +3727,152 @@ mod tests {
             decoded["status"]["startTime"]
         );
         assert_eq!(decoded["status"]["conditions"][0]["type"], "Ready");
+    }
+
+    #[test]
+    fn decode_mutating_webhook_configuration_protobuf_with_binary_ca_bundle() {
+        let mut meta = Vec::new();
+        write_bytes_field(&mut meta, 1, b"e2e-mutating-webhook");
+
+        let mut svc = Vec::new();
+        write_bytes_field(&mut svc, 1, b"webhook-ns");
+        write_bytes_field(&mut svc, 2, b"webhook-svc");
+        write_bytes_field(&mut svc, 3, b"/mutate-pods");
+        write_varint(&mut svc, 4 << 3);
+        write_varint(&mut svc, 443);
+
+        // Raw non-UTF8 DER/binary CA bundle bytes (must base64-encode, never read as UTF-8).
+        let raw_ca: Vec<u8> = vec![0x30, 0x82, 0x01, 0x0a, 0xff, 0xfe, 0x00, 0x80, 0xab, 0xcd];
+
+        // WebhookClientConfig: 1 = service, 2 = caBundle (bytes), 3 = url.
+        let mut client_cfg = Vec::new();
+        write_bytes_field(&mut client_cfg, 1, &svc);
+        write_bytes_field(&mut client_cfg, 2, &raw_ca);
+
+        let mut rule = Vec::new();
+        write_bytes_field(&mut rule, 1, b"");
+        write_bytes_field(&mut rule, 2, b"v1");
+        write_bytes_field(&mut rule, 3, b"pods");
+        write_bytes_field(&mut rule, 4, b"Namespaced");
+
+        let mut rwo = Vec::new();
+        write_bytes_field(&mut rwo, 1, b"CREATE");
+        write_bytes_field(&mut rwo, 1, b"UPDATE");
+        write_bytes_field(&mut rwo, 2, &rule);
+
+        let mut lbl_entry = Vec::new();
+        write_bytes_field(&mut lbl_entry, 1, b"app");
+        write_bytes_field(&mut lbl_entry, 2, b"target");
+        let mut obj_sel = Vec::new();
+        write_bytes_field(&mut obj_sel, 1, &lbl_entry);
+
+        let mut mc = Vec::new();
+        write_bytes_field(&mut mc, 1, b"exclude-system");
+        write_bytes_field(&mut mc, 2, b"object.metadata.namespace != 'kube-system'");
+
+        // MutatingWebhook: 10 = reinvocationPolicy, 11 = objectSelector, 12 = matchConditions.
+        let mut wh = Vec::new();
+        write_bytes_field(&mut wh, 1, b"mutate.example.com");
+        write_bytes_field(&mut wh, 2, &client_cfg);
+        write_bytes_field(&mut wh, 3, &rwo);
+        write_bytes_field(&mut wh, 4, b"Fail");
+        write_bytes_field(&mut wh, 6, b"None");
+        write_varint(&mut wh, 7 << 3);
+        write_varint(&mut wh, 10);
+        write_bytes_field(&mut wh, 8, b"v1");
+        write_bytes_field(&mut wh, 9, b"Equivalent");
+        write_bytes_field(&mut wh, 10, b"Never");
+        write_bytes_field(&mut wh, 11, &obj_sel);
+        write_bytes_field(&mut wh, 12, &mc);
+
+        let mut cfg_raw = Vec::new();
+        write_bytes_field(&mut cfg_raw, 1, &meta);
+        write_bytes_field(&mut cfg_raw, 2, &wh);
+
+        let wire = wrap_unknown(
+            "admissionregistration.k8s.io/v1",
+            "MutatingWebhookConfiguration",
+            &cfg_raw,
+        );
+        let decoded = decode_k8s_protobuf(
+            &wire,
+            "admissionregistration.k8s.io/v1",
+            "MutatingWebhookConfiguration",
+        )
+        .expect("MutatingWebhookConfiguration with binary caBundle must decode");
+
+        assert_eq!(decoded["metadata"]["name"], "e2e-mutating-webhook");
+        let w = &decoded["webhooks"][0];
+        assert_eq!(w["name"], "mutate.example.com");
+        assert_eq!(w["clientConfig"]["service"]["namespace"], "webhook-ns");
+        assert_eq!(w["clientConfig"]["service"]["name"], "webhook-svc");
+        assert_eq!(w["clientConfig"]["service"]["path"], "/mutate-pods");
+        assert_eq!(w["clientConfig"]["service"]["port"], 443);
+        assert_eq!(w["clientConfig"]["caBundle"], BASE64_STD.encode(&raw_ca));
+        assert_eq!(w["rules"][0]["operations"][0], "CREATE");
+        assert_eq!(w["rules"][0]["resources"][0], "pods");
+        assert_eq!(w["rules"][0]["scope"], "Namespaced");
+        assert_eq!(w["failurePolicy"], "Fail");
+        assert_eq!(w["sideEffects"], "None");
+        assert_eq!(w["timeoutSeconds"], 10);
+        assert_eq!(w["admissionReviewVersions"][0], "v1");
+        assert_eq!(w["matchPolicy"], "Equivalent");
+        assert_eq!(w["reinvocationPolicy"], "Never");
+        assert_eq!(w["objectSelector"]["matchLabels"]["app"], "target");
+        assert_eq!(w["matchConditions"][0]["name"], "exclude-system");
+    }
+
+    #[test]
+    fn decode_validating_webhook_configuration_protobuf_with_url_and_object_selector() {
+        let mut meta = Vec::new();
+        write_bytes_field(&mut meta, 1, b"e2e-validating-webhook");
+
+        let raw_ca = b"-----BEGIN CERTIFICATE-----\nMIIB\x80\xff\n-----END CERTIFICATE-----";
+        let mut client_cfg = Vec::new();
+        write_bytes_field(&mut client_cfg, 2, raw_ca);
+        write_bytes_field(&mut client_cfg, 3, b"https://127.0.0.1:8443/validate");
+
+        let mut lbl_entry = Vec::new();
+        write_bytes_field(&mut lbl_entry, 1, b"env");
+        write_bytes_field(&mut lbl_entry, 2, b"prod");
+        let mut obj_sel = Vec::new();
+        write_bytes_field(&mut obj_sel, 1, &lbl_entry);
+
+        let mut mc = Vec::new();
+        write_bytes_field(&mut mc, 1, b"only-create");
+        write_bytes_field(&mut mc, 2, b"request.operation == 'CREATE'");
+
+        // ValidatingWebhook: 10 = objectSelector, 11 = matchConditions.
+        let mut wh = Vec::new();
+        write_bytes_field(&mut wh, 1, b"validate.example.com");
+        write_bytes_field(&mut wh, 2, &client_cfg);
+        write_bytes_field(&mut wh, 4, b"Ignore");
+        write_bytes_field(&mut wh, 6, b"None");
+        write_bytes_field(&mut wh, 8, b"v1");
+        write_bytes_field(&mut wh, 10, &obj_sel);
+        write_bytes_field(&mut wh, 11, &mc);
+
+        let mut cfg_raw = Vec::new();
+        write_bytes_field(&mut cfg_raw, 1, &meta);
+        write_bytes_field(&mut cfg_raw, 2, &wh);
+
+        let wire = wrap_unknown(
+            "admissionregistration.k8s.io/v1",
+            "ValidatingWebhookConfiguration",
+            &cfg_raw,
+        );
+        let decoded = decode_k8s_protobuf(
+            &wire,
+            "admissionregistration.k8s.io/v1",
+            "ValidatingWebhookConfiguration",
+        )
+        .expect("ValidatingWebhookConfiguration must decode");
+
+        assert_eq!(decoded["metadata"]["name"], "e2e-validating-webhook");
+        let w = &decoded["webhooks"][0];
+        assert_eq!(w["clientConfig"]["url"], "https://127.0.0.1:8443/validate");
+        assert_eq!(w["clientConfig"]["caBundle"], BASE64_STD.encode(raw_ca));
+        assert_eq!(w["objectSelector"]["matchLabels"]["env"], "prod");
+        assert_eq!(w["matchConditions"][0]["name"], "only-create");
     }
 }
