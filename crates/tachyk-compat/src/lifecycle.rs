@@ -240,8 +240,11 @@ fn is_workload_controller_key(key: &str) -> bool {
     }
     matches!(
         (parts[0], parts[1], parts[2]),
-        ("apps", "v1", "deployments" | "replicasets" | "statefulsets" | "daemonsets")
-            | ("batch", "v1", "jobs" | "cronjobs")
+        (
+            "apps",
+            "v1",
+            "deployments" | "replicasets" | "statefulsets" | "daemonsets"
+        ) | ("batch", "v1", "jobs" | "cronjobs")
     ) || (parts[0] == "v1" && parts[1] == "replicationcontrollers")
 }
 
@@ -282,7 +285,7 @@ pub(crate) fn purge_namespace_resources(
     }
 
     let mut remaining = 0usize;
-    for (key, key_str, mut obj) in controllers.into_iter().chain(others.into_iter()) {
+    for (key, key_str, mut obj) in controllers.into_iter().chain(others) {
         if has_finalizers(&obj) {
             if !has_deletion_timestamp(&obj) {
                 set_deletion_timestamp(&mut obj, ts);
@@ -603,10 +606,16 @@ mod tests {
             .unwrap();
         // Seed both a bridged native pod and an orphaned native pod in ephemeral-ns.
         store
-            .put(b"pods/ephemeral-ns/marker-pod".to_vec(), b"native1".to_vec())
+            .put(
+                b"pods/ephemeral-ns/marker-pod".to_vec(),
+                b"native1".to_vec(),
+            )
             .unwrap();
         store
-            .put(b"pods/ephemeral-ns/orphan-pod".to_vec(), b"native2".to_vec())
+            .put(
+                b"pods/ephemeral-ns/orphan-pod".to_vec(),
+                b"native2".to_vec(),
+            )
             .unwrap();
         store
             .put(
@@ -627,7 +636,11 @@ mod tests {
         );
         assert_eq!(remaining, 0);
         assert!(store.list_prefix(b"pods/ephemeral-ns/").is_empty());
-        assert!(store.list_prefix(b"pod_containers/ephemeral-ns/").is_empty());
+        assert!(
+            store
+                .list_prefix(b"pod_containers/ephemeral-ns/")
+                .is_empty()
+        );
         assert!(
             store
                 .get(b"k8s/apps/v1/deployments/ephemeral-ns/marker")
