@@ -411,6 +411,40 @@ fn delete_service_ip_address(store: &Store, svc_obj: &Value) {
 
 /// Reconciles Endpoints, discovery.k8s.io/v1 EndpointSlice, networking.k8s.io/v1 IPAddress,
 /// and tachyk-net EndpointRegistry after a Service mutation.
+fn delete_controller_managed_slices(
+    store: &Store,
+    ns: &str,
+    svc_name: &str,
+    keep_names: &[String],
+) {
+    let prefix = format!("k8s/discovery.k8s.io/v1/endpointslices/{ns}/");
+    for entry in store.list_prefix(prefix.as_bytes()) {
+        let Ok(obj) = serde_json::from_slice::<Value>(&entry.value) else {
+            continue;
+        };
+        let md = obj.get("metadata");
+        let labels = md.and_then(|m| m.get("labels"));
+        let is_for_svc = labels
+            .and_then(|l| l.get("kubernetes.io/service-name"))
+            .and_then(Value::as_str)
+            == Some(svc_name);
+        let managed_by_ctrl = labels
+            .and_then(|l| l.get("endpointslice.kubernetes.io/managed-by"))
+            .and_then(Value::as_str)
+            == Some("endpointslice-controller.k8s.io");
+        if !is_for_svc || !managed_by_ctrl {
+            continue;
+        }
+        let name = md
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !keep_names.iter().any(|k| k == name) {
+            let _ = store.delete(&entry.key);
+        }
+    }
+}
+
 pub(crate) fn reconcile_service(
     store: &Store,
     registry: &EndpointRegistry,
@@ -419,6 +453,7 @@ pub(crate) fn reconcile_service(
     svc_obj: &Value,
     ts: &str,
 ) {
+    let is_external_name = extract_external_name(svc_obj).is_some();
     if let Some((ens, ename, target)) = extract_external_name(svc_obj) {
         registry.upsert_external_name(ens, ename, target);
         registry.remove_service(&format!("services/{ns}/{svc_name}"));
@@ -428,8 +463,18 @@ pub(crate) fn reconcile_service(
             registry.upsert_service(key, net_svc);
         }
     }
+    if let Ok(raw) = serde_json::to_vec(svc_obj) {
+        registry.upsert_k8s_service_json(format!("k8s/v1/services/{ns}/{svc_name}"), &raw);
+    }
 
     sync_service_ip_address(store, ns, svc_name, svc_obj, ts);
+
+    if is_external_name {
+        let ep_key = format!("k8s/v1/endpoints/{ns}/{svc_name}");
+        let _ = store.delete(ep_key.as_bytes());
+        delete_controller_managed_slices(store, ns, svc_name, &[]);
+        return;
+    }
 
     let Some(selector) = svc_obj
         .get("spec")
@@ -454,14 +499,31 @@ pub(crate) fn reconcile_service(
     let svc_ports = extract_service_ports(svc_obj);
     let matched_pods = find_matching_pods(store, ns, selector);
 
-    // 1. Upsert v1/Endpoints (ready -> addresses, not-ready -> notReadyAddresses unless publishNotReadyAddresses)
+    // Group matched pods by their per-pod resolved port set (name, protocol, target_port).
+    // Pods that do not declare a named targetPort omit that port rather than inheriting another pod's port.
+    type PortTuple = (String, String, u16);
+    let mut groups: BTreeMap<Vec<PortTuple>, Vec<&MatchedPod>> = BTreeMap::new();
+    for pod in &matched_pods {
+        let resolved: Vec<PortTuple> = svc_ports
+            .iter()
+            .filter_map(|sp| {
+                resolve_target_port_for_pod(sp, pod)
+                    .map(|p| (sp.name.clone(), sp.protocol.clone(), p))
+            })
+            .collect();
+        if !svc_ports.is_empty() && resolved.is_empty() {
+            continue;
+        }
+        groups.entry(resolved).or_default().push(pod);
+    }
+
+    // 1. Upsert v1/Endpoints (one subset per distinct resolved port set)
     let ep_key = format!("k8s/v1/endpoints/{ns}/{svc_name}");
-    let subsets = if matched_pods.is_empty() {
-        Vec::new()
-    } else {
+    let mut subsets = Vec::with_capacity(groups.len());
+    for (port_tuples, pods) in &groups {
         let mut ready_addrs = Vec::new();
         let mut not_ready_addrs = Vec::new();
-        for p in &matched_pods {
+        for p in pods {
             let mut addr = json!({
                 "ip": p.ip,
                 "targetRef": {
@@ -476,22 +538,26 @@ pub(crate) fn reconcile_service(
             {
                 m.insert("nodeName".to_string(), json!(p.node_name));
             }
+            if let Some(ref h) = p.hostname
+                && let Some(m) = addr.as_object_mut()
+            {
+                m.insert("hostname".to_string(), json!(h));
+            }
             if p.ready || publish_not_ready {
                 ready_addrs.push(addr);
             } else {
                 not_ready_addrs.push(addr);
             }
         }
-        let ports: Vec<Value> = svc_ports
+        let ports: Vec<Value> = port_tuples
             .iter()
-            .map(|sp| {
-                let resolved_port = resolve_target_port_for_pods(sp, &matched_pods);
+            .map(|(pname, proto, port)| {
                 let mut m = Map::new();
-                if !sp.name.is_empty() {
-                    m.insert("name".to_string(), json!(sp.name));
+                if !pname.is_empty() {
+                    m.insert("name".to_string(), json!(pname));
                 }
-                m.insert("port".to_string(), json!(resolved_port));
-                m.insert("protocol".to_string(), json!(sp.protocol));
+                m.insert("port".to_string(), json!(port));
+                m.insert("protocol".to_string(), json!(proto));
                 Value::Object(m)
             })
             .collect();
@@ -506,8 +572,8 @@ pub(crate) fn reconcile_service(
             );
         }
         subset.insert("ports".to_string(), Value::Array(ports));
-        vec![Value::Object(subset)]
-    };
+        subsets.push(Value::Object(subset));
+    }
     let ep_obj = json!({
         "apiVersion": "v1",
         "kind": "Endpoints",
@@ -528,44 +594,7 @@ pub(crate) fn reconcile_service(
         serde_json::to_vec(&ep_obj).unwrap_or_default(),
     );
 
-    // 2. Upsert discovery.k8s.io/v1 EndpointSlice
-    let slice_key = format!("k8s/discovery.k8s.io/v1/endpointslices/{ns}/{svc_name}");
-    let endpoints: Vec<Value> = matched_pods
-        .iter()
-        .map(|p| {
-            let mut ep = json!({
-                "addresses": [p.ip],
-                "conditions": {
-                    "ready": p.ready && !p.terminating,
-                    "serving": p.ready,
-                    "terminating": p.terminating
-                },
-                "targetRef": {
-                    "kind": "Pod",
-                    "namespace": ns,
-                    "name": p.name,
-                    "uid": p.uid
-                }
-            });
-            if !p.node_name.is_empty()
-                && let Some(m) = ep.as_object_mut()
-            {
-                m.insert("nodeName".to_string(), json!(p.node_name));
-            }
-            ep
-        })
-        .collect();
-    let slice_ports: Vec<Value> = svc_ports
-        .iter()
-        .map(|sp| {
-            let resolved_port = resolve_target_port_for_pods(sp, &matched_pods);
-            json!({
-                "name": sp.name,
-                "protocol": sp.protocol,
-                "port": resolved_port
-            })
-        })
-        .collect();
+    // 2. Upsert discovery.k8s.io/v1 EndpointSlice(s) — one slice per distinct port group.
     let mut owner_refs = Vec::new();
     if !svc_uid.is_empty() {
         owner_refs.push(json!({
@@ -577,29 +606,119 @@ pub(crate) fn reconcile_service(
             "blockOwnerDeletion": true
         }));
     }
-    let slice_obj = json!({
-        "apiVersion": "discovery.k8s.io/v1",
-        "kind": "EndpointSlice",
-        "metadata": {
-            "name": svc_name,
-            "namespace": ns,
-            "uid": format!("es-{ns}-{svc_name}"),
-            "creationTimestamp": ts,
-            "resourceVersion": (store.status().revision + 1).to_string(),
-            "labels": {
-                "kubernetes.io/service-name": svc_name,
-                "endpointslice.kubernetes.io/managed-by": "tachyk-endpointslice-controller"
+
+    let mut written_slice_names: Vec<String> = Vec::new();
+    if groups.is_empty() {
+        let slice_name = svc_name.to_string();
+        let slice_key = format!("k8s/discovery.k8s.io/v1/endpointslices/{ns}/{slice_name}");
+        let slice_ports: Vec<Value> = svc_ports
+            .iter()
+            .filter(|sp| sp.target_port_name.is_none())
+            .map(|sp| {
+                json!({
+                    "name": sp.name,
+                    "protocol": sp.protocol,
+                    "port": sp.target_port
+                })
+            })
+            .collect();
+        let slice_obj = json!({
+            "apiVersion": "discovery.k8s.io/v1",
+            "kind": "EndpointSlice",
+            "metadata": {
+                "name": slice_name,
+                "namespace": ns,
+                "uid": format!("es-{ns}-{slice_name}"),
+                "creationTimestamp": ts,
+                "resourceVersion": (store.status().revision + 1).to_string(),
+                "labels": {
+                    "kubernetes.io/service-name": svc_name,
+                    "endpointslice.kubernetes.io/managed-by": "endpointslice-controller.k8s.io"
+                },
+                "ownerReferences": owner_refs
             },
-            "ownerReferences": owner_refs
-        },
-        "addressType": "IPv4",
-        "endpoints": endpoints,
-        "ports": slice_ports
-    });
-    let _ = store.put(
-        slice_key.into_bytes(),
-        serde_json::to_vec(&slice_obj).unwrap_or_default(),
-    );
+            "addressType": "IPv4",
+            "endpoints": [],
+            "ports": slice_ports
+        });
+        let raw = serde_json::to_vec(&slice_obj).unwrap_or_default();
+        registry.upsert_k8s_endpoint_slice_json(slice_key.clone(), &raw);
+        let _ = store.put(slice_key.into_bytes(), raw);
+        written_slice_names.push(slice_name);
+    } else {
+        for (idx, (port_tuples, pods)) in groups.iter().enumerate() {
+            let slice_name = if idx == 0 {
+                svc_name.to_string()
+            } else {
+                format!("{svc_name}-{idx}")
+            };
+            let slice_key = format!("k8s/discovery.k8s.io/v1/endpointslices/{ns}/{slice_name}");
+            let endpoints: Vec<Value> = pods
+                .iter()
+                .map(|p| {
+                    let mut ep = json!({
+                        "addresses": [p.ip],
+                        "conditions": {
+                            "ready": (p.ready || publish_not_ready) && !p.terminating,
+                            "serving": p.ready,
+                            "terminating": p.terminating
+                        },
+                        "targetRef": {
+                            "kind": "Pod",
+                            "namespace": ns,
+                            "name": p.name,
+                            "uid": p.uid
+                        }
+                    });
+                    if !p.node_name.is_empty()
+                        && let Some(m) = ep.as_object_mut()
+                    {
+                        m.insert("nodeName".to_string(), json!(p.node_name));
+                    }
+                    if let Some(ref h) = p.hostname
+                        && let Some(m) = ep.as_object_mut()
+                    {
+                        m.insert("hostname".to_string(), json!(h));
+                    }
+                    ep
+                })
+                .collect();
+            let slice_ports: Vec<Value> = port_tuples
+                .iter()
+                .map(|(pname, proto, port)| {
+                    json!({
+                        "name": pname,
+                        "protocol": proto,
+                        "port": port
+                    })
+                })
+                .collect();
+            let slice_obj = json!({
+                "apiVersion": "discovery.k8s.io/v1",
+                "kind": "EndpointSlice",
+                "metadata": {
+                    "name": slice_name,
+                    "namespace": ns,
+                    "uid": format!("es-{ns}-{slice_name}"),
+                    "creationTimestamp": ts,
+                    "resourceVersion": (store.status().revision + 1).to_string(),
+                    "labels": {
+                        "kubernetes.io/service-name": svc_name,
+                        "endpointslice.kubernetes.io/managed-by": "endpointslice-controller.k8s.io"
+                    },
+                    "ownerReferences": owner_refs
+                },
+                "addressType": "IPv4",
+                "endpoints": endpoints,
+                "ports": slice_ports
+            });
+            let raw = serde_json::to_vec(&slice_obj).unwrap_or_default();
+            registry.upsert_k8s_endpoint_slice_json(slice_key.clone(), &raw);
+            let _ = store.put(slice_key.into_bytes(), raw);
+            written_slice_names.push(slice_name);
+        }
+    }
+    delete_controller_managed_slices(store, ns, svc_name, &written_slice_names);
 }
 
 /// Mirrors a custom (selectorless or standalone) `v1/Endpoints` resource into a
@@ -796,11 +915,11 @@ pub(crate) fn on_service_deleted(
     allocator.release_service(svc_obj);
     delete_service_ip_address(store, svc_obj);
     registry.remove_service(&format!("services/{ns}/{svc_name}"));
+    registry.remove_k8s_service(&format!("k8s/v1/services/{ns}/{svc_name}"));
     registry.remove_external_name(ns, svc_name);
     let ep_key = format!("k8s/v1/endpoints/{ns}/{svc_name}");
-    let slice_key = format!("k8s/discovery.k8s.io/v1/endpointslices/{ns}/{svc_name}");
     let _ = store.delete(ep_key.as_bytes());
-    let _ = store.delete(slice_key.as_bytes());
+    delete_controller_managed_slices(store, ns, svc_name, &[]);
 }
 
 /// Syncs a Pod mutation into EndpointRegistry and reconciles all Services in the Pod's namespace.
@@ -814,6 +933,14 @@ pub(crate) fn on_pod_changed(
     if let Some((key, sched_pod)) = k8s_json_to_sched_pod(pod_obj) {
         registry.upsert_pod(key, sched_pod);
     }
+    if let Some(pod_name) = pod_obj
+        .get("metadata")
+        .and_then(|m| m.get("name"))
+        .and_then(Value::as_str)
+        && let Ok(raw) = serde_json::to_vec(pod_obj)
+    {
+        registry.upsert_k8s_pod_json(format!("k8s/v1/pods/{ns}/{pod_name}"), &raw);
+    }
     reconcile_namespace_services(store, registry, ns, ts);
 }
 
@@ -826,6 +953,7 @@ pub(crate) fn on_pod_deleted(
     ts: &str,
 ) {
     registry.remove_pod(&format!("pods/{ns}/{pod_name}"));
+    registry.remove_k8s_pod(&format!("k8s/v1/pods/{ns}/{pod_name}"));
     reconcile_namespace_services(store, registry, ns, ts);
 }
 
@@ -902,15 +1030,11 @@ fn extract_service_ports(svc_obj: &Value) -> Vec<ServicePortSpec> {
         .collect()
 }
 
-fn resolve_target_port_for_pods(sp: &ServicePortSpec, pods: &[MatchedPod]) -> u16 {
+fn resolve_target_port_for_pod(sp: &ServicePortSpec, pod: &MatchedPod) -> Option<u16> {
     if let Some(ref port_name) = sp.target_port_name {
-        for pod in pods {
-            if let Some(&cp) = pod.named_ports.get(port_name) {
-                return cp;
-            }
-        }
+        return pod.named_ports.get(port_name).copied();
     }
-    sp.target_port
+    Some(sp.target_port)
 }
 
 struct MatchedPod {
@@ -918,6 +1042,7 @@ struct MatchedPod {
     uid: String,
     ip: String,
     node_name: String,
+    hostname: Option<String>,
     ready: bool,
     terminating: bool,
     named_ports: BTreeMap<String, u16>,
@@ -1027,6 +1152,12 @@ fn find_matching_pods(store: &Store, ns: &str, selector: &Map<String, Value>) ->
             .get("metadata")
             .and_then(|m| m.get("deletionTimestamp"))
             .is_some();
+        let hostname = pod_obj
+            .get("spec")
+            .and_then(|s| s.get("hostname"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let ready = !terminating && is_pod_ready(&pod_obj);
         let named_ports = extract_pod_named_ports(&pod_obj);
         out.push(MatchedPod {
@@ -1034,6 +1165,7 @@ fn find_matching_pods(store: &Store, ns: &str, selector: &Map<String, Value>) ->
             uid,
             ip: ip.to_string(),
             node_name,
+            hostname,
             ready,
             terminating,
             named_ports,
@@ -1401,5 +1533,113 @@ mod tests {
         assert!(handle_dns_packet(&q_pod, &snap, &mut out));
         assert_eq!(u16::from_be_bytes([out[6], out[7]]), 1); // 1 A answer
         assert_eq!(&out[out.len() - 4..], &[10, 244, 0, 10]);
+    }
+
+    #[test]
+    fn multiport_service_groups_endpoints_and_slices_per_pod_resolved_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let registry = EndpointRegistry::new();
+
+        // pod1 only defines named port "portname1" (80), pod2 only defines "portname2" (81)
+        let pod1 = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "pod1", "namespace": "mp", "uid": "u1", "labels": { "app": "mp" } },
+            "spec": { "containers": [{ "name": "c", "ports": [{ "name": "portname1", "containerPort": 80 }] }] },
+            "status": { "phase": "Running", "podIP": "10.244.0.11", "conditions": [{ "type": "Ready", "status": "True" }] }
+        });
+        let pod2 = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "pod2", "namespace": "mp", "uid": "u2", "labels": { "app": "mp" } },
+            "spec": { "containers": [{ "name": "c", "ports": [{ "name": "portname2", "containerPort": 81 }] }] },
+            "status": { "phase": "Running", "podIP": "10.244.0.12", "conditions": [{ "type": "Ready", "status": "True" }] }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/mp/pod1".to_vec(),
+                serde_json::to_vec(&pod1).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/v1/pods/mp/pod2".to_vec(),
+                serde_json::to_vec(&pod2).unwrap(),
+            )
+            .unwrap();
+
+        let svc = json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "multiport", "namespace": "mp", "uid": "svc-u1" },
+            "spec": {
+                "type": "ClusterIP",
+                "clusterIP": "10.96.0.50",
+                "selector": { "app": "mp" },
+                "ports": [
+                    { "name": "portname1", "protocol": "TCP", "port": 80, "targetPort": "portname1" },
+                    { "name": "portname2", "protocol": "TCP", "port": 81, "targetPort": "portname2" }
+                ]
+            }
+        });
+        reconcile_service(
+            &store,
+            &registry,
+            "mp",
+            "multiport",
+            &svc,
+            "2026-12-24T00:00:00Z",
+        );
+
+        // Must produce 2 EndpointSlices: pod1 -> portname1:80 ONLY, pod2 -> portname2:81 ONLY
+        let slices: Vec<Value> = store
+            .list_prefix(b"k8s/discovery.k8s.io/v1/endpointslices/mp/")
+            .into_iter()
+            .map(|e| serde_json::from_slice::<Value>(&e.value).unwrap())
+            .collect();
+        assert_eq!(
+            slices.len(),
+            2,
+            "must emit one EndpointSlice per distinct port group"
+        );
+        for sl in &slices {
+            let ports = sl["ports"].as_array().unwrap();
+            let eps = sl["endpoints"].as_array().unwrap();
+            assert_eq!(ports.len(), 1);
+            assert_eq!(eps.len(), 1);
+            let pname = ports[0]["name"].as_str().unwrap();
+            let pod_name = eps[0]["targetRef"]["name"].as_str().unwrap();
+            if pod_name == "pod1" {
+                assert_eq!(pname, "portname1");
+                assert_eq!(ports[0]["port"], 80);
+            } else {
+                assert_eq!(pod_name, "pod2");
+                assert_eq!(pname, "portname2");
+                assert_eq!(ports[0]["port"], 81);
+            }
+        }
+
+        // Transitioning Service to ExternalName must clean up both slices and Endpoints
+        let ext_svc = json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "multiport", "namespace": "mp", "uid": "svc-u1" },
+            "spec": { "type": "ExternalName", "externalName": "example.com" }
+        });
+        reconcile_service(
+            &store,
+            &registry,
+            "mp",
+            "multiport",
+            &ext_svc,
+            "2026-12-24T00:00:01Z",
+        );
+        assert!(store.get(b"k8s/v1/endpoints/mp/multiport").is_none());
+        assert!(
+            store
+                .list_prefix(b"k8s/discovery.k8s.io/v1/endpointslices/mp/")
+                .is_empty()
+        );
     }
 }

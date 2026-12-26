@@ -1640,6 +1640,29 @@ fn decode_pod_security_context(buf: &[u8]) -> Result<Value, String> {
             (6, 0) => {
                 m.insert("runAsGroup".to_string(), json!(r.read_varint()? as i64));
             }
+            (7, 2) => {
+                let mut syr = PbReader::new(r.read_bytes()?);
+                let mut sym = Map::new();
+                while !syr.is_eof() {
+                    let (syf, sywt) = syr.read_tag()?;
+                    match (syf, sywt) {
+                        (1, 2) => {
+                            sym.insert("name".to_string(), Value::String(syr.read_string()?));
+                        }
+                        (2, 2) => {
+                            sym.insert("value".to_string(), Value::String(syr.read_string()?));
+                        }
+                        _ => syr.skip_field(sywt)?,
+                    }
+                }
+                if !sym.is_empty() {
+                    m.entry("sysctls".to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()))
+                        .as_array_mut()
+                        .unwrap()
+                        .push(Value::Object(sym));
+                }
+            }
             (9, 2) => insert_non_empty(&mut m, "fsGroupChangePolicy", r.read_string()?),
             _ => r.skip_field(wt)?,
         }
@@ -2051,6 +2074,112 @@ fn decode_volume(buf: &[u8]) -> Result<Value, String> {
                                                     src.insert(
                                                         "serviceAccountToken".to_string(),
                                                         Value::Object(tm),
+                                                    );
+                                                }
+                                                (5, 2) => {
+                                                    let mut cr = PbReader::new(vpr.read_bytes()?);
+                                                    let mut cm = Map::new();
+                                                    while !cr.is_eof() {
+                                                        let (cf, cwt) = cr.read_tag()?;
+                                                        match (cf, cwt) {
+                                                            (1, 2) => insert_non_empty(
+                                                                &mut cm,
+                                                                "name",
+                                                                cr.read_string()?,
+                                                            ),
+                                                            (2, 2) => insert_non_empty(
+                                                                &mut cm,
+                                                                "signerName",
+                                                                cr.read_string()?,
+                                                            ),
+                                                            (3, 2) => {
+                                                                cm.insert(
+                                                                    "labelSelector".to_string(),
+                                                                    decode_label_selector(
+                                                                        cr.read_bytes()?,
+                                                                    )?,
+                                                                );
+                                                            }
+                                                            (4, 0) => {
+                                                                cm.insert(
+                                                                    "optional".to_string(),
+                                                                    Value::Bool(
+                                                                        cr.read_varint()? != 0,
+                                                                    ),
+                                                                );
+                                                            }
+                                                            (5, 2) => insert_non_empty(
+                                                                &mut cm,
+                                                                "path",
+                                                                cr.read_string()?,
+                                                            ),
+                                                            _ => cr.skip_field(cwt)?,
+                                                        }
+                                                    }
+                                                    src.insert(
+                                                        "clusterTrustBundle".to_string(),
+                                                        Value::Object(cm),
+                                                    );
+                                                }
+                                                (6, 2) => {
+                                                    let mut pr = PbReader::new(vpr.read_bytes()?);
+                                                    let mut pm = Map::new();
+                                                    let mut user_ann = Map::new();
+                                                    while !pr.is_eof() {
+                                                        let (pf, pwt) = pr.read_tag()?;
+                                                        match (pf, pwt) {
+                                                            (1, 2) => insert_non_empty(
+                                                                &mut pm,
+                                                                "signerName",
+                                                                pr.read_string()?,
+                                                            ),
+                                                            (2, 2) => insert_non_empty(
+                                                                &mut pm,
+                                                                "keyType",
+                                                                pr.read_string()?,
+                                                            ),
+                                                            (3, 0) => {
+                                                                pm.insert(
+                                                                    "maxExpirationSeconds"
+                                                                        .to_string(),
+                                                                    json!(pr.read_varint()? as i32),
+                                                                );
+                                                            }
+                                                            (4, 2) => insert_non_empty(
+                                                                &mut pm,
+                                                                "credentialBundlePath",
+                                                                pr.read_string()?,
+                                                            ),
+                                                            (5, 2) => insert_non_empty(
+                                                                &mut pm,
+                                                                "keyPath",
+                                                                pr.read_string()?,
+                                                            ),
+                                                            (6, 2) => insert_non_empty(
+                                                                &mut pm,
+                                                                "certificateChainPath",
+                                                                pr.read_string()?,
+                                                            ),
+                                                            (7, 2) => {
+                                                                let (k, v) =
+                                                                    read_map_string_string(
+                                                                        pr.read_bytes()?,
+                                                                    )?;
+                                                                user_ann
+                                                                    .insert(k, Value::String(v));
+                                                            }
+                                                            _ => pr.skip_field(pwt)?,
+                                                        }
+                                                    }
+                                                    if !user_ann.is_empty() {
+                                                        pm.insert(
+                                                            "userAnnotations".to_string(),
+                                                            Value::Object(user_ann),
+                                                        );
+                                                    }
+                                                    src.insert(
+                                                        "podCertificate".to_string(),
+                                                        Value::Object(pm),
                                                     );
                                                 }
                                                 _ => vpr.skip_field(vpwt)?,
@@ -3906,6 +4035,50 @@ fn decode_pod_spec(buf: &[u8]) -> Result<Value, String> {
                     spec.insert("securityContext".to_string(), sc);
                 }
             }
+            (26, 2) => {
+                let mut dr = PbReader::new(sr.read_bytes()?);
+                let mut dns_cfg = Map::new();
+                let mut nameservers = Vec::new();
+                let mut searches = Vec::new();
+                let mut options = Vec::new();
+                while !dr.is_eof() {
+                    let (df, dwt) = dr.read_tag()?;
+                    match (df, dwt) {
+                        (1, 2) => nameservers.push(Value::String(dr.read_string()?)),
+                        (2, 2) => searches.push(Value::String(dr.read_string()?)),
+                        (3, 2) => {
+                            let mut or = PbReader::new(dr.read_bytes()?);
+                            let mut opt = Map::new();
+                            while !or.is_eof() {
+                                let (of, owt) = or.read_tag()?;
+                                match (of, owt) {
+                                    (1, 2) => insert_non_empty(&mut opt, "name", or.read_string()?),
+                                    (2, 2) => {
+                                        insert_non_empty(&mut opt, "value", or.read_string()?)
+                                    }
+                                    _ => or.skip_field(owt)?,
+                                }
+                            }
+                            if !opt.is_empty() {
+                                options.push(Value::Object(opt));
+                            }
+                        }
+                        _ => dr.skip_field(dwt)?,
+                    }
+                }
+                if !nameservers.is_empty() {
+                    dns_cfg.insert("nameservers".to_string(), Value::Array(nameservers));
+                }
+                if !searches.is_empty() {
+                    dns_cfg.insert("searches".to_string(), Value::Array(searches));
+                }
+                if !options.is_empty() {
+                    dns_cfg.insert("options".to_string(), Value::Array(options));
+                }
+                if !dns_cfg.is_empty() {
+                    spec.insert("dnsConfig".to_string(), Value::Object(dns_cfg));
+                }
+            }
             (23, 2) => {
                 let mut hr = PbReader::new(sr.read_bytes()?);
                 let mut hm = Map::new();
@@ -3926,14 +4099,29 @@ fn decode_pod_spec(buf: &[u8]) -> Result<Value, String> {
                 }
             }
             (24, 2) => insert_non_empty(&mut spec, "priorityClassName", sr.read_string()?),
-            (39, 2) => {
+            (25, 0) => {
+                spec.insert("priority".to_string(), json!(sr.read_varint()? as i32));
+            }
+            (29, 2) => insert_non_empty(&mut spec, "runtimeClassName", sr.read_string()?),
+            (32, 2) => {
+                let (k, q) = read_map_string_quantity(sr.read_bytes()?)?;
+                spec.entry("overhead".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()))
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(k, Value::String(q));
+            }
+            (33, 0) => {
+                spec.insert(
+                    "enableServiceLinks".to_string(),
+                    Value::Bool(sr.read_varint()? != 0),
+                );
+            }
+            (39, 2) | (44, 2) => {
                 let res = decode_resource_requirements(sr.read_bytes()?)?;
                 if !res.as_object().is_none_or(Map::is_empty) {
                     spec.insert("resources".to_string(), res);
                 }
-            }
-            (25, 0) => {
-                spec.insert("priority".to_string(), json!(sr.read_varint()? as i32));
             }
             _ => sr.skip_field(swt)?,
         }

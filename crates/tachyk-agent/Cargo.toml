@@ -9,6 +9,7 @@ tar.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 flate2.workspace = true
 base64.workspace = true
 bytes.workspace = true

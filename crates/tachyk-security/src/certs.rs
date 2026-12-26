@@ -346,3 +346,83 @@ fn aws_lc_rs_provider() -> Arc<rustls::crypto::CryptoProvider> {
     install_default_crypto_provider();
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
+
+/// Generated ECDSA P-256 private key and X.509 certificate chain PEM for a projected PodCertificate volume.
+#[derive(Debug, Clone)]
+pub struct IssuedPodCertificate {
+    pub private_key_pem: String,
+    pub cert_chain_pem: String,
+}
+
+/// Issues an ECDSA P-256 keypair and CA-signed X.509 certificate chain PEM for a PodCertificate volume,
+/// honoring `max_expiration_seconds` and optional SPIFFE URI user annotations.
+pub fn issue_pod_certificate_pem(
+    signer_name: &str,
+    namespace: &str,
+    pod_name: &str,
+    sa_name: &str,
+    max_expiration_seconds: u64,
+    user_annotations: &std::collections::BTreeMap<String, String>,
+) -> Result<IssuedPodCertificate, SecurityError> {
+    let ca_params = build_ca_params();
+    let ca_key = KeyPair::generate()?;
+    let ca_cert = ca_params.self_signed(&ca_key)?;
+
+    let mut params = CertificateParams::default();
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, format!("{namespace}/{pod_name}"));
+    if !signer_name.is_empty() {
+        dn.push(DnType::OrganizationName, signer_name);
+    }
+    params.distinguished_name = dn;
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![
+        ExtendedKeyUsagePurpose::ClientAuth,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    ];
+
+    let duration_secs = if max_expiration_seconds == 0 {
+        86_400
+    } else {
+        max_expiration_seconds
+    };
+    let now = std::time::SystemTime::now();
+    if let Some(nb) = now.checked_sub(std::time::Duration::from_secs(60)) {
+        params.not_before = nb.into();
+    }
+    if let Some(na) = now.checked_add(std::time::Duration::from_secs(duration_secs)) {
+        params.not_after = na.into();
+    }
+
+    let mut spiffe_uri: Option<String> = None;
+    for (k, v) in user_annotations {
+        if v.starts_with("spiffe://") {
+            spiffe_uri = Some(v.clone());
+            break;
+        }
+        if k.to_ascii_lowercase().contains("spiffe") || k.to_ascii_lowercase().contains("path") {
+            let trimmed = v.trim_start_matches('/');
+            spiffe_uri = Some(format!("spiffe://cluster.local/{trimmed}"));
+            break;
+        }
+    }
+    let uri_str =
+        spiffe_uri.unwrap_or_else(|| format!("spiffe://cluster.local/ns/{namespace}/sa/{sa_name}"));
+    if let Ok(ia5) = uri_str.as_str().try_into() {
+        params.subject_alt_names.push(SanType::URI(ia5));
+    }
+    if let Ok(dns) = format!("{pod_name}.{namespace}.pod.cluster.local")
+        .as_str()
+        .try_into()
+    {
+        params.subject_alt_names.push(SanType::DnsName(dns));
+    }
+
+    let leaf_key = KeyPair::generate()?;
+    let leaf_cert = params.signed_by(&leaf_key, &ca_cert, &ca_key)?;
+    let cert_chain_pem = format!("{}{}", leaf_cert.pem(), ca_cert.pem());
+    Ok(IssuedPodCertificate {
+        private_key_pem: leaf_key.serialize_pem(),
+        cert_chain_pem,
+    })
+}
