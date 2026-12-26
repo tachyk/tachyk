@@ -467,6 +467,16 @@ async fn conformance_02_resource_lifecycle_selectors_and_validation() {
         None,
     )
     .await;
+    assert_eq!(st, 200);
+    let (st, _) = http_req(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/configmaps",
+        None,
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, 405);
 
     let _ = stop.send(());
