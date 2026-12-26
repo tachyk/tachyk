@@ -109,6 +109,12 @@ pub struct ContainerRuntimeStatus {
     pub finished_at_ms: u64,
     #[serde(default)]
     pub log_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_binary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_container_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_root: Option<String>,
 }
 
 struct RunningPodEntry {
@@ -636,6 +642,9 @@ impl NodeAgent {
                     started_at_ms: 0,
                     finished_at_ms: 0,
                     log_path: Some(log_path),
+                    oci_binary: None,
+                    oci_container_id: None,
+                    oci_root: None,
                 }
             })
             .collect();
@@ -776,6 +785,15 @@ impl NodeAgent {
                             st.message = None;
                             st.started_at_ms = now_ms();
                             st.log_path = Some(log_file.to_string_lossy().into_owned());
+                            if let Some((ref bin, ref cid)) = oci_cleanup {
+                                st.oci_binary = Some(bin.to_string_lossy().into_owned());
+                                st.oci_container_id = Some(cid.clone());
+                                st.oci_root = None;
+                            } else {
+                                st.oci_binary = None;
+                                st.oci_container_id = None;
+                                st.oci_root = None;
+                            }
                         }
                     }
                     agent
@@ -853,6 +871,9 @@ impl NodeAgent {
                             st.reason = Some(reason);
                             st.message = message;
                             st.finished_at_ms = now_ms();
+                            st.oci_binary = None;
+                            st.oci_container_id = None;
+                            st.oci_root = None;
                         }
                     }
                     agent
