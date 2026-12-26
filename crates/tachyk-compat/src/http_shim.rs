@@ -8,8 +8,8 @@ use crate::api_machinery::{
     encode_continue_token, negotiate_aggregated_discovery, parse_dry_run, validate_strict_fields,
 };
 use crate::auth_review::{
-    TokenSigner, build_token_request_response, evaluate_self_subject_rules_review,
-    evaluate_subject_access_review, evaluate_token_review,
+    TokenSigner, build_token_request_response, evaluate_k8s_rbac_from_store,
+    evaluate_self_subject_rules_review, evaluate_subject_access_review, evaluate_token_review,
 };
 use crate::bootstrap::{
     bootstrap_cluster_resources, ensure_default_service_account, ensure_kube_root_ca_configmap,
@@ -1969,7 +1969,80 @@ async fn dispatch_request(
 
     // Optional AuthN + RBAC enforcement on Kubernetes resource endpoints.
     let mut caller_subject = String::from("admin");
-    if let Some(auth) = state.config.auth.as_ref() {
+    if let Some(imp_user) = req
+        .headers()
+        .get("impersonate-user")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        caller_subject = imp_user.to_string();
+        let imp_groups: Vec<String> = req
+            .headers()
+            .get_all("impersonate-group")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Some(verb) = map_http_verb(&method, route.name.is_some(), is_watch) {
+            let rbac_ns = if meta.namespaced {
+                route.namespace
+            } else {
+                None
+            };
+            let rbac_key = match (rbac_ns, route.name) {
+                (Some(ns), Some(name)) => format!("{}/{ns}/{name}", route.plural),
+                (Some(ns), None) => format!("{}/{ns}/", route.plural),
+                (None, Some(name)) => format!("{}/{name}", route.plural),
+                (None, None) => format!("{}/", route.plural),
+            };
+            let rbac = state
+                .config
+                .auth
+                .as_ref()
+                .map(|a| &a.rbac)
+                .unwrap_or(&state.default_rbac);
+            let k8s_verb = match (method.as_str(), route.name.is_some(), is_watch) {
+                ("GET", _, true) => "watch",
+                ("GET", true, false) => "get",
+                ("GET", false, false) => "list",
+                ("POST", _, _) => "create",
+                ("PUT", _, _) => "update",
+                ("PATCH", _, _) => "patch",
+                ("DELETE", true, _) => "delete",
+                ("DELETE", false, _) => "deletecollection",
+                _ => "get",
+            };
+            let (api_group, _) = split_group_version(&route.group);
+            let allowed = rbac.authorize_resource(&caller_subject, verb, &rbac_key, rbac_ns)
+                || imp_groups
+                    .iter()
+                    .any(|g| rbac.authorize_resource(g, verb, &rbac_key, rbac_ns))
+                || evaluate_k8s_rbac_from_store(
+                    &state.store,
+                    &caller_subject,
+                    &imp_groups,
+                    &api_group,
+                    route.plural,
+                    k8s_verb,
+                    rbac_ns,
+                    route.name.unwrap_or(""),
+                );
+            if !allowed {
+                let scope = rbac_ns.unwrap_or("cluster");
+                let err = k8s_status_error(
+                    403,
+                    "Forbidden",
+                    &format!(
+                        "{} is forbidden: User \"{caller_subject}\" cannot {k8s_verb} resource \"{}\" in scope \"{scope}\"",
+                        route.plural, route.plural
+                    ),
+                );
+                return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+            }
+        }
+    } else if let Some(auth) = state.config.auth.as_ref() {
         let Some(subject) =
             authenticate_request(&req, auth, &state.token_signer, peer_subject.as_deref())
         else {
@@ -2502,7 +2575,7 @@ async fn dispatch_request(
                         json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive)
                     }
                 },
-                "PUT" | "PATCH" => {
+                "PUT" => {
                     let incoming: Value = match decode_request_body(
                         content_type.as_deref(),
                         &body_bytes,
@@ -2546,6 +2619,144 @@ async fn dispatch_request(
                             .or_insert_with(|| Value::Object(Map::new()));
                         if let Some(smap) = status.as_object_mut() {
                             smap.insert("conditions".to_string(), conds);
+                        }
+                    }
+                    if let Some(in_md) = incoming.get("metadata").and_then(Value::as_object)
+                        && let Some(obj_md) = obj.get_mut("metadata").and_then(Value::as_object_mut)
+                    {
+                        if let Some(ann) = in_md.get("annotations") {
+                            obj_md.insert("annotations".to_string(), ann.clone());
+                        }
+                        if let Some(lbls) = in_md.get("labels") {
+                            obj_md.insert("labels".to_string(), lbls.clone());
+                        }
+                    }
+                    set_resource_version(&mut obj, store.status().revision + 1);
+                    let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+                    if let Ok(rec) = store.put(key.into_bytes(), encoded) {
+                        set_resource_version(&mut obj, rec.revision);
+                    }
+                    json_value_response(StatusCode::OK, &obj, version, keep_alive)
+                }
+                "PATCH" => {
+                    let patch_kind = match PatchKind::from_content_type(content_type.as_deref()) {
+                        Ok(k) => k,
+                        Err(msg) => {
+                            let err = k8s_status_error(415, "UnsupportedMediaType", &msg);
+                            return json_value_response(
+                                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                                &err,
+                                version,
+                                keep_alive,
+                            );
+                        }
+                    };
+                    let incoming = match parse_patch_payload(patch_kind, &body_bytes) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            let err = k8s_status_error(400, "BadRequest", &msg);
+                            return json_value_response(
+                                StatusCode::BAD_REQUEST,
+                                &err,
+                                version,
+                                keep_alive,
+                            );
+                        }
+                    };
+                    let Some(existing) = store.get(key.as_bytes()) else {
+                        let err = k8s_status_error(
+                            404,
+                            "NotFound",
+                            &format!("certificatesigningrequests \"{name}\" not found"),
+                        );
+                        return json_value_response(
+                            StatusCode::NOT_FOUND,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    };
+                    let mut obj: Value =
+                        serde_json::from_slice(&existing.value).unwrap_or_else(|_| json!({}));
+                    let mut candidate = obj.clone();
+                    match patch_kind {
+                        PatchKind::JsonPatch => {
+                            let Some(ops) = incoming.as_array() else {
+                                let err = k8s_status_error(
+                                    400,
+                                    "BadRequest",
+                                    "JSON Patch body must be an array",
+                                );
+                                return json_value_response(
+                                    StatusCode::BAD_REQUEST,
+                                    &err,
+                                    version,
+                                    keep_alive,
+                                );
+                            };
+                            if let Err(msg) =
+                                crate::admission::apply_json_patch(&mut candidate, ops)
+                            {
+                                let err = k8s_status_error(422, "Invalid", &msg);
+                                return json_value_response(
+                                    StatusCode::UNPROCESSABLE_ENTITY,
+                                    &err,
+                                    version,
+                                    keep_alive,
+                                );
+                            }
+                        }
+                        PatchKind::MergePatch => apply_merge_patch(&mut candidate, &incoming),
+                        PatchKind::StrategicMergePatch => {
+                            apply_strategic_merge_patch(&mut candidate, &incoming);
+                        }
+                        PatchKind::ApplyJson | PatchKind::ApplyYaml => {
+                            let field_manager =
+                                query.get("fieldManager").map(String::as_str).unwrap_or("");
+                            let force = query.get("force").is_some_and(|v| v == "true" || v == "1");
+                            if let Err(e) = apply_server_side(
+                                &mut candidate,
+                                &incoming,
+                                field_manager,
+                                &meta.api_version,
+                                force,
+                                Some("approval"),
+                                &rfc3339_now(),
+                            ) {
+                                let (code, reason, msg) = match e {
+                                    ApplyError::BadRequest(m) => {
+                                        (StatusCode::BAD_REQUEST, "BadRequest", m)
+                                    }
+                                    ApplyError::Conflict(m) => {
+                                        (StatusCode::CONFLICT, "Conflict", m)
+                                    }
+                                };
+                                let err = k8s_status_error(code.as_u16(), reason, &msg);
+                                return json_value_response(code, &err, version, keep_alive);
+                            }
+                        }
+                    }
+                    if let Some(conds) = candidate
+                        .get("status")
+                        .and_then(|s| s.get("conditions"))
+                        .cloned()
+                        && let Some(root) = obj.as_object_mut()
+                    {
+                        let status = root
+                            .entry("status".to_string())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        if let Some(smap) = status.as_object_mut() {
+                            smap.insert("conditions".to_string(), conds);
+                        }
+                    }
+                    if let Some(cand_md) = candidate.get("metadata").and_then(Value::as_object)
+                        && let Some(obj_md) = obj.get_mut("metadata").and_then(Value::as_object_mut)
+                    {
+                        if let Some(ann) = cand_md.get("annotations") {
+                            obj_md.insert("annotations".to_string(), ann.clone());
+                        }
+                        if let Some(lbls) = cand_md.get("labels") {
+                            obj_md.insert("labels".to_string(), lbls.clone());
                         }
                     }
                     set_resource_version(&mut obj, store.status().revision + 1);
@@ -3438,6 +3649,7 @@ async fn dispatch_request(
                 };
                 return match evaluate_subject_access_review(
                     rbac,
+                    Some(&state.store),
                     &caller_subject,
                     &review_body,
                     &meta.kind,
@@ -9342,6 +9554,188 @@ Connection: close
         assert_eq!(
             dep_val["metadata"]["annotations"]["deployment.kubernetes.io/revision"],
             json!("1001")
+        );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn auth_csr_approval_patch_annotations_and_sar_impersonation_rbac() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener_with_config(
+                listener,
+                store,
+                HttpShimConfig::default(),
+                async move {
+                    let _ = rx.await;
+                },
+            )
+            .await;
+        });
+
+        // 1. Create CSR and PATCH /approval with metadata.annotations + status.conditions.
+        let csr = json!({
+            "apiVersion": "certificates.k8s.io/v1",
+            "kind": "CertificateSigningRequest",
+            "metadata": { "name": "test-csr", "annotations": { "updated": "true" } },
+            "spec": { "request": "LS0t", "signerName": "example.com/signer", "usages": ["client auth"] }
+        });
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/apis/certificates.k8s.io/v1/certificatesigningrequests",
+            Some(&csr.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        let patch_body = json!({
+            "metadata": { "annotations": { "patchedapproval": "true" } },
+            "status": {
+                "conditions": [{
+                    "type": "Approved",
+                    "status": "True",
+                    "reason": "E2EApprove"
+                }]
+            }
+        })
+        .to_string();
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let raw_patch = format!(
+            "PATCH /apis/certificates.k8s.io/v1/certificatesigningrequests/test-csr/approval HTTP/1.1
+Host: localhost
+Content-Type: application/merge-patch+json
+Content-Length: {}
+Connection: close
+
+{}",
+            patch_body.len(),
+            patch_body
+        );
+        s.write_all(raw_patch.as_bytes()).await.unwrap();
+        let mut pbuf = Vec::new();
+        s.read_to_end(&mut pbuf).await.unwrap();
+        let pstr = String::from_utf8_lossy(&pbuf);
+        assert!(
+            pstr.starts_with("HTTP/1.1 200"),
+            "approval patch failed: {pstr}"
+        );
+        assert!(
+            pstr.contains(r#""patchedapproval":"true""#) && pstr.contains(r#""updated":"true""#),
+            "approval patch lost annotations: {pstr}"
+        );
+
+        // 2. SubjectAccessReview & Impersonate-User agree: denied before RoleBinding, allowed after.
+        let sar = json!({
+            "apiVersion": "authorization.k8s.io/v1",
+            "kind": "SubjectAccessReview",
+            "spec": {
+                "user": "system:serviceaccount:default:e2e",
+                "resourceAttributes": {
+                    "namespace": "default",
+                    "verb": "list",
+                    "resource": "pods"
+                }
+            }
+        });
+        let (st, sar_body) = http_req(
+            addr,
+            "POST",
+            "/apis/authorization.k8s.io/v1/subjectaccessreviews",
+            Some(&sar.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201);
+        let sar_val: Value = serde_json::from_str(&sar_body).unwrap();
+        assert_eq!(sar_val["status"]["allowed"], json!(false));
+
+        let mut imp_s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        imp_s
+            .write_all(
+                b"GET /api/v1/namespaces/default/pods HTTP/1.1
+Host: localhost
+Impersonate-User: system:serviceaccount:default:e2e
+Connection: close
+
+",
+            )
+            .await
+            .unwrap();
+        let mut imp_buf = Vec::new();
+        imp_s.read_to_end(&mut imp_buf).await.unwrap();
+        let imp_str = String::from_utf8_lossy(&imp_buf);
+        assert!(
+            imp_str.starts_with("HTTP/1.1 403"),
+            "expected 403 for unprivileged impersonated SA: {imp_str}"
+        );
+
+        // Create Role + RoleBinding granting list pods in default namespace.
+        let role = json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": { "name": "pod-lister", "namespace": "default" },
+            "rules": [{ "apiGroups": [""], "resources": ["pods"], "verbs": ["list"] }]
+        });
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles",
+            Some(&role.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        let rb = json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": { "name": "pod-lister-binding", "namespace": "default" },
+            "subjects": [{ "kind": "ServiceAccount", "name": "e2e", "namespace": "default" }],
+            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "pod-lister" }
+        });
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/default/rolebindings",
+            Some(&rb.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201);
+
+        let (st, sar_body2) = http_req(
+            addr,
+            "POST",
+            "/apis/authorization.k8s.io/v1/subjectaccessreviews",
+            Some(&sar.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201);
+        let sar_val2: Value = serde_json::from_str(&sar_body2).unwrap();
+        assert_eq!(sar_val2["status"]["allowed"], json!(true));
+
+        let mut imp_s2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        imp_s2
+            .write_all(
+                b"GET /api/v1/namespaces/default/pods HTTP/1.1
+Host: localhost
+Impersonate-User: system:serviceaccount:default:e2e
+Connection: close
+
+",
+            )
+            .await
+            .unwrap();
+        let mut imp_buf2 = Vec::new();
+        imp_s2.read_to_end(&mut imp_buf2).await.unwrap();
+        let imp_str2 = String::from_utf8_lossy(&imp_buf2);
+        assert!(
+            imp_str2.starts_with("HTTP/1.1 200"),
+            "expected 200 for authorized impersonated SA: {imp_str2}"
         );
 
         let _ = tx.send(());
