@@ -2757,6 +2757,18 @@ async fn dispatch_request(
                     if let Some(s) = incoming.get("status") {
                         status_only.insert("status".to_string(), s.clone());
                     }
+                    if let Some(md) = incoming.get("metadata").and_then(Value::as_object) {
+                        let mut md_sub = Map::new();
+                        if let Some(ann) = md.get("annotations") {
+                            md_sub.insert("annotations".to_string(), ann.clone());
+                        }
+                        if let Some(lbl) = md.get("labels") {
+                            md_sub.insert("labels".to_string(), lbl.clone());
+                        }
+                        if !md_sub.is_empty() {
+                            status_only.insert("metadata".to_string(), Value::Object(md_sub));
+                        }
+                    }
                     let ts = rfc3339_now();
                     if let Err(e) = apply_server_side(
                         &mut obj,
@@ -2807,22 +2819,63 @@ async fn dispatch_request(
                                 root.remove("status");
                             }
                         }
-                    }
-                } else if let Some(root) = obj.as_object_mut()
-                    && let Some(status_patch) = incoming.get("status")
-                {
-                    if status_patch.is_null() {
-                        root.remove("status");
-                    } else {
-                        let target = root
-                            .entry("status".to_string())
-                            .or_insert_with(|| Value::Object(Map::new()));
-                        match patch_kind {
-                            PatchKind::MergePatch => apply_merge_patch(target, status_patch),
-                            PatchKind::StrategicMergePatch => {
-                                apply_strategic_merge_patch(target, status_patch);
+                        if let Some(cand_md) = candidate.get("metadata").and_then(Value::as_object)
+                            && let Some(dst_md) = root
+                                .entry("metadata".to_string())
+                                .or_insert_with(|| Value::Object(Map::new()))
+                                .as_object_mut()
+                        {
+                            for k in ["annotations", "labels"] {
+                                if let Some(v) = cand_md.get(k) {
+                                    if v.is_null() {
+                                        dst_md.remove(k);
+                                    } else {
+                                        dst_md.insert(k.to_string(), v.clone());
+                                    }
+                                }
                             }
-                            PatchKind::JsonPatch | PatchKind::ApplyYaml | PatchKind::ApplyJson => {}
+                        }
+                    }
+                } else if let Some(root) = obj.as_object_mut() {
+                    if let Some(status_patch) = incoming.get("status") {
+                        if status_patch.is_null() {
+                            root.remove("status");
+                        } else {
+                            let target = root
+                                .entry("status".to_string())
+                                .or_insert_with(|| Value::Object(Map::new()));
+                            match patch_kind {
+                                PatchKind::MergePatch => apply_merge_patch(target, status_patch),
+                                PatchKind::StrategicMergePatch => {
+                                    apply_strategic_merge_patch(target, status_patch);
+                                }
+                                PatchKind::JsonPatch
+                                | PatchKind::ApplyYaml
+                                | PatchKind::ApplyJson => {}
+                            }
+                        }
+                    }
+                    if let Some(md_patch) = incoming.get("metadata").and_then(Value::as_object) {
+                        let mut filtered = Map::new();
+                        for k in ["annotations", "labels"] {
+                            if let Some(v) = md_patch.get(k) {
+                                filtered.insert(k.to_string(), v.clone());
+                            }
+                        }
+                        if !filtered.is_empty() {
+                            let dst_md = root
+                                .entry("metadata".to_string())
+                                .or_insert_with(|| Value::Object(Map::new()));
+                            let patch_val = Value::Object(filtered);
+                            match patch_kind {
+                                PatchKind::MergePatch => apply_merge_patch(dst_md, &patch_val),
+                                PatchKind::StrategicMergePatch => {
+                                    apply_strategic_merge_patch(dst_md, &patch_val);
+                                }
+                                PatchKind::JsonPatch
+                                | PatchKind::ApplyYaml
+                                | PatchKind::ApplyJson => {}
+                            }
                         }
                     }
                 }
@@ -3261,6 +3314,9 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
                 }
             };
+            if route.group == "v1" && route.plural == "pods" {
+                apply_pod_container_defaults(&mut obj);
+            }
             if route.group == "v1"
                 && let Err(msg) = validate_configmap_or_secret(route.plural, &obj, None)
             {
@@ -3309,8 +3365,13 @@ async fn dispatch_request(
                 || route.group == ADMISSION_BETA_GROUP_VERSION)
                 && let Err(msg) = state.admission.upsert_from_object(route.plural, &obj)
             {
-                let err = k8s_status_error(400, "Invalid", &msg);
-                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                let err = k8s_status_error(422, "Invalid", &msg);
+                return json_value_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &err,
+                    version,
+                    keep_alive,
+                );
             }
             if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
                 if let Err(msg) = state.crds.upsert_from_crd(&obj) {
@@ -3512,8 +3573,13 @@ async fn dispatch_request(
                 || route.group == ADMISSION_BETA_GROUP_VERSION)
                 && let Err(msg) = state.admission.upsert_from_object(route.plural, &obj)
             {
-                let err = k8s_status_error(400, "Invalid", &msg);
-                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                let err = k8s_status_error(422, "Invalid", &msg);
+                return json_value_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &err,
+                    version,
+                    keep_alive,
+                );
             }
             if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
                 if let Err(msg) = state.crds.upsert_from_crd(&obj) {
@@ -3735,8 +3801,13 @@ async fn dispatch_request(
                 || route.group == ADMISSION_BETA_GROUP_VERSION)
                 && let Err(msg) = state.admission.upsert_from_object(route.plural, &obj)
             {
-                let err = k8s_status_error(400, "Invalid", &msg);
-                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                let err = k8s_status_error(422, "Invalid", &msg);
+                return json_value_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &err,
+                    version,
+                    keep_alive,
+                );
             }
             if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
                 if let Err(msg) = state.crds.upsert_from_crd(&obj) {
@@ -4753,6 +4824,57 @@ fn normalize_secret_string_data(root: &mut Map<String, Value>) {
                     k.clone(),
                     Value::String(base64::engine::general_purpose::STANDARD.encode(s.as_bytes())),
                 );
+            }
+        }
+    }
+}
+
+fn apply_pod_container_defaults(pod: &mut Value) {
+    let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for field in ["containers", "initContainers", "ephemeralContainers"] {
+        if let Some(arr) = spec.get_mut(field).and_then(Value::as_array_mut) {
+            for c in arr {
+                let Some(cm) = c.as_object_mut() else {
+                    continue;
+                };
+                if cm
+                    .get("terminationMessagePath")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                {
+                    cm.insert(
+                        "terminationMessagePath".to_string(),
+                        Value::String("/dev/termination-log".to_string()),
+                    );
+                }
+                if cm
+                    .get("terminationMessagePolicy")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                {
+                    cm.insert(
+                        "terminationMessagePolicy".to_string(),
+                        Value::String("File".to_string()),
+                    );
+                }
+                if cm
+                    .get("imagePullPolicy")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                {
+                    let img = cm.get("image").and_then(Value::as_str).unwrap_or("");
+                    let default_pull = if img.ends_with(":latest") || !img.contains(':') {
+                        "Always"
+                    } else {
+                        "IfNotPresent"
+                    };
+                    cm.insert(
+                        "imagePullPolicy".to_string(),
+                        Value::String(default_pull.to_string()),
+                    );
+                }
             }
         }
     }
@@ -8296,6 +8418,52 @@ mod tests {
             (crd_watch.contains(r#""type":"MODIFIED""#) || crd_watch.contains(r#""type":"ADDED""#)) && crd_watch.contains("Established"),
             "expected Established MODIFIED watch event after CRD POST: {crd_watch}"
         );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn status_patch_applies_metadata_annotations_and_pod_gets_container_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let job = r#"{"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"j1"},"spec":{"template":{"spec":{"restartPolicy":"Never","containers":[{"name":"c","image":"busybox"}]}}}}"#;
+        let (st, _) = http_req(addr, "POST", "/apis/batch/v1/namespaces/default/jobs", Some(job)).await;
+        assert_eq!(st, 201);
+
+        let status_patch = r#"{"metadata":{"annotations":{"patchedstatus":"true"}},"status":{"active":1}}"#;
+        let (st, body) = http_req_with_headers(
+            addr,
+            "PATCH",
+            "/apis/batch/v1/namespaces/default/jobs/j1/status",
+            &[("Content-Type", "application/strategic-merge-patch+json")],
+            Some(status_patch),
+        )
+        .await;
+        assert_eq!(st, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["metadata"]["annotations"]["patchedstatus"], "true");
+        assert_eq!(v["status"]["active"], 1);
+
+        let pod = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"def-pod"},"spec":{"initContainers":[{"name":"init","image":"busybox:1.36"}],"containers":[{"name":"app","image":"busybox:latest"}]}}"#;
+        let (st_p, pod_body) = http_req(addr, "POST", "/api/v1/namespaces/default/pods", Some(pod)).await;
+        assert_eq!(st_p, 201);
+        let pv: Value = serde_json::from_str(&pod_body).unwrap();
+        assert_eq!(pv["spec"]["initContainers"][0]["terminationMessagePolicy"], "File");
+        assert_eq!(pv["spec"]["initContainers"][0]["imagePullPolicy"], "IfNotPresent");
+        assert_eq!(pv["spec"]["containers"][0]["terminationMessagePolicy"], "File");
+        assert_eq!(pv["spec"]["containers"][0]["imagePullPolicy"], "Always");
 
         let _ = tx.send(());
         let _ = srv.await;
