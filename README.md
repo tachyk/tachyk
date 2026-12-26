@@ -1,5 +1,7 @@
 # tachyk
 
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/18816/badge)](https://www.bestpractices.dev/projects/18816)
+
 RAM-first, Kubernetes-compatible container orchestrator in Rust.
 
 A single ~7 MiB static binary (6.7 MiB measured, release + LTO) that contains the
