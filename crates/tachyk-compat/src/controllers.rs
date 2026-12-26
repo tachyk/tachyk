@@ -636,17 +636,26 @@ fn reconcile_replicaset_or_rc(
         .filter(|(_, _, p)| pod_is_ready(p))
         .count() as i64;
     let obs_gen = observed_generation(&owner);
+    let existing_conditions = owner
+        .get("status")
+        .and_then(|s| s.get("conditions"))
+        .and_then(Value::as_array)
+        .cloned();
     if let Some(root) = owner.as_object_mut() {
-        root.insert(
-            "status".to_string(),
-            json!({
-                "replicas": total,
-                "fullyLabeledReplicas": total,
-                "readyReplicas": ready,
-                "availableReplicas": ready,
-                "observedGeneration": obs_gen
-            }),
-        );
+        let mut st = json!({
+            "replicas": total,
+            "fullyLabeledReplicas": total,
+            "readyReplicas": ready,
+            "availableReplicas": ready,
+            "observedGeneration": obs_gen
+        });
+        if let Some(conds) = existing_conditions
+            && !conds.is_empty()
+            && let Some(m) = st.as_object_mut()
+        {
+            m.insert("conditions".to_string(), Value::Array(conds));
+        }
+        root.insert("status".to_string(), st);
     }
     put_json(store, &key, &mut owner);
 }
