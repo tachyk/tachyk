@@ -333,6 +333,7 @@ const INTERNAL_CONTROL_ENV_KEYS: &[&str] = &[
     "TACHYK_TERM_MSG_POLICY",
     "TACHYK_DNS_CONFIG_JSON",
     "TACHYK_HOST_NETWORK",
+    "TACHYK_LIFECYCLE_JSON",
 ];
 
 fn is_internal_control_env(k: &str) -> bool {
@@ -1179,6 +1180,34 @@ pub fn build_oci_config_json(
       "options": ["rbind", "rw"]
     }}"#,
                 json_escape(&resolv_path.to_string_lossy()),
+            ));
+        }
+    }
+
+    if work_mount_src.is_dir() {
+        let term_msg_dest = pod
+            .runtime_spec
+            .env
+            .get("TACHYK_TERM_MSG_PATH")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty() && s.starts_with('/'))
+            .unwrap_or("/dev/termination-log");
+        let term_log_path = work_mount_src.join("termination-log");
+        if fs::write(&term_log_path, b"").is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&term_log_path, fs::Permissions::from_mode(0o666));
+            }
+            mounts.push(format!(
+                r#"    {{
+      "destination": {},
+      "type": "bind",
+      "source": {},
+      "options": ["rbind", "rw"]
+    }}"#,
+                json_escape(term_msg_dest),
+                json_escape(&term_log_path.to_string_lossy()),
             ));
         }
     }

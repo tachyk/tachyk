@@ -9,7 +9,8 @@ pub mod volumes;
 use crate::streams::PodLogRegistry;
 
 use crate::probes::{
-    InitContainerSpec, PodProbeConfig, PodReadinessRegistry, ProbeRunner, run_init_containers,
+    InitContainerSpec, PodLifecycleConfig, PodProbeConfig, PodReadinessRegistry, ProbeRunner,
+    execute_lifecycle_hook, run_init_containers,
 };
 use crate::runtime::{
     ContainerVolumeMount, HostResources, RuntimeBackendKind, RuntimeCapabilities, RuntimeMode,
@@ -1342,9 +1343,25 @@ impl NodeAgent {
 
             let mut child = spawned.child;
             let pgid = spawned.pgid;
+            let pod_workdir = spawned.workdir;
             let oci_cleanup = spawned.oci_cleanup;
             let overlay_merged = spawned.overlay_merged;
             let stderr_log = spawned.stderr_log;
+
+            let mut lifecycle_cfg: PodLifecycleConfig = pod
+                .runtime_spec
+                .env
+                .get("TACHYK_LIFECYCLE_JSON")
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
+            if let Some((bin, cid)) = &oci_cleanup {
+                lifecycle_cfg.rewrite_exec_for_oci(bin, cid);
+            }
+            if let Some(post_start) = lifecycle_cfg.post_start.clone() {
+                tokio::spawn(async move {
+                    let _ = execute_lifecycle_hook(&post_start, Duration::from_secs(10)).await;
+                });
+            }
 
             // Start configured pod probes and register live readiness state.
             let mut probe_cfg: PodProbeConfig = pod
@@ -1430,6 +1447,10 @@ impl NodeAgent {
                         let _ = probe_cancel_tx.send(true);
                         if let Some(h) = probe_handle {
                             let _ = h.await;
+                        }
+                        if let Some(ref pre_stop) = lifecycle_cfg.pre_stop {
+                            let hook_timeout = self.cfg.grace_period.max(Duration::from_secs(5));
+                            let _ = execute_lifecycle_hook(pre_stop, hook_timeout).await;
                         }
                         self.readiness.remove(&key).await;
                         terminate_process_group(
@@ -1518,10 +1539,10 @@ impl NodeAgent {
                 .get("TACHYK_TERM_MSG_POLICY")
                 .map(String::as_str)
                 .unwrap_or("File");
-            let mut term_message: Option<String> = overlay_merged.as_ref().and_then(|merged| {
-                let rel = term_msg_path.trim_start_matches('/');
-                let p = merged.join(rel);
-                std::fs::read(&p).ok().and_then(|bytes| {
+            let workdir_term_log = pod_workdir.join("termination-log");
+            let mut term_message: Option<String> = std::fs::read(&workdir_term_log)
+                .ok()
+                .and_then(|bytes| {
                     if bytes.is_empty() {
                         None
                     } else {
@@ -1533,7 +1554,24 @@ impl NodeAgent {
                         Some(String::from_utf8_lossy(slice).into_owned())
                     }
                 })
-            });
+                .or_else(|| {
+                    overlay_merged.as_ref().and_then(|merged| {
+                        let rel = term_msg_path.trim_start_matches('/');
+                        let p = merged.join(rel);
+                        std::fs::read(&p).ok().and_then(|bytes| {
+                            if bytes.is_empty() {
+                                None
+                            } else {
+                                let slice = if bytes.len() > 4096 {
+                                    &bytes[bytes.len() - 4096..]
+                                } else {
+                                    &bytes[..]
+                                };
+                                Some(String::from_utf8_lossy(slice).into_owned())
+                            }
+                        })
+                    })
+                });
             if term_message.is_none()
                 && exit_code != 0
                 && term_msg_policy == "FallbackToLogsOnError"

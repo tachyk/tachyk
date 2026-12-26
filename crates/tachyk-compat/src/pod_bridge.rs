@@ -1585,6 +1585,9 @@ fn project_k8s_pod_to_native(
                 if let Some(probes_json) = serialize_k8s_container_probes(first_k8s_c) {
                     env.insert("TACHYK_PROBES_JSON".to_string(), probes_json);
                 }
+                if let Some(lc_json) = serialize_k8s_container_lifecycle(first_k8s_c) {
+                    env.insert("TACHYK_LIFECYCLE_JSON".to_string(), lc_json);
+                }
                 if let Some(tp) = first_k8s_c
                     .get("terminationMessagePath")
                     .and_then(Value::as_str)
@@ -2731,6 +2734,37 @@ fn convert_k8s_probe(container: &Value, probe: &Value) -> Option<Value> {
         "success_threshold": probe.get("successThreshold").and_then(Value::as_u64).unwrap_or(1).max(1) as u32,
         "failure_threshold": probe.get("failureThreshold").and_then(Value::as_u64).unwrap_or(3).max(1) as u32,
     }))
+}
+
+fn convert_k8s_lifecycle_handler(container: &Value, handler: &Value) -> Option<Value> {
+    if let Some(sleep_obj) = handler.get("sleep").and_then(Value::as_object) {
+        let secs = sleep_obj
+            .get("seconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        return Some(json!({ "action": null, "sleep_seconds": secs }));
+    }
+    let probe = convert_k8s_probe(container, handler)?;
+    let action = probe.get("action")?.clone();
+    Some(json!({ "action": action, "sleep_seconds": null }))
+}
+
+fn serialize_k8s_container_lifecycle(container: &Value) -> Option<String> {
+    let lc = container.get("lifecycle")?.as_object()?;
+    let post_start = lc
+        .get("postStart")
+        .and_then(|h| convert_k8s_lifecycle_handler(container, h));
+    let pre_stop = lc
+        .get("preStop")
+        .and_then(|h| convert_k8s_lifecycle_handler(container, h));
+    if post_start.is_none() && pre_stop.is_none() {
+        return None;
+    }
+    serde_json::to_string(&json!({
+        "post_start": post_start,
+        "pre_stop": pre_stop,
+    }))
+    .ok()
 }
 
 fn serialize_k8s_container_probes(container: &Value) -> Option<String> {
