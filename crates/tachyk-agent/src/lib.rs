@@ -2026,6 +2026,13 @@ impl NodeAgent {
                                             unmount_overlay_rootfs(merged);
                                         }
                         cleanup_pod_cgroup(cgroup_dir.as_deref());
+                                        let (p_ns, p_name) = {
+                                            let p = pod_state_c.lock().await;
+                                            (p.namespace.clone(), p.name.clone())
+                                        };
+                                        agent
+                                            .report_raw_kv(&format!("pod_terminated/{p_ns}/{p_name}"), b"1")
+                                            .await;
                                         return;
                                     }
                                     changed = probe_sub.changed(), if has_probes => {
@@ -2836,6 +2843,11 @@ impl NodeAgent {
                             unmount_overlay_rootfs(merged);
                         }
                 cleanup_pod_cgroup(cgroup_dir.as_deref());
+                        self.report_raw_kv(
+                            &format!("pod_terminated/{}/{}", pod.namespace, pod.name),
+                            b"1",
+                        )
+                        .await;
                         return;
                     }
                     changed = probe_sub.changed(), if has_probes => {

@@ -6031,7 +6031,7 @@ async fn dispatch_request(
             if route.group == "v1" && route.plural == "pods" {
                 let was_deleting = has_deletion_timestamp(&obj);
                 set_deletion_timestamp(&mut obj, &ts);
-                set_pod_deletion_grace_period(&mut obj, &query, &body_bytes);
+                let grace = set_pod_deletion_grace_period(&mut obj, &query, &body_bytes);
                 if !was_deleting {
                     bump_generation(&mut obj);
                 }
@@ -6039,6 +6039,106 @@ async fn dispatch_request(
                 let encoded = serde_json::to_vec(&obj).unwrap_or_default();
                 if let Ok(rec) = store.put(key.as_bytes().to_vec(), encoded) {
                     set_resource_version(&mut obj, rec.revision);
+                }
+                let has_node = obj
+                    .get("spec")
+                    .and_then(|s| s.get("nodeName"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                let is_terminal = matches!(
+                    obj.get("status")
+                        .and_then(|s| s.get("phase"))
+                        .and_then(Value::as_str),
+                    Some("Succeeded" | "Failed")
+                );
+                if !was_deleting && grace > 0 && has_node && !is_terminal {
+                    if let Some(ns_name) = ns {
+                        let term_key = format!("pod_terminated/{ns_name}/{name}");
+                        let _ = store.delete(term_key.as_bytes());
+                        let had_native = store
+                            .get(format!("pods/{ns_name}/{name}").as_bytes())
+                            .is_some();
+                        delete_bridged_native_pod(store, ns_name, name);
+                        let state_bg = Arc::clone(&state);
+                        let key_bg = key.clone();
+                        let ns_bg = ns_name.to_string();
+                        let name_bg = name.to_string();
+                        let obj_bg = obj.clone();
+                        let deleted_uid_bg = extract_uid(&obj);
+                        let owner_uids_bg = extract_owner_uids(&obj);
+                        let max_wait = Duration::from_secs(if had_native {
+                            (grace as u64).clamp(1, 30)
+                        } else {
+                            1
+                        });
+                        tokio::spawn(async move {
+                            let min_visible = Duration::from_millis(400);
+                            let start = tokio::time::Instant::now();
+                            let deadline = start + max_wait;
+                            loop {
+                                let elapsed = start.elapsed();
+                                let agent_done =
+                                    state_bg.store.get(term_key.as_bytes()).is_some();
+                                if elapsed >= min_visible && (agent_done || !had_native) {
+                                    break;
+                                }
+                                if tokio::time::Instant::now() >= deadline {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                            let _ = state_bg.store.delete(term_key.as_bytes());
+                            let still_same = state_bg
+                                .store
+                                .get(key_bg.as_bytes())
+                                .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+                                .is_some_and(|cur| {
+                                    has_deletion_timestamp(&cur)
+                                        && extract_uid(&cur) == deleted_uid_bg
+                                });
+                            if !still_same {
+                                return;
+                            }
+                            let _ = state_bg.store.delete(key_bg.as_bytes());
+                            let now_ts = rfc3339_now();
+                            sync_after_delete(
+                                &state_bg,
+                                "v1",
+                                "pods",
+                                Some(&ns_bg),
+                                &name_bg,
+                                &obj_bg,
+                                &now_ts,
+                            );
+                            if let Some(uid) = deleted_uid_bg {
+                                if policy == PropagationPolicy::Orphan {
+                                    orphan_dependents(&state_bg.store, &uid);
+                                } else {
+                                    cascade_delete_dependents(
+                                        &state_bg.store,
+                                        &state_bg.crds,
+                                        &state_bg.admission,
+                                        &uid,
+                                        &now_ts,
+                                    );
+                                }
+                            }
+                            try_finalize_terminating_namespace(
+                                &state_bg.store,
+                                &state_bg.crds,
+                                &state_bg.admission,
+                                &ns_bg,
+                                &now_ts,
+                            );
+                            try_finalize_foreground_owners(
+                                &state_bg.store,
+                                &state_bg.crds,
+                                &state_bg.admission,
+                                &owner_uids_bg,
+                            );
+                        });
+                    }
+                    return json_value_response(StatusCode::OK, &obj, version, keep_alive);
                 }
             }
 
@@ -7452,7 +7552,7 @@ fn set_pod_deletion_grace_period(
     obj: &mut Value,
     query: &HashMap<String, String>,
     body_bytes: &[u8],
-) {
+) -> i64 {
     let from_query = query
         .get("gracePeriodSeconds")
         .and_then(|s| s.parse::<i64>().ok())
@@ -7469,9 +7569,14 @@ fn set_pod_deletion_grace_period(
         .filter(|g| *g >= 0);
     let grace = from_query.or(from_body).or(from_spec).unwrap_or(30);
     if let Some(m) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
-        m.entry("deletionGracePeriodSeconds".to_string())
-            .or_insert_with(|| json!(grace));
+        if let Some(explicit) = from_query.or(from_body) {
+            m.insert("deletionGracePeriodSeconds".to_string(), json!(explicit));
+        } else {
+            m.entry("deletionGracePeriodSeconds".to_string())
+                .or_insert_with(|| json!(grace));
+        }
     }
+    grace
 }
 
 fn set_resource_version(obj: &mut Value, rev: u64) {
@@ -11191,6 +11296,85 @@ mod tests {
         assert!(del_pod["metadata"]["deletionTimestamp"].is_string());
         assert_eq!(del_pod["metadata"]["deletionGracePeriodSeconds"], 15);
         assert_eq!(del_pod["metadata"]["generation"], 2);
+
+        // 4. Scheduled Running pod without finalizers stays queryable during graceful delete
+        //    with deletionTimestamp and bumped generation, then disappears after grace/termination.
+        let node = json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": { "name": "grace-node-1" },
+            "status": {
+                "allocatable": { "cpu": "4", "memory": "8Gi", "pods": "110" },
+                "conditions": [{ "type": "Ready", "status": "True" }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/nodes/_cluster/grace-node-1".to_vec(),
+                serde_json::to_vec(&node).unwrap(),
+            )
+            .unwrap();
+        let pod2 = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "grace-pod", "generation": 50 },
+            "spec": {
+                "terminationGracePeriodSeconds": 30,
+                "containers": [{ "name": "app", "image": "busybox:1.36" }]
+            }
+        });
+        let (st_c2, body_c2) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(&pod2.to_string()),
+        )
+        .await;
+        assert_eq!(st_c2, 201, "{body_c2}");
+        let (st_d2, body_d2) = http_req(
+            addr,
+            "DELETE",
+            "/api/v1/namespaces/default/pods/grace-pod",
+            None,
+        )
+        .await;
+        assert_eq!(st_d2, 200, "{body_d2}");
+        let del_grace: Value = serde_json::from_str(&body_d2).unwrap();
+        assert!(del_grace["metadata"]["deletionTimestamp"].is_string());
+        assert_eq!(del_grace["metadata"]["generation"], 2);
+
+        let (st_g2, body_g2) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/grace-pod",
+            None,
+        )
+        .await;
+        assert_eq!(st_g2, 200, "gracefully deleted pod should remain queryable: {body_g2}");
+        let got_grace: Value = serde_json::from_str(&body_g2).unwrap();
+        assert!(got_grace["metadata"]["deletionTimestamp"].is_string());
+        assert_eq!(got_grace["metadata"]["generation"], 2);
+
+        // Simulate agent completing preStop/stop and writing pod_terminated marker.
+        store
+            .put(b"pod_terminated/default/grace-pod".to_vec(), b"1".to_vec())
+            .unwrap();
+        let mut gone = false;
+        for _ in 0..30 {
+            let (st_check, _) = http_req(
+                addr,
+                "GET",
+                "/api/v1/namespaces/default/pods/grace-pod",
+                None,
+            )
+            .await;
+            if st_check == 404 {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(gone, "gracefully deleted pod should be finalized once agent finishes");
 
         let _ = tx.send(());
         let _ = srv.await;
