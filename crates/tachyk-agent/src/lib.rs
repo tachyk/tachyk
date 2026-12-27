@@ -509,8 +509,12 @@ impl NodeAgent {
     async fn handle_pod_put(self: &Arc<Self>, key: String, pod: Pod) {
         let assigned_here = pod.node_name.as_deref() == Some(self.cfg.node_name.as_str());
         if !assigned_here {
-            // Pod was evicted or reassigned away from this node.
-            self.stop_pod(&key).await;
+            // Only stop if this node actually tracked the pod locally; never delete
+            // shared pod_containers records for pods owned by peer nodes.
+            let tracked_locally = self.running.lock().await.contains_key(&key);
+            if tracked_locally {
+                self.stop_pod(&key).await;
+            }
             return;
         }
 
@@ -667,8 +671,10 @@ impl NodeAgent {
             && !ns.is_empty()
             && !name.is_empty()
         {
-            let containers_key = format!("pod_containers/{ns}/{name}");
-            self.delete_raw_kv(&containers_key).await;
+            if !self.pod_exists_in_store(key).await {
+                let containers_key = format!("pod_containers/{ns}/{name}");
+                self.delete_raw_kv(&containers_key).await;
+            }
             let backend = self.backend.clone();
             let work_dir = self.cfg.work_dir.clone();
             let ns = ns.to_string();
@@ -891,9 +897,11 @@ impl NodeAgent {
             self.report_raw_kv(&containers_key, &encoded).await;
         }
 
+        let max_restarts = snapshot.iter().map(|c| c.restart_count).max().unwrap_or(0);
         let pod_snapshot = {
             let mut p = pod_state.lock().await;
             p.phase = agg_phase;
+            p.runtime_status.restarts = p.runtime_status.restarts.max(max_restarts);
             p.runtime_status.runtime_backend = Some(self.backend.as_str());
             if let Some(ec) = first_exit {
                 p.runtime_status.exit_code = Some(ec);
@@ -1095,10 +1103,6 @@ impl NodeAgent {
                         "TACHYK_HOST_ALIASES_JSON",
                         "TACHYK_HOST_NETWORK",
                         "TACHYK_DNS_CONFIG_JSON",
-                        "TACHYK_PROBES_JSON",
-                        "TACHYK_LIFECYCLE_JSON",
-                        "TACHYK_TERM_MSG_PATH",
-                        "TACHYK_TERM_MSG_POLICY",
                     ] {
                         if let Some(val) = c_pod.runtime_spec.env.get(pod_key_env) {
                             c_env
@@ -1187,6 +1191,7 @@ impl NodeAgent {
                     let readiness_state = agent.readiness.register(&probe_key, &probe_cfg).await;
                     let mut probe_sub = readiness_state.subscribe();
                     let (probe_cancel_tx, probe_cancel_rx) = watch::channel(false);
+                    let started_at_ms = now_ms();
                     let probe_handle = if has_probes {
                         Some(ProbeRunner::spawn(
                             probe_cfg,
@@ -1200,7 +1205,6 @@ impl NodeAgent {
                     let initial_snap = probe_sub.borrow().clone();
                     let mut last_ready = !has_probes || initial_snap.ready;
                     let mut last_started = !has_probes || initial_snap.started;
-                    let started_at_ms = now_ms();
 
                     {
                         let mut guard = statuses_c.lock().await;
