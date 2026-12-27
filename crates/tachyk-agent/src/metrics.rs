@@ -960,6 +960,9 @@ struct AgentKernelProbeCache {
     cgroups_v2: bool,
     overlayfs: bool,
     overlayfs_metacopy: bool,
+    erofs: bool,
+    fsverity: bool,
+    composefs: bool,
     pidfd: bool,
     landlock_abi: u32,
     seccomp: bool,
@@ -972,11 +975,15 @@ static AGENT_KERNEL_PROBES: std::sync::OnceLock<AgentKernelProbeCache> = std::sy
 fn cached_agent_kernel_probes() -> AgentKernelProbeCache {
     *AGENT_KERNEL_PROBES.get_or_init(|| {
         let rt = crate::runtime::RuntimeCapabilities::probe();
+        let cfs = crate::composefs::probe_composefs_capabilities(None);
         AgentKernelProbeCache {
             psi: probe_psi_available(),
             cgroups_v2: rt.cgroups_v2_mounted,
             overlayfs: rt.overlayfs_supported,
-            overlayfs_metacopy: crate::runtime::probe_overlayfs_metacopy_supported(),
+            overlayfs_metacopy: cfs.overlayfs_metacopy,
+            erofs: cfs.erofs_supported,
+            fsverity: cfs.fsverity_supported,
+            composefs: cfs.composefs_mount_ready,
             pidfd: crate::runtime::probe_pidfd_supported(),
             landlock_abi: tachyk_api::kernel_tune::probe_landlock_abi_version(),
             seccomp: tachyk_api::probe_seccomp_available(),
@@ -1014,6 +1021,9 @@ pub fn render_agent_prometheus(registry: &MetricsRegistry, cgroup_dir: Option<&P
         ("cgroups_v2", probes.cgroups_v2),
         ("overlayfs", probes.overlayfs),
         ("overlayfs_metacopy", probes.overlayfs_metacopy),
+        ("erofs", probes.erofs),
+        ("fsverity", probes.fsverity),
+        ("composefs", probes.composefs),
         ("pidfd", probes.pidfd),
         ("landlock", probes.landlock_abi > 0),
         ("seccomp", probes.seccomp),
@@ -1084,6 +1094,63 @@ pub fn render_agent_prometheus(registry: &MetricsRegistry, cgroup_dir: Option<&P
     let _ = writeln!(
         out,
         "tachyk_volume_idmap_total{{result=\"chown\"}} {idmap_chown}"
+    );
+
+    let img_m = crate::composefs::image_store_metrics_snapshot();
+    out.push_str("# HELP tachyk_image_store_objects_ingested_total Total unique content-addressed SHA-256 backing objects stored.\n");
+    out.push_str("# TYPE tachyk_image_store_objects_ingested_total counter\n");
+    let _ = writeln!(
+        out,
+        "tachyk_image_store_objects_ingested_total {}",
+        img_m.objects_ingested_total
+    );
+    out.push_str("# HELP tachyk_image_store_dedup_hits_total Total backing file ingestions satisfied via content-addressed deduplication.\n");
+    out.push_str("# TYPE tachyk_image_store_dedup_hits_total counter\n");
+    let _ = writeln!(
+        out,
+        "tachyk_image_store_dedup_hits_total {}",
+        img_m.dedup_hits_total
+    );
+    out.push_str("# HELP tachyk_image_store_dedup_saved_bytes_total Cumulative bytes saved by SHA-256 backing file deduplication.\n");
+    out.push_str("# TYPE tachyk_image_store_dedup_saved_bytes_total counter\n");
+    let _ = writeln!(
+        out,
+        "tachyk_image_store_dedup_saved_bytes_total {}",
+        img_m.dedup_saved_bytes_total
+    );
+    out.push_str("# HELP tachyk_image_store_fsverity_files_total Cumulative backing files processed for Linux fs-verity verification.\n");
+    out.push_str("# TYPE tachyk_image_store_fsverity_files_total counter\n");
+    let _ = writeln!(
+        out,
+        "tachyk_image_store_fsverity_files_total{{result=\"verified\"}} {}",
+        img_m.fsverity_verified_files_total
+    );
+    let _ = writeln!(
+        out,
+        "tachyk_image_store_fsverity_files_total{{result=\"fallback\"}} {}",
+        img_m.fsverity_fallback_files_total
+    );
+    out.push_str("# HELP tachyk_image_store_mounts_total Cumulative per-pod rootfs mount outcomes by image store backend.\n");
+    out.push_str("# TYPE tachyk_image_store_mounts_total counter\n");
+    let _ = writeln!(
+        out,
+        "tachyk_image_store_mounts_total{{backend=\"composefs\",result=\"mounted\"}} {}",
+        img_m.composefs_mounts_ok_total
+    );
+    let _ = writeln!(
+        out,
+        "tachyk_image_store_mounts_total{{backend=\"composefs\",result=\"fallback\"}} {}",
+        img_m.composefs_mounts_fallback_total
+    );
+    let _ = writeln!(
+        out,
+        "tachyk_image_store_mounts_total{{backend=\"overlayfs\",result=\"mounted\"}} {}",
+        img_m.overlayfs_mounts_ok_total
+    );
+    let _ = writeln!(
+        out,
+        "tachyk_image_store_mounts_total{{backend=\"overlayfs\",result=\"fallback\"}} {}",
+        img_m.overlayfs_mounts_fallback_total
     );
 
     out.push_str(

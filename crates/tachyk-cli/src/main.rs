@@ -281,6 +281,9 @@ enum Commands {
         /// Directory containing external CNI plugin binaries (CNI_PATH).
         #[arg(long, env = "TACHYK_CNI_BIN_DIR", default_value = tachyk_net::cni::DEFAULT_CNI_BIN_DIR)]
         cni_bin_dir: PathBuf,
+        /// Container image rootfs storage driver: auto | composefs | overlayfs.
+        #[arg(long, env = "TACHYK_IMAGE_STORE", default_value = "auto")]
+        image_store: String,
     },
     /// Benchmark end-to-end Pod cold-start (Put -> Scheduled -> Agent Spawn -> Running -> Succeeded).
     BenchAgent {
@@ -392,6 +395,9 @@ enum Commands {
         /// Directory containing external CNI plugin binaries (CNI_PATH).
         #[arg(long, env = "TACHYK_CNI_BIN_DIR", default_value = tachyk_net::cni::DEFAULT_CNI_BIN_DIR)]
         cni_bin_dir: PathBuf,
+        /// Container image rootfs storage driver: auto | composefs | overlayfs.
+        #[arg(long, env = "TACHYK_IMAGE_STORE", default_value = "auto")]
+        image_store: String,
         /// Existing Raft cluster peer address (host:port) to send the join RPC to.
         #[arg(long)]
         peer: Option<std::net::SocketAddr>,
@@ -809,10 +815,26 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             ImageCmd::Pull {
                 reference,
                 cache_dir,
+                image_store,
             } => {
+                let store_mode = tachyk_agent::composefs::ImageStoreMode::parse(&image_store)?;
                 let dir = cache_dir.unwrap_or_else(|| cli.data_dir.join("oci-cache"));
                 let rootfs = tachyk_agent::oci_image::pull_image(&reference, &dir).await?;
-                println!("Pulled {reference} -> rootfs: {}", rootfs.display());
+                if store_mode != tachyk_agent::composefs::ImageStoreMode::Overlayfs
+                    && let Some((_, cfs_img)) =
+                        tachyk_agent::composefs::ensure_composefs_image_for_rootfs(&rootfs)
+                {
+                    println!(
+                        "Pulled {reference} -> rootfs: {} (composefs erofs: {}, files={}, dedup={}, fsverity={})",
+                        rootfs.display(),
+                        cfs_img.erofs_path.display(),
+                        cfs_img.manifest.total_files,
+                        cfs_img.manifest.deduplicated_files,
+                        cfs_img.manifest.fsverity_verified_files,
+                    );
+                } else {
+                    println!("Pulled {reference} -> rootfs: {}", rootfs.display());
+                }
             }
         },
         Commands::Cert { cmd } => {
@@ -877,7 +899,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             cni,
             cni_conf_dir,
             cni_bin_dir,
+            image_store,
         } => {
+            agent_cli::set_image_store_cli(tachyk_agent::composefs::ImageStoreMode::parse(
+                &image_store,
+            )?);
             agent_cli::set_cni_cli(cni_settings_from_cli(cni, cni_conf_dir, cni_bin_dir)?);
             agent_cli::set_overlay_cli(overlay_settings_from_cli(
                 overlay_mode,
@@ -969,10 +995,14 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             cni,
             cni_conf_dir,
             cni_bin_dir,
+            image_store,
             peer,
             node_id,
             raft_addr,
         } => {
+            agent_cli::set_image_store_cli(tachyk_agent::composefs::ImageStoreMode::parse(
+                &image_store,
+            )?);
             agent_cli::set_cni_cli(cni_settings_from_cli(cni, cni_conf_dir, cni_bin_dir)?);
             agent_cli::set_overlay_cli(overlay_settings_from_cli(
                 overlay_mode,
@@ -2018,5 +2048,8 @@ enum ImageCmd {
         /// Optional cache directory (defaults to <data-dir>/oci-cache).
         #[arg(long)]
         cache_dir: Option<PathBuf>,
+        /// Container image rootfs storage driver: auto | composefs | overlayfs.
+        #[arg(long, env = "TACHYK_IMAGE_STORE", default_value = "auto")]
+        image_store: String,
     },
 }

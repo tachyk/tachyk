@@ -7,6 +7,10 @@ All notable changes are documented here. Format follows
 ## [Unreleased]
 
 ### Added
+- **`composefs` / `EROFS` content-addressed image store with `fs-verity` (`tachyk-agent::composefs`)**:
+  - Added a shared SHA-256 content-addressed backing object store (`<cache_dir>/composefs/objects/<aa>/<rest>`) with atomic cross-image deduplication, Linux `fs-verity` kernel probing/enablement (`FS_IOC_ENABLE_VERITY` / `FS_IOC_MEASURE_VERITY`), and deterministic userspace Merkle-tree SHA-256 fallback.
+  - Implemented a pure-Rust EROFS v1 metadata image builder and validator embedding `trusted.overlay.metacopy`, `trusted.overlay.redirect`, and `trusted.overlay.verity` xattrs, plus a per-pod `composefs` mount driver with automatic startup probing and seamless fallback to `overlayfs` (`metacopy=on`).
+  - Added `--image-store <auto|composefs|overlayfs>` (`TACHYK_IMAGE_STORE`, default `auto`) to `tachyk agent`, `tachyk join`, and `tachyk image pull`, exposed `tachyk_image_store_*` and `tachyk_kernel_feature_enabled{feature="erofs"|"fsverity"|"composefs"}` Prometheus metrics, and documented the store in `docs/kernel-tuning.md`.
 - Grafana dashboards in `dashboards/` built only on metrics exported by `tachyk`: control plane and API latency, Raft and io_uring WAL, node cgroup v2 and PSI, networking, DNS, eBPF, and CNI, and the node autoscaler.
 - `cargo xtask dashboards-check` validates the dashboard JSON files and fails when a query references a `tachyk_*` metric that is not declared in `crates/`. It also runs as part of `cargo xtask check`.
 - Issue forms (`.github/ISSUE_TEMPLATE/bug_report.yml`, `feature_request.yml`, `config.yml`) and a pull request template (`.github/PULL_REQUEST_TEMPLATE.md`).

@@ -1,4 +1,5 @@
 pub mod cgroup;
+pub mod composefs;
 pub mod csi;
 pub mod env;
 pub mod idmap;
@@ -92,6 +93,8 @@ pub struct AgentConfig {
     pub harden_workloads: bool,
     /// Optional cgroup v2 root directory override (defaults to `/sys/fs/cgroup/tachyk`).
     pub cgroup_root: Option<PathBuf>,
+    /// Container image rootfs storage driver (`auto`, `composefs`, or `overlayfs`).
+    pub image_store: composefs::ImageStoreMode,
 }
 
 impl Default for AgentConfig {
@@ -113,6 +116,7 @@ impl Default for AgentConfig {
             enable_landlock: false,
             harden_workloads: false,
             cgroup_root: None,
+            image_store: composefs::ImageStoreMode::Auto,
         }
     }
 }
@@ -274,6 +278,7 @@ impl NodeAgent {
             disable_dumpable: self.cfg.harden_workloads,
             drop_bounding_caps: self.cfg.harden_workloads,
             cgroup_root: self.cfg.cgroup_root.clone(),
+            image_store: self.cfg.image_store,
         }
     }
 
@@ -2616,6 +2621,9 @@ impl NodeAgent {
                         }
                     }
                 };
+                if self.cfg.image_store != composefs::ImageStoreMode::Overlayfs {
+                    let _ = composefs::ensure_composefs_image_for_rootfs(&rootfs);
+                }
                 pod.runtime_spec
                     .env
                     .insert("TACHYK_ROOTFS".to_string(), rootfs.display().to_string());

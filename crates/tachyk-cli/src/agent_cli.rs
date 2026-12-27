@@ -26,6 +26,25 @@ pub fn set_cni_cli(settings: tachyk_net::cni::CniSettings) {
     let _ = CNI_CLI.set(settings);
 }
 
+/// Image store mode set from CLI flags; falls back to TACHYK_IMAGE_STORE or Auto.
+static IMAGE_STORE_CLI: std::sync::OnceLock<tachyk_agent::composefs::ImageStoreMode> =
+    std::sync::OnceLock::new();
+
+/// Records the `--image-store` flag parsed by the CLI before the agent starts.
+pub fn set_image_store_cli(mode: tachyk_agent::composefs::ImageStoreMode) {
+    let _ = IMAGE_STORE_CLI.set(mode);
+}
+
+fn image_store_mode() -> tachyk_agent::composefs::ImageStoreMode {
+    if let Some(&mode) = IMAGE_STORE_CLI.get() {
+        return mode;
+    }
+    std::env::var("TACHYK_IMAGE_STORE")
+        .ok()
+        .and_then(|v| tachyk_agent::composefs::ImageStoreMode::parse(&v).ok())
+        .unwrap_or(tachyk_agent::composefs::ImageStoreMode::Auto)
+}
+
 fn cni_settings() -> tachyk_net::cni::CniSettings {
     match CNI_CLI.get() {
         Some(s) => s.clone(),
@@ -109,6 +128,7 @@ pub async fn run_agent_command_with_ip(
         enable_landlock: landlock,
         harden_workloads: false,
         cgroup_root: None,
+        image_store: image_store_mode(),
     };
 
     let agent = NodeAgent::new(cfg)?;
@@ -160,6 +180,7 @@ pub async fn run_agent_command(
         enable_landlock: landlock,
         harden_workloads: landlock || seccomp,
         cgroup_root: None,
+        image_store: image_store_mode(),
     };
 
     {
