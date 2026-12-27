@@ -135,6 +135,15 @@ enum Commands {
         /// Directory containing external CNI plugin binaries (CNI_PATH).
         #[arg(long, env = "TACHYK_CNI_BIN_DIR", default_value = tachyk_net::cni::DEFAULT_CNI_BIN_DIR)]
         cni_bin_dir: PathBuf,
+        /// Enable optional node-to-node WireGuard auto-mesh peer registry and key exchange (off by default).
+        #[arg(long, env = "TACHYK_WG_AUTO_MESH")]
+        wg_auto_mesh: bool,
+        /// Enable optional control-plane UDP relay fallback for NAT-traversed WireGuard mesh peers (requires --wg-auto-mesh).
+        #[arg(long, env = "TACHYK_WG_RELAY")]
+        wg_relay: bool,
+        /// UDP bind address for the optional control-plane WireGuard mesh relay fallback.
+        #[arg(long, env = "TACHYK_WG_RELAY_ADDR", default_value = "0.0.0.0:51821")]
+        wg_relay_addr: std::net::SocketAddr,
     },
     /// Pull and unpack OCI container images into the local content-addressed rootfs cache.
     Image {
@@ -272,6 +281,15 @@ enum Commands {
         /// File holding the local WireGuard private key (required for --overlay-mode wireguard).
         #[arg(long, env = "TACHYK_OVERLAY_WG_KEY_FILE")]
         overlay_wg_key_file: Option<PathBuf>,
+        /// Enable optional automatic WireGuard key exchange and peer discovery (off by default).
+        #[arg(long, env = "TACHYK_WG_AUTO_MESH")]
+        wg_auto_mesh: bool,
+        /// Advertise NAT-behind status and allow control-plane UDP relay fallback for WireGuard mesh traffic.
+        #[arg(long, env = "TACHYK_WG_RELAY")]
+        wg_relay: bool,
+        /// Optional control-plane UDP relay endpoint (host:port) for NAT fallback.
+        #[arg(long, env = "TACHYK_WG_RELAY_ADDR")]
+        wg_relay_addr: Option<std::net::SocketAddr>,
         /// Pod CNI provider mode: builtin (tachyk-net) | external (Bring-Your-Own-CNI).
         #[arg(long, env = "TACHYK_CNI_MODE", default_value = "builtin")]
         cni: String,
@@ -392,6 +410,15 @@ enum Commands {
         /// File holding the local WireGuard private key (required for --overlay-mode wireguard).
         #[arg(long, env = "TACHYK_OVERLAY_WG_KEY_FILE")]
         overlay_wg_key_file: Option<PathBuf>,
+        /// Enable optional automatic WireGuard key exchange and peer discovery (off by default).
+        #[arg(long, env = "TACHYK_WG_AUTO_MESH")]
+        wg_auto_mesh: bool,
+        /// Advertise NAT-behind status and allow control-plane UDP relay fallback for WireGuard mesh traffic.
+        #[arg(long, env = "TACHYK_WG_RELAY")]
+        wg_relay: bool,
+        /// Optional control-plane UDP relay endpoint (host:port) for NAT fallback.
+        #[arg(long, env = "TACHYK_WG_RELAY_ADDR")]
+        wg_relay_addr: Option<std::net::SocketAddr>,
         /// Pod CNI provider mode: builtin (tachyk-net) | external (Bring-Your-Own-CNI).
         #[arg(long, env = "TACHYK_CNI_MODE", default_value = "builtin")]
         cni: String,
@@ -496,12 +523,16 @@ enum Commands {
 }
 
 /// Merges overlay CLI flags with environment defaults.
+#[allow(clippy::too_many_arguments)]
 fn overlay_settings_from_cli(
     mode: Option<String>,
     interface: Option<String>,
     port: Option<u16>,
     wg_key_file: Option<PathBuf>,
     node_ip: Option<&str>,
+    wg_auto_mesh: bool,
+    wg_relay: bool,
+    wg_relay_addr: Option<std::net::SocketAddr>,
 ) -> Result<tachyk_agent::overlay_sync::OverlaySettings, String> {
     let mut settings = tachyk_agent::overlay_sync::OverlaySettings::from_env()?;
     if let Some(m) = mode {
@@ -515,6 +546,15 @@ fn overlay_settings_from_cli(
     }
     if wg_key_file.is_some() {
         settings.wg_private_key_file = wg_key_file;
+    }
+    if wg_auto_mesh {
+        settings.wg_auto_mesh = true;
+    }
+    if wg_relay {
+        settings.wg_relay = true;
+    }
+    if wg_relay_addr.is_some() {
+        settings.wg_relay_addr = wg_relay_addr;
     }
     settings.node_ip = node_ip.and_then(|ip| ip.trim().parse().ok());
     Ok(settings)
@@ -572,7 +612,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             cni,
             cni_conf_dir,
             cni_bin_dir,
+            wg_auto_mesh,
+            wg_relay,
+            wg_relay_addr,
         } => {
+            if wg_relay && !wg_auto_mesh {
+                return Err("--wg-relay requires --wg-auto-mesh".into());
+            }
             let cni_settings = cni_settings_from_cli(cni, cni_conf_dir, cni_bin_dir)?;
             if cni_settings.mode.is_external() {
                 eprintln!(
@@ -743,6 +789,50 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 ));
             }
 
+            let wg_mesh_registry = if wg_auto_mesh {
+                let relay_ep = wg_relay.then_some(wg_relay_addr);
+                let reg = tachyk_net::wg_mesh::WgMeshRegistry::new(relay_ep);
+                reg.sync_authorized_peers(&store);
+                let reg_watch = Arc::clone(&reg);
+                let st_watch = Arc::clone(&store);
+                let mut rx_wg_watch = stop_tx.subscribe();
+                bg_tasks.push(tokio::spawn(async move {
+                    let mut stream = st_watch.watch(tachyk_net::wg_mesh::WG_MESH_PEERS_PREFIX);
+                    loop {
+                        tokio::select! {
+                            _ = rx_wg_watch.recv() => break,
+                            ev = stream.recv() => match ev {
+                                Ok(_) => {
+                                    reg_watch.sync_authorized_peers(&st_watch);
+                                }
+                                Err(tachyk_store::WatchError::Lagged(_)) => {
+                                    reg_watch.sync_authorized_peers(&st_watch);
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }));
+                if wg_relay {
+                    let relay =
+                        tachyk_net::wg_mesh::WgUdpRelay::bind(wg_relay_addr, Arc::clone(&reg))
+                            .await?;
+                    let bound_relay = relay.local_addr()?;
+                    println!("tachyk wg-mesh UDP relay listening on {bound_relay}");
+                    let mut rx_relay = stop_tx.subscribe();
+                    bg_tasks.push(tokio::spawn(async move {
+                        let _ = relay
+                            .run(async move {
+                                let _ = rx_relay.recv().await;
+                            })
+                            .await;
+                    }));
+                }
+                Some(reg)
+            } else {
+                None
+            };
+
             if let Some(k8s_addr) = k8s_http {
                 let mut rx_k8s = stop_tx.subscribe();
                 let st_k8s = Arc::clone(&store);
@@ -761,6 +851,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         trust_remote_user: bearer_tokens.is_empty(),
                         bearer_tokens,
                     }),
+                    wg_mesh: wg_mesh_registry.clone(),
                     ..tachyk_compat::http_shim::HttpShimConfig::default()
                 };
                 let advertised_ip = tachyk_agent::detect_node_ip();
@@ -902,6 +993,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             overlay_interface,
             overlay_port,
             overlay_wg_key_file,
+            wg_auto_mesh,
+            wg_relay,
+            wg_relay_addr,
             cni,
             cni_conf_dir,
             cni_bin_dir,
@@ -917,6 +1011,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 overlay_port,
                 overlay_wg_key_file,
                 None,
+                wg_auto_mesh,
+                wg_relay,
+                wg_relay_addr,
             )?);
             let addr = cli
                 .addr
@@ -1009,6 +1106,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             overlay_interface,
             overlay_port,
             overlay_wg_key_file,
+            wg_auto_mesh,
+            wg_relay,
+            wg_relay_addr,
             cni,
             cni_conf_dir,
             cni_bin_dir,
@@ -1027,6 +1127,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 overlay_port,
                 overlay_wg_key_file,
                 node_ip.as_deref(),
+                wg_auto_mesh,
+                wg_relay,
+                wg_relay_addr,
             )?);
             if let Some(target_url) = url {
                 let clean_addr = target_url
