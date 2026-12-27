@@ -2817,6 +2817,34 @@ fn project_k8s_pod_to_native(
     if let Ok(raw) = serde_json::to_string(&payload) {
         env.insert("TACHYK_DNS_CONFIG_JSON".to_string(), raw);
     }
+    env.insert("TACHYK_POD_NAMESPACE".to_string(), ns.to_string());
+    if let Some(hostname) = pod
+        .get("spec")
+        .and_then(|s| s.get("hostname"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        env.insert("TACHYK_POD_HOSTNAME".to_string(), hostname.to_string());
+    }
+    if let Some(subdomain) = pod
+        .get("spec")
+        .and_then(|s| s.get("subdomain"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        env.insert("TACHYK_POD_SUBDOMAIN".to_string(), subdomain.to_string());
+    }
+    if pod
+        .get("spec")
+        .and_then(|s| s.get("setHostnameAsFQDN"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        env.insert(
+            "TACHYK_SET_HOSTNAME_AS_FQDN".to_string(),
+            "true".to_string(),
+        );
+    }
     if !resolved_containers.is_empty()
         && let Ok(cj) = serde_json::to_string(&resolved_containers)
     {
