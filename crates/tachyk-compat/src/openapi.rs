@@ -234,11 +234,26 @@ fn add_resource_definitions(defs: &mut Map<String, Value>, res: &OpenApiResource
         }
     } else {
         let mut props = Map::new();
-        props.insert("apiVersion".to_string(), json!({ "type": "string" }));
-        props.insert("kind".to_string(), json!({ "type": "string" }));
+        props.insert(
+            "apiVersion".to_string(),
+            json!({
+                "description": "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values.",
+                "type": "string"
+            }),
+        );
+        props.insert(
+            "kind".to_string(),
+            json!({
+                "description": "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to.",
+                "type": "string"
+            }),
+        );
         props.insert(
             "metadata".to_string(),
-            json!({ "$ref": "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta" }),
+            json!({
+                "description": "Standard object's metadata.",
+                "$ref": "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"
+            }),
         );
         for (k, v) in &res.extra_properties {
             props.insert(k.clone(), v.clone());
@@ -970,4 +985,66 @@ pub(crate) fn build_openapi_v3_gv(crds: &CrdRegistry, gv_path: &str) -> Option<V
             "schemas": Value::Object(schemas)
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crd::CrdRegistry;
+
+    #[test]
+    fn crd_openapi_v2_publishes_standard_apiversion_and_kind_descriptions() {
+        let crds = CrdRegistry::new();
+        let crd = json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": { "name": "foos.example.com" },
+            "spec": {
+                "group": "example.com",
+                "names": {
+                    "plural": "foos",
+                    "singular": "foo",
+                    "kind": "Foo",
+                    "listKind": "FooList"
+                },
+                "scope": "Namespaced",
+                "versions": [{
+                    "name": "v1",
+                    "served": true,
+                    "storage": true,
+                    "schema": {
+                        "openAPIV3Schema": {
+                            "description": "Foo CRD for Testing",
+                            "type": "object",
+                            "properties": {
+                                "spec": {
+                                    "description": "Specification of Foo",
+                                    "type": "object"
+                                }
+                            }
+                        }
+                    }
+                }]
+            }
+        });
+        crds.upsert_from_crd(&crd).unwrap();
+        let doc = build_openapi_v2(&crds);
+        let def = &doc["definitions"]["com.example.v1.Foo"];
+        assert_eq!(def["description"], "Foo CRD for Testing");
+        let av_desc = def["properties"]["apiVersion"]["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            av_desc.contains("APIVersion defines"),
+            "missing apiVersion description: {av_desc}"
+        );
+        let kind_desc = def["properties"]["kind"]["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            kind_desc.contains("Kind is a string value"),
+            "missing kind description: {kind_desc}"
+        );
+        assert_eq!(def["properties"]["spec"]["description"], "Specification of Foo");
+    }
 }
