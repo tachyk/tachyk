@@ -12,7 +12,7 @@ use crate::streams::PodLogRegistry;
 
 use crate::probes::{
     InitContainerSpec, PodLifecycleConfig, PodProbeConfig, PodReadinessRegistry, ProbeRunner,
-    execute_lifecycle_hook, run_init_containers,
+    execute_lifecycle_hook, execute_post_start_hook, run_init_containers,
 };
 use crate::runtime::{
     ContainerVolumeMount, HostResources, RuntimeBackendKind, RuntimeCapabilities, RuntimeMode,
@@ -584,7 +584,8 @@ impl NodeAgent {
             }
         }
 
-        let wait_limit = self.cfg.grace_period + Duration::from_secs(2);
+        let hook_budget = self.cfg.grace_period.max(Duration::from_secs(5));
+        let wait_limit = hook_budget + self.cfg.grace_period + Duration::from_secs(3);
         let mut join_set = tokio::task::JoinSet::new();
         for (k, entry) in entries {
             if let Some(mut e) = entry {
@@ -621,7 +622,8 @@ impl NodeAgent {
         };
         if let Some(mut e) = entry {
             let _ = e.cancel_tx.send(true);
-            let wait_limit = self.cfg.grace_period + Duration::from_secs(2);
+            let hook_budget = self.cfg.grace_period.max(Duration::from_secs(5));
+            let wait_limit = hook_budget + self.cfg.grace_period + Duration::from_secs(3);
             if tokio::time::timeout(wait_limit, &mut e.handle)
                 .await
                 .is_err()
@@ -1171,7 +1173,7 @@ impl NodeAgent {
                     if let Some(post_start) = lifecycle_cfg.post_start.clone() {
                         tokio::spawn(async move {
                             let _ =
-                                execute_lifecycle_hook(&post_start, Duration::from_secs(10)).await;
+                                execute_post_start_hook(&post_start, Duration::from_secs(10)).await;
                         });
                     }
 
@@ -1888,7 +1890,7 @@ impl NodeAgent {
             }
             if let Some(post_start) = lifecycle_cfg.post_start.clone() {
                 tokio::spawn(async move {
-                    let _ = execute_lifecycle_hook(&post_start, Duration::from_secs(10)).await;
+                    let _ = execute_post_start_hook(&post_start, Duration::from_secs(10)).await;
                 });
             }
 
@@ -2001,6 +2003,10 @@ impl NodeAgent {
                         let st_now = probe_sub.borrow().clone();
                         if !st_now.alive {
                             liveness_killed = true;
+                            if let Some(ref pre_stop) = lifecycle_cfg.pre_stop {
+                                let hook_timeout = self.cfg.grace_period.max(Duration::from_secs(5));
+                                let _ = execute_lifecycle_hook(pre_stop, hook_timeout).await;
+                            }
                             terminate_process_group(
                                 &mut child,
                                 pgid,

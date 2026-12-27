@@ -375,6 +375,42 @@ pub async fn execute_lifecycle_hook(
     }
 }
 
+/// Runs a container `postStart` lifecycle hook, retrying transient startup failures
+/// (such as OCI container state initialization or localhost listener bind races)
+/// until `timeout` elapses.
+pub async fn execute_post_start_hook(
+    handler: &LifecycleHookHandler,
+    timeout: Duration,
+) -> ProbeCheckOutcome {
+    if handler.sleep_seconds.is_some() || handler.action.is_none() {
+        return execute_lifecycle_hook(handler, timeout).await;
+    }
+    let deadline = Instant::now() + timeout;
+    let mut last = ProbeCheckOutcome {
+        success: false,
+        detail: "postStart hook timed out".to_string(),
+        latency_ms: 0,
+    };
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return last;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let attempt_timeout = remaining.min(Duration::from_secs(3));
+        last = execute_lifecycle_hook(handler, attempt_timeout).await;
+        if last.success {
+            return last;
+        }
+        let now_after = Instant::now();
+        if now_after >= deadline {
+            return last;
+        }
+        let delay = Duration::from_millis(150).min(deadline.saturating_duration_since(now_after));
+        tokio::time::sleep(delay).await;
+    }
+}
+
 impl PodProbeConfig {
     /// Rewrites any `Exec` probe action to run inside the OCI container via `<oci_bin> exec <cid> -- <cmd...>`.
     pub fn rewrite_exec_for_oci(&mut self, oci_bin: &std::path::Path, cid: &str) {
@@ -508,9 +544,7 @@ async fn http_get_plain(
     };
     let has_custom_host = headers.keys().any(|k| k.eq_ignore_ascii_case("host"));
     let mut raw = if has_custom_host {
-        format!(
-            "GET {req_path} HTTP/1.1\r\nUser-Agent: tachyk-probe/1.0\r\nConnection: close\r\n"
-        )
+        format!("GET {req_path} HTTP/1.1\r\nUser-Agent: tachyk-probe/1.0\r\nConnection: close\r\n")
     } else {
         format!(
             "GET {req_path} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: tachyk-probe/1.0\r\nConnection: close\r\n"
@@ -1527,7 +1561,47 @@ mod tests {
             .lines()
             .filter(|l| l.to_ascii_lowercase().starts_with("host:"))
             .count();
-        assert_eq!(host_lines, 1, "expected exactly one Host header, got: {req}");
+        assert_eq!(
+            host_lines, 1,
+            "expected exactly one Host header, got: {req}"
+        );
         assert!(req.contains("Host: custom.example.test"));
+    }
+
+    #[tokio::test]
+    async fn post_start_hook_retries_until_listener_is_ready() {
+        // Reserve a free port, drop listener, then re-bind after 200ms to simulate container startup.
+        let probe_sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
+        let srv = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+        });
+
+        let handler = LifecycleHookHandler {
+            action: Some(ProbeAction::HttpGet {
+                host: "127.0.0.1".to_string(),
+                port,
+                path: "/started".to_string(),
+                scheme: HttpScheme::Http,
+                headers: BTreeMap::new(),
+            }),
+            sleep_seconds: None,
+        };
+        let out = execute_post_start_hook(&handler, Duration::from_secs(3)).await;
+        assert!(
+            out.success,
+            "expected postStart retry to succeed: {:?}",
+            out
+        );
+        srv.await.unwrap();
     }
 }
