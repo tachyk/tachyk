@@ -3919,6 +3919,7 @@ fn decode_json_schema_props(buf: &[u8]) -> Result<Value, String> {
 fn decode_crd_version(buf: &[u8]) -> Result<Value, String> {
     let mut r = PbReader::new(buf);
     let mut ver = Map::new();
+    let mut selectable_fields = Vec::new();
     while !r.is_eof() {
         let (f, wt) = r.read_tag()?;
         match (f, wt) {
@@ -3997,10 +3998,125 @@ fn decode_crd_version(buf: &[u8]) -> Result<Value, String> {
                 }
             }
             (8, 2) => insert_non_empty(&mut ver, "deprecationWarning", r.read_string()?),
+            (9, 2) => {
+                let mut sfr = PbReader::new(r.read_bytes()?);
+                let mut sf = Map::new();
+                while !sfr.is_eof() {
+                    let (sff, sfwt) = sfr.read_tag()?;
+                    match (sff, sfwt) {
+                        (1, 2) => insert_non_empty(&mut sf, "jsonPath", sfr.read_string()?),
+                        _ => sfr.skip_field(sfwt)?,
+                    }
+                }
+                if !sf.is_empty() {
+                    selectable_fields.push(Value::Object(sf));
+                }
+            }
             _ => r.skip_field(wt)?,
         }
     }
+    if !selectable_fields.is_empty() {
+        ver.insert(
+            "selectableFields".to_string(),
+            Value::Array(selectable_fields),
+        );
+    }
     Ok(Value::Object(ver))
+}
+
+fn decode_crd_conversion(buf: &[u8]) -> Result<Value, String> {
+    use base64::Engine as _;
+    let mut r = PbReader::new(buf);
+    let mut conv = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut conv, "strategy", r.read_string()?),
+            (2, 2) => {
+                let mut wr = PbReader::new(r.read_bytes()?);
+                let mut wh = Map::new();
+                let mut review_versions = Vec::new();
+                while !wr.is_eof() {
+                    let (wf, wwt) = wr.read_tag()?;
+                    match (wf, wwt) {
+                        (1, 2) => {
+                            let mut ccr = PbReader::new(wr.read_bytes()?);
+                            let mut cc = Map::new();
+                            while !ccr.is_eof() {
+                                let (cf, cwt) = ccr.read_tag()?;
+                                match (cf, cwt) {
+                                    (1, 2) => insert_non_empty(&mut cc, "url", ccr.read_string()?),
+                                    (2, 2) => {
+                                        let mut svcr = PbReader::new(ccr.read_bytes()?);
+                                        let mut svc = Map::new();
+                                        while !svcr.is_eof() {
+                                            let (sf, swt) = svcr.read_tag()?;
+                                            match (sf, swt) {
+                                                (1, 2) => insert_non_empty(
+                                                    &mut svc,
+                                                    "namespace",
+                                                    svcr.read_string()?,
+                                                ),
+                                                (2, 2) => insert_non_empty(
+                                                    &mut svc,
+                                                    "name",
+                                                    svcr.read_string()?,
+                                                ),
+                                                (3, 2) => insert_non_empty(
+                                                    &mut svc,
+                                                    "path",
+                                                    svcr.read_string()?,
+                                                ),
+                                                (4, 0) => {
+                                                    svc.insert(
+                                                        "port".to_string(),
+                                                        json!(svcr.read_varint()? as i32),
+                                                    );
+                                                }
+                                                _ => svcr.skip_field(swt)?,
+                                            }
+                                        }
+                                        if !svc.is_empty() {
+                                            cc.insert("service".to_string(), Value::Object(svc));
+                                        }
+                                    }
+                                    (3, 2) => {
+                                        let ca = ccr.read_bytes()?;
+                                        if !ca.is_empty() {
+                                            cc.insert(
+                                                "caBundle".to_string(),
+                                                Value::String(
+                                                    base64::engine::general_purpose::STANDARD
+                                                        .encode(ca),
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    _ => ccr.skip_field(cwt)?,
+                                }
+                            }
+                            if !cc.is_empty() {
+                                wh.insert("clientConfig".to_string(), Value::Object(cc));
+                            }
+                        }
+                        (2, 2) => review_versions.push(Value::String(wr.read_string()?)),
+                        _ => wr.skip_field(wwt)?,
+                    }
+                }
+                if !review_versions.is_empty() {
+                    wh.insert(
+                        "conversionReviewVersions".to_string(),
+                        Value::Array(review_versions),
+                    );
+                }
+                if !wh.is_empty() {
+                    conv.insert("webhook".to_string(), Value::Object(wh));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(conv))
 }
 
 fn decode_custom_resource_definition(
@@ -4059,6 +4175,12 @@ fn decode_custom_resource_definition(
                         }
                         (4, 2) => insert_non_empty(&mut spec, "scope", sr.read_string()?),
                         (7, 2) => versions.push(decode_crd_version(sr.read_bytes()?)?),
+                        (9, 2) => {
+                            let conv = decode_crd_conversion(sr.read_bytes()?)?;
+                            if conv.as_object().is_some_and(|m| !m.is_empty()) {
+                                spec.insert("conversion".to_string(), conv);
+                            }
+                        }
                         (10, 0) => {
                             spec.insert(
                                 "preserveUnknownFields".to_string(),
@@ -8694,5 +8816,82 @@ mod tests {
         assert_eq!(oref["uid"], "uid-rs-1");
         assert_eq!(oref["controller"], true);
         assert_eq!(oref["blockOwnerDeletion"], true);
+    }
+
+    #[test]
+    fn decodes_crd_conversion_webhook_and_selectable_fields() {
+        let mut sf1 = Vec::new();
+        write_bytes_field(&mut sf1, 1, b".hostPort");
+
+        let mut ver = Vec::new();
+        write_bytes_field(&mut ver, 1, b"v1");
+        write_varint_field(&mut ver, 2, 1);
+        write_varint_field(&mut ver, 3, 1);
+        write_bytes_field(&mut ver, 9, &sf1);
+
+        let mut svc = Vec::new();
+        write_bytes_field(&mut svc, 1, b"crd-webhook-ns");
+        write_bytes_field(&mut svc, 2, b"e2e-test-crd-conversion-webhook");
+        write_bytes_field(&mut svc, 3, b"/crdconvert");
+        write_varint_field(&mut svc, 4, 443);
+
+        let mut cc = Vec::new();
+        write_bytes_field(&mut cc, 2, &svc);
+        write_bytes_field(&mut cc, 3, b"PEM-CERT-BYTES");
+
+        let mut wh = Vec::new();
+        write_bytes_field(&mut wh, 1, &cc);
+        write_bytes_field(&mut wh, 2, b"v1");
+
+        let mut conv = Vec::new();
+        write_bytes_field(&mut conv, 1, b"Webhook");
+        write_bytes_field(&mut conv, 2, &wh);
+
+        let mut names = Vec::new();
+        write_bytes_field(&mut names, 1, b"e2e-test-crds");
+        write_bytes_field(&mut names, 4, b"E2eTestCrd");
+
+        let mut spec = Vec::new();
+        write_bytes_field(&mut spec, 1, b"stable.example.com");
+        write_bytes_field(&mut spec, 3, &names);
+        write_bytes_field(&mut spec, 4, b"Namespaced");
+        write_bytes_field(&mut spec, 7, &ver);
+        write_bytes_field(&mut spec, 9, &conv);
+
+        let mut crd_raw = Vec::new();
+        write_bytes_field(&mut crd_raw, 1, &pb_object_meta("e2e-test-crds.stable.example.com", ""));
+        write_bytes_field(&mut crd_raw, 2, &spec);
+
+        let val = decode_k8s_protobuf(
+            &wrap_unknown("apiextensions.k8s.io/v1", "CustomResourceDefinition", &crd_raw),
+            "apiextensions.k8s.io/v1",
+            "CustomResourceDefinition",
+        )
+        .unwrap();
+        assert_eq!(val["spec"]["conversion"]["strategy"], "Webhook");
+        assert_eq!(
+            val["spec"]["conversion"]["webhook"]["clientConfig"]["service"]["name"],
+            "e2e-test-crd-conversion-webhook"
+        );
+        assert_eq!(
+            val["spec"]["conversion"]["webhook"]["clientConfig"]["service"]["path"],
+            "/crdconvert"
+        );
+        assert_eq!(
+            val["spec"]["conversion"]["webhook"]["clientConfig"]["service"]["port"],
+            443
+        );
+        assert_eq!(
+            val["spec"]["conversion"]["webhook"]["clientConfig"]["caBundle"],
+            BASE64_STD.encode(b"PEM-CERT-BYTES")
+        );
+        assert_eq!(
+            val["spec"]["conversion"]["webhook"]["conversionReviewVersions"],
+            json!(["v1"])
+        );
+        assert_eq!(
+            val["spec"]["versions"][0]["selectableFields"][0]["jsonPath"],
+            ".hostPort"
+        );
     }
 }
