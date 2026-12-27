@@ -618,6 +618,357 @@ impl OverlayExecutor for LinuxExecutor {
     }
 }
 
+static OVERLAY_NETLINK_OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OVERLAY_FALLBACK_OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns cumulative `(netlink_ops, fallback_ops)` executed by `NetlinkExecutor`.
+pub fn netlink_overlay_metrics() -> (u64, u64) {
+    use std::sync::atomic::Ordering;
+    (
+        OVERLAY_NETLINK_OPS.load(Ordering::Relaxed),
+        OVERLAY_FALLBACK_OPS.load(Ordering::Relaxed),
+    )
+}
+
+/// Pure-Rust `AF_NETLINK` (`rtnetlink` + WireGuard `NETLINK_GENERIC`) overlay executor
+/// with automatic probed fallback to `LinuxExecutor` (`ip`/`bridge`/`wg` commands).
+pub struct NetlinkExecutor {
+    rt: Option<crate::netlink::RtNetlinkClient>,
+    wg: Option<crate::netlink::WireGuardNetlinkClient>,
+    fallback: LinuxExecutor,
+}
+
+impl Default for NetlinkExecutor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NetlinkExecutor {
+    /// Opens `NETLINK_ROUTE` and (best-effort) `NETLINK_GENERIC` WireGuard clients.
+    /// Falls back transparently to command execution if netlink is unavailable.
+    pub fn new() -> Self {
+        Self {
+            rt: crate::netlink::RtNetlinkClient::open().ok(),
+            wg: crate::netlink::WireGuardNetlinkClient::open().ok(),
+            fallback: LinuxExecutor,
+        }
+    }
+
+    /// Returns true if the `rtnetlink` socket is open and active.
+    pub fn has_rtnetlink(&self) -> bool {
+        self.rt.is_some()
+    }
+
+    /// Returns true if the WireGuard Generic Netlink family was resolved.
+    pub fn has_wireguard_netlink(&self) -> bool {
+        self.wg.is_some()
+    }
+
+    fn try_netlink(&mut self, cmd: &OverlayCommand) -> Option<Result<(), OverlayError>> {
+        match cmd.program.as_str() {
+            "ip" => self.try_ip_netlink(cmd),
+            "bridge" => self.try_bridge_netlink(cmd),
+            "wg" => self.try_wg_netlink(cmd),
+            _ => None,
+        }
+    }
+
+    fn tolerate_io_err(cmd: &OverlayCommand, err: &std::io::Error) -> bool {
+        let Some(marker) = cmd.tolerate.as_deref() else {
+            return false;
+        };
+        match err.kind() {
+            std::io::ErrorKind::AlreadyExists if marker.contains("File exists") => true,
+            std::io::ErrorKind::NotFound
+                if marker.contains("No such process")
+                    || marker.contains("No such file")
+                    || marker.contains("Cannot find") =>
+            {
+                true
+            }
+            _ => {
+                // ESRCH (3) = "No such process", EEXIST (17) = "File exists", ENOENT (2)
+                matches!(
+                    (err.raw_os_error(), marker),
+                    (Some(17), m) if m.contains("File exists")
+                ) || matches!(
+                    (err.raw_os_error(), marker),
+                    (Some(3) | Some(2), m) if m.contains("No such process") || m.contains("No such file")
+                )
+            }
+        }
+    }
+
+    fn map_nl_result(cmd: &OverlayCommand, res: std::io::Result<()>) -> Result<(), OverlayError> {
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) if Self::tolerate_io_err(cmd, &e) => Ok(()),
+            Err(e) => Err(OverlayError::CommandFailed(
+                cmd.display(),
+                e.raw_os_error().unwrap_or(-1),
+                e.to_string(),
+            )),
+        }
+    }
+
+    fn parse_mac(s: &str) -> Option<[u8; 6]> {
+        let parts: Vec<&str> = s.split(':').collect();
+        if parts.len() != 6 {
+            return None;
+        }
+        let mut mac = [0u8; 6];
+        for (i, p) in parts.iter().enumerate() {
+            mac[i] = u8::from_str_radix(p, 16).ok()?;
+        }
+        Some(mac)
+    }
+
+    fn parse_cidr_v4(s: &str) -> Option<(Ipv4Addr, u8)> {
+        let (ip_s, pfx_s) = s.split_once('/')?;
+        let ip: Ipv4Addr = ip_s.parse().ok()?;
+        let pfx: u8 = pfx_s.parse().ok()?;
+        Some((ip, pfx))
+    }
+
+    fn try_ip_netlink(&mut self, cmd: &OverlayCommand) -> Option<Result<(), OverlayError>> {
+        let rt = self.rt.as_mut()?;
+        let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+        match args.as_slice() {
+            // ip link add <name> type vxlan id <vni> local <ip> dstport <port> [dev <parent>] nolearning
+            ["link", "add", name, "type", "vxlan", rest @ ..] => {
+                let mut vni: Option<u32> = None;
+                let mut local: Option<Ipv4Addr> = None;
+                let mut dst_port: Option<u16> = None;
+                let mut parent_name: Option<&str> = None;
+                let mut i = 0;
+                while i < rest.len() {
+                    match rest[i] {
+                        "id" if i + 1 < rest.len() => {
+                            vni = rest[i + 1].parse().ok();
+                            i += 2;
+                        }
+                        "local" if i + 1 < rest.len() => {
+                            local = rest[i + 1].parse().ok();
+                            i += 2;
+                        }
+                        "dstport" if i + 1 < rest.len() => {
+                            dst_port = rest[i + 1].parse().ok();
+                            i += 2;
+                        }
+                        "dev" if i + 1 < rest.len() => {
+                            parent_name = Some(rest[i + 1]);
+                            i += 2;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                let (vni, local, dst_port) = (vni?, local?, dst_port?);
+                let parent_idx = match parent_name {
+                    Some(p) => rt.find_link_index(p).ok().flatten(),
+                    None => None,
+                };
+                Some(Self::map_nl_result(
+                    cmd,
+                    rt.create_vxlan_link(name, vni, local, dst_port, parent_idx),
+                ))
+            }
+            // ip link add <name> type wireguard
+            ["link", "add", name, "type", "wireguard"] => {
+                Some(Self::map_nl_result(cmd, rt.create_wireguard_link(name)))
+            }
+            // ip link set <name> mtu <n>
+            ["link", "set", name, "mtu", mtu_s] => {
+                let mtu: u32 = mtu_s.parse().ok()?;
+                let ifindex = rt.find_link_index(name).ok()??;
+                Some(Self::map_nl_result(cmd, rt.set_link_mtu(ifindex, mtu)))
+            }
+            // ip link set <name> up
+            ["link", "set", name, "up"] => {
+                let ifindex = rt.find_link_index(name).ok()??;
+                Some(Self::map_nl_result(
+                    cmd,
+                    rt.set_link_state(ifindex, true, None),
+                ))
+            }
+            // ip neigh replace <ip> lladdr <mac> nud permanent dev <dev>
+            [
+                "neigh",
+                "replace",
+                ip_s,
+                "lladdr",
+                mac_s,
+                "nud",
+                "permanent",
+                "dev",
+                dev,
+            ] => {
+                let ip: Ipv4Addr = ip_s.parse().ok()?;
+                let mac = Self::parse_mac(mac_s)?;
+                let ifindex = rt.find_link_index(dev).ok()??;
+                Some(Self::map_nl_result(
+                    cmd,
+                    rt.replace_neigh_v4(ifindex, ip, mac),
+                ))
+            }
+            // ip neigh del <ip> dev <dev>
+            ["neigh", "del", ip_s, "dev", dev] => {
+                let ip: Ipv4Addr = ip_s.parse().ok()?;
+                let ifindex = rt.find_link_index(dev).ok()??;
+                Some(Self::map_nl_result(cmd, rt.delete_neigh_v4(ifindex, ip)))
+            }
+            // ip route replace <cidr> via <gw> dev <dev> onlink
+            [
+                "route",
+                "replace",
+                cidr_s,
+                "via",
+                gw_s,
+                "dev",
+                dev,
+                "onlink",
+            ] => {
+                let (dst, pfx) = Self::parse_cidr_v4(cidr_s)?;
+                let gw: Ipv4Addr = gw_s.parse().ok()?;
+                let ifindex = rt.find_link_index(dev).ok()??;
+                Some(Self::map_nl_result(
+                    cmd,
+                    rt.replace_route_v4(dst, pfx, Some(gw), ifindex, true),
+                ))
+            }
+            // ip route replace <cidr> dev <dev>
+            ["route", "replace", cidr_s, "dev", dev] => {
+                let (dst, pfx) = Self::parse_cidr_v4(cidr_s)?;
+                let ifindex = rt.find_link_index(dev).ok()??;
+                Some(Self::map_nl_result(
+                    cmd,
+                    rt.replace_route_v4(dst, pfx, None, ifindex, false),
+                ))
+            }
+            // ip route del <cidr> dev <dev>
+            ["route", "del", cidr_s, "dev", dev] => {
+                let (dst, pfx) = Self::parse_cidr_v4(cidr_s)?;
+                let ifindex = rt.find_link_index(dev).ok()??;
+                Some(Self::map_nl_result(
+                    cmd,
+                    rt.delete_route_v4(dst, pfx, ifindex),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn try_bridge_netlink(&mut self, cmd: &OverlayCommand) -> Option<Result<(), OverlayError>> {
+        let rt = self.rt.as_mut()?;
+        let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+        match args.as_slice() {
+            // bridge fdb append <mac> dev <dev> dst <ip>
+            ["fdb", "append", mac_s, "dev", dev, "dst", ip_s] => {
+                let mac = Self::parse_mac(mac_s)?;
+                let ip: Ipv4Addr = ip_s.parse().ok()?;
+                let ifindex = rt.find_link_index(dev).ok()??;
+                Some(Self::map_nl_result(
+                    cmd,
+                    rt.replace_fdb_v4(ifindex, mac, ip, true),
+                ))
+            }
+            // bridge fdb replace <mac> dev <dev> dst <ip> self
+            ["fdb", "replace", mac_s, "dev", dev, "dst", ip_s, "self"] => {
+                let mac = Self::parse_mac(mac_s)?;
+                let ip: Ipv4Addr = ip_s.parse().ok()?;
+                let ifindex = rt.find_link_index(dev).ok()??;
+                Some(Self::map_nl_result(
+                    cmd,
+                    rt.replace_fdb_v4(ifindex, mac, ip, false),
+                ))
+            }
+            // bridge fdb del <mac> dev <dev> dst <ip> [self]
+            ["fdb", "del", mac_s, "dev", dev, "dst", ip_s]
+            | ["fdb", "del", mac_s, "dev", dev, "dst", ip_s, "self"] => {
+                let mac = Self::parse_mac(mac_s)?;
+                let ip: Ipv4Addr = ip_s.parse().ok()?;
+                let ifindex = rt.find_link_index(dev).ok()??;
+                Some(Self::map_nl_result(cmd, rt.delete_fdb_v4(ifindex, mac, ip)))
+            }
+            _ => None,
+        }
+    }
+
+    fn try_wg_netlink(&mut self, cmd: &OverlayCommand) -> Option<Result<(), OverlayError>> {
+        let wg = self.wg.as_mut()?;
+        let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+        match args.as_slice() {
+            // wg set <dev> listen-port <port> private-key <path>
+            ["set", dev, "listen-port", port_s, "private-key", key_path] => {
+                let port: u16 = port_s.parse().ok()?;
+                let raw = std::fs::read_to_string(key_path).ok()?;
+                let key = crate::netlink::decode_base64_32(&raw)?;
+                Some(Self::map_nl_result(
+                    cmd,
+                    wg.set_device(dev, Some(port), Some(key), &[]),
+                ))
+            }
+            // wg set <dev> peer <key> remove
+            ["set", dev, "peer", key_s, "remove"] => {
+                let pubkey = crate::netlink::decode_base64_32(key_s)?;
+                let peer = crate::netlink::WgPeerConfig {
+                    public_key: pubkey,
+                    endpoint: None,
+                    allowed_ips: Vec::new(),
+                    persistent_keepalive: None,
+                    remove: true,
+                };
+                Some(Self::map_nl_result(
+                    cmd,
+                    wg.set_device(dev, None, None, &[peer]),
+                ))
+            }
+            // wg set <dev> peer <key> endpoint <ip:port> allowed-ips <cidr> persistent-keepalive <sec>
+            [
+                "set",
+                dev,
+                "peer",
+                key_s,
+                "endpoint",
+                ep_s,
+                "allowed-ips",
+                cidr_s,
+                "persistent-keepalive",
+                ka_s,
+            ] => {
+                let pubkey = crate::netlink::decode_base64_32(key_s)?;
+                let ep: std::net::SocketAddrV4 = ep_s.parse().ok()?;
+                let (ip, pfx) = Self::parse_cidr_v4(cidr_s)?;
+                let ka: u16 = ka_s.parse().ok()?;
+                let peer = crate::netlink::WgPeerConfig {
+                    public_key: pubkey,
+                    endpoint: Some(ep),
+                    allowed_ips: vec![(ip, pfx)],
+                    persistent_keepalive: Some(ka),
+                    remove: false,
+                };
+                Some(Self::map_nl_result(
+                    cmd,
+                    wg.set_device(dev, None, None, &[peer]),
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl OverlayExecutor for NetlinkExecutor {
+    fn run(&mut self, cmd: &OverlayCommand) -> Result<(), OverlayError> {
+        use std::sync::atomic::Ordering;
+        if let Some(res) = self.try_netlink(cmd) {
+            OVERLAY_NETLINK_OPS.fetch_add(1, Ordering::Relaxed);
+            return res;
+        }
+        OVERLAY_FALLBACK_OPS.fetch_add(1, Ordering::Relaxed);
+        self.fallback.run(cmd)
+    }
+}
+
 /// Applies a diff in order, stopping at the first failing command.
 pub fn apply_plan(
     diff: &OverlayDiff,
