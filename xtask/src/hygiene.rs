@@ -67,12 +67,18 @@ fn contains_word(hay: &str, needle: &str) -> bool {
 }
 
 /// A co-author trailer key followed later on the same line by a bot name.
+///
+/// The trailer that GitHub adds to Dependabot commits is exempt: those commits
+/// are already part of the published history, which cannot be rewritten, and
+/// the trailer only records GitHub's own dependency update service.
 fn has_bot_coauthor(lower: &str) -> bool {
     let key = join(&["co-authored", "-by:"]);
     let bot = join(&["b", "ot"]);
-    lower
-        .find(&key)
-        .is_some_and(|at| lower[at + key.len()..].contains(&bot))
+    let dependabot = join(&["depend", "abot[b", "ot]"]);
+    lower.find(&key).is_some_and(|at| {
+        let rest = &lower[at + key.len()..];
+        rest.contains(&bot) && !rest.trim_start().starts_with(&dependabot)
+    })
 }
 
 /// Case-sensitive internal task key: word boundary, two uppercase letters, `-`, digit.
@@ -357,6 +363,25 @@ mod tests {
     fn bot_trailer_and_private_key_are_detected() {
         let trailer = ["Co-authored", "-by: someone ", "b", "ot <x@example.com>"].concat();
         assert!(!line_hits(&trailer, &[]).is_empty());
+        let dependabot = [
+            "Co-authored",
+            "-by: depend",
+            "abot[b",
+            "ot] <49699333+depend",
+            "abot[b",
+            "ot]@users.noreply.github.com>",
+        ]
+        .concat();
+        assert!(line_hits(&dependabot, &[]).is_empty());
+        let other_after = [
+            "Co-authored",
+            "-by: someone ",
+            "b",
+            "ot <x@example.com> (depend",
+            "abot)",
+        ]
+        .concat();
+        assert!(!line_hits(&other_after, &[]).is_empty());
         let key = ["-----BEGIN RSA ", "PRIVATE", " KEY-----"].concat();
         assert!(!line_hits(&key, &[]).is_empty());
     }
