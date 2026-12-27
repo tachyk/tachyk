@@ -4141,11 +4141,9 @@ fn decode_api_service(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), S
                             while !svcr.is_eof() {
                                 let (f2, wt2) = svcr.read_tag()?;
                                 match (f2, wt2) {
-                                    (1, 2) => insert_non_empty(
-                                        &mut svc,
-                                        "namespace",
-                                        svcr.read_string()?,
-                                    ),
+                                    (1, 2) => {
+                                        insert_non_empty(&mut svc, "namespace", svcr.read_string()?)
+                                    }
                                     (2, 2) => {
                                         insert_non_empty(&mut svc, "name", svcr.read_string()?)
                                     }
@@ -8989,11 +8987,19 @@ mod tests {
         write_bytes_field(&mut spec, 9, &conv);
 
         let mut crd_raw = Vec::new();
-        write_bytes_field(&mut crd_raw, 1, &pb_object_meta("e2e-test-crds.stable.example.com", ""));
+        write_bytes_field(
+            &mut crd_raw,
+            1,
+            &pb_object_meta("e2e-test-crds.stable.example.com", ""),
+        );
         write_bytes_field(&mut crd_raw, 2, &spec);
 
         let val = decode_k8s_protobuf(
-            &wrap_unknown("apiextensions.k8s.io/v1", "CustomResourceDefinition", &crd_raw),
+            &wrap_unknown(
+                "apiextensions.k8s.io/v1",
+                "CustomResourceDefinition",
+                &crd_raw,
+            ),
             "apiextensions.k8s.io/v1",
             "CustomResourceDefinition",
         )
