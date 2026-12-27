@@ -5,10 +5,16 @@
 //! - `cargo xtask hygiene [dir]`: scan for terms that must not ship.
 //! - `cargo xtask docs-check`: documentation drift gate.
 //! - `cargo xtask ci-scope`: classify a pull request for the CI fast path.
+//! - `cargo xtask api-auth-check [--base-url <url>] [--token <token>]`:
+//!   verify a live `tachyk serve` rejects unauthenticated Kubernetes API requests.
+//! - `cargo xtask scan-report <kubescape|kube-bench> <report.json>`:
+//!   gate Kubescape and kube-bench JSON reports.
 
+mod apiauth;
 mod changes;
 mod docs;
 mod hygiene;
+mod scanreport;
 mod terraform;
 
 use std::env;
@@ -17,7 +23,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo xtask <check|hygiene [dir]|docs-check|ci-scope>";
+const USAGE: &str = "usage: cargo xtask <check|hygiene [dir]|docs-check|ci-scope|api-auth-check|terraform-manifest>";
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -210,6 +216,15 @@ fn main() -> ExitCode {
         Some("docs-check") => run_docs_check(&root),
         Some("ci-scope") => run_ci_scope(&root),
         Some("terraform-manifest") => run_terraform_manifest(&root, &args[1..]),
+        Some("api-auth-check") => apiauth::check(&args[1..]),
+        Some("scan-report") => match (args.get(1).map(String::as_str), args.get(2)) {
+            (Some("kubescape"), Some(path)) => scanreport::kubescape(path),
+            (Some("kube-bench"), Some(path)) => scanreport::kube_bench(path),
+            _ => {
+                eprintln!("usage: cargo xtask scan-report <kubescape|kube-bench> <report.json>");
+                false
+            }
+        },
         Some("--help" | "-h" | "help") => {
             println!("{USAGE}");
             true

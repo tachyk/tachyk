@@ -528,3 +528,22 @@ async fn bench_workload_spawn_landlock_seccomp_overhead() {
         full_med - base_med,
     );
 }
+
+/// Fails closed in the defensive security CI suite when the runner kernel does
+/// not expose Seccomp-BPF or Landlock, because the enforcement tests above
+/// return early (and would silently pass) on such kernels.
+#[cfg(target_os = "linux")]
+#[test]
+fn security_ci_requires_seccomp_and_landlock_support() {
+    if std::env::var_os("TACHYK_REQUIRE_SANDBOX").is_none() {
+        return;
+    }
+    assert!(
+        tachyk_api::probe_seccomp_available(),
+        "Seccomp-BPF is not available on this kernel"
+    );
+    assert!(
+        tachyk_api::probe_landlock_abi_version() > 0,
+        "Landlock is not available on this kernel"
+    );
+}
