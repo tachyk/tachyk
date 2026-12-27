@@ -506,9 +506,16 @@ async fn http_get_plain(
     } else {
         format!("/{path}")
     };
-    let mut raw = format!(
-        "GET {req_path} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: tachyk-probe/1.0\r\nConnection: close\r\n"
-    );
+    let has_custom_host = headers.keys().any(|k| k.eq_ignore_ascii_case("host"));
+    let mut raw = if has_custom_host {
+        format!(
+            "GET {req_path} HTTP/1.1\r\nUser-Agent: tachyk-probe/1.0\r\nConnection: close\r\n"
+        )
+    } else {
+        format!(
+            "GET {req_path} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: tachyk-probe/1.0\r\nConnection: close\r\n"
+        )
+    };
     for (k, v) in headers {
         raw.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -1484,5 +1491,43 @@ mod tests {
             "expected NOT_SERVING probe to fail: {:?}",
             fail
         );
+    }
+
+    #[tokio::test]
+    async fn http_get_plain_does_not_duplicate_custom_host_header() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+            req
+        });
+
+        let mut headers = BTreeMap::new();
+        headers.insert("Host".to_string(), "custom.example.test".to_string());
+        let out = execute_probe(
+            &ProbeAction::HttpGet {
+                host: "127.0.0.1".to_string(),
+                port: addr.port(),
+                path: "/healthz".to_string(),
+                scheme: HttpScheme::Http,
+                headers,
+            },
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(out.success, "expected HTTP probe ok: {:?}", out);
+        let req = srv.await.unwrap();
+        let host_lines = req
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("host:"))
+            .count();
+        assert_eq!(host_lines, 1, "expected exactly one Host header, got: {req}");
+        assert!(req.contains("Host: custom.example.test"));
     }
 }

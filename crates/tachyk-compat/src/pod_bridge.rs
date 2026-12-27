@@ -2708,8 +2708,18 @@ pub(crate) fn schedule_pending_pods(store: &Store, token_signer: &TokenSigner, a
 }
 
 fn format_agent_container_status(st: &AgentContainerStatus, ts: &str) -> Value {
+    let started_ts = if st.started_at_ms > 0 {
+        crate::bootstrap::epoch_ms_to_rfc3339(st.started_at_ms)
+    } else {
+        ts.to_string()
+    };
+    let finished_ts = if st.finished_at_ms > 0 {
+        crate::bootstrap::epoch_ms_to_rfc3339(st.finished_at_ms)
+    } else {
+        ts.to_string()
+    };
     let state = match st.state.as_str() {
-        "running" => json!({ "running": { "startedAt": ts } }),
+        "running" => json!({ "running": { "startedAt": started_ts } }),
         "terminated" => {
             let mut term = Map::new();
             term.insert("exitCode".to_string(), json!(st.exit_code.unwrap_or(0)));
@@ -2728,7 +2738,10 @@ fn format_agent_container_status(st: &AgentContainerStatus, ts: &str) -> Value {
             {
                 term.insert("message".to_string(), Value::String(msg.clone()));
             }
-            term.insert("finishedAt".to_string(), Value::String(ts.to_string()));
+            if st.started_at_ms > 0 {
+                term.insert("startedAt".to_string(), Value::String(started_ts.clone()));
+            }
+            term.insert("finishedAt".to_string(), Value::String(finished_ts));
             json!({ "terminated": Value::Object(term) })
         }
         _ => {
@@ -2767,7 +2780,18 @@ fn format_agent_container_status(st: &AgentContainerStatus, ts: &str) -> Value {
         {
             term.insert("message".to_string(), Value::String(msg.clone()));
         }
-        term.insert("finishedAt".to_string(), Value::String(ts.to_string()));
+        if lt.started_at_ms > 0 {
+            term.insert(
+                "startedAt".to_string(),
+                Value::String(crate::bootstrap::epoch_ms_to_rfc3339(lt.started_at_ms)),
+            );
+        }
+        let lt_finished = if lt.finished_at_ms > 0 {
+            crate::bootstrap::epoch_ms_to_rfc3339(lt.finished_at_ms)
+        } else {
+            ts.to_string()
+        };
+        term.insert("finishedAt".to_string(), Value::String(lt_finished));
         json!({ "terminated": Value::Object(term) })
     } else {
         json!({})
@@ -4726,6 +4750,18 @@ mod tests {
         assert_eq!(
             formatted["lastState"]["terminated"]["message"],
             "liveness probe failed"
+        );
+        assert_eq!(
+            formatted["state"]["running"]["startedAt"],
+            "1970-01-01T00:00:02Z"
+        );
+        assert_eq!(
+            formatted["lastState"]["terminated"]["startedAt"],
+            "1970-01-01T00:00:01Z"
+        );
+        assert_eq!(
+            formatted["lastState"]["terminated"]["finishedAt"],
+            "1970-01-01T00:00:01Z"
         );
     }
 
