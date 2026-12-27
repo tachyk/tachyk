@@ -36,7 +36,10 @@
         { "flag": "--node-cidr-mask-size", "doc": "Prefix length of the pod CIDR assigned to each node." },
         { "flag": "--cni", "doc": "Pod CNI provider mode: builtin (tachyk-net) | external (Bring-Your-Own-CNI)." },
         { "flag": "--cni-conf-dir", "doc": "Directory containing external CNI configuration files (.conflist/.conf/.json)." },
-        { "flag": "--cni-bin-dir", "doc": "Directory containing external CNI plugin binaries (CNI_PATH)." }
+        { "flag": "--cni-bin-dir", "doc": "Directory containing external CNI plugin binaries (CNI_PATH)." },
+        { "flag": "--wg-auto-mesh", "doc": "Enable optional node-to-node WireGuard auto-mesh peer registry and key exchange (off by default)." },
+        { "flag": "--wg-relay", "doc": "Enable optional control-plane UDP relay fallback for NAT-traversed WireGuard mesh peers (requires --wg-auto-mesh)." },
+        { "flag": "--wg-relay-addr", "doc": "UDP bind address for the optional control-plane WireGuard mesh relay fallback." }
       ]
     },
     {
@@ -147,6 +150,9 @@
         { "flag": "--overlay-interface", "doc": "Underlay parent interface for the VXLAN overlay." },
         { "flag": "--overlay-port", "doc": "Overlay UDP port (VXLAN: 4789 or 8472; WireGuard listen port, default 51820)." },
         { "flag": "--overlay-wg-key-file", "doc": "File holding the local WireGuard private key (required for --overlay-mode wireguard)." },
+        { "flag": "--wg-auto-mesh", "doc": "Enable optional automatic WireGuard key exchange and peer discovery (off by default)." },
+        { "flag": "--wg-relay", "doc": "Advertise NAT-behind status and allow control-plane UDP relay fallback for WireGuard mesh traffic." },
+        { "flag": "--wg-relay-addr", "doc": "Optional control-plane UDP relay endpoint (host:port) for NAT fallback." },
         { "flag": "--cni", "doc": "Pod CNI provider mode: builtin (tachyk-net) | external (Bring-Your-Own-CNI)." },
         { "flag": "--cni-conf-dir", "doc": "Directory containing external CNI configuration files (.conflist/.conf/.json)." },
         { "flag": "--cni-bin-dir", "doc": "Directory containing external CNI plugin binaries (CNI_PATH)." },
@@ -210,6 +216,9 @@
         { "flag": "--overlay-interface", "doc": "Underlay parent interface for the VXLAN overlay." },
         { "flag": "--overlay-port", "doc": "Overlay UDP port (VXLAN: 4789 or 8472; WireGuard listen port, default 51820)." },
         { "flag": "--overlay-wg-key-file", "doc": "File holding the local WireGuard private key (required for --overlay-mode wireguard)." },
+        { "flag": "--wg-auto-mesh", "doc": "Enable optional automatic WireGuard key exchange and peer discovery (off by default)." },
+        { "flag": "--wg-relay", "doc": "Advertise NAT-behind status and allow control-plane UDP relay fallback for WireGuard mesh traffic." },
+        { "flag": "--wg-relay-addr", "doc": "Optional control-plane UDP relay endpoint (host:port) for NAT fallback." },
         { "flag": "--cni", "doc": "Pod CNI provider mode: builtin (tachyk-net) | external (Bring-Your-Own-CNI)." },
         { "flag": "--cni-conf-dir", "doc": "Directory containing external CNI configuration files (.conflist/.conf/.json)." },
         { "flag": "--cni-bin-dir", "doc": "Directory containing external CNI plugin binaries (CNI_PATH)." },
