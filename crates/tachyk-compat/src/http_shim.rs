@@ -5726,6 +5726,9 @@ fn sync_after_write(
         ("v1", "endpoints") => {
             mirror_custom_endpoints(&state.store, ns_name, name, obj, &ts);
         }
+        ("v1" | "events.k8s.io/v1", "events") => {
+            mirror_event_between_apis(&state.store, group, ns_name, name, obj);
+        }
         ("v1", "resourcequotas") => {
             reconcile_rc_and_rs_in_namespace(
                 &state.store,
@@ -5775,6 +5778,142 @@ fn sync_after_write(
         }
         _ => {}
     }
+}
+
+/// Mirrors writes between `core/v1` Events and `events.k8s.io/v1` Events because
+/// Kubernetes serves both APIs from the same underlying Event storage.
+fn mirror_event_between_apis(store: &Store, source_group: &str, ns: &str, name: &str, obj: &Value) {
+    let Some(src) = obj.as_object() else {
+        return;
+    };
+    let (target_group, converted) = if source_group == "events.k8s.io/v1" {
+        let mut out = Map::new();
+        out.insert("apiVersion".to_string(), Value::String("v1".to_string()));
+        out.insert("kind".to_string(), Value::String("Event".to_string()));
+        if let Some(md) = src.get("metadata") {
+            out.insert("metadata".to_string(), md.clone());
+        }
+        if let Some(v) = src.get("regarding") {
+            out.insert("involvedObject".to_string(), v.clone());
+        }
+        if let Some(v) = src.get("note") {
+            out.insert("message".to_string(), v.clone());
+        }
+        for k in ["reason", "type", "action", "related", "eventTime", "series"] {
+            if let Some(v) = src.get(k) {
+                out.insert(k.to_string(), v.clone());
+            }
+        }
+        if let Some(v) = src.get("reportingController") {
+            out.insert("reportingComponent".to_string(), v.clone());
+        }
+        if let Some(v) = src.get("reportingInstance") {
+            out.insert("reportingInstance".to_string(), v.clone());
+        }
+        if let Some(dep_src) = src.get("deprecatedSource") {
+            out.insert("source".to_string(), dep_src.clone());
+        } else {
+            let mut s = Map::new();
+            if let Some(rc) = src.get("reportingController").and_then(Value::as_str)
+                && !rc.is_empty()
+            {
+                s.insert("component".to_string(), Value::String(rc.to_string()));
+            }
+            if let Some(ri) = src.get("reportingInstance").and_then(Value::as_str)
+                && !ri.is_empty()
+            {
+                s.insert("host".to_string(), Value::String(ri.to_string()));
+            }
+            if !s.is_empty() {
+                out.insert("source".to_string(), Value::Object(s));
+            }
+        }
+        if let Some(v) = src.get("deprecatedFirstTimestamp") {
+            out.insert("firstTimestamp".to_string(), v.clone());
+        }
+        if let Some(v) = src.get("deprecatedLastTimestamp") {
+            out.insert("lastTimestamp".to_string(), v.clone());
+        }
+        if let Some(v) = src.get("deprecatedCount") {
+            out.insert("count".to_string(), v.clone());
+        }
+        ("v1", Value::Object(out))
+    } else {
+        let mut out = Map::new();
+        out.insert(
+            "apiVersion".to_string(),
+            Value::String("events.k8s.io/v1".to_string()),
+        );
+        out.insert("kind".to_string(), Value::String("Event".to_string()));
+        if let Some(md) = src.get("metadata") {
+            out.insert("metadata".to_string(), md.clone());
+        }
+        if let Some(v) = src.get("involvedObject") {
+            out.insert("regarding".to_string(), v.clone());
+        }
+        if let Some(v) = src.get("message") {
+            out.insert("note".to_string(), v.clone());
+        }
+        for k in ["reason", "type", "action", "related", "eventTime", "series"] {
+            if let Some(v) = src.get(k) {
+                out.insert(k.to_string(), v.clone());
+            }
+        }
+        if let Some(v) = src.get("reportingComponent") {
+            out.insert("reportingController".to_string(), v.clone());
+        } else if let Some(comp) = src
+            .get("source")
+            .and_then(|s| s.get("component"))
+            .and_then(Value::as_str)
+            && !comp.is_empty()
+        {
+            out.insert(
+                "reportingController".to_string(),
+                Value::String(comp.to_string()),
+            );
+        }
+        if let Some(v) = src.get("reportingInstance") {
+            out.insert("reportingInstance".to_string(), v.clone());
+        } else if let Some(host) = src
+            .get("source")
+            .and_then(|s| s.get("host"))
+            .and_then(Value::as_str)
+            && !host.is_empty()
+        {
+            out.insert(
+                "reportingInstance".to_string(),
+                Value::String(host.to_string()),
+            );
+        }
+        if let Some(v) = src.get("source") {
+            out.insert("deprecatedSource".to_string(), v.clone());
+        }
+        if let Some(v) = src.get("firstTimestamp") {
+            out.insert("deprecatedFirstTimestamp".to_string(), v.clone());
+        }
+        if let Some(v) = src.get("lastTimestamp") {
+            out.insert("deprecatedLastTimestamp".to_string(), v.clone());
+        }
+        if let Some(v) = src.get("count") {
+            out.insert("deprecatedCount".to_string(), v.clone());
+        }
+        ("events.k8s.io/v1", Value::Object(out))
+    };
+
+    let target_key = storage_key(target_group, "events", Some(ns), name);
+    if let Ok(encoded) = serde_json::to_vec(&converted) {
+        let _ = store.put(target_key.into_bytes(), encoded);
+    }
+}
+
+fn delete_mirrored_event(store: &Store, source_group: &str, ns: &str, name: &str) {
+    let target_group = if source_group == "events.k8s.io/v1" {
+        "v1"
+    } else {
+        "events.k8s.io/v1"
+    };
+    let target_key = storage_key(target_group, "events", Some(ns), name);
+    let _ = store.delete(target_key.as_bytes());
 }
 
 fn sync_after_delete(
@@ -5836,6 +5975,9 @@ fn sync_after_delete(
         }
         ("v1", "endpoints") => {
             delete_mirrored_endpoint_slice(&state.store, ns_name, name);
+        }
+        ("v1" | "events.k8s.io/v1", "events") => {
+            delete_mirrored_event(&state.store, group, ns_name, name);
         }
         ("v1", "pods") => {
             delete_bridged_native_pod(&state.store, ns_name, name);
@@ -10966,6 +11108,46 @@ Connection: close
             })
             .await;
         });
+
+        // Creating an Event via events.k8s.io/v1 must also be visible via core/v1 with fieldSelector=source=...
+        let ev_v1 = r#"{"apiVersion":"events.k8s.io/v1","kind":"Event","metadata":{"name":"event-test"},"eventTime":"2026-12-24T12:00:00.000000Z","reportingController":"test-controller","reportingInstance":"test-instance","action":"Action","reason":"Test","note":"hello","type":"Normal","regarding":{"kind":"Pod","name":"p","namespace":"default"}}"#;
+        let (st_e1, body_e1) = http_req(
+            addr,
+            "POST",
+            "/apis/events.k8s.io/v1/namespaces/default/events",
+            Some(ev_v1),
+        )
+        .await;
+        assert_eq!(st_e1, 201, "{body_e1}");
+        let (st_ec, body_ec) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/events?fieldSelector=source%3Dtest-controller",
+            None,
+        )
+        .await;
+        assert_eq!(st_ec, 200, "{body_ec}");
+        let core_ev_list: Value = serde_json::from_str(&body_ec).unwrap();
+        assert_eq!(core_ev_list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(core_ev_list["items"][0]["metadata"]["name"], "event-test");
+        let (st_ed, _) = http_req(
+            addr,
+            "DELETE",
+            "/apis/events.k8s.io/v1/namespaces/default/events/event-test",
+            None,
+        )
+        .await;
+        assert_eq!(st_ed, 200);
+        let (st_ec2, body_ec2) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/events?fieldSelector=source%3Dtest-controller",
+            None,
+        )
+        .await;
+        assert_eq!(st_ec2, 200, "{body_ec2}");
+        let core_ev_list2: Value = serde_json::from_str(&body_ec2).unwrap();
+        assert_eq!(core_ev_list2["items"].as_array().unwrap().len(), 0);
 
         let ev = r#"{"apiVersion":"v1","kind":"Event","metadata":{"name":"ev-1"},"involvedObject":{"kind":"Pod","name":"target-pod","namespace":"default","uid":"uid-1"},"reason":"Started","message":"started","source":{"component":"eventTest"},"type":"Normal"}"#;
         let (st, body) =
