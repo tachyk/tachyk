@@ -333,6 +333,39 @@ pub fn build_server_tls_config(
     Ok(Arc::new(cfg))
 }
 
+/// Builds a TLS `ServerConfig` with optional client certificate verification (mTLS when a client
+/// certificate is presented, and standard server-authenticated TLS when none is presented).
+/// Used by local development HTTPS endpoints that serve both `kubectl` (client certs) and
+/// `curl --cacert` / readiness probes.
+pub fn build_optional_mtls_server_tls_config(
+    cert_path: &Path,
+    key_path: &Path,
+    client_ca_path: &Path,
+) -> Result<Arc<ServerConfig>, SecurityError> {
+    let server_certs = load_certs(cert_path)?;
+    let server_key = load_key(key_path)?;
+    let ca_certs = load_certs(client_ca_path)?;
+
+    let mut roots = RootCertStore::empty();
+    for c in ca_certs {
+        roots.add(c)?;
+    }
+
+    let provider = aws_lc_rs_provider();
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+            .allow_unauthenticated()
+            .build()
+            .map_err(|e| SecurityError::Verifier(e.to_string()))?;
+
+    let mut cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(crate::fips::active_protocol_versions())?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(server_certs, server_key)?;
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
 /// Builds a strict TLS 1.3 mTLS `ClientConfig` trusting `ca_path` and presenting `client_cert_path`/`client_key_path`.
 pub fn build_client_tls_config(
     ca_path: &Path,

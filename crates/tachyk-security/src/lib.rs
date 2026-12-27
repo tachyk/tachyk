@@ -9,9 +9,10 @@ pub use audit::AuditLogger;
 pub use certs::{
     ClusterTlsBundle, GeneratedPodCertKeypair, IssuedPodCertificate, SecurityError,
     build_ca_client_tls_config, build_ca_mtls_client_tls_config, build_client_tls_config,
-    build_server_tls_config, extract_cn_from_der, generate_cluster_tls_bundle,
-    generate_pod_certificate_keypair, generate_root_ca_pem, init_cluster_certs,
-    install_default_crypto_provider, issue_client_cert, issue_pod_certificate_pem,
+    build_optional_mtls_server_tls_config, build_server_tls_config, extract_cn_from_der,
+    generate_cluster_tls_bundle, generate_pod_certificate_keypair, generate_root_ca_pem,
+    init_cluster_certs, install_default_crypto_provider, issue_client_cert,
+    issue_pod_certificate_pem,
 };
 pub use encryption::{
     CipherSuite, DEFAULT_SECRETS_PREFIX, ENVELOPE_PREFIX, EncryptionConfigFile, EncryptionError,
