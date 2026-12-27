@@ -1863,7 +1863,7 @@ pub fn build_oci_config_json(
         },
         json_escape(root_path),
         root_readonly,
-        json_escape(&sanitize_oci_hostname(&pod.name)),
+        json_escape(&oci_hostname),
         mounts.join(
             ",
 "
