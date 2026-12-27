@@ -758,7 +758,12 @@ pub(crate) fn evaluate_subject_access_review(
                 (None, true) => format!("{resource}/"),
             };
 
-            if !subject.is_empty()
+            if subject == "system:admin"
+                || groups.iter().any(|g| g == "system:masters")
+            {
+                allowed = true;
+                reason = format!("RBAC: superuser allowed to {verb_str} {resource}");
+            } else if !subject.is_empty()
                 && rbac.authorize_resource(&subject, verb, &rbac_key, effective_ns)
             {
                 allowed = true;
@@ -1116,5 +1121,26 @@ mod tests {
             .expect("credential-id extra");
         assert_eq!(cred_ids.len(), 1);
         assert_eq!(cred_ids[0].as_str().unwrap(), format!("JTI={jti}"));
+    }
+
+    #[test]
+    fn subject_access_review_allows_system_masters_group() {
+        let rbac = Arc::new(RbacEngine::new());
+        let req = json!({
+            "spec": {
+                "user": "system:admin",
+                "groups": ["system:masters"],
+                "resourceAttributes": {
+                    "group": "wardle.example.com",
+                    "version": "v1alpha1",
+                    "resource": "flunders",
+                    "namespace": "default",
+                    "verb": "list"
+                }
+            }
+        });
+        let res = evaluate_subject_access_review(&rbac, None, "anonymous", &req, "SubjectAccessReview", None)
+            .expect("evaluate SAR");
+        assert_eq!(res["status"]["allowed"], true);
     }
 }
