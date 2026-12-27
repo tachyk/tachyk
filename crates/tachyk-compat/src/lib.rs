@@ -1,6 +1,7 @@
 pub mod admission;
 mod api_machinery;
 mod auth_review;
+pub mod autoscaler;
 mod bootstrap;
 mod controllers;
 mod crd;
