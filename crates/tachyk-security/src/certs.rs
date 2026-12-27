@@ -439,3 +439,36 @@ pub fn issue_pod_certificate_pem(
         cert_chain_pem,
     })
 }
+
+/// Generated ECDSA P-256 keypair, PKIX SubjectPublicKeyInfo DER, and ECDSA-SHA256
+/// proof-of-possession signature for a `PodCertificateRequest`.
+#[derive(Debug, Clone)]
+pub struct GeneratedPodCertKeypair {
+    pub private_key_pem: String,
+    pub pkix_public_key_der: Vec<u8>,
+    pub proof_of_possession: Vec<u8>,
+}
+
+/// Generates an ECDSA P-256 keypair and signs `pop_payload` for a `PodCertificateRequest`.
+pub fn generate_pod_certificate_keypair(
+    pop_payload: &[u8],
+) -> Result<GeneratedPodCertKeypair, SecurityError> {
+    let key = KeyPair::generate()?;
+    let private_key_pem = key.serialize_pem();
+    let pkix_public_key_der = key.public_key_der();
+    let pkcs8_der = key.serialize_der();
+    let signing_key =
+        rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(pkcs8_der.into()))
+            .map_err(|e| SecurityError::Verifier(format!("ECDSA signing key init failed: {e}")))?;
+    let signer = signing_key
+        .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP256_SHA256])
+        .ok_or_else(|| SecurityError::Verifier("ECDSA P-256 SHA-256 scheme unavailable".into()))?;
+    let proof_of_possession = signer
+        .sign(pop_payload)
+        .map_err(|e| SecurityError::Verifier(format!("ECDSA PoP sign failed: {e}")))?;
+    Ok(GeneratedPodCertKeypair {
+        private_key_pem,
+        pkix_public_key_der,
+        proof_of_possession,
+    })
+}

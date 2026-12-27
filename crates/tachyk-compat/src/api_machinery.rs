@@ -565,7 +565,7 @@ fn allowed_spec_fields(kind: &str) -> Option<&'static [&'static str]> {
 }
 
 /// Scans raw JSON bytes and returns the first duplicate object key encountered at any nesting depth.
-pub(crate) fn find_duplicate_json_keys(raw: &[u8]) -> Option<String> {
+pub(crate) fn find_duplicate_json_keys(raw: &[u8]) -> Vec<String> {
     fn skip_ws(b: &[u8], i: &mut usize) {
         while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') {
             *i += 1;
@@ -598,10 +598,10 @@ pub(crate) fn find_duplicate_json_keys(raw: &[u8]) -> Option<String> {
         }
         None
     }
-    fn scan_value(b: &[u8], i: &mut usize, prefix: &str) -> Option<String> {
+    fn scan_value(b: &[u8], i: &mut usize, prefix: &str, dups: &mut Vec<String>) {
         skip_ws(b, i);
         if *i >= b.len() {
-            return None;
+            return;
         }
         match b[*i] {
             b'{' => {
@@ -610,38 +610,38 @@ pub(crate) fn find_duplicate_json_keys(raw: &[u8]) -> Option<String> {
                 loop {
                     skip_ws(b, i);
                     if *i >= b.len() {
-                        return None;
+                        return;
                     }
                     if b[*i] == b'}' {
                         *i += 1;
-                        return None;
+                        return;
                     }
-                    let key = parse_string(b, i)?;
+                    let Some(key) = parse_string(b, i) else {
+                        return;
+                    };
                     let full_key = if prefix.is_empty() {
                         key.clone()
                     } else {
                         format!("{prefix}.{key}")
                     };
                     if !seen.insert(key) {
-                        return Some(full_key);
+                        dups.push(full_key.clone());
                     }
                     skip_ws(b, i);
                     if *i < b.len() && b[*i] == b':' {
                         *i += 1;
                     } else {
-                        return None;
+                        return;
                     }
-                    if let Some(dup) = scan_value(b, i, &full_key) {
-                        return Some(dup);
-                    }
+                    scan_value(b, i, &full_key, dups);
                     skip_ws(b, i);
                     if *i < b.len() && b[*i] == b',' {
                         *i += 1;
                     } else if *i < b.len() && b[*i] == b'}' {
                         *i += 1;
-                        return None;
+                        return;
                     } else {
-                        return None;
+                        return;
                     }
                 }
             }
@@ -651,31 +651,28 @@ pub(crate) fn find_duplicate_json_keys(raw: &[u8]) -> Option<String> {
                 loop {
                     skip_ws(b, i);
                     if *i >= b.len() {
-                        return None;
+                        return;
                     }
                     if b[*i] == b']' {
                         *i += 1;
-                        return None;
+                        return;
                     }
                     let elem_prefix = format!("{prefix}[{idx}]");
-                    if let Some(dup) = scan_value(b, i, &elem_prefix) {
-                        return Some(dup);
-                    }
+                    scan_value(b, i, &elem_prefix, dups);
                     idx += 1;
                     skip_ws(b, i);
                     if *i < b.len() && b[*i] == b',' {
                         *i += 1;
                     } else if *i < b.len() && b[*i] == b']' {
                         *i += 1;
-                        return None;
+                        return;
                     } else {
-                        return None;
+                        return;
                     }
                 }
             }
             b'"' => {
                 let _ = parse_string(b, i);
-                None
             }
             _ => {
                 while *i < b.len()
@@ -683,12 +680,118 @@ pub(crate) fn find_duplicate_json_keys(raw: &[u8]) -> Option<String> {
                 {
                     *i += 1;
                 }
-                None
             }
         }
     }
     let mut i = 0usize;
-    scan_value(raw, &mut i, "")
+    let mut dups = Vec::new();
+    scan_value(raw, &mut i, "", &mut dups);
+    dups
+}
+
+/// Lightweight duplicate mapping-key detector for block-style YAML payloads (e.g. Server-Side Apply).
+fn find_duplicate_yaml_keys(raw: &[u8]) -> Vec<String> {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return Vec::new();
+    };
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return find_duplicate_json_keys(raw);
+    }
+    let mut dups = Vec::new();
+    // Stack of (indent_columns, prefix, last_key_full_path, seen_keys_at_level)
+    let mut stack: Vec<(usize, String, String, std::collections::HashSet<String>)> = Vec::new();
+    let mut block_scalar_indent: Option<usize> = None;
+
+    for line in text.lines() {
+        let stripped = line.trim_end();
+        if stripped.trim().is_empty() || stripped.trim_start().starts_with('#') {
+            continue;
+        }
+        let indent = stripped.bytes().take_while(|&b| b == b' ').count();
+        if let Some(bs_indent) = block_scalar_indent {
+            if indent > bs_indent {
+                continue;
+            }
+            block_scalar_indent = None;
+        }
+        let content = &stripped[indent..];
+        let (eff_indent, item_content, is_seq_item) = if let Some(rest) = content.strip_prefix("- ")
+        {
+            (indent + 2, rest.trim_start(), true)
+        } else if content == "-" {
+            while stack.last().is_some_and(|(ind, _, _, _)| *ind > indent) {
+                stack.pop();
+            }
+            continue;
+        } else {
+            (indent, content, false)
+        };
+        if is_seq_item {
+            while stack
+                .last()
+                .is_some_and(|(ind, _, _, _)| *ind >= eff_indent)
+            {
+                stack.pop();
+            }
+            let parent_prefix = stack
+                .last()
+                .map(|(_, _, lk, _)| lk.clone())
+                .unwrap_or_default();
+            stack.push((
+                eff_indent,
+                parent_prefix,
+                String::new(),
+                std::collections::HashSet::new(),
+            ));
+        } else {
+            while stack.last().is_some_and(|(ind, _, _, _)| *ind > eff_indent) {
+                stack.pop();
+            }
+            if stack.last().is_none_or(|(ind, _, _, _)| *ind < eff_indent) {
+                let parent_prefix = stack
+                    .last()
+                    .map(|(_, _, lk, _)| lk.clone())
+                    .unwrap_or_default();
+                stack.push((
+                    eff_indent,
+                    parent_prefix,
+                    String::new(),
+                    std::collections::HashSet::new(),
+                ));
+            }
+        }
+        let Some((raw_key, val_part)) = item_content.split_once(':') else {
+            continue;
+        };
+        if !val_part.is_empty() && !val_part.starts_with(' ') && !val_part.starts_with('\t') {
+            continue;
+        }
+        let key = raw_key
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_string();
+        if key.is_empty() {
+            continue;
+        }
+        if let Some((_, parent_prefix, last_key, seen)) = stack.last_mut() {
+            let full_key = if parent_prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{parent_prefix}.{key}")
+            };
+            *last_key = full_key.clone();
+            if !seen.insert(key) {
+                dups.push(full_key);
+            }
+            let v_trim = val_part.trim();
+            if matches!(v_trim, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
+                block_scalar_indent = Some(eff_indent);
+            }
+        }
+    }
+    dups
 }
 
 /// Validates an object when `?fieldValidation=Strict` is requested.
@@ -715,11 +818,84 @@ pub(crate) fn validate_strict_fields(
         }
     }
 
+    fn validate_crd_unknown_fields(
+        val: &Value,
+        schema: &Value,
+        path: &str,
+        is_root: bool,
+        errors: &mut Vec<String>,
+    ) {
+        let Some(s_obj) = schema.as_object() else {
+            return;
+        };
+        let is_embedded = s_obj
+            .get("x-kubernetes-embedded-resource")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if is_embedded && let Some(md) = val.get("metadata").and_then(Value::as_object) {
+            for mk in md.keys() {
+                if !ALLOWED_METADATA_FIELDS.contains(&mk.as_str()) {
+                    let mp = if path.is_empty() {
+                        format!("metadata.{mk}")
+                    } else {
+                        format!("{path}.metadata.{mk}")
+                    };
+                    errors.push(format!("unknown field \"{mp}\""));
+                }
+            }
+        }
+        if s_obj
+            .get("x-kubernetes-preserve-unknown-fields")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        match val {
+            Value::Object(map) => {
+                let props = s_obj.get("properties").and_then(Value::as_object);
+                let add_props = s_obj.get("additionalProperties");
+                let allows_additional =
+                    matches!(add_props, Some(Value::Bool(true)) | Some(Value::Object(_)));
+                for (k, v) in map {
+                    let child_path = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    if (is_root || is_embedded)
+                        && matches!(k.as_str(), "apiVersion" | "kind" | "metadata")
+                    {
+                        continue;
+                    }
+                    if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                        validate_crd_unknown_fields(v, prop_schema, &child_path, false, errors);
+                    } else if let Some(Value::Object(_)) = add_props
+                        && let Some(ap_schema) = add_props
+                    {
+                        validate_crd_unknown_fields(v, ap_schema, &child_path, false, errors);
+                    } else if !allows_additional && props.is_some() {
+                        errors.push(format!("unknown field \"{child_path}\""));
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                if let Some(item_schema) = s_obj.get("items") {
+                    for (idx, item) in arr.iter().enumerate() {
+                        let elem_path = format!("{path}[{idx}]");
+                        validate_crd_unknown_fields(item, item_schema, &elem_path, false, errors);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     let mut errors: Vec<String> = Vec::new();
-    if let Some(raw) = raw_json
-        && let Some(dup) = find_duplicate_json_keys(raw)
-    {
-        errors.push(format!("duplicate field \"{dup}\""));
+    if let Some(raw) = raw_json {
+        for dup in find_duplicate_yaml_keys(raw) {
+            errors.push(format!("duplicate field \"{dup}\""));
+        }
     }
 
     let Some(root) = obj.as_object() else {
@@ -727,19 +903,8 @@ pub(crate) fn validate_strict_fields(
     };
 
     if let Some(schema_opt) = crd_schema {
-        if !crate::crd::schema_preserves_unknown_fields(schema_opt) {
-            let schema_props = schema_opt
-                .and_then(|s| s.get("properties"))
-                .and_then(Value::as_object);
-            for key in root.keys() {
-                if matches!(key.as_str(), "apiVersion" | "kind" | "metadata") {
-                    continue;
-                }
-                let allowed_in_schema = schema_props.is_some_and(|p| p.contains_key(key));
-                if !allowed_in_schema {
-                    errors.push(format!("unknown field \"{key}\""));
-                }
-            }
+        if let Some(schema) = schema_opt {
+            validate_crd_unknown_fields(obj, schema, "", true, &mut errors);
         }
     } else {
         let allowed_top = allowed_top_level_fields(&meta.kind);
@@ -767,8 +932,25 @@ pub(crate) fn validate_strict_fields(
                 errors.push(format!("unknown field \"spec.{key}\""));
             }
         }
+        if let Some(tmpl) = spec.get("template").and_then(Value::as_object) {
+            if let Some(tmd) = tmpl.get("metadata").and_then(Value::as_object) {
+                for key in tmd.keys() {
+                    if !ALLOWED_METADATA_FIELDS.contains(&key.as_str()) {
+                        errors.push(format!("unknown field \"spec.template.metadata.{key}\""));
+                    }
+                }
+            }
+            if let Some(tspec) = tmpl.get("spec").and_then(Value::as_object)
+                && let Some(pod_spec_fields) = allowed_spec_fields("Pod")
+            {
+                for key in tspec.keys() {
+                    if !pod_spec_fields.contains(&key.as_str()) {
+                        errors.push(format!("unknown field \"spec.template.spec.{key}\""));
+                    }
+                }
+            }
+        }
     }
-
     if !errors.is_empty() {
         return Err(format!("strict decoding error: {}", errors.join(", ")));
     }
@@ -836,6 +1018,61 @@ mod tests {
             "unknownBogusField": 123
         });
         assert!(validate_strict_fields(&q, &bad_top, &meta, None, None).is_err());
+
+        let yaml_dup = b"apiVersion: mygroup.example.com/v1beta1\nkind: Foo\nmetadata:\n  name: mytest\nspec:\n  foo: foo1\n  foo: foo2\n";
+        let preserve_schema =
+            json!({ "type": "object", "x-kubernetes-preserve-unknown-fields": true });
+        let yaml_err = validate_strict_fields(
+            &q,
+            &valid,
+            &meta,
+            Some(yaml_dup),
+            Some(Some(&preserve_schema)),
+        )
+        .unwrap_err();
+        assert!(
+            yaml_err.contains("duplicate field \"spec.foo\""),
+            "got: {yaml_err}"
+        );
+
+        let crd_schema = json!({
+            "type": "object",
+            "properties": {
+                "spec": {
+                    "type": "object",
+                    "properties": {
+                        "embedded": {
+                            "type": "object",
+                            "x-kubernetes-embedded-resource": true,
+                            "x-kubernetes-preserve-unknown-fields": true
+                        }
+                    }
+                }
+            }
+        });
+        let bad_cr = json!({
+            "apiVersion": "ex.io/v1",
+            "kind": "Widget",
+            "metadata": { "name": "w1" },
+            "spec": {
+                "extraNested": 1,
+                "embedded": {
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": { "name": "cm", "unknownMeta": "bad" }
+                }
+            }
+        });
+        let cr_err =
+            validate_strict_fields(&q, &bad_cr, &meta, None, Some(Some(&crd_schema))).unwrap_err();
+        assert!(
+            cr_err.contains("unknown field \"spec.extraNested\""),
+            "got: {cr_err}"
+        );
+        assert!(
+            cr_err.contains("unknown field \"spec.embedded.metadata.unknownMeta\""),
+            "got: {cr_err}"
+        );
 
         let bad_meta = json!({
             "apiVersion": "v1",

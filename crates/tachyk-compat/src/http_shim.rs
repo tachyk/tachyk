@@ -1,6 +1,6 @@
 use crate::admission::{
     ADMISSION_BETA_GROUP_VERSION, ADMISSION_GROUP_VERSION, AdmissionDecision, AdmissionOperation,
-    AdmissionRegistry, AdmissionRequest,
+    AdmissionRegistry, AdmissionRequest, WebhookClientConfig, call_conversion_webhook,
 };
 use crate::api_machinery::{
     accepts_only_table, accepts_table, build_aggregated_discovery_apis,
@@ -21,8 +21,8 @@ use crate::controllers::{
     reconcile_rc_and_rs_in_namespace, reconcile_workload, tick_cronjobs,
 };
 use crate::crd::{
-    CRD_GROUP_VERSION, CRD_PLURAL, CrdRegistry, apply_schema_defaults, populate_crd_status,
-    validate_cr_against_schema,
+    CRD_GROUP_VERSION, CRD_PLURAL, CrdRegistry, apply_schema_defaults, migrate_crd_storage_version,
+    populate_crd_status, prune_unknown_fields, validate_cr_against_schema,
 };
 use crate::hpa::{HpaControllerState, spawn_hpa_controller};
 use crate::lifecycle::{
@@ -159,7 +159,7 @@ impl Default for HttpShimConfig {
     }
 }
 
-fn rfc3339_now() -> String {
+pub(crate) fn rfc3339_now() -> String {
     crate::bootstrap::now_rfc3339()
 }
 
@@ -910,7 +910,14 @@ fn watch_event_matches_filters(
         return false;
     }
     if !selector.is_empty() {
-        if ev.is_delete && obj.get("metadata").and_then(|m| m.get("labels")).is_none() {
+        let is_delete_stub = ev.is_delete
+            && obj.get("metadata").and_then(|m| m.get("labels")).is_none()
+            && obj.get("metadata").and_then(|m| m.get("uid")).is_none()
+            && obj
+                .get("metadata")
+                .and_then(|m| m.get("creationTimestamp"))
+                .is_none();
+        if is_delete_stub {
             return true;
         }
         if !matches_label_selector(&obj, selector) {
@@ -2225,6 +2232,19 @@ async fn dispatch_request(
             .get("timeoutSeconds")
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|&s| s > 0);
+        let watch_conv_wh = if lookup_builtin_resource(&route.group, route.plural).is_none() {
+            state
+                .crds
+                .lookup_entry(&route.group, route.plural)
+                .and_then(|e| e.conversion_webhook)
+        } else {
+            None
+        };
+        let watch_desired_av = if watch_conv_wh.is_some() {
+            Some(route.group.to_string())
+        } else {
+            crd_version_override.map(str::to_string)
+        };
         return start_watch_stream(
             Arc::clone(&state),
             meta,
@@ -2235,7 +2255,8 @@ async fn dispatch_request(
             allow_bookmarks,
             send_initial_events,
             timeout_seconds,
-            crd_version_override.map(str::to_string),
+            watch_desired_av,
+            watch_conv_wh,
             version,
         );
     }
@@ -2278,14 +2299,26 @@ async fn dispatch_request(
                     resource: "pods/attach".to_string(),
                     namespace: Some(ns.to_string()),
                     name: name.to_string(),
-                    object: json!({
-                        "apiVersion": "v1",
-                        "kind": "PodAttachOptions",
-                        "metadata": {
-                            "name": name,
-                            "namespace": ns,
+                    object: {
+                        let mut opts = json!({
+                            "apiVersion": "v1",
+                            "kind": "PodAttachOptions",
+                            "metadata": {
+                                "name": name,
+                                "namespace": ns,
+                            },
+                            "stdin": query.get("stdin").is_some_and(|v| v == "true" || v == "1"),
+                            "stdout": query.get("stdout").is_some_and(|v| v == "true" || v == "1"),
+                            "stderr": query.get("stderr").is_some_and(|v| v == "true" || v == "1"),
+                            "tty": query.get("tty").is_some_and(|v| v == "true" || v == "1"),
+                        });
+                        if let Some(c) = query.get("container").filter(|s| !s.is_empty())
+                            && let Some(m) = opts.as_object_mut()
+                        {
+                            m.insert("container".to_string(), Value::String(c.clone()));
                         }
-                    }),
+                        opts
+                    },
                     old_object: None,
                 };
                 if let AdmissionDecision::Deny {
@@ -2549,6 +2582,7 @@ async fn dispatch_request(
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut pod_obj, rec.revision);
             }
+            sync_after_write(&state, "v1", "pods", Some(ns), name, &pod_obj);
             return json_value_response(StatusCode::OK, &pod_obj, version, keep_alive);
         }
         if route.group == "v1" && route.plural == "pods" && sub == "eviction" {
@@ -3290,12 +3324,34 @@ async fn dispatch_request(
                     let ts = rfc3339_now();
                     on_pod_changed(store, &state.config.endpoint_registry, ns_name, &obj, &ts);
                     reconcile_pdbs_in_namespace(store, ns_name);
+                    reconcile_resource_quotas(store, ns_name);
                     reconcile_on_pod_event(
                         store,
                         &state.config.endpoint_registry,
                         ns_name,
                         &obj,
                         &ts,
+                    );
+                }
+                if route.group == "v1"
+                    && route.plural == "resourcequotas"
+                    && let Some(ns_name) = ns
+                {
+                    let rq_store = Arc::clone(&state.store);
+                    let rq_ns = ns_name.to_string();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        reconcile_resource_quotas(&rq_store, &rq_ns);
+                    });
+                }
+                if route.plural == "podcertificaterequests"
+                    && let Some(ns_name) = ns
+                {
+                    refresh_namespace_pod_volumes(
+                        store,
+                        &state.token_signer,
+                        state.listen_port,
+                        ns_name,
                     );
                 }
                 json_value_response(StatusCode::OK, &obj, version, keep_alive)
@@ -3476,12 +3532,34 @@ async fn dispatch_request(
                     let ts = rfc3339_now();
                     on_pod_changed(store, &state.config.endpoint_registry, ns_name, &obj, &ts);
                     reconcile_pdbs_in_namespace(store, ns_name);
+                    reconcile_resource_quotas(store, ns_name);
                     reconcile_on_pod_event(
                         store,
                         &state.config.endpoint_registry,
                         ns_name,
                         &obj,
                         &ts,
+                    );
+                }
+                if route.group == "v1"
+                    && route.plural == "resourcequotas"
+                    && let Some(ns_name) = ns
+                {
+                    let rq_store = Arc::clone(&state.store);
+                    let rq_ns = ns_name.to_string();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        reconcile_resource_quotas(&rq_store, &rq_ns);
+                    });
+                }
+                if route.plural == "podcertificaterequests"
+                    && let Some(ns_name) = ns
+                {
+                    refresh_namespace_pod_volumes(
+                        store,
+                        &state.token_signer,
+                        state.listen_port,
+                        ns_name,
                     );
                 }
                 json_value_response(StatusCode::OK, &obj, version, keep_alive)
@@ -3527,10 +3605,11 @@ async fn dispatch_request(
             let entries = store.list_prefix(prefix.as_bytes());
             let rev = store.status().revision;
             let wants_table = accepts_table(accept_header.as_deref());
-            let crd_read_schema = state
-                .crds
-                .lookup_entry(&route.group, route.plural)
-                .and_then(|e| e.schema);
+            let crd_read_entry = state.crds.lookup_entry(&route.group, route.plural);
+            let crd_read_schema = crd_read_entry.as_ref().and_then(|e| e.schema.clone());
+            let crd_conv_wh = crd_read_entry
+                .as_ref()
+                .and_then(|e| e.conversion_webhook.clone());
 
             // Fast path: no pagination, no table rendering, no selectors, no CRD defaulting/conversion.
             if limit.is_none()
@@ -3540,6 +3619,7 @@ async fn dispatch_request(
                 && field_selector.is_empty()
                 && crd_read_schema.is_none()
                 && crd_version_override.is_none()
+                && crd_conv_wh.is_none()
             {
                 let approx_len = 128 + entries.iter().map(|e| e.value.len() + 1).sum::<usize>();
                 let mut buf = Vec::with_capacity(approx_len);
@@ -3565,26 +3645,50 @@ async fn dispatch_request(
                 return json_bytes_response(StatusCode::OK, Bytes::from(buf), version, keep_alive);
             }
 
-            let mut matched: Vec<Value> = Vec::with_capacity(entries.len());
+            let mut raw_objs: Vec<Value> = Vec::with_capacity(entries.len());
             for e in &entries {
                 let raw = trim_ascii_bytes(&e.value);
-                if let Ok(mut obj) = serde_json::from_slice::<Value>(raw)
+                if let Ok(obj) = serde_json::from_slice::<Value>(raw)
                     && obj.is_object()
                 {
-                    if let Some(av) = crd_version_override
-                        && let Some(m) = obj.as_object_mut()
-                    {
-                        m.insert("apiVersion".to_string(), Value::String(av.to_string()));
+                    raw_objs.push(obj);
+                }
+            }
+            if let Some(ref conv_wh) = crd_conv_wh {
+                let mut to_convert_idx = Vec::new();
+                let mut to_convert_objs = Vec::new();
+                for (idx, obj) in raw_objs.iter().enumerate() {
+                    let cur_av = obj.get("apiVersion").and_then(Value::as_str).unwrap_or("");
+                    if cur_av != route.group.as_str() {
+                        to_convert_idx.push(idx);
+                        to_convert_objs.push(obj.clone());
                     }
-                    if let Some(ref schema) = crd_read_schema {
-                        apply_schema_defaults(&mut obj, schema);
+                }
+                if !to_convert_objs.is_empty()
+                    && let Ok(converted) =
+                        call_conversion_webhook(conv_wh, &route.group, to_convert_objs, Some(store))
+                            .await
+                {
+                    for (idx, conv_obj) in to_convert_idx.into_iter().zip(converted) {
+                        raw_objs[idx] = conv_obj;
                     }
-                    if (selector.is_empty() || matches_label_selector(&obj, selector))
-                        && (field_selector.is_empty()
-                            || matches_field_selector(&obj, field_selector))
-                    {
-                        matched.push(obj);
-                    }
+                }
+            }
+            let mut matched: Vec<Value> = Vec::with_capacity(raw_objs.len());
+            for mut obj in raw_objs {
+                if crd_conv_wh.is_none()
+                    && let Some(av) = crd_version_override
+                    && let Some(m) = obj.as_object_mut()
+                {
+                    m.insert("apiVersion".to_string(), Value::String(av.to_string()));
+                }
+                if let Some(ref schema) = crd_read_schema {
+                    apply_schema_defaults(&mut obj, schema);
+                }
+                if (selector.is_empty() || matches_label_selector(&obj, selector))
+                    && (field_selector.is_empty() || matches_field_selector(&obj, field_selector))
+                {
+                    matched.push(obj);
                 }
             }
 
@@ -3648,10 +3752,44 @@ async fn dispatch_request(
             match store.get(key.as_bytes()) {
                 Some(e) => {
                     let raw = trim_ascii_bytes(&e.value);
-                    let crd_read_schema = state
-                        .crds
-                        .lookup_entry(&route.group, route.plural)
-                        .and_then(|entry| entry.schema);
+                    let crd_read_entry = state.crds.lookup_entry(&route.group, route.plural);
+                    let crd_read_schema = crd_read_entry
+                        .as_ref()
+                        .and_then(|entry| entry.schema.clone());
+                    let crd_conv_wh = crd_read_entry
+                        .as_ref()
+                        .and_then(|entry| entry.conversion_webhook.clone());
+                    if let Some(ref conv_wh) = crd_conv_wh
+                        && let Ok(mut obj) = serde_json::from_slice::<Value>(raw)
+                    {
+                        let cur_av = obj.get("apiVersion").and_then(Value::as_str).unwrap_or("");
+                        if cur_av != route.group.as_str()
+                            && let Ok(mut converted) = call_conversion_webhook(
+                                conv_wh,
+                                &route.group,
+                                vec![obj.clone()],
+                                Some(store),
+                            )
+                            .await
+                            && let Some(first) = converted.pop()
+                        {
+                            obj = first;
+                        }
+                        if let Some(ref schema) = crd_read_schema {
+                            apply_schema_defaults(&mut obj, schema);
+                        }
+                        if accepts_table(accept_header.as_deref()) {
+                            let table =
+                                build_table_response(&[obj], store.status().revision, None, None);
+                            return json_value_response(
+                                StatusCode::OK,
+                                &table,
+                                version,
+                                keep_alive,
+                            );
+                        }
+                        return json_value_response(StatusCode::OK, &obj, version, keep_alive);
+                    }
                     if accepts_table(accept_header.as_deref()) {
                         let mut obj: Value =
                             serde_json::from_slice(raw).unwrap_or_else(|_| json!({}));
@@ -3876,6 +4014,7 @@ async fn dispatch_request(
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
             }
             if let Some(Some(schema)) = crd_schema_arg {
+                prune_unknown_fields(&mut obj, schema);
                 apply_schema_defaults(&mut obj, schema);
                 if let Err(msg) = validate_cr_against_schema(&obj, schema, "") {
                     let err = k8s_status_error(422, "Invalid", &msg);
@@ -3976,6 +4115,14 @@ async fn dispatch_request(
                     return json_value_response(code, &err, version, keep_alive);
                 }
             };
+            if lookup_builtin_resource(&route.group, route.plural).is_none()
+                && let Some(schema) = state
+                    .crds
+                    .lookup_entry(&route.group, route.plural)
+                    .and_then(|e| e.schema)
+            {
+                prune_unknown_fields(&mut obj, &schema);
+            }
             if route.group == "v1" && route.plural == "pods" {
                 apply_pod_container_defaults(&mut obj);
             }
@@ -4090,9 +4237,23 @@ async fn dispatch_request(
                 );
             }
             if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
+                let crd_name_for_mig = obj
+                    .get("metadata")
+                    .and_then(|m| m.get("name"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let prev_storage = crd_name_for_mig
+                    .as_deref()
+                    .and_then(|n| state.crds.storage_version_for_crd_name(n));
                 if let Err(msg) = state.crds.upsert_from_crd(&obj) {
                     let err = k8s_status_error(400, "Invalid", &msg);
                     return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+                if let (Some((old_gv, plural)), Some(new_name)) =
+                    (prev_storage, crd_name_for_mig.as_deref())
+                    && let Some((new_gv, _)) = state.crds.storage_version_for_crd_name(new_name)
+                {
+                    migrate_crd_storage_version(store, &old_gv, &new_gv, &plural);
                 }
                 let ts = rfc3339_now();
                 populate_crd_status(&mut obj, &ts);
@@ -4184,6 +4345,7 @@ async fn dispatch_request(
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
             }
             if let Some(Some(schema)) = crd_schema_arg {
+                prune_unknown_fields(&mut obj, schema);
                 apply_schema_defaults(&mut obj, schema);
                 if let Err(msg) = validate_cr_against_schema(&obj, schema, "") {
                     let err = k8s_status_error(422, "Invalid", &msg);
@@ -4266,6 +4428,9 @@ async fn dispatch_request(
                     if let Some(dts) = old_md.get("deletionTimestamp") {
                         md.insert("deletionTimestamp".to_string(), dts.clone());
                     }
+                    if let Some(gen_val) = old_md.get("generation") {
+                        md.insert("generation".to_string(), gen_val.clone());
+                    }
                 }
                 if meta.has_status
                     && let Some(root) = obj.as_object_mut()
@@ -4302,6 +4467,9 @@ async fn dispatch_request(
                     keep_alive,
                 );
             }
+            if route.group == "v1" && route.plural == "pods" {
+                apply_pod_container_defaults(&mut obj);
+            }
             let old_spec_for_gen = old_obj.as_ref().and_then(|o| o.get("spec")).cloned();
             let old_del_for_gen = old_obj
                 .as_ref()
@@ -4336,6 +4504,14 @@ async fn dispatch_request(
                     return json_value_response(code, &err, version, keep_alive);
                 }
             };
+            if lookup_builtin_resource(&route.group, route.plural).is_none()
+                && let Some(schema) = state
+                    .crds
+                    .lookup_entry(&route.group, route.plural)
+                    .and_then(|e| e.schema)
+            {
+                prune_unknown_fields(&mut obj, &schema);
+            }
             let should_bump_gen = old_spec_for_gen.as_ref() != obj.get("spec")
                 || old_del_for_gen.as_ref()
                     != obj.get("metadata").and_then(|m| m.get("deletionTimestamp"));
@@ -4358,9 +4534,23 @@ async fn dispatch_request(
                 );
             }
             if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
+                let crd_name_for_mig = obj
+                    .get("metadata")
+                    .and_then(|m| m.get("name"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let prev_storage = crd_name_for_mig
+                    .as_deref()
+                    .and_then(|n| state.crds.storage_version_for_crd_name(n));
                 if let Err(msg) = state.crds.upsert_from_crd(&obj) {
                     let err = k8s_status_error(400, "Invalid", &msg);
                     return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+                if let (Some((old_gv, plural)), Some(new_name)) =
+                    (prev_storage, crd_name_for_mig.as_deref())
+                    && let Some((new_gv, _)) = state.crds.storage_version_for_crd_name(new_name)
+                {
+                    migrate_crd_storage_version(store, &old_gv, &new_gv, &plural);
                 }
                 let ts = rfc3339_now();
                 populate_crd_status(&mut obj, &ts);
@@ -4511,7 +4701,19 @@ async fn dispatch_request(
                     }
                 }
             }
+            if !created
+                && let Some(old_gen) = old_obj
+                    .as_ref()
+                    .and_then(|o| o.get("metadata"))
+                    .and_then(|m| m.get("generation"))
+                && let Some(md) = obj.get_mut("metadata").and_then(Value::as_object_mut)
+            {
+                md.insert("generation".to_string(), old_gen.clone());
+            }
             enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
+            if route.group == "v1" && route.plural == "pods" {
+                apply_pod_container_defaults(&mut obj);
+            }
             let (adm_group, adm_ver) = split_group_version(&route.group);
             let old_svc_type = if route.group == "v1" && route.plural == "services" {
                 old_obj
@@ -4572,6 +4774,14 @@ async fn dispatch_request(
                     return json_value_response(code, &err, version, keep_alive);
                 }
             };
+            if lookup_builtin_resource(&route.group, route.plural).is_none()
+                && let Some(schema) = state
+                    .crds
+                    .lookup_entry(&route.group, route.plural)
+                    .and_then(|e| e.schema)
+            {
+                prune_unknown_fields(&mut obj, &schema);
+            }
             let crd_entry = state.crds.lookup_entry(&route.group, route.plural);
             let crd_schema_arg = crd_entry.as_ref().map(|e| e.schema.as_ref());
             if let Err(msg) = validate_strict_fields(
@@ -4592,6 +4802,7 @@ async fn dispatch_request(
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
             }
             if let Some(Some(schema)) = crd_schema_arg {
+                prune_unknown_fields(&mut obj, schema);
                 apply_schema_defaults(&mut obj, schema);
                 if let Err(msg) = validate_cr_against_schema(&obj, schema, "") {
                     let err = k8s_status_error(422, "Invalid", &msg);
@@ -4631,9 +4842,23 @@ async fn dispatch_request(
                 );
             }
             if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
+                let crd_name_for_mig = obj
+                    .get("metadata")
+                    .and_then(|m| m.get("name"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let prev_storage = crd_name_for_mig
+                    .as_deref()
+                    .and_then(|n| state.crds.storage_version_for_crd_name(n));
                 if let Err(msg) = state.crds.upsert_from_crd(&obj) {
                     let err = k8s_status_error(400, "Invalid", &msg);
                     return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+                if let (Some((old_gv, plural)), Some(new_name)) =
+                    (prev_storage, crd_name_for_mig.as_deref())
+                    && let Some((new_gv, _)) = state.crds.storage_version_for_crd_name(new_name)
+                {
+                    migrate_crd_storage_version(store, &old_gv, &new_gv, &plural);
                 }
                 let ts = rfc3339_now();
                 populate_crd_status(&mut obj, &ts);
@@ -5020,20 +5245,7 @@ fn sync_after_write(
 ) {
     let ts = rfc3339_now();
     if let Some(ns_name) = ns {
-        if group == "v1"
-            && matches!(
-                plural,
-                "resourcequotas"
-                    | "pods"
-                    | "services"
-                    | "configmaps"
-                    | "secrets"
-                    | "persistentvolumeclaims"
-                    | "replicationcontrollers"
-            )
-        {
-            reconcile_resource_quotas(&state.store, ns_name);
-        }
+        reconcile_resource_quotas(&state.store, ns_name);
         if (group == "policy/v1" && plural == "poddisruptionbudgets")
             || (group == "v1" && plural == "pods")
         {
@@ -5147,20 +5359,7 @@ fn sync_after_delete(
     ts: &str,
 ) {
     if let Some(ns_name) = ns {
-        if group == "v1"
-            && matches!(
-                plural,
-                "resourcequotas"
-                    | "pods"
-                    | "services"
-                    | "configmaps"
-                    | "secrets"
-                    | "persistentvolumeclaims"
-                    | "replicationcontrollers"
-            )
-        {
-            reconcile_resource_quotas(&state.store, ns_name);
-        }
+        reconcile_resource_quotas(&state.store, ns_name);
         if group == "v1" && plural == "pods" {
             reconcile_pdbs_in_namespace(&state.store, ns_name);
         }
@@ -5294,6 +5493,45 @@ fn finalize_object_deletion(
     true
 }
 
+async fn maybe_convert_watch_event(
+    ev: &BroadcastWatchEvent,
+    desired_av: Option<&str>,
+    conv_wh: Option<&WebhookClientConfig>,
+    store: &Store,
+) -> Option<BroadcastWatchEvent> {
+    let (Some(target_av), Some(wh), Some(raw)) = (desired_av, conv_wh, ev.raw_object.as_ref())
+    else {
+        return None;
+    };
+    let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
+        return None;
+    };
+    if obj.get("apiVersion").and_then(Value::as_str) == Some(target_av) {
+        return None;
+    }
+    let Ok(mut converted) = call_conversion_webhook(wh, target_av, vec![obj], Some(store)).await
+    else {
+        return None;
+    };
+    let conv_obj = converted.pop()?;
+    let conv_raw = Bytes::from(serde_json::to_vec(&conv_obj).ok()?);
+    let frame = if ev.is_delete {
+        build_deleted_frame(&conv_raw, ev.revision)
+    } else if ev.prev_object.is_some() {
+        build_modified_frame(&conv_raw, ev.revision)
+    } else {
+        build_added_frame(&conv_raw, ev.revision)
+    };
+    Some(BroadcastWatchEvent {
+        key: ev.key.clone(),
+        revision: ev.revision,
+        is_delete: ev.is_delete,
+        raw_object: Some(conv_raw),
+        prev_object: ev.prev_object.clone(),
+        frame: Arc::new(frame),
+    })
+}
+
 #[inline]
 fn maybe_rewrite_watch_frame(frame: Bytes, override_api_version: Option<&str>) -> Bytes {
     let Some(target_av) = override_api_version else {
@@ -5327,6 +5565,7 @@ fn start_watch_stream(
     send_initial_events: bool,
     timeout_seconds: Option<u64>,
     override_api_version: Option<String>,
+    conversion_webhook: Option<WebhookClientConfig>,
     version: Version,
 ) -> Response<ShimBody> {
     // Subscribe BEFORE collecting replay state so no concurrent writes are missed.
@@ -5628,13 +5867,25 @@ fn start_watch_stream(
                 }
                 ev_res = rx.recv() => {
                     match ev_res {
-                        Ok(ev) => {
-                            if !ev.key.starts_with(&prefix) {
+                        Ok(raw_ev) => {
+                            if !raw_ev.key.starts_with(&prefix) {
                                 continue;
                             }
-                            if ev.revision <= last_sent_rev {
+                            if raw_ev.revision <= last_sent_rev {
                                 continue;
                             }
+                            let converted_ev = if conversion_webhook.is_some() {
+                                maybe_convert_watch_event(
+                                    &raw_ev,
+                                    ov,
+                                    conversion_webhook.as_ref(),
+                                    &state.store,
+                                )
+                                .await
+                            } else {
+                                None
+                            };
+                            let ev: &BroadcastWatchEvent = converted_ev.as_ref().unwrap_or(&raw_ev);
                             if has_filters {
                                 if is_resumed_watch
                                     && seen_keys.insert(ev.key.clone())
@@ -5649,7 +5900,7 @@ fn start_watch_stream(
                                     matched_keys.insert(ev.key.clone());
                                 }
                                 let now_matches =
-                                    watch_event_matches_filters(&ev, &selector, &field_selector);
+                                    watch_event_matches_filters(ev, &selector, &field_selector);
                                 if ev.is_delete {
                                     let was_matched = matched_keys.remove(&ev.key);
                                     if !was_matched && !now_matches {
@@ -5777,7 +6028,8 @@ fn enrich_object(obj: &mut Value, meta: &ResourceMeta, ns: Option<&str>, name: &
                 .or_insert_with(|| Value::String(next_uid()));
             m.entry("creationTimestamp".to_string())
                 .or_insert_with(|| Value::String(rfc3339_now()));
-            m.insert("generation".to_string(), json!(1));
+            m.entry("generation".to_string())
+                .or_insert_with(|| json!(1));
             m.insert(
                 "resourceVersion".to_string(),
                 Value::String(rev.to_string()),
@@ -9565,6 +9817,19 @@ mod tests {
         assert_eq!(st3, 200, "{body3}");
         let patched_spec: Value = serde_json::from_str(&body3).unwrap();
         assert_eq!(patched_spec["metadata"]["generation"], 2);
+
+        // Subsequent spec updates must keep incrementing generation (2 -> 3).
+        let (st4, body4) = http_req_with_headers(
+            addr,
+            "PATCH",
+            "/api/v1/namespaces/default/pods/gen-pod",
+            &[("Content-Type", "application/merge-patch+json")],
+            Some(r#"{"spec":{"activeDeadlineSeconds":120}}"#),
+        )
+        .await;
+        assert_eq!(st4, 200, "{body4}");
+        let patched_spec2: Value = serde_json::from_str(&body4).unwrap();
+        assert_eq!(patched_spec2["metadata"]["generation"], 3);
 
         let _ = tx.send(());
         let _ = srv.await;
