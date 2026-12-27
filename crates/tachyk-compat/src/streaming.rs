@@ -18,8 +18,7 @@ use tachyk_agent::streams::{
     POD_EXEC_REQ_PREFIX, PodExecSession, PodLogRegistry, RemoteExecOutputChunk, RemoteExecRequest,
     RemoteExecStdinChunk, is_oci_container_local,
 };
-use tachyk_store::Store;
-use tachyk_store::WatchEventKind;
+use tachyk_store::{Store, WatchEventKind};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -357,6 +356,27 @@ pub(crate) fn build_oci_exec_command(target: &OciExecTarget, command: &[String])
     argv.push(target.container_id.clone());
     argv.extend(command.iter().cloned());
     argv
+}
+
+fn resolve_pod_node_name(store: &Store, ns: &str, name: &str) -> Option<String> {
+    let k8s_key = format!("k8s/v1/pods/{ns}/{name}");
+    if let Some(entry) = store.get(k8s_key.as_bytes())
+        && let Ok(val) = serde_json::from_slice::<Value>(&entry.value)
+        && let Some(nn) = val
+            .get("spec")
+            .and_then(|s| s.get("nodeName"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(nn.to_string());
+    }
+    let native_key = format!("pods/{ns}/{name}");
+    if let Some(entry) = store.get(native_key.as_bytes())
+        && let Ok(pod) = tachyk_scheduler::Pod::decode(&entry.value)
+    {
+        return pod.node_name.filter(|s| !s.is_empty());
+    }
+    None
 }
 
 fn read_synced_pod_log(
@@ -705,7 +725,12 @@ pub(crate) async fn handle_pod_log(
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .or_else(|| read_synced_pod_log(store, ns, name, container))
                 .unwrap_or_default();
-            let body_text = format_file_log_bytes(&raw, log_query.tail_lines, limit_bytes, log_query.timestamps);
+            let body_text = format_file_log_bytes(
+                &raw,
+                log_query.tail_lines,
+                limit_bytes,
+                log_query.timestamps,
+            );
             let len = body_text.len();
             let mut resp = Response::new(ShimBody::Full(Some(Bytes::from(body_text))));
             *resp.status_mut() = StatusCode::OK;
@@ -847,7 +872,12 @@ pub(crate) async fn handle_pod_log(
         && let Some(raw) = read_synced_pod_log(store, ns, name, container)
         && !raw.is_empty()
     {
-        let body_text = format_file_log_bytes(&raw, log_query.tail_lines, limit_bytes, log_query.timestamps);
+        let body_text = format_file_log_bytes(
+            &raw,
+            log_query.tail_lines,
+            limit_bytes,
+            log_query.timestamps,
+        );
         let len = body_text.len();
         let mut resp = Response::new(ShimBody::Full(Some(Bytes::from(body_text))));
         *resp.status_mut() = StatusCode::OK;
@@ -932,23 +962,15 @@ pub(crate) fn handle_pod_exec_or_attach(
     version: Version,
 ) -> Response<ShimBody> {
     let pod_key = format!("k8s/v1/pods/{ns}/{name}");
-    let Some(pod_entry) = store.get(pod_key.as_bytes()) else {
+    if store.get(pod_key.as_bytes()).is_none() {
         return json_err_response(
             StatusCode::NOT_FOUND,
             "NotFound",
             &format!("pods \"{name}\" not found"),
             version,
         );
-    };
-    let pod_node_name: Option<String> = serde_json::from_slice::<Value>(&pod_entry.value)
-        .ok()
-        .and_then(|v| {
-            v.get("spec")
-                .and_then(|s| s.get("nodeName"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-        });
+    }
+    let pod_node_name = resolve_pod_node_name(store, ns, name);
 
     if !is_websocket_upgrade(&req) {
         return json_err_response(
@@ -995,7 +1017,6 @@ pub(crate) fn handle_pod_exec_or_attach(
     } else {
         resolve_container_exec_target(store, ns, name, container.as_deref())
     };
-
     let on_upgrade = hyper::upgrade::on(&mut req);
     let logs = Arc::clone(log_registry);
     let store_owned = Arc::clone(store);
@@ -2608,12 +2629,133 @@ mod exec_tests {
 
         let stamped = format_file_log_bytes(raw, Some(1), None, true);
         let first_tok = stamped.split_whitespace().next().unwrap();
-        assert!(has_rfc3339_prefix(first_tok), "expected RFC3339 prefix, got: {stamped}");
-        assert!(first_tok.ends_with('Z'), "expected UTC Z suffix, got: {first_tok}");
+        assert!(
+            has_rfc3339_prefix(first_tok),
+            "expected RFC3339 prefix, got: {stamped}"
+        );
+        assert!(
+            first_tok.ends_with('Z'),
+            "expected UTC Z suffix, got: {first_tok}"
+        );
         assert!(stamped.contains("line 2\n"));
 
         // Already-timestamped lines must not be double-prefixed
         let already = "2026-12-24T10:40:12.123456789Z hello world\n";
         assert_eq!(format_file_log_bytes(already, None, None, true), already);
+    }
+
+    #[test]
+    fn is_oci_container_local_detects_existing_vs_missing_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let cid = "tachyk-test-container-99";
+        let target = OciExecTarget {
+            binary: "/usr/bin/crun".to_string(),
+            container_id: cid.to_string(),
+            root: Some(dir.path().to_string_lossy().into_owned()),
+        };
+        let root = target.root.as_deref();
+        assert!(!is_oci_container_local(&target.container_id, root));
+        std::fs::create_dir_all(dir.path().join(cid)).unwrap();
+        std::fs::write(dir.path().join(cid).join("status"), b"{}").unwrap();
+        assert!(is_oci_container_local(&target.container_id, root));
+    }
+
+    #[tokio::test]
+    async fn remote_exec_relay_streams_stdout_stderr_and_v4_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap());
+        let target = OciExecTarget {
+            binary: "/usr/bin/crun".to_string(),
+            container_id: "tachyk-remote-2273-1".to_string(),
+            root: None,
+        };
+
+        // Simulated remote worker agent watching pod_exec_req/worker-2/
+        let agent_store = Arc::clone(&store);
+        let mut req_watch = agent_store.watch(b"pod_exec_req/worker-2/".to_vec());
+        let agent_task = tokio::spawn(async move {
+            loop {
+                let ev = req_watch.recv().await.unwrap();
+                if ev.kind == WatchEventKind::Put
+                    && let Some(val) = ev.value
+                    && let Ok(req) = serde_json::from_slice::<RemoteExecRequest>(&val)
+                {
+                    assert_eq!(req.container_id, "tachyk-remote-2273-1");
+                    assert!(!req.stdin);
+                    let out_prefix = format!("{POD_EXEC_OUT_PREFIX}{}/", req.req_id);
+                    for (idx, chunk) in [
+                        RemoteExecOutputChunk::Stdout {
+                            data_b64: base64::engine::general_purpose::STANDARD
+                                .encode(b"remote-ok\n"),
+                        },
+                        RemoteExecOutputChunk::Stderr {
+                            data_b64: base64::engine::general_purpose::STANDARD
+                                .encode(b"warn-line\n"),
+                        },
+                        RemoteExecOutputChunk::Exit { code: 0 },
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        agent_store
+                            .put(
+                                format!("{out_prefix}{idx:08}").into_bytes(),
+                                serde_json::to_vec(&chunk).unwrap(),
+                            )
+                            .unwrap();
+                    }
+                    break;
+                }
+            }
+        });
+
+        let (mut server_io, mut client_io) = tokio::io::duplex(16 * 1024);
+        let srv_store = Arc::clone(&store);
+        let srv_task = tokio::spawn(async move {
+            run_remote_exec_session(
+                &mut server_io,
+                &srv_store,
+                "worker-2",
+                &target,
+                vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "echo ok".to_string(),
+                ],
+                false,
+                true,
+                true,
+                true,
+            )
+            .await;
+        });
+
+        let mut got_stdout = Vec::new();
+        let mut got_stderr = Vec::new();
+        let mut got_status = String::new();
+        while let Ok(Some((op, payload))) = read_ws_frame(&mut client_io).await {
+            if op == WS_OP_CLOSE {
+                break;
+            }
+            if let Some((&ch, data)) = payload.split_first() {
+                match ch {
+                    CHANNEL_STDOUT => got_stdout.extend_from_slice(data),
+                    CHANNEL_STDERR => got_stderr.extend_from_slice(data),
+                    CHANNEL_ERROR => got_status = String::from_utf8_lossy(data).into_owned(),
+                    _ => {}
+                }
+            }
+        }
+
+        srv_task.await.unwrap();
+        agent_task.await.unwrap();
+        assert_eq!(got_stdout, b"remote-ok\n");
+        assert_eq!(got_stderr, b"warn-line\n");
+        let st: Value = serde_json::from_str(&got_status).unwrap();
+        assert_eq!(st["status"], "Success");
+        assert!(store.list_prefix(POD_EXEC_REQ_PREFIX.as_bytes()).is_empty());
+        assert!(store.list_prefix(POD_EXEC_OUT_PREFIX.as_bytes()).is_empty());
+        assert!(store.list_prefix(POD_EXEC_IN_PREFIX.as_bytes()).is_empty());
     }
 }
