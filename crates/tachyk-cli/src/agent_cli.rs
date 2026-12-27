@@ -84,6 +84,8 @@ pub async fn run_agent_command_with_ip(
         durable_status_updates: durable,
         overlay: overlay_settings(),
         enable_seccomp: false,
+        enable_landlock: false,
+        harden_workloads: false,
         cgroup_root: None,
     };
 
@@ -115,6 +117,7 @@ pub async fn run_agent_command(
     heartbeat_ms: u64,
     durable: bool,
     seccomp: bool,
+    landlock: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let endpoint = Endpoint::parse(&addr)?;
     let runtime_mode: RuntimeMode = runtime.parse()?;
@@ -131,6 +134,8 @@ pub async fn run_agent_command(
         durable_status_updates: durable,
         overlay: overlay_settings(),
         enable_seccomp: seccomp,
+        enable_landlock: landlock,
+        harden_workloads: landlock || seccomp,
         cgroup_root: None,
     };
 

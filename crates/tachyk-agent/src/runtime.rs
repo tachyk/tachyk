@@ -245,6 +245,15 @@ pub struct WorkloadIsolationOptions {
     /// When true, applies `SeccompProfile::for_workload()` via async-signal-safe `pre_exec`
     /// on direct process workloads (`RuntimeBackendKind::Sandbox`).
     pub enable_seccomp: bool,
+    /// When true, prepares a per-pod Linux Landlock LSM ruleset in the parent and enforces it
+    /// via async-signal-safe `pre_exec` on direct process workloads (`RuntimeBackendKind::Sandbox`).
+    pub enable_landlock: bool,
+    /// When true, marks spawned workloads non-dumpable (`PR_SET_DUMPABLE(0)`) to block
+    /// unprivileged `ptrace` and core dumps.
+    pub disable_dumpable: bool,
+    /// When true, drops dangerous Linux capabilities from the workload bounding set via
+    /// best-effort `PR_CAPBSET_DROP`.
+    pub drop_bounding_caps: bool,
     /// Optional cgroup v2 root directory (defaults to `/sys/fs/cgroup/tachyk` when `None`).
     pub cgroup_root: Option<PathBuf>,
 }
@@ -261,6 +270,7 @@ pub struct SpawnedPodProcess {
     pub overlay_merged: Option<PathBuf>,
     pub cgroup_dir: Option<PathBuf>,
     pub seccomp_enforced: bool,
+    pub landlock_enforced: bool,
 }
 
 pub(crate) fn sanitize_path_component(s: &str) -> String {
@@ -864,6 +874,38 @@ pub fn spawn_pod_process_in_workdir_with_isolation(
     }
 
     let mem_limit_mib = pod.mem_mib;
+    // Pre-build the per-pod Landlock LSM ruleset in the parent before fork() so pre_exec
+    // performs zero heap allocations (async-signal-safe). Only applied to direct process
+    // workloads (Sandbox); OCI runtimes and unshare need broader filesystem access pre-exec.
+    let prepared_landlock: Option<tachyk_api::PreparedLandlockRuleset> = if isolation.enable_landlock
+    {
+        let pod_tmp = workdir.join("tmp");
+        let _ = fs::create_dir_all(&pod_tmp);
+        cmd.env("TMPDIR", &pod_tmp);
+        let prepared = if matches!(backend, RuntimeBackendKind::Sandbox) {
+            let policy = tachyk_api::LandlockPolicy::for_workload(
+                workdir.to_path_buf(),
+                Some(volumes_dir.to_path_buf()),
+                Vec::new(),
+                Vec::new(),
+            );
+            tachyk_api::prepare_landlock_ruleset(&policy)
+        } else {
+            None
+        };
+        tachyk_api::record_landlock_workload_enforcement(prepared.is_some());
+        prepared
+    } else {
+        None
+    };
+    let landlock_enforced = prepared_landlock.is_some();
+    #[cfg(target_os = "linux")]
+    let landlock_ruleset_fd: Option<i32> = prepared_landlock.as_ref().map(|r| r.raw_fd());
+    #[cfg(target_os = "linux")]
+    let disable_dumpable = isolation.disable_dumpable;
+    #[cfg(target_os = "linux")]
+    let drop_bounding_caps = isolation.drop_bounding_caps;
+
     // Pre-compile Seccomp-BPF filter in the parent before fork() so pre_exec performs
     // zero heap allocations (async-signal-safe). Only applied to direct process workloads
     // (Sandbox); OCI runtimes and unshare require mount/unshare before exec'ing the container.
@@ -917,6 +959,21 @@ pub fn spawn_pod_process_in_workdir_with_isolation(
                 }
             }
 
+            #[cfg(target_os = "linux")]
+            if disable_dumpable || drop_bounding_caps {
+                tachyk_api::apply_workload_process_hardening_pre_exec(
+                    disable_dumpable,
+                    drop_bounding_caps,
+                );
+            }
+
+            #[cfg(target_os = "linux")]
+            if let Some(fd) = landlock_ruleset_fd
+                && let Err(errno) = tachyk_api::enforce_prepared_landlock_ruleset(fd)
+            {
+                return Err(io::Error::from_raw_os_error(errno));
+            }
+
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -932,6 +989,8 @@ pub fn spawn_pod_process_in_workdir_with_isolation(
     }
 
     let child = cmd.spawn()?;
+    // Close parent's copy of the Landlock ruleset fd now that fork()+exec() completed.
+    drop(prepared_landlock);
     let pid = child.id().unwrap_or(0);
     let pgid = i32::try_from(pid).unwrap_or(0);
 
@@ -977,6 +1036,7 @@ pub fn spawn_pod_process_in_workdir_with_isolation(
         overlay_merged,
         cgroup_dir,
         seccomp_enforced,
+        landlock_enforced,
     })
 }
 

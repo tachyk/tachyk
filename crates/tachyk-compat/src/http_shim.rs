@@ -1351,6 +1351,17 @@ impl ShimMetrics {
             out,
             "tachyk_volume_idmap_total{{result=\"chown\"}} {idmap_chown}"
         );
+        let (ll_ok, ll_fb) = tachyk_agent::metrics::landlock_workload_enforcement_totals();
+        out.push_str("# HELP tachyk_landlock_enforcements_total Cumulative per-workload Landlock LSM confinement operations by outcome.\n");
+        out.push_str("# TYPE tachyk_landlock_enforcements_total counter\n");
+        let _ = writeln!(
+            out,
+            "tachyk_landlock_enforcements_total{{result=\"enforced\"}} {ll_ok}"
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_landlock_enforcements_total{{result=\"fallback\"}} {ll_fb}"
+        );
         let (cg_ok, cg_fb) = tachyk_agent::cgroup::cgroup_enforcement_totals();
         out.push_str("# HELP tachyk_cgroup_enforcements_total Cumulative cgroup v2 resource limit enforcement operations by outcome.\n");
         out.push_str("# TYPE tachyk_cgroup_enforcements_total counter\n");
