@@ -664,8 +664,22 @@ impl WatchHub {
                     biased;
                     _ = &mut stop_rx => break,
                     res = watch.recv() => {
-                        let Ok(ev) = res else {
-                            continue;
+                        let ev = match res {
+                            Ok(ev) => ev,
+                            Err(tachyk_store::WatchError::Lagged(_)) => {
+                                live_objects.clear();
+                                for e in store.list_prefix(K8S_PREFIX.as_bytes()) {
+                                    let raw = trim_ascii_bytes(&e.value);
+                                    if is_json_object(raw) {
+                                        live_objects.insert(
+                                            String::from_utf8_lossy(&e.key).into_owned(),
+                                            Bytes::copy_from_slice(raw),
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                            Err(tachyk_store::WatchError::Closed) => break,
                         };
                         let key_str = String::from_utf8_lossy(&ev.key).into_owned();
                         match ev.kind {
@@ -821,6 +835,24 @@ fn build_added_frame(raw_obj: &[u8], rev: u64) -> Bytes {
     }
     let mut buf = Vec::with_capacity(raw_obj.len() + 30);
     buf.extend_from_slice(br#"{"type":"ADDED","object":"#);
+    buf.extend_from_slice(raw_obj);
+    buf.extend_from_slice(b"}\n");
+    Bytes::from(buf)
+}
+
+fn build_modified_frame(raw_obj: &[u8], rev: u64) -> Bytes {
+    if let Ok(mut obj) = serde_json::from_slice::<Value>(raw_obj) {
+        set_resource_version(&mut obj, rev);
+        let ev = json!({
+            "type": "MODIFIED",
+            "object": obj,
+        });
+        let mut buf = serde_json::to_vec(&ev).unwrap_or_default();
+        buf.push(b'\n');
+        return Bytes::from(buf);
+    }
+    let mut buf = Vec::with_capacity(raw_obj.len() + 33);
+    buf.extend_from_slice(br#"{"type":"MODIFIED","object":"#);
     buf.extend_from_slice(raw_obj);
     buf.extend_from_slice(b"}\n");
     Bytes::from(buf)
@@ -2997,8 +3029,7 @@ async fn dispatch_request(
                             keep_alive,
                         );
                     };
-                    let mut obj: Value =                        serde_json::from_slice(&existing.value).unwrap_or_else(|_| json!({}));                    let mut scale_obj = build_scale_object(&obj, route.plural);                    if patch_kind.is_apply() {                        let field_manager =
-                            query.get("fieldManager").map(String::as_str).unwrap_or("");
+                    let mut obj: Value =                        serde_json::from_slice(&existing.value).unwrap_or_else(|_| json!({}));                    let mut scale_obj = build_scale_object(&obj, route.plural);                    if patch_kind.is_apply() {                        let field_manager =                            query.get("fieldManager").map(String::as_str).unwrap_or("");
                         let force = query.get("force").is_some_and(|v| v == "true" || v == "1");
                         let ts = rfc3339_now();
                         if let Err(e) = apply_server_side(
@@ -5238,7 +5269,9 @@ fn start_watch_stream(
             requested_rv.unwrap_or(0)
         };
         let has_filters = !selector.is_empty() || !field_selector.is_empty();
+        let is_resumed_watch = !send_initial_events && requested_rv.unwrap_or(0) > 0;
         let mut matched_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
         let ov = override_api_version.as_deref();
 
         // 1. K8s 1.38 WatchListClient (sendInitialEvents=true), initial ADDED snapshot
@@ -5356,14 +5389,12 @@ fn start_watch_stream(
                         }
                     }
                 }
-                let mut seen_hist_keys: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
                 for ev in hist_events {
                     if ev.revision <= last_sent_rev {
                         continue;
                     }
                     if has_filters {
-                        if seen_hist_keys.insert(ev.key.clone())
+                        if seen_keys.insert(ev.key.clone())
                             && !matched_keys.contains(&ev.key)
                             && let Some(ref prev) = ev.prev_object
                             && let Ok(prev_obj) = serde_json::from_slice::<Value>(prev)
@@ -5446,10 +5477,18 @@ fn start_watch_stream(
                             continue;
                         }
                     }
-                    unpumped.push((
-                        entry.mod_revision,
-                        build_added_frame(raw, entry.mod_revision),
-                    ));
+                    let key_str = String::from_utf8_lossy(&entry.key).into_owned();
+                    let was_existing = entry.create_revision <= min_rev;
+                    if has_filters {
+                        seen_keys.insert(key_str.clone());
+                        matched_keys.insert(key_str);
+                    }
+                    let frame = if was_existing {
+                        build_modified_frame(raw, entry.mod_revision)
+                    } else {
+                        build_added_frame(raw, entry.mod_revision)
+                    };
+                    unpumped.push((entry.mod_revision, frame));
                 }
                 unpumped.sort_by_key(|(rev, _)| *rev);
                 for (rev, frame) in unpumped {
@@ -5500,6 +5539,18 @@ fn start_watch_stream(
                                 continue;
                             }
                             if has_filters {
+                                if is_resumed_watch
+                                    && seen_keys.insert(ev.key.clone())
+                                    && !matched_keys.contains(&ev.key)
+                                    && let Some(ref prev) = ev.prev_object
+                                    && let Ok(prev_obj) = serde_json::from_slice::<Value>(prev)
+                                    && (selector.is_empty()
+                                        || matches_label_selector(&prev_obj, &selector))
+                                    && (field_selector.is_empty()
+                                        || matches_field_selector(&prev_obj, &field_selector))
+                                {
+                                    matched_keys.insert(ev.key.clone());
+                                }
                                 let now_matches =
                                     watch_event_matches_filters(&ev, &selector, &field_selector);
                                 if ev.is_delete {
@@ -5997,8 +6048,7 @@ mod tests {
         let items = list_v["items"].as_array().unwrap();
         assert!(items.iter().any(|i| i["metadata"]["name"] == "ka-cm"));
         assert!(
-            items
-                .iter()
+            items                .iter()
                 .any(|i| i["metadata"]["name"] == "kube-root-ca.crt")
         );
 
@@ -8997,8 +9047,7 @@ mod tests {
         let unimm_cm = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"imm-cm"},"immutable":false,"data":{"k":"v1"}}"#;
         let (st, _) = http_req(
             addr,
-            "PUT",
-            "/api/v1/namespaces/default/configmaps/imm-cm",
+            "PUT",            "/api/v1/namespaces/default/configmaps/imm-cm",
             Some(unimm_cm),
         )
         .await;
@@ -10355,6 +10404,98 @@ Connection: close
                 acc.contains("\"type\":\"DELETED\"")
                     && acc.contains(&format!("\"apiVersion\":\"multi.example.com/{ver}\"")),
                 "expected DELETED event for {ver}, got: {acc}"
+            );
+        }
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn watch_resume_from_specific_rv_preserves_modified_before_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        for iter in 0..8 {
+            let cm_name = format!("e2e-watch-rv-{iter}");
+            let path_item = format!("/api/v1/namespaces/default/configmaps/{cm_name}");
+
+            let cm0 = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": cm_name,
+                    "labels": { "watch-this-configmap": "from-resource-version" }
+                },
+                "data": { "mutation": "0" }
+            });
+            let (st0, b0) = http_req(
+                addr,
+                "POST",
+                "/api/v1/namespaces/default/configmaps",
+                Some(&cm0.to_string()),
+            )
+            .await;
+            assert_eq!(st0, 201, "{b0}");
+
+            let mut cm1: Value = serde_json::from_str(&b0).unwrap();
+            cm1["data"]["mutation"] = json!("1");
+            let (st1, b1) = http_req(addr, "PUT", &path_item, Some(&cm1.to_string())).await;
+            assert_eq!(st1, 200, "{b1}");
+            let v1: Value = serde_json::from_str(&b1).unwrap();
+            let rv1 = v1["metadata"]["resourceVersion"].as_str().unwrap();
+
+            let mut cm2 = v1.clone();
+            cm2["data"]["mutation"] = json!("2");
+            let (st2, b2) = http_req(addr, "PUT", &path_item, Some(&cm2.to_string())).await;
+            assert_eq!(st2, 200, "{b2}");
+
+            let (std, bd) = http_req(addr, "DELETE", &path_item, None).await;
+            assert_eq!(std, 200, "{bd}");
+
+            // Immediately start watching from rv1 with labelSelector (no sleep, exercising both
+            // history replay and live pump delivery).
+            let mut w = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET /api/v1/namespaces/default/configmaps?watch=true&resourceVersion={rv1}&labelSelector=watch-this-configmap%3Dfrom-resource-version HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            );
+            w.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = [0u8; 4096];
+            let mut acc = String::new();
+            for _ in 0..12 {
+                let n = tokio::time::timeout(Duration::from_millis(500), w.read(&mut buf))
+                    .await
+                    .unwrap_or_else(|_| panic!("iter {iter}: watch timed out; got: {acc}"))
+                    .unwrap();
+                if n == 0 {
+                    break;
+                }
+                acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if acc.contains("\"type\":\"DELETED\"") {
+                    break;
+                }
+            }
+            assert!(
+                !acc.contains("\"type\":\"ADDED\""),
+                "iter {iter}: must not rewrite MODIFIED to ADDED: {acc}"
+            );
+            assert!(
+                acc.contains("\"type\":\"MODIFIED\"") && acc.contains("\"mutation\":\"2\""),
+                "iter {iter}: missing MODIFIED mutation=2: {acc}"
+            );
+            assert!(
+                acc.contains("\"type\":\"DELETED\""),
+                "iter {iter}: missing DELETED: {acc}"
             );
         }
 
