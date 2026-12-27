@@ -1,6 +1,6 @@
 use crate::admission::{
     ADMISSION_BETA_GROUP_VERSION, ADMISSION_GROUP_VERSION, AdmissionDecision, AdmissionOperation,
-    AdmissionRegistry, AdmissionRequest,
+    AdmissionRegistry, AdmissionRequest, WebhookClientConfig, call_conversion_webhook,
 };
 use crate::api_machinery::{
     accepts_only_table, accepts_table, build_aggregated_discovery_apis,
@@ -3591,10 +3591,11 @@ async fn dispatch_request(
             let entries = store.list_prefix(prefix.as_bytes());
             let rev = store.status().revision;
             let wants_table = accepts_table(accept_header.as_deref());
-            let crd_read_schema = state
-                .crds
-                .lookup_entry(&route.group, route.plural)
-                .and_then(|e| e.schema);
+            let crd_read_entry = state.crds.lookup_entry(&route.group, route.plural);
+            let crd_read_schema = crd_read_entry.as_ref().and_then(|e| e.schema.clone());
+            let crd_conv_wh = crd_read_entry
+                .as_ref()
+                .and_then(|e| e.conversion_webhook.clone());
 
             // Fast path: no pagination, no table rendering, no selectors, no CRD defaulting/conversion.
             if limit.is_none()
@@ -3604,6 +3605,7 @@ async fn dispatch_request(
                 && field_selector.is_empty()
                 && crd_read_schema.is_none()
                 && crd_version_override.is_none()
+                && crd_conv_wh.is_none()
             {
                 let approx_len = 128 + entries.iter().map(|e| e.value.len() + 1).sum::<usize>();
                 let mut buf = Vec::with_capacity(approx_len);
@@ -3629,26 +3631,55 @@ async fn dispatch_request(
                 return json_bytes_response(StatusCode::OK, Bytes::from(buf), version, keep_alive);
             }
 
-            let mut matched: Vec<Value> = Vec::with_capacity(entries.len());
+            let mut raw_objs: Vec<Value> = Vec::with_capacity(entries.len());
             for e in &entries {
                 let raw = trim_ascii_bytes(&e.value);
-                if let Ok(mut obj) = serde_json::from_slice::<Value>(raw)
+                if let Ok(obj) = serde_json::from_slice::<Value>(raw)
                     && obj.is_object()
                 {
-                    if let Some(av) = crd_version_override
-                        && let Some(m) = obj.as_object_mut()
-                    {
-                        m.insert("apiVersion".to_string(), Value::String(av.to_string()));
+                    raw_objs.push(obj);
+                }
+            }
+            if let Some(ref conv_wh) = crd_conv_wh {
+                let mut to_convert_idx = Vec::new();
+                let mut to_convert_objs = Vec::new();
+                for (idx, obj) in raw_objs.iter().enumerate() {
+                    let cur_av = obj.get("apiVersion").and_then(Value::as_str).unwrap_or("");
+                    if cur_av != route.group.as_str() {
+                        to_convert_idx.push(idx);
+                        to_convert_objs.push(obj.clone());
                     }
-                    if let Some(ref schema) = crd_read_schema {
-                        apply_schema_defaults(&mut obj, schema);
+                }
+                if !to_convert_objs.is_empty()
+                    && let Ok(converted) = call_conversion_webhook(
+                        conv_wh,
+                        &route.group,
+                        to_convert_objs,
+                        Some(store),
+                    )
+                    .await
+                {
+                    for (idx, conv_obj) in to_convert_idx.into_iter().zip(converted.into_iter()) {
+                        raw_objs[idx] = conv_obj;
                     }
-                    if (selector.is_empty() || matches_label_selector(&obj, selector))
-                        && (field_selector.is_empty()
-                            || matches_field_selector(&obj, field_selector))
-                    {
-                        matched.push(obj);
-                    }
+                }
+            }
+            let mut matched: Vec<Value> = Vec::with_capacity(raw_objs.len());
+            for mut obj in raw_objs {
+                if crd_conv_wh.is_none()
+                    && let Some(av) = crd_version_override
+                    && let Some(m) = obj.as_object_mut()
+                {
+                    m.insert("apiVersion".to_string(), Value::String(av.to_string()));
+                }
+                if let Some(ref schema) = crd_read_schema {
+                    apply_schema_defaults(&mut obj, schema);
+                }
+                if (selector.is_empty() || matches_label_selector(&obj, selector))
+                    && (field_selector.is_empty()
+                        || matches_field_selector(&obj, field_selector))
+                {
+                    matched.push(obj);
                 }
             }
 
@@ -3712,10 +3743,37 @@ async fn dispatch_request(
             match store.get(key.as_bytes()) {
                 Some(e) => {
                     let raw = trim_ascii_bytes(&e.value);
-                    let crd_read_schema = state
-                        .crds
-                        .lookup_entry(&route.group, route.plural)
-                        .and_then(|entry| entry.schema);
+                    let crd_read_entry = state.crds.lookup_entry(&route.group, route.plural);
+                    let crd_read_schema = crd_read_entry.as_ref().and_then(|entry| entry.schema.clone());
+                    let crd_conv_wh = crd_read_entry
+                        .as_ref()
+                        .and_then(|entry| entry.conversion_webhook.clone());
+                    if let Some(ref conv_wh) = crd_conv_wh
+                        && let Ok(mut obj) = serde_json::from_slice::<Value>(raw)
+                    {
+                        let cur_av = obj.get("apiVersion").and_then(Value::as_str).unwrap_or("");
+                        if cur_av != route.group.as_str()
+                            && let Ok(mut converted) = call_conversion_webhook(
+                                conv_wh,
+                                &route.group,
+                                vec![obj.clone()],
+                                Some(store),
+                            )
+                            .await
+                            && let Some(first) = converted.pop()
+                        {
+                            obj = first;
+                        }
+                        if let Some(ref schema) = crd_read_schema {
+                            apply_schema_defaults(&mut obj, schema);
+                        }
+                        if accepts_table(accept_header.as_deref()) {
+                            let table =
+                                build_table_response(&[obj], store.status().revision, None, None);
+                            return json_value_response(StatusCode::OK, &table, version, keep_alive);
+                        }
+                        return json_value_response(StatusCode::OK, &obj, version, keep_alive);
+                    }
                     if accepts_table(accept_header.as_deref()) {
                         let mut obj: Value =
                             serde_json::from_slice(raw).unwrap_or_else(|_| json!({}));
