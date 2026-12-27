@@ -730,18 +730,47 @@ fn bind_udp_socket(addr: SocketAddr, reuseport: bool) -> io::Result<(UdpSocket, 
     Ok((UdpSocket::from_std(std_sock)?, applied_reuseport))
 }
 
-/// Discovers the first non-loopback upstream nameserver from `/etc/resolv.conf`, if any.
-pub fn discover_upstream_dns() -> Option<SocketAddr> {
-    let raw = std::fs::read_to_string("/etc/resolv.conf").ok()?;
+fn parse_upstream_dns_from_resolv(raw: &str, allow_stub_loopback: bool) -> Option<SocketAddr> {
     for line in raw.lines() {
         if let Some(rest) = line.trim().strip_prefix("nameserver ") {
-            let ip_str = rest.split_whitespace().next()?;
-            if let Ok(ip) = ip_str.parse::<IpAddr>()
-                && !ip.is_loopback()
-            {
-                return Some(SocketAddr::new(ip, 53));
+            let Some(ip_str) = rest.split_whitespace().next() else {
+                continue;
+            };
+            if let Ok(ip) = ip_str.parse::<IpAddr>() {
+                if !ip.is_loopback() {
+                    return Some(SocketAddr::new(ip, 53));
+                }
+                if allow_stub_loopback
+                    && ip != IpAddr::V4(Ipv4Addr::LOCALHOST)
+                    && ip != IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                {
+                    return Some(SocketAddr::new(ip, 53));
+                }
             }
         }
+    }
+    None
+}
+
+/// Discovers the first usable upstream nameserver from host resolver files.
+/// Prefers non-loopback entries from `/etc/resolv.conf` and `/run/systemd/resolve/resolv.conf`,
+/// falling back to a systemd-resolved stub address (e.g. `127.0.0.53:53`) when only stub entries exist.
+pub fn discover_upstream_dns() -> Option<SocketAddr> {
+    let etc_raw = std::fs::read_to_string("/etc/resolv.conf").ok();
+    if let Some(ref raw) = etc_raw
+        && let Some(addr) = parse_upstream_dns_from_resolv(raw, false)
+    {
+        return Some(addr);
+    }
+    if let Ok(systemd_raw) = std::fs::read_to_string("/run/systemd/resolve/resolv.conf")
+        && let Some(addr) = parse_upstream_dns_from_resolv(&systemd_raw, false)
+    {
+        return Some(addr);
+    }
+    if let Some(ref raw) = etc_raw
+        && let Some(addr) = parse_upstream_dns_from_resolv(raw, true)
+    {
+        return Some(addr);
     }
     None
 }
@@ -1184,6 +1213,31 @@ mod tests {
         assert_eq!(rcode, RCODE_NOERROR);
         assert_eq!(ancount, 1);
         assert_eq!(extract_a_records(&out), vec![Ipv4Addr::new(10, 244, 0, 77)]);
+    }
+
+    #[test]
+    fn parse_upstream_dns_handles_systemd_resolved_stub_and_real_upstreams() {
+        let stub_only = "# systemd-resolved
+nameserver 127.0.0.53
+options edns0 trust-ad
+";
+        assert_eq!(parse_upstream_dns_from_resolv(stub_only, false), None);
+        assert_eq!(
+            parse_upstream_dns_from_resolv(stub_only, true),
+            Some("127.0.0.53:53".parse().unwrap())
+        );
+
+        let localhost_only = "nameserver 127.0.0.1
+";
+        assert_eq!(parse_upstream_dns_from_resolv(localhost_only, true), None);
+
+        let mixed = "nameserver 127.0.0.53
+nameserver 1.1.1.1
+";
+        assert_eq!(
+            parse_upstream_dns_from_resolv(mixed, false),
+            Some("1.1.1.1:53".parse().unwrap())
+        );
     }
 
     #[test]

@@ -508,6 +508,7 @@ pub(crate) fn check_resource_quota(
                         projected.req_mem = projected.req_mem.saturating_add(rm);
                         projected.lim_cpu = projected.lim_cpu.saturating_add(lc);
                         projected.lim_mem = projected.lim_mem.saturating_add(lm);
+                        accumulate_pod_extra_resources(incoming, &mut projected);
                     }
                 }
                 "services" => {
@@ -1362,5 +1363,87 @@ mod tests {
         .unwrap();
         assert_eq!(stored["status"]["used"]["pods"], "0");
         assert_eq!(stored["status"]["used"]["requests.cpu"], "0");
+    }
+
+    #[test]
+    fn resource_quota_enforces_extended_resources_and_ephemeral_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let quota = json!({
+            "apiVersion": "v1",
+            "kind": "ResourceQuota",
+            "metadata": { "name": "ext-quota", "namespace": "qns" },
+            "spec": {
+                "hard": {
+                    "pods": "4",
+                    "requests.cpu": "2",
+                    "requests.memory": "1Gi",
+                    "requests.ephemeral-storage": "50Gi",
+                    "requests.example.com/dongle": "3"
+                }
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/resourcequotas/qns/ext-quota".to_vec(),
+                serde_json::to_vec(&quota).unwrap(),
+            )
+            .unwrap();
+        let pod1 = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "p1", "namespace": "qns" },
+            "spec": {
+                "containers": [{
+                    "name": "c",
+                    "image": "busybox",
+                    "resources": {
+                        "requests": {
+                            "cpu": "500m",
+                            "memory": "100Mi",
+                            "ephemeral-storage": "20Gi",
+                            "example.com/dongle": "2"
+                        },
+                        "limits": {
+                            "example.com/dongle": "2"
+                        }
+                    }
+                }]
+            }
+        });
+        assert!(check_resource_quota(&store, "qns", "v1", "pods", &pod1).is_ok());
+        store
+            .put(
+                b"k8s/v1/pods/qns/p1".to_vec(),
+                serde_json::to_vec(&pod1).unwrap(),
+            )
+            .unwrap();
+        let pod2 = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "p2", "namespace": "qns" },
+            "spec": {
+                "containers": [{
+                    "name": "c",
+                    "image": "busybox",
+                    "resources": {
+                        "requests": {
+                            "cpu": "500m",
+                            "memory": "100Mi",
+                            "ephemeral-storage": "20Gi",
+                            "example.com/dongle": "2"
+                        },
+                        "limits": {
+                            "example.com/dongle": "2"
+                        }
+                    }
+                }]
+            }
+        });
+        let err = check_resource_quota(&store, "qns", "v1", "pods", &pod2).unwrap_err();
+        assert!(
+            err.contains("requests.example.com/dongle"),
+            "expected extended resource quota error"
+        );
     }
 }

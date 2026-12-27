@@ -29,7 +29,8 @@ use crate::lifecycle::{
     FOREGROUND_DELETION_FINALIZER, PropagationPolicy, add_finalizer, cascade_delete_dependents,
     extract_owner_uids, extract_uid, has_deletion_timestamp, has_finalizers,
     is_protected_namespace, orphan_dependents, purge_namespace_resources, set_deletion_timestamp,
-    set_namespace_phase, try_finalize_foreground_owners, try_finalize_terminating_namespace,
+    set_namespace_deletion_conditions, set_namespace_phase, try_finalize_foreground_owners,
+    try_finalize_terminating_namespace,
 };
 use crate::networking::{
     DEFAULT_SERVICE_CIDR, ServiceNetworkAllocator, bootstrap_net_registry,
@@ -3664,13 +3665,50 @@ async fn dispatch_request(
                         to_convert_objs.push(obj.clone());
                     }
                 }
-                if !to_convert_objs.is_empty()
-                    && let Ok(converted) =
-                        call_conversion_webhook(conv_wh, &route.group, to_convert_objs, Some(store))
-                            .await
-                {
-                    for (idx, conv_obj) in to_convert_idx.into_iter().zip(converted) {
-                        raw_objs[idx] = conv_obj;
+                if !to_convert_objs.is_empty() {
+                    match call_conversion_webhook(
+                        conv_wh,
+                        &route.group,
+                        to_convert_objs,
+                        Some(store),
+                    )
+                    .await
+                    {
+                        Ok(converted) if converted.len() == to_convert_idx.len() => {
+                            for (idx, conv_obj) in to_convert_idx.into_iter().zip(converted) {
+                                raw_objs[idx] = conv_obj;
+                            }
+                        }
+                        Ok(converted) => {
+                            let err = k8s_status_error(
+                                500,
+                                "InternalError",
+                                &format!(
+                                    "conversion webhook returned {} objects, expected {}",
+                                    converted.len(),
+                                    to_convert_idx.len()
+                                ),
+                            );
+                            return json_value_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                &err,
+                                version,
+                                keep_alive,
+                            );
+                        }
+                        Err(msg) => {
+                            let err = k8s_status_error(
+                                500,
+                                "InternalError",
+                                &format!("conversion webhook failed: {msg}"),
+                            );
+                            return json_value_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                &err,
+                                version,
+                                keep_alive,
+                            );
+                        }
                     }
                 }
             }
@@ -3763,17 +3801,45 @@ async fn dispatch_request(
                         && let Ok(mut obj) = serde_json::from_slice::<Value>(raw)
                     {
                         let cur_av = obj.get("apiVersion").and_then(Value::as_str).unwrap_or("");
-                        if cur_av != route.group.as_str()
-                            && let Ok(mut converted) = call_conversion_webhook(
+                        if cur_av != route.group.as_str() {
+                            match call_conversion_webhook(
                                 conv_wh,
                                 &route.group,
                                 vec![obj.clone()],
                                 Some(store),
                             )
                             .await
-                            && let Some(first) = converted.pop()
-                        {
-                            obj = first;
+                            {
+                                Ok(mut converted) if !converted.is_empty() => {
+                                    obj = converted.remove(0);
+                                }
+                                Ok(_) => {
+                                    let err = k8s_status_error(
+                                        500,
+                                        "InternalError",
+                                        "conversion webhook returned no objects",
+                                    );
+                                    return json_value_response(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        &err,
+                                        version,
+                                        keep_alive,
+                                    );
+                                }
+                                Err(msg) => {
+                                    let err = k8s_status_error(
+                                        500,
+                                        "InternalError",
+                                        &format!("conversion webhook failed: {msg}"),
+                                    );
+                                    return json_value_response(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        &err,
+                                        version,
+                                        keep_alive,
+                                    );
+                                }
+                            }
                         }
                         if let Some(ref schema) = crd_read_schema {
                             apply_schema_defaults(&mut obj, schema);
@@ -4009,6 +4075,7 @@ async fn dispatch_request(
                     Some(&body_bytes)
                 },
                 crd_schema_arg,
+                false,
             ) {
                 let err = k8s_status_error(400, "BadRequest", &msg);
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
@@ -4261,20 +4328,68 @@ async fn dispatch_request(
             if route.group == "v1" && route.plural == "services" {
                 state.net_allocator.allocate_for_service(&mut obj);
             }
-            if crd_version_override.is_some()
-                && let Some(m) = obj.as_object_mut()
-            {
-                m.insert(
-                    "apiVersion".to_string(),
-                    Value::String(storage_group.as_ref().to_string()),
-                );
-            }
-            let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-            if let Some(av) = crd_version_override
-                && let Some(m) = obj.as_object_mut()
-            {
-                m.insert("apiVersion".to_string(), Value::String(av.to_string()));
-            }
+            let encoded = if crd_version_override.is_some() {
+                let conv_wh = state
+                    .crds
+                    .lookup_entry(&route.group, route.plural)
+                    .and_then(|e| e.conversion_webhook);
+                if let Some(ref wh) = conv_wh {
+                    let cur_av = obj.get("apiVersion").and_then(Value::as_str).unwrap_or("");
+                    if cur_av != storage_group.as_ref() {
+                        match call_conversion_webhook(
+                            wh,
+                            storage_group.as_ref(),
+                            vec![obj.clone()],
+                            Some(store),
+                        )
+                        .await
+                        {
+                            Ok(mut converted) if !converted.is_empty() => {
+                                serde_json::to_vec(&converted.remove(0)).unwrap_or_default()
+                            }
+                            Ok(_) => {
+                                let err = k8s_status_error(
+                                    500,
+                                    "InternalError",
+                                    "conversion webhook returned no objects",
+                                );
+                                return json_value_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    &err,
+                                    version,
+                                    keep_alive,
+                                );
+                            }
+                            Err(msg) => {
+                                let err = k8s_status_error(
+                                    500,
+                                    "InternalError",
+                                    &format!("conversion webhook failed: {msg}"),
+                                );
+                                return json_value_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    &err,
+                                    version,
+                                    keep_alive,
+                                );
+                            }
+                        }
+                    } else {
+                        serde_json::to_vec(&obj).unwrap_or_default()
+                    }
+                } else {
+                    let mut storage_obj = obj.clone();
+                    if let Some(m) = storage_obj.as_object_mut() {
+                        m.insert(
+                            "apiVersion".to_string(),
+                            Value::String(storage_group.as_ref().to_string()),
+                        );
+                    }
+                    serde_json::to_vec(&storage_obj).unwrap_or_default()
+                }
+            } else {
+                serde_json::to_vec(&obj).unwrap_or_default()
+            };
             let is_crd = route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL;
             let mut post_rev = 0u64;
             if let Ok(rec) = store.put(key.clone().into_bytes(), encoded.clone()) {
@@ -4340,6 +4455,7 @@ async fn dispatch_request(
                     Some(&body_bytes)
                 },
                 crd_schema_arg,
+                false,
             ) {
                 let err = k8s_status_error(400, "BadRequest", &msg);
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
@@ -4456,6 +4572,43 @@ async fn dispatch_request(
             } else {
                 None
             };
+            if route.group == "v1"
+                && route.plural == "pods"
+                && let Some(ref existing_pod) = old_obj
+            {
+                let old_containers = existing_pod
+                    .get("spec")
+                    .and_then(|s| s.get("containers"))
+                    .and_then(Value::as_array);
+                let new_containers = obj
+                    .get("spec")
+                    .and_then(|s| s.get("containers"))
+                    .and_then(Value::as_array);
+                if let (Some(old_cs), Some(new_cs)) = (old_containers, new_containers) {
+                    for new_c in new_cs {
+                        let cname = new_c.get("name").and_then(Value::as_str).unwrap_or("");
+                        if let Some(old_c) = old_cs
+                            .iter()
+                            .find(|c| c.get("name").and_then(Value::as_str) == Some(cname))
+                            && old_c.get("resources") != new_c.get("resources")
+                        {
+                            let err = k8s_status_error(
+                                422,
+                                "Invalid",
+                                &format!(
+                                    "Pod \"{name}\" is invalid: spec: Forbidden: pod updates may not change container resources directly"
+                                ),
+                            );
+                            return json_value_response(
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                &err,
+                                version,
+                                keep_alive,
+                            );
+                        }
+                    }
+                }
+            }
             if route.group == "v1"
                 && let Err(msg) = validate_configmap_or_secret(route.plural, &obj, old_obj.as_ref())
             {
@@ -4579,20 +4732,68 @@ async fn dispatch_request(
             if should_bump_gen {
                 bump_generation(&mut obj);
             }
-            if crd_version_override.is_some()
-                && let Some(m) = obj.as_object_mut()
-            {
-                m.insert(
-                    "apiVersion".to_string(),
-                    Value::String(storage_group.as_ref().to_string()),
-                );
-            }
-            let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-            if let Some(av) = crd_version_override
-                && let Some(m) = obj.as_object_mut()
-            {
-                m.insert("apiVersion".to_string(), Value::String(av.to_string()));
-            }
+            let encoded = if crd_version_override.is_some() {
+                let conv_wh = state
+                    .crds
+                    .lookup_entry(&route.group, route.plural)
+                    .and_then(|e| e.conversion_webhook);
+                if let Some(ref wh) = conv_wh {
+                    let cur_av = obj.get("apiVersion").and_then(Value::as_str).unwrap_or("");
+                    if cur_av != storage_group.as_ref() {
+                        match call_conversion_webhook(
+                            wh,
+                            storage_group.as_ref(),
+                            vec![obj.clone()],
+                            Some(store),
+                        )
+                        .await
+                        {
+                            Ok(mut converted) if !converted.is_empty() => {
+                                serde_json::to_vec(&converted.remove(0)).unwrap_or_default()
+                            }
+                            Ok(_) => {
+                                let err = k8s_status_error(
+                                    500,
+                                    "InternalError",
+                                    "conversion webhook returned no objects",
+                                );
+                                return json_value_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    &err,
+                                    version,
+                                    keep_alive,
+                                );
+                            }
+                            Err(msg) => {
+                                let err = k8s_status_error(
+                                    500,
+                                    "InternalError",
+                                    &format!("conversion webhook failed: {msg}"),
+                                );
+                                return json_value_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    &err,
+                                    version,
+                                    keep_alive,
+                                );
+                            }
+                        }
+                    } else {
+                        serde_json::to_vec(&obj).unwrap_or_default()
+                    }
+                } else {
+                    let mut storage_obj = obj.clone();
+                    if let Some(m) = storage_obj.as_object_mut() {
+                        m.insert(
+                            "apiVersion".to_string(),
+                            Value::String(storage_group.as_ref().to_string()),
+                        );
+                    }
+                    serde_json::to_vec(&storage_obj).unwrap_or_default()
+                }
+            } else {
+                serde_json::to_vec(&obj).unwrap_or_default()
+            };
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
             }
@@ -4774,14 +4975,6 @@ async fn dispatch_request(
                     return json_value_response(code, &err, version, keep_alive);
                 }
             };
-            if lookup_builtin_resource(&route.group, route.plural).is_none()
-                && let Some(schema) = state
-                    .crds
-                    .lookup_entry(&route.group, route.plural)
-                    .and_then(|e| e.schema)
-            {
-                prune_unknown_fields(&mut obj, &schema);
-            }
             let crd_entry = state.crds.lookup_entry(&route.group, route.plural);
             let crd_schema_arg = crd_entry.as_ref().map(|e| e.schema.as_ref());
             if let Err(msg) = validate_strict_fields(
@@ -4797,6 +4990,7 @@ async fn dispatch_request(
                     Some(&body_bytes)
                 },
                 crd_schema_arg,
+                patch_kind.is_apply(),
             ) {
                 let err = k8s_status_error(400, "BadRequest", &msg);
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
@@ -4891,20 +5085,68 @@ async fn dispatch_request(
             if should_bump_gen {
                 bump_generation(&mut obj);
             }
-            if crd_version_override.is_some()
-                && let Some(m) = obj.as_object_mut()
-            {
-                m.insert(
-                    "apiVersion".to_string(),
-                    Value::String(storage_group.as_ref().to_string()),
-                );
-            }
-            let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-            if let Some(av) = crd_version_override
-                && let Some(m) = obj.as_object_mut()
-            {
-                m.insert("apiVersion".to_string(), Value::String(av.to_string()));
-            }
+            let encoded = if crd_version_override.is_some() {
+                let conv_wh = state
+                    .crds
+                    .lookup_entry(&route.group, route.plural)
+                    .and_then(|e| e.conversion_webhook);
+                if let Some(ref wh) = conv_wh {
+                    let cur_av = obj.get("apiVersion").and_then(Value::as_str).unwrap_or("");
+                    if cur_av != storage_group.as_ref() {
+                        match call_conversion_webhook(
+                            wh,
+                            storage_group.as_ref(),
+                            vec![obj.clone()],
+                            Some(store),
+                        )
+                        .await
+                        {
+                            Ok(mut converted) if !converted.is_empty() => {
+                                serde_json::to_vec(&converted.remove(0)).unwrap_or_default()
+                            }
+                            Ok(_) => {
+                                let err = k8s_status_error(
+                                    500,
+                                    "InternalError",
+                                    "conversion webhook returned no objects",
+                                );
+                                return json_value_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    &err,
+                                    version,
+                                    keep_alive,
+                                );
+                            }
+                            Err(msg) => {
+                                let err = k8s_status_error(
+                                    500,
+                                    "InternalError",
+                                    &format!("conversion webhook failed: {msg}"),
+                                );
+                                return json_value_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    &err,
+                                    version,
+                                    keep_alive,
+                                );
+                            }
+                        }
+                    } else {
+                        serde_json::to_vec(&obj).unwrap_or_default()
+                    }
+                } else {
+                    let mut storage_obj = obj.clone();
+                    if let Some(m) = storage_obj.as_object_mut() {
+                        m.insert(
+                            "apiVersion".to_string(),
+                            Value::String(storage_group.as_ref().to_string()),
+                        );
+                    }
+                    serde_json::to_vec(&storage_obj).unwrap_or_default()
+                }
+            } else {
+                serde_json::to_vec(&obj).unwrap_or_default()
+            };
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
             }
@@ -5003,6 +5245,7 @@ async fn dispatch_request(
                 let remaining =
                     purge_namespace_resources(store, &state.crds, &state.admission, name, &ts);
                 if has_finalizers(&obj) || remaining > 0 {
+                    set_namespace_deletion_conditions(&mut obj, &ts, remaining);
                     let encoded = serde_json::to_vec(&obj).unwrap_or_default();
                     if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                         set_resource_version(&mut obj, rec.revision);
@@ -5060,7 +5303,13 @@ async fn dispatch_request(
                 }
             }
             if let Some(ns_name) = ns {
-                try_finalize_terminating_namespace(store, ns_name);
+                try_finalize_terminating_namespace(
+                    store,
+                    &state.crds,
+                    &state.admission,
+                    ns_name,
+                    &rfc3339_now(),
+                );
             }
             try_finalize_foreground_owners(store, &state.crds, &state.admission, &owner_uids);
             let status = json!({
@@ -5211,7 +5460,13 @@ async fn dispatch_request(
                     }
                 }
                 if let Some(ns_name) = obj_ns {
-                    try_finalize_terminating_namespace(store, ns_name);
+                    try_finalize_terminating_namespace(
+                        store,
+                        &state.crds,
+                        &state.admission,
+                        ns_name,
+                        &rfc3339_now(),
+                    );
                 }
                 try_finalize_foreground_owners(store, &state.crds, &state.admission, &owner_uids);
                 deleted_items.push(obj);
@@ -5487,7 +5742,13 @@ fn finalize_object_deletion(
         cascade_delete_dependents(store, &state.crds, &state.admission, &uid, ts);
     }
     if let Some(ns_name) = ns {
-        try_finalize_terminating_namespace(store, ns_name);
+        try_finalize_terminating_namespace(
+            store,
+            &state.crds,
+            &state.admission,
+            ns_name,
+            &rfc3339_now(),
+        );
     }
     try_finalize_foreground_owners(store, &state.crds, &state.admission, &owner_uids);
     true
@@ -5792,58 +6053,12 @@ fn start_watch_stream(
                     }
                     last_sent_rev = ev.revision;
                 }
-                // Close any microsecond race between store.put() and WatchHub::spawn_pump.
-                let mut unpumped: Vec<(u64, Bytes)> = Vec::new();
-                for entry in state.store.list_prefix(prefix.as_bytes()) {
-                    if entry.mod_revision <= last_sent_rev {
-                        continue;
-                    }
-                    let raw = trim_ascii_bytes(&entry.value);
-                    if !is_json_object(raw) {
-                        continue;
-                    }
-                    if has_filters {
-                        let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
-                            continue;
-                        };
-                        if (!selector.is_empty() && !matches_label_selector(&obj, &selector))
-                            || (!field_selector.is_empty()
-                                && !matches_field_selector(&obj, &field_selector))
-                        {
-                            continue;
-                        }
-                    }
-                    let key_str = String::from_utf8_lossy(&entry.key).into_owned();
-                    let was_existing = entry.create_revision <= min_rev;
-                    if has_filters {
-                        seen_keys.insert(key_str.clone());
-                        matched_keys.insert(key_str);
-                    }
-                    let frame = if was_existing {
-                        build_modified_frame(raw, entry.mod_revision)
-                    } else {
-                        build_added_frame(raw, entry.mod_revision)
-                    };
-                    unpumped.push((entry.mod_revision, frame));
-                }
-                unpumped.sort_by_key(|(rev, _)| *rev);
-                for (rev, frame) in unpumped {
-                    if rev <= last_sent_rev {
-                        continue;
-                    }
-                    if tx.send(maybe_rewrite_watch_frame(frame, ov)).await.is_err() {
-                        return;
-                    }
-                    last_sent_rev = rev;
-                }
             }
-            if allow_bookmarks {
-                let bm_rev = state.store.current_revision().max(last_sent_rev);
-                let bm = build_bookmark_frame(&meta, bm_rev);
+            if allow_bookmarks && last_sent_rev > 0 {
+                let bm = build_bookmark_frame(&meta, last_sent_rev);
                 if tx.send(bm).await.is_err() {
                     return;
                 }
-                last_sent_rev = bm_rev;
             }
         }
 
@@ -5963,17 +6178,44 @@ fn start_watch_stream(
                                 last_sent_rev = ev.revision;
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            match state.watch_hub.events_after(&prefix, last_sent_rev) {
+                                Ok(missed) => {
+                                    for missed_ev in missed {
+                                        if missed_ev.revision <= last_sent_rev {
+                                            continue;
+                                        }
+                                        if tx
+                                            .send(maybe_rewrite_watch_frame(
+                                                Bytes::clone(&missed_ev.frame),
+                                                ov,
+                                            ))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        last_sent_rev = missed_ev.revision;
+                                    }
+                                }
+                                Err(oldest_rev) => {
+                                    let _ = tx
+                                        .send(build_expired_error_frame(last_sent_rev, oldest_rev))
+                                        .await;
+                                    break;
+                                }
+                            }
+                        }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
                 _ = ticker.tick(), if allow_bookmarks => {
-                    let rev = state.store.current_revision().max(last_sent_rev);
-                    let bm = build_bookmark_frame(&meta, rev);
-                    if tx.send(bm).await.is_err() {
-                        break;
+                    if last_sent_rev > 0 {
+                        let bm = build_bookmark_frame(&meta, last_sent_rev);
+                        if tx.send(bm).await.is_err() {
+                            break;
+                        }
                     }
-                    last_sent_rev = rev;
                 }
             }
         }

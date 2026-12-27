@@ -1,7 +1,7 @@
 use crate::admission::{ADMISSION_GROUP_VERSION, AdmissionRegistry};
 use crate::crd::{CRD_GROUP_VERSION, CRD_PLURAL, CrdRegistry};
 use crate::protobuf::decode_request_body;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use tachyk_store::Store;
 
@@ -248,11 +248,82 @@ fn is_workload_controller_key(key: &str) -> bool {
     ) || (parts[0] == "v1" && parts[1] == "replicationcontrollers")
 }
 
-/// Deletes all namespaced resources inside `ns_name`, respecting finalizers.
-/// Workload controllers are purged first so concurrent status projections cannot recreate pods,
-/// and all native bridged pod entries under `pods/{ns_name}/` and `pod_containers/{ns_name}/`
-/// are unconditionally removed so the node agent stops every container in the namespace.
-/// Returns the count of resources that remain in `ns_name` due to finalizers.
+/// Sets standard Kubernetes namespace-controller deletion conditions on a Terminating Namespace.
+pub(crate) fn set_namespace_deletion_conditions(ns_obj: &mut Value, ts: &str, remaining: usize) {
+    let Some(root) = ns_obj.as_object_mut() else {
+        return;
+    };
+    let status = root
+        .entry("status".to_string())
+        .or_insert_with(|| json!({}));
+    if let Some(st) = status.as_object_mut() {
+        st.insert(
+            "phase".to_string(),
+            Value::String("Terminating".to_string()),
+        );
+        let content_rem_status = if remaining > 0 { "True" } else { "False" };
+        let content_rem_reason = if remaining > 0 {
+            "SomeResourcesRemain"
+        } else {
+            "ContentRemoved"
+        };
+        let content_rem_msg = if remaining > 0 {
+            format!("Some resources are remaining: {remaining} object(s)")
+        } else {
+            "All content successfully removed".to_string()
+        };
+        st.insert(
+            "conditions".to_string(),
+            json!([
+                {
+                    "type": "NamespaceDeletionDiscoveryFailure",
+                    "status": "False",
+                    "lastTransitionTime": ts,
+                    "reason": "ResourcesDiscovered",
+                    "message": "All resources successfully discovered"
+                },
+                {
+                    "type": "NamespaceDeletionGroupVersionParsingFailure",
+                    "status": "False",
+                    "lastTransitionTime": ts,
+                    "reason": "ParsedGroupVersions",
+                    "message": "All legacy kube types successfully parsed"
+                },
+                {
+                    "type": "NamespaceDeletionContentFailure",
+                    "status": "False",
+                    "lastTransitionTime": ts,
+                    "reason": "ContentDeleted",
+                    "message": "All content successfully deleted, may be waiting on finalization"
+                },
+                {
+                    "type": "NamespaceContentRemaining",
+                    "status": content_rem_status,
+                    "lastTransitionTime": ts,
+                    "reason": content_rem_reason,
+                    "message": content_rem_msg
+                },
+                {
+                    "type": "NamespaceFinalizersRemaining",
+                    "status": content_rem_status,
+                    "lastTransitionTime": ts,
+                    "reason": if remaining > 0 { "SomeFinalizersRemain" } else { "ContentHasNoFinalizers" },
+                    "message": if remaining > 0 {
+                        "Some content in the namespace has finalizers remaining"
+                    } else {
+                        "All content-preserving finalizers finished"
+                    }
+                }
+            ]),
+        );
+    }
+}
+
+/// Deletes all namespaced resources inside `ns_name`, respecting KEP-5080 ordered namespace
+/// deletion (Pods are deleted before all other resources) and object finalizers.
+/// If any Pod remains held by a finalizer, non-Pod resources are left intact until all Pods
+/// in the namespace have been removed.
+/// Returns the count of resources that remain in `ns_name`.
 pub(crate) fn purge_namespace_resources(
     store: &Store,
     crds: &CrdRegistry,
@@ -261,6 +332,8 @@ pub(crate) fn purge_namespace_resources(
     ts: &str,
 ) -> usize {
     let entries = store.list_prefix(b"k8s/");
+    let pod_prefix = format!("k8s/v1/pods/{ns_name}/");
+    let mut pods = Vec::new();
     let mut controllers = Vec::new();
     let mut others = Vec::new();
 
@@ -277,13 +350,37 @@ pub(crate) fn purge_namespace_resources(
             continue;
         }
         let key_str = String::from_utf8_lossy(&entry.key).into_owned();
-        if is_workload_controller_key(&key_str) {
+        if key_str.starts_with(&pod_prefix) {
+            pods.push((entry.key, key_str, obj));
+        } else if is_workload_controller_key(&key_str) {
             controllers.push((entry.key, key_str, obj));
         } else {
             others.push((entry.key, key_str, obj));
         }
     }
 
+    // Phase 1 (KEP-5080): delete Pods first. If any Pod remains due to finalizers,
+    // defer deletion of all other resources (ConfigMaps, Secrets, etc.) until Pods are gone.
+    let mut remaining_pods = 0usize;
+    for (key, key_str, mut obj) in pods {
+        if has_finalizers(&obj) {
+            if !has_deletion_timestamp(&obj) {
+                set_deletion_timestamp(&mut obj, ts);
+                let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+                let _ = store.put(key, encoded);
+            }
+            remaining_pods += 1;
+        } else {
+            let _ = store.delete(&key);
+            cleanup_side_registries(store, &key_str, crds, admission);
+        }
+    }
+    if remaining_pods > 0 {
+        return remaining_pods + controllers.len() + others.len();
+    }
+
+    // Phase 2: all Pods are gone; purge workload controllers first so they cannot recreate Pods,
+    // then purge all remaining resources in the namespace.
     let mut remaining = 0usize;
     for (key, key_str, mut obj) in controllers.into_iter().chain(others) {
         if has_finalizers(&obj) {
@@ -331,21 +428,33 @@ fn count_namespace_resources(store: &Store, ns_name: &str) -> usize {
         .count()
 }
 
-/// If `ns_name` is in Terminating state with no finalizers and no remaining resources,
-/// finalizes and removes the Namespace object from the store.
-pub(crate) fn try_finalize_terminating_namespace(store: &Store, ns_name: &str) {
+/// If `ns_name` is in Terminating state, advances ordered namespace deletion and removes
+/// the Namespace object once no finalizers and no remaining resources exist.
+pub(crate) fn try_finalize_terminating_namespace(
+    store: &Store,
+    crds: &CrdRegistry,
+    admission: &AdmissionRegistry,
+    ns_name: &str,
+    ts: &str,
+) {
     let ns_key = format!("k8s/v1/namespaces/_cluster/{ns_name}");
     let Some(entry) = store.get(ns_key.as_bytes()) else {
         return;
     };
-    let Ok(ns_obj) = serde_json::from_slice::<Value>(&entry.value) else {
+    let Ok(mut ns_obj) = serde_json::from_slice::<Value>(&entry.value) else {
         return;
     };
-    if has_deletion_timestamp(&ns_obj)
-        && !has_finalizers(&ns_obj)
-        && count_namespace_resources(store, ns_name) == 0
+    if !has_deletion_timestamp(&ns_obj) {
+        return;
+    }
+    let remaining = purge_namespace_resources(store, crds, admission, ns_name, ts);
+    if !has_finalizers(&ns_obj) && remaining == 0 && count_namespace_resources(store, ns_name) == 0
     {
         let _ = store.delete(ns_key.as_bytes());
+    } else {
+        set_namespace_deletion_conditions(&mut ns_obj, ts, remaining);
+        let encoded = serde_json::to_vec(&ns_obj).unwrap_or_default();
+        let _ = store.put(ns_key.into_bytes(), encoded);
     }
 }
 
@@ -689,5 +798,84 @@ mod tests {
         // Other namespace untouched.
         assert!(store.get(b"k8s/v1/pods/other-ns/keep-pod").is_some());
         assert!(store.get(b"pods/other-ns/keep-pod").is_some());
+    }
+
+    #[test]
+    fn ordered_namespace_deletion_removes_pods_before_configmaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let crds = CrdRegistry::new();
+        let admission = AdmissionRegistry::new();
+        let ts = "2026-12-24T15:00:00Z";
+
+        let ns = json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": { "name": "ord-ns", "deletionTimestamp": ts },
+            "status": { "phase": "Terminating" }
+        });
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "p1",
+                "namespace": "ord-ns",
+                "finalizers": ["e2e.example.com/finalizer"]
+            }
+        });
+        let cm = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": { "name": "cm1", "namespace": "ord-ns" },
+            "data": { "k": "v" }
+        });
+        store
+            .put(
+                b"k8s/v1/namespaces/_cluster/ord-ns".to_vec(),
+                serde_json::to_vec(&ns).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/v1/pods/ord-ns/p1".to_vec(),
+                serde_json::to_vec(&pod).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/v1/configmaps/ord-ns/cm1".to_vec(),
+                serde_json::to_vec(&cm).unwrap(),
+            )
+            .unwrap();
+
+        try_finalize_terminating_namespace(&store, &crds, &admission, "ord-ns", ts);
+
+        // Pod must have deletionTimestamp; ConfigMap must still exist; Namespace must have condition.
+        let pod_after: Value =
+            serde_json::from_slice(&store.get(b"k8s/v1/pods/ord-ns/p1").unwrap().value).unwrap();
+        assert!(has_deletion_timestamp(&pod_after));
+        assert!(
+            store.get(b"k8s/v1/configmaps/ord-ns/cm1").is_some(),
+            "ConfigMap must wait for Pod deletion"
+        );
+        let ns_after: Value = serde_json::from_slice(
+            &store
+                .get(b"k8s/v1/namespaces/_cluster/ord-ns")
+                .unwrap()
+                .value,
+        )
+        .unwrap();
+        let conds = ns_after["status"]["conditions"].as_array().unwrap();
+        assert!(
+            conds
+                .iter()
+                .any(|c| c["type"] == "NamespaceDeletionContentFailure")
+        );
+
+        // Remove Pod (simulating finalizer removal) -> ConfigMap and Namespace are now purged.
+        store.delete(b"k8s/v1/pods/ord-ns/p1").unwrap();
+        try_finalize_terminating_namespace(&store, &crds, &admission, "ord-ns", ts);
+        assert!(store.get(b"k8s/v1/configmaps/ord-ns/cm1").is_none());
+        assert!(store.get(b"k8s/v1/namespaces/_cluster/ord-ns").is_none());
     }
 }
