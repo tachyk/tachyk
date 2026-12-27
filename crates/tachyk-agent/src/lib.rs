@@ -2,6 +2,7 @@ pub mod csi;
 pub mod env;
 pub mod metrics;
 pub mod oci_image;
+pub mod overlay_sync;
 pub mod probes;
 pub mod runtime;
 pub mod streams;
@@ -75,6 +76,8 @@ pub struct AgentConfig {
     pub heartbeat_interval: Duration,
     pub grace_period: Duration,
     pub durable_status_updates: bool,
+    /// Multi-node overlay settings (disabled by default).
+    pub overlay: overlay_sync::OverlaySettings,
 }
 
 impl Default for AgentConfig {
@@ -90,6 +93,7 @@ impl Default for AgentConfig {
             heartbeat_interval: Duration::from_secs(5),
             grace_period: Duration::from_secs(2),
             durable_status_updates: false,
+            overlay: overlay_sync::OverlaySettings::default(),
         }
     }
 }
@@ -171,6 +175,8 @@ pub struct NodeAgent {
     status_client: Mutex<Option<Client>>,
     readiness: Arc<PodReadinessRegistry>,
     logs: Arc<PodLogRegistry>,
+    overlay_mode: overlay_sync::OverlayMode,
+    pod_ipam: Arc<overlay_sync::NodePodIpam>,
 }
 
 impl NodeAgent {
@@ -183,6 +189,7 @@ impl NodeAgent {
             cpu_millis: cfg.cpu_millis.unwrap_or(detected.cpu_millis),
             mem_mib: cfg.mem_mib.unwrap_or(detected.mem_mib),
         };
+        let overlay_mode = cfg.overlay.mode;
         Ok(Arc::new(Self {
             cfg,
             caps,
@@ -192,6 +199,8 @@ impl NodeAgent {
             status_client: Mutex::new(None),
             readiness: PodReadinessRegistry::new(),
             logs: PodLogRegistry::new(),
+            overlay_mode,
+            pod_ipam: Arc::new(overlay_sync::NodePodIpam::new()),
         }))
     }
 
@@ -209,6 +218,22 @@ impl NodeAgent {
 
     pub fn node_name(&self) -> &str {
         &self.cfg.node_name
+    }
+
+    /// Pod IPAM bound to this node's assigned \`spec.podCIDR\` (local default until known).
+    pub fn pod_ipam(&self) -> Arc<overlay_sync::NodePodIpam> {
+        Arc::clone(&self.pod_ipam)
+    }
+
+    /// Starts overlay peer synchronization when overlay networking is enabled.
+    /// Returns \`Ok(None)\` and spawns nothing when the overlay mode is \`none\`.
+    pub fn start_overlay(&self) -> Result<Option<overlay_sync::OverlayHandle>, String> {
+        overlay_sync::start_overlay(
+            self.cfg.endpoint.clone(),
+            self.cfg.node_name.clone(),
+            self.cfg.overlay.clone(),
+            Arc::clone(&self.pod_ipam),
+        )
     }
 
     pub fn readiness_registry(&self) -> Arc<PodReadinessRegistry> {
@@ -500,7 +525,7 @@ impl NodeAgent {
         }
     }
 
-    async fn ensure_pod_running(self: &Arc<Self>, key: String, pod: Pod) {
+    async fn ensure_pod_running(self: &Arc<Self>, key: String, mut pod: Pod) {
         let mut guard = self.running.lock().await;
         if let Some(existing) = guard.get(&key) {
             if !existing.handle.is_finished() {
@@ -516,6 +541,15 @@ impl NodeAgent {
                 return;
             }
             guard.remove(&key);
+        }
+
+        // With overlay networking enabled, give pods without an IP an address from
+        // this node's pod CIDR. Disabled overlay leaves pod handling unchanged.
+        if self.overlay_mode.is_enabled() && pod.pod_ip.is_none() {
+            match self.pod_ipam.allocator().allocate(&key) {
+                Ok(ip) => pod.pod_ip = Some(ip.to_string()),
+                Err(err) => eprintln!("tachyk-agent [WARN] pod={key} stage=ipam error={err}"),
+            }
         }
 
         let (cancel_tx, cancel_rx) = watch::channel(false);

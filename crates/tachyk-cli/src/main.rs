@@ -243,6 +243,18 @@ enum Commands {
         /// Persist pod status transitions durably (fdatasync) on the server.
         #[arg(long)]
         durable: bool,
+        /// Pod network overlay: none | vxlan | wireguard (default none: single-node, no overlay overhead).
+        #[arg(long, env = "TACHYK_OVERLAY_MODE")]
+        overlay_mode: Option<String>,
+        /// Underlay parent interface for the VXLAN overlay.
+        #[arg(long, env = "TACHYK_OVERLAY_INTERFACE")]
+        overlay_interface: Option<String>,
+        /// Overlay UDP port (VXLAN: 4789 or 8472; WireGuard listen port, default 51820).
+        #[arg(long, env = "TACHYK_OVERLAY_PORT")]
+        overlay_port: Option<u16>,
+        /// File holding the local WireGuard private key (required for --overlay-mode wireguard).
+        #[arg(long, env = "TACHYK_OVERLAY_WG_KEY_FILE")]
+        overlay_wg_key_file: Option<PathBuf>,
     },
     /// Benchmark end-to-end Pod cold-start (Put -> Scheduled -> Agent Spawn -> Running -> Succeeded).
     BenchAgent {
@@ -321,6 +333,18 @@ enum Commands {
         /// Worker pod working directory.
         #[arg(long)]
         work_dir: Option<PathBuf>,
+        /// Pod network overlay: none | vxlan | wireguard (default none: single-node, no overlay overhead).
+        #[arg(long, env = "TACHYK_OVERLAY_MODE")]
+        overlay_mode: Option<String>,
+        /// Underlay parent interface for the VXLAN overlay.
+        #[arg(long, env = "TACHYK_OVERLAY_INTERFACE")]
+        overlay_interface: Option<String>,
+        /// Overlay UDP port (VXLAN: 4789 or 8472; WireGuard listen port, default 51820).
+        #[arg(long, env = "TACHYK_OVERLAY_PORT")]
+        overlay_port: Option<u16>,
+        /// File holding the local WireGuard private key (required for --overlay-mode wireguard).
+        #[arg(long, env = "TACHYK_OVERLAY_WG_KEY_FILE")]
+        overlay_wg_key_file: Option<PathBuf>,
         /// Existing Raft cluster peer address (host:port) to send the join RPC to.
         #[arg(long)]
         peer: Option<std::net::SocketAddr>,
@@ -405,6 +429,31 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// Merges overlay CLI flags with environment defaults.
+fn overlay_settings_from_cli(
+    mode: Option<String>,
+    interface: Option<String>,
+    port: Option<u16>,
+    wg_key_file: Option<PathBuf>,
+    node_ip: Option<&str>,
+) -> Result<tachyk_agent::overlay_sync::OverlaySettings, String> {
+    let mut settings = tachyk_agent::overlay_sync::OverlaySettings::from_env()?;
+    if let Some(m) = mode {
+        settings.mode = m.parse()?;
+    }
+    if interface.is_some() {
+        settings.interface = interface;
+    }
+    if port.is_some() {
+        settings.port = port;
+    }
+    if wg_key_file.is_some() {
+        settings.wg_private_key_file = wg_key_file;
+    }
+    settings.node_ip = node_ip.and_then(|ip| ip.trim().parse().ok());
+    Ok(settings)
 }
 
 fn main() {
@@ -762,7 +811,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             work_dir,
             heartbeat_ms,
             durable,
+            overlay_mode,
+            overlay_interface,
+            overlay_port,
+            overlay_wg_key_file,
         } => {
+            agent_cli::set_overlay_cli(overlay_settings_from_cli(
+                overlay_mode,
+                overlay_interface,
+                overlay_port,
+                overlay_wg_key_file,
+                None,
+            )?);
             let addr = cli
                 .addr
                 .ok_or("--addr <uds|tcp> is required for tachyk agent")?;
@@ -833,10 +893,21 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             node_ip,
             runtime,
             work_dir,
+            overlay_mode,
+            overlay_interface,
+            overlay_port,
+            overlay_wg_key_file,
             peer,
             node_id,
             raft_addr,
         } => {
+            agent_cli::set_overlay_cli(overlay_settings_from_cli(
+                overlay_mode,
+                overlay_interface,
+                overlay_port,
+                overlay_wg_key_file,
+                node_ip.as_deref(),
+            )?);
             if let Some(target_url) = url {
                 let clean_addr = target_url
                     .trim()
