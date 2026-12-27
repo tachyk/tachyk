@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tachyk_wal::format::{SnapshotEntry, WalOp};
 use tachyk_wal::{DurabilityToken, RecoveryStats, SnapshotStats, Wal, WalError, WalRuntimeInfo};
 pub use tachyk_wal::{
-    KmsError, KmsProvider, LocalKekProvider, WalConfig, WrappedDek, ZeroizingKey,
+    KmsError, KmsProvider, LocalKekProvider, VaultTransitConfig, VaultTransitKms, WalConfig,
+    WrappedDek, ZeroizingKey, kms_from_env, kms_from_lookup,
 };
 use thiserror::Error;
 use tokio::sync::broadcast;

@@ -497,9 +497,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             tachyk_compat::node_cidr::configure_node_cidrs(node_cidr_cfg);
             let caps = tachyk_api::probe_and_apply_process_tuning(mlock);
             let endpoint = Endpoint::parse(&listen)?;
+            let kms = tachyk_wal::kms_from_env()?;
             let wal_cfg = tachyk_wal::WalConfig {
                 pin_writer_core: pin_cores,
                 enable_io_uring: !disable_io_uring,
+                kms,
                 ..tachyk_wal::WalConfig::default()
             };
             let cfg = StoreConfig {
