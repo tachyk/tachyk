@@ -4009,6 +4009,7 @@ async fn dispatch_request(
                     Some(&body_bytes)
                 },
                 crd_schema_arg,
+                false,
             ) {
                 let err = k8s_status_error(400, "BadRequest", &msg);
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
@@ -4340,6 +4341,7 @@ async fn dispatch_request(
                     Some(&body_bytes)
                 },
                 crd_schema_arg,
+                false,
             ) {
                 let err = k8s_status_error(400, "BadRequest", &msg);
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
@@ -4774,14 +4776,6 @@ async fn dispatch_request(
                     return json_value_response(code, &err, version, keep_alive);
                 }
             };
-            if lookup_builtin_resource(&route.group, route.plural).is_none()
-                && let Some(schema) = state
-                    .crds
-                    .lookup_entry(&route.group, route.plural)
-                    .and_then(|e| e.schema)
-            {
-                prune_unknown_fields(&mut obj, &schema);
-            }
             let crd_entry = state.crds.lookup_entry(&route.group, route.plural);
             let crd_schema_arg = crd_entry.as_ref().map(|e| e.schema.as_ref());
             if let Err(msg) = validate_strict_fields(
@@ -4797,6 +4791,7 @@ async fn dispatch_request(
                     Some(&body_bytes)
                 },
                 crd_schema_arg,
+                patch_kind.is_apply(),
             ) {
                 let err = k8s_status_error(400, "BadRequest", &msg);
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
