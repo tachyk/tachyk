@@ -607,6 +607,65 @@ struct BroadcastWatchEvent {
     prev_object: Option<Bytes>,
 }
 
+/// Fast-path byte-level update of `metadata.resourceVersion` in compact JSON objects,
+/// avoiding full `serde_json::Value` parse + re-serialize on every watch Put event.
+/// Returns `None` when the field is absent or non-standard, falling back to DOM parsing.
+fn sync_metadata_resource_version_fast(raw: &[u8], rev: u64) -> Option<std::borrow::Cow<'_, [u8]>> {
+    const META_NEEDLE: &[u8] = br#""metadata":{"#;
+    const RV_NEEDLE: &[u8] = br#""resourceVersion":""#;
+
+    let meta_pos = raw
+        .windows(META_NEEDLE.len())
+        .position(|w| w == META_NEEDLE)?;
+    let mut i = meta_pos + META_NEEDLE.len();
+    let mut depth: usize = 1;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < raw.len() && depth > 0 {
+        let b = raw[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if depth == 1 && raw[i..].starts_with(RV_NEEDLE) {
+            let val_start = i + RV_NEEDLE.len();
+            let mut val_end = val_start;
+            while val_end < raw.len() && raw[val_end].is_ascii_digit() {
+                val_end += 1;
+            }
+            if val_end > val_start && val_end < raw.len() && raw[val_end] == b'"' {
+                let rev_str = rev.to_string();
+                let rev_bytes = rev_str.as_bytes();
+                if &raw[val_start..val_end] == rev_bytes {
+                    return Some(std::borrow::Cow::Borrowed(raw));
+                }
+                let mut out = Vec::with_capacity(raw.len() + rev_bytes.len());
+                out.extend_from_slice(&raw[..val_start]);
+                out.extend_from_slice(rev_bytes);
+                out.extend_from_slice(&raw[val_end..]);
+                return Some(std::borrow::Cow::Owned(out));
+            }
+            return None;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 struct WatchHub {
     tx: broadcast::Sender<Arc<BroadcastWatchEvent>>,
     history: RwLock<VecDeque<Arc<BroadcastWatchEvent>>>,
@@ -726,7 +785,12 @@ impl WatchHub {
                                 }
                                 // Keep emitted metadata.resourceVersion strictly aligned with ev.revision.
                                 let synced_bytes: std::borrow::Cow<'_, [u8]> =
-                                    if let Ok(mut parsed) = serde_json::from_slice::<Value>(trimmed)
+                                    if let Some(fast) =
+                                        sync_metadata_resource_version_fast(trimmed, ev.revision)
+                                    {
+                                        fast
+                                    } else if let Ok(mut parsed) =
+                                        serde_json::from_slice::<Value>(trimmed)
                                         && parsed
                                             .get("metadata")
                                             .and_then(|m| m.get("resourceVersion"))
@@ -1358,7 +1422,14 @@ where
                     let explicit_acc = explicit_tls_acceptor.clone();
                     let auto_acc = auto_tls_acceptor.clone();
                     tokio::spawn(async move {
-                        let builder = AutoConnBuilder::new(TokioExecutor::new());
+                        let mut builder = AutoConnBuilder::new(TokioExecutor::new());
+                        builder
+                            .http2()
+                            .adaptive_window(true)
+                            .initial_stream_window_size(1024 * 1024)
+                            .initial_connection_window_size(4 * 1024 * 1024)
+                            .max_concurrent_streams(1024)
+                            .max_frame_size(64 * 1024);
                         if let Some(acc) = explicit_acc {
                             if let Ok(tls_stream) = acc.accept(stream).await {
                                 let peer_subject: Option<Arc<str>> = tls_stream
@@ -5067,14 +5138,14 @@ async fn dispatch_request(
             let key = storage_key(&storage_group, route.plural, ns, name);
             let existing = store.get(key.as_bytes());
             let mut created = false;
-            let old_obj = existing
-                .as_ref()
-                .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok());
-            let mut obj: Value = match existing {
-                Some(entry) => serde_json::from_slice(&entry.value).unwrap_or(json!({})),
+            let (old_obj, mut obj): (Option<Value>, Value) = match existing {
+                Some(entry) => match serde_json::from_slice::<Value>(&entry.value) {
+                    Ok(parsed) => (Some(parsed.clone()), parsed),
+                    Err(_) => (None, json!({})),
+                },
                 None if patch_kind.is_apply() => {
                     created = true;
-                    json!({})
+                    (None, json!({}))
                 }
                 None => {
                     let err = k8s_status_error(
