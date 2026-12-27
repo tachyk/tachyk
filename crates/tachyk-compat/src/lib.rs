@@ -9,6 +9,7 @@ pub mod http_shim;
 mod lifecycle;
 pub mod metrics_api;
 mod networking;
+pub mod node_cidr;
 mod openapi;
 mod patch;
 mod pod_bridge;
