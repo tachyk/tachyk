@@ -291,6 +291,7 @@ cargo xtask docs-check  # documentation drift gate
 - [Raft High Availability](docs/raft-ha.md)
 - [Scheduler](docs/scheduler.md)
 - [Networking](docs/networking.md)
+- [Gateway API L7 Ingress and ACME TLS](docs/gateway-api-acme.md) (built-in HTTP/1.1, HTTP/2, TLS SNI, WebSocket reverse proxy and automatic RFC 8555 ACME / Let's Encrypt TLS)
 - [Node Agent and Runtime](docs/node-agent.md)
 - [Autoscaling (Pod HPA and Cluster Node Autoscaler)](docs/autoscaling.md)
 - [Security and Kubernetes Compatibility](docs/security-and-compat.md)
