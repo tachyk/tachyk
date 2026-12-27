@@ -5810,6 +5810,92 @@ fn decode_job_condition(buf: &[u8]) -> Result<Value, String> {
     Ok(Value::Object(m))
 }
 
+fn decode_pod_failure_policy(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut rules = Vec::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                let mut rr = PbReader::new(r.read_bytes()?);
+                let mut rule = Map::new();
+                let mut on_pod_conditions = Vec::new();
+                while !rr.is_eof() {
+                    let (rf, rwt) = rr.read_tag()?;
+                    match (rf, rwt) {
+                        (1, 2) => insert_non_empty(&mut rule, "action", rr.read_string()?),
+                        (2, 2) => {
+                            let mut er = PbReader::new(rr.read_bytes()?);
+                            let mut oec = Map::new();
+                            let mut values = Vec::new();
+                            while !er.is_eof() {
+                                let (ef, ewt) = er.read_tag()?;
+                                match (ef, ewt) {
+                                    (1, 2) => insert_non_empty(
+                                        &mut oec,
+                                        "containerName",
+                                        er.read_string()?,
+                                    ),
+                                    (2, 2) => {
+                                        insert_non_empty(&mut oec, "operator", er.read_string()?)
+                                    }
+                                    (3, 0) => values.push(json!(er.read_varint()? as i32)),
+                                    (3, 2) => {
+                                        let mut pr = PbReader::new(er.read_bytes()?);
+                                        while !pr.is_eof() {
+                                            values.push(json!(pr.read_varint()? as i32));
+                                        }
+                                    }
+                                    _ => er.skip_field(ewt)?,
+                                }
+                            }
+                            if !values.is_empty() {
+                                oec.insert("values".to_string(), Value::Array(values));
+                            }
+                            if !oec.is_empty() {
+                                rule.insert("onExitCodes".to_string(), Value::Object(oec));
+                            }
+                        }
+                        (3, 2) => {
+                            let mut cr = PbReader::new(rr.read_bytes()?);
+                            let mut pat = Map::new();
+                            while !cr.is_eof() {
+                                let (cf, cwt) = cr.read_tag()?;
+                                match (cf, cwt) {
+                                    (1, 2) => insert_non_empty(&mut pat, "type", cr.read_string()?),
+                                    (2, 2) => {
+                                        insert_non_empty(&mut pat, "status", cr.read_string()?)
+                                    }
+                                    _ => cr.skip_field(cwt)?,
+                                }
+                            }
+                            if !pat.is_empty() {
+                                on_pod_conditions.push(Value::Object(pat));
+                            }
+                        }
+                        _ => rr.skip_field(rwt)?,
+                    }
+                }
+                if !on_pod_conditions.is_empty() {
+                    rule.insert(
+                        "onPodConditions".to_string(),
+                        Value::Array(on_pod_conditions),
+                    );
+                }
+                if !rule.is_empty() {
+                    rules.push(Value::Object(rule));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    let mut out = Map::new();
+    if !rules.is_empty() {
+        out.insert("rules".to_string(), Value::Array(rules));
+    }
+    Ok(Value::Object(out))
+}
+
 fn decode_job(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
     let mut r = PbReader::new(raw);
     while !r.is_eof() {
@@ -5869,6 +5955,12 @@ fn decode_job(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
                         (9, 2) => insert_non_empty(&mut spec, "completionMode", sr.read_string()?),
                         (10, 0) => {
                             spec.insert("suspend".to_string(), Value::Bool(sr.read_varint()? != 0));
+                        }
+                        (11, 2) => {
+                            let pfp = decode_pod_failure_policy(sr.read_bytes()?)?;
+                            if pfp.as_object().is_some_and(|o| !o.is_empty()) {
+                                spec.insert("podFailurePolicy".to_string(), pfp);
+                            }
                         }
                         (12, 0) => {
                             spec.insert(

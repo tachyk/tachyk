@@ -1624,7 +1624,7 @@ fn apply_proportional_scaling(
                 .and_then(Value::as_i64)
                 .unwrap_or(0)
                 .max(0);
-            let share = ((delta as f64) * (cur as f64) / (cur_total as f64)).trunc() as i64;
+            let share = ((delta as f64) * (cur as f64) / (cur_total as f64)).round() as i64;
             (i, cur, share)
         })
         .collect();
@@ -1904,18 +1904,45 @@ fn reconcile_statefulset(
 
         let pod_name = format!("{name}-{ord}");
         let pod_key = store_key("v1", "pods", Some(ns), &pod_name);
-        if get_json(store, &pod_key).is_none() {
+        let mut existing_pod = get_json(store, &pod_key);
+        if let Some(ref ep) = existing_pod
+            && pod_is_terminated(ep)
+        {
+            let _ = store.delete(pod_key.as_bytes());
+            crate::pod_bridge::delete_bridged_native_pod(store, ns, &pod_name);
+            on_pod_deleted(store, registry, ns, &pod_name, ts);
+            existing_pod = None;
+        }
+        if existing_pod.is_none() {
+            let (create_rev, create_template) = if update_strategy_type == "RollingUpdate"
+                && ord < partition
+                && let Some(ref cur_rev_name) = prev_current_rev
+                && cur_rev_name != &rev_name
+                && let Some(cur_tpl) = get_json(
+                    store,
+                    &store_key("apps/v1", "controllerrevisions", Some(ns), cur_rev_name),
+                )
+                .and_then(|cr| {
+                    cr.get("data")
+                        .and_then(|d| d.get("spec"))
+                        .and_then(|s| s.get("template"))
+                        .cloned()
+                }) {
+                (cur_rev_name.clone(), cur_tpl)
+            } else {
+                (rev_name.clone(), template.clone())
+            };
             let mut extra_labels = BTreeMap::new();
             extra_labels.insert(
                 "statefulset.kubernetes.io/pod-name".to_string(),
                 pod_name.clone(),
             );
-            extra_labels.insert("controller-revision-hash".to_string(), rev_name.clone());
+            extra_labels.insert("controller-revision-hash".to_string(), create_rev);
             let mut pod = build_pod_from_template(
                 store,
                 ns,
                 &pod_name,
-                &template,
+                &create_template,
                 &extra_labels,
                 owner_ref.clone(),
                 None,
@@ -1925,6 +1952,14 @@ fn reconcile_statefulset(
             );
             put_json(store, &pod_key, &mut pod);
             on_pod_changed(store, registry, ns, &pod, ts);
+            if pod_management_policy != "Parallel" && !pod_is_ready(&pod) {
+                break;
+            }
+        } else if let Some(ref ep) = existing_pod
+            && pod_management_policy != "Parallel"
+            && !pod_is_ready(ep)
+        {
+            break;
         }
     }
 
@@ -2048,20 +2083,25 @@ fn reconcile_statefulset(
         })
         .count() as i64;
     let obs_gen = observed_generation(&sts);
+    let existing_conditions = sts.get("status").and_then(|s| s.get("conditions")).cloned();
     if let Some(root) = sts.as_object_mut() {
-        root.insert(
-            "status".to_string(),
-            json!({
-                "observedGeneration": obs_gen,
-                "replicas": total,
-                "readyReplicas": ready,
-                "currentReplicas": current_replicas,
-                "updatedReplicas": updated,
-                "availableReplicas": ready,
-                "currentRevision": current_rev,
-                "updateRevision": rev_name
-            }),
-        );
+        let mut st = json!({
+            "observedGeneration": obs_gen,
+            "replicas": total,
+            "readyReplicas": ready,
+            "currentReplicas": current_replicas,
+            "updatedReplicas": updated,
+            "availableReplicas": ready,
+            "currentRevision": current_rev,
+            "updateRevision": rev_name
+        });
+        if let Some(conds) = existing_conditions
+            && !conds.is_null()
+            && let Some(st_obj) = st.as_object_mut()
+        {
+            st_obj.insert("conditions".to_string(), conds);
+        }
+        root.insert("status".to_string(), st);
     }
     put_json(store, &key, &mut sts);
 }
@@ -2478,54 +2518,89 @@ fn populate_job_defaults(job: &mut Value, name: &str, job_uid: &str) {
     }
 }
 
-fn job_pod_matches_failure_policy_action(job: &Value, pod: &Value, target_action: &str) -> bool {
-    let Some(rules) = job
+fn evaluate_pod_failure_policy<'a>(job: &'a Value, pod: &Value) -> Option<&'a str> {
+    let rules = job
         .get("spec")
         .and_then(|s| s.get("podFailurePolicy"))
         .and_then(|p| p.get("rules"))
-        .and_then(Value::as_array)
-    else {
-        return false;
-    };
-    let exit_codes: Vec<i64> = pod
-        .get("status")
-        .and_then(|s| s.get("containerStatuses"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|cs| {
-                    cs.get("state")
-                        .and_then(|st| st.get("terminated"))
-                        .and_then(|t| t.get("exitCode"))
-                        .and_then(Value::as_i64)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    for rule in rules {
-        if rule.get("action").and_then(Value::as_str) != Some(target_action) {
-            continue;
+        .and_then(Value::as_array)?;
+    let mut terminated: Vec<(Option<&str>, i64)> = Vec::new();
+    for list_key in ["containerStatuses", "initContainerStatuses"] {
+        if let Some(arr) = pod
+            .get("status")
+            .and_then(|s| s.get(list_key))
+            .and_then(Value::as_array)
+        {
+            for cs in arr {
+                if let Some(code) = cs
+                    .get("state")
+                    .and_then(|st| st.get("terminated"))
+                    .and_then(|t| t.get("exitCode"))
+                    .and_then(Value::as_i64)
+                {
+                    let cname = cs.get("name").and_then(Value::as_str);
+                    terminated.push((cname, code));
+                }
+            }
         }
+    }
+    let pod_conds = pod
+        .get("status")
+        .and_then(|s| s.get("conditions"))
+        .and_then(Value::as_array);
+    for rule in rules {
+        let Some(action) = rule.get("action").and_then(Value::as_str) else {
+            continue;
+        };
         if let Some(oec) = rule.get("onExitCodes").and_then(Value::as_object) {
+            let filter_name = oec
+                .get("containerName")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
             let op = oec.get("operator").and_then(Value::as_str).unwrap_or("In");
             let vals: Vec<i64> = oec
                 .get("values")
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_i64).collect())
                 .unwrap_or_default();
-            for &code in &exit_codes {
-                let matched = match op {
+            let matched = terminated.iter().any(|&(cname, code)| {
+                if let Some(req) = filter_name
+                    && cname != Some(req)
+                {
+                    return false;
+                }
+                match op {
                     "In" => vals.contains(&code),
                     "NotIn" => !vals.contains(&code),
                     _ => false,
-                };
-                if matched {
-                    return true;
                 }
+            });
+            if matched {
+                return Some(action);
+            }
+        }
+        if let Some(patterns) = rule.get("onPodConditions").and_then(Value::as_array)
+            && !patterns.is_empty()
+            && let Some(conds) = pod_conds
+        {
+            let all_match = patterns.iter().all(|pat| {
+                let req_type = pat.get("type").and_then(Value::as_str).unwrap_or("");
+                let req_status = pat
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("True");
+                conds.iter().any(|c| {
+                    c.get("type").and_then(Value::as_str) == Some(req_type)
+                        && c.get("status").and_then(Value::as_str) == Some(req_status)
+                })
+            });
+            if all_match {
+                return Some(action);
             }
         }
     }
-    false
+    None
 }
 
 fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &str, ts: &str) {
@@ -2671,15 +2746,19 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
                 }
             }
             Some("Failed") => {
+                let policy_action = evaluate_pod_failure_policy(&job, pod);
+                if policy_action == Some("Ignore") {
+                    continue;
+                }
                 failed += 1;
-                if job_pod_matches_failure_policy_action(&job, pod, "FailJob") {
+                if policy_action == Some("FailJob") {
                     fail_job_policy_triggered = true;
                 }
                 if let Some(i) = pod_idx
                     && (i as i64) < completions
                 {
                     *failed_count_by_index.entry(i).or_insert(0) += 1;
-                    if job_pod_matches_failure_policy_action(&job, pod, "FailIndex") {
+                    if policy_action == Some("FailIndex") {
                         policy_failed_indexes.insert(i);
                     }
                 }
@@ -2998,15 +3077,55 @@ pub(crate) fn is_valid_cron_schedule(schedule: &str) -> bool {
     if let Some(rest) = trimmed.strip_prefix("@every ") {
         return !rest.trim().is_empty();
     }
-    let fields: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut expr = trimmed;
+    if expr.starts_with("TZ=") || expr.starts_with("CRON_TZ=") {
+        let Some((_tz, rest)) = expr.split_once(char::is_whitespace) else {
+            return false;
+        };
+        expr = rest.trim_start();
+    }
+    let fields: Vec<&str> = expr.split_whitespace().collect();
     if fields.len() != 5 {
         return false;
     }
-    fields.iter().all(|f| {
-        !f.is_empty()
-            && f.bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'*' | b'/' | b',' | b'-'))
-    })
+    let is_valid_named_field = |field: &str, allowed_names: &[&str], extra: &[u8]| -> bool {
+        if field.is_empty() {
+            return false;
+        }
+        field.split(',').all(|part| {
+            let base = part.split('/').next().unwrap_or("");
+            if base.is_empty() {
+                return false;
+            }
+            if let Some((_, step)) = part.split_once('/')
+                && (step.is_empty() || !step.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return false;
+            }
+            base.split('-').all(|tok| {
+                if tok.is_empty() {
+                    return false;
+                }
+                if tok
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'*' || extra.contains(&b))
+                {
+                    return true;
+                }
+                let up = tok.to_ascii_uppercase();
+                allowed_names.contains(&up.as_str())
+            })
+        })
+    };
+    const MONTHS: &[&str] = &[
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ];
+    const DAYS: &[&str] = &["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+    is_valid_named_field(fields[0], &[], &[])
+        && is_valid_named_field(fields[1], &[], &[])
+        && is_valid_named_field(fields[2], &[], b"?LW")
+        && is_valid_named_field(fields[3], MONTHS, &[])
+        && is_valid_named_field(fields[4], DAYS, b"?#L")
 }
 
 fn reconcile_cronjob(
@@ -3079,7 +3198,23 @@ fn reconcile_cronjob(
         let should_spawn = match concurrency_policy {
             "Forbid" => active_jobs.is_empty(),
             "Replace" => {
-                for (jkey, _) in active_jobs.drain(..) {
+                let pod_prefix = store_prefix("v1", "pods", Some(ns));
+                let ns_pods = list_json(store, &pod_prefix);
+                for (jkey, job_obj) in active_jobs.drain(..) {
+                    if let Some(juid) = extract_uid(&job_obj) {
+                        for (pkey, pod) in &ns_pods {
+                            if is_owned_by(pod, &juid) {
+                                let pname = pod
+                                    .get("metadata")
+                                    .and_then(|m| m.get("name"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let _ = store.delete(pkey.as_bytes());
+                                crate::pod_bridge::delete_bridged_native_pod(store, ns, pname);
+                                on_pod_deleted(store, registry, ns, pname, ts);
+                            }
+                        }
+                    }
                     let _ = store.delete(jkey.as_bytes());
                 }
                 true
@@ -3225,11 +3360,165 @@ mod tests {
     }
 
     #[test]
+    fn proportional_scaling_rounds_shares_like_kubernetes() {
+        let mut owned_rs = vec![
+            (
+                "rs-old".to_string(),
+                json!({ "metadata": { "name": "rs-old" }, "spec": { "replicas": 8 } }),
+            ),
+            (
+                "rs-new".to_string(),
+                json!({ "metadata": { "name": "rs-new" }, "spec": { "replicas": 5 } }),
+            ),
+        ];
+        apply_proportional_scaling(&mut owned_rs, &[0, 1], 33);
+        assert_eq!(owned_rs[0].1["spec"]["replicas"], json!(20));
+        assert_eq!(owned_rs[1].1["spec"]["replicas"], json!(13));
+    }
+
+    #[test]
+    fn statefulset_recreates_failed_pod_preserves_conditions_and_honors_canary_partition() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let reg = EndpointRegistry::new();
+        let ns = "sts-test";
+        let ts = "2026-12-24T12:00:00Z";
+        let sts_key = store_key("apps/v1", "statefulsets", Some(ns), "ss");
+        let mut sts = json!({
+            "apiVersion": "apps/v1",
+            "kind": "StatefulSet",
+            "metadata": { "name": "ss", "namespace": ns, "uid": "sts-u1", "generation": 1 },
+            "spec": {
+                "replicas": 2,
+                "serviceName": "svc",
+                "podManagementPolicy": "Parallel",
+                "selector": { "matchLabels": { "app": "ss" } },
+                "template": {
+                    "metadata": { "labels": { "app": "ss" } },
+                    "spec": { "containers": [{ "name": "web", "image": "img:v1" }] }
+                }
+            }
+        });
+        put_json(&store, &sts_key, &mut sts);
+        reconcile_statefulset(&store, &reg, ns, "ss", ts);
+
+        // Mark both pods ready, then add a custom status condition and update template with partition=1.
+        for ord in 0..2 {
+            let pkey = store_key("v1", "pods", Some(ns), &format!("ss-{ord}"));
+            let mut pod = get_json(&store, &pkey).unwrap();
+            pod["status"] = json!({
+                "phase": "Running",
+                "conditions": [{ "type": "Ready", "status": "True" }]
+            });
+            put_json(&store, &pkey, &mut pod);
+        }
+        reconcile_statefulset(&store, &reg, ns, "ss", ts);
+
+        let mut sts = get_json(&store, &sts_key).unwrap();
+        sts["status"]["conditions"] = json!([{ "type": "CustomCond", "status": "True" }]);
+        sts["spec"]["updateStrategy"] = json!({
+            "type": "RollingUpdate",
+            "rollingUpdate": { "partition": 1 }
+        });
+        sts["spec"]["template"]["spec"]["containers"][0]["image"] = json!("img:v2");
+        put_json(&store, &sts_key, &mut sts);
+        reconcile_statefulset(&store, &reg, ns, "ss", ts);
+
+        // Status conditions are preserved and ss-1 is updated while ss-0 stays on v1.
+        let sts_after = get_json(&store, &sts_key).unwrap();
+        assert_eq!(
+            sts_after["status"]["conditions"][0]["type"],
+            json!("CustomCond")
+        );
+        let p0_key = store_key("v1", "pods", Some(ns), "ss-0");
+        let p1_key = store_key("v1", "pods", Some(ns), "ss-1");
+        assert_eq!(
+            get_json(&store, &p0_key).unwrap()["spec"]["containers"][0]["image"],
+            json!("img:v1")
+        );
+        assert_eq!(
+            get_json(&store, &p1_key).unwrap()["spec"]["containers"][0]["image"],
+            json!("img:v2")
+        );
+
+        // Evicting/failing ss-0 recreates it with a new UID and the currentRevision (v1) template.
+        let mut p0 = get_json(&store, &p0_key).unwrap();
+        let old_uid = p0["metadata"]["uid"].as_str().unwrap().to_string();
+        p0["status"] = json!({ "phase": "Failed", "reason": "Evicted" });
+        put_json(&store, &p0_key, &mut p0);
+        reconcile_statefulset(&store, &reg, ns, "ss", ts);
+
+        let p0_new = get_json(&store, &p0_key).unwrap();
+        assert_ne!(p0_new["metadata"]["uid"].as_str().unwrap(), old_uid);
+        assert_eq!(p0_new["spec"]["containers"][0]["image"], json!("img:v1"));
+    }
+
+    #[test]
+    fn job_pod_failure_policy_handles_ignore_on_disruption_and_fail_index() {
+        let job = json!({
+            "spec": {
+                "podFailurePolicy": {
+                    "rules": [
+                        {
+                            "action": "Ignore",
+                            "onPodConditions": [{ "type": "DisruptionTarget" }]
+                        },
+                        {
+                            "action": "FailIndex",
+                            "onExitCodes": {
+                                "containerName": "main",
+                                "operator": "In",
+                                "values": [42]
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let disrupted_pod = json!({
+            "status": {
+                "phase": "Failed",
+                "conditions": [{ "type": "DisruptionTarget", "status": "True" }],
+                "containerStatuses": [{ "name": "main", "state": { "terminated": { "exitCode": 42 } } }]
+            }
+        });
+        // First matching rule (Ignore) wins over later FailIndex rule.
+        assert_eq!(
+            evaluate_pod_failure_policy(&job, &disrupted_pod),
+            Some("Ignore")
+        );
+
+        let exit42_pod = json!({
+            "status": {
+                "phase": "Failed",
+                "containerStatuses": [{ "name": "main", "state": { "terminated": { "exitCode": 42 } } }]
+            }
+        });
+        assert_eq!(
+            evaluate_pod_failure_policy(&job, &exit42_pod),
+            Some("FailIndex")
+        );
+
+        let other_container_pod = json!({
+            "status": {
+                "phase": "Failed",
+                "containerStatuses": [{ "name": "sidecar", "state": { "terminated": { "exitCode": 42 } } }]
+            }
+        });
+        assert_eq!(
+            evaluate_pod_failure_policy(&job, &other_container_pod),
+            None
+        );
+    }
+
+    #[test]
     fn cron_schedule_validation() {
         assert!(is_valid_cron_schedule("*/5 * * * *"));
         assert!(is_valid_cron_schedule("0 12 * * 1-5"));
         assert!(is_valid_cron_schedule("@hourly"));
         assert!(is_valid_cron_schedule("@every 5m"));
+        assert!(is_valid_cron_schedule("*/1 * * * ?"));
+        assert!(is_valid_cron_schedule("TZ=UTC 0 9 * JAN MON-FRI"));
         assert!(!is_valid_cron_schedule(""));
         assert!(!is_valid_cron_schedule("* * *"));
         assert!(!is_valid_cron_schedule("bad cron expr here now"));
