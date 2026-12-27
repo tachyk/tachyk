@@ -395,6 +395,7 @@ async fn workload_spawn_defense_in_depth_landlock_seccomp_and_process_hardening(
         disable_dumpable: true,
         drop_bounding_caps: true,
         cgroup_root: None,
+        ..WorkloadIsolationOptions::default()
     };
 
     // Verify Landlock + Seccomp + PR_SET_DUMPABLE(0) compose cleanly in pre_exec:
@@ -517,6 +518,7 @@ async fn bench_workload_spawn_landlock_seccomp_overhead() {
             disable_dumpable: true,
             drop_bounding_caps: true,
             cgroup_root: None,
+            ..WorkloadIsolationOptions::default()
         },
     )
     .await;

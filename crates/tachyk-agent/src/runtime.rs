@@ -78,6 +78,8 @@ pub struct RuntimeCapabilities {
     pub cgroups_v2_writable: bool,
     pub pdeathsig_supported: bool,
     pub overlayfs_supported: bool,
+    pub erofs_supported: bool,
+    pub composefs_ready: bool,
 }
 
 impl RuntimeCapabilities {
@@ -118,6 +120,9 @@ impl RuntimeCapabilities {
         let (cgroups_v2_mounted, cgroups_v2_writable) = (false, false);
 
         let overlayfs_supported = probe_overlayfs_supported();
+        let erofs_supported = crate::composefs::probe_erofs_supported();
+        let composefs_ready =
+            erofs_supported && overlayfs_supported && probe_overlayfs_metacopy_supported();
 
         Self {
             oci_binary,
@@ -127,6 +132,8 @@ impl RuntimeCapabilities {
             cgroups_v2_writable,
             pdeathsig_supported: cfg!(target_os = "linux"),
             overlayfs_supported,
+            erofs_supported,
+            composefs_ready,
         }
     }
 
@@ -256,6 +263,8 @@ pub struct WorkloadIsolationOptions {
     pub drop_bounding_caps: bool,
     /// Optional cgroup v2 root directory (defaults to `/sys/fs/cgroup/tachyk` when `None`).
     pub cgroup_root: Option<PathBuf>,
+    /// Container image rootfs storage driver (`auto`, `composefs`, or `overlayfs`).
+    pub image_store: crate::composefs::ImageStoreMode,
 }
 
 pub struct SpawnedPodProcess {
@@ -818,8 +827,14 @@ pub fn spawn_pod_process_in_workdir_with_isolation(
             let cid = format!("tachyk-{}-{}-{seq}", dir_name, std::process::id());
             let state_root = oci_state_root(work_root);
             let _ = fs::create_dir_all(&state_root);
-            let prepared = write_oci_config_with_template(
-                work_root, workdir, &program, &full_args, node_name, pod,
+            let prepared = write_oci_config_with_template_and_store(
+                work_root,
+                workdir,
+                &program,
+                &full_args,
+                node_name,
+                pod,
+                isolation.image_store,
             )?;
             if prepared.mounted_overlay {
                 overlay_merged = Some(prepared.root_path);
@@ -1230,6 +1245,7 @@ pub fn prepare_overlay_rootfs(lowerdir: &Path, pod_workdir: &Path) -> io::Result
                         )
                     };
                     if ret == 0 {
+                        crate::composefs::record_overlayfs_mount(true);
                         return Ok(OverlayRootfs {
                             root_path: merged,
                             mounted_overlay: true,
@@ -1238,6 +1254,7 @@ pub fn prepare_overlay_rootfs(lowerdir: &Path, pod_workdir: &Path) -> io::Result
                 }
             }
         }
+        crate::composefs::record_overlayfs_mount(false);
         Ok(OverlayRootfs {
             root_path: lowerdir.to_path_buf(),
             mounted_overlay: false,
@@ -1247,6 +1264,7 @@ pub fn prepare_overlay_rootfs(lowerdir: &Path, pod_workdir: &Path) -> io::Result
     #[cfg(not(target_os = "linux"))]
     {
         let _ = pod_workdir;
+        crate::composefs::record_overlayfs_mount(false);
         Ok(OverlayRootfs {
             root_path: lowerdir.to_path_buf(),
             mounted_overlay: false,
@@ -1254,7 +1272,24 @@ pub fn prepare_overlay_rootfs(lowerdir: &Path, pod_workdir: &Path) -> io::Result
     }
 }
 
-/// Detaches a per-pod `overlayfs` mount on Linux; no-op on non-Linux platforms.
+/// Prepares a per-pod rootfs using the configured `ImageStoreMode`:
+/// tries `composefs`/`EROFS` when `Auto` or `Composefs`, seamlessly falling back to
+/// `prepare_overlay_rootfs` (`metacopy=on`) when unavailable or unprivileged.
+pub fn prepare_pod_rootfs(
+    lowerdir: &Path,
+    pod_workdir: &Path,
+    mode: crate::composefs::ImageStoreMode,
+) -> io::Result<OverlayRootfs> {
+    if let Some(mounted) =
+        crate::composefs::try_prepare_composefs_rootfs(lowerdir, pod_workdir, mode)?
+    {
+        return Ok(mounted);
+    }
+    prepare_overlay_rootfs(lowerdir, pod_workdir)
+}
+
+/// Detaches a per-pod `overlayfs` (and any sibling `composefs` EROFS) mount on Linux;
+/// no-op on non-Linux platforms.
 pub fn unmount_overlay_rootfs(merged: &Path) {
     #[cfg(target_os = "linux")]
     {
@@ -1265,6 +1300,7 @@ pub fn unmount_overlay_rootfs(merged: &Path) {
             }
         }
     }
+    crate::composefs::cleanup_composefs_erofs_mount(merged);
     #[cfg(not(target_os = "linux"))]
     let _ = merged;
 }
@@ -1279,6 +1315,28 @@ pub fn write_oci_config_with_template(
     node_name: &str,
     pod: &Pod,
 ) -> io::Result<OverlayRootfs> {
+    write_oci_config_with_template_and_store(
+        work_root,
+        workdir,
+        program,
+        args,
+        node_name,
+        pod,
+        crate::composefs::ImageStoreMode::Auto,
+    )
+}
+
+/// Prepares an OCI bundle using the configured `ImageStoreMode` (`composefs`/`EROFS`
+/// with automatic fallback to `overlayfs`).
+pub fn write_oci_config_with_template_and_store(
+    work_root: &Path,
+    workdir: &Path,
+    program: &str,
+    args: &[String],
+    node_name: &str,
+    pod: &Pod,
+    image_store: crate::composefs::ImageStoreMode,
+) -> io::Result<OverlayRootfs> {
     let custom_rootfs = pod
         .runtime_spec
         .env
@@ -1290,7 +1348,7 @@ pub fn write_oci_config_with_template(
     fs::create_dir_all(&work_mount_src)?;
 
     let (overlay, host_bind_mounts) = if let Some(ref custom) = custom_rootfs {
-        let ov = prepare_overlay_rootfs(custom, workdir)?;
+        let ov = prepare_pod_rootfs(custom, workdir, image_store)?;
         (ov, Vec::new())
     } else {
         let template_dir = work_root.join(".rootfs-template");
