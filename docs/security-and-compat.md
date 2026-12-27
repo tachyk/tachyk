@@ -28,7 +28,7 @@
 
 ## 3. Authentication, RBAC & Audit Logging (`rbac.rs`, `audit.rs`, `http_shim.rs`)
 
-- **HTTP Shim AuthN (`HttpAuthConfig`):** Supports static Bearer tokens (`--k8s-token <token=user>`), mTLS client certificate `CN`, and optional `X-Remote-User` proxy identity. Unauthenticated requests return standard Kubernetes `401 Unauthorized` `Status` payloads.
+- **HTTP Shim AuthN (`HttpAuthConfig`):** Supports OpenID Connect (OIDC) JWT SSO (`--oidc-issuer-url`, `--oidc-client-id`, `--oidc-username-claim`, `--oidc-groups-claim`, `--oidc-required-claim`, `--oidc-ca-file` — see [OIDC / SSO Authentication](oidc-sso.md)), Kubernetes `ServiceAccount` JWTs, static Bearer tokens (`--k8s-token <token=user>`), mTLS client certificate `CN`, and optional `X-Remote-User` proxy identity. Unauthenticated requests return standard Kubernetes `401 Unauthorized` `Status` payloads.
 - **Sub-microsecond in-memory RBAC (`RbacEngine`, `--rbac`):**
   - Precompiled `Role`/`RoleBinding` rules stored in an atomically swappable `Arc<CompiledRbac>` behind `parking_lot::RwLock`.
   - Evaluates verbs (`Get`, `List`, `Watch`, `Put`, `Delete`, `Cluster`, `All`), resource prefixes, and namespaces without heap allocation; denied HTTP requests return standard Kubernetes `403 Forbidden` `Status` payloads.
