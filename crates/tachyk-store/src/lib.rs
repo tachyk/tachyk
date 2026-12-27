@@ -97,13 +97,13 @@ pub struct SecretsEncryptionStatus {
     pub configured_key_ids: Vec<String>,
     pub cipher: Option<String>,
     pub resource_prefixes: Vec<String>,
-    pub total_secrets: usize,
-    pub encrypted_secrets: usize,
-    pub plaintext_secrets: usize,
+    pub total_count: usize,
+    pub encrypted_count: usize,
+    pub plaintext_count: usize,
     pub by_key_id: BTreeMap<String, usize>,
 }
 
-/// Summary returned by `Store::rotate_encrypted_secrets`.
+/// Summary returned by `Store::rotate_encrypted_count`.
 #[derive(Debug, Clone, Serialize)]
 pub struct RotationReport {
     pub primary_provider: String,
@@ -838,19 +838,19 @@ impl Store {
             .map(|e| e.resource_prefixes().to_vec())
             .unwrap_or_else(|| vec![DEFAULT_SECRETS_PREFIX.to_string()]);
 
-        let mut total_secrets = 0usize;
-        let mut encrypted_secrets = 0usize;
-        let mut plaintext_secrets = 0usize;
+        let mut total_count = 0usize;
+        let mut encrypted_count = 0usize;
+        let mut plaintext_count = 0usize;
         let mut by_key_id: BTreeMap<String, usize> = BTreeMap::new();
 
         for p in &prefixes {
             for entry in self.list_prefix_raw(p.as_bytes()) {
-                total_secrets += 1;
+                total_count += 1;
                 if let Some(hdr) = SecretsEncryptor::parse_header(&entry.value) {
-                    encrypted_secrets += 1;
+                    encrypted_count += 1;
                     *by_key_id.entry(hdr.key_id).or_insert(0) += 1;
                 } else {
-                    plaintext_secrets += 1;
+                    plaintext_count += 1;
                 }
             }
         }
@@ -872,9 +872,9 @@ impl Store {
                 .as_ref()
                 .map(|e| e.cipher().as_str().to_string()),
             resource_prefixes: prefixes,
-            total_secrets,
-            encrypted_secrets,
-            plaintext_secrets,
+            total_count,
+            encrypted_count,
+            plaintext_count,
             by_key_id,
         }
     }
@@ -882,7 +882,7 @@ impl Store {
     /// Zero-downtime re-encryption of all stored Secret objects to the active primary key,
     /// followed by WAL compaction via `snapshot()` so zero plaintext or retired-key secret
     /// bytes remain on disk.
-    pub fn rotate_encrypted_secrets(&self) -> Result<RotationReport, StoreError> {
+    pub fn rotate_encrypted_count(&self) -> Result<RotationReport, StoreError> {
         let Some(enc) = &self.secrets_encryptor else {
             return Err(StoreError::Encryption(
                 EncryptionError::NoProvidersConfigured,
@@ -918,7 +918,7 @@ impl Store {
             total_scanned,
             rotated_count,
             already_current_count,
-            remaining_plaintext: status.plaintext_secrets,
+            remaining_plaintext: status.plaintext_count,
         })
     }
 

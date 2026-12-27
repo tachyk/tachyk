@@ -96,9 +96,9 @@ fn secret_has_zero_plaintext_on_disk_and_reads_back_identically() {
     assert_eq!(reopened.get(secret_key).unwrap().value.as_ref(), secret_val);
     let status = reopened.secrets_encryption_status();
     assert!(status.enabled);
-    assert_eq!(status.total_secrets, 1);
-    assert_eq!(status.encrypted_secrets, 1);
-    assert_eq!(status.plaintext_secrets, 0);
+    assert_eq!(status.total_count, 1);
+    assert_eq!(status.encrypted_count, 1);
+    assert_eq!(status.plaintext_count, 0);
     assert_eq!(status.by_key_id.get("key-v1"), Some(&1));
 }
 
@@ -190,7 +190,7 @@ fn zero_downtime_key_rotation_from_plaintext_and_v1_to_v2() {
         assert_eq!(store.get(legacy_key).unwrap().value.as_ref(), legacy_val);
         assert_eq!(store.get(v1_key).unwrap().value.as_ref(), v1_val);
 
-        let report = store.rotate_encrypted_secrets().unwrap();
+        let report = store.rotate_encrypted_count().unwrap();
         assert_eq!(report.primary_key_id, "key-v2");
         assert_eq!(report.total_scanned, 2);
         assert_eq!(report.rotated_count, 2);
@@ -219,8 +219,8 @@ fn zero_downtime_key_rotation_from_plaintext_and_v1_to_v2() {
         assert_eq!(store.get(legacy_key).unwrap().value.as_ref(), legacy_val);
         assert_eq!(store.get(v1_key).unwrap().value.as_ref(), v1_val);
         let status = store.secrets_encryption_status();
-        assert_eq!(status.encrypted_secrets, 2);
-        assert_eq!(status.plaintext_secrets, 0);
+        assert_eq!(status.encrypted_count, 2);
+        assert_eq!(status.plaintext_count, 0);
         assert_eq!(status.by_key_id.get("key-v2"), Some(&2));
         assert_eq!(status.by_key_id.get("key-v1"), None);
     }
