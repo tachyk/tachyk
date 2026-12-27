@@ -25,6 +25,7 @@ pub(crate) struct CrdEntry {
     pub namespaced: bool,
     pub has_status: bool,
     pub schema: Option<Value>,
+    pub conversion_webhook: Option<crate::admission::WebhookClientConfig>,
 }
 
 impl CrdEntry {
@@ -166,6 +167,13 @@ impl CrdRegistry {
             .unwrap_or("v1");
         let storage_api_version = format!("{group}/{storage_ver_name}");
 
+        let conversion_webhook = spec
+            .get("conversion")
+            .filter(|c| c.get("strategy").and_then(Value::as_str) == Some("Webhook"))
+            .and_then(|c| c.get("webhook"))
+            .and_then(|w| w.get("clientConfig"))
+            .and_then(|cc| serde_json::from_value::<crate::admission::WebhookClientConfig>(cc.clone()).ok());
+
         let mut parsed = Vec::new();
         for ver in versions {
             let Some(v_obj) = ver.as_object() else {
@@ -205,6 +213,7 @@ impl CrdRegistry {
                 namespaced,
                 has_status,
                 schema,
+                conversion_webhook: conversion_webhook.clone(),
             });
         }
 
