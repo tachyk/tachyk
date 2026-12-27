@@ -64,6 +64,21 @@ fn registry_mirror_url() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// GPU / CDI settings set from CLI flags; fall back to environment variables.
+static GPU_CLI: std::sync::OnceLock<tachyk_agent::gpu::GpuConfig> = std::sync::OnceLock::new();
+
+/// Records GPU/CDI flags parsed by the CLI before the agent starts.
+pub fn set_gpu_cli(cfg: tachyk_agent::gpu::GpuConfig) {
+    let _ = GPU_CLI.set(cfg);
+}
+
+fn gpu_settings() -> tachyk_agent::gpu::GpuConfig {
+    match GPU_CLI.get() {
+        Some(cfg) => cfg.clone(),
+        None => tachyk_agent::gpu::GpuConfig::from_env(),
+    }
+}
+
 fn cni_settings() -> tachyk_net::cni::CniSettings {
     match CNI_CLI.get() {
         Some(s) => s.clone(),
@@ -149,6 +164,7 @@ pub async fn run_agent_command_with_ip(
         cgroup_root: None,
         image_store: image_store_mode(),
         registry_mirror: registry_mirror_url(),
+        gpu: gpu_settings(),
     };
 
     let agent = NodeAgent::new(cfg)?;
@@ -202,6 +218,7 @@ pub async fn run_agent_command(
         cgroup_root: None,
         image_store: image_store_mode(),
         registry_mirror: registry_mirror_url(),
+        gpu: gpu_settings(),
     };
 
     {
