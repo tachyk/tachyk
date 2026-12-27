@@ -3285,9 +3285,20 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
     new_status
         .entry("startTime".to_string())
         .or_insert_with(|| Value::String(ts.clone()));
-    new_status
-        .entry("hostIP".to_string())
-        .or_insert_with(|| Value::String("127.0.0.1".to_string()));
+    let resolved_host_ip = node_internal_ip(store, native.node_name.as_deref());
+    let existing_host_ip = new_status
+        .get("hostIP")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if existing_host_ip.is_empty()
+        || (existing_host_ip == "127.0.0.1" && resolved_host_ip != "127.0.0.1")
+    {
+        new_status.insert(
+            "hostIP".to_string(),
+            Value::String(resolved_host_ip.clone()),
+        );
+        new_status.insert("hostIPs".to_string(), json!([{ "ip": resolved_host_ip }]));
+    }
     if matches!(
         native.phase,
         PodPhase::Running | PodPhase::Succeeded | PodPhase::Failed
@@ -3295,10 +3306,16 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
         let ip = native
             .pod_ip
             .clone()
-            .unwrap_or_else(|| "127.0.0.1".to_string());
-        new_status
-            .entry("podIP".to_string())
-            .or_insert_with(|| Value::String(ip));
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| resolved_host_ip.clone());
+        let existing_pod_ip = new_status
+            .get("podIP")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if existing_pod_ip.is_empty() || (existing_pod_ip == "127.0.0.1" && ip != "127.0.0.1") {
+            new_status.insert("podIP".to_string(), Value::String(ip.clone()));
+            new_status.insert("podIPs".to_string(), json!([{ "ip": ip }]));
+        }
     }
 
     let mut conds = new_status
@@ -5228,6 +5245,57 @@ mod tests {
             projected["status"]["resources"]["requests"]["memory"],
             "100Mi"
         );
+    }
+
+    #[test]
+    fn multi_node_pod_status_uses_node_internal_ip_when_pod_ip_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+
+        let node2 = json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": { "name": "worker-2" },
+            "status": {
+                "addresses": [{ "type": "InternalIP", "address": "198.51.100.22" }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/nodes/_cluster/worker-2".to_vec(),
+                serde_json::to_vec(&node2).unwrap(),
+            )
+            .unwrap();
+
+        let k8s_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "web-2", "namespace": "default" },
+            "spec": {
+                "nodeName": "worker-2",
+                "containers": [{ "name": "app", "image": "agnhost" }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/default/web-2".to_vec(),
+                serde_json::to_vec(&k8s_pod).unwrap(),
+            )
+            .unwrap();
+
+        let native = Pod {
+            name: "web-2".to_string(),
+            namespace: "default".to_string(),
+            node_name: Some("worker-2".to_string()),
+            pod_ip: None,
+            phase: PodPhase::Running,
+            ..Pod::default()
+        };
+        let projected = project_native_pod_status_to_k8s(&store, &native).unwrap();
+        assert_eq!(projected["status"]["hostIP"], "198.51.100.22");
+        assert_eq!(projected["status"]["podIP"], "198.51.100.22");
+        assert_eq!(projected["status"]["podIPs"][0]["ip"], "198.51.100.22");
+        assert_eq!(projected["status"]["hostIPs"][0]["ip"], "198.51.100.22");
     }
 
     #[test]
