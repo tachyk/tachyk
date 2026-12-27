@@ -1523,6 +1523,32 @@ fn reconcile_statefulset(
         put_json(store, &rev_key, &mut cr);
     }
 
+    let pod_management_policy = sts
+        .get("spec")
+        .and_then(|s| s.get("podManagementPolicy"))
+        .and_then(Value::as_str)
+        .unwrap_or("OrderedReady");
+    let update_strategy_type = sts
+        .get("spec")
+        .and_then(|s| s.get("updateStrategy"))
+        .and_then(|u| u.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("RollingUpdate");
+    let partition = sts
+        .get("spec")
+        .and_then(|s| s.get("updateStrategy"))
+        .and_then(|u| u.get("rollingUpdate"))
+        .and_then(|ru| ru.get("partition"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0) as usize;
+    let prev_current_rev = sts
+        .get("status")
+        .and_then(|s| s.get("currentRevision"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let vcts = sts
         .get("spec")
         .and_then(|s| s.get("volumeClaimTemplates"))
@@ -1530,6 +1556,7 @@ fn reconcile_statefulset(
         .cloned()
         .unwrap_or_default();
 
+    // 1. Ensure PVCs and create any missing pods in ordinal order 0..desired.
     for ord in 0..desired {
         for vct in &vcts {
             let Some(claim_base) = vct
@@ -1564,18 +1591,7 @@ fn reconcile_statefulset(
 
         let pod_name = format!("{name}-{ord}");
         let pod_key = store_key("v1", "pods", Some(ns), &pod_name);
-        let needs_create_or_update = match get_json(store, &pod_key) {
-            None => true,
-            Some(existing) => {
-                let existing_rev = existing
-                    .get("metadata")
-                    .and_then(|m| m.get("labels"))
-                    .and_then(|l| l.get("controller-revision-hash"))
-                    .and_then(Value::as_str);
-                existing_rev != Some(rev_name.as_str())
-            }
-        };
-        if needs_create_or_update {
+        if get_json(store, &pod_key).is_none() {
             let mut extra_labels = BTreeMap::new();
             extra_labels.insert(
                 "statefulset.kubernetes.io/pod-name".to_string(),
@@ -1595,6 +1611,55 @@ fn reconcile_statefulset(
             );
             put_json(store, &pod_key, &mut pod);
             on_pod_changed(store, registry, ns, &pod, ts);
+        }
+    }
+
+    // 2. RollingUpdate: update pods from highest ordinal down to partition, deleting and
+    // recreating each pod so the agent restarts with the new container spec.
+    if update_strategy_type == "RollingUpdate" && partition < desired {
+        for ord in (partition..desired).rev() {
+            let pod_name = format!("{name}-{ord}");
+            let pod_key = store_key("v1", "pods", Some(ns), &pod_name);
+            let Some(existing) = get_json(store, &pod_key) else {
+                continue;
+            };
+            let existing_rev = existing
+                .get("metadata")
+                .and_then(|m| m.get("labels"))
+                .and_then(|l| l.get("controller-revision-hash"))
+                .and_then(Value::as_str);
+            if existing_rev == Some(rev_name.as_str()) {
+                if pod_management_policy != "Parallel" && !pod_is_ready(&existing) {
+                    break;
+                }
+                continue;
+            }
+            let _ = store.delete(pod_key.as_bytes());
+            crate::pod_bridge::delete_bridged_native_pod(store, ns, &pod_name);
+            on_pod_deleted(store, registry, ns, &pod_name, ts);
+
+            let mut extra_labels = BTreeMap::new();
+            extra_labels.insert(
+                "statefulset.kubernetes.io/pod-name".to_string(),
+                pod_name.clone(),
+            );
+            extra_labels.insert("controller-revision-hash".to_string(), rev_name.clone());
+            let mut pod = build_pod_from_template(
+                ns,
+                &pod_name,
+                &template,
+                &extra_labels,
+                owner_ref.clone(),
+                None,
+                Some(&pod_name),
+                Some(&service_name),
+                ts,
+            );
+            put_json(store, &pod_key, &mut pod);
+            on_pod_changed(store, registry, ns, &pod, ts);
+            if pod_management_policy != "Parallel" {
+                break;
+            }
         }
     }
 
@@ -1638,6 +1703,35 @@ fn reconcile_statefulset(
                 == Some(rev_name.as_str())
         })
         .count() as i64;
+    let all_updated_and_ready =
+        desired == 0 || (partition == 0 && updated == desired as i64 && ready == desired as i64);
+    let current_rev = if all_updated_and_ready {
+        rev_name.clone()
+    } else if let Some(prev) = prev_current_rev {
+        prev
+    } else {
+        active_pods
+            .iter()
+            .filter_map(|p| {
+                p.get("metadata")
+                    .and_then(|m| m.get("labels"))
+                    .and_then(|l| l.get("controller-revision-hash"))
+                    .and_then(Value::as_str)
+            })
+            .find(|r| *r != rev_name.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| rev_name.clone())
+    };
+    let current_replicas = active_pods
+        .iter()
+        .filter(|p| {
+            p.get("metadata")
+                .and_then(|m| m.get("labels"))
+                .and_then(|l| l.get("controller-revision-hash"))
+                .and_then(Value::as_str)
+                == Some(current_rev.as_str())
+        })
+        .count() as i64;
     let obs_gen = observed_generation(&sts);
     if let Some(root) = sts.as_object_mut() {
         root.insert(
@@ -1646,10 +1740,10 @@ fn reconcile_statefulset(
                 "observedGeneration": obs_gen,
                 "replicas": total,
                 "readyReplicas": ready,
-                "currentReplicas": updated,
+                "currentReplicas": current_replicas,
                 "updatedReplicas": updated,
                 "availableReplicas": ready,
-                "currentRevision": rev_name,
+                "currentRevision": current_rev,
                 "updateRevision": rev_name
             }),
         );
@@ -3334,6 +3428,92 @@ mod tests {
         let released = get_json(&store, "k8s/v1/pods/default/orphan-pod").unwrap();
         assert!(!is_owned_by(&released, "rs-uid-1"));
         assert_eq!(list_json(&store, "k8s/v1/pods/default/").len(), 2);
+    }
+
+    #[test]
+    fn statefulset_rolling_update_tracks_revisions_in_reverse_ordinal_and_honors_partition() {
+        let dir = std::env::temp_dir().join(format!("tachyk-sts-roll-{}", next_ctrl_uid("t")));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir, tachyk_store::StoreConfig::default()).unwrap();
+        let reg = EndpointRegistry::new();
+        let ns = "default";
+        let ts = "2026-12-24T00:00:00Z";
+        let key = store_key("apps/v1", "statefulsets", Some(ns), "ss");
+        let mut sts = json!({
+            "apiVersion": "apps/v1",
+            "kind": "StatefulSet",
+            "metadata": { "name": "ss", "namespace": ns, "uid": "sts-uid-1", "generation": 1 },
+            "spec": {
+                "serviceName": "svc",
+                "replicas": 3,
+                "selector": { "matchLabels": { "app": "ss" } },
+                "template": {
+                    "metadata": { "labels": { "app": "ss" } },
+                    "spec": { "containers": [{ "name": "c", "image": "img:v1" }] }
+                }
+            }
+        });
+        put_json(&store, &key, &mut sts);
+        reconcile_statefulset(&store, &reg, ns, "ss", ts);
+
+        // Mark all 3 pods Ready so initial revision settles.
+        for ord in 0..3 {
+            let pk = store_key("v1", "pods", Some(ns), &format!("ss-{ord}"));
+            let mut p = get_json(&store, &pk).unwrap();
+            p["status"] = json!({
+                "phase": "Running",
+                "conditions": [{ "type": "Ready", "status": "True" }]
+            });
+            put_json(&store, &pk, &mut p);
+        }
+        reconcile_statefulset(&store, &reg, ns, "ss", ts);
+        let s1 = get_json(&store, &key).unwrap();
+        let rev1 = s1["status"]["currentRevision"].as_str().unwrap().to_string();
+        assert_eq!(s1["status"]["updateRevision"], rev1);
+        assert_eq!(s1["status"]["currentReplicas"], 3);
+
+        // Update template to v2 with partition=1 -> should update ss-2 first, keeping currentRevision == rev1 != updateRevision.
+        let mut s_upd = s1;
+        s_upd["metadata"]["generation"] = json!(2);
+        s_upd["spec"]["updateStrategy"] = json!({
+            "type": "RollingUpdate",
+            "rollingUpdate": { "partition": 1 }
+        });
+        s_upd["spec"]["template"]["spec"]["containers"][0]["image"] = json!("img:v2");
+        put_json(&store, &key, &mut s_upd);
+        reconcile_statefulset(&store, &reg, ns, "ss", ts);
+
+        let s2 = get_json(&store, &key).unwrap();
+        let rev2 = s2["status"]["updateRevision"].as_str().unwrap().to_string();
+        assert_ne!(rev1, rev2);
+        assert_eq!(s2["status"]["currentRevision"], rev1);
+        assert_eq!(s2["status"]["updatedReplicas"], 1);
+        assert_eq!(s2["status"]["currentReplicas"], 2);
+        assert_eq!(
+            get_json(&store, &store_key("v1", "pods", Some(ns), "ss-2")).unwrap()["spec"]["containers"][0]["image"],
+            "img:v2"
+        );
+        assert_eq!(
+            get_json(&store, &store_key("v1", "pods", Some(ns), "ss-1")).unwrap()["spec"]["containers"][0]["image"],
+            "img:v1"
+        );
+
+        // Mark ss-2 Ready -> next reconcile updates ss-1, leaves ss-0 untouched due to partition=1.
+        let pk2 = store_key("v1", "pods", Some(ns), "ss-2");
+        let mut p2 = get_json(&store, &pk2).unwrap();
+        p2["status"] = json!({ "phase": "Running", "conditions": [{ "type": "Ready", "status": "True" }] });
+        put_json(&store, &pk2, &mut p2);
+        reconcile_statefulset(&store, &reg, ns, "ss", ts);
+
+        assert_eq!(
+            get_json(&store, &store_key("v1", "pods", Some(ns), "ss-1")).unwrap()["spec"]["containers"][0]["image"],
+            "img:v2"
+        );
+        assert_eq!(
+            get_json(&store, &store_key("v1", "pods", Some(ns), "ss-0")).unwrap()["spec"]["containers"][0]["image"],
+            "img:v1"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
