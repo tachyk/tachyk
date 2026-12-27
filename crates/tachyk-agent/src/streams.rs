@@ -773,7 +773,10 @@ mod tests {
             Some(root_str)
         );
         assert!(is_oci_container_local(cid, Some(root_str)));
-        assert_eq!(detect_oci_container_root("missing-cid", Some(root_str)), None);
+        assert_eq!(
+            detect_oci_container_root("missing-cid", Some(root_str)),
+            None
+        );
         assert!(!is_oci_container_local("missing-cid", Some(root_str)));
 
         let runc_root = dir.path().join("runc");
