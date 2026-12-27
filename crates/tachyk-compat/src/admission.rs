@@ -3954,7 +3954,7 @@ mod tests {
             let mut buf = vec![0u8; 8192];
             let n = tls.read(&mut buf).await.unwrap();
             let req_text = String::from_utf8_lossy(&buf[..n]);
-            assert!(req_text.starts_with("POST /mutate HTTP/1.1"));
+            assert!(req_text.starts_with("POST /mutate?timeout=10s HTTP/1.1"));
             let body_pos = req_text.find("\r\n\r\n").unwrap() + 4;
             let review: Value = serde_json::from_str(&req_text[body_pos..]).unwrap();
             assert_eq!(review["apiVersion"], "admission.k8s.io/v1beta1");
