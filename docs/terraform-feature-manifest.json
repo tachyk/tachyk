@@ -172,7 +172,7 @@
       "doc": "Run the lean networking daemon (Watch EndpointRegistry + In-Memory UDP DNS + L4 TCP Proxy).",
       "flags": [
         { "flag": "--dns-bind", "doc": "UDP bind address for the in-memory DNS server." },
-        { "flag": "--proxy-bind", "doc": "TCP bind address for the L4 service proxy." },
+        { "flag": "--proxy-bind", "doc": "Optional TCP bind address for the L4 service proxy (disabled unless set or --proxy-service is provided)." },
         { "flag": "--proxy-service", "doc": "Optional target service (<ns>/<name>) to route proxy traffic to." },
         { "flag": "--sockmap", "doc": "Enable opt-in eBPF SOCKMAP / SK_MSG socket redirection with splice(2) fallback." }
       ]

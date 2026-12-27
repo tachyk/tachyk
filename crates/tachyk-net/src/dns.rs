@@ -475,9 +475,19 @@ fn build_srv_records(
             };
             for ep in eps {
                 if let IpAddr::V4(v4) = ep.addr.ip() {
-                    let host_label = snap
-                        .lookup_pod_ip(v4)
-                        .and_then(|r| r.hostname.clone())
+                    let key_ident = ep
+                        .pod_key
+                        .strip_prefix(&format!("pods/{}/", se.service.namespace))
+                        .filter(|s| !s.is_empty());
+                    let host_label = key_ident
+                        .and_then(|ident| {
+                            snap.lookup_subdomain_pods(&se.service.namespace, &se.service.name)
+                                .iter()
+                                .find(|r| r.hostname.as_deref() == Some(ident) || r.name == ident)
+                                .and_then(|r| r.hostname.clone().or_else(|| Some(r.name.clone())))
+                                .or_else(|| Some(ident.to_string()))
+                        })
+                        .or_else(|| snap.lookup_pod_ip(v4).and_then(|r| r.hostname.clone()))
                         .unwrap_or_else(|| {
                             let o = v4.octets();
                             format!("{}-{}-{}-{}", o[0], o[1], o[2], o[3])
@@ -627,14 +637,16 @@ fn resolve_service_query(qname: &str) -> Option<ParsedServiceQuery> {
             })
         }
         // <hostname>.<svc>.<ns>.svc.(cluster|tachyk).local (headless/subdomain pod DNS)
-        [host, svc, ns, "svc", "cluster" | "tachyk", "local"] => Some(ParsedServiceQuery {
-            service: (*svc).to_string(),
-            namespace: (*ns).to_string(),
-            pod_hostname: Some((*host).to_string()),
-            srv_port: None,
-            srv_proto: None,
-            explicit_svc_domain: true,
-        }),
+        [host, svc, ns, "svc", "cluster" | "tachyk", "local"] | [host, svc, ns, "svc"] => {
+            Some(ParsedServiceQuery {
+                service: (*svc).to_string(),
+                namespace: (*ns).to_string(),
+                pod_hostname: Some((*host).to_string()),
+                srv_port: None,
+                srv_proto: None,
+                explicit_svc_domain: true,
+            })
+        }
         // <svc>.<ns>.svc.(cluster|tachyk).local
         [svc, ns, "svc", "cluster" | "tachyk", "local"] => Some(ParsedServiceQuery {
             service: (*svc).to_string(),
@@ -1378,5 +1390,14 @@ nameserver 1.1.1.1
             );
             servers.push(dns);
         }
+    }
+
+    #[test]
+    fn resolves_four_label_pod_subdomain_query() {
+        let parsed = resolve_service_query("web-0.nginx.default.svc").unwrap();
+        assert_eq!(parsed.pod_hostname.as_deref(), Some("web-0"));
+        assert_eq!(parsed.service, "nginx");
+        assert_eq!(parsed.namespace, "default");
+        assert!(parsed.explicit_svc_domain);
     }
 }

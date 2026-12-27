@@ -739,23 +739,48 @@ fn decode_namespace(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), Str
             }
             (3, 2) => {
                 let mut sr = PbReader::new(r.read_bytes()?);
-                let mut phase = String::new();
+                let mut status = Map::new();
+                let mut conditions = Vec::new();
                 while !sr.is_eof() {
                     let (sf, swt) = sr.read_tag()?;
-                    if sf == 1 && swt == 2 {
-                        phase = sr.read_string()?;
-                    } else {
-                        sr.skip_field(swt)?;
+                    match (sf, swt) {
+                        (1, 2) => insert_non_empty(&mut status, "phase", sr.read_string()?),
+                        (2, 2) => conditions.push(decode_namespace_condition(sr.read_bytes()?)?),
+                        _ => sr.skip_field(swt)?,
                     }
                 }
-                if !phase.is_empty() {
-                    root.insert("status".to_string(), json!({ "phase": phase }));
+                if !conditions.is_empty() {
+                    status.insert("conditions".to_string(), Value::Array(conditions));
+                }
+                if !status.is_empty() {
+                    root.insert("status".to_string(), Value::Object(status));
                 }
             }
             _ => r.skip_field(wt)?,
         }
     }
     Ok(())
+}
+
+fn decode_namespace_condition(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut cond = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut cond, "type", r.read_string()?),
+            (2, 2) => insert_non_empty(&mut cond, "status", r.read_string()?),
+            (4, 2) => {
+                if let Some(ts) = decode_time_rfc3339(r.read_bytes()?)? {
+                    cond.insert("lastTransitionTime".to_string(), Value::String(ts));
+                }
+            }
+            (5, 2) => insert_non_empty(&mut cond, "reason", r.read_string()?),
+            (6, 2) => insert_non_empty(&mut cond, "message", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(cond))
 }
 
 fn decode_service_account(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
@@ -5810,6 +5835,92 @@ fn decode_job_condition(buf: &[u8]) -> Result<Value, String> {
     Ok(Value::Object(m))
 }
 
+fn decode_pod_failure_policy(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut rules = Vec::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                let mut rr = PbReader::new(r.read_bytes()?);
+                let mut rule = Map::new();
+                let mut on_pod_conditions = Vec::new();
+                while !rr.is_eof() {
+                    let (rf, rwt) = rr.read_tag()?;
+                    match (rf, rwt) {
+                        (1, 2) => insert_non_empty(&mut rule, "action", rr.read_string()?),
+                        (2, 2) => {
+                            let mut er = PbReader::new(rr.read_bytes()?);
+                            let mut oec = Map::new();
+                            let mut values = Vec::new();
+                            while !er.is_eof() {
+                                let (ef, ewt) = er.read_tag()?;
+                                match (ef, ewt) {
+                                    (1, 2) => insert_non_empty(
+                                        &mut oec,
+                                        "containerName",
+                                        er.read_string()?,
+                                    ),
+                                    (2, 2) => {
+                                        insert_non_empty(&mut oec, "operator", er.read_string()?)
+                                    }
+                                    (3, 0) => values.push(json!(er.read_varint()? as i32)),
+                                    (3, 2) => {
+                                        let mut pr = PbReader::new(er.read_bytes()?);
+                                        while !pr.is_eof() {
+                                            values.push(json!(pr.read_varint()? as i32));
+                                        }
+                                    }
+                                    _ => er.skip_field(ewt)?,
+                                }
+                            }
+                            if !values.is_empty() {
+                                oec.insert("values".to_string(), Value::Array(values));
+                            }
+                            if !oec.is_empty() {
+                                rule.insert("onExitCodes".to_string(), Value::Object(oec));
+                            }
+                        }
+                        (3, 2) => {
+                            let mut cr = PbReader::new(rr.read_bytes()?);
+                            let mut pat = Map::new();
+                            while !cr.is_eof() {
+                                let (cf, cwt) = cr.read_tag()?;
+                                match (cf, cwt) {
+                                    (1, 2) => insert_non_empty(&mut pat, "type", cr.read_string()?),
+                                    (2, 2) => {
+                                        insert_non_empty(&mut pat, "status", cr.read_string()?)
+                                    }
+                                    _ => cr.skip_field(cwt)?,
+                                }
+                            }
+                            if !pat.is_empty() {
+                                on_pod_conditions.push(Value::Object(pat));
+                            }
+                        }
+                        _ => rr.skip_field(rwt)?,
+                    }
+                }
+                if !on_pod_conditions.is_empty() {
+                    rule.insert(
+                        "onPodConditions".to_string(),
+                        Value::Array(on_pod_conditions),
+                    );
+                }
+                if !rule.is_empty() {
+                    rules.push(Value::Object(rule));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    let mut out = Map::new();
+    if !rules.is_empty() {
+        out.insert("rules".to_string(), Value::Array(rules));
+    }
+    Ok(Value::Object(out))
+}
+
 fn decode_job(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
     let mut r = PbReader::new(raw);
     while !r.is_eof() {
@@ -5869,6 +5980,12 @@ fn decode_job(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
                         (9, 2) => insert_non_empty(&mut spec, "completionMode", sr.read_string()?),
                         (10, 0) => {
                             spec.insert("suspend".to_string(), Value::Bool(sr.read_varint()? != 0));
+                        }
+                        (11, 2) => {
+                            let pfp = decode_pod_failure_policy(sr.read_bytes()?)?;
+                            if pfp.as_object().is_some_and(|o| !o.is_empty()) {
+                                spec.insert("podFailurePolicy".to_string(), pfp);
+                            }
                         }
                         (12, 0) => {
                             spec.insert(
@@ -9028,6 +9145,49 @@ mod tests {
         assert_eq!(
             val["spec"]["versions"][0]["selectableFields"][0]["jsonPath"],
             ".hostPort"
+        );
+    }
+
+    #[test]
+    fn decodes_namespace_status_conditions_protobuf() {
+        let mut meta = Vec::new();
+        write_bytes_field(&mut meta, 1, b"ns-status-test");
+
+        let mut ts = Vec::new();
+        write_varint_field(&mut ts, 1, 1_700_000_000);
+
+        let mut cond = Vec::new();
+        write_bytes_field(&mut cond, 1, b"StatusUpdate");
+        write_bytes_field(&mut cond, 2, b"True");
+        write_bytes_field(&mut cond, 4, &ts);
+        write_bytes_field(&mut cond, 5, b"E2E");
+        write_bytes_field(&mut cond, 6, b"Updated by test");
+
+        let mut status = Vec::new();
+        write_bytes_field(&mut status, 1, b"Active");
+        write_bytes_field(&mut status, 2, &cond);
+
+        let mut raw = Vec::new();
+        write_bytes_field(&mut raw, 1, &meta);
+        write_bytes_field(&mut raw, 3, &status);
+
+        let env = wrap_unknown("v1", "Namespace", &raw);
+        let val = decode_request_body(Some(K8S_PROTOBUF_CONTENT_TYPE), &env, "v1", "Namespace")
+            .expect("decode Namespace with status.conditions");
+        assert_eq!(val["status"]["phase"], "Active");
+        let conds = val["status"]["conditions"]
+            .as_array()
+            .expect("conditions array");
+        assert_eq!(conds.len(), 1);
+        assert_eq!(conds[0]["type"], "StatusUpdate");
+        assert_eq!(conds[0]["status"], "True");
+        assert_eq!(conds[0]["reason"], "E2E");
+        assert_eq!(conds[0]["message"], "Updated by test");
+        assert!(
+            conds[0]["lastTransitionTime"]
+                .as_str()
+                .unwrap()
+                .starts_with("2023-11-14T")
         );
     }
 }

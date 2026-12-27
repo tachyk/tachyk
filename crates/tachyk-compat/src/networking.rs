@@ -218,6 +218,10 @@ impl ServiceNetworkAllocator {
                 spec_map.remove("clusterIPs");
                 spec_map.remove("ipFamilies");
                 spec_map.remove("ipFamilyPolicy");
+                spec_map.remove("internalTrafficPolicy");
+                spec_map.remove("externalTrafficPolicy");
+                spec_map.remove("allocateLoadBalancerNodePorts");
+                spec_map.remove("healthCheckNodePort");
                 if let Some(ports) = spec_map.get_mut("ports").and_then(Value::as_array_mut) {
                     for p in ports {
                         if let Some(pm) = p.as_object_mut() {
@@ -413,6 +417,7 @@ fn delete_service_ip_address(store: &Store, svc_obj: &Value) {
 /// and tachyk-net EndpointRegistry after a Service mutation.
 fn delete_controller_managed_slices(
     store: &Store,
+    registry: &EndpointRegistry,
     ns: &str,
     svc_name: &str,
     keep_names: &[String],
@@ -441,6 +446,9 @@ fn delete_controller_managed_slices(
             .unwrap_or("");
         if !keep_names.iter().any(|k| k == name) {
             let _ = store.delete(&entry.key);
+            if let Ok(key_str) = std::str::from_utf8(&entry.key) {
+                registry.remove_k8s_endpoint_slice(key_str);
+            }
         }
     }
 }
@@ -457,13 +465,14 @@ pub(crate) fn reconcile_service(
     if let Some((ens, ename, target)) = extract_external_name(svc_obj) {
         registry.upsert_external_name(ens, ename, target);
         registry.remove_service(&format!("services/{ns}/{svc_name}"));
+        registry.remove_k8s_service(&format!("k8s/v1/services/{ns}/{svc_name}"));
     } else {
         registry.remove_external_name(ns, svc_name);
         if let Some((key, net_svc)) = k8s_json_to_net_service(svc_obj) {
             registry.upsert_service(key, net_svc);
         }
     }
-    if let Ok(raw) = serde_json::to_vec(svc_obj) {
+    if !is_external_name && let Ok(raw) = serde_json::to_vec(svc_obj) {
         registry.upsert_k8s_service_json(format!("k8s/v1/services/{ns}/{svc_name}"), &raw);
     }
 
@@ -472,7 +481,7 @@ pub(crate) fn reconcile_service(
     if is_external_name {
         let ep_key = format!("k8s/v1/endpoints/{ns}/{svc_name}");
         let _ = store.delete(ep_key.as_bytes());
-        delete_controller_managed_slices(store, ns, svc_name, &[]);
+        delete_controller_managed_slices(store, registry, ns, svc_name, &[]);
         return;
     }
 
@@ -718,7 +727,7 @@ pub(crate) fn reconcile_service(
             written_slice_names.push(slice_name);
         }
     }
-    delete_controller_managed_slices(store, ns, svc_name, &written_slice_names);
+    delete_controller_managed_slices(store, registry, ns, svc_name, &written_slice_names);
 }
 
 /// Mirrors a custom (selectorless or standalone) `v1/Endpoints` resource into a
@@ -919,7 +928,7 @@ pub(crate) fn on_service_deleted(
     registry.remove_external_name(ns, svc_name);
     let ep_key = format!("k8s/v1/endpoints/{ns}/{svc_name}");
     let _ = store.delete(ep_key.as_bytes());
-    delete_controller_managed_slices(store, ns, svc_name, &[]);
+    delete_controller_managed_slices(store, registry, ns, svc_name, &[]);
 }
 
 /// Syncs a Pod mutation into EndpointRegistry and reconciles all Services in the Pod's namespace.
@@ -1709,5 +1718,97 @@ mod tests {
         assert_eq!(eps[0]["targetRef"]["name"], "pod2");
         assert_eq!(slice["ports"][0]["port"], 3001);
         assert_eq!(slice["ports"][0]["protocol"], "UDP");
+    }
+
+    #[test]
+    fn external_name_transition_clears_ip_nodeport_and_registry_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let registry = EndpointRegistry::new();
+        let alloc = ServiceNetworkAllocator::new(DEFAULT_SERVICE_CIDR);
+
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "backend-1",
+                "namespace": "default",
+                "uid": "u1",
+                "labels": { "app": "ext-test" }
+            },
+            "spec": { "containers": [{ "name": "c", "ports": [{ "containerPort": 80 }] }] },
+            "status": {
+                "phase": "Running",
+                "podIP": "10.244.0.9",
+                "conditions": [{ "type": "Ready", "status": "True" }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/default/backend-1".to_vec(),
+                serde_json::to_vec(&pod).unwrap(),
+            )
+            .unwrap();
+
+        let mut svc = json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "tr-svc", "namespace": "default", "uid": "s-tr" },
+            "spec": {
+                "type": "NodePort",
+                "selector": { "app": "ext-test" },
+                "internalTrafficPolicy": "Cluster",
+                "externalTrafficPolicy": "Cluster",
+                "ports": [{ "port": 80, "targetPort": 80 }]
+            }
+        });
+        alloc.allocate_for_service(&mut svc);
+        assert!(svc["spec"]["clusterIP"].as_str().is_some());
+        assert!(svc["spec"]["ports"][0]["nodePort"].as_u64().is_some());
+        reconcile_service(
+            &store,
+            &registry,
+            "default",
+            "tr-svc",
+            &svc,
+            "2026-01-01T00:00:00Z",
+        );
+        assert!(
+            registry
+                .snapshot()
+                .get_service("default", "tr-svc")
+                .is_some()
+        );
+
+        // Transition NodePort -> ExternalName
+        svc["spec"]["type"] = json!("ExternalName");
+        svc["spec"]["externalName"] = json!("example.com");
+        svc["spec"].as_object_mut().unwrap().remove("selector");
+        alloc.allocate_for_service_update(Some("NodePort"), &mut svc);
+        assert!(svc["spec"].get("clusterIP").is_none());
+        assert!(svc["spec"].get("internalTrafficPolicy").is_none());
+        assert!(svc["spec"].get("externalTrafficPolicy").is_none());
+        assert!(svc["spec"]["ports"][0].get("nodePort").is_none());
+
+        reconcile_service(
+            &store,
+            &registry,
+            "default",
+            "tr-svc",
+            &svc,
+            "2026-01-01T00:00:01Z",
+        );
+        let snap = registry.snapshot();
+        assert_eq!(
+            snap.get_external_name("default", "tr-svc"),
+            Some("example.com")
+        );
+        assert!(snap.get_service("default", "tr-svc").is_none());
+        assert!(store.get(b"k8s/v1/endpoints/default/tr-svc").is_none());
+        assert!(
+            store
+                .get(b"k8s/discovery.k8s.io/v1/endpointslices/default/tr-svc")
+                .is_none()
+        );
     }
 }

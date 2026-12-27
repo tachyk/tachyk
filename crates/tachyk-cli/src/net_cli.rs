@@ -253,7 +253,7 @@ pub async fn run_svc_cmd(
 pub async fn run_net_daemon(
     addr: String,
     dns_bind: SocketAddr,
-    proxy_bind: SocketAddr,
+    proxy_bind: Option<SocketAddr>,
     proxy_service: Option<String>,
     enable_sockmap: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -274,12 +274,20 @@ pub async fn run_net_daemon(
     } else {
         None
     };
-    let proxy = L4ProxyServer::bind_with_sockmap(
-        proxy_bind,
-        Arc::clone(&registry),
-        target_svc,
-        sockmap_dp.clone(),
-    )?;
+    let effective_proxy_bind = proxy_bind.or_else(|| {
+        target_svc
+            .as_ref()
+            .map(|_| SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)))
+    });
+    let proxy = match effective_proxy_bind {
+        Some(bind_addr) => Some(L4ProxyServer::bind_with_sockmap(
+            bind_addr,
+            Arc::clone(&registry),
+            target_svc,
+            sockmap_dp.clone(),
+        )?),
+        None => None,
+    };
     let svc_proxy = ServiceProxyReconciler::new(
         Arc::clone(&registry),
         ServiceProxyConfig {
@@ -299,7 +307,10 @@ pub async fn run_net_daemon(
         dns.worker_count(),
         dns.has_tcp(),
         upstream_dns,
-        proxy.local_addr(),
+        proxy
+            .as_ref()
+            .map(|p| p.local_addr().to_string())
+            .unwrap_or_else(|| "disabled".to_string()),
         caps.active_dataplane,
         caps.service_dataplane,
         caps.cap_bpf,
@@ -336,11 +347,15 @@ pub async fn run_net_daemon(
     });
 
     let proxy_task = tokio::spawn(async move {
-        let _ = proxy
-            .serve(async move {
-                let _ = rx_proxy.recv().await;
-            })
-            .await;
+        if let Some(proxy) = proxy {
+            let _ = proxy
+                .serve(async move {
+                    let _ = rx_proxy.recv().await;
+                })
+                .await;
+        } else {
+            let _ = rx_proxy.recv().await;
+        }
     });
 
     let svc_proxy_task = tokio::spawn(async move {

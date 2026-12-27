@@ -124,6 +124,70 @@ pub(crate) fn cluster_root_ca_pem() -> &'static str {
     cluster_tls_bundle().ca_cert_pem.as_str()
 }
 
+pub(crate) fn front_proxy_client_credentials() -> (&'static str, &'static str) {
+    let b = cluster_tls_bundle();
+    (
+        b.front_proxy_client_cert_pem.as_str(),
+        b.front_proxy_client_key_pem.as_str(),
+    )
+}
+
+/// Ensures the `kube-system/extension-apiserver-authentication` ConfigMap exists and matches
+/// the active cluster Root CA so aggregated API servers can verify front-proxy mTLS headers.
+pub(crate) fn ensure_extension_apiserver_auth_configmap(store: &Store) {
+    let key = "k8s/v1/configmaps/kube-system/extension-apiserver-authentication";
+    let ca_pem = cluster_root_ca_pem();
+    let data = json!({
+        "client-ca-file": ca_pem,
+        "requestheader-client-ca-file": ca_pem,
+        "requestheader-allowed-names": r#"["front-proxy-client"]"#,
+        "requestheader-username-headers": r#"["X-Remote-User"]"#,
+        "requestheader-group-headers": r#"["X-Remote-Group"]"#,
+        "requestheader-extra-headers-prefix": r#"["X-Remote-Extra-"]"#,
+    });
+    if let Some(existing) = store.get(key.as_bytes()) {
+        if let Ok(mut obj) = serde_json::from_slice::<Value>(&existing.value) {
+            if obj
+                .get("data")
+                .and_then(|d| d.get("requestheader-client-ca-file"))
+                .and_then(Value::as_str)
+                == Some(ca_pem)
+            {
+                return;
+            }
+            if let Some(root) = obj.as_object_mut() {
+                root.insert("data".to_string(), data);
+                if let Some(md) = root.get_mut("metadata").and_then(Value::as_object_mut) {
+                    md.insert(
+                        "resourceVersion".to_string(),
+                        Value::String((store.current_revision() + 1).to_string()),
+                    );
+                }
+            }
+            if let Ok(encoded) = serde_json::to_vec(&obj) {
+                let _ = store.put(key.as_bytes().to_vec(), encoded);
+            }
+        }
+        return;
+    }
+    let ts = now_rfc3339();
+    let obj = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": "extension-apiserver-authentication",
+            "namespace": "kube-system",
+            "uid": synthetic_uid("cm:kube-system:extension-apiserver-authentication"),
+            "creationTimestamp": ts,
+            "labels": {
+                "kubernetes.io/metadata.name": "kube-system",
+            }
+        },
+        "data": data
+    });
+    put_if_missing(store, key, obj);
+}
+
 pub(crate) fn cluster_tls_server_config() -> Arc<rustls::ServerConfig> {
     Arc::clone(&cluster_tls_bundle().server_config)
 }
@@ -209,6 +273,7 @@ pub(crate) fn bootstrap_cluster_resources(store: &Store) {
         ensure_default_service_account_with(store, ns, true);
         ensure_kube_root_ca_configmap(store, ns);
     }
+    ensure_extension_apiserver_auth_configmap(store);
 
     // Bootstrap default/kubernetes Service (10.96.0.1:443 -> 6443)
     let svc_key = "k8s/v1/services/default/kubernetes";

@@ -97,7 +97,7 @@ static UID_SEQ: AtomicU64 = AtomicU64::new(1);
 const K8S_PREFIX: &str = "k8s/";
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const WATCH_BROADCAST_CAPACITY: usize = 4096;
-const WATCH_HISTORY_CAPACITY: usize = 4096;
+const WATCH_HISTORY_CAPACITY: usize = 32768;
 const WATCH_CLIENT_CHANNEL_CAPACITY: usize = 512;
 
 /// Optional authentication and RBAC policy configuration for the Kubernetes HTTP shim.
@@ -1553,8 +1553,18 @@ where
     let admission = AdmissionRegistry::new();
     admission.load_from_store(&store);
     bootstrap_cluster_resources(&store);
-    let listen_port = listener.local_addr().map(|a| a.port()).unwrap_or(6443);
-    let token_signer = Arc::new(TokenSigner::new_random());
+    let local_addr = listener.local_addr().ok();
+    let listen_port = local_addr.map(|a| a.port()).unwrap_or(6443);
+    let issuer_host = match local_addr.map(|a| a.ip()) {
+        Some(ip) if !ip.is_unspecified() => ip.to_string(),
+        _ => crate::bootstrap::detect_local_node_ip(),
+    };
+    let issuer = if issuer_host.contains(':') {
+        format!("https://[{issuer_host}]:{listen_port}")
+    } else {
+        format!("https://{issuer_host}:{listen_port}")
+    };
+    let token_signer = Arc::new(TokenSigner::new_with_issuer(issuer));
     let node_proj_stop =
         spawn_native_node_projector(Arc::clone(&store), Arc::clone(&token_signer), listen_port);
     let pod_proj_stop = spawn_native_pod_status_projector(
@@ -1987,6 +1997,29 @@ fn validate_configmap_or_secret(
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_priority_class_update(obj: &Value, old_obj: Option<&Value>) -> Result<(), String> {
+    let Some(old) = old_obj else {
+        return Ok(());
+    };
+    let old_val = old.get("value").and_then(Value::as_i64);
+    let new_val = obj.get("value").and_then(Value::as_i64);
+    if old_val != new_val {
+        return Err(
+            "PriorityClass is invalid: value: Forbidden: may not be changed in an update"
+                .to_string(),
+        );
+    }
+    let old_pp = old.get("preemptionPolicy").and_then(Value::as_str);
+    let new_pp = obj.get("preemptionPolicy").and_then(Value::as_str);
+    if old_pp.is_some() && old_pp != new_pp {
+        return Err(
+            "PriorityClass is invalid: preemptionPolicy: Forbidden: may not be changed in an update"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -3230,7 +3263,7 @@ async fn dispatch_request(
                         "details".to_string(),
                         json!({
                             "causes": [{
-                                "type": "DisruptionBudget",
+                                "reason": "DisruptionBudget",
                                 "message": msg
                             }]
                         }),
@@ -5333,6 +5366,18 @@ async fn dispatch_request(
                     keep_alive,
                 );
             }
+            if route.group == "scheduling.k8s.io/v1"
+                && route.plural == "priorityclasses"
+                && let Err(msg) = validate_priority_class_update(&obj, old_obj.as_ref())
+            {
+                let err = k8s_status_error(422, "Invalid", &msg);
+                return json_value_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &err,
+                    version,
+                    keep_alive,
+                );
+            }
             if route.group == "v1" && route.plural == "pods" {
                 apply_pod_container_defaults(&mut obj);
             }
@@ -5654,6 +5699,18 @@ async fn dispatch_request(
             };
             if route.group == "v1"
                 && let Err(msg) = validate_configmap_or_secret(route.plural, &obj, old_obj.as_ref())
+            {
+                let err = k8s_status_error(422, "Invalid", &msg);
+                return json_value_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &err,
+                    version,
+                    keep_alive,
+                );
+            }
+            if route.group == "scheduling.k8s.io/v1"
+                && route.plural == "priorityclasses"
+                && let Err(msg) = validate_priority_class_update(&obj, old_obj.as_ref())
             {
                 let err = k8s_status_error(422, "Invalid", &msg);
                 return json_value_response(
@@ -6031,7 +6088,7 @@ async fn dispatch_request(
             if route.group == "v1" && route.plural == "pods" {
                 let was_deleting = has_deletion_timestamp(&obj);
                 set_deletion_timestamp(&mut obj, &ts);
-                set_pod_deletion_grace_period(&mut obj, &query, &body_bytes);
+                let grace = set_pod_deletion_grace_period(&mut obj, &query, &body_bytes);
                 if !was_deleting {
                     bump_generation(&mut obj);
                 }
@@ -6039,6 +6096,105 @@ async fn dispatch_request(
                 let encoded = serde_json::to_vec(&obj).unwrap_or_default();
                 if let Ok(rec) = store.put(key.as_bytes().to_vec(), encoded) {
                     set_resource_version(&mut obj, rec.revision);
+                }
+                let has_node = obj
+                    .get("spec")
+                    .and_then(|s| s.get("nodeName"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                let is_terminal = matches!(
+                    obj.get("status")
+                        .and_then(|s| s.get("phase"))
+                        .and_then(Value::as_str),
+                    Some("Succeeded" | "Failed")
+                );
+                if !was_deleting && grace > 0 && has_node && !is_terminal {
+                    if let Some(ns_name) = ns {
+                        let term_key = format!("pod_terminated/{ns_name}/{name}");
+                        let _ = store.delete(term_key.as_bytes());
+                        let had_native = store
+                            .get(format!("pods/{ns_name}/{name}").as_bytes())
+                            .is_some();
+                        delete_bridged_native_pod(store, ns_name, name);
+                        let state_bg = Arc::clone(&state);
+                        let key_bg = key.clone();
+                        let ns_bg = ns_name.to_string();
+                        let name_bg = name.to_string();
+                        let obj_bg = obj.clone();
+                        let deleted_uid_bg = extract_uid(&obj);
+                        let owner_uids_bg = extract_owner_uids(&obj);
+                        let max_wait = Duration::from_secs(if had_native {
+                            (grace as u64).clamp(1, 30)
+                        } else {
+                            1
+                        });
+                        tokio::spawn(async move {
+                            let min_visible = Duration::from_millis(400);
+                            let start = tokio::time::Instant::now();
+                            let deadline = start + max_wait;
+                            loop {
+                                let elapsed = start.elapsed();
+                                let agent_done = state_bg.store.get(term_key.as_bytes()).is_some();
+                                if elapsed >= min_visible && (agent_done || !had_native) {
+                                    break;
+                                }
+                                if tokio::time::Instant::now() >= deadline {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                            let _ = state_bg.store.delete(term_key.as_bytes());
+                            let still_same = state_bg
+                                .store
+                                .get(key_bg.as_bytes())
+                                .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+                                .is_some_and(|cur| {
+                                    has_deletion_timestamp(&cur)
+                                        && extract_uid(&cur) == deleted_uid_bg
+                                });
+                            if !still_same {
+                                return;
+                            }
+                            let _ = state_bg.store.delete(key_bg.as_bytes());
+                            let now_ts = rfc3339_now();
+                            sync_after_delete(
+                                &state_bg,
+                                "v1",
+                                "pods",
+                                Some(&ns_bg),
+                                &name_bg,
+                                &obj_bg,
+                                &now_ts,
+                            );
+                            if let Some(uid) = deleted_uid_bg {
+                                if policy == PropagationPolicy::Orphan {
+                                    orphan_dependents(&state_bg.store, &uid);
+                                } else {
+                                    cascade_delete_dependents(
+                                        &state_bg.store,
+                                        &state_bg.crds,
+                                        &state_bg.admission,
+                                        &uid,
+                                        &now_ts,
+                                    );
+                                }
+                            }
+                            try_finalize_terminating_namespace(
+                                &state_bg.store,
+                                &state_bg.crds,
+                                &state_bg.admission,
+                                &ns_bg,
+                                &now_ts,
+                            );
+                            try_finalize_foreground_owners(
+                                &state_bg.store,
+                                &state_bg.crds,
+                                &state_bg.admission,
+                                &owner_uids_bg,
+                            );
+                        });
+                    }
+                    return json_value_response(StatusCode::OK, &obj, version, keep_alive);
                 }
             }
 
@@ -7452,7 +7608,7 @@ fn set_pod_deletion_grace_period(
     obj: &mut Value,
     query: &HashMap<String, String>,
     body_bytes: &[u8],
-) {
+) -> i64 {
     let from_query = query
         .get("gracePeriodSeconds")
         .and_then(|s| s.parse::<i64>().ok())
@@ -7469,9 +7625,14 @@ fn set_pod_deletion_grace_period(
         .filter(|g| *g >= 0);
     let grace = from_query.or(from_body).or(from_spec).unwrap_or(30);
     if let Some(m) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
-        m.entry("deletionGracePeriodSeconds".to_string())
-            .or_insert_with(|| json!(grace));
+        if let Some(explicit) = from_query.or(from_body) {
+            m.insert("deletionGracePeriodSeconds".to_string(), json!(explicit));
+        } else {
+            m.entry("deletionGracePeriodSeconds".to_string())
+                .or_insert_with(|| json!(grace));
+        }
     }
+    grace
 }
 
 fn set_resource_version(obj: &mut Value, rev: u64) {
@@ -11192,6 +11353,91 @@ mod tests {
         assert_eq!(del_pod["metadata"]["deletionGracePeriodSeconds"], 15);
         assert_eq!(del_pod["metadata"]["generation"], 2);
 
+        // 4. Scheduled Running pod without finalizers stays queryable during graceful delete
+        //    with deletionTimestamp and bumped generation, then disappears after grace/termination.
+        let node = json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": { "name": "grace-node-1" },
+            "status": {
+                "allocatable": { "cpu": "4", "memory": "8Gi", "pods": "110" },
+                "conditions": [{ "type": "Ready", "status": "True" }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/nodes/_cluster/grace-node-1".to_vec(),
+                serde_json::to_vec(&node).unwrap(),
+            )
+            .unwrap();
+        let pod2 = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "grace-pod", "generation": 50 },
+            "spec": {
+                "terminationGracePeriodSeconds": 30,
+                "containers": [{ "name": "app", "image": "busybox:1.36" }]
+            }
+        });
+        let (st_c2, body_c2) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(&pod2.to_string()),
+        )
+        .await;
+        assert_eq!(st_c2, 201, "{body_c2}");
+        let (st_d2, body_d2) = http_req(
+            addr,
+            "DELETE",
+            "/api/v1/namespaces/default/pods/grace-pod",
+            None,
+        )
+        .await;
+        assert_eq!(st_d2, 200, "{body_d2}");
+        let del_grace: Value = serde_json::from_str(&body_d2).unwrap();
+        assert!(del_grace["metadata"]["deletionTimestamp"].is_string());
+        assert_eq!(del_grace["metadata"]["generation"], 2);
+
+        let (st_g2, body_g2) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/grace-pod",
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_g2, 200,
+            "gracefully deleted pod should remain queryable: {body_g2}"
+        );
+        let got_grace: Value = serde_json::from_str(&body_g2).unwrap();
+        assert!(got_grace["metadata"]["deletionTimestamp"].is_string());
+        assert_eq!(got_grace["metadata"]["generation"], 2);
+
+        // Simulate agent completing preStop/stop and writing pod_terminated marker.
+        store
+            .put(b"pod_terminated/default/grace-pod".to_vec(), b"1".to_vec())
+            .unwrap();
+        let mut gone = false;
+        for _ in 0..30 {
+            let (st_check, _) = http_req(
+                addr,
+                "GET",
+                "/api/v1/namespaces/default/pods/grace-pod",
+                None,
+            )
+            .await;
+            if st_check == 404 {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            gone,
+            "gracefully deleted pod should be finalized once agent finishes"
+        );
+
         let _ = tx.send(());
         let _ = srv.await;
     }
@@ -11512,7 +11758,7 @@ Connection: close
         assert_eq!(st, 429, "expected 429 eviction blocked: {body}");
         let err_val: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
-            err_val["details"]["causes"][0]["type"],
+            err_val["details"]["causes"][0]["reason"],
             json!("DisruptionBudget"),
             "missing DisruptionBudget cause: {body}"
         );
@@ -12968,6 +13214,202 @@ Connection: close
             code, 503,
             "expected 503 without backing endpoints: {proxy_body}"
         );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn priority_class_rejects_immutable_value_and_preemption_policy_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).expect("store"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let pc = r#"{"apiVersion":"scheduling.k8s.io/v1","kind":"PriorityClass","metadata":{"name":"imm-pc"},"value":1000,"preemptionPolicy":"PreemptLowerPriority","description":"initial"}"#;
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/apis/scheduling.k8s.io/v1/priorityclasses",
+            Some(pc),
+        )
+        .await;
+        assert_eq!(st, 201, "create PriorityClass: {body}");
+
+        let (st, body) = http_req_with_headers(
+            addr,
+            "PATCH",
+            "/apis/scheduling.k8s.io/v1/priorityclasses/imm-pc",
+            &[("Content-Type", "application/merge-patch+json")],
+            Some(r#"{"value":2000}"#),
+        )
+        .await;
+        assert_eq!(st, 422, "patch immutable value must fail: {body}");
+
+        let pc_bad = r#"{"apiVersion":"scheduling.k8s.io/v1","kind":"PriorityClass","metadata":{"name":"imm-pc"},"value":2000,"preemptionPolicy":"PreemptLowerPriority","description":"initial"}"#;
+        let (st, body) = http_req(
+            addr,
+            "PUT",
+            "/apis/scheduling.k8s.io/v1/priorityclasses/imm-pc",
+            Some(pc_bad),
+        )
+        .await;
+        assert_eq!(st, 422, "put immutable value must fail: {body}");
+
+        let (st, body) = http_req_with_headers(
+            addr,
+            "PATCH",
+            "/apis/scheduling.k8s.io/v1/priorityclasses/imm-pc",
+            &[("Content-Type", "application/merge-patch+json")],
+            Some(r#"{"description":"updated"}"#),
+        )
+        .await;
+        assert_eq!(st, 200, "patch mutable description must succeed: {body}");
+        assert!(body.contains(r#""description":"updated""#));
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn flowschema_crud_status_delete_and_delete_collection_lifecycle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).expect("store"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let tmpl = r#"{"apiVersion":"flowcontrol.apiserver.k8s.io/v1","kind":"FlowSchema","metadata":{"generateName":"e2e-fs-","labels":{"e2e-fs":"lbl1"}},"spec":{"matchingPrecedence":10000,"priorityLevelConfiguration":{"name":"global-default"}}}"#;
+        let mut names = Vec::new();
+        for _ in 0..3 {
+            let (st, body) = http_req(
+                addr,
+                "POST",
+                "/apis/flowcontrol.apiserver.k8s.io/v1/flowschemas",
+                Some(tmpl),
+            )
+            .await;
+            assert_eq!(st, 201, "create FlowSchema: {body}");
+            let v: Value = serde_json::from_str(&body).expect("json");
+            names.push(v["metadata"]["name"].as_str().expect("name").to_string());
+        }
+        let target = &names[2];
+
+        // Patch /status and PUT /status
+        let (st, body) = http_req_with_headers(
+            addr,
+            "PATCH",
+            &format!("/apis/flowcontrol.apiserver.k8s.io/v1/flowschemas/{target}/status"),
+            &[("Content-Type", "application/merge-patch+json")],
+            Some(r#"{"status":{"conditions":[{"type":"PatchStatusFailed","status":"False","reason":"e2e"}]}}"#),
+        )
+        .await;
+        assert_eq!(st, 200, "patch flowschema status: {body}");
+
+        let (st, body) = http_req(
+            addr,
+            "DELETE",
+            &format!("/apis/flowcontrol.apiserver.k8s.io/v1/flowschemas/{target}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "delete flowschema: {body}");
+
+        let (st, body) = http_req(
+            addr,
+            "GET",
+            &format!("/apis/flowcontrol.apiserver.k8s.io/v1/flowschemas/{target}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, 404, "deleted flowschema must return 404: {body}");
+
+        let (st, body) = http_req(
+            addr,
+            "DELETE",
+            "/apis/flowcontrol.apiserver.k8s.io/v1/flowschemas?labelSelector=e2e-fs%3Dlbl1",
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "deleteCollection flowschemas: {body}");
+
+        let (st, body) = http_req(
+            addr,
+            "GET",
+            "/apis/flowcontrol.apiserver.k8s.io/v1/flowschemas?labelSelector=e2e-fs%3Dlbl1",
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "list after deleteCollection: {body}");
+        let list: Value = serde_json::from_str(&body).expect("list json");
+        assert!(list["items"].as_array().expect("items").is_empty());
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn namespace_status_patch_and_put_preserve_conditions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).expect("store"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces",
+            Some(r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"ns-cond-e2e"}}"#),
+        )
+        .await;
+        assert_eq!(st, 201, "create ns: {body}");
+
+        let (st, body) = http_req_with_headers(
+            addr,
+            "PATCH",
+            "/api/v1/namespaces/ns-cond-e2e/status",
+            &[("Content-Type", "application/merge-patch+json")],
+            Some(r#"{"status":{"conditions":[{"type":"StatusPatch","status":"True","reason":"E2E","message":"Patched"}]}}"#),
+        )
+        .await;
+        assert_eq!(st, 200, "patch ns status: {body}");
+        let patched: Value = serde_json::from_str(&body).expect("patched json");
+        assert_eq!(patched["status"]["conditions"][0]["type"], "StatusPatch");
+
+        let (st, body) = http_req(
+            addr,
+            "PUT",
+            "/api/v1/namespaces/ns-cond-e2e/status",
+            Some(r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"ns-cond-e2e"},"status":{"phase":"Active","conditions":[{"type":"StatusPatch","status":"True","reason":"E2E","message":"Patched"},{"type":"StatusUpdate","status":"True","reason":"E2E","message":"Updated"}]}}"#),
+        )
+        .await;
+        assert_eq!(st, 200, "put ns status: {body}");
+        let updated: Value = serde_json::from_str(&body).expect("updated json");
+        let conds = updated["status"]["conditions"]
+            .as_array()
+            .expect("conditions");
+        assert_eq!(conds.len(), 2);
+        assert_eq!(conds[1]["type"], "StatusUpdate");
 
         let _ = tx.send(());
         let _ = srv.await;

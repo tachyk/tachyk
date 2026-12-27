@@ -420,6 +420,12 @@ pub struct RemoteExecRequest {
     pub stderr: bool,
     #[serde(default = "default_exec_timeout_secs")]
     pub timeout_secs: u64,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub pod_name: Option<String>,
+    #[serde(default)]
+    pub container_name: Option<String>,
 }
 
 fn default_true() -> bool {
