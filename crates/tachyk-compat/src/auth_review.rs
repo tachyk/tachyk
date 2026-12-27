@@ -57,11 +57,22 @@ impl TokenSigner {
         bytes[8] = (bytes[8] & 0x3f) | 0x80;
         format!(
             "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            bytes[0], bytes[1], bytes[2], bytes[3],
-            bytes[4], bytes[5],
-            bytes[6], bytes[7],
-            bytes[8], bytes[9],
-            bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+            bytes[0],
+            bytes[1],
+            bytes[2],
+            bytes[3],
+            bytes[4],
+            bytes[5],
+            bytes[6],
+            bytes[7],
+            bytes[8],
+            bytes[9],
+            bytes[10],
+            bytes[11],
+            bytes[12],
+            bytes[13],
+            bytes[14],
+            bytes[15]
         )
     }
 
@@ -758,9 +769,7 @@ pub(crate) fn evaluate_subject_access_review(
                 (None, true) => format!("{resource}/"),
             };
 
-            if subject == "system:admin"
-                || groups.iter().any(|g| g == "system:masters")
-            {
+            if subject == "system:admin" || groups.iter().any(|g| g == "system:masters") {
                 allowed = true;
                 reason = format!("RBAC: superuser allowed to {verb_str} {resource}");
             } else if !subject.is_empty()
@@ -1108,7 +1117,15 @@ mod tests {
         assert_eq!(oidc["issuer"], "https://127.0.0.1:6443");
         assert_eq!(oidc["jwks_uri"], "https://127.0.0.1:6443/openid/v1/jwks");
 
-        let jwt = signer.sign_sa_token("default", "default", "sa-uid-1", Some("pod-a"), Some("pod-uid-1"), None, Some(3600));
+        let jwt = signer.sign_sa_token(
+            "default",
+            "default",
+            "sa-uid-1",
+            Some("pod-a"),
+            Some("pod-uid-1"),
+            None,
+            Some(3600),
+        );
         let claims = signer.verify_jwt(&jwt).expect("verify jwt");
         let jti = claims["jti"].as_str().expect("jti claim");
         assert_eq!(jti.len(), 36);
@@ -1116,9 +1133,10 @@ mod tests {
         let review = evaluate_token_review(&signer, &json!({ "spec": { "token": jwt } }))
             .expect("evaluate token review");
         assert_eq!(review["status"]["authenticated"], true);
-        let cred_ids = review["status"]["user"]["extra"]["authentication.kubernetes.io/credential-id"]
-            .as_array()
-            .expect("credential-id extra");
+        let cred_ids =
+            review["status"]["user"]["extra"]["authentication.kubernetes.io/credential-id"]
+                .as_array()
+                .expect("credential-id extra");
         assert_eq!(cred_ids.len(), 1);
         assert_eq!(cred_ids[0].as_str().unwrap(), format!("JTI={jti}"));
     }
@@ -1139,8 +1157,15 @@ mod tests {
                 }
             }
         });
-        let res = evaluate_subject_access_review(&rbac, None, "anonymous", &req, "SubjectAccessReview", None)
-            .expect("evaluate SAR");
+        let res = evaluate_subject_access_review(
+            &rbac,
+            None,
+            "anonymous",
+            &req,
+            "SubjectAccessReview",
+            None,
+        )
+        .expect("evaluate SAR");
         assert_eq!(res["status"]["allowed"], true);
     }
 }

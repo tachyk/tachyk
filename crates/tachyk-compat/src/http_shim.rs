@@ -13234,7 +13234,13 @@ Connection: close
         });
 
         let pc = r#"{"apiVersion":"scheduling.k8s.io/v1","kind":"PriorityClass","metadata":{"name":"imm-pc"},"value":1000,"preemptionPolicy":"PreemptLowerPriority","description":"initial"}"#;
-        let (st, body) = http_req(addr, "POST", "/apis/scheduling.k8s.io/v1/priorityclasses", Some(pc)).await;
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/apis/scheduling.k8s.io/v1/priorityclasses",
+            Some(pc),
+        )
+        .await;
         assert_eq!(st, 201, "create PriorityClass: {body}");
 
         let (st, body) = http_req_with_headers(
@@ -13248,7 +13254,13 @@ Connection: close
         assert_eq!(st, 422, "patch immutable value must fail: {body}");
 
         let pc_bad = r#"{"apiVersion":"scheduling.k8s.io/v1","kind":"PriorityClass","metadata":{"name":"imm-pc"},"value":2000,"preemptionPolicy":"PreemptLowerPriority","description":"initial"}"#;
-        let (st, body) = http_req(addr, "PUT", "/apis/scheduling.k8s.io/v1/priorityclasses/imm-pc", Some(pc_bad)).await;
+        let (st, body) = http_req(
+            addr,
+            "PUT",
+            "/apis/scheduling.k8s.io/v1/priorityclasses/imm-pc",
+            Some(pc_bad),
+        )
+        .await;
         assert_eq!(st, 422, "put immutable value must fail: {body}");
 
         let (st, body) = http_req_with_headers(
@@ -13261,6 +13273,143 @@ Connection: close
         .await;
         assert_eq!(st, 200, "patch mutable description must succeed: {body}");
         assert!(body.contains(r#""description":"updated""#));
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn flowschema_crud_status_delete_and_delete_collection_lifecycle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).expect("store"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let tmpl = r#"{"apiVersion":"flowcontrol.apiserver.k8s.io/v1","kind":"FlowSchema","metadata":{"generateName":"e2e-fs-","labels":{"e2e-fs":"lbl1"}},"spec":{"matchingPrecedence":10000,"priorityLevelConfiguration":{"name":"global-default"}}}"#;
+        let mut names = Vec::new();
+        for _ in 0..3 {
+            let (st, body) = http_req(
+                addr,
+                "POST",
+                "/apis/flowcontrol.apiserver.k8s.io/v1/flowschemas",
+                Some(tmpl),
+            )
+            .await;
+            assert_eq!(st, 201, "create FlowSchema: {body}");
+            let v: Value = serde_json::from_str(&body).expect("json");
+            names.push(v["metadata"]["name"].as_str().expect("name").to_string());
+        }
+        let target = &names[2];
+
+        // Patch /status and PUT /status
+        let (st, body) = http_req_with_headers(
+            addr,
+            "PATCH",
+            &format!("/apis/flowcontrol.apiserver.k8s.io/v1/flowschemas/{target}/status"),
+            &[("Content-Type", "application/merge-patch+json")],
+            Some(r#"{"status":{"conditions":[{"type":"PatchStatusFailed","status":"False","reason":"e2e"}]}}"#),
+        )
+        .await;
+        assert_eq!(st, 200, "patch flowschema status: {body}");
+
+        let (st, body) = http_req(
+            addr,
+            "DELETE",
+            &format!("/apis/flowcontrol.apiserver.k8s.io/v1/flowschemas/{target}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "delete flowschema: {body}");
+
+        let (st, body) = http_req(
+            addr,
+            "GET",
+            &format!("/apis/flowcontrol.apiserver.k8s.io/v1/flowschemas/{target}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, 404, "deleted flowschema must return 404: {body}");
+
+        let (st, body) = http_req(
+            addr,
+            "DELETE",
+            "/apis/flowcontrol.apiserver.k8s.io/v1/flowschemas?labelSelector=e2e-fs%3Dlbl1",
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "deleteCollection flowschemas: {body}");
+
+        let (st, body) = http_req(
+            addr,
+            "GET",
+            "/apis/flowcontrol.apiserver.k8s.io/v1/flowschemas?labelSelector=e2e-fs%3Dlbl1",
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "list after deleteCollection: {body}");
+        let list: Value = serde_json::from_str(&body).expect("list json");
+        assert!(list["items"].as_array().expect("items").is_empty());
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn namespace_status_patch_and_put_preserve_conditions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).expect("store"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces",
+            Some(r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"ns-cond-e2e"}}"#),
+        )
+        .await;
+        assert_eq!(st, 201, "create ns: {body}");
+
+        let (st, body) = http_req_with_headers(
+            addr,
+            "PATCH",
+            "/api/v1/namespaces/ns-cond-e2e/status",
+            &[("Content-Type", "application/merge-patch+json")],
+            Some(r#"{"status":{"conditions":[{"type":"StatusPatch","status":"True","reason":"E2E","message":"Patched"}]}}"#),
+        )
+        .await;
+        assert_eq!(st, 200, "patch ns status: {body}");
+        let patched: Value = serde_json::from_str(&body).expect("patched json");
+        assert_eq!(patched["status"]["conditions"][0]["type"], "StatusPatch");
+
+        let (st, body) = http_req(
+            addr,
+            "PUT",
+            "/api/v1/namespaces/ns-cond-e2e/status",
+            Some(r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"ns-cond-e2e"},"status":{"phase":"Active","conditions":[{"type":"StatusPatch","status":"True","reason":"E2E","message":"Patched"},{"type":"StatusUpdate","status":"True","reason":"E2E","message":"Updated"}]}}"#),
+        )
+        .await;
+        assert_eq!(st, 200, "put ns status: {body}");
+        let updated: Value = serde_json::from_str(&body).expect("updated json");
+        let conds = updated["status"]["conditions"]
+            .as_array()
+            .expect("conditions");
+        assert_eq!(conds.len(), 2);
+        assert_eq!(conds[1]["type"], "StatusUpdate");
 
         let _ = tx.send(());
         let _ = srv.await;
