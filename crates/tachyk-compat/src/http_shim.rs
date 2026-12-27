@@ -1553,8 +1553,18 @@ where
     let admission = AdmissionRegistry::new();
     admission.load_from_store(&store);
     bootstrap_cluster_resources(&store);
-    let listen_port = listener.local_addr().map(|a| a.port()).unwrap_or(6443);
-    let token_signer = Arc::new(TokenSigner::new_random());
+    let local_addr = listener.local_addr().ok();
+    let listen_port = local_addr.map(|a| a.port()).unwrap_or(6443);
+    let issuer_host = match local_addr.map(|a| a.ip()) {
+        Some(ip) if !ip.is_unspecified() => ip.to_string(),
+        _ => crate::bootstrap::detect_local_node_ip(),
+    };
+    let issuer = if issuer_host.contains(':') {
+        format!("https://[{issuer_host}]:{listen_port}")
+    } else {
+        format!("https://{issuer_host}:{listen_port}")
+    };
+    let token_signer = Arc::new(TokenSigner::new_with_issuer(issuer));
     let node_proj_stop =
         spawn_native_node_projector(Arc::clone(&store), Arc::clone(&token_signer), listen_port);
     let pod_proj_stop = spawn_native_pod_status_projector(
