@@ -132,6 +132,10 @@ pub fn render_iptables_restore(snap: &RegistrySnapshot, cfg: &ServiceProxyConfig
         for proto in ["udp", "tcp"] {
             let _ = writeln!(
                 rules,
+                "-A TACHYK-SERVICES -d {dns_ip}/32 -p {proto} -m {proto} --dport 53 -j TACHYK-MARK-MASQ"
+            );
+            let _ = writeln!(
+                rules,
                 "-A TACHYK-SERVICES -d {dns_ip}/32 -p {proto} -m {proto} --dport 53 -j DNAT --to-destination {target_ip}:{target_port}"
             );
         }
@@ -327,20 +331,39 @@ impl ServiceProxyReconciler {
 
         // Ensure IPv4 forwarding is enabled for Service ClusterIP/NodePort NAT.
         let _ = std::fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n");
-        // Enable route_localnet when DNATing Cluster DNS to 127.0.0.1
+        // Enable route_localnet on all interfaces when DNATing Cluster DNS to 127.0.0.1
         if self.config.dns_target.is_some() {
             let _ = std::fs::write("/proc/sys/net/ipv4/conf/all/route_localnet", b"1\n");
             let _ = std::fs::write("/proc/sys/net/ipv4/conf/default/route_localnet", b"1\n");
+            if let Ok(entries) = std::fs::read_dir("/proc/sys/net/ipv4/conf") {
+                for entry in entries.flatten() {
+                    let p = entry.path().join("route_localnet");
+                    let _ = std::fs::write(p, b"1\n");
+                }
+            }
         }
 
+        let mut last_err: Option<String> = None;
         loop {
             let snap = self.registry.snapshot();
             let script = render_iptables_restore(&snap, &self.config);
-            if apply_iptables_restore(&script).is_ok() && !hooks_installed {
-                let ok_pre = ensure_iptables_jump("nat", "PREROUTING", "TACHYK-SERVICES");
-                let ok_out = ensure_iptables_jump("nat", "OUTPUT", "TACHYK-SERVICES");
-                let ok_post = ensure_iptables_jump("nat", "POSTROUTING", "TACHYK-POSTROUTING");
-                hooks_installed = ok_pre && ok_out && ok_post;
+            match apply_iptables_restore(&script) {
+                Ok(()) => {
+                    last_err = None;
+                    if !hooks_installed {
+                        let ok_pre = ensure_iptables_jump("nat", "PREROUTING", "TACHYK-SERVICES");
+                        let ok_out = ensure_iptables_jump("nat", "OUTPUT", "TACHYK-SERVICES");
+                        let ok_post =
+                            ensure_iptables_jump("nat", "POSTROUTING", "TACHYK-POSTROUTING");
+                        hooks_installed = ok_pre && ok_out && ok_post;
+                    }
+                }
+                Err(e) => {
+                    if last_err.as_deref() != Some(e.as_str()) {
+                        eprintln!("service-proxy iptables-restore failed: {e}");
+                        last_err = Some(e);
+                    }
+                }
             }
 
             tokio::select! {
@@ -504,6 +527,12 @@ mod tests {
         let rules = render_iptables_restore(&reg.snapshot(), &cfg);
         assert!(rules.contains(
             "-d 10.96.0.10/32 -p udp -m udp --dport 53 -j DNAT --to-destination 127.0.0.1:5353"
+        ));
+        assert!(rules.contains(
+            "-d 10.96.0.10/32 -p udp -m udp --dport 53 -j TACHYK-MARK-MASQ"
+        ));
+        assert!(rules.contains(
+            "-d 10.96.0.10/32 -p tcp -m tcp --dport 53 -j TACHYK-MARK-MASQ"
         ));
         assert!(rules.contains(
             "-d 10.96.0.10/32 -p tcp -m tcp --dport 53 -j DNAT --to-destination 127.0.0.1:5353"
