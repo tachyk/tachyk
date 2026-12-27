@@ -87,6 +87,14 @@ All notable changes are documented here. Format follows
 - CRD `ConversionWebhook` conversion on `GET`/`LIST` and on live watch streams before field selector filtering in `tachyk-compat`.
 - StatefulSet reverse-ordinal rolling updates with revision tracking, and Deployment orphan ReplicaSet adoption, proportional scaling, rolling update bounds, and scale-down of the active ReplicaSet in `tachyk-compat`.
 - Volume materialization uses temp files unique per write, `metadata.generation` is preserved across updates, and waiting init containers report `PodInitializing` in `tachyk-agent` and `tachyk-compat`.
+- Explicit OCI `--root` state directory (`<work_root>/.oci-state`) is passed to `crun` across `run`, `exec`, `update`, `kill`, `delete`, exec probes, and lifecycle hooks with local state-root fallback detection in `tachyk-agent` and `tachyk-compat`.
+- Admission webhook timeout errors include the webhook path and `timeout` query parameter, and OpenAPI schemas publish standard descriptions for `apiVersion`, `kind`, and `metadata` in `tachyk-compat`.
+- Strict `FieldValidation` ordering and Server-Side Apply patch error formatting, CRD write-time conversion with conversion error propagation, and `ResourceQuota` extended resource enforcement with direct Pod resource update rejection in `tachyk-compat`.
+- KEP-5080 ordered Namespace deletion with deletion conditions and strict revision ordering across concurrent resumed watches in `tachyk-compat`.
+- Pod `metadata.generation` enforcement on create, empty update, and graceful delete, plus `events.k8s.io/v1` and `core/v1` Event mirroring and field selector support in `tachyk-compat`.
+- Protobuf decoding for `PersistentVolume`, `PersistentVolumeClaim`, `PodSpec.resources`, `ServiceStatus`, `StatefulSetStatus`, and corrected `metav1.OwnerReference` wire numbers, plus `PodReadyToStartContainers` condition emission in `tachyk-compat`.
+- Runtime execution of `spec.initContainers` keeping application containers waiting on init failure, and propagation of `securityContext.sysctls` into OCI `linux.sysctl` config in `tachyk-agent` and `tachyk-compat`.
+- List `continue` token `410 Gone` expiration and resume support, `301` trailing-slash redirects on Pod and Service proxy `GET`/`HEAD`, `EndpointSlice` port matching by `(name, protocol)`, and Deployment rolling-update bounds with real-cluster Pending controller Pod handling in `tachyk-compat`.
 
 ### Changed
 - Replaced the unmaintained `rustls-pemfile` crate with the PEM parser in `rustls-pki-types` (`PemObject`) in `tachyk-security` (RUSTSEC-2025-0134).
