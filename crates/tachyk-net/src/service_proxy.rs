@@ -528,12 +528,8 @@ mod tests {
         assert!(rules.contains(
             "-d 10.96.0.10/32 -p udp -m udp --dport 53 -j DNAT --to-destination 127.0.0.1:5353"
         ));
-        assert!(rules.contains(
-            "-d 10.96.0.10/32 -p udp -m udp --dport 53 -j TACHYK-MARK-MASQ"
-        ));
-        assert!(rules.contains(
-            "-d 10.96.0.10/32 -p tcp -m tcp --dport 53 -j TACHYK-MARK-MASQ"
-        ));
+        assert!(rules.contains("-d 10.96.0.10/32 -p udp -m udp --dport 53 -j TACHYK-MARK-MASQ"));
+        assert!(rules.contains("-d 10.96.0.10/32 -p tcp -m tcp --dport 53 -j TACHYK-MARK-MASQ"));
         assert!(rules.contains(
             "-d 10.96.0.10/32 -p tcp -m tcp --dport 53 -j DNAT --to-destination 127.0.0.1:5353"
         ));
