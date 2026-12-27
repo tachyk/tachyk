@@ -1373,6 +1373,7 @@ impl ShimMetrics {
             out,
             "tachyk_cgroup_enforcements_total{{result=\"fallback\"}} {cg_fb}"
         );
+        out.push_str(&tachyk_net::gateway_proxy::render_global_prometheus());
         let cni_m = tachyk_net::cni_operation_metrics();
         out.push_str("# HELP tachyk_cni_operations_total Cumulative CNI pod networking operations by mode, command, and outcome.\n");
         out.push_str("# TYPE tachyk_cni_operations_total counter\n");
