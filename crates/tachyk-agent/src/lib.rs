@@ -2798,11 +2798,15 @@ async fn execute_remote_exec_request(
     let mut seq: u64 = 0;
     let out_prefix = format!("{POD_EXEC_OUT_PREFIX}{}/", req.req_id);
 
+    let resolved_root = req
+        .root
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| crate::streams::detect_oci_container_root(&req.container_id, None));
     let mut argv = Vec::with_capacity(req.command.len() + 5);
     argv.push(req.binary);
-    if let Some(ref root) = req.root
-        && !root.is_empty()
-    {
+    if let Some(ref root) = resolved_root {
         argv.push("--root".to_string());
         argv.push(root.clone());
     }
