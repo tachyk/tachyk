@@ -6035,58 +6035,12 @@ fn start_watch_stream(
                     }
                     last_sent_rev = ev.revision;
                 }
-                // Close any microsecond race between store.put() and WatchHub::spawn_pump.
-                let mut unpumped: Vec<(u64, Bytes)> = Vec::new();
-                for entry in state.store.list_prefix(prefix.as_bytes()) {
-                    if entry.mod_revision <= last_sent_rev {
-                        continue;
-                    }
-                    let raw = trim_ascii_bytes(&entry.value);
-                    if !is_json_object(raw) {
-                        continue;
-                    }
-                    if has_filters {
-                        let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
-                            continue;
-                        };
-                        if (!selector.is_empty() && !matches_label_selector(&obj, &selector))
-                            || (!field_selector.is_empty()
-                                && !matches_field_selector(&obj, &field_selector))
-                        {
-                            continue;
-                        }
-                    }
-                    let key_str = String::from_utf8_lossy(&entry.key).into_owned();
-                    let was_existing = entry.create_revision <= min_rev;
-                    if has_filters {
-                        seen_keys.insert(key_str.clone());
-                        matched_keys.insert(key_str);
-                    }
-                    let frame = if was_existing {
-                        build_modified_frame(raw, entry.mod_revision)
-                    } else {
-                        build_added_frame(raw, entry.mod_revision)
-                    };
-                    unpumped.push((entry.mod_revision, frame));
-                }
-                unpumped.sort_by_key(|(rev, _)| *rev);
-                for (rev, frame) in unpumped {
-                    if rev <= last_sent_rev {
-                        continue;
-                    }
-                    if tx.send(maybe_rewrite_watch_frame(frame, ov)).await.is_err() {
-                        return;
-                    }
-                    last_sent_rev = rev;
-                }
             }
-            if allow_bookmarks {
-                let bm_rev = state.store.current_revision().max(last_sent_rev);
-                let bm = build_bookmark_frame(&meta, bm_rev);
+            if allow_bookmarks && last_sent_rev > 0 {
+                let bm = build_bookmark_frame(&meta, last_sent_rev);
                 if tx.send(bm).await.is_err() {
                     return;
                 }
-                last_sent_rev = bm_rev;
             }
         }
 
@@ -6206,17 +6160,44 @@ fn start_watch_stream(
                                 last_sent_rev = ev.revision;
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            match state.watch_hub.events_after(&prefix, last_sent_rev) {
+                                Ok(missed) => {
+                                    for missed_ev in missed {
+                                        if missed_ev.revision <= last_sent_rev {
+                                            continue;
+                                        }
+                                        if tx
+                                            .send(maybe_rewrite_watch_frame(
+                                                Bytes::clone(&missed_ev.frame),
+                                                ov,
+                                            ))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        last_sent_rev = missed_ev.revision;
+                                    }
+                                }
+                                Err(oldest_rev) => {
+                                    let _ = tx
+                                        .send(build_expired_error_frame(last_sent_rev, oldest_rev))
+                                        .await;
+                                    break;
+                                }
+                            }
+                        }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
                 _ = ticker.tick(), if allow_bookmarks => {
-                    let rev = state.store.current_revision().max(last_sent_rev);
-                    let bm = build_bookmark_frame(&meta, rev);
-                    if tx.send(bm).await.is_err() {
-                        break;
+                    if last_sent_rev > 0 {
+                        let bm = build_bookmark_frame(&meta, last_sent_rev);
+                        if tx.send(bm).await.is_err() {
+                            break;
+                        }
                     }
-                    last_sent_rev = rev;
                 }
             }
         }
