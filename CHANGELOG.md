@@ -7,6 +7,9 @@ All notable changes are documented here. Format follows
 ## [Unreleased]
 
 ### Added
+- ClusterFuzzLite continuous fuzzing (`.clusterfuzzlite/`, `.github/workflows/cflite.yml`) with three `cargo-fuzz` targets in `fuzz/`: Kubernetes YAML manifest parsing, WAL frame and snapshot decoding, and CPU/memory quantity parsing.
+- Container image for `ghcr.io/tachyk/tachyk` (`Dockerfile`), built on pull requests and published from `main` and release tags by `.github/workflows/container.yml`, signed with Cosign keyless OIDC and carrying a GitHub SLSA build provenance attestation.
+- `.github/CODEOWNERS` assigning `@jhelbling` as the default code owner.
 - Dependabot configuration (`.github/dependabot.yml`) for weekly updates of Cargo dependencies and GitHub Actions.
 - OpenSSF Scorecard workflow (`.github/workflows/scorecard.yml`) that publishes supply-chain security results, plus the Scorecard badge in `README.md`.
 - Finalizer retention (`metadata.deletionTimestamp`), `ownerReferences` garbage collection (`Background`, `Foreground`, `Orphan`), and Namespace deletion lifecycle with system-namespace protection in `tachyk-compat`.
@@ -39,9 +42,16 @@ All notable changes are documented here. Format follows
 - CycloneDX 1.5 SBOM and in-toto SLSA v1 provenance generation (`scripts/generate-sbom-provenance.sh`) wired into the Linux and macOS release workflows alongside Cosign signing.
 
 ### Changed
+- Replaced the unmaintained `rustls-pemfile` crate with the PEM parser in `rustls-pki-types` (`PemObject`) in `tachyk-security` (RUSTSEC-2025-0134).
+- Replaced the deprecated `serde_yaml` crate, and its unmaintained `unsafe-libyaml` dependency, with `serde-saphyr` 3 in `tachyk-compat` (RUSTSEC-2024-0449).
+- Updated `ed25519-dalek` from 2.2.0 to 3.0.0, which moves `curve25519-dalek` from 4.1.3 to 5.1.1 (RUSTSEC-2026-0620).
+- The release workflow now fails if any release file lacks a Cosign bundle, and the macOS publish job signs and uploads the CycloneDX SBOM for the macOS archives.
 - GitHub Actions in `ci.yml`, `codeql.yml`, and `release.yml` are pinned to full commit SHAs, and the base images in `appliance/Dockerfile` are pinned by digest.
 - Workflow `GITHUB_TOKEN` permissions follow least privilege: `codeql.yml` declares top-level `permissions: read-all`, and `release.yml` sets top-level `contents: read` while the publish jobs keep `contents: write` at the job level.
 - CI skips `cargo fmt`, `cargo clippy`, and `cargo test` in the `check` job for pull requests that only change Markdown files or files under `docs/`. CodeQL does not run on those pull requests either; pushes to `main` and the weekly scan are unchanged.
+
+### Fixed
+- `decode_snapshot` no longer panics with a capacity overflow when a snapshot header declares an entry count larger than the payload can hold; such snapshots are rejected as truncated. Found by the new `decode_wal_frames` fuzz target.
 
 ## [0.3.0] - 2026-12-23
 
