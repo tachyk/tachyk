@@ -1443,7 +1443,7 @@ mod tests {
         let err = check_resource_quota(&store, "qns", "v1", "pods", &pod2).unwrap_err();
         assert!(
             err.contains("requests.example.com/dongle"),
-            "expected extended resource quota error, got: {err}"
+            "expected extended resource quota error"
         );
     }
 }
