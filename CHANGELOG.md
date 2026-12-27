@@ -6,6 +6,15 @@ All notable changes are documented here. Format follows
 
 ## [Unreleased]
 
+### Removed
+- The proprietary enterprise crate (offline license verification, tamper-evident
+  audit chain, multi-cluster federation registry, and embedded dashboard) is no
+  longer part of this repository. The `tachyk license verify` /
+  `tachyk license status` subcommands, their `--pubkey-b64` public key
+  override, and `tachyk serve --dashboard` were removed from the CLI.
+  Enterprise modules are distributed separately; the Apache-2.0 core, including
+  the JSONL security audit log (`--audit-log`), is unchanged.
+
 ### Added
 - **Linux kernel Phase 1 performance, security, and built-in telemetry**:
   - Real runtime `pipe2` + `splice(2)` capability probe and zero-copy bidirectional L4 TCP forwarding in `tachyk-net` (`probe.rs`, `proxy.rs`) integrated with Tokio's reactor (`try_io`), with automatic fallback to `tokio::io::copy_bidirectional` and low-cardinality `tachyk_proxy_forward_bytes_total{mode="splice"|"userspace"}` counters.

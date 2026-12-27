@@ -21,7 +21,6 @@ mimalloc.workspace = true
 tachyk-agent = { path = "../tachyk-agent" }
 tachyk-api = { path = "../tachyk-api" }
 tachyk-compat = { path = "../tachyk-compat" }
-tachyk-enterprise = { path = "../tachyk-enterprise" }
 tachyk-net = { path = "../tachyk-net" }
 tachyk-raft = { path = "../tachyk-raft" }
 tachyk-scheduler = { path = "../tachyk-scheduler" }

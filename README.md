@@ -40,9 +40,9 @@ binary check, control-plane start (29 ms, 18.4 MiB RSS), durable Kubernetes YAML
 ## Architecture
 
 ```
-            kubectl / helm          tachyk CLI           dashboard*
-                 │ HTTP/JSON           │ binary proto        │
-                 ▼                     ▼                     ▼
+            kubectl / helm          tachyk CLI
+                 │ HTTP/JSON           │ binary proto
+                 ▼                     ▼
           ┌──────────────┐     ┌─────────────────────────────────┐
           │ k8s HTTP shim│────▶│ API server (UDS / TCP / mTLS)   │
           └──────────────┘     │   RBAC · admission · watch      │
@@ -60,7 +60,6 @@ binary check, control-plane start (29 ms, 18.4 MiB RSS), durable Kubernetes YAML
         │ io_uring SQPOLL │                               │ crun/runc · netns│
         │ + snapshots     │                               │ OCI image pull   │
         └─────────────────┘                               └──────────────────┘
-                                                          * enterprise module
 ```
 
 Workspace crates: `tachyk-wal`, `tachyk-store`, `tachyk-api`, `tachyk-raft`,
@@ -215,13 +214,6 @@ Deploy with Terraform or OpenTofu:
 
 [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk) provides modules for 18 targets across public clouds, private clouds, and bare metal.
 
-Dashboard (enterprise):
-
-```sh
-tachyk license verify /etc/tachyk/license.json
-tachyk serve --dashboard 127.0.0.1:8080
-```
-
 ## Container Image
 
 Each push to `main` and each release tag publishes a container image to the GitHub Container Registry:
@@ -319,6 +311,7 @@ the install command is in the [Quickstart](#quickstart) above.
 
 The core is licensed under the [Apache License, Version 2.0](LICENSE).
 
-Optional `tachyk-enterprise` modules (multi-cluster federation, tamper-evident
-audit log, live dashboard, commercial SLA) are distributed separately under the
+Optional commercial enterprise modules (multi-cluster federation, tamper-evident
+audit log, commercial SLA) are distributed separately and are not part of this
+repository; their terms are described in the
 [Enterprise Addendum](LICENSE-ENTERPRISE.md). The core never requires a license key.
