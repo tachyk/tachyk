@@ -60,6 +60,8 @@ Started only when measurements show that the current path is the bottleneck.
 | 3.0a | Pure-Rust Linux Seccomp-BPF syscall filter profiles (`tachyk serve --seccomp`, `tachyk agent --seccomp` via async-signal-safe `pre_exec`, `tachyk_seccomp_enforced`) with live Linux `EPERM` verification | Shipped |
 | 3.0b | Pure-Rust cgroup v2 resource enforcement (`memory.high`, `memory.max`, `cpu.max`, `pids.max`) wired into `tachyk-agent` workload spawn/teardown and live usage reader with `tachyk_cgroup_enforcements_total` | Shipped |
 | 3.0c | `TCP_FASTOPEN`, multi-listener `SO_REUSEPORT` (`bind_multi_reuseport_listeners`), and configurable socket buffer tuning in `tachyk-api::kernel_tune` | Shipped |
+| 4.0a | Per-workload Linux Landlock LSM filesystem confinement (`tachyk agent --landlock`, async-signal-safe `pre_exec` ruleset enforcement, private per-pod `TMPDIR`, `tachyk_landlock_enforcements_total`) with live Linux `EACCES` verification | Shipped |
+| 4.0b | Process hardening via `PR_SET_DUMPABLE(0)` (`tachyk serve --no-dumpable`) and async-signal-safe `PR_CAPBSET_DROP` bounding-set drops for hardened workloads | Shipped |
 | 3.1 | kTLS offload for the API server, watch fan-out, and Raft mTLS in non-FIPS builds; FIPS builds keep TLS in userspace inside the validated module | Gated |
 | 3.2 | XDP fast path for NodePort and LoadBalancer traffic on supported network interfaces | Gated |
 | 3.3 | `io_uring` network receive with provided buffer rings for large watch fan-out | Gated |

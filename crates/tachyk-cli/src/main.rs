@@ -88,6 +88,9 @@ enum Commands {
         /// Enable Linux Seccomp-BPF syscall filtering (default-allow / deny dangerous syscalls).
         #[arg(long)]
         seccomp: bool,
+        /// Mark the server process non-dumpable (PR_SET_DUMPABLE=0) to block ptrace and core dumps.
+        #[arg(long)]
+        no_dumpable: bool,
         /// Disable Linux io_uring WAL backend (forces pwrite+fdatasync for A/B testing).
         #[arg(long)]
         disable_io_uring: bool,
@@ -244,6 +247,9 @@ enum Commands {
         /// Enable Linux Seccomp-BPF syscall filtering for spawned workloads.
         #[arg(long)]
         seccomp: bool,
+        /// Enable Linux Landlock LSM filesystem confinement and process hardening for spawned workloads.
+        #[arg(long)]
+        landlock: bool,
         /// Pod network overlay: none | vxlan | wireguard (default none: single-node, no overlay overhead).
         #[arg(long, env = "TACHYK_OVERLAY_MODE")]
         overlay_mode: Option<String>,
@@ -484,6 +490,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             mlock,
             landlock,
             seccomp,
+            no_dumpable,
             disable_io_uring,
             node_id,
             raft_addr,
@@ -522,6 +529,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     tachyk_api::LandlockPolicy::for_serve(cli.data_dir.clone(), extra_ro, extra_rw);
                 let report = tachyk_api::apply_landlock_sandbox(&policy);
                 tachyk_api::record_landlock_enforced("serve", report.enforced);
+            }
+            if no_dumpable {
+                let _ = tachyk_api::apply_process_non_dumpable();
             }
             if seccomp {
                 let profile = tachyk_api::SeccompProfile::for_serve();
@@ -793,6 +803,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             heartbeat_ms,
             durable,
             seccomp,
+            landlock,
             overlay_mode,
             overlay_interface,
             overlay_port,
@@ -818,6 +829,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 heartbeat_ms,
                 durable,
                 seccomp,
+                landlock,
             )
             .await?;
         }
