@@ -475,6 +475,7 @@ const INTERNAL_CONTROL_ENV_KEYS: &[&str] = &[
     "TACHYK_DNS_CONFIG_JSON",
     "TACHYK_HOST_NETWORK",
     "TACHYK_LIFECYCLE_JSON",
+    "TACHYK_CONTAINER_STDIN",
 ];
 
 fn is_internal_control_env(k: &str) -> bool {
@@ -853,8 +854,17 @@ pub fn spawn_pod_process_in_workdir_with_isolation(
         }
     };
 
+    let keep_stdin = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_CONTAINER_STDIN")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     cmd.current_dir(workdir)
-        .stdin(Stdio::null())
+        .stdin(if keep_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))
         .env_clear()
@@ -3095,6 +3105,31 @@ mod oci_tests {
             out_none,
             "search custom.local\nnameserver 1.2.3.4\noptions ndots:2\n"
         );
+    }
+
+    #[tokio::test]
+    async fn stdin_true_keeps_pipe_open_so_cat_stays_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pod = sample_pod(BTreeMap::from([(
+            "TACHYK_CONTAINER_STDIN".to_string(),
+            "1".to_string(),
+        )]));
+        pod.name = "stdin-pod".to_string();
+        pod.runtime_spec.command = vec!["cat".to_string()];
+        pod.runtime_spec.args.clear();
+        let mut spawned =
+            spawn_pod_process(&RuntimeBackendKind::Sandbox, dir.path(), "n1", &pod).unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            spawned.child.try_wait().unwrap().is_none(),
+            "cat with stdin=true should remain running while stdin pipe is open"
+        );
+        drop(spawned.child.stdin.take());
+        let st = tokio::time::timeout(Duration::from_secs(2), spawned.child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(st.success(), "cat should exit cleanly after stdin closes");
     }
 }
 

@@ -2623,6 +2623,9 @@ fn project_k8s_pod_to_native(
             if let Some(lc_json) = serialize_k8s_container_lifecycle(c) {
                 c_env.insert("TACHYK_LIFECYCLE_JSON".to_string(), lc_json);
             }
+            if c.get("stdin").and_then(Value::as_bool) == Some(true) {
+                c_env.insert("TACHYK_CONTAINER_STDIN".to_string(), "1".to_string());
+            }
             if let Some(tp) = c
                 .get("terminationMessagePath")
                 .and_then(Value::as_str)
@@ -2762,6 +2765,9 @@ fn project_k8s_pod_to_native(
                 }
                 if let Some(lc_json) = serialize_k8s_container_lifecycle(first_k8s_c) {
                     env.insert("TACHYK_LIFECYCLE_JSON".to_string(), lc_json);
+                }
+                if first_k8s_c.get("stdin").and_then(Value::as_bool) == Some(true) {
+                    env.insert("TACHYK_CONTAINER_STDIN".to_string(), "1".to_string());
                 }
                 if let Some(tp) = first_k8s_c
                     .get("terminationMessagePath")
