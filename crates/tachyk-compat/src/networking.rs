@@ -1033,10 +1033,7 @@ fn extract_service_ports(svc_obj: &Value) -> Vec<ServicePortSpec> {
 fn resolve_target_port_for_pod(sp: &ServicePortSpec, pod: &MatchedPod) -> Option<u16> {
     if let Some(ref port_name) = sp.target_port_name {
         let proto = sp.protocol.to_ascii_uppercase();
-        return pod
-            .named_ports
-            .get(&(port_name.clone(), proto))
-            .copied();
+        return pod.named_ports.get(&(port_name.clone(), proto)).copied();
     }
     Some(sp.target_port)
 }
@@ -1672,8 +1669,18 @@ mod tests {
             "spec": { "containers": [{ "name": "c", "ports": [{ "name": "example", "containerPort": 3001, "protocol": "UDP" }] }] },
             "status": { "phase": "Running", "podIP": "10.244.0.11", "conditions": [{ "type": "Ready", "status": "True" }] }
         });
-        store.put(b"k8s/v1/pods/default/pod1".to_vec(), serde_json::to_vec(&pod1).unwrap()).unwrap();
-        store.put(b"k8s/v1/pods/default/pod2".to_vec(), serde_json::to_vec(&pod2).unwrap()).unwrap();
+        store
+            .put(
+                b"k8s/v1/pods/default/pod1".to_vec(),
+                serde_json::to_vec(&pod1).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/v1/pods/default/pod2".to_vec(),
+                serde_json::to_vec(&pod2).unwrap(),
+            )
+            .unwrap();
 
         let svc = json!({
             "apiVersion": "v1",
@@ -1684,9 +1691,18 @@ mod tests {
                 "ports": [{ "name": "p", "port": 80, "targetPort": "example", "protocol": "UDP" }]
             }
         });
-        reconcile_service(&store, &registry, "default", "udp-svc", &svc, "2026-01-01T00:00:00Z");
+        reconcile_service(
+            &store,
+            &registry,
+            "default",
+            "udp-svc",
+            &svc,
+            "2026-01-01T00:00:00Z",
+        );
 
-        let slice_raw = store.get(b"k8s/discovery.k8s.io/v1/endpointslices/default/udp-svc").unwrap();
+        let slice_raw = store
+            .get(b"k8s/discovery.k8s.io/v1/endpointslices/default/udp-svc")
+            .unwrap();
         let slice: Value = serde_json::from_slice(&slice_raw.value).unwrap();
         let eps = slice["endpoints"].as_array().unwrap();
         assert_eq!(eps.len(), 1);
@@ -1694,5 +1710,4 @@ mod tests {
         assert_eq!(slice["ports"][0]["port"], 3001);
         assert_eq!(slice["ports"][0]["protocol"], "UDP");
     }
-
 }

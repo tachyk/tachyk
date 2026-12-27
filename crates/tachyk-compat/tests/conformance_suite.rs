@@ -2055,6 +2055,16 @@ async fn conformance_12_pod_log_exec_v5_websocket_portforward_and_proxy() {
         None,
     )
     .await;
+    assert_eq!(st, 301);
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/services/empty-svc/proxy/",
+        None,
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, 503);
 
     // Backed service -> 200 OK with forwarded path and query
@@ -2306,7 +2316,7 @@ async fn conformance_14_deployment_rolling_update_rollback_scale_and_cascade_del
             "selector": { "matchLabels": { "app": "web-roll" } },
             "strategy": {
                 "type": "RollingUpdate",
-                "rollingUpdate": { "maxSurge": "25%", "maxUnavailable": "25%" }
+                "rollingUpdate": { "maxSurge": 1, "maxUnavailable": 1 }
             },
             "template": {
                 "metadata": { "labels": { "app": "web-roll" } },

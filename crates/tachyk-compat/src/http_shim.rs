@@ -3765,7 +3765,12 @@ async fn dispatch_request(
                                 "reason": "Expired",
                                 "code": 410,
                             });
-                            return json_value_response(StatusCode::GONE, &err, version, keep_alive);
+                            return json_value_response(
+                                StatusCode::GONE,
+                                &err,
+                                version,
+                                keep_alive,
+                            );
                         }
                         (Some(ct.rv), ct.offset, ct.last_key)
                     }
@@ -12143,5 +12148,4 @@ Connection: close
         let _ = tx.send(());
         let _ = srv.await;
     }
-
 }
