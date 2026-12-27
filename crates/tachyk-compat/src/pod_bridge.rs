@@ -3323,6 +3323,17 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let ready_to_start_str = if native.phase == PodPhase::Running {
+        "True"
+    } else {
+        "False"
+    };
+    upsert_condition(
+        &mut conds,
+        "PodReadyToStartContainers",
+        ready_to_start_str,
+        &ts,
+    );
     upsert_condition(&mut conds, "PodScheduled", "True", &ts);
     upsert_condition(&mut conds, "Initialized", "True", &ts);
     upsert_condition(&mut conds, "ContainersReady", ready_str, &ts);
@@ -3665,6 +3676,28 @@ pub(crate) fn compute_pod_qos_class(pod: &Value) -> &'static str {
     }
     if all_containers.is_empty() {
         return "BestEffort";
+    }
+    if let Some(pod_res) = pod.get("spec").and_then(|s| s.get("resources")) {
+        let reqs = pod_res.get("requests").and_then(Value::as_object);
+        let lims = pod_res.get("limits").and_then(Value::as_object);
+        if reqs.is_some_and(|m| !m.is_empty()) || lims.is_some_and(|m| !m.is_empty()) {
+            let cpu_lim = lims.and_then(|m| m.get("cpu")).and_then(Value::as_str);
+            let mem_lim = lims.and_then(|m| m.get("memory")).and_then(Value::as_str);
+            let cpu_req = reqs.and_then(|m| m.get("cpu")).and_then(Value::as_str);
+            let mem_req = reqs.and_then(|m| m.get("memory")).and_then(Value::as_str);
+            let cpu_ok = cpu_lim.is_some()
+                && (cpu_req.is_none()
+                    || cpu_req.and_then(parse_cpu_millicores)
+                        == cpu_lim.and_then(parse_cpu_millicores));
+            let mem_ok = mem_lim.is_some()
+                && (mem_req.is_none()
+                    || mem_req.and_then(parse_memory_bytes)
+                        == mem_lim.and_then(parse_memory_bytes));
+            if cpu_ok && mem_ok {
+                return "Guaranteed";
+            }
+            return "Burstable";
+        }
     }
     let mut any_req_or_lim = false;
     let mut is_guaranteed = true;
@@ -5244,6 +5277,13 @@ mod tests {
         assert_eq!(
             projected["status"]["resources"]["requests"]["memory"],
             "100Mi"
+        );
+        assert_eq!(projected["status"]["qosClass"], "Guaranteed");
+        let conds = projected["status"]["conditions"].as_array().unwrap();
+        assert!(
+            conds
+                .iter()
+                .any(|c| { c["type"] == "PodReadyToStartContainers" && c["status"] == "True" })
         );
     }
 
