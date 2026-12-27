@@ -52,6 +52,9 @@ All notable changes are documented here. Format follows
 - ES256-signed ServiceAccount JWTs and OIDC discovery in `tachyk-compat`: `/.well-known/openid-configuration` and `/openid/v1/jwks` publish the issuer metadata and public signing keys for ServiceAccount token verification.
 
 ### Fixed
+- **3-node HA failover and pod readiness after node loss**:
+  - Split `PeerTransport` (`tachyk-raft/src/rpc.rs`) into a dedicated consensus channel plus a bounded concurrent forwarded-write pool with strict deadlines, and added bounded leader-election retry in `RaftNode::propose` so follower writes ride through leader `SIGKILL` failovers.
+  - Skip nodes whose agent heartbeat is older than 15 seconds during Pod scheduling, and evict controller-owned Pods stuck on those stale nodes when at least one healthy node remains, so ReplicaSets recreate them on surviving nodes (`pod_bridge.rs`).
 - Multi-version CRDs now share the canonical storage version across reads, writes, and watches, so watch events are delivered consistently across served versions in `tachyk-compat`.
 - Filtered watch resume from a specific `resourceVersion` keeps pending `MODIFIED` events before a subsequent delete in `tachyk-compat`.
 - Admission webhooks return HTTP `500` on fail-closed errors, `DELETE` requests and `pods/attach` pass through admission, and `namespaceSelector` matching works for cluster-scoped resources in `tachyk-compat`.
