@@ -216,6 +216,14 @@ impl CrdRegistry {
         Ok(())
     }
 
+    pub(crate) fn storage_version_for_crd_name(&self, crd_name: &str) -> Option<(String, String)> {
+        let guard = self.entries.read();
+        guard
+            .values()
+            .find(|e| e.crd_name == crd_name)
+            .map(|e| (e.storage_api_version.clone(), e.plural.clone()))
+    }
+
     pub(crate) fn remove_by_crd_name(&self, crd_name: &str) {
         let mut guard = self.entries.write();
         guard.retain(|_, v| v.crd_name != crd_name);
@@ -448,6 +456,81 @@ pub(crate) fn schema_preserves_unknown_fields(schema: Option<&Value>) -> bool {
     }
 }
 
+/// Migrates stored custom resource objects when a CRD changes its `storage: true` version.
+pub(crate) fn migrate_crd_storage_version(
+    store: &Store,
+    old_storage_gv: &str,
+    new_storage_gv: &str,
+    plural: &str,
+) {
+    if old_storage_gv == new_storage_gv {
+        return;
+    }
+    let old_prefix = format!("k8s/{old_storage_gv}/{plural}/");
+    let new_prefix = format!("k8s/{new_storage_gv}/{plural}/");
+    for entry in store.list_prefix(old_prefix.as_bytes()) {
+        let key_str = String::from_utf8_lossy(&entry.key);
+        if let Some(suffix) = key_str.strip_prefix(&old_prefix) {
+            let new_key = format!("{new_prefix}{suffix}");
+            let _ = store.put(new_key.into_bytes(), entry.value.to_vec());
+            let _ = store.delete(&entry.key);
+        }
+    }
+}
+
+/// Recursively prunes unknown fields from `obj` according to a CRD OpenAPI v3 schema.
+/// Preserves `apiVersion`, `kind`, and `metadata` at the root and stops wherever a schema
+/// sets `x-kubernetes-preserve-unknown-fields: true` or allows `additionalProperties`.
+pub(crate) fn prune_unknown_fields(obj: &mut Value, schema: &Value) {
+    prune_unknown_fields_inner(obj, schema, true);
+}
+
+fn prune_unknown_fields_inner(obj: &mut Value, schema: &Value, is_root: bool) {
+    let Some(schema_obj) = schema.as_object() else {
+        return;
+    };
+    if schema_obj
+        .get("x-kubernetes-preserve-unknown-fields")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    match obj {
+        Value::Object(map) => {
+            let props = schema_obj.get("properties").and_then(Value::as_object);
+            let add_props = schema_obj.get("additionalProperties");
+            let allows_additional = matches!(
+                add_props,
+                Some(Value::Bool(true)) | Some(Value::Object(_))
+            );
+            if !allows_additional && let Some(p) = props {
+                map.retain(|k, _| {
+                    (is_root && matches!(k.as_str(), "apiVersion" | "kind" | "metadata"))
+                        || p.contains_key(k)
+                });
+            }
+            for (k, v) in map.iter_mut() {
+                if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                    prune_unknown_fields_inner(v, prop_schema, false);
+                } else if let Some(Value::Object(_)) = add_props
+                    && let Some(ap_schema) = add_props
+                {
+                    prune_unknown_fields_inner(v, ap_schema, false);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            if let Some(item_schema) = schema_obj.get("items") {
+                for item in arr.iter_mut() {
+                    prune_unknown_fields_inner(item, item_schema, false);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Recursively applies `default` values from a CRD OpenAPI v3 schema onto `obj`.
 /// Used on both write (create/update/patch) and read from storage (GET/LIST).
 pub(crate) fn apply_schema_defaults(obj: &mut Value, schema: &Value) {
@@ -559,4 +642,50 @@ pub(crate) fn validate_cr_against_schema(
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod w9_crd_tests {
+    use super::*;
+
+    #[test]
+    fn prunes_unknown_fields_and_migrates_storage_version() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "data": {
+                    "type": "object",
+                    "properties": {
+                        "mutation-start": { "type": "string" },
+                        "mutation-stage-1": { "type": "string" }
+                    }
+                }
+            }
+        });
+        let mut obj = json!({
+            "apiVersion": "webhook.example.com/v1",
+            "kind": "Cr",
+            "metadata": { "name": "cr-1" },
+            "data": {
+                "mutation-start": "yes",
+                "mutation-stage-1": "yes",
+                "mutation-stage-2": "yes"
+            },
+            "bogusTop": 123
+        });
+        prune_unknown_fields(&mut obj, &schema);
+        assert!(obj.get("bogusTop").is_none());
+        assert_eq!(obj["data"]["mutation-start"], "yes");
+        assert_eq!(obj["data"]["mutation-stage-1"], "yes");
+        assert!(obj["data"].get("mutation-stage-2").is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let old_key = b"k8s/webhook.example.com/v1/crs/ns1/cr-1";
+        let new_key = b"k8s/webhook.example.com/v2/crs/ns1/cr-1";
+        store.put(old_key.to_vec(), serde_json::to_vec(&obj).unwrap()).unwrap();
+        migrate_crd_storage_version(&store, "webhook.example.com/v1", "webhook.example.com/v2", "crs");
+        assert!(store.get(old_key).is_none());
+        assert!(store.get(new_key).is_some());
+    }
 }

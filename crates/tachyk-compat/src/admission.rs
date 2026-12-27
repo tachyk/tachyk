@@ -869,8 +869,21 @@ impl AdmissionRegistry {
         };
 
         if !policies.is_empty() {
+            let ns_obj_cel = req
+                .namespace
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .and_then(|ns_name| {
+                    store.and_then(|st| {
+                        st.get(format!("k8s/v1/namespaces/_cluster/{ns_name}").as_bytes())
+                            .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+                    })
+                })
+                .map(|v| CelValue::from_json(&v))
+                .unwrap_or(CelValue::Null);
             for policy in &policies {
                 let mut env = CelEnv::from_request(&req);
+                env.bind("namespaceObject", ns_obj_cel.clone());
                 if !policy.variables.is_empty() {
                     let mut var_map = BTreeMap::new();
                     for v in &policy.variables {
@@ -1934,7 +1947,7 @@ async fn call_webhook(
         }
     })
     .await
-    .map_err(|_| format!("webhook timed out after {}s", timeout.as_secs()))??;
+    .map_err(|_| format!("context deadline exceeded (webhook timed out after {}s)", timeout.as_secs()))??;
 
     let body_start = resp_bytes
         .windows(4)
@@ -1965,8 +1978,16 @@ async fn call_webhook(
     if !allowed {
         let message = response
             .get("status")
-            .and_then(|s| s.get("message"))
-            .and_then(Value::as_str)
+            .and_then(|s| {
+                s.get("message")
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.is_empty())
+                    .or_else(|| {
+                        s.get("reason")
+                            .and_then(Value::as_str)
+                            .filter(|r| !r.is_empty())
+                    })
+            })
             .unwrap_or("request denied by webhook")
             .to_string();
         return Ok(WebhookOutcome::Deny { message });
@@ -3452,6 +3473,69 @@ mod tests {
         assert_eq!(obj["metadata"]["annotations"]["injected"], "true");
         assert!(obj["metadata"]["labels"].get("env").is_none());
         assert_eq!(obj["spec"]["containers"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn validating_admission_policy_binds_namespace_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let ns = json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": { "name": "prod-ns", "labels": { "env": "prod" } }
+        });
+        store
+            .put(
+                b"k8s/v1/namespaces/_cluster/prod-ns".to_vec(),
+                serde_json::to_vec(&ns).unwrap(),
+            )
+            .unwrap();
+
+        let reg = AdmissionRegistry::new();
+        let policy = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicy",
+            "metadata": { "name": "check-ns-label" },
+            "spec": {
+                "matchConstraints": {
+                    "resourceRules": [{
+                        "apiGroups": ["apps"],
+                        "apiVersions": ["v1"],
+                        "operations": ["CREATE"],
+                        "resources": ["deployments"]
+                    }]
+                },
+                "validations": [{
+                    "expression": "namespaceObject.metadata.labels['env'] != 'prod' || object.spec.replicas <= 5",
+                    "message": "too many replicas in prod"
+                }]
+            }
+        });
+        let binding = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "metadata": { "name": "check-ns-label-binding" },
+            "spec": {
+                "policyName": "check-ns-label",
+                "validationActions": ["Deny"]
+            }
+        });
+        reg.upsert_from_object("validatingadmissionpolicies", &policy).unwrap();
+        reg.upsert_from_object("validatingadmissionpolicybindings", &binding).unwrap();
+
+        let deny_req = AdmissionRequest {
+            uid: "u1".to_string(),
+            operation: AdmissionOperation::Create,
+            group: "apps".to_string(),
+            version: "v1".to_string(),
+            resource: "deployments".to_string(),
+            namespace: Some("prod-ns".to_string()),
+            name: "web".to_string(),
+            object: json!({ "spec": { "replicas": 10 } }),
+            old_object: None,
+        };
+        let dec = reg.admit_with_store(deny_req, Some(&store)).await;
+        assert!(matches!(dec, AdmissionDecision::Deny { message, .. } if message.contains("too many replicas in prod")));
     }
 
     #[tokio::test]
