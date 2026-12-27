@@ -92,6 +92,7 @@ async fn wg_mesh_http_registration_discovery_rotation_and_rbac() {
             rbac: RbacEngine::with_default_roles(),
             trust_remote_user: false,
             bearer_tokens: tokens,
+            oidc: None,
         }),
         wg_mesh: Some(registry),
         ..HttpShimConfig::default()

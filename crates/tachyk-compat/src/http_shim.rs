@@ -3010,7 +3010,8 @@ async fn handle_wg_mesh_request(
     keep_alive: bool,
 ) -> Response<ShimBody> {
     if let Some(auth) = state.config.auth.as_ref() {
-        let Some(subject) = authenticate_request(&req, auth, &state.token_signer, peer_subject)
+        let Some(identity) =
+            authenticate_request(&req, auth, &state.token_signer, peer_subject).await
         else {
             let err = k8s_status_error(
                 401,
@@ -3020,13 +3021,20 @@ async fn handle_wg_mesh_request(
             return json_value_response(StatusCode::UNAUTHORIZED, &err, version, keep_alive);
         };
         if let Some(verb) = map_http_verb(method, path != "/tachyk/v1/wg-mesh/peers", false)
-            && !auth.rbac.authorize_resource(&subject, verb, "nodes/", None)
+            && !auth.rbac.authorize_identity(
+                &identity.subject,
+                &identity.groups,
+                verb,
+                "nodes/",
+                None,
+            )
         {
             let err = k8s_status_error(
                 403,
                 "Forbidden",
                 &format!(
-                    "wg-mesh is forbidden: User \"{subject}\" cannot {} resource \"nodes\"",
+                    "wg-mesh is forbidden: User \"{}\" cannot {} resource \"nodes\"",
+                    identity.subject,
                     verb.as_str()
                 ),
             );
