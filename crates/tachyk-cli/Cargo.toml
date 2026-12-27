@@ -8,6 +8,11 @@ license.workspace = true
 name = "tachyk"
 path = "src/main.rs"
 
+[features]
+default = []
+fips = ["tachyk-security/fips", "tachyk-api/fips", "tachyk-store/fips", "tachyk-wal/fips"]
+fips-module = ["fips", "tachyk-security/fips-module", "tachyk-api/fips-module", "tachyk-store/fips-module", "tachyk-wal/fips-module"]
+
 [dependencies]
 bytes.workspace = true
 clap.workspace = true
