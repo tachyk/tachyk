@@ -261,6 +261,27 @@ impl RaftNode {
         Ok(self.inner.lock().commit_index)
     }
 
+    pub fn is_leader(&self) -> bool {
+        self.inner.lock().role == Role::Leader
+    }
+
+    pub fn applied_index(&self) -> u64 {
+        self.inner.lock().applied_index
+    }
+
+    /// Attaches this Raft node as the write replicator on its underlying `Store`,
+    /// so all store mutations (including the Kubernetes HTTP shim and controllers)
+    /// replicate through Raft consensus.
+    pub fn attach_store_replicator(self: &Arc<Self>, durable: bool) {
+        let handle = tokio::runtime::Handle::current();
+        let rep = Arc::new(RaftStoreReplicator {
+            raft: Arc::clone(self),
+            handle,
+            durable,
+        });
+        let _ = self.store.set_replicator(rep);
+    }
+
     pub fn status(&self) -> ClusterStatus {
         let g = self.inner.lock();
         let now = Instant::now();
@@ -1262,10 +1283,10 @@ impl RaftNode {
                 if snapshot.last_included_index > g.applied_index {
                     // Replace Store live keys cleanly with snapshot contents
                     for existing in self.store.list_prefix(b"") {
-                        let _ = self.store.delete(&existing.key);
+                        let _ = self.store.delete_local(&existing.key);
                     }
                     for (k, v) in snapshot.entries {
-                        let _ = self.store.put(k, v);
+                        let _ = self.store.put_local(k, v);
                     }
                     let _ = self.store.snapshot();
                     let _ = g
@@ -1339,7 +1360,7 @@ impl RaftNode {
             };
             let res = match entry.cmd {
                 RaftCommand::Put { key, value } => {
-                    let r = self.store.put(key, value);
+                    let r = self.store.put_local(key, value);
                     r.map(|w| {
                         (
                             w.revision,
@@ -1351,7 +1372,7 @@ impl RaftNode {
                         )
                     })
                 }
-                RaftCommand::Delete { key } => self.store.delete(&key).map(|opt| {
+                RaftCommand::Delete { key } => self.store.delete_local(&key).map(|opt| {
                     opt.map_or((0, 0), |w| {
                         (
                             w.revision,
@@ -1406,6 +1427,83 @@ impl RaftNode {
                 g.applied_revs.insert(next, pair);
             }
             g.applied_index = next;
+        }
+    }
+}
+
+struct RaftStoreReplicator {
+    raft: Arc<RaftNode>,
+    handle: tokio::runtime::Handle,
+    durable: bool,
+}
+
+impl RaftStoreReplicator {
+    fn block_on_propose(&self, cmd: RaftCommand) -> Result<(u64, u64), tachyk_store::StoreError> {
+        let raft = Arc::clone(&self.raft);
+        let durable = self.durable;
+        let fut = async move {
+            let verify_key = match &cmd {
+                RaftCommand::Put { key, value } => Some((key.clone(), Some(value.clone()))),
+                RaftCommand::Delete { key } => Some((key.clone(), None)),
+                _ => None,
+            };
+            let res = raft.propose(cmd, durable).await?;
+            // On a follower, wait briefly for the committed entry to be applied locally
+            // so immediate read-after-write sees the newly committed object.
+            if !raft.is_leader()
+                && let Some((k, expected_val)) = verify_key
+            {
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+                loop {
+                    let applied = match &expected_val {
+                        Some(v) => raft.store.get(&k).is_some_and(|e| e.value == *v),
+                        None => raft.store.get(&k).is_none(),
+                    };
+                    if applied || tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+            Ok::<(u64, u64), RaftError>(res)
+        };
+        let res = match tokio::runtime::Handle::try_current() {
+            Ok(cur) if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| self.handle.block_on(fut))
+            }
+            _ => self.handle.block_on(fut),
+        };
+        res.map_err(|e| tachyk_store::StoreError::Replication(e.to_string()))
+    }
+}
+
+impl tachyk_store::WriteReplicator for RaftStoreReplicator {
+    fn put(
+        &self,
+        key: Bytes,
+        value: Bytes,
+    ) -> Result<tachyk_store::WriteReceipt, tachyk_store::StoreError> {
+        let (rev, _) = self.block_on_propose(RaftCommand::Put { key, value })?;
+        Ok(tachyk_store::WriteReceipt {
+            revision: rev,
+            token: tachyk_store::DurabilityToken { revision: rev },
+        })
+    }
+
+    fn delete(
+        &self,
+        key: &[u8],
+    ) -> Result<Option<tachyk_store::WriteReceipt>, tachyk_store::StoreError> {
+        let (rev, _) = self.block_on_propose(RaftCommand::Delete {
+            key: Bytes::copy_from_slice(key),
+        })?;
+        if rev == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(tachyk_store::WriteReceipt {
+                revision: rev,
+                token: tachyk_store::DurabilityToken { revision: rev },
+            }))
         }
     }
 }

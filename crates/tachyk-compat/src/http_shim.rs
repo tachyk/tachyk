@@ -183,6 +183,33 @@ pub(crate) fn k8s_status_error_value(code: u16, reason: &str, message: &str) -> 
     k8s_status_error(code, reason, message)
 }
 
+fn store_write_error_response(
+    err: &tachyk_store::StoreError,
+    version: Version,
+    keep_alive: bool,
+) -> Response<ShimBody> {
+    match err {
+        tachyk_store::StoreError::Replication(msg) => {
+            let status = k8s_status_error(503, "ServiceUnavailable", msg);
+            json_value_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &status,
+                version,
+                keep_alive,
+            )
+        }
+        other => {
+            let status = k8s_status_error(500, "InternalError", &other.to_string());
+            json_value_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &status,
+                version,
+                keep_alive,
+            )
+        }
+    }
+}
+
 fn k8s_status_error(code: u16, reason: &str, message: &str) -> Value {
     json!({
         "kind": "Status",
@@ -2668,9 +2695,11 @@ async fn dispatch_request(
             }
             bump_generation(&mut pod_obj);
             let encoded = serde_json::to_vec(&pod_obj).unwrap_or_default();
-            if let Ok(rec) = store.put(key.into_bytes(), encoded) {
-                set_resource_version(&mut pod_obj, rec.revision);
-            }
+            let rec = match store.put(key.into_bytes(), encoded) {
+                Ok(rec) => rec,
+                Err(err) => return store_write_error_response(&err, version, keep_alive),
+            };
+            set_resource_version(&mut pod_obj, rec.revision);
             sync_after_write(&state, "v1", "pods", Some(ns), name, &pod_obj);
             return json_value_response(StatusCode::OK, &pod_obj, version, keep_alive);
         }
@@ -2747,9 +2776,13 @@ async fn dispatch_request(
                 if has_finalizers(&pod_obj) {
                     set_deletion_timestamp(&mut pod_obj, &ts);
                     let encoded = serde_json::to_vec(&pod_obj).unwrap_or_default();
-                    let _ = store.put(key.into_bytes(), encoded);
+                    if let Err(err) = store.put(key.into_bytes(), encoded) {
+                        return store_write_error_response(&err, version, keep_alive);
+                    }
                 } else {
-                    let _ = store.delete(key.as_bytes());
+                    if let Err(err) = store.delete(key.as_bytes()) {
+                        return store_write_error_response(&err, version, keep_alive);
+                    }
                     sync_after_delete(&state, "v1", "pods", Some(ns), name, &pod_obj, &ts);
                 }
                 reconcile_pdbs_in_namespace(store, ns);
@@ -2908,8 +2941,9 @@ async fn dispatch_request(
                     }
                     set_resource_version(&mut obj, store.status().revision + 1);
                     let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-                    if let Ok(rec) = store.put(key.into_bytes(), encoded) {
-                        set_resource_version(&mut obj, rec.revision);
+                    match store.put(key.into_bytes(), encoded) {
+                        Ok(rec) => set_resource_version(&mut obj, rec.revision),
+                        Err(err) => return store_write_error_response(&err, version, keep_alive),
                     }
                     json_value_response(StatusCode::OK, &obj, version, keep_alive)
                 }
@@ -3036,8 +3070,9 @@ async fn dispatch_request(
                     }
                     set_resource_version(&mut obj, store.status().revision + 1);
                     let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-                    if let Ok(rec) = store.put(key.into_bytes(), encoded) {
-                        set_resource_version(&mut obj, rec.revision);
+                    match store.put(key.into_bytes(), encoded) {
+                        Ok(rec) => set_resource_version(&mut obj, rec.revision),
+                        Err(err) => return store_write_error_response(&err, version, keep_alive),
                     }
                     json_value_response(StatusCode::OK, &obj, version, keep_alive)
                 }
@@ -3149,8 +3184,9 @@ async fn dispatch_request(
                     }
                     set_resource_version(&mut obj, store.status().revision + 1);
                     let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-                    if let Ok(rec) = store.put(key.as_bytes().to_vec(), encoded) {
-                        set_resource_version(&mut obj, rec.revision);
+                    match store.put(key.as_bytes().to_vec(), encoded) {
+                        Ok(rec) => set_resource_version(&mut obj, rec.revision),
+                        Err(err) => return store_write_error_response(&err, version, keep_alive),
                     }
                     sync_after_write(&state, &route.group, route.plural, ns, name, &obj);
                     let latest = store
@@ -3285,8 +3321,9 @@ async fn dispatch_request(
                     }
                     set_resource_version(&mut obj, store.status().revision + 1);
                     let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-                    if let Ok(rec) = store.put(key.as_bytes().to_vec(), encoded) {
-                        set_resource_version(&mut obj, rec.revision);
+                    match store.put(key.as_bytes().to_vec(), encoded) {
+                        Ok(rec) => set_resource_version(&mut obj, rec.revision),
+                        Err(err) => return store_write_error_response(&err, version, keep_alive),
                     }
                     sync_after_write(&state, &route.group, route.plural, ns, name, &obj);
                     let latest = store
@@ -3403,8 +3440,9 @@ async fn dispatch_request(
                 }
                 set_resource_version(&mut obj, store.status().revision + 1);
                 let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-                if let Ok(rec) = store.put(key.into_bytes(), encoded) {
-                    set_resource_version(&mut obj, rec.revision);
+                match store.put(key.into_bytes(), encoded) {
+                    Ok(rec) => set_resource_version(&mut obj, rec.revision),
+                    Err(err) => return store_write_error_response(&err, version, keep_alive),
                 }
                 if route.group == "v1"
                     && route.plural == "pods"
@@ -3611,8 +3649,9 @@ async fn dispatch_request(
                 }
                 set_resource_version(&mut obj, store.status().revision + 1);
                 let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-                if let Ok(rec) = store.put(key.into_bytes(), encoded) {
-                    set_resource_version(&mut obj, rec.revision);
+                match store.put(key.into_bytes(), encoded) {
+                    Ok(rec) => set_resource_version(&mut obj, rec.revision),
+                    Err(err) => return store_write_error_response(&err, version, keep_alive),
                 }
                 if route.group == "v1"
                     && route.plural == "pods"
@@ -4479,11 +4518,12 @@ async fn dispatch_request(
                 serde_json::to_vec(&obj).unwrap_or_default()
             };
             let is_crd = route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL;
-            let mut post_rev = 0u64;
-            if let Ok(rec) = store.put(key.clone().into_bytes(), encoded.clone()) {
-                post_rev = rec.revision;
-                set_resource_version(&mut obj, rec.revision);
-            }
+            let rec = match store.put(key.clone().into_bytes(), encoded.clone()) {
+                Ok(rec) => rec,
+                Err(err) => return store_write_error_response(&err, version, keep_alive),
+            };
+            let post_rev = rec.revision;
+            set_resource_version(&mut obj, rec.revision);
             if is_crd && post_rev > 0 {
                 // Emit a follow-up MODIFIED watch event carrying Established=True shortly after
                 // POST returns so clients opening a watch either from the POST resourceVersion or
@@ -4882,9 +4922,11 @@ async fn dispatch_request(
             } else {
                 serde_json::to_vec(&obj).unwrap_or_default()
             };
-            if let Ok(rec) = store.put(key.into_bytes(), encoded) {
-                set_resource_version(&mut obj, rec.revision);
-            }
+            let rec = match store.put(key.into_bytes(), encoded) {
+                Ok(rec) => rec,
+                Err(err) => return store_write_error_response(&err, version, keep_alive),
+            };
+            set_resource_version(&mut obj, rec.revision);
             sync_after_write(&state, &route.group, route.plural, ns, name, &obj);
             json_value_response(StatusCode::OK, &obj, version, keep_alive)
         }
@@ -5235,9 +5277,11 @@ async fn dispatch_request(
             } else {
                 serde_json::to_vec(&obj).unwrap_or_default()
             };
-            if let Ok(rec) = store.put(key.into_bytes(), encoded) {
-                set_resource_version(&mut obj, rec.revision);
-            }
+            let rec = match store.put(key.into_bytes(), encoded) {
+                Ok(rec) => rec,
+                Err(err) => return store_write_error_response(&err, version, keep_alive),
+            };
+            set_resource_version(&mut obj, rec.revision);
             sync_after_write(&state, &route.group, route.plural, ns, name, &obj);
             let status_code = if created {
                 StatusCode::CREATED
@@ -5335,12 +5379,16 @@ async fn dispatch_request(
                 if has_finalizers(&obj) || remaining > 0 {
                     set_namespace_deletion_conditions(&mut obj, &ts, remaining);
                     let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-                    if let Ok(rec) = store.put(key.into_bytes(), encoded) {
-                        set_resource_version(&mut obj, rec.revision);
-                    }
+                    let rec = match store.put(key.into_bytes(), encoded) {
+                        Ok(rec) => rec,
+                        Err(err) => return store_write_error_response(&err, version, keep_alive),
+                    };
+                    set_resource_version(&mut obj, rec.revision);
                     return json_value_response(StatusCode::OK, &obj, version, keep_alive);
                 }
-                let _ = store.delete(key.as_bytes());
+                if let Err(err) = store.delete(key.as_bytes()) {
+                    return store_write_error_response(&err, version, keep_alive);
+                }
                 let status = json!({
                     "kind": "Status",
                     "apiVersion": "v1",
@@ -5366,15 +5414,19 @@ async fn dispatch_request(
             if has_finalizers(&obj) {
                 set_deletion_timestamp(&mut obj, &ts);
                 let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-                if let Ok(rec) = store.put(key.into_bytes(), encoded) {
-                    set_resource_version(&mut obj, rec.revision);
-                }
+                let rec = match store.put(key.into_bytes(), encoded) {
+                    Ok(rec) => rec,
+                    Err(err) => return store_write_error_response(&err, version, keep_alive),
+                };
+                set_resource_version(&mut obj, rec.revision);
                 return json_value_response(StatusCode::OK, &obj, version, keep_alive);
             }
 
             let owner_uids = extract_owner_uids(&obj);
             let deleted_uid = extract_uid(&obj);
-            let _ = store.delete(key.as_bytes());
+            if let Err(err) = store.delete(key.as_bytes()) {
+                return store_write_error_response(&err, version, keep_alive);
+            }
             if route.group == ADMISSION_GROUP_VERSION || route.group == ADMISSION_BETA_GROUP_VERSION
             {
                 state.admission.remove_by_name(route.plural, name);
@@ -5490,11 +5542,15 @@ async fn dispatch_request(
                     );
                     if has_finalizers(&obj) || remaining > 0 {
                         let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-                        if let Ok(rec) = store.put(entry.key.clone(), encoded) {
-                            set_resource_version(&mut obj, rec.revision);
-                        }
-                    } else {
-                        let _ = store.delete(&entry.key);
+                        let rec = match store.put(entry.key.clone(), encoded) {
+                            Ok(rec) => rec,
+                            Err(err) => {
+                                return store_write_error_response(&err, version, keep_alive);
+                            }
+                        };
+                        set_resource_version(&mut obj, rec.revision);
+                    } else if let Err(err) = store.delete(&entry.key) {
+                        return store_write_error_response(&err, version, keep_alive);
                     }
                     deleted_items.push(obj);
                     continue;
@@ -5513,16 +5569,20 @@ async fn dispatch_request(
                 if has_finalizers(&obj) {
                     set_deletion_timestamp(&mut obj, &ts);
                     let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-                    if let Ok(rec) = store.put(entry.key.clone(), encoded) {
-                        set_resource_version(&mut obj, rec.revision);
-                    }
+                    let rec = match store.put(entry.key.clone(), encoded) {
+                        Ok(rec) => rec,
+                        Err(err) => return store_write_error_response(&err, version, keep_alive),
+                    };
+                    set_resource_version(&mut obj, rec.revision);
                     deleted_items.push(obj);
                     continue;
                 }
 
                 let owner_uids = extract_owner_uids(&obj);
                 let deleted_uid = extract_uid(&obj);
-                let _ = store.delete(&entry.key);
+                if let Err(err) = store.delete(&entry.key) {
+                    return store_write_error_response(&err, version, keep_alive);
+                }
                 if route.group == ADMISSION_GROUP_VERSION
                     || route.group == ADMISSION_BETA_GROUP_VERSION
                 {

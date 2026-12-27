@@ -565,6 +565,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     max_in_flight_appends: 4,
                 };
                 let raft = tachyk_raft::RaftNode::open(rcfg, Arc::clone(&store))?;
+                raft.attach_store_replicator(false);
                 let (rtx, rrx) = tokio::sync::oneshot::channel::<()>();
                 let raft_bg = Arc::clone(&raft);
                 let rh = tokio::spawn(async move {
