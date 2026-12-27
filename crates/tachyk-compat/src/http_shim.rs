@@ -607,6 +607,65 @@ struct BroadcastWatchEvent {
     prev_object: Option<Bytes>,
 }
 
+/// Fast-path byte-level update of `metadata.resourceVersion` in compact JSON objects,
+/// avoiding full `serde_json::Value` parse + re-serialize on every watch Put event.
+/// Returns `None` when the field is absent or non-standard, falling back to DOM parsing.
+fn sync_metadata_resource_version_fast(raw: &[u8], rev: u64) -> Option<std::borrow::Cow<'_, [u8]>> {
+    const META_NEEDLE: &[u8] = br#""metadata":{"#;
+    const RV_NEEDLE: &[u8] = br#""resourceVersion":""#;
+
+    let meta_pos = raw
+        .windows(META_NEEDLE.len())
+        .position(|w| w == META_NEEDLE)?;
+    let mut i = meta_pos + META_NEEDLE.len();
+    let mut depth: usize = 1;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < raw.len() && depth > 0 {
+        let b = raw[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if depth == 1 && raw[i..].starts_with(RV_NEEDLE) {
+            let val_start = i + RV_NEEDLE.len();
+            let mut val_end = val_start;
+            while val_end < raw.len() && raw[val_end].is_ascii_digit() {
+                val_end += 1;
+            }
+            if val_end > val_start && val_end < raw.len() && raw[val_end] == b'"' {
+                let rev_str = rev.to_string();
+                let rev_bytes = rev_str.as_bytes();
+                if &raw[val_start..val_end] == rev_bytes {
+                    return Some(std::borrow::Cow::Borrowed(raw));
+                }
+                let mut out = Vec::with_capacity(raw.len() + rev_bytes.len());
+                out.extend_from_slice(&raw[..val_start]);
+                out.extend_from_slice(rev_bytes);
+                out.extend_from_slice(&raw[val_end..]);
+                return Some(std::borrow::Cow::Owned(out));
+            }
+            return None;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 struct WatchHub {
     tx: broadcast::Sender<Arc<BroadcastWatchEvent>>,
     history: RwLock<VecDeque<Arc<BroadcastWatchEvent>>>,
@@ -644,11 +703,13 @@ impl WatchHub {
         {
             return Err(oldest.revision);
         }
-        Ok(guard
+        let mut out: Vec<Arc<BroadcastWatchEvent>> = guard
             .iter()
             .filter(|ev| ev.revision > min_rev && ev.key.starts_with(prefix))
             .cloned()
-            .collect())
+            .collect();
+        out.sort_by_key(|ev| ev.revision);
+        Ok(out)
     }
 
     fn publish(&self, ev: Arc<BroadcastWatchEvent>) {
@@ -724,7 +785,12 @@ impl WatchHub {
                                 }
                                 // Keep emitted metadata.resourceVersion strictly aligned with ev.revision.
                                 let synced_bytes: std::borrow::Cow<'_, [u8]> =
-                                    if let Ok(mut parsed) = serde_json::from_slice::<Value>(trimmed)
+                                    if let Some(fast) =
+                                        sync_metadata_resource_version_fast(trimmed, ev.revision)
+                                    {
+                                        fast
+                                    } else if let Ok(mut parsed) =
+                                        serde_json::from_slice::<Value>(trimmed)
                                         && parsed
                                             .get("metadata")
                                             .and_then(|m| m.get("resourceVersion"))
@@ -739,7 +805,11 @@ impl WatchHub {
                                     } else {
                                         std::borrow::Cow::Borrowed(trimmed)
                                     };
-                                let raw_obj = Bytes::copy_from_slice(&synced_bytes);
+                                let raw_obj = match synced_bytes {
+                                    std::borrow::Cow::Borrowed(_) => raw_bytes.slice_ref(trimmed),
+                                    std::borrow::Cow::Owned(v) => Bytes::from(v),
+                                };
+                                let synced_bytes: &[u8] = &raw_obj;
                                 let prev_object =
                                     live_objects.insert(key_str.clone(), raw_obj.clone());
                                 let is_new = prev_object.is_none();
@@ -750,7 +820,7 @@ impl WatchHub {
                                 };
                                 let mut buf = Vec::with_capacity(synced_bytes.len() + 32);
                                 buf.extend_from_slice(event_type);
-                                buf.extend_from_slice(&synced_bytes);
+                                buf.extend_from_slice(synced_bytes);
                                 buf.extend_from_slice(b"}\n");
                                 let frame = Arc::new(Bytes::from(buf));
                                 hub.publish(Arc::new(BroadcastWatchEvent {
@@ -1200,7 +1270,30 @@ impl hyper::body::Body for ShimBody {
         match self.get_mut() {
             Self::Full(opt) => Poll::Ready(opt.take().map(|b| Ok(Frame::data(b)))),
             Self::Stream(rx) => match rx.poll_recv(cx) {
-                Poll::Ready(Some(b)) => Poll::Ready(Some(Ok(Frame::data(b)))),
+                Poll::Ready(Some(first)) => {
+                    const COALESCE_TARGET_BYTES: usize = 16 * 1024;
+                    if first.len() >= COALESCE_TARGET_BYTES {
+                        return Poll::Ready(Some(Ok(Frame::data(first))));
+                    }
+                    match rx.try_recv() {
+                        Ok(second) => {
+                            let mut buf = Vec::with_capacity(
+                                (first.len() + second.len() * 4)
+                                    .min(COALESCE_TARGET_BYTES + second.len()),
+                            );
+                            buf.extend_from_slice(&first);
+                            buf.extend_from_slice(&second);
+                            while buf.len() < COALESCE_TARGET_BYTES {
+                                match rx.try_recv() {
+                                    Ok(next) => buf.extend_from_slice(&next),
+                                    Err(_) => break,
+                                }
+                            }
+                            Poll::Ready(Some(Ok(Frame::data(Bytes::from(buf)))))
+                        }
+                        Err(_) => Poll::Ready(Some(Ok(Frame::data(first)))),
+                    }
+                }
                 Poll::Ready(None) => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
             },
@@ -1356,7 +1449,14 @@ where
                     let explicit_acc = explicit_tls_acceptor.clone();
                     let auto_acc = auto_tls_acceptor.clone();
                     tokio::spawn(async move {
-                        let builder = AutoConnBuilder::new(TokioExecutor::new());
+                        let mut builder = AutoConnBuilder::new(TokioExecutor::new());
+                        builder
+                            .http2()
+                            .adaptive_window(true)
+                            .initial_stream_window_size(1024 * 1024)
+                            .initial_connection_window_size(4 * 1024 * 1024)
+                            .max_concurrent_streams(1024)
+                            .max_frame_size(64 * 1024);
                         if let Some(acc) = explicit_acc {
                             if let Ok(tls_stream) = acc.accept(stream).await {
                                 let peer_subject: Option<Arc<str>> = tls_stream
@@ -5065,14 +5165,14 @@ async fn dispatch_request(
             let key = storage_key(&storage_group, route.plural, ns, name);
             let existing = store.get(key.as_bytes());
             let mut created = false;
-            let old_obj = existing
-                .as_ref()
-                .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok());
-            let mut obj: Value = match existing {
-                Some(entry) => serde_json::from_slice(&entry.value).unwrap_or(json!({})),
+            let (old_obj, mut obj): (Option<Value>, Value) = match existing {
+                Some(entry) => match serde_json::from_slice::<Value>(&entry.value) {
+                    Ok(parsed) => (Some(parsed.clone()), parsed),
+                    Err(_) => (None, json!({})),
+                },
                 None if patch_kind.is_apply() => {
                     created = true;
-                    json!({})
+                    (None, json!({}))
                 }
                 None => {
                     let err = k8s_status_error(
@@ -6225,6 +6325,58 @@ fn maybe_rewrite_watch_frame(frame: Bytes, override_api_version: Option<&str>) -
     frame
 }
 
+/// Fixed-size zero-allocation sliding bitset deduplicating out-of-order watch revisions
+/// across a 4096-revision window without per-event HashSet hashing or retain pauses.
+struct RevWindow {
+    max_rev: u64,
+    bits: [u64; 64],
+}
+
+impl RevWindow {
+    const WINDOW: u64 = 4096;
+
+    #[inline]
+    fn new() -> Self {
+        Self {
+            max_rev: 0,
+            bits: [0u64; 64],
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, rev: u64) -> bool {
+        if rev == 0 {
+            return false;
+        }
+        if rev > self.max_rev {
+            let delta = rev - self.max_rev;
+            if delta >= Self::WINDOW {
+                self.bits = [0u64; 64];
+            } else {
+                for r in (self.max_rev + 1)..=rev {
+                    let slot = (r & (Self::WINDOW - 1)) as usize;
+                    self.bits[slot >> 6] &= !(1u64 << (slot & 63));
+                }
+            }
+            self.max_rev = rev;
+            let slot = (rev & (Self::WINDOW - 1)) as usize;
+            self.bits[slot >> 6] |= 1u64 << (slot & 63);
+            return true;
+        }
+        if self.max_rev - rev >= Self::WINDOW {
+            return false;
+        }
+        let slot = (rev & (Self::WINDOW - 1)) as usize;
+        let mask = 1u64 << (slot & 63);
+        let word = &mut self.bits[slot >> 6];
+        if (*word & mask) != 0 {
+            return false;
+        }
+        *word |= mask;
+        true
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_watch_stream(
     state: Arc<ShimState>,
@@ -6254,11 +6406,13 @@ fn start_watch_stream(
         let _guard = ActiveStreamGuard {
             hub: Arc::clone(&state.watch_hub),
         };
-        let mut last_sent_rev: u64 = if send_initial_events {
+        let initial_cutoff_rev: u64 = if send_initial_events {
             0
         } else {
             requested_rv.unwrap_or(0)
         };
+        let mut last_sent_rev: u64 = initial_cutoff_rev;
+        let mut sent_revs = RevWindow::new();
         let has_filters = !selector.is_empty() || !field_selector.is_empty();
         let is_resumed_watch = !send_initial_events && requested_rv.unwrap_or(0) > 0;
         let mut matched_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -6347,6 +6501,7 @@ fn start_watch_stream(
                     if tx.send(maybe_rewrite_watch_frame(frame, ov)).await.is_err() {
                         return;
                     }
+                    sent_revs.insert(rev);
                     if rev > last_sent_rev {
                         last_sent_rev = rev;
                     }
@@ -6381,7 +6536,7 @@ fn start_watch_stream(
                     }
                 }
                 for ev in hist_events {
-                    if ev.revision <= last_sent_rev {
+                    if ev.revision <= initial_cutoff_rev || !sent_revs.insert(ev.revision) {
                         continue;
                     }
                     if has_filters {
@@ -6497,9 +6652,13 @@ fn start_watch_stream(
                             if !raw_ev.key.starts_with(&prefix) {
                                 continue;
                             }
-                            if raw_ev.revision <= last_sent_rev {
+                            if raw_ev.revision <= initial_cutoff_rev
+                                || raw_ev.revision.saturating_add(4096) <= last_sent_rev
+                                || !sent_revs.insert(raw_ev.revision)
+                            {
                                 continue;
                             }
+
                             let converted_ev = if conversion_webhook.is_some() {
                                 maybe_convert_watch_event(
                                     &raw_ev,
@@ -6590,10 +6749,13 @@ fn start_watch_stream(
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            match state.watch_hub.events_after(&prefix, last_sent_rev) {
+                            let replay_from = last_sent_rev.saturating_sub(256).max(initial_cutoff_rev);
+                            match state.watch_hub.events_after(&prefix, replay_from) {
                                 Ok(missed) => {
                                     for missed_ev in missed {
-                                        if missed_ev.revision <= last_sent_rev {
+                                        if missed_ev.revision <= initial_cutoff_rev
+                                            || !sent_revs.insert(missed_ev.revision)
+                                        {
                                             continue;
                                         }
                                         if tx
@@ -6606,7 +6768,9 @@ fn start_watch_stream(
                                         {
                                             break;
                                         }
-                                        last_sent_rev = missed_ev.revision;
+                                        if missed_ev.revision > last_sent_rev {
+                                            last_sent_rev = missed_ev.revision;
+                                        }
                                     }
                                 }
                                 Err(oldest_rev) => {
