@@ -615,28 +615,30 @@ impl RaftNode {
             last_log_index: last_idx,
             last_log_term: last_term,
         };
+        let election_rpc_timeout =
+            Duration::from_millis((self.cfg.election_timeout_max_ms * 2).max(500));
         let mut pre_votes = 1usize; // self
-        let mut futs = Vec::with_capacity(peers_snapshot.len());
+        let (pre_tx, mut pre_rx) = tokio::sync::mpsc::channel(peers_snapshot.len().max(1));
         for p in &peers_snapshot {
             let tr = Arc::clone(&self.transport);
             let req = pre_req.clone();
             let pid = p.id;
-            futs.push(tokio::spawn(async move {
-                (
-                    pid,
-                    tr.send_rpc(pid, &req, Duration::from_millis(120)).await,
-                )
-            }));
+            let tx = pre_tx.clone();
+            tokio::spawn(async move {
+                let res = tr.send_rpc(pid, &req, election_rpc_timeout).await;
+                let _ = tx.send((pid, res)).await;
+            });
         }
-        for f in futs {
-            if let Ok((
-                _pid,
-                Ok(RaftRpc::PreVoteResp {
-                    vote_granted: true, ..
-                }),
-            )) = f.await
+        drop(pre_tx);
+        while let Some((_pid, res)) = pre_rx.recv().await {
+            if let Ok(RaftRpc::PreVoteResp {
+                vote_granted: true, ..
+            }) = res
             {
                 pre_votes += 1;
+                if pre_votes >= quorum {
+                    break;
+                }
             }
         }
         if pre_votes < quorum {
@@ -671,26 +673,23 @@ impl RaftNode {
             last_log_term: last_term,
         };
         let mut votes = 1usize;
-        let mut vfuts = Vec::with_capacity(peers_snapshot.len());
+        let (vote_tx, mut vote_rx) = tokio::sync::mpsc::channel(peers_snapshot.len().max(1));
         for p in &peers_snapshot {
             let tr = Arc::clone(&self.transport);
             let req = vote_req.clone();
             let pid = p.id;
-            vfuts.push(tokio::spawn(async move {
-                (
-                    pid,
-                    tr.send_rpc(pid, &req, Duration::from_millis(150)).await,
-                )
-            }));
+            let tx = vote_tx.clone();
+            tokio::spawn(async move {
+                let res = tr.send_rpc(pid, &req, election_rpc_timeout).await;
+                let _ = tx.send((pid, res)).await;
+            });
         }
-        for f in vfuts {
-            if let Ok((
-                pid,
-                Ok(RaftRpc::RequestVoteResp {
-                    term: rterm,
-                    vote_granted,
-                }),
-            )) = f.await
+        drop(vote_tx);
+        while let Some((pid, res)) = vote_rx.recv().await {
+            if let Ok(RaftRpc::RequestVoteResp {
+                term: rterm,
+                vote_granted,
+            }) = res
             {
                 let mut g = self.inner.lock();
                 if rterm > g.storage.hard_state.current_term {
@@ -707,6 +706,9 @@ impl RaftNode {
                 {
                     votes += 1;
                     g.peer_last_ack.insert(pid, Instant::now());
+                    if votes >= g.quorum_size() {
+                        break;
+                    }
                 }
             }
         }
@@ -954,10 +956,10 @@ impl RaftNode {
             let transport = Arc::clone(&self.transport);
             let pid = p.id;
             let req_clone = req.clone();
+            let rpc_timeout =
+                Duration::from_millis((self.cfg.election_timeout_max_ms * 2).max(500));
             futs.push(async move {
-                let res = transport
-                    .send_rpc(pid, &req_clone, Duration::from_millis(200))
-                    .await;
+                let res = transport.send_rpc(pid, &req_clone, rpc_timeout).await;
                 (pid, res)
             });
         }
@@ -1050,9 +1052,11 @@ impl RaftNode {
             };
 
             let req = req_opt?;
+            let rpc_timeout =
+                Duration::from_millis((self.cfg.election_timeout_max_ms * 2).max(500));
             let resp = self
                 .transport
-                .send_rpc(peer_id, &req, Duration::from_millis(200))
+                .send_rpc(peer_id, &req, rpc_timeout)
                 .await
                 .ok()?;
 
@@ -1130,10 +1134,11 @@ impl RaftNode {
             } => {
                 let g = self.inner.lock();
                 let cur_term = g.storage.hard_state.current_term;
-                // Do NOT grant PreVote if we have an active leader lease!
-                let leader_alive = g.leader_id.is_some()
-                    && g.last_leader_contact.elapsed()
-                        < Duration::from_millis(self.cfg.election_timeout_min_ms);
+                // Do NOT grant PreVote if we are the active leader or have an active leader lease!
+                let leader_alive = g.role == Role::Leader
+                    || (g.leader_id.is_some()
+                        && g.last_leader_contact.elapsed()
+                            < Duration::from_millis(self.cfg.election_timeout_min_ms));
                 let up_to_date = last_log_term > g.storage.last_term()
                     || (last_log_term == g.storage.last_term()
                         && last_log_index >= g.storage.last_index());

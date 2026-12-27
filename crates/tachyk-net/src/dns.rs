@@ -952,8 +952,49 @@ impl DnsServer {
             .unwrap_or(1)
             .clamp(1, 8);
 
-        let (first, reuseport_ok) = bind_udp_socket(addr, true)?;
-        let local_addr = first.local_addr()?;
+        let bind_tcp = |target: SocketAddr| -> io::Result<TcpListener> {
+            let domain = match target {
+                SocketAddr::V4(_) => Domain::IPV4,
+                SocketAddr::V6(_) => Domain::IPV6,
+            };
+            let s = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+            let _ = s.set_reuse_address(true);
+            s.set_nonblocking(true)?;
+            s.bind(&target.into())?;
+            s.listen(1024)?;
+            let std_l: std::net::TcpListener = s.into();
+            TcpListener::from_std(std_l)
+        };
+
+        // When an ephemeral port (0) is requested, UDP and TCP allocate from independent
+        // port pools on Linux/BSD; retry up to 16 times if the companion TCP port is already
+        // occupied so both UDP and TCP bind cleanly to the same port (RFC 1035 Section 4.2.2).
+        let max_attempts = if addr.port() == 0 { 16 } else { 1 };
+        let mut chosen: Option<(UdpSocket, bool, SocketAddr, Option<TcpListener>)> = None;
+        for attempt in 0..max_attempts {
+            let (first, reuseport_ok) = bind_udp_socket(addr, true)?;
+            let local_addr = first.local_addr()?;
+            match bind_tcp(local_addr) {
+                Ok(tcp) => {
+                    chosen = Some((first, reuseport_ok, local_addr, Some(tcp)));
+                    break;
+                }
+                Err(e)
+                    if addr.port() == 0
+                        && attempt + 1 < max_attempts
+                        && e.kind() == io::ErrorKind::AddrInUse =>
+                {
+                    continue;
+                }
+                Err(_) => {
+                    chosen = Some((first, reuseport_ok, local_addr, None));
+                    break;
+                }
+            }
+        }
+        let (first, reuseport_ok, local_addr, tcp_listener) =
+            chosen.expect("at least one DNS bind attempt always executes");
+
         let mut sockets = Vec::with_capacity(if reuseport_ok && addr.port() != 0 {
             workers
         } else {
@@ -969,24 +1010,6 @@ impl DnsServer {
                 }
             }
         }
-
-        // Bind companion TCP DNS listener on the exact same address/port (RFC 1035 Section 4.2.2).
-        let tcp_listener = {
-            let domain = match local_addr {
-                SocketAddr::V4(_) => Domain::IPV4,
-                SocketAddr::V6(_) => Domain::IPV6,
-            };
-            Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
-                .and_then(|s| {
-                    let _ = s.set_reuse_address(true);
-                    s.set_nonblocking(true)?;
-                    s.bind(&local_addr.into())?;
-                    s.listen(1024)?;
-                    let std_l: std::net::TcpListener = s.into();
-                    TcpListener::from_std(std_l)
-                })
-                .ok()
-        };
 
         Ok(Self {
             sockets,
@@ -1340,5 +1363,20 @@ nameserver 1.1.1.1
 
         let _ = stop_tx.send(());
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn ephemeral_dns_bind_always_acquires_tcp_under_parallel_load() {
+        let reg = EndpointRegistry::new();
+        let mut servers = Vec::with_capacity(32);
+        for _ in 0..32 {
+            let dns = DnsServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&reg)).unwrap();
+            assert!(
+                dns.has_tcp(),
+                "ephemeral DnsServer::bind must acquire companion TCP listener on {}",
+                dns.local_addr()
+            );
+            servers.push(dns);
+        }
     }
 }
