@@ -305,55 +305,94 @@ impl RaftNode {
     /// Proposes a Put or Delete command. If this node is the Leader, commits via Raft quorum;
     /// if Follower, forwards transparently to the current Leader; if no quorum/leader, returns error.
     pub async fn propose(&self, cmd: RaftCommand, durable: bool) -> Result<(u64, u64), RaftError> {
-        let (role, leader_id) = {
-            let g = self.inner.lock();
-            (g.role, g.leader_id)
-        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        let mut last_err = RaftError::NoLeader;
 
-        if role != Role::Leader {
-            let Some(lid) = leader_id else {
-                return Err(RaftError::NoLeader);
-            };
-            if lid == self.cfg.node_id || self.isolated.load(Ordering::SeqCst) {
+        loop {
+            if self.isolated.load(Ordering::SeqCst) {
                 return Err(RaftError::NoQuorum);
             }
-            let req = RaftRpc::ForwardWriteReq { durable, cmd };
-            let resp = self
-                .transport
-                .send_rpc(lid, &req, Duration::from_millis(1500))
-                .await?;
-            return match resp {
-                RaftRpc::ForwardWriteResp {
-                    ok: true,
-                    revision,
-                    durable_revision,
-                    ..
-                } => Ok((revision, durable_revision)),
-                RaftRpc::ForwardWriteResp { error, .. } => {
-                    if error.contains("quorum") {
-                        Err(RaftError::NoQuorum)
-                    } else {
-                        Err(RaftError::NoLeader)
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(last_err);
+            }
+
+            let (role, leader_id) = {
+                let g = self.inner.lock();
+                (g.role, g.leader_id)
+            };
+
+            if role != Role::Leader {
+                let Some(lid) = leader_id.filter(|&id| id != self.cfg.node_id) else {
+                    last_err = RaftError::NoLeader;
+                    if remaining <= Duration::from_millis(25) {
+                        return Err(last_err);
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                };
+                let req = RaftRpc::ForwardWriteReq {
+                    durable,
+                    cmd: cmd.clone(),
+                };
+                let rpc_timeout = remaining.min(Duration::from_millis(500));
+                match self.transport.send_rpc(lid, &req, rpc_timeout).await {
+                    Ok(RaftRpc::ForwardWriteResp {
+                        ok: true,
+                        revision,
+                        durable_revision,
+                        ..
+                    }) => return Ok((revision, durable_revision)),
+                    Ok(RaftRpc::ForwardWriteResp { error, .. }) => {
+                        last_err = if error.contains("quorum") {
+                            RaftError::NoQuorum
+                        } else {
+                            RaftError::NoLeader
+                        };
+                    }
+                    Ok(_) => {
+                        last_err = RaftError::NoQuorum;
+                    }
+                    Err(e) => {
+                        last_err = e;
                     }
                 }
-                _ => Err(RaftError::NoQuorum),
-            };
+                if self.isolated.load(Ordering::SeqCst) {
+                    return Err(RaftError::NoQuorum);
+                }
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem <= Duration::from_millis(30) {
+                    return Err(last_err);
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                continue;
+            }
+
+            let (resp_tx, resp_rx) = oneshot::channel();
+            self.proposal_tx
+                .send(PendingProposal {
+                    cmd: cmd.clone(),
+                    durable,
+                    resp_tx,
+                })
+                .await
+                .map_err(|_| RaftError::ShuttingDown)?;
+
+            match tokio::time::timeout(remaining, resp_rx).await {
+                Ok(Ok(Ok(pair))) => return Ok(pair),
+                Ok(Ok(Err(RaftError::NotLeader(_)))) => {
+                    last_err = RaftError::NoLeader;
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem <= Duration::from_millis(20) {
+                        return Err(last_err);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Ok(Ok(Err(e))) => return Err(e),
+                Ok(Err(_)) => return Err(RaftError::ShuttingDown),
+                Err(_) => return Err(RaftError::NoQuorum),
+            }
         }
-
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.proposal_tx
-            .send(PendingProposal {
-                cmd,
-                durable,
-                resp_tx,
-            })
-            .await
-            .map_err(|_| RaftError::ShuttingDown)?;
-
-        tokio::time::timeout(Duration::from_millis(1500), resp_rx)
-            .await
-            .map_err(|_| RaftError::NoQuorum)?
-            .map_err(|_| RaftError::ShuttingDown)?
     }
 
     /// Runs the Raft RPC listener, election/heartbeat loop, and batched leader replication loop
