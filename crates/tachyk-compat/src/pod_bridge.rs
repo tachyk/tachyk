@@ -1528,8 +1528,15 @@ pub(crate) fn resolve_pod_volumes(
                             }
                         }
                         if let Some(pc) = src.get("podCertificate").and_then(Value::as_object) {
-                            for f in load_pod_certificate_entries(pod, ns, name, pc, default_mode)?
-                            {
+                            for f in load_pod_certificate_entries(
+                                store,
+                                pod,
+                                ns,
+                                name,
+                                vname,
+                                pc,
+                                default_mode,
+                            )? {
                                 merged.insert(f.path.clone(), f);
                             }
                         }
@@ -3896,10 +3903,33 @@ fn load_cluster_trust_bundle_entries(
     }])
 }
 
+fn pcr_dns_name(pod_name: &str, vol_name: &str) -> String {
+    let raw = format!("pcr-{pod_name}-{vol_name}");
+    let mut out = String::with_capacity(raw.len().min(63));
+    for ch in raw.chars() {
+        if out.len() >= 63 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "pcr-cert".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn load_pod_certificate_entries(
+    store: &Store,
     pod: &Value,
     ns: &str,
     pod_name: &str,
+    vol_name: &str,
     pc_src: &Map<String, Value>,
     default_mode: Option<u32>,
 ) -> Result<Vec<MaterializedFile>, String> {
@@ -3925,15 +3955,146 @@ fn load_pod_certificate_entries(
             }
         }
     }
-    let issued = tachyk_security::issue_pod_certificate_pem(
-        signer_name,
-        ns,
-        pod_name,
-        sa_name,
-        max_exp,
-        &user_ann,
-    )
-    .map_err(|e| format!("failed to issue PodCertificate: {e}"))?;
+
+    // Create or check a backing PodCertificateRequest so in-cluster signers can issue
+    // CA-signed certificate chains matching the ClusterTrustBundle.
+    let pcr_name = pcr_dns_name(pod_name, vol_name);
+    let pcr_key = format!("k8s/certificates.k8s.io/v1beta1/podcertificaterequests/{ns}/{pcr_name}");
+    let pcr_priv_key = format!("tachyk/internal/pcr-keys/{ns}/{pcr_name}");
+
+    let mut signer_issued: Option<tachyk_security::IssuedPodCertificate> = None;
+    if let Some(entry) = store.get(pcr_key.as_bytes())
+        && let Ok(pcr_obj) = serde_json::from_slice::<Value>(&entry.value)
+    {
+        if let Some(chain) = pcr_obj
+            .get("status")
+            .and_then(|s| s.get("certificateChain"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            && let Some(priv_entry) = store.get(pcr_priv_key.as_bytes())
+            && let Ok(priv_pem) = String::from_utf8(priv_entry.value.to_vec())
+        {
+            signer_issued = Some(tachyk_security::IssuedPodCertificate {
+                private_key_pem: priv_pem,
+                cert_chain_pem: chain.to_string(),
+            });
+        }
+    } else if let Ok(kp) = tachyk_security::generate_pod_certificate_keypair(
+        format!("{ns}/{pod_name}/{signer_name}").as_bytes(),
+    ) {
+        let pod_uid = pod
+            .get("metadata")
+            .and_then(|m| m.get("uid"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let node_name = pod
+            .get("spec")
+            .and_then(|s| s.get("nodeName"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let sa_uid = store
+            .get(format!("k8s/v1/serviceaccounts/{ns}/{sa_name}").as_bytes())
+            .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+            .and_then(|v| {
+                v.get("metadata")
+                    .and_then(|m| m.get("uid"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_default();
+        let node_uid = if node_name.is_empty() {
+            String::new()
+        } else {
+            store
+                .get(format!("k8s/v1/nodes/_cluster/{node_name}").as_bytes())
+                .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+                .and_then(|v| {
+                    v.get("metadata")
+                        .and_then(|m| m.get("uid"))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .unwrap_or_default()
+        };
+        let mut spec_obj = serde_json::Map::new();
+        spec_obj.insert("podName".to_string(), Value::String(pod_name.to_string()));
+        spec_obj.insert("podUID".to_string(), Value::String(pod_uid.to_string()));
+        spec_obj.insert(
+            "serviceAccountName".to_string(),
+            Value::String(sa_name.to_string()),
+        );
+        spec_obj.insert(
+            "serviceAccountUID".to_string(),
+            Value::String(sa_uid),
+        );
+        spec_obj.insert("nodeName".to_string(), Value::String(node_name.to_string()));
+        spec_obj.insert("nodeUID".to_string(), Value::String(node_uid));
+        spec_obj.insert(
+            "signerName".to_string(),
+            Value::String(signer_name.to_string()),
+        );
+        spec_obj.insert(
+            "maxExpirationSeconds".to_string(),
+            Value::Number((max_exp as i64).into()),
+        );
+        spec_obj.insert(
+            "pkixPublicKey".to_string(),
+            Value::String(BASE64_STD.encode(&kp.pkix_public_key_der)),
+        );
+        spec_obj.insert(
+            "proofOfPossession".to_string(),
+            Value::String(BASE64_STD.encode(&kp.proof_of_possession)),
+        );
+        if !user_ann.is_empty() {
+            let mut ann_map = serde_json::Map::new();
+            for (k, v) in &user_ann {
+                ann_map.insert(k.clone(), Value::String(v.clone()));
+            }
+            spec_obj.insert(
+                "unverifiedUserAnnotations".to_string(),
+                Value::Object(ann_map),
+            );
+        }
+        let pcr_uid = format!(
+            "pcr-{:016x}",
+            store.status().revision.wrapping_add(1)
+        );
+        let pcr_doc = json!({
+            "apiVersion": "certificates.k8s.io/v1beta1",
+            "kind": "PodCertificateRequest",
+            "metadata": {
+                "name": pcr_name,
+                "namespace": ns,
+                "uid": pcr_uid,
+                "generation": 1,
+                "creationTimestamp": crate::http_shim::rfc3339_now(),
+                "ownerReferences": [{
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "name": pod_name,
+                    "uid": pod_uid,
+                }]
+            },
+            "spec": Value::Object(spec_obj),
+        });
+        let _ = store.put(pcr_priv_key.into_bytes(), kp.private_key_pem.into_bytes());
+        if let Ok(encoded) = serde_json::to_vec(&pcr_doc) {
+            let _ = store.put(pcr_key.into_bytes(), encoded);
+        }
+    }
+
+    let issued = match signer_issued {
+        Some(cert) => cert,
+        None => tachyk_security::issue_pod_certificate_pem(
+            signer_name,
+            ns,
+            pod_name,
+            sa_name,
+            max_exp,
+            &user_ann,
+        )
+        .map_err(|e| format!("failed to issue PodCertificate: {e}"))?,
+    };
 
     let mut files = Vec::new();
     if let Some(bundle_path) = pc_src
@@ -4670,6 +4831,25 @@ mod tests {
             String::from_utf8(BASE64_STD.decode(&bundle_file.content_b64).unwrap()).unwrap();
         assert!(bundle_text.contains("BEGIN PRIVATE KEY"));
         assert!(bundle_text.contains("BEGIN CERTIFICATE"));
+
+        // Verify PodCertificateRequest was created in store and signer-issued chain is adopted on refresh.
+        let pcr_key = b"k8s/certificates.k8s.io/v1beta1/podcertificaterequests/default/pcr-p1-certs";
+        let pcr_entry = store.get(pcr_key).expect("PodCertificateRequest should be created");
+        let mut pcr_obj: Value = serde_json::from_slice(&pcr_entry.value).unwrap();
+        assert_eq!(pcr_obj["spec"]["signerName"], "example.com/signer");
+        assert_eq!(pcr_obj["spec"]["podName"], "p1");
+        assert!(!pcr_obj["spec"]["pkixPublicKey"].as_str().unwrap_or("").is_empty());
+        assert!(!pcr_obj["spec"]["proofOfPossession"].as_str().unwrap_or("").is_empty());
+        let signed_chain = "-----BEGIN CERTIFICATE-----\nSIGNED-BY-EXTERNAL-CA\n-----END CERTIFICATE-----\n";
+        pcr_obj["status"] = json!({
+            "certificateChain": signed_chain,
+            "conditions": [{ "type": "Issued", "status": "True" }]
+        });
+        store.put(pcr_key.to_vec(), serde_json::to_vec(&pcr_obj).unwrap()).unwrap();
+        let (vols2, _) = resolve_pod_volumes(&store, &signer, "default", "p1", &pod).unwrap();
+        let bundle2 = vols2.iter().find(|v| v.name == "certs").unwrap().files.iter().find(|f| f.path == "bundle.pem").unwrap();
+        let bundle2_text = String::from_utf8(BASE64_STD.decode(&bundle2.content_b64).unwrap()).unwrap();
+        assert!(bundle2_text.contains("SIGNED-BY-EXTERNAL-CA"));
 
         // Missing required CTB returns Err
         let bad_pod = json!({
