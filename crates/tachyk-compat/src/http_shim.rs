@@ -1991,6 +1991,29 @@ fn validate_configmap_or_secret(
     Ok(())
 }
 
+fn validate_priority_class_update(obj: &Value, old_obj: Option<&Value>) -> Result<(), String> {
+    let Some(old) = old_obj else {
+        return Ok(());
+    };
+    let old_val = old.get("value").and_then(Value::as_i64);
+    let new_val = obj.get("value").and_then(Value::as_i64);
+    if old_val != new_val {
+        return Err(
+            "PriorityClass is invalid: value: Forbidden: may not be changed in an update"
+                .to_string(),
+        );
+    }
+    let old_pp = old.get("preemptionPolicy").and_then(Value::as_str);
+    let new_pp = obj.get("preemptionPolicy").and_then(Value::as_str);
+    if old_pp.is_some() && old_pp != new_pp {
+        return Err(
+            "PriorityClass is invalid: preemptionPolicy: Forbidden: may not be changed in an update"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn is_valid_sysctl_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 253 {
         return false;
@@ -5333,6 +5356,18 @@ async fn dispatch_request(
                     keep_alive,
                 );
             }
+            if route.group == "scheduling.k8s.io/v1"
+                && route.plural == "priorityclasses"
+                && let Err(msg) = validate_priority_class_update(&obj, old_obj.as_ref())
+            {
+                let err = k8s_status_error(422, "Invalid", &msg);
+                return json_value_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &err,
+                    version,
+                    keep_alive,
+                );
+            }
             if route.group == "v1" && route.plural == "pods" {
                 apply_pod_container_defaults(&mut obj);
             }
@@ -5654,6 +5689,18 @@ async fn dispatch_request(
             };
             if route.group == "v1"
                 && let Err(msg) = validate_configmap_or_secret(route.plural, &obj, old_obj.as_ref())
+            {
+                let err = k8s_status_error(422, "Invalid", &msg);
+                return json_value_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &err,
+                    version,
+                    keep_alive,
+                );
+            }
+            if route.group == "scheduling.k8s.io/v1"
+                && route.plural == "priorityclasses"
+                && let Err(msg) = validate_priority_class_update(&obj, old_obj.as_ref())
             {
                 let err = k8s_status_error(422, "Invalid", &msg);
                 return json_value_response(
@@ -13157,6 +13204,53 @@ Connection: close
             code, 503,
             "expected 503 without backing endpoints: {proxy_body}"
         );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn priority_class_rejects_immutable_value_and_preemption_policy_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).expect("store"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let pc = r#"{"apiVersion":"scheduling.k8s.io/v1","kind":"PriorityClass","metadata":{"name":"imm-pc"},"value":1000,"preemptionPolicy":"PreemptLowerPriority","description":"initial"}"#;
+        let (st, body) = http_req(addr, "POST", "/apis/scheduling.k8s.io/v1/priorityclasses", Some(pc)).await;
+        assert_eq!(st, 201, "create PriorityClass: {body}");
+
+        let (st, body) = http_req_with_headers(
+            addr,
+            "PATCH",
+            "/apis/scheduling.k8s.io/v1/priorityclasses/imm-pc",
+            &[("Content-Type", "application/merge-patch+json")],
+            Some(r#"{"value":2000}"#),
+        )
+        .await;
+        assert_eq!(st, 422, "patch immutable value must fail: {body}");
+
+        let pc_bad = r#"{"apiVersion":"scheduling.k8s.io/v1","kind":"PriorityClass","metadata":{"name":"imm-pc"},"value":2000,"preemptionPolicy":"PreemptLowerPriority","description":"initial"}"#;
+        let (st, body) = http_req(addr, "PUT", "/apis/scheduling.k8s.io/v1/priorityclasses/imm-pc", Some(pc_bad)).await;
+        assert_eq!(st, 422, "put immutable value must fail: {body}");
+
+        let (st, body) = http_req_with_headers(
+            addr,
+            "PATCH",
+            "/apis/scheduling.k8s.io/v1/priorityclasses/imm-pc",
+            &[("Content-Type", "application/merge-patch+json")],
+            Some(r#"{"description":"updated"}"#),
+        )
+        .await;
+        assert_eq!(st, 200, "patch mutable description must succeed: {body}");
+        assert!(body.contains(r#""description":"updated""#));
 
         let _ = tx.send(());
         let _ = srv.await;
