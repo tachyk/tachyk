@@ -13,6 +13,7 @@ pub mod proxy;
 pub mod registry;
 pub mod service_proxy;
 pub mod sockmap;
+pub mod wg_mesh;
 
 pub use acme::{
     ACME_ACCOUNTS_PREFIX, ACME_CERTS_PREFIX, ACME_LEASES_PREFIX, ACME_TLS_ALPN_PROTOCOL,
@@ -85,4 +86,11 @@ pub use service_proxy::{ServiceProxyConfig, ServiceProxyReconciler, render_iptab
 pub use sockmap::{
     BpfInsn, SockKey, SockPolicy, SockmapDataplane, SockmapDescriptor, SockmapMetricsSnapshot,
     SockmapMode, build_sk_msg_redirect_program, build_sockmap_descriptor, sockmap_global_metrics,
+};
+pub use wg_mesh::{
+    DEFAULT_WG_RELAY_PORT, WG_MESH_PEERS_PREFIX, WG_RELAY_HEADER_LEN, WG_RELAY_MAGIC,
+    WgEndpointUpdate, WgKeyPair, WgMeshError, WgMeshMetrics, WgMeshMetricsSnapshot, WgMeshRegistry,
+    WgPeerRecord, WgPeerRegistration, WgPeerSetResponse, WgRelayClient, WgRelayFrame, WgUdpRelay,
+    ensure_local_keypair, peer_id_from_pubkey, peer_id_from_pubkey_bytes, peers_from_wg_mesh_store,
+    render_wg_mesh_plan, validate_wg_public_key, wg_mesh_peer_key, x25519,
 };

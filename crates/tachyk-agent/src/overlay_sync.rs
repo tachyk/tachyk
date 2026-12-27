@@ -9,7 +9,7 @@
 
 use parking_lot::Mutex;
 use serde_json::Value;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -17,7 +17,12 @@ use tachyk_api::{Client, Endpoint};
 use tachyk_net::cni::IpamAllocator;
 use tachyk_net::overlay::{
     DEFAULT_WG_LISTEN_PORT, K8S_NODES_PREFIX, LinuxExecutor, OverlayBackend, OverlayConfig,
-    OverlayExecutor, OverlayReconciler, VXLAN_PORT_IANA, run_overlay_sync,
+    OverlayExecutor, OverlayPlan, OverlayReconciler, VXLAN_PORT_IANA, apply_plan, diff_plans,
+    run_overlay_sync,
+};
+use tachyk_net::wg_mesh::{
+    WG_MESH_PEERS_PREFIX, WgKeyPair, WgPeerRecord, ensure_local_keypair, peers_from_wg_mesh_store,
+    render_wg_mesh_plan, wg_mesh_peer_key,
 };
 use tachyk_store::{Store, StoreConfig, WatchEventKind};
 use tokio::sync::watch;
@@ -79,6 +84,12 @@ pub struct OverlaySettings {
     pub wg_private_key_file: Option<PathBuf>,
     /// Underlay address advertised to peers; defaults to the detected node IP.
     pub node_ip: Option<IpAddr>,
+    /// Enable optional automatic WireGuard key exchange and peer discovery (off by default).
+    pub wg_auto_mesh: bool,
+    /// Advertise NAT-behind status and allow control-plane UDP relay fallback (off by default).
+    pub wg_relay: bool,
+    /// Optional control-plane UDP relay endpoint for NAT fallback.
+    pub wg_relay_addr: Option<SocketAddr>,
 }
 
 impl OverlaySettings {
@@ -102,12 +113,34 @@ impl OverlaySettings {
             ),
             None => None,
         };
+        let parse_bool = |name: &str| -> Result<bool, String> {
+            match var(name) {
+                None => Ok(false),
+                Some(v) => match v.to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => Ok(true),
+                    "0" | "false" | "no" | "off" => Ok(false),
+                    other => Err(format!("invalid {name} '{other}' (expected true or false)")),
+                },
+            }
+        };
+        let wg_auto_mesh = parse_bool("TACHYK_WG_AUTO_MESH")?;
+        let wg_relay = parse_bool("TACHYK_WG_RELAY")?;
+        let wg_relay_addr = match var("TACHYK_WG_RELAY_ADDR") {
+            Some(a) => Some(
+                a.parse::<SocketAddr>()
+                    .map_err(|_| format!("invalid TACHYK_WG_RELAY_ADDR '{a}'"))?,
+            ),
+            None => None,
+        };
         Ok(Self {
             mode,
             interface: var("TACHYK_OVERLAY_INTERFACE"),
             port,
             wg_private_key_file: var("TACHYK_OVERLAY_WG_KEY_FILE").map(PathBuf::from),
             node_ip: None,
+            wg_auto_mesh,
+            wg_relay,
+            wg_relay_addr,
         })
     }
 }
@@ -303,10 +336,10 @@ impl OverlayHandle {
 pub fn start_overlay(
     endpoint: Endpoint,
     node_name: String,
-    settings: OverlaySettings,
+    mut settings: OverlaySettings,
     ipam: Arc<NodePodIpam>,
 ) -> Result<Option<OverlayHandle>, String> {
-    if !settings.mode.is_enabled() {
+    if !settings.mode.is_enabled() && !settings.wg_auto_mesh {
         return Ok(None);
     }
     let local_ip = match settings.node_ip {
@@ -316,6 +349,34 @@ pub fn start_overlay(
             .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
     };
     let host_mtu = detect_host_mtu(settings.interface.as_deref());
+
+    if settings.wg_auto_mesh {
+        if settings.mode == OverlayMode::Vxlan {
+            return Err(
+                "invalid overlay configuration: --wg-auto-mesh cannot be combined with --overlay-mode vxlan"
+                    .to_string(),
+            );
+        }
+        settings.mode = OverlayMode::Wireguard;
+        let key_path = settings
+            .wg_private_key_file
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/var/lib/tachyk/wg-mesh.key"));
+        let keypair = ensure_local_keypair(&key_path).map_err(|e| e.to_string())?;
+        settings.wg_private_key_file = Some(key_path);
+        let cfg = build_overlay_config(&settings, &node_name, local_ip, host_mtu)?;
+        return Ok(Some(spawn_wg_mesh_task(
+            endpoint,
+            node_name,
+            cfg,
+            keypair,
+            settings.wg_relay,
+            settings.wg_relay_addr,
+            LinuxExecutor,
+            ipam,
+        )));
+    }
+
     let cfg = build_overlay_config(&settings, &node_name, local_ip, host_mtu)?;
     let reconciler = OverlayReconciler::new(cfg).map_err(|e| e.to_string())?;
     Ok(Some(spawn_overlay_task(
@@ -325,6 +386,37 @@ pub fn start_overlay(
         LinuxExecutor,
         ipam,
     )))
+}
+
+/// Spawns the WireGuard auto-mesh registration and peer-sync loop with a
+/// caller-provided executor.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_wg_mesh_task<E>(
+    endpoint: Endpoint,
+    node_name: String,
+    cfg: OverlayConfig,
+    keypair: WgKeyPair,
+    local_nat_behind: bool,
+    relay_endpoint: Option<SocketAddr>,
+    exec: E,
+    ipam: Arc<NodePodIpam>,
+) -> OverlayHandle
+where
+    E: OverlayExecutor + 'static,
+{
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let task = tokio::spawn(run_wg_mesh_agent(
+        endpoint,
+        node_name,
+        cfg,
+        keypair,
+        local_nat_behind,
+        relay_endpoint,
+        exec,
+        ipam,
+        stop_rx,
+    ));
+    OverlayHandle { stop_tx, task }
 }
 
 /// Spawns the node mirror and overlay sync loop with a caller-provided executor.
@@ -467,6 +559,220 @@ async fn run_overlay_agent<E>(
 
     let _ = sync_stop_tx.send(true);
     let _ = sync.await;
+}
+
+/// Registers this node's local WireGuard public key and reconciles the mesh
+/// whenever peer keys, endpoints, or pod CIDRs change in the control plane.
+#[allow(clippy::too_many_arguments)]
+async fn run_wg_mesh_agent<E>(
+    endpoint: Endpoint,
+    node_name: String,
+    cfg: OverlayConfig,
+    keypair: WgKeyPair,
+    local_nat_behind: bool,
+    relay_endpoint: Option<SocketAddr>,
+    mut exec: E,
+    ipam: Arc<NodePodIpam>,
+    mut stop_rx: watch::Receiver<bool>,
+) where
+    E: OverlayExecutor + 'static,
+{
+    let view_dir = match view_dir(&format!("wg-mesh-{node_name}")) {
+        Ok(d) => d,
+        Err(err) => {
+            eprintln!("wg-mesh: cannot create local view: {err}");
+            return;
+        }
+    };
+    let view = match Store::open(
+        &view_dir.0,
+        StoreConfig {
+            keep_history: false,
+            ..StoreConfig::default()
+        },
+    ) {
+        Ok(s) => Arc::new(s),
+        Err(err) => {
+            eprintln!("wg-mesh: cannot open local view: {err}");
+            return;
+        }
+    };
+
+    let public_key = keypair.public_key_base64();
+    let advertised_ep = SocketAddr::new(cfg.local_ip, cfg.wg_listen_port);
+    let mut last_plan: Option<OverlayPlan> = None;
+    let mut published_cidr = String::new();
+    let mut local_rev: u64 = 0;
+
+    'outer: loop {
+        let connected = async {
+            let peer_watcher = Client::connect(&endpoint)
+                .await?
+                .watch(WG_MESH_PEERS_PREFIX)
+                .await?;
+            let node_watcher = Client::connect(&endpoint)
+                .await?
+                .watch(K8S_NODES_PREFIX)
+                .await?;
+            let mut client = Client::connect(&endpoint).await?;
+            let node_entries = client.list_prefix(K8S_NODES_PREFIX).await?;
+            let peer_entries = client.list_prefix(WG_MESH_PEERS_PREFIX).await?;
+            Ok::<_, tachyk_api::ApiError>((
+                peer_watcher,
+                node_watcher,
+                client,
+                node_entries,
+                peer_entries,
+            ))
+        };
+
+        let (mut peer_stream, mut node_stream, mut client, node_entries, peer_entries) = tokio::select! {
+            biased;
+            () = stopped(&mut stop_rx) => break 'outer,
+            res = connected => match res {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("wg-mesh: control-plane watch unavailable: {err}");
+                    tokio::select! {
+                        biased;
+                        () = stopped(&mut stop_rx) => break 'outer,
+                        () = tokio::time::sleep(std::time::Duration::from_secs(1)) => continue 'outer,
+                    }
+                }
+            },
+        };
+
+        for e in &node_entries {
+            let _ = view.put(e.key.to_vec(), e.value.to_vec());
+        }
+        ipam.refresh_from_store(&view, &node_name);
+
+        let listed_peers: std::collections::BTreeSet<Vec<u8>> =
+            peer_entries.iter().map(|e| e.key.to_vec()).collect();
+        for old in view.list_prefix(WG_MESH_PEERS_PREFIX) {
+            if !listed_peers.contains(old.key.as_ref()) {
+                let _ = view.delete(&old.key);
+            }
+        }
+        for e in &peer_entries {
+            let _ = view.put(e.key.to_vec(), e.value.to_vec());
+        }
+
+        // Publish (or re-publish) this node's public key, endpoint, and pod CIDR.
+        let current_cidr = ipam.pod_cidr();
+        if current_cidr != published_cidr {
+            local_rev += 1;
+            let record = WgPeerRecord {
+                node_name: node_name.clone(),
+                public_key: public_key.clone(),
+                endpoint: advertised_ep,
+                pod_cidr: current_cidr.clone(),
+                nat_behind: local_nat_behind,
+                relay_endpoint,
+                revision: local_rev,
+                updated_at_unix: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+            };
+            if let Ok(bytes) = serde_json::to_vec(&record) {
+                let key = wg_mesh_peer_key(&node_name);
+                if client.put(&key, &bytes, false).await.is_ok() {
+                    let _ = view.put(key, bytes);
+                    published_cidr = current_cidr;
+                }
+            }
+        }
+
+        reconcile_wg_mesh_once(
+            &view,
+            &cfg,
+            local_nat_behind,
+            relay_endpoint,
+            &mut exec,
+            &mut last_plan,
+        );
+
+        loop {
+            tokio::select! {
+                biased;
+                () = stopped(&mut stop_rx) => break 'outer,
+                ev = peer_stream.recv() => match ev {
+                    Ok(ev) => {
+                        apply_event(&view, ev.kind, &ev.key, ev.value.as_deref());
+                        reconcile_wg_mesh_once(
+                            &view,
+                            &cfg,
+                            local_nat_behind,
+                            relay_endpoint,
+                            &mut exec,
+                            &mut last_plan,
+                        );
+                    }
+                    Err(_) => continue 'outer,
+                },
+                ev = node_stream.recv() => match ev {
+                    Ok(ev) => {
+                        apply_event(&view, ev.kind, &ev.key, ev.value.as_deref());
+                        if ipam.refresh_from_store(&view, &node_name) {
+                            let new_cidr = ipam.pod_cidr();
+                            if new_cidr != published_cidr {
+                                local_rev += 1;
+                                let record = WgPeerRecord {
+                                    node_name: node_name.clone(),
+                                    public_key: public_key.clone(),
+                                    endpoint: advertised_ep,
+                                    pod_cidr: new_cidr.clone(),
+                                    nat_behind: local_nat_behind,
+                                    relay_endpoint,
+                                    revision: local_rev,
+                                    updated_at_unix: std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_secs())
+                                        .unwrap_or(0),
+                                };
+                                if let Ok(bytes) = serde_json::to_vec(&record) {
+                                    let key = wg_mesh_peer_key(&node_name);
+                                    if client.put(&key, &bytes, false).await.is_ok() {
+                                        let _ = view.put(key, bytes);
+                                        published_cidr = new_cidr;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => continue 'outer,
+                },
+            }
+        }
+    }
+}
+
+fn reconcile_wg_mesh_once<E: OverlayExecutor>(
+    view: &Store,
+    cfg: &OverlayConfig,
+    local_nat_behind: bool,
+    relay_endpoint: Option<SocketAddr>,
+    exec: &mut E,
+    last_plan: &mut Option<OverlayPlan>,
+) {
+    let peers = peers_from_wg_mesh_store(view, Some(&cfg.local_node));
+    match render_wg_mesh_plan(cfg, &peers, local_nat_behind, relay_endpoint) {
+        Ok(desired) => {
+            let diff = diff_plans(last_plan.as_ref(), &desired);
+            if diff.is_empty() {
+                return;
+            }
+            if let Err(err) = apply_plan(&diff, exec) {
+                eprintln!("wg-mesh: reconcile failed: {err}");
+            } else {
+                *last_plan = Some(desired);
+            }
+        }
+        Err(err) => {
+            eprintln!("wg-mesh: render plan failed: {err}");
+        }
+    }
 }
 
 async fn stopped_owned(rx: watch::Receiver<bool>) {
