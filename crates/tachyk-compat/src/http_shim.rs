@@ -4280,6 +4280,9 @@ async fn dispatch_request(
                 );
                 return json_value_response(StatusCode::CONFLICT, &err, version, keep_alive);
             }
+            if let Some(m) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
+                m.insert("generation".to_string(), json!(1));
+            }
             enrich_object(&mut obj, &meta, ns, &name, store.status().revision + 1);
             let (adm_group, adm_ver) = split_group_version(&route.group);
             let adm_req = AdmissionRequest {
@@ -4793,9 +4796,10 @@ async fn dispatch_request(
             {
                 prune_unknown_fields(&mut obj, &schema);
             }
-            let should_bump_gen = old_spec_for_gen.as_ref() != obj.get("spec")
-                || old_del_for_gen.as_ref()
-                    != obj.get("metadata").and_then(|m| m.get("deletionTimestamp"));
+            let should_bump_gen =
+                !optional_values_semantically_eq(old_spec_for_gen.as_ref(), obj.get("spec"))
+                    || old_del_for_gen.as_ref()
+                        != obj.get("metadata").and_then(|m| m.get("deletionTimestamp"));
             if dry_run {
                 if should_bump_gen {
                     bump_generation(&mut obj);
@@ -5139,7 +5143,7 @@ async fn dispatch_request(
                 }
             }
             let should_bump_gen = !created
-                && (old_spec_for_gen.as_ref() != obj.get("spec")
+                && (!optional_values_semantically_eq(old_spec_for_gen.as_ref(), obj.get("spec"))
                     || old_del_for_gen.as_ref()
                         != obj.get("metadata").and_then(|m| m.get("deletionTimestamp")));
             if dry_run {
@@ -5412,7 +5416,14 @@ async fn dispatch_request(
             }
 
             if has_finalizers(&obj) {
+                let was_deleting = has_deletion_timestamp(&obj);
                 set_deletion_timestamp(&mut obj, &ts);
+                if route.group == "v1" && route.plural == "pods" {
+                    set_pod_deletion_grace_period(&mut obj, &query, &body_bytes);
+                }
+                if !was_deleting {
+                    bump_generation(&mut obj);
+                }
                 let encoded = serde_json::to_vec(&obj).unwrap_or_default();
                 let rec = match store.put(key.into_bytes(), encoded) {
                     Ok(rec) => rec,
@@ -5420,6 +5431,20 @@ async fn dispatch_request(
                 };
                 set_resource_version(&mut obj, rec.revision);
                 return json_value_response(StatusCode::OK, &obj, version, keep_alive);
+            }
+
+            if route.group == "v1" && route.plural == "pods" {
+                let was_deleting = has_deletion_timestamp(&obj);
+                set_deletion_timestamp(&mut obj, &ts);
+                set_pod_deletion_grace_period(&mut obj, &query, &body_bytes);
+                if !was_deleting {
+                    bump_generation(&mut obj);
+                }
+                set_resource_version(&mut obj, store.status().revision + 1);
+                let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+                if let Ok(rec) = store.put(key.as_bytes().to_vec(), encoded) {
+                    set_resource_version(&mut obj, rec.revision);
+                }
             }
 
             let owner_uids = extract_owner_uids(&obj);
@@ -6515,6 +6540,70 @@ fn bump_generation(obj: &mut Value) {
     if let Some(m) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
         let next = m.get("generation").and_then(Value::as_i64).unwrap_or(1) + 1;
         m.insert("generation".to_string(), json!(next));
+    }
+}
+
+/// Strips `null` values and empty objects/arrays recursively so semantically identical
+/// specs (such as Go struct zero values `"resources": {}` or `"securityContext": {}`)
+/// compare equal when deciding whether to increment `metadata.generation`.
+fn canonicalize_for_spec_eq(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, val) in map {
+                let c = canonicalize_for_spec_eq(val);
+                let is_empty = match &c {
+                    Value::Null => true,
+                    Value::Object(m) => m.is_empty(),
+                    Value::Array(a) => a.is_empty(),
+                    _ => false,
+                };
+                if !is_empty {
+                    out.insert(k.clone(), c);
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_for_spec_eq).collect()),
+        other => other.clone(),
+    }
+}
+
+fn optional_values_semantically_eq(a: Option<&Value>, b: Option<&Value>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(va), Some(vb)) => canonicalize_for_spec_eq(va) == canonicalize_for_spec_eq(vb),
+        (Some(v), None) | (None, Some(v)) => match canonicalize_for_spec_eq(v) {
+            Value::Null => true,
+            Value::Object(m) => m.is_empty(),
+            Value::Array(a) => a.is_empty(),
+            _ => false,
+        },
+    }
+}
+
+fn set_pod_deletion_grace_period(
+    obj: &mut Value,
+    query: &HashMap<String, String>,
+    body_bytes: &[u8],
+) {
+    let from_query = query
+        .get("gracePeriodSeconds")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|g| *g >= 0);
+    let from_body = serde_json::from_slice::<Value>(body_bytes)
+        .ok()
+        .and_then(|v| v.get("gracePeriodSeconds").and_then(Value::as_i64))
+        .filter(|g| *g >= 0);
+    let from_spec = obj
+        .get("spec")
+        .and_then(|s| s.get("terminationGracePeriodSeconds"))
+        .and_then(Value::as_i64)
+        .filter(|g| *g >= 0);
+    let grace = from_query.or(from_body).or(from_spec).unwrap_or(30);
+    if let Some(m) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
+        m.entry("deletionGracePeriodSeconds".to_string())
+            .or_insert_with(|| json!(grace));
     }
 }
 
@@ -10153,6 +10242,89 @@ mod tests {
             "File"
         );
         assert_eq!(pv["spec"]["containers"][0]["imagePullPolicy"], "Always");
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn pod_generation_resets_on_create_ignores_empty_update_and_sets_deletion_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // 1. Custom-set generation=100 on create must be reset to 1.
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "gen-pod", "generation": 100 },
+            "spec": {
+                "containers": [{ "name": "app", "image": "busybox:1.36" }]
+            }
+        });
+        let pod_s = pod.to_string();
+        let (st_c, body_c) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(&pod_s),
+        )
+        .await;
+        assert_eq!(st_c, 201, "{body_c}");
+        let mut created: Value = serde_json::from_str(&body_c).unwrap();
+        assert_eq!(created["metadata"]["generation"], 1);
+
+        // 2. Empty update adding Go struct zero-values (empty resources/securityContext) must keep generation=1.
+        created["spec"]["securityContext"] = json!({});
+        created["spec"]["containers"][0]["resources"] = json!({});
+        let upd_s = created.to_string();
+        let (st_u, body_u) = http_req(
+            addr,
+            "PUT",
+            "/api/v1/namespaces/default/pods/gen-pod",
+            Some(&upd_s),
+        )
+        .await;
+        assert_eq!(st_u, 200, "{body_u}");
+        let updated: Value = serde_json::from_str(&body_u).unwrap();
+        assert_eq!(updated["metadata"]["generation"], 1);
+
+        // 3. Finalizer-backed graceful delete sets deletionTimestamp, deletionGracePeriodSeconds, and bumps generation.
+        let mut with_fin = updated.clone();
+        with_fin["metadata"]["finalizers"] = json!(["example.com/hold"]);
+        let fin_s = with_fin.to_string();
+        let (st_f, body_f) = http_req(
+            addr,
+            "PUT",
+            "/api/v1/namespaces/default/pods/gen-pod",
+            Some(&fin_s),
+        )
+        .await;
+        assert_eq!(st_f, 200, "{body_f}");
+        let fin_pod: Value = serde_json::from_str(&body_f).unwrap();
+        assert_eq!(fin_pod["metadata"]["generation"], 1);
+
+        let (st_d, body_d) = http_req(
+            addr,
+            "DELETE",
+            "/api/v1/namespaces/default/pods/gen-pod?gracePeriodSeconds=15",
+            None,
+        )
+        .await;
+        assert_eq!(st_d, 200, "{body_d}");
+        let del_pod: Value = serde_json::from_str(&body_d).unwrap();
+        assert!(del_pod["metadata"]["deletionTimestamp"].is_string());
+        assert_eq!(del_pod["metadata"]["deletionGracePeriodSeconds"], 15);
+        assert_eq!(del_pod["metadata"]["generation"], 2);
 
         let _ = tx.send(());
         let _ = srv.await;
