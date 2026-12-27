@@ -97,7 +97,7 @@ static UID_SEQ: AtomicU64 = AtomicU64::new(1);
 const K8S_PREFIX: &str = "k8s/";
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const WATCH_BROADCAST_CAPACITY: usize = 4096;
-const WATCH_HISTORY_CAPACITY: usize = 4096;
+const WATCH_HISTORY_CAPACITY: usize = 32768;
 const WATCH_CLIENT_CHANNEL_CAPACITY: usize = 512;
 
 /// Optional authentication and RBAC policy configuration for the Kubernetes HTTP shim.
@@ -3230,7 +3230,7 @@ async fn dispatch_request(
                         "details".to_string(),
                         json!({
                             "causes": [{
-                                "type": "DisruptionBudget",
+                                "reason": "DisruptionBudget",
                                 "message": msg
                             }]
                         }),
@@ -11512,7 +11512,7 @@ Connection: close
         assert_eq!(st, 429, "expected 429 eviction blocked: {body}");
         let err_val: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
-            err_val["details"]["causes"][0]["type"],
+            err_val["details"]["causes"][0]["reason"],
             json!("DisruptionBudget"),
             "missing DisruptionBudget cause: {body}"
         );
