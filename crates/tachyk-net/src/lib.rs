@@ -1,5 +1,6 @@
 pub mod cni;
 pub mod dns;
+pub mod dns_config;
 pub mod gateway;
 pub mod model;
 pub mod netlink;
@@ -20,10 +21,14 @@ pub use cni::{
     setup_pod_network,
 };
 pub use dns::{
-    DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_ANY, DNS_TYPE_CNAME, DNS_TYPE_PTR,
-    DNS_TYPE_SRV, DNS_TYPE_TXT, DnsOutcome, DnsServer, build_dns_query, discover_upstream_dns,
-    handle_dns_packet, handle_dns_packet_ex,
+    DEFAULT_DNS_CACHE_MAX_ENTRIES, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_ANY,
+    DNS_TYPE_CNAME, DNS_TYPE_NS, DNS_TYPE_OPT, DNS_TYPE_PTR, DNS_TYPE_SOA, DNS_TYPE_SRV,
+    DNS_TYPE_TXT, DnsMetricsSnapshot, DnsOutcome, DnsServer, Edns0Request, K8S_DNS_SPEC_VERSION,
+    apply_udp_truncation, build_dns_query, build_dns_query_edns0, discover_upstream_dns,
+    discover_upstream_dns_all, dns_metrics, encode_dns_name, extract_a_records,
+    extract_aaaa_records, handle_dns_packet, handle_dns_packet_ex, parse_edns0,
 };
+pub use dns_config::{DnsCache, DnsRuntimeConfig};
 pub use gateway::{
     Gateway, GatewayClass, GatewayListener, GatewayRouter, HttpBackendRef, HttpHeaderMatch,
     HttpPathMatch, HttpRoute, HttpRouteMatch, HttpRouteRule, ParentReference, PathMatchType,
@@ -55,8 +60,9 @@ pub use proxy::{
     forward_bidirectional_userspace, proxy_forward_metrics,
 };
 pub use registry::{
-    EndpointRegistry, K8S_ENDPOINTSLICES_PREFIX, K8S_PODS_PREFIX, K8S_SERVICES_PREFIX,
-    PodDnsRecord, RegistrySnapshot, ServiceEndpoints, ServicePortEntry, run_registry_sync,
+    EndpointRegistry, K8S_DNS_CONFIGMAPS_PREFIX, K8S_ENDPOINTSLICES_PREFIX, K8S_PODS_PREFIX,
+    K8S_SERVICES_PREFIX, PodDnsRecord, RegistrySnapshot, ServiceEndpoints, ServicePortEntry,
+    run_registry_sync,
 };
 pub use service_proxy::{ServiceProxyConfig, ServiceProxyReconciler, render_iptables_restore};
 pub use sockmap::{
