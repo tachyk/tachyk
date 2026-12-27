@@ -2,11 +2,11 @@ use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose, SanType,
 };
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use std::fs;
-use std::io::BufReader;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::Arc;
@@ -26,6 +26,8 @@ pub enum SecurityError {
     MissingKey,
     #[error("missing certificate in PEM file")]
     MissingCert,
+    #[error("PEM decode error: {0}")]
+    Pem(String),
 }
 
 /// Generates a standalone self-signed cluster Root CA certificate in PEM format.
@@ -124,9 +126,9 @@ pub fn generate_cluster_tls_bundle(
 
 /// Builds a TLS `ClientConfig` trusting only the PEM-encoded CA certificates in `ca_pem`.
 pub fn build_ca_client_tls_config(ca_pem: &str) -> Result<Arc<ClientConfig>, SecurityError> {
-    let mut reader = BufReader::new(ca_pem.as_bytes());
-    let ca_certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>()?;
+    let ca_certs = CertificateDer::pem_slice_iter(ca_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(pem_error)?;
     if ca_certs.is_empty() {
         return Err(SecurityError::MissingCert);
     }
@@ -224,11 +226,18 @@ fn issue_with_ca(
     Ok(())
 }
 
+fn pem_error(err: rustls::pki_types::pem::Error) -> SecurityError {
+    match err {
+        rustls::pki_types::pem::Error::Io(e) => SecurityError::Io(e),
+        other => SecurityError::Pem(other.to_string()),
+    }
+}
+
 fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, SecurityError> {
-    let f = fs::File::open(path)?;
-    let mut rd = BufReader::new(f);
-    let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut rd).collect::<Result<_, _>>()?;
+    let pem = fs::read(path)?;
+    let certs = CertificateDer::pem_slice_iter(&pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(pem_error)?;
     if certs.is_empty() {
         return Err(SecurityError::MissingCert);
     }
@@ -236,9 +245,12 @@ fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, SecurityError
 }
 
 fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, SecurityError> {
-    let f = fs::File::open(path)?;
-    let mut rd = BufReader::new(f);
-    rustls_pemfile::private_key(&mut rd)?.ok_or(SecurityError::MissingKey)
+    let pem = fs::read(path)?;
+    match PrivateKeyDer::from_pem_slice(&pem) {
+        Ok(key) => Ok(key),
+        Err(rustls::pki_types::pem::Error::NoItemsFound) => Err(SecurityError::MissingKey),
+        Err(e) => Err(pem_error(e)),
+    }
 }
 
 /// Builds a strict TLS 1.3 mTLS `ServerConfig` requiring valid client certificates signed by `client_ca_path`.
