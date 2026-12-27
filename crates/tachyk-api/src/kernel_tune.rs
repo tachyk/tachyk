@@ -164,3 +164,46 @@ pub fn bind_tuned_tcp_listener(
     let listener = TcpListener::from_std(std_listener)?;
     Ok((listener, reuseport_active))
 }
+
+/// Probes the running Linux kernel's Landlock LSM ABI version via
+/// `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)`.
+///
+/// Returns `0` on non-Linux platforms or when Landlock is disabled/unsupported.
+/// Requires no capabilities and never panics.
+pub fn probe_landlock_abi_version() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1 << 0;
+        // SAFETY: Querying the Landlock ABI version with NULL attr and size 0 is a
+        // side-effect-free kernel query documented in landlock_create_ruleset(2).
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                std::ptr::null::<libc::c_void>(),
+                0usize,
+                LANDLOCK_CREATE_RULESET_VERSION,
+            )
+        };
+        if ret > 0 {
+            u32::try_from(ret).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+#[cfg(test)]
+mod landlock_tests {
+    use super::*;
+
+    #[test]
+    fn landlock_abi_probe_is_non_fatal() {
+        let abi = probe_landlock_abi_version();
+        // ABI version is 0 when disabled, or >= 1 on Linux 5.13+ with Landlock enabled.
+        assert!(abi <= 64);
+    }
+}
