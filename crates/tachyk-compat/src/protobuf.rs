@@ -646,11 +646,12 @@ fn decode_object_meta(buf: &[u8]) -> Result<Value, String> {
                 let mut om = Map::new();
                 while !or.is_eof() {
                     let (of, owt) = or.read_tag()?;
+                    // metav1.OwnerReference: 1=kind, 3=name, 4=uid, 5=apiVersion, 6=controller, 7=blockOwnerDeletion
                     match (of, owt) {
-                        (1, 2) => insert_non_empty(&mut om, "apiVersion", or.read_string()?),
-                        (2, 2) => insert_non_empty(&mut om, "kind", or.read_string()?),
+                        (1, 2) => insert_non_empty(&mut om, "kind", or.read_string()?),
                         (3, 2) => insert_non_empty(&mut om, "name", or.read_string()?),
                         (4, 2) => insert_non_empty(&mut om, "uid", or.read_string()?),
+                        (5, 2) => insert_non_empty(&mut om, "apiVersion", or.read_string()?),
                         (6, 0) => {
                             om.insert(
                                 "controller".to_string(),
@@ -8638,6 +8639,45 @@ mod tests {
         assert_eq!(v["status"]["conditions"][0]["status"], "True");
         assert_eq!(v["status"]["conditions"][0]["reason"], "E2E");
         assert_eq!(v["status"]["conditions"][0]["message"], "Set from e2e test");
+    }
+
+    #[test]
+    fn decodes_owner_reference_protobuf_wire_numbers() {
+        // metav1.OwnerReference: 1=kind, 3=name, 4=uid, 5=apiVersion, 6=controller, 7=blockOwnerDeletion
+        let mut or_raw = Vec::new();
+        write_bytes_field(&mut or_raw, 1, b"ReplicaSet");
+        write_bytes_field(&mut or_raw, 3, b"rs-demo");
+        write_bytes_field(&mut or_raw, 4, b"uid-rs-1");
+        write_bytes_field(&mut or_raw, 5, b"apps/v1");
+        write_varint_field(&mut or_raw, 6, 1);
+        write_varint_field(&mut or_raw, 7, 1);
+
+        let mut meta_raw = Vec::new();
+        write_bytes_field(&mut meta_raw, 1, b"pod-1");
+        write_bytes_field(&mut meta_raw, 3, b"default");
+        write_bytes_field(&mut meta_raw, 13, &or_raw);
+
+        let mut pod_raw = Vec::new();
+        write_bytes_field(&mut pod_raw, 1, &meta_raw);
+
+        let mut tm = Vec::new();
+        write_bytes_field(&mut tm, 1, b"v1");
+        write_bytes_field(&mut tm, 2, b"Pod");
+        let mut unk = Vec::new();
+        write_bytes_field(&mut unk, 1, &tm);
+        write_bytes_field(&mut unk, 2, &pod_raw);
+        let mut env = b"k8s\0".to_vec();
+        env.extend_from_slice(&unk);
+
+        let v = decode_request_body(Some("application/vnd.kubernetes.protobuf"), &env, "v1", "Pod")
+            .unwrap();
+        let oref = &v["metadata"]["ownerReferences"][0];
+        assert_eq!(oref["apiVersion"], "apps/v1");
+        assert_eq!(oref["kind"], "ReplicaSet");
+        assert_eq!(oref["name"], "rs-demo");
+        assert_eq!(oref["uid"], "uid-rs-1");
+        assert_eq!(oref["controller"], true);
+        assert_eq!(oref["blockOwnerDeletion"], true);
     }
 
 }
