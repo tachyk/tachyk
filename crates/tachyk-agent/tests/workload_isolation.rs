@@ -302,7 +302,10 @@ async fn workload_spawn_enforces_landlock_filesystem_confinement_on_child_proces
     .expect("spawn workload with landlock enabled");
     assert!(spawned.landlock_enforced);
     let st = spawned.child.wait().await.unwrap();
-    assert!(st.success(), "pod workdir R/W should succeed under Landlock");
+    assert!(
+        st.success(),
+        "pod workdir R/W should succeed under Landlock"
+    );
     assert_eq!(
         fs::read_to_string(&spawned.stdout_log).unwrap(),
         "hello-pod"
