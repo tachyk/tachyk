@@ -133,7 +133,7 @@ pub fn run_secrets_cmd(data_dir: &Path, cmd: SecretsCmd) -> Result<(), Box<dyn s
                     ..StoreConfig::default()
                 },
             )?;
-            let report = store.rotate_encrypted_secrets()?;
+            let report = store.rotate_encrypted_count()?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -198,7 +198,7 @@ pub fn run_secrets_cmd(data_dir: &Path, cmd: SecretsCmd) -> Result<(), Box<dyn s
                 }
                 println!(
                     "  secrets:    total={} encrypted={} plaintext={}",
-                    status.total_secrets, status.encrypted_secrets, status.plaintext_secrets
+                    status.total_count, status.encrypted_count, status.plaintext_count
                 );
                 for (kid, count) in &status.by_key_id {
                     println!("    key_id={kid}: {count}");
@@ -779,8 +779,8 @@ mod secrets_cli_tests {
         let got = store.get(b"k8s/v1/secrets/default/db-pass").unwrap();
         assert!(String::from_utf8_lossy(&got.value).contains("Q0xJX1RFU1RfU0VDUkVU"));
         let status = store.secrets_encryption_status();
-        assert_eq!(status.encrypted_secrets, 1);
-        assert_eq!(status.plaintext_secrets, 0);
+        assert_eq!(status.encrypted_count, 1);
+        assert_eq!(status.plaintext_count, 0);
         assert_eq!(status.by_key_id.get("key-v2"), Some(&1));
     }
 }
