@@ -1,0 +1,269 @@
+{
+  "schema_version": 1,
+  "source_file": "crates/tachyk-cli/src/main.rs",
+  "global_flags": [
+    { "flag": "--data-dir", "doc": "Directory storing WAL and snapshot files (used for local mode and \\`serve\\`)." },
+    { "flag": "--addr", "doc": "Remote tachyk daemon endpoint (e.g. \\`127.0.0.1:7443\\` or \\`unix:///tmp/tachyk.sock\\`)." },
+    { "flag": "--tls-ca", "doc": "Cluster CA PEM file for client mTLS connections." },
+    { "flag": "--tls-cert", "doc": "Certificate PEM file for mTLS (server cert on `serve`, client cert on client commands)." },
+    { "flag": "--tls-key", "doc": "Private key PEM file for mTLS (server key on `serve`, client key on client commands)." },
+    { "flag": "--tls-server-name", "doc": "TLS SNI server name (default: localhost)." }
+  ],
+  "commands": [
+    {
+      "name": "serve",
+      "doc": "Run the tachyk binary API server over TCP or Unix Domain Socket.",
+      "flags": [
+        { "flag": "--listen", "doc": "Listen address (e.g. 127.0.0.1:7443 or unix:///tmp/tachyk.sock)." },
+        { "flag": "--scheduler", "doc": "Run the event-driven in-memory scheduler & deployment reconciler live." },
+        { "flag": "--durable-bindings", "doc": "Wait for fdatasync durability on every scheduler binding batch." },
+        { "flag": "--no-history", "doc": "Disable MVCC history retention for steady-state memory benchmarks." },
+        { "flag": "--pin-cores", "doc": "Best-effort CPU core pinning for the dedicated WAL writer thread." },
+        { "flag": "--mlock", "doc": "Best-effort mlockall() to lock process memory in RAM (non-fatal fallback if unprivileged)." },
+        { "flag": "--landlock", "doc": "Enable Linux Landlock LSM self-sandboxing + PR_SET_NO_NEW_PRIVS after startup." },
+        { "flag": "--seccomp", "doc": "Enable Linux Seccomp-BPF syscall filtering (default-allow / deny dangerous syscalls)." },
+        { "flag": "--no-dumpable", "doc": "Mark the server process non-dumpable (PR_SET_DUMPABLE=0) to block ptrace and core dumps." },
+        { "flag": "--disable-io-uring", "doc": "Disable Linux io_uring WAL backend (forces pwrite+fdatasync for A/B testing)." },
+        { "flag": "--node-id", "doc": "Raft node ID (enables multi-node HA Raft mode when set with --raft-addr)." },
+        { "flag": "--raft-addr", "doc": "TCP listen address for Raft peer-to-peer consensus RPCs (host:port)." },
+        { "flag": "--peers", "doc": "Comma-separated Raft peers in id=host:port format (e.g. 1=127.0.0.1:7501,2=127.0.0.1:7502,3=127.0.0.1:7503)." },
+        { "flag": "--tls-client-ca", "doc": "Client CA PEM file to verify mTLS client certificates." },
+        { "flag": "--rbac", "doc": "Enable built-in in-memory RBAC enforcement (default admin + viewer roles)." },
+        { "flag": "--audit-log", "doc": "Path to non-blocking JSONL security audit log." },
+        { "flag": "--k8s-http", "doc": "Optional HTTP/1.1 + HTTP/2 Kubernetes API compatibility shim listen address (e.g. 127.0.0.1:6443)." },
+        { "flag": "--k8s-token", "doc": "Optional static bearer tokens for the K8s HTTP shim in token=subject format (comma-separated)." },
+        { "flag": "--cluster-cidr", "doc": "Cluster-wide IPv4 pod CIDR from which per-node pod CIDRs are carved." },
+        { "flag": "--node-cidr-mask-size", "doc": "Prefix length of the pod CIDR assigned to each node." }
+      ]
+    },
+    {
+      "name": "image",
+      "doc": "Pull and unpack OCI container images into the local content-addressed rootfs cache.",
+      "flags": []
+    },
+    {
+      "name": "cert",
+      "doc": "Generate and issue zero-dependency cluster CA, server, and client mTLS certificates.",
+      "flags": []
+    },
+    {
+      "name": "rbac",
+      "doc": "Inspect and evaluate built-in in-memory RBAC policies.",
+      "flags": []
+    },
+    {
+      "name": "apply",
+      "doc": "Apply standard Kubernetes YAML manifests (v1 Pod, v1 Service, apps/v1 Deployment).",
+      "flags": [
+        { "flag": "--file", "doc": "Path to Kubernetes YAML file (supports multi-document --- manifests)." },
+        { "flag": "--dry-run", "doc": "Validate and print parsed resources without writing to the store." },
+        { "flag": "--durable", "doc": "Wait for fdatasync durability on every applied resource." }
+      ]
+    },
+    {
+      "name": "bench-security",
+      "doc": "Benchmark mTLS TLS 1.3 overhead, in-memory RBAC latency, and bulk Kubernetes YAML apply.",
+      "flags": [
+        { "flag": "--threads", "doc": "" },
+        { "flag": "--ops-per-thread", "doc": "" },
+        { "flag": "--durable-ops-per-thread", "doc": "" },
+        { "flag": "--manifests", "doc": "" }
+      ]
+    },
+    {
+      "name": "node",
+      "doc": "Manage cluster Nodes.",
+      "flags": []
+    },
+    {
+      "name": "pod",
+      "doc": "Manage Pods.",
+      "flags": []
+    },
+    {
+      "name": "deploy",
+      "doc": "Manage Deployments.",
+      "flags": []
+    },
+    {
+      "name": "bench-scheduler",
+      "doc": "Benchmark end-to-end event-driven scheduling (local in-process or remote via --addr).",
+      "flags": [
+        { "flag": "--nodes", "doc": "" },
+        { "flag": "--pods", "doc": "" },
+        { "flag": "--durable", "doc": "" }
+      ]
+    },
+    {
+      "name": "put",
+      "doc": "Store or update a key-value entry.",
+      "flags": [
+        { "flag": "--no-wait", "doc": "Do not explicitly wait for fdatasync before returning." }
+      ]
+    },
+    {
+      "name": "get",
+      "doc": "Read a key from the in-memory store (optionally at a historical MVCC revision).",
+      "flags": [
+        { "flag": "--revision", "doc": "" }
+      ]
+    },
+    {
+      "name": "delete",
+      "doc": "Delete a key from the store.",
+      "flags": [
+        { "flag": "--no-wait", "doc": "" }
+      ]
+    },
+    {
+      "name": "list",
+      "doc": "List keys matching an optional prefix.",
+      "flags": []
+    },
+    {
+      "name": "watch",
+      "doc": "Watch real-time Put/Delete events matching an optional prefix.",
+      "flags": [
+        { "flag": "--count", "doc": "Stop after receiving N events (0 = stream forever)." }
+      ]
+    },
+    {
+      "name": "agent",
+      "doc": "Run the portable Node-Agent (registers node, watches scheduled pods, executes isolated workloads).",
+      "flags": [
+        { "flag": "--node", "doc": "Unique node name registered in tachyk serve." },
+        { "flag": "--cpu-m", "doc": "Override auto-detected CPU capacity in millicores." },
+        { "flag": "--mem-mib", "doc": "Override auto-detected memory capacity in MiB." },
+        { "flag": "--runtime", "doc": "Isolation backend: auto | oci | linux-ns | sandbox." },
+        { "flag": "--work-dir", "doc": "Working directory for per-pod sandboxes and logs." },
+        { "flag": "--heartbeat-ms", "doc": "Node heartbeat interval in milliseconds." },
+        { "flag": "--durable", "doc": "Persist pod status transitions durably (fdatasync) on the server." },
+        { "flag": "--seccomp", "doc": "Enable Linux Seccomp-BPF syscall filtering for spawned workloads." },
+        { "flag": "--landlock", "doc": "Enable Linux Landlock LSM filesystem confinement and process hardening for spawned workloads." },
+        { "flag": "--overlay-mode", "doc": "Pod network overlay: none | vxlan | wireguard (default none: single-node, no overlay overhead)." },
+        { "flag": "--overlay-interface", "doc": "Underlay parent interface for the VXLAN overlay." },
+        { "flag": "--overlay-port", "doc": "Overlay UDP port (VXLAN: 4789 or 8472; WireGuard listen port, default 51820)." },
+        { "flag": "--overlay-wg-key-file", "doc": "File holding the local WireGuard private key (required for --overlay-mode wireguard)." }
+      ]
+    },
+    {
+      "name": "bench-agent",
+      "doc": "Benchmark end-to-end Pod cold-start (Put -> Scheduled -> Agent Spawn -> Running -> Succeeded).",
+      "flags": [
+        { "flag": "--pods", "doc": "Number of pods to execute." },
+        { "flag": "--sequential", "doc": "Run sequentially (1 pod at a time) instead of concurrent burst." },
+        { "flag": "--cmd", "doc": "Workload binary to execute inside each pod." },
+        { "flag": "--arg", "doc": "Optional arguments passed to --cmd." }
+      ]
+    },
+    {
+      "name": "svc",
+      "doc": "Manage Services and view matched Pod endpoints.",
+      "flags": []
+    },
+    {
+      "name": "net",
+      "doc": "Run the lean networking daemon (Watch EndpointRegistry + In-Memory UDP DNS + L4 TCP Proxy).",
+      "flags": [
+        { "flag": "--dns-bind", "doc": "UDP bind address for the in-memory DNS server." },
+        { "flag": "--proxy-bind", "doc": "TCP bind address for the L4 service proxy." },
+        { "flag": "--proxy-service", "doc": "Optional target service (<ns>/<name>) to route proxy traffic to." },
+        { "flag": "--sockmap", "doc": "Enable opt-in eBPF SOCKMAP / SK_MSG socket redirection with splice(2) fallback." }
+      ]
+    },
+    {
+      "name": "bench-net",
+      "doc": "Benchmark In-Memory DNS QPS, Endpoint Convergence, and L4 Proxy throughput/latency.",
+      "flags": [
+        { "flag": "--dns-addr", "doc": "Live tachyk net DNS UDP address." },
+        { "flag": "--proxy-addr", "doc": "Live tachyk net L4 TCP proxy address." },
+        { "flag": "--dns-ops", "doc": "Number of UDP DNS queries per phase." },
+        { "flag": "--threads", "doc": "Concurrent client worker tasks." },
+        { "flag": "--convergence-ops", "doc": "Number of endpoint convergence updates (Pod Put -> Watch -> DNS visible)." },
+        { "flag": "--rpc-ops", "doc": "Number of small TCP RPC roundtrips through the L4 proxy." },
+        { "flag": "--stream-mib", "doc": "Payload volume in MiB for the L4 proxy streaming throughput test." }
+      ]
+    },
+    {
+      "name": "join",
+      "doc": "Inspect Raft HA cluster status. Join a worker node to a tachyk control plane (1-command --url) or add a Raft voting peer (--peer --node-id).",
+      "flags": [
+        { "flag": "--url", "doc": "Control-plane API endpoint for worker node join (e.g. 10.0.0.10:7443)." },
+        { "flag": "--token", "doc": "Optional cluster join token (recorded for authenticated worker join)." },
+        { "flag": "--node-name", "doc": "Worker node name (defaults to host name or worker-<ip>)." },
+        { "flag": "--node-ip", "doc": "Advertised node IPv4 address (auto-detected when omitted)." },
+        { "flag": "--runtime", "doc": "Worker container runtime backend (auto, oci, linux-ns, sandbox)." },
+        { "flag": "--work-dir", "doc": "Worker pod working directory." },
+        { "flag": "--overlay-mode", "doc": "Pod network overlay: none | vxlan | wireguard (default none: single-node, no overlay overhead)." },
+        { "flag": "--overlay-interface", "doc": "Underlay parent interface for the VXLAN overlay." },
+        { "flag": "--overlay-port", "doc": "Overlay UDP port (VXLAN: 4789 or 8472; WireGuard listen port, default 51820)." },
+        { "flag": "--overlay-wg-key-file", "doc": "File holding the local WireGuard private key (required for --overlay-mode wireguard)." },
+        { "flag": "--peer", "doc": "Existing Raft cluster peer address (host:port) to send the join RPC to." },
+        { "flag": "--node-id", "doc": "Unique numeric Raft node ID for the joining node." },
+        { "flag": "--raft-addr", "doc": "Raft listen address of the joining node (defaults to <node-ip>:<7500+node_id>)." }
+      ]
+    },
+    {
+      "name": "leave",
+      "doc": "Dynamically remove a voting node from a Raft cluster.",
+      "flags": [
+        { "flag": "--node-id", "doc": "Numeric Raft node ID to remove from the cluster." },
+        { "flag": "--peer", "doc": "Existing Raft cluster peer address (host:port) to send the leave RPC to." }
+      ]
+    },
+    {
+      "name": "cluster",
+      "doc": "",
+      "flags": []
+    },
+    {
+      "name": "bench-raft",
+      "doc": "Benchmark 3-node Raft HA quorum writes and reads.",
+      "flags": [
+        { "flag": "--addrs", "doc": "Comma-separated API endpoints of the Raft cluster nodes." },
+        { "flag": "--write-ops", "doc": "Number of quorum write ops for MT benchmarks." },
+        { "flag": "--read-ops", "doc": "Number of read ops for MT read benchmark." },
+        { "flag": "--threads", "doc": "Concurrent client worker tasks." },
+        { "flag": "--value-size", "doc": "Value payload size in bytes." }
+      ]
+    },
+    {
+      "name": "status",
+      "doc": "Show store, WAL, snapshot, and recovery status.",
+      "flags": []
+    },
+    {
+      "name": "snapshot",
+      "doc": "Persist an atomic snapshot and compact the WAL.",
+      "flags": []
+    },
+    {
+      "name": "backup",
+      "doc": "Archive snapshot and incremental WAL segments to an S3-compatible or local destination.",
+      "flags": [
+        { "flag": "--dest", "doc": "Destination URI (e.g. s3://bucket/prefix or file:///path/to/backup)." }
+      ]
+    },
+    {
+      "name": "restore",
+      "doc": "Restore a data directory from an S3-compatible or local PITR backup archive.",
+      "flags": [
+        { "flag": "--src", "doc": "Source backup URI (e.g. s3://bucket/prefix or file:///path/to/backup)." },
+        { "flag": "--target-rev", "doc": "Restore up to this MVCC revision (inclusive)." },
+        { "flag": "--target-time", "doc": "Restore as of this RFC 3339 timestamp (e.g. 2026-12-23T15:00:00Z)." }
+      ]
+    },
+    {
+      "name": "bench",
+      "doc": "Run reproducible latency, throughput, and RSS memory benchmarks (local or remote via --addr).",
+      "flags": [
+        { "flag": "--ops", "doc": "Number of operations for read and hot-path write phases." },
+        { "flag": "--threads", "doc": "Number of worker threads / concurrent connections." },
+        { "flag": "--value-size", "doc": "Value payload size in bytes." },
+        { "flag": "--durable-ops", "doc": "Number of durable group-committed writes across worker threads." },
+        { "flag": "--baseline-ops", "doc": "Number of baseline synchronous unbatched fdatasync writes (local mode only)." },
+        { "flag": "--json", "doc": "Emit machine-readable JSON benchmark report instead of a table." }
+      ]
+    }
+  ]
+}

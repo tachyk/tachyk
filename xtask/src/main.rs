@@ -9,6 +9,7 @@
 mod changes;
 mod docs;
 mod hygiene;
+mod terraform;
 
 use std::env;
 use std::fs::OpenOptions;
@@ -129,6 +130,71 @@ fn run_ci_scope(root: &Path) -> bool {
     true
 }
 
+fn run_terraform_manifest_check(root: &Path) -> bool {
+    let problems = terraform::check(root);
+    for p in &problems {
+        eprintln!("terraform-manifest: {p}");
+    }
+    if problems.is_empty() {
+        println!("terraform-manifest: ok (0 drift)");
+        true
+    } else {
+        eprintln!("terraform-manifest: {} problem(s)", problems.len());
+        false
+    }
+}
+
+fn run_terraform_manifest(root: &Path, args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("--check") => run_terraform_manifest_check(root),
+        Some("--out") => {
+            let Some(out_path) = args.get(1) else {
+                eprintln!("terraform-manifest: --out requires a file path");
+                return false;
+            };
+            match terraform::generate(root) {
+                Ok(json) => {
+                    let target = if Path::new(out_path).is_absolute() {
+                        PathBuf::from(out_path)
+                    } else {
+                        root.join(out_path)
+                    };
+                    match std::fs::write(&target, json) {
+                        Ok(()) => {
+                            println!("terraform-manifest: wrote {}", target.display());
+                            true
+                        }
+                        Err(e) => {
+                            eprintln!("terraform-manifest: cannot write {}: {e}", target.display());
+                            false
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("terraform-manifest: {e}");
+                    false
+                }
+            }
+        }
+        None => match terraform::generate(root) {
+            Ok(json) => {
+                print!("{json}");
+                true
+            }
+            Err(e) => {
+                eprintln!("terraform-manifest: {e}");
+                false
+            }
+        },
+        Some(other) => {
+            eprintln!(
+                "terraform-manifest: unknown option `{other}` (expected --check or --out <path>)"
+            );
+            false
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let root = workspace_root();
@@ -143,6 +209,7 @@ fn main() -> ExitCode {
         }
         Some("docs-check") => run_docs_check(&root),
         Some("ci-scope") => run_ci_scope(&root),
+        Some("terraform-manifest") => run_terraform_manifest(&root, &args[1..]),
         Some("--help" | "-h" | "help") => {
             println!("{USAGE}");
             true
