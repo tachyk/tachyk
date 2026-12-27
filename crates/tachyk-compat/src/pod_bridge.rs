@@ -148,6 +148,10 @@ pub(crate) fn pod_ephemeral_statuses_key(ns: &str, name: &str) -> String {
     format!("{POD_EPHEMERAL_STATUSES_PREFIX}{ns}/{name}")
 }
 
+pub(crate) fn pod_init_statuses_key(ns: &str, name: &str) -> String {
+    format!("pod_init_statuses/{ns}/{name}")
+}
+
 /// Resolves `spec.ephemeralContainers` into agent-executable `ResolvedContainerSpec` entries
 /// and stores them under `pod_ephemeral_specs/<ns>/<name>` for `tachyk-agent` to run.
 pub(crate) fn sync_ephemeral_container_specs(
@@ -2549,6 +2553,86 @@ fn project_k8s_pod_to_native(
         env.insert("TACHYK_CONTAINERS_JSON".to_string(), cj);
     }
 
+    // Resolve spec.initContainers into TACHYK_INIT_LAUNCH_JSON so the node agent executes
+    // them sequentially before starting app containers.
+    let mut resolved_init_containers: Vec<ResolvedContainerSpec> = Vec::new();
+    if let Some(init_containers) = pod
+        .get("spec")
+        .and_then(|s| s.get("initContainers"))
+        .and_then(Value::as_array)
+    {
+        for ic in init_containers {
+            let mut ic_env = match resolve_container_env(store, ns, name, pod, ic, api_port) {
+                Ok(e) => e,
+                Err(msg) => {
+                    mark_pod_config_error(store, ns, name, pod, "CreateContainerConfigError", &msg);
+                    return;
+                }
+            };
+            if let Some(sc) = resolve_effective_security_context(pod, ic)
+                && let Ok(sc_json) = serde_json::to_string(&sc)
+            {
+                ic_env.insert("TACHYK_SECURITY_CONTEXT_JSON".to_string(), sc_json);
+            }
+            let ic_mounts = match resolve_container_mounts(ic, &ic_env, automount_sa) {
+                Ok(m) => m,
+                Err(msg) => {
+                    mark_pod_config_error(store, ns, name, pod, "CreateContainerConfigError", &msg);
+                    return;
+                }
+            };
+            let ic_cmd: Vec<String> = ic
+                .get("command")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| expand_k8s_vars(s, &ic_env))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ic_args: Vec<String> = ic
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| expand_k8s_vars(s, &ic_env))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ic_name = ic
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("init")
+                .to_string();
+            let ic_image = ic
+                .get("image")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let ic_workdir = ic
+                .get("workingDir")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            resolved_init_containers.push(ResolvedContainerSpec {
+                name: ic_name,
+                image: ic_image,
+                command: ic_cmd,
+                args: ic_args,
+                env: ic_env,
+                working_dir: ic_workdir,
+                volume_mounts: ic_mounts,
+            });
+        }
+    }
+    if !resolved_init_containers.is_empty()
+        && let Ok(ij) = serde_json::to_string(&resolved_init_containers)
+    {
+        env.insert("TACHYK_INIT_LAUNCH_JSON".to_string(), ij);
+    }
+
     let now = now_ns();
     let native_pod = Pod {
         namespace: ns.to_string(),
@@ -3151,8 +3235,18 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
         .and_then(|s| s.get("initContainers"))
         .and_then(Value::as_array)
         .is_some_and(|a| !a.is_empty());
+    let init_key = pod_init_statuses_key(&native.namespace, &native.name);
+    let agent_init_statuses: Option<Vec<AgentContainerStatus>> = store
+        .get(init_key.as_bytes())
+        .and_then(|e| serde_json::from_slice::<Vec<AgentContainerStatus>>(&e.value).ok())
+        .filter(|v| !v.is_empty());
+    let init_all_completed = agent_init_statuses.as_ref().is_some_and(|list| {
+        list.iter()
+            .all(|s| s.state == "terminated" && s.exit_code == Some(0))
+    });
     let init_incomplete = has_init_containers
         && (native.runtime_status.reason.as_deref() == Some("InitContainerError")
+            || (agent_init_statuses.is_some() && !init_all_completed)
             || matches!(
                 native.phase,
                 PodPhase::Pending | PodPhase::Scheduled | PodPhase::Starting
@@ -3335,7 +3429,18 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
         &ts,
     );
     upsert_condition(&mut conds, "PodScheduled", "True", &ts);
-    upsert_condition(&mut conds, "Initialized", "True", &ts);
+    if init_incomplete {
+        upsert_condition_with_reason(
+            &mut conds,
+            "Initialized",
+            "False",
+            Some("ContainersNotInitialized"),
+            Some("containers with incomplete status"),
+            &ts,
+        );
+    } else {
+        upsert_condition(&mut conds, "Initialized", "True", &ts);
+    }
     upsert_condition(&mut conds, "ContainersReady", ready_str, &ts);
     upsert_condition(&mut conds, "Ready", ready_str, &ts);
     new_status.insert("conditions".to_string(), Value::Array(conds));
@@ -3350,7 +3455,14 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
             }
         }
     }
-    let init_statuses = build_aux_container_statuses(&k8s_pod, "initContainers", native.phase, &ts);
+    let init_statuses = if let Some(ref agent_inits) = agent_init_statuses {
+        agent_inits
+            .iter()
+            .map(|st| format_agent_container_status(st, &ts))
+            .collect()
+    } else {
+        build_aux_container_statuses(&k8s_pod, "initContainers", native.phase, &ts)
+    };
     if !init_statuses.is_empty() {
         new_status.insert(
             "initContainerStatuses".to_string(),
@@ -5284,6 +5396,68 @@ mod tests {
             conds
                 .iter()
                 .any(|c| { c["type"] == "PodReadyToStartContainers" && c["status"] == "True" })
+        );
+    }
+
+    #[test]
+    fn failing_init_container_keeps_app_containers_waiting_and_initialized_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "init-fail", "namespace": "default" },
+            "spec": {
+                "restartPolicy": "Always",
+                "initContainers": [{ "name": "init1", "image": "busybox", "command": ["sh", "-c", "exit 1"] }],
+                "containers": [{ "name": "run1", "image": "pause" }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/default/init-fail".to_vec(),
+                serde_json::to_vec(&pod).unwrap(),
+            )
+            .unwrap();
+        let init_status = json!([{
+            "name": "init1",
+            "image": "busybox",
+            "state": "waiting",
+            "ready": false,
+            "started": false,
+            "restart_count": 2,
+            "exit_code": 1,
+            "reason": "CrashLoopBackOff"
+        }]);
+        store
+            .put(
+                b"pod_init_statuses/default/init-fail".to_vec(),
+                serde_json::to_vec(&init_status).unwrap(),
+            )
+            .unwrap();
+
+        let native = Pod {
+            name: "init-fail".to_string(),
+            namespace: "default".to_string(),
+            node_name: Some("node-1".to_string()),
+            phase: PodPhase::Starting,
+            ..Pod::default()
+        };
+        let projected = project_native_pod_status_to_k8s(&store, &native).unwrap();
+        assert_eq!(projected["status"]["phase"], "Pending");
+        assert_eq!(
+            projected["status"]["initContainerStatuses"][0]["restartCount"],
+            2
+        );
+        assert_eq!(
+            projected["status"]["containerStatuses"][0]["state"]["waiting"]["reason"],
+            "PodInitializing"
+        );
+        let conds = projected["status"]["conditions"].as_array().unwrap();
+        assert!(
+            conds
+                .iter()
+                .any(|c| c["type"] == "Initialized" && c["status"] == "False")
         );
     }
 
