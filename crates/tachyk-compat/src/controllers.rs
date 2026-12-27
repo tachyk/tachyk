@@ -442,7 +442,7 @@ pub(crate) fn reconcile_workload(
                 && av == "apps/v1"
                 && kind == "Deployment"
             {
-                reconcile_deployment_status_only(store, ns, &owner_name, ts);
+                reconcile_deployment(store, registry, ns, &owner_name, ts);
             }
         }
         ("v1", "replicationcontrollers") => {
@@ -1060,10 +1060,47 @@ fn reconcile_deployment(
 
     let template_hash = deterministic_hash(&template);
     let rs_prefix = store_prefix("apps/v1", "replicasets", Some(ns));
-    let mut owned_rs: Vec<(String, Value)> = list_json(store, &rs_prefix)
-        .into_iter()
-        .filter(|(_, rs)| is_owned_by(rs, &dep_uid) && !has_deletion_timestamp(rs))
-        .collect();
+    let mut owned_rs: Vec<(String, Value)> = Vec::new();
+    for (rk, mut rs) in list_json(store, &rs_prefix) {
+        if has_deletion_timestamp(&rs) {
+            continue;
+        }
+        if is_owned_by(&rs, &dep_uid) {
+            owned_rs.push((rk, rs));
+        } else if !has_controller_owner(&rs) && pod_matches_workload_selector(&rs, &dep, false) {
+            // Adopt matching unowned ReplicaSet so pre-existing revision annotations and pods are preserved.
+            if let Some(md) = rs.get_mut("metadata").and_then(Value::as_object_mut) {
+                let refs = md
+                    .entry("ownerReferences".to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = refs.as_array_mut() {
+                    arr.push(owner_ref.clone());
+                }
+            }
+            put_json(store, &rk, &mut rs);
+            owned_rs.push((rk, rs));
+        }
+    }
+
+    let rs_desired_replicas = |rs: &Value| -> i64 {
+        rs.get("spec")
+            .and_then(|s| s.get("replicas"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0)
+    };
+    let rs_ready_replicas = |rs: &Value| -> i64 {
+        rs.get("status")
+            .and_then(|s| s.get("readyReplicas"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0)
+    };
+    let set_rs_replicas = |rs: &mut Value, replicas: i64| {
+        if let Some(spec) = rs.get_mut("spec").and_then(Value::as_object_mut) {
+            spec.insert("replicas".to_string(), json!(replicas.max(0)));
+        }
+    };
 
     let max_rev = owned_rs
         .iter()
@@ -1081,17 +1118,43 @@ fn reconcile_deployment(
         .position(|(_, rs)| rs_template_hash(rs).as_deref() == Some(template_hash.as_str()));
 
     if is_paused && target_idx.is_none() && !owned_rs.is_empty() {
-        // When paused, scale existing latest ReplicaSet without rolling out a new revision.
-        if let Some((rs_key, rs)) = owned_rs.iter_mut().max_by_key(|(_, r)| rs_revision(r)) {
+        // When paused, scale existing active ReplicaSets proportionally without rolling out a new revision.
+        let active_indices: Vec<usize> = owned_rs
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, r))| rs_desired_replicas(r) > 0)
+            .map(|(i, _)| i)
+            .collect();
+        if active_indices.len() > 1 {
+            apply_proportional_scaling(&mut owned_rs, &active_indices, desired);
+            for idx in active_indices {
+                let (rs_key, rs) = &mut owned_rs[idx];
+                let rname = rs
+                    .get("metadata")
+                    .and_then(|m| m.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                put_json(store, rs_key, rs);
+                reconcile_replicaset_or_rc(
+                    store,
+                    registry,
+                    "apps/v1",
+                    "replicasets",
+                    "ReplicaSet",
+                    ns,
+                    &rname,
+                    ts,
+                );
+            }
+        } else if let Some((rs_key, rs)) = owned_rs.iter_mut().max_by_key(|(_, r)| rs_revision(r)) {
             let rname = rs
                 .get("metadata")
                 .and_then(|m| m.get("name"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            if let Some(spec) = rs.get_mut("spec").and_then(Value::as_object_mut) {
-                spec.insert("replicas".to_string(), json!(desired));
-            }
+            set_rs_replicas(rs, desired);
             put_json(store, rs_key, rs);
             reconcile_replicaset_or_rc(
                 store,
@@ -1109,10 +1172,33 @@ fn reconcile_deployment(
         return;
     }
 
+    let strategy_type = dep
+        .get("spec")
+        .and_then(|s| s.get("strategy"))
+        .and_then(|st| st.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("RollingUpdate");
+    let ru = dep
+        .get("spec")
+        .and_then(|s| s.get("strategy"))
+        .and_then(|st| st.get("rollingUpdate"));
+    let max_surge = if strategy_type == "RollingUpdate" {
+        parse_int_or_percent(ru.and_then(|r| r.get("maxSurge")), desired, 25)
+    } else {
+        0
+    };
+    let max_unavail = if strategy_type == "RollingUpdate" {
+        parse_int_or_percent(ru.and_then(|r| r.get("maxUnavailable")), desired, 25)
+    } else {
+        desired
+    };
+
     let active_rs_name: String;
     let active_rev: i64;
+    let active_idx: usize;
 
     if let Some(idx) = target_idx {
+        active_idx = idx;
         let (rs_key, rs) = &mut owned_rs[idx];
         active_rs_name = rs
             .get("metadata")
@@ -1134,14 +1220,11 @@ fn reconcile_deployment(
                     );
                 }
             }
+            put_json(store, rs_key, rs);
             new_rev
         } else {
             current_rev
         };
-        if let Some(spec) = rs.get_mut("spec").and_then(Value::as_object_mut) {
-            spec.insert("replicas".to_string(), json!(desired));
-        }
-        put_json(store, rs_key, rs);
     } else {
         active_rev = max_rev + 1;
         active_rs_name = format!("{name}-{template_hash}");
@@ -1162,6 +1245,24 @@ fn reconcile_deployment(
             Value::String(template_hash.clone()),
         );
 
+        let mut rs_template = template.clone();
+        if let Some(t_root) = rs_template.as_object_mut() {
+            let t_md = t_root
+                .entry("metadata".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(t_md_map) = t_md.as_object_mut() {
+                let t_labels = t_md_map
+                    .entry("labels".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(tl_map) = t_labels.as_object_mut() {
+                    tl_map.insert(
+                        "pod-template-hash".to_string(),
+                        Value::String(template_hash.clone()),
+                    );
+                }
+            }
+        }
+
         let mut rs_selector = dep
             .get("spec")
             .and_then(|s| s.get("selector"))
@@ -1171,32 +1272,15 @@ fn reconcile_deployment(
             let ml = sel_obj
                 .entry("matchLabels".to_string())
                 .or_insert_with(|| Value::Object(Map::new()));
-            if let Some(m) = ml.as_object_mut() {
-                m.insert(
+            if let Some(ml_map) = ml.as_object_mut() {
+                ml_map.insert(
                     "pod-template-hash".to_string(),
                     Value::String(template_hash.clone()),
                 );
             }
         }
 
-        let mut rs_template = template.clone();
-        if let Some(t_obj) = rs_template.as_object_mut() {
-            let md = t_obj
-                .entry("metadata".to_string())
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Some(m) = md.as_object_mut() {
-                let lbls = m
-                    .entry("labels".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if let Some(l) = lbls.as_object_mut() {
-                    l.insert(
-                        "pod-template-hash".to_string(),
-                        Value::String(template_hash.clone()),
-                    );
-                }
-            }
-        }
-
+        let initial_replicas = if owned_rs.is_empty() { desired } else { 0 };
         let mut new_rs = json!({
             "apiVersion": "apps/v1",
             "kind": "ReplicaSet",
@@ -1213,34 +1297,26 @@ fn reconcile_deployment(
                 "ownerReferences": [owner_ref]
             },
             "spec": {
-                "replicas": desired,
+                "replicas": initial_replicas,
                 "selector": rs_selector,
                 "template": rs_template
             }
         });
         put_json(store, &rs_key, &mut new_rs);
+        active_idx = owned_rs.len();
         owned_rs.push((rs_key, new_rs));
     }
 
-    let strategy_type = dep
-        .get("spec")
-        .and_then(|s| s.get("strategy"))
-        .and_then(|st| st.get("type"))
-        .and_then(Value::as_str)
-        .unwrap_or("RollingUpdate");
-
     if strategy_type == "Recreate" {
-        for (rs_key, rs) in &mut owned_rs {
-            let rname = rs
-                .get("metadata")
-                .and_then(|m| m.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if rname != active_rs_name {
-                if let Some(spec) = rs.get_mut("spec").and_then(Value::as_object_mut) {
-                    spec.insert("replicas".to_string(), json!(0));
-                }
+        for (idx, (rs_key, rs)) in owned_rs.iter_mut().enumerate() {
+            if idx != active_idx {
+                let rname = rs
+                    .get("metadata")
+                    .and_then(|m| m.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                set_rs_replicas(rs, 0);
                 put_json(store, rs_key, rs);
                 reconcile_replicaset_or_rc(
                     store,
@@ -1254,6 +1330,9 @@ fn reconcile_deployment(
                 );
             }
         }
+        let (rs_key, rs) = &mut owned_rs[active_idx];
+        set_rs_replicas(rs, desired);
+        put_json(store, rs_key, rs);
         reconcile_replicaset_or_rc(
             store,
             registry,
@@ -1265,35 +1344,40 @@ fn reconcile_deployment(
             ts,
         );
     } else {
-        let ru = dep
-            .get("spec")
-            .and_then(|s| s.get("strategy"))
-            .and_then(|st| st.get("rollingUpdate"));
-        let _max_surge = parse_int_or_percent(ru.and_then(|r| r.get("maxSurge")), desired, 25);
-        let _max_unavail =
-            parse_int_or_percent(ru.and_then(|r| r.get("maxUnavailable")), desired, 25);
+        // RollingUpdate with proportional scaling and maxSurge / maxUnavailable bounds.
+        let prev_desired = dep
+            .get("metadata")
+            .and_then(|m| m.get("annotations"))
+            .and_then(|a| a.get("deployment.kubernetes.io/desired-replicas"))
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<i64>().ok());
+        let active_indices: Vec<usize> = owned_rs
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, r))| rs_desired_replicas(r) > 0)
+            .map(|(i, _)| i)
+            .collect();
 
-        reconcile_replicaset_or_rc(
-            store,
-            registry,
-            "apps/v1",
-            "replicasets",
-            "ReplicaSet",
-            ns,
-            &active_rs_name,
-            ts,
-        );
-        for (rs_key, rs) in &mut owned_rs {
-            let rname = rs
-                .get("metadata")
-                .and_then(|m| m.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if rname != active_rs_name {
-                if let Some(spec) = rs.get_mut("spec").and_then(Value::as_object_mut) {
-                    spec.insert("replicas".to_string(), json!(0));
-                }
+        // Proportional scaling: when Deployment spec.replicas changes while multiple RSes are active
+        // (e.g. mid-rollout or stalled rollout), distribute the scale delta proportionally.
+        let scaled_proportionally = if prev_desired.is_some_and(|p| p != desired)
+            && active_indices.len() > 1
+            && !is_paused
+        {
+            let target_total = if desired > prev_desired.unwrap_or(desired) {
+                desired + max_surge
+            } else {
+                desired
+            };
+            apply_proportional_scaling(&mut owned_rs, &active_indices, target_total);
+            for &idx in &active_indices {
+                let (rs_key, rs) = &mut owned_rs[idx];
+                let rname = rs
+                    .get("metadata")
+                    .and_then(|m| m.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 put_json(store, rs_key, rs);
                 reconcile_replicaset_or_rc(
                     store,
@@ -1306,6 +1390,106 @@ fn reconcile_deployment(
                     ts,
                 );
             }
+            true
+        } else {
+            false
+        };
+
+        if !scaled_proportionally && !is_paused {
+            let max_total = desired + max_surge;
+            let min_available = (desired - max_unavail).max(0);
+            let mut current_total: i64 =
+                owned_rs.iter().map(|(_, r)| rs_desired_replicas(r)).sum();
+
+            // 1. Scale up active (new) RS within maxSurge budget.
+            let new_cur = rs_desired_replicas(&owned_rs[active_idx].1);
+            if new_cur < desired && current_total < max_total {
+                let add = (desired - new_cur).min(max_total - current_total);
+                set_rs_replicas(&mut owned_rs[active_idx].1, new_cur + add);
+                current_total += add;
+                let (rs_key, rs) = &mut owned_rs[active_idx];
+                put_json(store, rs_key, rs);
+            } else if new_cur > desired && owned_rs.len() == 1 {
+                set_rs_replicas(&mut owned_rs[active_idx].1, desired);
+                current_total = desired;
+                let (rs_key, rs) = &mut owned_rs[active_idx];
+                put_json(store, rs_key, rs);
+            }
+            reconcile_replicaset_or_rc(
+                store,
+                registry,
+                "apps/v1",
+                "replicasets",
+                "ReplicaSet",
+                ns,
+                &active_rs_name,
+                ts,
+            );
+            // Reload active RS status after reconcile.
+            if let Some(fresh) = get_json(store, &owned_rs[active_idx].0) {
+                owned_rs[active_idx].1 = fresh;
+            }
+
+            // 2. Scale down old RSes (oldest revision first) while preserving min_available.
+            let mut total_available: i64 =
+                owned_rs.iter().map(|(_, r)| rs_ready_replicas(r)).sum();
+            let mut old_indices: Vec<usize> = (0..owned_rs.len())
+                .filter(|&i| i != active_idx && rs_desired_replicas(&owned_rs[i].1) > 0)
+                .collect();
+            old_indices.sort_by_key(|&i| rs_revision(&owned_rs[i].1));
+
+            for idx in old_indices {
+                let old_rep = rs_desired_replicas(&owned_rs[idx].1);
+                let old_ready = rs_ready_replicas(&owned_rs[idx].1);
+                let old_unready = (old_rep - old_ready).max(0);
+                // Always safe to scale down unready old pods; ready old pods only above min_available.
+                let can_drop_ready = (total_available - min_available).max(0).min(old_ready);
+                let drop_count = (old_unready + can_drop_ready).min(old_rep);
+                if drop_count > 0 {
+                    let target_rep = old_rep - drop_count;
+                    let ready_dropped = (drop_count - old_unready).max(0);
+                    total_available = (total_available - ready_dropped).max(0);
+                    current_total = (current_total - drop_count).max(0);
+                    let (rs_key, rs) = &mut owned_rs[idx];
+                    let rname = rs
+                        .get("metadata")
+                        .and_then(|m| m.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    set_rs_replicas(rs, target_rep);
+                    put_json(store, rs_key, rs);
+                    reconcile_replicaset_or_rc(
+                        store,
+                        registry,
+                        "apps/v1",
+                        "replicasets",
+                        "ReplicaSet",
+                        ns,
+                        &rname,
+                        ts,
+                    );
+                }
+            }
+
+            // 3. If maxSurge == 0 and old RS scale-down freed room, scale up active RS now.
+            let new_cur_after = rs_desired_replicas(&owned_rs[active_idx].1);
+            if new_cur_after < desired && current_total < max_total {
+                let add = (desired - new_cur_after).min(max_total - current_total);
+                let (rs_key, rs) = &mut owned_rs[active_idx];
+                set_rs_replicas(rs, new_cur_after + add);
+                put_json(store, rs_key, rs);
+                reconcile_replicaset_or_rc(
+                    store,
+                    registry,
+                    "apps/v1",
+                    "replicasets",
+                    "ReplicaSet",
+                    ns,
+                    &active_rs_name,
+                    ts,
+                );
+            }
         }
     }
 
@@ -1314,6 +1498,9 @@ fn reconcile_deployment(
         .filter_map(|(k, rs)| {
             let rname = rs.get("metadata")?.get("name")?.as_str()?;
             if rname == active_rs_name {
+                return None;
+            }
+            if rs_desired_replicas(rs) > 0 {
                 return None;
             }
             Some((rs_revision(rs), k.clone()))
@@ -1336,10 +1523,72 @@ fn reconcile_deployment(
                 "deployment.kubernetes.io/revision".to_string(),
                 Value::String(active_rev.to_string()),
             );
+            a.insert(
+                "deployment.kubernetes.io/desired-replicas".to_string(),
+                Value::String(desired.to_string()),
+            );
         }
     }
     put_json(store, &key, &mut dep);
     reconcile_deployment_status_only(store, ns, name, ts);
+}
+
+fn apply_proportional_scaling(
+    owned_rs: &mut [(String, Value)],
+    active_indices: &[usize],
+    target_total: i64,
+) {
+    let cur_total: i64 = active_indices
+        .iter()
+        .map(|&i| {
+            owned_rs[i]
+                .1
+                .get("spec")
+                .and_then(|s| s.get("replicas"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0)
+        })
+        .sum();
+    if cur_total <= 0 || cur_total == target_total {
+        return;
+    }
+    let delta = target_total - cur_total;
+    let mut allocations: Vec<(usize, i64, i64)> = active_indices
+        .iter()
+        .map(|&i| {
+            let cur = owned_rs[i]
+                .1
+                .get("spec")
+                .and_then(|s| s.get("replicas"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0);
+            let share = ((delta as f64) * (cur as f64) / (cur_total as f64)).trunc() as i64;
+            (i, cur, share)
+        })
+        .collect();
+    let assigned: i64 = allocations.iter().map(|(_, _, s)| *s).sum();
+    let mut remainder = delta - assigned;
+    // Distribute any rounding remainder to largest RS first.
+    allocations.sort_by(|a, b| b.1.cmp(&a.1));
+    let step = if remainder > 0 { 1 } else { -1 };
+    for entry in &mut allocations {
+        if remainder == 0 {
+            break;
+        }
+        if step < 0 && entry.1 + entry.2 <= 0 {
+            continue;
+        }
+        entry.2 += step;
+        remainder -= step;
+    }
+    for (idx, cur, share) in allocations {
+        let next = (cur + share).max(0);
+        if let Some(spec) = owned_rs[idx].1.get_mut("spec").and_then(Value::as_object_mut) {
+            spec.insert("replicas".to_string(), json!(next));
+        }
+    }
 }
 
 fn reconcile_deployment_status_only(store: &Store, ns: &str, name: &str, ts: &str) {
@@ -3428,6 +3677,86 @@ mod tests {
         let released = get_json(&store, "k8s/v1/pods/default/orphan-pod").unwrap();
         assert!(!is_owned_by(&released, "rs-uid-1"));
         assert_eq!(list_json(&store, "k8s/v1/pods/default/").len(), 2);
+    }
+
+    #[test]
+    fn deployment_adopts_orphan_rs_and_preserves_high_revision_and_rollover_availability() {
+        let dir = std::env::temp_dir().join(format!("tachyk-dep-roll-{}", next_ctrl_uid("t")));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir, tachyk_store::StoreConfig::default()).unwrap();
+        let reg = EndpointRegistry::new();
+        let ns = "default";
+        let ts = "2026-12-24T00:00:00Z";
+
+        // Pre-existing unowned ReplicaSet with high revision annotation (like k8s e2e RollingUpdateDeployment).
+        let rs_key = store_key("apps/v1", "replicasets", Some(ns), "orphan-rs");
+        let mut orphan_rs = json!({
+            "apiVersion": "apps/v1",
+            "kind": "ReplicaSet",
+            "metadata": {
+                "name": "orphan-rs",
+                "namespace": ns,
+                "uid": "rs-orphan-1",
+                "labels": { "app": "web", "pod-template-hash": "oldhash" },
+                "annotations": { "deployment.kubernetes.io/revision": "3546343826724305832" }
+            },
+            "spec": {
+                "replicas": 2,
+                "selector": { "matchLabels": { "app": "web", "pod-template-hash": "oldhash" } },
+                "template": {
+                    "metadata": { "labels": { "app": "web", "pod-template-hash": "oldhash" } },
+                    "spec": { "containers": [{ "name": "c", "image": "img:v1" }] }
+                }
+            },
+            "status": { "replicas": 2, "readyReplicas": 2, "availableReplicas": 2 }
+        });
+        put_json(&store, &rs_key, &mut orphan_rs);
+
+        // Create Deployment with new image and maxUnavailable=0, maxSurge=1.
+        let dep_key = store_key("apps/v1", "deployments", Some(ns), "web");
+        let mut dep = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": { "name": "web", "namespace": ns, "uid": "dep-uid-1", "generation": 1 },
+            "spec": {
+                "replicas": 2,
+                "strategy": {
+                    "type": "RollingUpdate",
+                    "rollingUpdate": { "maxUnavailable": 0, "maxSurge": 1 }
+                },
+                "selector": { "matchLabels": { "app": "web" } },
+                "template": {
+                    "metadata": { "labels": { "app": "web" } },
+                    "spec": { "containers": [{ "name": "c", "image": "img:v2" }] }
+                }
+            }
+        });
+        put_json(&store, &dep_key, &mut dep);
+        reconcile_deployment(&store, &reg, ns, "web", ts);
+
+        let dep_after = get_json(&store, &dep_key).unwrap();
+        assert_eq!(
+            dep_after["metadata"]["annotations"]["deployment.kubernetes.io/revision"],
+            "3546343826724305833"
+        );
+        // Orphan RS must be adopted AND respect maxUnavailable=0 (never dropped to 0 while rollout is in progress).
+        let adopted_old = get_json(&store, &rs_key).unwrap();
+        assert!(is_owned_by(&adopted_old, "dep-uid-1"));
+        assert_eq!(adopted_old["spec"]["replicas"], 1);
+
+        // Proportional scaling: scale Deployment from 2 -> 6 while both RSes are active (old=1, new=1).
+        let mut dep_scale = dep_after;
+        dep_scale["spec"]["replicas"] = json!(6);
+        put_json(&store, &dep_key, &mut dep_scale);
+        reconcile_deployment(&store, &reg, ns, "web", ts);
+
+        let old_scaled = get_json(&store, &rs_key).unwrap();
+        assert!(
+            old_scaled["spec"]["replicas"].as_i64().unwrap() > 1,
+            "expected old RS to scale up proportionally, got {}",
+            old_scaled["spec"]["replicas"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
