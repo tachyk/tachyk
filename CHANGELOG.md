@@ -33,6 +33,9 @@ All notable changes are documented here. Format follows
 - Active `HorizontalPodAutoscaler` reconciler for `autoscaling/v1` and `autoscaling/v2` that runs on a background timer (default 15s), computes desired replicas from pod resource usage in the metrics registry, and scales targets through the `/scale` path, without adding locks or polling to the `tachyk-store` hot path.
 - KMS envelope encryption-at-rest for WAL segments and snapshots in `tachyk-wal`: pluggable `KmsProvider` interface for external backends (Vault Transit, cloud KMS, PKCS#11 HSM), `LocalKekProvider` using AES-256-GCM, per-segment and per-snapshot data encryption keys, and KEK keyring rotation, with encryption performed in the background writer and no overhead on in-memory reads.
 - Multi-node Raft HA failover and disaster-recovery test suite in `tachyk-raft`: 3-node leader kill with re-election, RPO=0, and rejoin; 5-node dual-node failure with RPO=0 and catch-up; 5-node network partition split-brain safety and convergence; and encrypted snapshot/WAL cold restore with key rotation and tamper detection.
+- External gRPC CSI v1 driver client in `tachyk-agent` that talks to CSI plugins over Unix domain sockets, covering the Identity, Controller, and Node services (8 RPCs) plus CSI plugin discovery, with no additional third-party crates.
+- Multi-node CNI overlay reconciler in `tachyk-net` that programs VXLAN and WireGuard tunnels and routes for cross-node Pod CIDR traffic, driven by events and off the forwarding hot path.
+- CycloneDX 1.5 SBOM and in-toto SLSA v1 provenance generation (`scripts/generate-sbom-provenance.sh`) wired into the Linux and macOS release workflows alongside Cosign signing.
 
 ### Changed
 - CI skips `cargo fmt`, `cargo clippy`, and `cargo test` in the `check` job for pull requests that only change Markdown files or files under `docs/`. CodeQL does not run on those pull requests either; pushes to `main` and the weekly scan are unchanged.
