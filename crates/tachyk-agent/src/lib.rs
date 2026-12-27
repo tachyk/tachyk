@@ -82,6 +82,8 @@ pub struct AgentConfig {
     pub durable_status_updates: bool,
     /// Multi-node overlay settings (disabled by default).
     pub overlay: overlay_sync::OverlaySettings,
+    /// Pod CNI provider settings (`builtin` tachyk-net or `external` Bring-Your-Own-CNI).
+    pub cni: tachyk_net::cni::CniSettings,
     /// Enable Linux Seccomp-BPF syscall filtering for spawned workloads (`--seccomp`).
     pub enable_seccomp: bool,
     /// Enable Linux Landlock LSM filesystem confinement for spawned workloads (`--landlock`).
@@ -106,6 +108,7 @@ impl Default for AgentConfig {
             grace_period: Duration::from_secs(2),
             durable_status_updates: false,
             overlay: overlay_sync::OverlaySettings::default(),
+            cni: tachyk_net::cni::CniSettings::default(),
             enable_seccomp: false,
             enable_landlock: false,
             harden_workloads: false,
@@ -195,6 +198,9 @@ pub struct NodeAgent {
     logs: Arc<PodLogRegistry>,
     overlay_mode: overlay_sync::OverlayMode,
     pod_ipam: Arc<overlay_sync::NodePodIpam>,
+    external_cni: Option<Arc<tachyk_net::cni::ExternalCniRunner>>,
+    external_cni_results:
+        Mutex<HashMap<String, (tachyk_net::cni::CniInvocation, tachyk_net::cni::CniResult)>>,
 }
 
 impl NodeAgent {
@@ -215,7 +221,20 @@ impl NodeAgent {
             let enforced = tachyk_api::probe_landlock_abi_version() > 0;
             tachyk_api::record_landlock_enforced("agent", enforced);
         }
-        let overlay_mode = cfg.overlay.mode;
+        let external_cni = if cfg.cni.mode.is_external() {
+            Some(Arc::new(tachyk_net::cni::ExternalCniRunner::from_settings(
+                &cfg.cni,
+            )))
+        } else {
+            None
+        };
+        // In external CNI mode, disable built-in overlay/IPAM so external CNI plugins
+        // (Cilium, Calico, Flannel, Multus) own pod IPAM and routing without conflict.
+        let overlay_mode = if cfg.cni.mode.is_external() {
+            overlay_sync::OverlayMode::None
+        } else {
+            cfg.overlay.mode
+        };
         Ok(Arc::new(Self {
             cfg,
             caps,
@@ -227,6 +246,8 @@ impl NodeAgent {
             logs: PodLogRegistry::new(),
             overlay_mode,
             pod_ipam: Arc::new(overlay_sync::NodePodIpam::new()),
+            external_cni,
+            external_cni_results: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -263,7 +284,20 @@ impl NodeAgent {
 
     /// Starts overlay peer synchronization when overlay networking is enabled.
     /// Returns \`Ok(None)\` and spawns nothing when the overlay mode is \`none\`.
+    /// Active CNI settings (`builtin` tachyk-net or `external` Bring-Your-Own-CNI).
+    pub fn cni_settings(&self) -> &tachyk_net::cni::CniSettings {
+        &self.cfg.cni
+    }
+
+    /// Returns true when built-in `tachyk-net` IPAM and overlay are active (false in `--cni=external`).
+    pub fn is_builtin_cni_enabled(&self) -> bool {
+        !self.cfg.cni.mode.is_external()
+    }
+
     pub fn start_overlay(&self) -> Result<Option<overlay_sync::OverlayHandle>, String> {
+        if self.cfg.cni.mode.is_external() {
+            return Ok(None);
+        }
         overlay_sync::start_overlay(
             self.cfg.endpoint.clone(),
             self.cfg.node_name.clone(),
@@ -283,6 +317,10 @@ impl NodeAgent {
     fn build_node_object(&self) -> Node {
         let mut labels = self.cfg.labels.clone();
         labels.insert("tachyk.io/runtime".to_string(), self.backend.as_str());
+        labels.insert(
+            "tachyk.io/cni".to_string(),
+            self.cfg.cni.mode.as_str().to_string(),
+        );
         labels.insert(
             "tachyk.io/userns".to_string(),
             self.caps.linux_user_pid_ns.to_string(),
@@ -596,12 +634,72 @@ impl NodeAgent {
             guard.remove(&key);
         }
 
-        // With overlay networking enabled, give pods without an IP an address from
-        // this node's pod CIDR. Disabled overlay leaves pod handling unchanged.
-        if self.overlay_mode.is_enabled() && pod.pod_ip.is_none() {
+        if let Some(ref runner) = self.external_cni {
+            // External CNI mode (--cni=external): delegate pod networking to external CNI 1.0.0
+            // plugins and never allocate from built-in IPAM.
+            if pod.pod_ip.is_none() {
+                let pod_uid = pod
+                    .runtime_spec
+                    .env
+                    .get("KUBERNETES_POD_UID")
+                    .or_else(|| pod.runtime_spec.env.get("POD_UID"))
+                    .cloned()
+                    .unwrap_or_default();
+                let netns_path = format!(
+                    "/var/run/netns/tachyk-{}",
+                    sanitize_path_component(&format!("{}-{}", pod.namespace, pod.name))
+                );
+                let inv = tachyk_net::cni::CniInvocation::for_k8s_pod(
+                    key.clone(),
+                    netns_path,
+                    "eth0",
+                    pod.name.clone(),
+                    pod.namespace.clone(),
+                    pod_uid,
+                );
+                let runner_clone = Arc::clone(runner);
+                let inv_clone = inv.clone();
+                match tokio::task::spawn_blocking(move || runner_clone.add(&inv_clone)).await {
+                    Ok(Ok(cni_res)) => {
+                        if let Some(ip) = cni_res.primary_ip() {
+                            pod.pod_ip = Some(ip.to_string());
+                        }
+                        self.external_cni_results
+                            .lock()
+                            .await
+                            .insert(key.clone(), (inv, cni_res));
+                    }
+                    Ok(Err(err)) => {
+                        eprintln!(
+                            "tachyk-agent [WARN] pod={key} stage=cni-external-add error={err}"
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "tachyk-agent [WARN] pod={key} stage=cni-external-add join_error={err}"
+                        );
+                    }
+                }
+            }
+        } else if self.overlay_mode.is_enabled() && pod.pod_ip.is_none() {
+            // Built-in tachyk-net mode with overlay enabled: allocate from this node's pod CIDR.
             match self.pod_ipam.allocator().allocate(&key) {
-                Ok(ip) => pod.pod_ip = Some(ip.to_string()),
-                Err(err) => eprintln!("tachyk-agent [WARN] pod={key} stage=ipam error={err}"),
+                Ok(ip) => {
+                    tachyk_net::cni::record_cni_operation(
+                        tachyk_net::cni::CniMode::Builtin,
+                        tachyk_net::cni::CniCommand::Add,
+                        true,
+                    );
+                    pod.pod_ip = Some(ip.to_string());
+                }
+                Err(err) => {
+                    tachyk_net::cni::record_cni_operation(
+                        tachyk_net::cni::CniMode::Builtin,
+                        tachyk_net::cni::CniCommand::Add,
+                        false,
+                    );
+                    eprintln!("tachyk-agent [WARN] pod={key} stage=ipam error={err}");
+                }
             }
         }
 
@@ -776,6 +874,24 @@ impl NodeAgent {
     }
 
     async fn cleanup_pod_artifacts(&self, key: &str) {
+        if let Some(ref runner) = self.external_cni {
+            if let Some((inv, prev_res)) = self.external_cni_results.lock().await.remove(key) {
+                let runner_clone = Arc::clone(runner);
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(err) = runner_clone.del(&inv, Some(&prev_res)) {
+                        eprintln!("tachyk-agent [WARN] stage=cni-external-del error={err}");
+                    }
+                })
+                .await;
+            }
+        } else if self.overlay_mode.is_enabled() && self.pod_ipam.allocator().release(key).is_some()
+        {
+            tachyk_net::cni::record_cni_operation(
+                tachyk_net::cni::CniMode::Builtin,
+                tachyk_net::cni::CniCommand::Del,
+                true,
+            );
+        }
         if let Some(rest) = key.strip_prefix("pods/")
             && let Some((ns, name)) = rest.split_once('/')
             && !ns.is_empty()

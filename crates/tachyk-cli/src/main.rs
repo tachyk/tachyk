@@ -126,6 +126,15 @@ enum Commands {
         /// Prefix length of the pod CIDR assigned to each node.
         #[arg(long, env = "TACHYK_NODE_CIDR_MASK_SIZE", default_value_t = 24)]
         node_cidr_mask_size: u8,
+        /// Pod CNI provider mode: builtin (tachyk-net) | external (Bring-Your-Own-CNI).
+        #[arg(long, env = "TACHYK_CNI_MODE", default_value = "builtin")]
+        cni: String,
+        /// Directory containing external CNI configuration files (.conflist/.conf/.json).
+        #[arg(long, env = "TACHYK_CNI_CONF_DIR", default_value = tachyk_net::cni::DEFAULT_CNI_CONF_DIR)]
+        cni_conf_dir: PathBuf,
+        /// Directory containing external CNI plugin binaries (CNI_PATH).
+        #[arg(long, env = "TACHYK_CNI_BIN_DIR", default_value = tachyk_net::cni::DEFAULT_CNI_BIN_DIR)]
+        cni_bin_dir: PathBuf,
     },
     /// Pull and unpack OCI container images into the local content-addressed rootfs cache.
     Image {
@@ -263,6 +272,15 @@ enum Commands {
         /// File holding the local WireGuard private key (required for --overlay-mode wireguard).
         #[arg(long, env = "TACHYK_OVERLAY_WG_KEY_FILE")]
         overlay_wg_key_file: Option<PathBuf>,
+        /// Pod CNI provider mode: builtin (tachyk-net) | external (Bring-Your-Own-CNI).
+        #[arg(long, env = "TACHYK_CNI_MODE", default_value = "builtin")]
+        cni: String,
+        /// Directory containing external CNI configuration files (.conflist/.conf/.json).
+        #[arg(long, env = "TACHYK_CNI_CONF_DIR", default_value = tachyk_net::cni::DEFAULT_CNI_CONF_DIR)]
+        cni_conf_dir: PathBuf,
+        /// Directory containing external CNI plugin binaries (CNI_PATH).
+        #[arg(long, env = "TACHYK_CNI_BIN_DIR", default_value = tachyk_net::cni::DEFAULT_CNI_BIN_DIR)]
+        cni_bin_dir: PathBuf,
     },
     /// Benchmark end-to-end Pod cold-start (Put -> Scheduled -> Agent Spawn -> Running -> Succeeded).
     BenchAgent {
@@ -365,6 +383,15 @@ enum Commands {
         /// File holding the local WireGuard private key (required for --overlay-mode wireguard).
         #[arg(long, env = "TACHYK_OVERLAY_WG_KEY_FILE")]
         overlay_wg_key_file: Option<PathBuf>,
+        /// Pod CNI provider mode: builtin (tachyk-net) | external (Bring-Your-Own-CNI).
+        #[arg(long, env = "TACHYK_CNI_MODE", default_value = "builtin")]
+        cni: String,
+        /// Directory containing external CNI configuration files (.conflist/.conf/.json).
+        #[arg(long, env = "TACHYK_CNI_CONF_DIR", default_value = tachyk_net::cni::DEFAULT_CNI_CONF_DIR)]
+        cni_conf_dir: PathBuf,
+        /// Directory containing external CNI plugin binaries (CNI_PATH).
+        #[arg(long, env = "TACHYK_CNI_BIN_DIR", default_value = tachyk_net::cni::DEFAULT_CNI_BIN_DIR)]
+        cni_bin_dir: PathBuf,
         /// Existing Raft cluster peer address (host:port) to send the join RPC to.
         #[arg(long)]
         peer: Option<std::net::SocketAddr>,
@@ -481,6 +508,19 @@ fn overlay_settings_from_cli(
     Ok(settings)
 }
 
+fn cni_settings_from_cli(
+    cni: String,
+    conf_dir: PathBuf,
+    bin_dir: PathBuf,
+) -> Result<tachyk_net::cni::CniSettings, Box<dyn std::error::Error>> {
+    let mode: tachyk_net::cni::CniMode = cni.parse().map_err(std::io::Error::other)?;
+    Ok(tachyk_net::cni::CniSettings {
+        mode,
+        conf_dir,
+        bin_dir,
+    })
+}
+
 fn main() {
     tachyk_security::install_default_crypto_provider();
     let cli = Cli::parse();
@@ -517,7 +557,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             k8s_tokens,
             cluster_cidr,
             node_cidr_mask_size,
+            cni,
+            cni_conf_dir,
+            cni_bin_dir,
         } => {
+            let cni_settings = cni_settings_from_cli(cni, cni_conf_dir, cni_bin_dir)?;
+            if cni_settings.mode.is_external() {
+                eprintln!(
+                    "cni: external mode active (conf_dir={}, bin_dir={}); built-in tachyk-net IPAM/overlay disabled",
+                    cni_settings.conf_dir.display(),
+                    cni_settings.bin_dir.display(),
+                );
+            }
             let fips = tachyk_security::validate_fips_startup()?;
             let node_cidr_cfg =
                 tachyk_compat::node_cidr::NodeCidrConfig::new(&cluster_cidr, node_cidr_mask_size)?;
@@ -823,7 +874,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             overlay_interface,
             overlay_port,
             overlay_wg_key_file,
+            cni,
+            cni_conf_dir,
+            cni_bin_dir,
         } => {
+            agent_cli::set_cni_cli(cni_settings_from_cli(cni, cni_conf_dir, cni_bin_dir)?);
             agent_cli::set_overlay_cli(overlay_settings_from_cli(
                 overlay_mode,
                 overlay_interface,
@@ -911,10 +966,14 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             overlay_interface,
             overlay_port,
             overlay_wg_key_file,
+            cni,
+            cni_conf_dir,
+            cni_bin_dir,
             peer,
             node_id,
             raft_addr,
         } => {
+            agent_cli::set_cni_cli(cni_settings_from_cli(cni, cni_conf_dir, cni_bin_dir)?);
             agent_cli::set_overlay_cli(overlay_settings_from_cli(
                 overlay_mode,
                 overlay_interface,

@@ -11,6 +11,14 @@ pub mod registry;
 pub mod service_proxy;
 pub mod sockmap;
 
+pub use cni::{
+    CniBandwidth, CniCommand, CniDns, CniError, CniInterface, CniInvocation, CniIpEntry,
+    CniIpamConfig, CniLoadedConfig, CniMetricsSnapshot, CniMode, CniNetworkConfig, CniPluginError,
+    CniPortMapping, CniResult, CniRoute, CniRuntimeConfig, CniSettings, CniVersionResult,
+    DEFAULT_CNI_BIN_DIR, DEFAULT_CNI_CONF_DIR, ExternalCniRunner, IpamAllocator,
+    build_bridge_cni_config, cni_operation_metrics, invoke_cni_plugin, record_cni_operation,
+    setup_pod_network,
+};
 pub use dns::{
     DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_ANY, DNS_TYPE_CNAME, DNS_TYPE_PTR,
     DNS_TYPE_SRV, DNS_TYPE_TXT, DnsOutcome, DnsServer, build_dns_query, discover_upstream_dns,
