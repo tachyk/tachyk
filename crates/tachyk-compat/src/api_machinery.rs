@@ -690,20 +690,28 @@ pub(crate) fn find_duplicate_json_keys(raw: &[u8]) -> Vec<String> {
 }
 
 /// Lightweight duplicate mapping-key detector for block-style YAML payloads (e.g. Server-Side Apply).
-fn find_duplicate_yaml_keys(raw: &[u8]) -> Vec<String> {
+/// Returns `(line_number, key_name, full_dotted_path)` tuples; `line_number` is 1-indexed for YAML.
+fn find_duplicate_yaml_keys(raw: &[u8]) -> Vec<(Option<usize>, String, String)> {
     let Ok(text) = std::str::from_utf8(raw) else {
         return Vec::new();
     };
     let trimmed = text.trim_start();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        return find_duplicate_json_keys(raw);
+        return find_duplicate_json_keys(raw)
+            .into_iter()
+            .map(|full| {
+                let short = full.rsplit('.').next().unwrap_or(&full).to_string();
+                (None, short, full)
+            })
+            .collect();
     }
     let mut dups = Vec::new();
     // Stack of (indent_columns, prefix, last_key_full_path, seen_keys_at_level)
     let mut stack: Vec<(usize, String, String, std::collections::HashSet<String>)> = Vec::new();
     let mut block_scalar_indent: Option<usize> = None;
 
-    for line in text.lines() {
+    for (idx, line) in text.lines().enumerate() {
+        let line_no = idx + 1;
         let stripped = line.trim_end();
         if stripped.trim().is_empty() || stripped.trim_start().starts_with('#') {
             continue;
@@ -782,8 +790,8 @@ fn find_duplicate_yaml_keys(raw: &[u8]) -> Vec<String> {
                 format!("{parent_prefix}.{key}")
             };
             *last_key = full_key.clone();
-            if !seen.insert(key) {
-                dups.push(full_key);
+            if !seen.insert(key.clone()) {
+                dups.push((Some(line_no), key, full_key));
             }
             let v_trim = val_part.trim();
             if matches!(v_trim, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
@@ -795,14 +803,15 @@ fn find_duplicate_yaml_keys(raw: &[u8]) -> Vec<String> {
 }
 
 /// Validates an object when `?fieldValidation=Strict` is requested.
-/// Rejects duplicate JSON keys, unknown top-level fields, unknown `metadata` fields,
-/// and unknown `spec` fields on well-known typed kinds.
+/// Rejects unknown top-level fields, unknown `metadata` fields (including embedded objects),
+/// unknown `spec` fields on well-known typed kinds, and duplicate JSON/YAML keys.
 pub(crate) fn validate_strict_fields(
     query: &HashMap<String, String>,
     obj: &Value,
     meta: &ResourceMeta,
     raw_json: Option<&[u8]>,
     crd_schema: Option<Option<&Value>>,
+    is_apply: bool,
 ) -> Result<(), String> {
     let mode = query
         .get("fieldValidation")
@@ -818,11 +827,20 @@ pub(crate) fn validate_strict_fields(
         }
     }
 
+    fn fmt_unknown(path: &str, is_apply: bool) -> String {
+        if is_apply {
+            format!(".{path}: field not declared in schema")
+        } else {
+            format!("unknown field \"{path}\"")
+        }
+    }
+
     fn validate_crd_unknown_fields(
         val: &Value,
         schema: &Value,
         path: &str,
         is_root: bool,
+        is_apply: bool,
         errors: &mut Vec<String>,
     ) {
         let Some(s_obj) = schema.as_object() else {
@@ -840,7 +858,7 @@ pub(crate) fn validate_strict_fields(
                     } else {
                         format!("{path}.metadata.{mk}")
                     };
-                    errors.push(format!("unknown field \"{mp}\""));
+                    errors.push(fmt_unknown(&mp, is_apply));
                 }
             }
         }
@@ -869,13 +887,27 @@ pub(crate) fn validate_strict_fields(
                         continue;
                     }
                     if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
-                        validate_crd_unknown_fields(v, prop_schema, &child_path, false, errors);
+                        validate_crd_unknown_fields(
+                            v,
+                            prop_schema,
+                            &child_path,
+                            false,
+                            is_apply,
+                            errors,
+                        );
                     } else if let Some(Value::Object(_)) = add_props
                         && let Some(ap_schema) = add_props
                     {
-                        validate_crd_unknown_fields(v, ap_schema, &child_path, false, errors);
+                        validate_crd_unknown_fields(
+                            v,
+                            ap_schema,
+                            &child_path,
+                            false,
+                            is_apply,
+                            errors,
+                        );
                     } else if !allows_additional && props.is_some() {
-                        errors.push(format!("unknown field \"{child_path}\""));
+                        errors.push(fmt_unknown(&child_path, is_apply));
                     }
                 }
             }
@@ -883,7 +915,14 @@ pub(crate) fn validate_strict_fields(
                 if let Some(item_schema) = s_obj.get("items") {
                     for (idx, item) in arr.iter().enumerate() {
                         let elem_path = format!("{path}[{idx}]");
-                        validate_crd_unknown_fields(item, item_schema, &elem_path, false, errors);
+                        validate_crd_unknown_fields(
+                            item,
+                            item_schema,
+                            &elem_path,
+                            false,
+                            is_apply,
+                            errors,
+                        );
                     }
                 }
             }
@@ -892,25 +931,19 @@ pub(crate) fn validate_strict_fields(
     }
 
     let mut errors: Vec<String> = Vec::new();
-    if let Some(raw) = raw_json {
-        for dup in find_duplicate_yaml_keys(raw) {
-            errors.push(format!("duplicate field \"{dup}\""));
-        }
-    }
-
     let Some(root) = obj.as_object() else {
         return Err("request body must be a JSON object".to_string());
     };
 
     if let Some(schema_opt) = crd_schema {
         if let Some(schema) = schema_opt {
-            validate_crd_unknown_fields(obj, schema, "", true, &mut errors);
+            validate_crd_unknown_fields(obj, schema, "", true, is_apply, &mut errors);
         }
     } else {
         let allowed_top = allowed_top_level_fields(&meta.kind);
         for key in root.keys() {
             if !allowed_top.contains(&key.as_str()) {
-                errors.push(format!("unknown field \"{key}\""));
+                errors.push(fmt_unknown(key, is_apply));
             }
         }
     }
@@ -918,7 +951,7 @@ pub(crate) fn validate_strict_fields(
     if let Some(md) = root.get("metadata").and_then(Value::as_object) {
         for key in md.keys() {
             if !ALLOWED_METADATA_FIELDS.contains(&key.as_str()) {
-                errors.push(format!("unknown field \"metadata.{key}\""));
+                errors.push(fmt_unknown(&format!("metadata.{key}"), is_apply));
             }
         }
     }
@@ -929,14 +962,17 @@ pub(crate) fn validate_strict_fields(
     {
         for key in spec.keys() {
             if !allowed_spec.contains(&key.as_str()) {
-                errors.push(format!("unknown field \"spec.{key}\""));
+                errors.push(fmt_unknown(&format!("spec.{key}"), is_apply));
             }
         }
         if let Some(tmpl) = spec.get("template").and_then(Value::as_object) {
             if let Some(tmd) = tmpl.get("metadata").and_then(Value::as_object) {
                 for key in tmd.keys() {
                     if !ALLOWED_METADATA_FIELDS.contains(&key.as_str()) {
-                        errors.push(format!("unknown field \"spec.template.metadata.{key}\""));
+                        errors.push(fmt_unknown(
+                            &format!("spec.template.metadata.{key}"),
+                            is_apply,
+                        ));
                     }
                 }
             }
@@ -945,12 +981,25 @@ pub(crate) fn validate_strict_fields(
             {
                 for key in tspec.keys() {
                     if !pod_spec_fields.contains(&key.as_str()) {
-                        errors.push(format!("unknown field \"spec.template.spec.{key}\""));
+                        errors.push(fmt_unknown(&format!("spec.template.spec.{key}"), is_apply));
                     }
                 }
             }
         }
     }
+
+    if let Some(raw) = raw_json {
+        for (line_no, short_key, full_path) in find_duplicate_yaml_keys(raw) {
+            if is_apply && let Some(line) = line_no {
+                errors.push(format!(
+                    "line {line}: key \"{short_key}\" already set in map"
+                ));
+            } else {
+                errors.push(format!("duplicate field \"{full_path}\""));
+            }
+        }
+    }
+
     if !errors.is_empty() {
         return Err(format!("strict decoding error: {}", errors.join(", ")));
     }
@@ -1009,7 +1058,7 @@ mod tests {
             "metadata": { "name": "cm1", "labels": { "a": "b" } },
             "data": { "k": "v" }
         });
-        assert!(validate_strict_fields(&q, &valid, &meta, None, None).is_ok());
+        assert!(validate_strict_fields(&q, &valid, &meta, None, None, false).is_ok());
 
         let bad_top = json!({
             "apiVersion": "v1",
@@ -1017,7 +1066,7 @@ mod tests {
             "metadata": { "name": "cm1" },
             "unknownBogusField": 123
         });
-        assert!(validate_strict_fields(&q, &bad_top, &meta, None, None).is_err());
+        assert!(validate_strict_fields(&q, &bad_top, &meta, None, None, false).is_err());
 
         let yaml_dup = b"apiVersion: mygroup.example.com/v1beta1\nkind: Foo\nmetadata:\n  name: mytest\nspec:\n  foo: foo1\n  foo: foo2\n";
         let preserve_schema =
@@ -1028,6 +1077,7 @@ mod tests {
             &meta,
             Some(yaml_dup),
             Some(Some(&preserve_schema)),
+            false,
         )
         .unwrap_err();
         assert!(
@@ -1064,7 +1114,8 @@ mod tests {
             }
         });
         let cr_err =
-            validate_strict_fields(&q, &bad_cr, &meta, None, Some(Some(&crd_schema))).unwrap_err();
+            validate_strict_fields(&q, &bad_cr, &meta, None, Some(Some(&crd_schema)), false)
+                .unwrap_err();
         assert!(
             cr_err.contains("unknown field \"spec.extraNested\""),
             "got: {cr_err}"
@@ -1079,12 +1130,12 @@ mod tests {
             "kind": "ConfigMap",
             "metadata": { "name": "cm1", "bogusMeta": true }
         });
-        assert!(validate_strict_fields(&q, &bad_meta, &meta, None, None).is_err());
+        assert!(validate_strict_fields(&q, &bad_meta, &meta, None, None, false).is_err());
 
         // Duplicate JSON keys and unknown nested spec fields must be rejected in Strict mode.
         let dup_raw =
             br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm1","name":"cm1"}}"#;
-        assert!(validate_strict_fields(&q, &valid, &meta, Some(dup_raw), None).is_err());
+        assert!(validate_strict_fields(&q, &valid, &meta, Some(dup_raw), None, false).is_err());
 
         let pod_meta = crate::resources::lookup_builtin_resource("v1", "pods").unwrap();
         let bad_pod_spec = json!({
@@ -1093,12 +1144,13 @@ mod tests {
             "metadata": { "name": "p1" },
             "spec": { "containers": [], "nonExistentSpecField": true }
         });
-        assert!(validate_strict_fields(&q, &bad_pod_spec, &pod_meta, None, None).is_err());
+        assert!(validate_strict_fields(&q, &bad_pod_spec, &pod_meta, None, None, false).is_err());
 
         // Combined duplicate + unknown field must report both errors.
         let both_raw = br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","badMeta":1},"extraTop":1,"data":{"a":"1","a":"2"}}"#;
         let both_val: Value = serde_json::from_slice(both_raw).unwrap();
-        let err = validate_strict_fields(&q, &both_val, &meta, Some(both_raw), None).unwrap_err();
+        let err =
+            validate_strict_fields(&q, &both_val, &meta, Some(both_raw), None, false).unwrap_err();
         assert!(err.contains("duplicate field"), "missing duplicate: {err}");
         assert!(
             err.contains("unknown field \"extraTop\""),
@@ -1120,7 +1172,9 @@ mod tests {
             "metadata": { "name": "w1" },
             "a": { "b": [{ "c": "d" }] }
         });
-        assert!(validate_strict_fields(&q, &cr, &meta, None, Some(Some(&crd_schema))).is_ok());
+        assert!(
+            validate_strict_fields(&q, &cr, &meta, None, Some(Some(&crd_schema)), false).is_ok()
+        );
     }
 
     #[test]
@@ -1133,5 +1187,94 @@ mod tests {
         )));
         assert!(!accepts_only_table(Some("application/json")));
         assert!(!accepts_only_table(None));
+    }
+
+    #[test]
+    fn strict_field_validation_order_and_apply_formatting() {
+        let mut q = HashMap::new();
+        q.insert("fieldValidation".to_string(), "Strict".to_string());
+        let deploy_meta =
+            crate::resources::lookup_builtin_resource("apps/v1", "deployments").unwrap();
+        let raw = br#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"d"},"spec":{"replicas":1,"replicas":2,"unknownField":"x"}}"#;
+        let val: Value = serde_json::from_slice(raw).unwrap();
+        let err =
+            validate_strict_fields(&q, &val, &deploy_meta, Some(raw), None, false).unwrap_err();
+        assert_eq!(
+            err,
+            r#"strict decoding error: unknown field "spec.unknownField", duplicate field "spec.replicas""#
+        );
+
+        let crd_schema = json!({
+            "type": "object",
+            "properties": {
+                "spec": {
+                    "type": "object",
+                    "properties": {
+                        "foo": { "type": "string" },
+                        "template": {
+                            "type": "object",
+                            "x-kubernetes-embedded-resource": true,
+                            "x-kubernetes-preserve-unknown-fields": true
+                        }
+                    }
+                }
+            }
+        });
+        let cr_extra = json!({
+            "apiVersion": "mygroup.example.com/v1beta1",
+            "kind": "Foo",
+            "metadata": { "name": "mytest", "unknownMeta": "x" },
+            "unknownField": "unknown",
+            "spec": {
+                "foo": "foo1",
+                "template": {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": { "name": "sub", "unknownSubMeta": "y" }
+                }
+            }
+        });
+        let err_apply = validate_strict_fields(
+            &q,
+            &cr_extra,
+            &deploy_meta,
+            None,
+            Some(Some(&crd_schema)),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err_apply.contains(".unknownField: field not declared in schema"),
+            "got: {err_apply}"
+        );
+        assert!(
+            err_apply.contains(".metadata.unknownMeta: field not declared in schema"),
+            "got: {err_apply}"
+        );
+        assert!(
+            err_apply
+                .contains(".spec.template.metadata.unknownSubMeta: field not declared in schema"),
+            "got: {err_apply}"
+        );
+
+        let dup_yaml = b"\napiVersion: mygroup.example.com/v1\nkind: Foo\nmetadata:\n  name: mytest\nspec:\n  unknown: uk1\n  foo: foo1\n  foo: foo2\n";
+        let preserve_schema = json!({
+            "type": "object",
+            "x-kubernetes-preserve-unknown-fields": true
+        });
+        let cr_dup = json!({"apiVersion": "mygroup.example.com/v1", "kind": "Foo", "metadata": {"name": "mytest"}, "spec": {"foo": "foo2"}});
+        let err_dup = validate_strict_fields(
+            &q,
+            &cr_dup,
+            &deploy_meta,
+            Some(dup_yaml),
+            Some(Some(&preserve_schema)),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err_dup.contains(r#"line 9: key "foo" already set in map"#),
+            "got: {err_dup}"
+        );
     }
 }
