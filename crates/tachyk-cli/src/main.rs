@@ -510,11 +510,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let store = Arc::new(Store::open(&cli.data_dir, cfg)?);
             let mut raft_shutdown_tx: Option<tokio::sync::oneshot::Sender<()>> = None;
             let mut raft_handle: Option<tokio::task::JoinHandle<()>> = None;
-            let tls_cfg = match (&cli.tls_cert, &cli.tls_key, &tls_client_ca) {
+            let (tls_cfg, _cert_rotator) = match (&cli.tls_cert, &cli.tls_key, &tls_client_ca) {
                 (Some(c), Some(k), Some(ca)) => {
-                    Some(tachyk_security::build_server_tls_config(c, k, ca)?)
+                    let (cfg, resolver) =
+                        tachyk_security::build_reloadable_server_tls_config(c, k, ca)?;
+                    let rotator = tachyk_security::CertRotator::spawn(
+                        resolver,
+                        std::time::Duration::from_secs(30),
+                        None,
+                    );
+                    (Some(cfg), Some(rotator))
                 }
-                (None, None, None) => None,
+                (None, None, None) => (None, None),
                 _ => {
                     return Err(
                         "mTLS requires all three of --tls-cert, --tls-key, and --tls-client-ca"

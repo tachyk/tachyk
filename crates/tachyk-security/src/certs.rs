@@ -235,7 +235,7 @@ fn pem_error(err: rustls::pki_types::pem::Error) -> SecurityError {
     }
 }
 
-fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, SecurityError> {
+pub(crate) fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, SecurityError> {
     let pem = fs::read(path)?;
     let certs = CertificateDer::pem_slice_iter(&pem)
         .collect::<Result<Vec<_>, _>>()
@@ -336,7 +336,7 @@ pub fn extract_cn_from_der(der: &[u8]) -> Option<String> {
     found
 }
 
-fn build_ca_params() -> CertificateParams {
+pub(crate) fn build_ca_params() -> CertificateParams {
     let mut ca_params = CertificateParams::default();
     let mut ca_dn = DistinguishedName::new();
     ca_dn.push(DnType::CommonName, "tachyk-ca");
