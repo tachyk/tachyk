@@ -1,5 +1,6 @@
 pub mod csi;
 pub mod env;
+pub mod metrics;
 pub mod oci_image;
 pub mod probes;
 pub mod runtime;

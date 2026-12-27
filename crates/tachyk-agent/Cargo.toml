@@ -14,6 +14,7 @@ flate2.workspace = true
 base64.workspace = true
 bytes.workspace = true
 libc.workspace = true
+parking_lot.workspace = true
 tachyk-api = { path = "../tachyk-api" }
 tachyk-scheduler = { path = "../tachyk-scheduler" }
 tachyk-store = { path = "../tachyk-store" }

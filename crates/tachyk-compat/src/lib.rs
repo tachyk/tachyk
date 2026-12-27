@@ -6,6 +6,7 @@ mod controllers;
 mod crd;
 pub mod http_shim;
 mod lifecycle;
+pub mod metrics_api;
 mod networking;
 mod openapi;
 mod patch;
