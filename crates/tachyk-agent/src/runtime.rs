@@ -2814,7 +2814,11 @@ mod oci_tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
             let _ = fs::write(&status_path, b"{}");
         });
-        let cleanup = (PathBuf::from("/usr/bin/crun"), cid.clone(), state_root.clone());
+        let cleanup = (
+            PathBuf::from("/usr/bin/crun"),
+            cid.clone(),
+            state_root.clone(),
+        );
         let ready =
             wait_for_oci_state_ready(&mut sleeper, Some(&cleanup), Duration::from_secs(1)).await;
         let _ = writer.await;
@@ -2829,9 +2833,12 @@ mod oci_tests {
             state_root,
         );
         let t0 = std::time::Instant::now();
-        let exited =
-            wait_for_oci_state_ready(&mut fast_exit, Some(&missing_cleanup), Duration::from_secs(2))
-                .await;
+        let exited = wait_for_oci_state_ready(
+            &mut fast_exit,
+            Some(&missing_cleanup),
+            Duration::from_secs(2),
+        )
+        .await;
         assert!(!exited, "fast-exiting process must return false");
         assert!(
             t0.elapsed() < Duration::from_millis(500),

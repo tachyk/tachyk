@@ -516,7 +516,12 @@ pub(crate) fn parse_rfc3339_to_epoch_ns(s: &str) -> Option<u128> {
     if b.len() < 20 {
         return None;
     }
-    if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't') || b[13] != b':' || b[16] != b':' {
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
         return None;
     }
     let year: i64 = s[0..4].parse().ok()?;
@@ -874,7 +879,13 @@ pub(crate) async fn handle_pod_log(
                     )
                     .unwrap_or_default()
                 };
-                let body_text = format_file_log_bytes(&raw, tail_lines, since_cutoff_ns, limit_bytes, timestamps);
+                let body_text = format_file_log_bytes(
+                    &raw,
+                    tail_lines,
+                    since_cutoff_ns,
+                    limit_bytes,
+                    timestamps,
+                );
                 if !body_text.is_empty() {
                     let payload = send_chunk(body_text.as_bytes());
                     let _ = write_ws_frame(&mut ws, opcode, &payload).await;
@@ -979,7 +990,13 @@ pub(crate) async fn handle_pod_log(
             if !initial.is_empty() {
                 offset = initial.len();
                 let text = String::from_utf8_lossy(&initial);
-                let out = format_file_log_bytes(&text, tail_lines, since_cutoff_ns, remaining, timestamps);
+                let out = format_file_log_bytes(
+                    &text,
+                    tail_lines,
+                    since_cutoff_ns,
+                    remaining,
+                    timestamps,
+                );
                 if let Some(ref mut rem) = remaining {
                     *rem = rem.saturating_sub(out.len());
                 }
@@ -2867,7 +2884,10 @@ mod exec_tests {
 
         // Already-timestamped lines must not be double-prefixed
         let already = "2026-12-24T10:40:12.123456789Z hello world\n";
-        assert_eq!(format_file_log_bytes(already, None, None, None, true), already);
+        assert_eq!(
+            format_file_log_bytes(already, None, None, None, true),
+            already
+        );
     }
 
     #[test]
@@ -2997,8 +3017,10 @@ mod exec_tests {
                 "I1224 14:57:{sec:02}.{usec:06}       1 logs_generator.go:76] {i} GET /api/v1/pods 200\n"
             ));
         }
-        let older_cutoff = parse_rfc3339_to_epoch_ns(&format!("{year:04}-12-24T14:57:18.000000Z")).unwrap();
-        let recent_cutoff = parse_rfc3339_to_epoch_ns(&format!("{year:04}-12-24T14:57:21.000000Z")).unwrap();
+        let older_cutoff =
+            parse_rfc3339_to_epoch_ns(&format!("{year:04}-12-24T14:57:18.000000Z")).unwrap();
+        let recent_cutoff =
+            parse_rfc3339_to_epoch_ns(&format!("{year:04}-12-24T14:57:21.000000Z")).unwrap();
         let older = format_file_log_bytes(&raw, None, Some(older_cutoff), None, false);
         let recent = format_file_log_bytes(&raw, None, Some(recent_cutoff), None, false);
         assert_eq!(older.lines().count(), 25);

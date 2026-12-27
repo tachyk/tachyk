@@ -6933,7 +6933,10 @@ fn apply_pod_container_defaults(pod: &mut Value) {
     let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) else {
         return;
     };
-    if spec.get("terminationGracePeriodSeconds").is_none_or(Value::is_null) {
+    if spec
+        .get("terminationGracePeriodSeconds")
+        .is_none_or(Value::is_null)
+    {
         spec.insert("terminationGracePeriodSeconds".to_string(), json!(30));
     }
     let sa_opt = spec
@@ -7057,10 +7060,11 @@ fn set_pod_deletion_grace_period(
         .get("gracePeriodSeconds")
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|g| *g >= 0);
-    let from_body = crate::protobuf::decode_request_body(None, body_bytes, "meta.k8s.io/v1", "DeleteOptions")
-        .ok()
-        .and_then(|v| v.get("gracePeriodSeconds").and_then(Value::as_i64))
-        .filter(|g| *g >= 0);
+    let from_body =
+        crate::protobuf::decode_request_body(None, body_bytes, "meta.k8s.io/v1", "DeleteOptions")
+            .ok()
+            .and_then(|v| v.get("gracePeriodSeconds").and_then(Value::as_i64))
+            .filter(|g| *g >= 0);
     let from_spec = obj
         .get("spec")
         .and_then(|s| s.get("terminationGracePeriodSeconds"))
