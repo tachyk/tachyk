@@ -686,3 +686,779 @@ VmRSS:	   65536 kB
         assert_eq!(got.source, SampleSource::Injected);
     }
 }
+
+/// Parsed Linux Pressure Stall Information (PSI) line from `/proc/pressure/*`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PsiLine {
+    pub avg10: f64,
+    pub avg60: f64,
+    pub avg300: f64,
+    pub total_us: u64,
+}
+
+/// Parsed `some` and optional `full` pressure lines for a single PSI resource.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PsiMetrics {
+    pub some: Option<PsiLine>,
+    pub full: Option<PsiLine>,
+}
+
+/// Snapshot of host-level Linux PSI across CPU, memory, and I/O.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NodePsiSnapshot {
+    pub cpu: Option<PsiMetrics>,
+    pub memory: Option<PsiMetrics>,
+    pub io: Option<PsiMetrics>,
+}
+
+/// Parses a single PSI line such as
+/// `some avg10=0.04 avg60=0.63 avg300=2.02 total=3505111412`.
+fn parse_psi_fields(rest: &str) -> Option<PsiLine> {
+    let mut avg10 = None;
+    let mut avg60 = None;
+    let mut avg300 = None;
+    let mut total_us = None;
+    for token in rest.split_whitespace() {
+        let Some((k, v)) = token.split_once('=') else {
+            continue;
+        };
+        match k {
+            "avg10" => avg10 = v.parse::<f64>().ok(),
+            "avg60" => avg60 = v.parse::<f64>().ok(),
+            "avg300" => avg300 = v.parse::<f64>().ok(),
+            "total" => total_us = v.parse::<u64>().ok(),
+            _ => {}
+        }
+    }
+    Some(PsiLine {
+        avg10: avg10?,
+        avg60: avg60?,
+        avg300: avg300?,
+        total_us: total_us?,
+    })
+}
+
+/// Parses `/proc/pressure/{cpu,memory,io}` or cgroup v2 `*.pressure` file contents.
+pub fn parse_psi(content: &str) -> PsiMetrics {
+    let mut out = PsiMetrics::default();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("some ") {
+            out.some = parse_psi_fields(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("full ") {
+            out.full = parse_psi_fields(rest);
+        }
+    }
+    out
+}
+
+/// Probes whether Linux PSI (`/proc/pressure/cpu`) is readable on this host.
+pub fn probe_psi_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/pressure/cpu")
+            .ok()
+            .is_some_and(|s| parse_psi(&s).some.is_some())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Samples host-level Linux PSI from `/proc/pressure/{cpu,memory,io}`.
+/// Degrades cleanly to `None` per resource when unavailable.
+pub fn sample_node_psi() -> NodePsiSnapshot {
+    #[cfg(target_os = "linux")]
+    {
+        let read_one = |p: &str| {
+            std::fs::read_to_string(p).ok().and_then(|s| {
+                let parsed = parse_psi(&s);
+                if parsed.some.is_some() || parsed.full.is_some() {
+                    Some(parsed)
+                } else {
+                    None
+                }
+            })
+        };
+        NodePsiSnapshot {
+            cpu: read_one("/proc/pressure/cpu"),
+            memory: read_one("/proc/pressure/memory"),
+            io: read_one("/proc/pressure/io"),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        NodePsiSnapshot::default()
+    }
+}
+
+/// Detailed counters parsed from Linux cgroup v2 `cpu.stat`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CgroupCpuStat {
+    pub usage_usec: u64,
+    pub nr_periods: u64,
+    pub nr_throttled: u64,
+    pub throttled_usec: u64,
+}
+
+/// Parses `usage_usec`, `nr_periods`, `nr_throttled`, and `throttled_usec`
+/// from a cgroup v2 `cpu.stat` file.
+pub fn parse_cgroup_v2_cpu_stat_details(content: &str) -> CgroupCpuStat {
+    let mut out = CgroupCpuStat::default();
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let Some(val) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        match key {
+            "usage_usec" => out.usage_usec = val,
+            "nr_periods" => out.nr_periods = val,
+            "nr_throttled" => out.nr_throttled = val,
+            "throttled_usec" => out.throttled_usec = val,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Counters parsed from Linux cgroup v2 `memory.events`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CgroupMemoryEvents {
+    pub low: u64,
+    pub high: u64,
+    pub max: u64,
+    pub oom: u64,
+    pub oom_kill: u64,
+}
+
+/// Parses `low`, `high`, `max`, `oom`, and `oom_kill` from cgroup v2 `memory.events`.
+pub fn parse_cgroup_v2_memory_events(content: &str) -> CgroupMemoryEvents {
+    let mut out = CgroupMemoryEvents::default();
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let Some(val) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        match key {
+            "low" => out.low = val,
+            "high" => out.high = val,
+            "max" => out.max = val,
+            "oom" => out.oom = val,
+            "oom_kill" => out.oom_kill = val,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Aggregated (low-cardinality) read/write bytes across all block devices in cgroup v2 `io.stat`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CgroupIoStat {
+    pub rbytes: u64,
+    pub wbytes: u64,
+}
+
+/// Parses cgroup v2 `io.stat`, summing `rbytes` and `wbytes` across all devices
+/// to maintain strict low-cardinality Prometheus metrics.
+pub fn parse_cgroup_v2_io_stat(content: &str) -> CgroupIoStat {
+    let mut out = CgroupIoStat::default();
+    for line in content.lines() {
+        for token in line.split_whitespace().skip(1) {
+            let Some((k, v)) = token.split_once('=') else {
+                continue;
+            };
+            let Ok(val) = v.parse::<u64>() else {
+                continue;
+            };
+            match k {
+                "rbytes" => out.rbytes = out.rbytes.saturating_add(val),
+                "wbytes" => out.wbytes = out.wbytes.saturating_add(val),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Snapshot of cgroup v2 CPU throttling, memory events/bytes, and aggregated I/O bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CgroupDetailSnapshot {
+    pub cpu_stat: CgroupCpuStat,
+    pub memory_events: CgroupMemoryEvents,
+    pub memory_current_bytes: u64,
+    pub memory_working_set_bytes: u64,
+    pub io_stat: CgroupIoStat,
+}
+
+/// Samples detailed cgroup v2 counters from `cgroup_dir`, degrading cleanly on missing files.
+pub fn sample_cgroup_v2_details(cgroup_dir: &Path) -> CgroupDetailSnapshot {
+    let cpu_stat = std::fs::read_to_string(cgroup_dir.join("cpu.stat"))
+        .map(|s| parse_cgroup_v2_cpu_stat_details(&s))
+        .unwrap_or_default();
+    let memory_events = std::fs::read_to_string(cgroup_dir.join("memory.events"))
+        .map(|s| parse_cgroup_v2_memory_events(&s))
+        .unwrap_or_default();
+    let memory_current_bytes = std::fs::read_to_string(cgroup_dir.join("memory.current"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let memory_working_set_bytes = std::fs::read_to_string(cgroup_dir.join("memory.stat"))
+        .map(|s| parse_cgroup_v2_memory_stat_working_set(memory_current_bytes, &s))
+        .unwrap_or(memory_current_bytes);
+    let io_stat = std::fs::read_to_string(cgroup_dir.join("io.stat"))
+        .map(|s| parse_cgroup_v2_io_stat(&s))
+        .unwrap_or_default();
+
+    CgroupDetailSnapshot {
+        cpu_stat,
+        memory_events,
+        memory_current_bytes,
+        memory_working_set_bytes,
+        io_stat,
+    }
+}
+
+/// Resident memory and open file descriptor count for the current process.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcessSelfMetrics {
+    pub resident_memory_bytes: u64,
+    pub open_fds: u64,
+}
+
+/// Samples current process RSS (`/proc/self/status` `VmRSS`) and open FD count (`/proc/self/fd`).
+pub fn sample_process_self_metrics() -> ProcessSelfMetrics {
+    #[cfg(target_os = "linux")]
+    {
+        let resident_memory_bytes = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| parse_proc_pid_status_rss_bytes(&s))
+            .unwrap_or(0);
+        let open_fds = std::fs::read_dir("/proc/self/fd")
+            .map(|rd| rd.count() as u64)
+            .unwrap_or(0);
+        ProcessSelfMetrics {
+            resident_memory_bytes,
+            open_fds,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        ProcessSelfMetrics::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AgentKernelProbeCache {
+    psi: bool,
+    cgroups_v2: bool,
+    overlayfs: bool,
+    overlayfs_metacopy: bool,
+    pidfd: bool,
+    landlock_abi: u32,
+    splice: bool,
+}
+
+static AGENT_KERNEL_PROBES: std::sync::OnceLock<AgentKernelProbeCache> = std::sync::OnceLock::new();
+
+fn cached_agent_kernel_probes() -> AgentKernelProbeCache {
+    *AGENT_KERNEL_PROBES.get_or_init(|| {
+        let rt = crate::runtime::RuntimeCapabilities::probe();
+        AgentKernelProbeCache {
+            psi: probe_psi_available(),
+            cgroups_v2: rt.cgroups_v2_mounted,
+            overlayfs: rt.overlayfs_supported,
+            overlayfs_metacopy: crate::runtime::probe_overlayfs_metacopy_supported(),
+            pidfd: crate::runtime::probe_pidfd_supported(),
+            landlock_abi: tachyk_api::kernel_tune::probe_landlock_abi_version(),
+            splice: tachyk_net::probe_splice_available(),
+        }
+    })
+}
+
+/// Renders low-cardinality Prometheus text exposition (`0.0.4`) for `tachyk-agent`.
+pub use tachyk_api::kernel_tune::probe_landlock_abi_version;
+
+pub fn render_agent_prometheus(registry: &MetricsRegistry, cgroup_dir: Option<&Path>) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(2048);
+    let probes = cached_agent_kernel_probes();
+    let self_metrics = sample_process_self_metrics();
+    let psi = sample_node_psi();
+
+    out.push_str("# HELP tachyk_kernel_feature_enabled Runtime-probed Linux kernel feature availability (1=enabled, 0=disabled).
+");
+    out.push_str(
+        "# TYPE tachyk_kernel_feature_enabled gauge
+",
+    );
+    let features = [
+        ("psi", probes.psi),
+        ("cgroups_v2", probes.cgroups_v2),
+        ("overlayfs", probes.overlayfs),
+        ("overlayfs_metacopy", probes.overlayfs_metacopy),
+        ("pidfd", probes.pidfd),
+        ("landlock", probes.landlock_abi > 0),
+        ("splice", probes.splice),
+    ];
+    for (name, enabled) in features {
+        let v = u8::from(enabled);
+        let _ = writeln!(
+            out,
+            "tachyk_kernel_feature_enabled{{feature=\"{name}\"}} {v}"
+        );
+    }
+
+    out.push_str(
+        "# HELP tachyk_landlock_abi_version Linux Landlock LSM ABI version (0 when unavailable).
+",
+    );
+    out.push_str(
+        "# TYPE tachyk_landlock_abi_version gauge
+",
+    );
+    let _ = writeln!(out, "tachyk_landlock_abi_version {}", probes.landlock_abi);
+
+    out.push_str(
+        "# HELP tachyk_process_resident_memory_bytes Resident memory size (VmRSS) in bytes.
+",
+    );
+    out.push_str(
+        "# TYPE tachyk_process_resident_memory_bytes gauge
+",
+    );
+    let _ = writeln!(
+        out,
+        "tachyk_process_resident_memory_bytes {}",
+        self_metrics.resident_memory_bytes
+    );
+
+    out.push_str(
+        "# HELP tachyk_process_open_fds Number of open file descriptors.
+",
+    );
+    out.push_str(
+        "# TYPE tachyk_process_open_fds gauge
+",
+    );
+    let _ = writeln!(out, "tachyk_process_open_fds {}", self_metrics.open_fds);
+
+    out.push_str(
+        "# HELP tachyk_pidfd_exits_total Total process exits observed via pidfd_open.
+",
+    );
+    out.push_str(
+        "# TYPE tachyk_pidfd_exits_total counter
+",
+    );
+    let _ = writeln!(
+        out,
+        "tachyk_pidfd_exits_total {}",
+        crate::runtime::pidfd_exits_total()
+    );
+
+    let psi_entries = [("cpu", psi.cpu), ("memory", psi.memory), ("io", psi.io)];
+    for (res, maybe_psi) in psi_entries {
+        if let Some(m) = maybe_psi {
+            if let Some(some) = m.some {
+                let _ = writeln!(
+                    out,
+                    "# HELP tachyk_node_pressure_{res}_some_avg10 Linux PSI {res} some 10-second average (%)."
+                );
+                let _ = writeln!(out, "# TYPE tachyk_node_pressure_{res}_some_avg10 gauge");
+                let _ = writeln!(
+                    out,
+                    "tachyk_node_pressure_{res}_some_avg10 {:.4}",
+                    some.avg10
+                );
+                let _ = writeln!(
+                    out,
+                    "# TYPE tachyk_node_pressure_{res}_some_total_usec counter"
+                );
+                let _ = writeln!(
+                    out,
+                    "tachyk_node_pressure_{res}_some_total_usec {}",
+                    some.total_us
+                );
+            }
+            if let Some(full) = m.full {
+                let _ = writeln!(
+                    out,
+                    "# HELP tachyk_node_pressure_{res}_full_avg10 Linux PSI {res} full 10-second average (%)."
+                );
+                let _ = writeln!(out, "# TYPE tachyk_node_pressure_{res}_full_avg10 gauge");
+                let _ = writeln!(
+                    out,
+                    "tachyk_node_pressure_{res}_full_avg10 {:.4}",
+                    full.avg10
+                );
+                let _ = writeln!(
+                    out,
+                    "# TYPE tachyk_node_pressure_{res}_full_total_usec counter"
+                );
+                let _ = writeln!(
+                    out,
+                    "tachyk_node_pressure_{res}_full_total_usec {}",
+                    full.total_us
+                );
+            }
+        }
+    }
+
+    if let Some(dir) = cgroup_dir {
+        let cg = sample_cgroup_v2_details(dir);
+        let throttled_secs = cg.cpu_stat.throttled_usec as f64 / 1_000_000.0;
+        out.push_str("# HELP tachyk_cgroup_cpu_throttled_seconds_total Cumulative cgroup v2 CPU throttled time in seconds.
+");
+        out.push_str(
+            "# TYPE tachyk_cgroup_cpu_throttled_seconds_total counter
+",
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_cgroup_cpu_throttled_seconds_total {throttled_secs:.6}"
+        );
+        out.push_str(
+            "# HELP tachyk_cgroup_cpu_periods_total Total cgroup v2 CPU enforcement periods.
+",
+        );
+        out.push_str(
+            "# TYPE tachyk_cgroup_cpu_periods_total counter
+",
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_cgroup_cpu_periods_total {}",
+            cg.cpu_stat.nr_periods
+        );
+        out.push_str(
+            "# HELP tachyk_cgroup_cpu_throttled_periods_total Throttled cgroup v2 CPU periods.
+",
+        );
+        out.push_str(
+            "# TYPE tachyk_cgroup_cpu_throttled_periods_total counter
+",
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_cgroup_cpu_throttled_periods_total {}",
+            cg.cpu_stat.nr_throttled
+        );
+
+        out.push_str(
+            "# HELP tachyk_cgroup_memory_events_total Cumulative cgroup v2 memory.events counts.
+",
+        );
+        out.push_str(
+            "# TYPE tachyk_cgroup_memory_events_total counter
+",
+        );
+        for (ev, val) in [
+            ("low", cg.memory_events.low),
+            ("high", cg.memory_events.high),
+            ("max", cg.memory_events.max),
+            ("oom", cg.memory_events.oom),
+            ("oom_kill", cg.memory_events.oom_kill),
+        ] {
+            let _ = writeln!(
+                out,
+                "tachyk_cgroup_memory_events_total{{event=\"{ev}\"}} {val}"
+            );
+        }
+
+        out.push_str(
+            "# HELP tachyk_cgroup_memory_bytes Cgroup v2 memory usage in bytes.
+",
+        );
+        out.push_str(
+            "# TYPE tachyk_cgroup_memory_bytes gauge
+",
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_cgroup_memory_bytes{{kind=\"current\"}} {}",
+            cg.memory_current_bytes
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_cgroup_memory_bytes{{kind=\"working_set\"}} {}",
+            cg.memory_working_set_bytes
+        );
+
+        out.push_str("# HELP tachyk_cgroup_io_bytes_total Aggregated cgroup v2 block I/O bytes across devices.
+");
+        out.push_str(
+            "# TYPE tachyk_cgroup_io_bytes_total counter
+",
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_cgroup_io_bytes_total{{op=\"read\"}} {}",
+            cg.io_stat.rbytes
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_cgroup_io_bytes_total{{op=\"write\"}} {}",
+            cg.io_stat.wbytes
+        );
+    }
+
+    let tracked_nodes = registry.list_nodes().len();
+    let tracked_pods = registry.list_pods(None).len();
+    out.push_str(
+        "# HELP tachyk_agent_tracked_nodes Number of nodes tracked in the agent metrics registry.
+",
+    );
+    out.push_str(
+        "# TYPE tachyk_agent_tracked_nodes gauge
+",
+    );
+    let _ = writeln!(out, "tachyk_agent_tracked_nodes {tracked_nodes}");
+    out.push_str(
+        "# HELP tachyk_agent_tracked_pods Number of pods tracked in the agent metrics registry.
+",
+    );
+    out.push_str(
+        "# TYPE tachyk_agent_tracked_pods gauge
+",
+    );
+    let _ = writeln!(out, "tachyk_agent_tracked_pods {tracked_pods}");
+
+    out
+}
+
+/// Lightweight built-in HTTP/1.1 `/metrics` and `/healthz` server for `tachyk-agent`.
+pub struct AgentMetricsServer {
+    listener: tokio::net::TcpListener,
+    local_addr: std::net::SocketAddr,
+    registry: Arc<MetricsRegistry>,
+    cgroup_dir: Option<std::path::PathBuf>,
+}
+
+impl AgentMetricsServer {
+    /// Binds an agent Prometheus `/metrics` HTTP listener on `addr`.
+    pub async fn bind(
+        addr: std::net::SocketAddr,
+        registry: Arc<MetricsRegistry>,
+        cgroup_dir: Option<std::path::PathBuf>,
+    ) -> std::io::Result<Self> {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let local_addr = listener.local_addr()?;
+        Ok(Self {
+            listener,
+            local_addr,
+            registry,
+            cgroup_dir,
+        })
+    }
+
+    pub fn local_addr(&self) -> std::net::SocketAddr {
+        self.local_addr
+    }
+
+    /// Serves `GET /metrics` and `GET /healthz` until `shutdown` resolves.
+    pub async fn serve<F>(self, shutdown: F) -> std::io::Result<()>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut shutdown => break,
+                res = self.listener.accept() => {
+                    let Ok((mut sock, _)) = res else {
+                        continue;
+                    };
+                    let reg = Arc::clone(&self.registry);
+                    let cg = self.cgroup_dir.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let Ok(Ok(n)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            sock.read(&mut buf),
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let req_line = std::str::from_utf8(&buf[..n])
+                            .unwrap_or("")
+                            .lines()
+                            .next()
+                            .unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("");
+
+                        let (status, content_type, body) = match (method, path) {
+                            ("GET", "/metrics") => (
+                                "200 OK",
+                                "text/plain; version=0.0.4; charset=utf-8",
+                                render_agent_prometheus(&reg, cg.as_deref()),
+                            ),
+                            ("GET", "/healthz") => (
+                                "200 OK",
+                                "text/plain; charset=utf-8",
+                                "ok\n".to_string(),
+                            ),
+                            _ => (
+                                "404 Not Found",
+                                "text/plain; charset=utf-8",
+                                "not found\n".to_string(),
+                            ),
+                        };
+
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod kernel_telemetry_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn parses_psi_cpu_memory_and_io_fixtures() {
+        let cpu_fixture = "some avg10=0.04 avg60=0.63 avg300=2.02 total=3505111412\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+        let cpu = parse_psi(cpu_fixture);
+        let some = cpu.some.unwrap();
+        assert!((some.avg10 - 0.04).abs() < 1e-6);
+        assert!((some.avg60 - 0.63).abs() < 1e-6);
+        assert!((some.avg300 - 2.02).abs() < 1e-6);
+        assert_eq!(some.total_us, 3_505_111_412);
+        let full = cpu.full.unwrap();
+        assert_eq!(full.total_us, 0);
+
+        let partial = parse_psi("some avg10=1.25 avg60=0.50 avg300=0.10 total=42000\n");
+        assert!(partial.some.is_some());
+        assert!(partial.full.is_none());
+    }
+
+    #[test]
+    fn parses_cgroup_v2_cpu_stat_memory_events_and_io_stat_fixtures() {
+        let cpu_stat = parse_cgroup_v2_cpu_stat_details(
+            "usage_usec 987654\nuser_usec 600000\nsystem_usec 387654\nnr_periods 1200\nnr_throttled 45\nthrottled_usec 250000\n",
+        );
+        assert_eq!(cpu_stat.usage_usec, 987_654);
+        assert_eq!(cpu_stat.nr_periods, 1200);
+        assert_eq!(cpu_stat.nr_throttled, 45);
+        assert_eq!(cpu_stat.throttled_usec, 250_000);
+
+        let mem_ev = parse_cgroup_v2_memory_events(
+            "low 1\nhigh 2\nmax 3\noom 4\noom_kill 5\noom_group_kill 0\n",
+        );
+        assert_eq!(
+            mem_ev,
+            CgroupMemoryEvents {
+                low: 1,
+                high: 2,
+                max: 3,
+                oom: 4,
+                oom_kill: 5,
+            }
+        );
+
+        let io_stat = parse_cgroup_v2_io_stat(
+            "259:0 rbytes=1048576 wbytes=2097152 rios=10 wios=20 dbytes=0 dios=0\n8:0 rbytes=512 wbytes=1024 rios=1 wios=2\n",
+        );
+        assert_eq!(io_stat.rbytes, 1_048_576 + 512);
+        assert_eq!(io_stat.wbytes, 2_097_152 + 1024);
+    }
+
+    #[test]
+    fn sample_process_self_metrics_reports_rss_and_fds_on_linux() {
+        let m = sample_process_self_metrics();
+        #[cfg(target_os = "linux")]
+        {
+            assert!(m.resident_memory_bytes > 0);
+            assert!(m.open_fds > 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_metrics_http_server_serves_prometheus_exposition() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("cpu.stat"),
+            "usage_usec 500000\nnr_periods 100\nnr_throttled 7\nthrottled_usec 350000\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("memory.events"),
+            "low 0\nhigh 3\nmax 2\noom 1\noom_kill 1\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("memory.current"), "67108864\n").unwrap();
+        std::fs::write(dir.path().join("memory.stat"), "inactive_file 4194304\n").unwrap();
+        std::fs::write(
+            dir.path().join("io.stat"),
+            "259:0 rbytes=4096 wbytes=8192 rios=2 wios=4\n",
+        )
+        .unwrap();
+
+        let reg = MetricsRegistry::new();
+        let srv = AgentMetricsServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&reg),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .unwrap();
+        let addr = srv.local_addr();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = srv
+                .serve(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        sock.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        sock.read_to_string(&mut resp).await.unwrap();
+
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.contains("text/plain; version=0.0.4"));
+        assert!(resp.contains("tachyk_kernel_feature_enabled{feature=\"splice\"}"));
+        assert!(resp.contains("tachyk_landlock_abi_version "));
+        assert!(resp.contains("tachyk_process_resident_memory_bytes "));
+        assert!(resp.contains("tachyk_process_open_fds "));
+        assert!(resp.contains("tachyk_cgroup_cpu_throttled_seconds_total 0.350000"));
+        assert!(resp.contains("tachyk_cgroup_cpu_periods_total 100"));
+        assert!(resp.contains("tachyk_cgroup_memory_events_total{event=\"oom_kill\"} 1"));
+        assert!(resp.contains("tachyk_cgroup_memory_bytes{kind=\"current\"} 67108864"));
+        assert!(resp.contains("tachyk_cgroup_memory_bytes{kind=\"working_set\"} 62914560"));
+        assert!(resp.contains("tachyk_cgroup_io_bytes_total{op=\"read\"} 4096"));
+        assert!(resp.contains("tachyk_cgroup_io_bytes_total{op=\"write\"} 8192"));
+        assert!(resp.contains("tachyk_pidfd_exits_total "));
+
+        let _ = tx.send(());
+        let _ = handle.await;
+    }
+}
