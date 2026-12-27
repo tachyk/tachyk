@@ -1585,10 +1585,15 @@ dependencies = [
 name = "tachyk-security"
 version = "0.3.0"
 dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
  "crossbeam-channel",
  "parking_lot",
  "rcgen",
  "rustls",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
  "sha2",
  "thiserror",
 ]
@@ -1601,6 +1606,8 @@ dependencies = [
  "hashbrown",
  "libc",
  "parking_lot",
+ "serde",
+ "tachyk-security",
  "tachyk-wal",
  "thiserror",
  "tokio",

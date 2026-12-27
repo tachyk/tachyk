@@ -107,6 +107,7 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 | Cluster Node Autoscaler | Pure-Rust `NodePool` autoscaler (`tachyk autoscaler`) with blank-OS `#cloud-config` bootstrap, Hetzner Cloud API v1 provider, and cooldown-based cordon/drain/delete scale-down. See [Autoscaling](docs/autoscaling.md). | Shipped |
 | Grafana dashboards | Published Grafana dashboards built on the built-in `/metrics` series, in [`dashboards/`](dashboards/README.md) and validated by `cargo xtask dashboards-check`. See [Observability](docs/observability.md). | Shipped |
 | Gateway API L7 ingress and automatic ACME TLS | Built-in pure-Rust HTTP/1.1, HTTP/2, TLS SNI, and WebSocket reverse proxy for `GatewayClass`, `Gateway`, `HTTPRoute`, `TLSRoute`, and `GRPCRoute`, with RFC 8555 ACME v2 (`HTTP-01`, `TLS-ALPN-01`, pluggable `DNS-01`), cluster-replicated encrypted certificate storage, and zero-downtime renewal. See [Gateway API L7 Ingress and ACME TLS](docs/gateway-api-acme.md). | Shipped |
+| Secrets encryption at rest | Per-secret envelope encryption (`AES-256-GCM` / `ChaCha20-Poly1305`) with resource-bound AAD, `EncryptionConfiguration` YAML/JSON, KMS v2 Unix socket provider, and zero-downtime `tachyk secrets rotate` CLI. See [Secrets Encryption at Rest](docs/secrets-encryption.md). | Shipped |
 
 ## 4. Networking and node connectivity
 
