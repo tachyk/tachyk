@@ -145,6 +145,8 @@ pub struct HttpShimConfig {
     pub hpa_sync_interval: Duration,
     /// Side-channel HPA stabilization state shared across reconciliations.
     pub hpa_state: Arc<HpaControllerState>,
+    /// Optional WireGuard auto-mesh peer registry and metrics (`None` when disabled).
+    pub wg_mesh: Option<Arc<tachyk_net::wg_mesh::WgMeshRegistry>>,
 }
 
 impl Default for HttpShimConfig {
@@ -160,6 +162,7 @@ impl Default for HttpShimConfig {
             metrics_sample_interval: Duration::from_secs(15),
             hpa_sync_interval: Duration::from_secs(15),
             hpa_state: HpaControllerState::new(),
+            wg_mesh: None,
         }
     }
 }
@@ -1191,7 +1194,12 @@ impl ShimMetrics {
         self.duration_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn render_prometheus(&self, store: &Store, hub: &WatchHub) -> String {
+    fn render_prometheus(
+        &self,
+        store: &Store,
+        hub: &WatchHub,
+        wg_mesh: Option<&Arc<tachyk_net::wg_mesh::WgMeshRegistry>>,
+    ) -> String {
         let mut out = String::with_capacity(1024);
         out.push_str("# HELP tachyk_http_requests_total Total HTTP requests handled by the Kubernetes API shim.\n");
         out.push_str("# TYPE tachyk_http_requests_total counter\n");
@@ -1333,6 +1341,13 @@ impl ShimMetrics {
         );
         out.push_str("# TYPE tachyk_sockmap_fallback_total counter\n");
         let _ = writeln!(out, "tachyk_sockmap_fallback_total {sockmap_fallbacks}");
+        if let Some(mesh) = wg_mesh {
+            out.push_str(&mesh.render_prometheus(store));
+        } else {
+            out.push_str(
+                &tachyk_net::wg_mesh::WgMeshMetrics::default().render_prometheus(false, 0),
+            );
+        }
         out.push_str("# HELP tachyk_service_dataplane_info Active service dataplane mode (value is always 1).\n");
         out.push_str("# TYPE tachyk_service_dataplane_info gauge\n");
         let _ = writeln!(
@@ -2309,6 +2324,7 @@ fn classify_resource_label(path: &str) -> &'static str {
     let path = normalize_request_path(path);
     match path {
         "/metrics" => "metrics",
+        p if p.starts_with("/tachyk/v1/wg-mesh") => "wg_mesh",
         "/healthz" | "/livez" | "/readyz" => "health",
         "/version"
         | "/api"
@@ -2323,6 +2339,155 @@ fn classify_resource_label(path: &str) -> &'static str {
         _ => parse_resource_route(path)
             .map(|r| ShimMetrics::resource_label(r.plural))
             .unwrap_or("other"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_wg_mesh_request(
+    req: Request<Incoming>,
+    state: &Arc<ShimState>,
+    peer_subject: Option<&str>,
+    method: &Method,
+    path: &str,
+    query: &HashMap<String, String>,
+    version: Version,
+    keep_alive: bool,
+) -> Response<ShimBody> {
+    if let Some(auth) = state.config.auth.as_ref() {
+        let Some(subject) = authenticate_request(&req, auth, &state.token_signer, peer_subject)
+        else {
+            let err = k8s_status_error(
+                401,
+                "Unauthorized",
+                "Unauthorized: missing or invalid credentials",
+            );
+            return json_value_response(StatusCode::UNAUTHORIZED, &err, version, keep_alive);
+        };
+        if let Some(verb) = map_http_verb(method, path != "/tachyk/v1/wg-mesh/peers", false)
+            && !auth.rbac.authorize_resource(&subject, verb, "nodes/", None)
+        {
+            let err = k8s_status_error(
+                403,
+                "Forbidden",
+                &format!(
+                    "wg-mesh is forbidden: User \"{subject}\" cannot {} resource \"nodes\"",
+                    verb.as_str()
+                ),
+            );
+            return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+        }
+    }
+
+    let Some(registry) = state.config.wg_mesh.as_ref() else {
+        let err = k8s_status_error(
+            404,
+            "NotFound",
+            "WireGuard auto-mesh is disabled on this control plane (start with --wg-auto-mesh)",
+        );
+        return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+    };
+
+    let rel = path.strip_prefix("/tachyk/v1/wg-mesh").unwrap_or("");
+    match (method.as_str(), rel) {
+        ("GET", "/peers") => {
+            let exclude = query.get("exclude").map(String::as_str);
+            let resp = registry.list_peers(&state.store, exclude);
+            let val = serde_json::to_value(&resp).unwrap_or_else(|_| json!({}));
+            json_value_response(StatusCode::OK, &val, version, keep_alive)
+        }
+        ("POST", "/peers") => {
+            let body = match req.into_body().collect().await.map(|c| c.to_bytes()) {
+                Ok(b) => b,
+                Err(e) => {
+                    let err = k8s_status_error(400, "BadRequest", &format!("read body: {e}"));
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            };
+            let reg: tachyk_net::wg_mesh::WgPeerRegistration = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    let err = k8s_status_error(400, "BadRequest", &format!("invalid JSON: {e}"));
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            };
+            match registry.register_peer(&state.store, reg) {
+                Ok(resp) => {
+                    let val = serde_json::to_value(&resp).unwrap_or_else(|_| json!({}));
+                    json_value_response(StatusCode::OK, &val, version, keep_alive)
+                }
+                Err(e) => {
+                    let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                    json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive)
+                }
+            }
+        }
+        ("PATCH" | "PUT", rest) if rest.starts_with("/peers/") && rest.ends_with("/endpoint") => {
+            let node = rest
+                .trim_start_matches("/peers/")
+                .trim_end_matches("/endpoint");
+            let body = match req.into_body().collect().await.map(|c| c.to_bytes()) {
+                Ok(b) => b,
+                Err(e) => {
+                    let err = k8s_status_error(400, "BadRequest", &format!("read body: {e}"));
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            };
+            let mut upd: tachyk_net::wg_mesh::WgEndpointUpdate = match serde_json::from_slice(&body)
+            {
+                Ok(u) => u,
+                Err(e) => {
+                    let err = k8s_status_error(400, "BadRequest", &format!("invalid JSON: {e}"));
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            };
+            if upd.node_name.is_empty() {
+                upd.node_name = node.to_string();
+            } else if upd.node_name != node {
+                let err = k8s_status_error(
+                    400,
+                    "BadRequest",
+                    "node_name in request body does not match URL path",
+                );
+                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            }
+            match registry.update_endpoint(&state.store, upd) {
+                Ok(resp) => {
+                    let val = serde_json::to_value(&resp).unwrap_or_else(|_| json!({}));
+                    json_value_response(StatusCode::OK, &val, version, keep_alive)
+                }
+                Err(tachyk_net::wg_mesh::WgMeshError::PeerNotFound(msg)) => {
+                    let err = k8s_status_error(404, "NotFound", &msg);
+                    json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive)
+                }
+                Err(tachyk_net::wg_mesh::WgMeshError::PublicKeyMismatch(msg)) => {
+                    let err = k8s_status_error(403, "Forbidden", &msg);
+                    json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive)
+                }
+                Err(e) => {
+                    let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                    json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive)
+                }
+            }
+        }
+        ("DELETE", rest)
+            if rest.starts_with("/peers/") && !rest["/peers/".len()..].contains('/') =>
+        {
+            let node = &rest["/peers/".len()..];
+            match registry.unregister_peer(&state.store, node) {
+                Ok(deleted) => {
+                    let val = json!({ "deleted": deleted });
+                    json_value_response(StatusCode::OK, &val, version, keep_alive)
+                }
+                Err(e) => {
+                    let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                    json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive)
+                }
+            }
+        }
+        _ => {
+            let err = k8s_status_error(404, "NotFound", "unknown wg-mesh endpoint");
+            json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive)
+        }
     }
 }
 
@@ -2347,13 +2512,30 @@ async fn dispatch_request(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
+    // Optional WireGuard auto-mesh control-plane discovery & registration API
+    if path.starts_with("/tachyk/v1/wg-mesh") {
+        return handle_wg_mesh_request(
+            req,
+            &state,
+            peer_subject.as_deref(),
+            &method,
+            &path,
+            &query,
+            version,
+            keep_alive,
+        )
+        .await;
+    }
+
     // Health, Metrics & Discovery endpoints
     if method == Method::GET {
         match path.as_str() {
             "/metrics" => {
-                let body = state
-                    .metrics
-                    .render_prometheus(&state.store, &state.watch_hub);
+                let body = state.metrics.render_prometheus(
+                    &state.store,
+                    &state.watch_hub,
+                    state.config.wg_mesh.as_ref(),
+                );
                 return text_response(
                     StatusCode::OK,
                     "text/plain; version=0.0.4; charset=utf-8",

@@ -102,9 +102,31 @@ tachyk join --url 10.0.0.10:7443 --cni=external \
   --cni-bin-dir /opt/cni/bin
 ```
 
-## 8. CLI Commands & Tests
+## 8. Optional Node-to-Node WireGuard Auto-Mesh (`wg_mesh.rs`)
+
+WireGuard auto-mesh builds on the existing WireGuard pod-CIDR overlay (`--overlay-mode wireguard`). It is **opt-in and off by default** (`--wg-auto-mesh`, env `TACHYK_WG_AUTO_MESH`).
+
+- **Local key generation:** When a node starts with `--wg-auto-mesh`, it generates an RFC 7748 X25519 keypair locally using the system CSPRNG (`aws-lc-rs`) and persists the private key atomically with `0600` permissions (`--overlay-wg-key-file`, defaulting to `<work-dir>/wg-mesh.key`). The private key never leaves the node and is never stored in the control plane.
+- **Control-plane peer registry & discovery:** Enabling `--wg-auto-mesh` on `tachyk serve` activates the store-backed `WgMeshRegistry` (`wg-mesh/v1/peers/<node>`) and mounts the RBAC-protected discovery API under `/tachyk/v1/wg-mesh/peers` (`GET`, `POST`, `PATCH /peers/{node}/endpoint`, `DELETE /peers/{node}`). Endpoint updates verify that the caller's public key matches the registered peer key. Joining agents also register and watch peers directly over the native binary API, reconciling `tachyk-wg0` peers and pod-CIDR routes on every join, key rotation, endpoint change, or departure.
+- **Optional control-plane UDP relay fallback:** Passing `--wg-relay` (and `--wg-relay-addr <ip:port>`, default `0.0.0.0:51821`) on `tachyk serve` enables a bounded UDP relay (`WgUdpRelay`) strictly scoped to authorized mesh peers behind NAT. Frames carry a 20-byte routing header (`TKWG` magic + 8-byte source and destination peer IDs) over unmodified encrypted WireGuard payloads; the control plane never decrypts traffic and drops frames from or to unregistered peers.
+- **Prometheus metrics (`/metrics`):** Exposes `tachyk_wg_mesh_enabled`, `tachyk_wg_mesh_peers`, `tachyk_wg_mesh_key_exchanges_total`, `tachyk_wg_mesh_endpoint_updates_total`, `tachyk_wg_mesh_relay_packets_total`, `tachyk_wg_mesh_relay_bytes_total`, and `tachyk_wg_mesh_relay_dropped_packets_total`.
+- **Scope limit:** Node-to-node cluster mesh connectivity only — not a client VPN, laptop client, or exit-node network. Existing Tailscale or Headscale deployments remain compatible.
+
+```bash
+# Control plane with WireGuard auto-mesh and optional NAT relay fallback
+tachyk serve --listen 0.0.0.0:7443 --k8s-http 0.0.0.0:6443 --scheduler \
+  --wg-auto-mesh --wg-relay --wg-relay-addr 0.0.0.0:51821
+
+# Worker node joining with automatic local X25519 key generation and peer discovery
+tachyk join --url 10.0.0.10:7443 --wg-auto-mesh
+
+# Worker node behind NAT opting into the control-plane relay fallback
+tachyk join --url 10.0.0.10:7443 --wg-auto-mesh --wg-relay --wg-relay-addr 203.0.113.10:51821
+```
+
+## 9. CLI Commands & Tests
 
 - `tachyk svc create|get|list|delete|endpoints ...`
 - `tachyk net --addr <uds|tcp> --dns-bind <ip:port> --proxy-bind <ip:port> [--proxy-service <ns/name>]`
 - `tachyk bench-net --addr <uds|tcp> --dns-addr <ip:port> --proxy-addr <ip:port> ...`
-- Verified by unit, E2E, and CNI 1.0.0 conformance tests in `crates/tachyk-net/src/`, `crates/tachyk-net/tests/net_e2e.rs`, and `crates/tachyk-net/tests/cni_conformance.rs`.
+- Verified by unit, E2E, and CNI 1.0.0 conformance tests in `crates/tachyk-net/src/`, `crates/tachyk-net/tests/net_e2e.rs`,  `crates/tachyk-net/tests/cni_conformance.rs`, `crates/tachyk-net/tests/wg_mesh_e2e.rs`, and `crates/tachyk-compat/tests/wg_mesh_http.rs`.

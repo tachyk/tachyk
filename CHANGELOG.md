@@ -7,6 +7,7 @@ All notable changes are documented here. Format follows
 ## [Unreleased]
 
 ### Added
+- Optional node-to-node WireGuard auto-mesh (`--wg-auto-mesh`, off by default) across `tachyk serve`, `tachyk join`, and `tachyk agent`: local RFC 7748 X25519 keypair generation stored with `0600` permissions (private key never leaves the node), store-backed control-plane peer registry and RBAC-protected discovery/endpoint-rotation HTTP API (`/tachyk/v1/wg-mesh/peers`), live multi-node peer convergence over both native binary and HTTP APIs, optional control-plane UDP NAT relay fallback (`--wg-relay`, `--wg-relay-addr`), and Prometheus metrics on `/metrics`.
 - **`composefs` / `EROFS` content-addressed image store with `fs-verity` (`tachyk-agent::composefs`)**:
   - Added a shared SHA-256 content-addressed backing object store (`<cache_dir>/composefs/objects/<aa>/<rest>`) with atomic cross-image deduplication, Linux `fs-verity` kernel probing/enablement (`FS_IOC_ENABLE_VERITY` / `FS_IOC_MEASURE_VERITY`), and deterministic userspace Merkle-tree SHA-256 fallback.
   - Implemented a pure-Rust EROFS v1 metadata image builder and validator embedding `trusted.overlay.metacopy`, `trusted.overlay.redirect`, and `trusted.overlay.verity` xattrs, plus a per-pod `composefs` mount driver with automatic startup probing and seamless fallback to `overlayfs` (`metacopy=on`).

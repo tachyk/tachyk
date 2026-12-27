@@ -248,3 +248,106 @@ async fn external_cni_mode_disables_builtin_overlay_and_ipam() {
     let handle = agent.start_overlay().unwrap();
     assert!(handle.is_none());
 }
+
+#[tokio::test]
+async fn wg_auto_mesh_exchanges_keys_and_converges_peers_over_api() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(Store::open(dir.path().join("store"), StoreConfig::default()).unwrap());
+    let ep = Endpoint::Unix(dir.path().join("wg-mesh.sock"));
+    let server = Server::bind(&ep, Arc::clone(&store)).await.unwrap();
+    let (srv_stop, srv_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv_task = tokio::spawn(async move {
+        let _ = server
+            .serve(async {
+                let _ = srv_rx.await;
+            })
+            .await;
+    });
+
+    put_node(&store, "mesh-a", "10.10.0.1", Some("10.244.20.0/24"));
+    put_node(&store, "mesh-b", "10.10.0.2", Some("10.244.21.0/24"));
+
+    let key_a = dir.path().join("keys/a.key");
+    let key_b = dir.path().join("keys/b.key");
+    let kp_a = tachyk_net::wg_mesh::ensure_local_keypair(&key_a).unwrap();
+    let kp_b = tachyk_net::wg_mesh::ensure_local_keypair(&key_b).unwrap();
+
+    let mut cfg_a =
+        tachyk_net::overlay::OverlayConfig::wireguard("mesh-a", "10.10.0.1".parse().unwrap(), 1500);
+    cfg_a.wg_private_key_file = Some(key_a.display().to_string());
+    let mut cfg_b =
+        tachyk_net::overlay::OverlayConfig::wireguard("mesh-b", "10.10.0.2".parse().unwrap(), 1500);
+    cfg_b.wg_private_key_file = Some(key_b.display().to_string());
+
+    let cmds_a = Arc::new(Mutex::new(Vec::new()));
+    let cmds_b = Arc::new(Mutex::new(Vec::new()));
+    let exec_a = RecordingExecutor {
+        cmds: Arc::clone(&cmds_a),
+    };
+    let exec_b = RecordingExecutor {
+        cmds: Arc::clone(&cmds_b),
+    };
+    let ipam_a = Arc::new(NodePodIpam::new());
+    let ipam_b = Arc::new(NodePodIpam::new());
+
+    let h_a = tachyk_agent::overlay_sync::spawn_wg_mesh_task(
+        ep.clone(),
+        "mesh-a".to_string(),
+        cfg_a,
+        kp_a,
+        false,
+        None,
+        exec_a,
+        Arc::clone(&ipam_a),
+    );
+    let h_b = tachyk_agent::overlay_sync::spawn_wg_mesh_task(
+        ep,
+        "mesh-b".to_string(),
+        cfg_b,
+        kp_b,
+        false,
+        None,
+        exec_b,
+        Arc::clone(&ipam_b),
+    );
+
+    // Both agents should converge on each other's peer routes and WireGuard endpoints.
+    let ca = Arc::clone(&cmds_a);
+    assert!(
+        wait_until(|| ca
+            .lock()
+            .iter()
+            .any(|l| l.contains("10.10.0.2:51820") && l.contains("10.244.21.0/24")))
+        .await,
+        "mesh-a did not converge on mesh-b: {:?}",
+        cmds_a.lock()
+    );
+    let cb = Arc::clone(&cmds_b);
+    assert!(
+        wait_until(|| cb
+            .lock()
+            .iter()
+            .any(|l| l.contains("10.10.0.1:51820") && l.contains("10.244.20.0/24")))
+        .await,
+        "mesh-b did not converge on mesh-a: {:?}",
+        cmds_b.lock()
+    );
+
+    // Private keys must never be stored in the control-plane store.
+    let priv_a = std::fs::read_to_string(&key_a).unwrap().trim().to_string();
+    let priv_b = std::fs::read_to_string(&key_b).unwrap().trim().to_string();
+    for entry in store.list_prefix(tachyk_net::wg_mesh::WG_MESH_PEERS_PREFIX) {
+        let s = String::from_utf8_lossy(&entry.value);
+        assert!(!s.contains(&priv_a));
+        assert!(!s.contains(&priv_b));
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), h_a.shutdown())
+        .await
+        .expect("mesh-a did not shut down");
+    tokio::time::timeout(Duration::from_secs(5), h_b.shutdown())
+        .await
+        .expect("mesh-b did not shut down");
+    let _ = srv_stop.send(());
+    let _ = srv_task.await;
+}
