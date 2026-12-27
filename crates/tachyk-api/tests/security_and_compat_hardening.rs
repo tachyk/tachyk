@@ -139,7 +139,7 @@ async fn rbac_enforcement_matrix_and_audit_log() {
         Some(ServerSecurity {
             tls_config: Some(server_tls),
             rbac: Some(rbac),
-            audit: Some(audit),
+            audit: Some(Arc::clone(&audit)),
         }),
     )
     .await
@@ -238,6 +238,7 @@ async fn rbac_enforcement_matrix_and_audit_log() {
     drop(dev);
     let _ = tx.send(());
     srv.await.unwrap();
+    audit.flush();
 
     // Verify JSONL audit log recorded both allow and deny entries
     let audit_text = fs::read_to_string(&audit_path).unwrap();
