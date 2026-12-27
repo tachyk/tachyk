@@ -325,13 +325,12 @@ impl ServiceProxyReconciler {
         let mut gen_rx = self.registry.subscribe_generation();
         let mut hooks_installed = false;
 
+        // Ensure IPv4 forwarding is enabled for Service ClusterIP/NodePort NAT.
+        let _ = std::fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n");
         // Enable route_localnet when DNATing Cluster DNS to 127.0.0.1
         if self.config.dns_target.is_some() {
-            let _ = std::fs::write(
-                "/proc/sys/net/ipv4/conf/all/route_localnet",
-                b"1
-",
-            );
+            let _ = std::fs::write("/proc/sys/net/ipv4/conf/all/route_localnet", b"1\n");
+            let _ = std::fs::write("/proc/sys/net/ipv4/conf/default/route_localnet", b"1\n");
         }
 
         loop {
