@@ -16,6 +16,7 @@ All notable changes are documented here. Format follows
   the JSONL security audit log (`--audit-log`), is unchanged.
 
 ### Added
+- Manual `workflow_dispatch` workflow `.github/workflows/sign-existing-releases.yml` that retroactively adds Cosign keyless signature bundles and a signed `.intoto.jsonl` SLSA provenance file to the published releases `v0.1.0`, `v0.2.1`, and `v0.3.0`. It uploads only new assets, never replaces existing release files, and verifies that every pre-existing asset is unchanged.
 - **Linux kernel Phase 1 performance, security, and built-in telemetry**:
   - Real runtime `pipe2` + `splice(2)` capability probe and zero-copy bidirectional L4 TCP forwarding in `tachyk-net` (`probe.rs`, `proxy.rs`) integrated with Tokio's reactor (`try_io`), with automatic fallback to `tokio::io::copy_bidirectional` and low-cardinality `tachyk_proxy_forward_bytes_total{mode="splice"|"userspace"}` counters.
   - Linux `cgroup v2` (`cpu.stat`, `memory.events`, aggregated `io.stat`), PSI (`/proc/pressure/{cpu,memory,io}`), and process self-metrics (`VmRSS`, open FDs) parsers and built-in Prometheus `/metrics` renderer & `AgentMetricsServer` in `tachyk-agent` (`metrics.rs`), plus expanded `tachyk serve` `/metrics` in `tachyk-compat` (`tachyk_kernel_feature_enabled`, `tachyk_wal_backend_info`, `tachyk_landlock_abi_version`, process RSS/FDs, and proxy forwarding counters).
