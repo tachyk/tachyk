@@ -457,10 +457,9 @@ pub fn generate_pod_certificate_keypair(
     let private_key_pem = key.serialize_pem();
     let pkix_public_key_der = key.public_key_der();
     let pkcs8_der = key.serialize_der();
-    let signing_key = rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(
-        pkcs8_der.into(),
-    ))
-    .map_err(|e| SecurityError::Verifier(format!("ECDSA signing key init failed: {e}")))?;
+    let signing_key =
+        rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(pkcs8_der.into()))
+            .map_err(|e| SecurityError::Verifier(format!("ECDSA signing key init failed: {e}")))?;
     let signer = signing_key
         .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP256_SHA256])
         .ok_or_else(|| SecurityError::Verifier("ECDSA P-256 SHA-256 scheme unavailable".into()))?;

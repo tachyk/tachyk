@@ -172,7 +172,9 @@ impl CrdRegistry {
             .filter(|c| c.get("strategy").and_then(Value::as_str) == Some("Webhook"))
             .and_then(|c| c.get("webhook"))
             .and_then(|w| w.get("clientConfig"))
-            .and_then(|cc| serde_json::from_value::<crate::admission::WebhookClientConfig>(cc.clone()).ok());
+            .and_then(|cc| {
+                serde_json::from_value::<crate::admission::WebhookClientConfig>(cc.clone()).ok()
+            });
 
         let mut parsed = Vec::new();
         for ver in versions {
@@ -510,10 +512,8 @@ fn prune_unknown_fields_inner(obj: &mut Value, schema: &Value, is_root: bool) {
         Value::Object(map) => {
             let props = schema_obj.get("properties").and_then(Value::as_object);
             let add_props = schema_obj.get("additionalProperties");
-            let allows_additional = matches!(
-                add_props,
-                Some(Value::Bool(true)) | Some(Value::Object(_))
-            );
+            let allows_additional =
+                matches!(add_props, Some(Value::Bool(true)) | Some(Value::Object(_)));
             if !allows_additional && let Some(p) = props {
                 map.retain(|k, _| {
                     (is_root && matches!(k.as_str(), "apiVersion" | "kind" | "metadata"))
@@ -693,8 +693,15 @@ mod w9_crd_tests {
         let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
         let old_key = b"k8s/webhook.example.com/v1/crs/ns1/cr-1";
         let new_key = b"k8s/webhook.example.com/v2/crs/ns1/cr-1";
-        store.put(old_key.to_vec(), serde_json::to_vec(&obj).unwrap()).unwrap();
-        migrate_crd_storage_version(&store, "webhook.example.com/v1", "webhook.example.com/v2", "crs");
+        store
+            .put(old_key.to_vec(), serde_json::to_vec(&obj).unwrap())
+            .unwrap();
+        migrate_crd_storage_version(
+            &store,
+            "webhook.example.com/v1",
+            "webhook.example.com/v2",
+            "crs",
+        );
         assert!(store.get(old_key).is_none());
         assert!(store.get(new_key).is_some());
     }

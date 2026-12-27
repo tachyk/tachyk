@@ -1295,12 +1295,21 @@ mod tests {
             .unwrap();
         reconcile_resource_quotas(&store, ns);
         let updated: Value = serde_json::from_slice(
-            &store.get(format!("k8s/v1/resourcequotas/{ns}/q1").as_bytes()).unwrap().value,
+            &store
+                .get(format!("k8s/v1/resourcequotas/{ns}/q1").as_bytes())
+                .unwrap()
+                .value,
         )
         .unwrap();
         assert_eq!(updated["status"]["used"]["count/replicasets.apps"], "1");
-        assert_eq!(updated["status"]["used"]["requests.example.com/dongle"], "2");
-        assert_eq!(updated["status"]["used"]["gold.storageclass.storage.k8s.io/persistentvolumeclaims"], "0");
+        assert_eq!(
+            updated["status"]["used"]["requests.example.com/dongle"],
+            "2"
+        );
+        assert_eq!(
+            updated["status"]["used"]["gold.storageclass.storage.k8s.io/persistentvolumeclaims"],
+            "0"
+        );
         assert_eq!(updated["status"]["used"]["requests.storage"], "0");
         assert_ne!(updated["status"]["used"]["ephemeral-storage"], "0");
     }

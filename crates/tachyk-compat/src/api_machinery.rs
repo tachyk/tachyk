@@ -720,7 +720,7 @@ fn find_duplicate_yaml_keys(raw: &[u8]) -> Vec<String> {
         {
             (indent + 2, rest.trim_start(), true)
         } else if content == "-" {
-            while stack.last().is_some_and(|(ind, _, _, _)| *ind >= indent + 1) {
+            while stack.last().is_some_and(|(ind, _, _, _)| *ind > indent) {
                 stack.pop();
             }
             continue;
@@ -728,10 +728,16 @@ fn find_duplicate_yaml_keys(raw: &[u8]) -> Vec<String> {
             (indent, content, false)
         };
         if is_seq_item {
-            while stack.last().is_some_and(|(ind, _, _, _)| *ind >= eff_indent) {
+            while stack
+                .last()
+                .is_some_and(|(ind, _, _, _)| *ind >= eff_indent)
+            {
                 stack.pop();
             }
-            let parent_prefix = stack.last().map(|(_, _, lk, _)| lk.clone()).unwrap_or_default();
+            let parent_prefix = stack
+                .last()
+                .map(|(_, _, lk, _)| lk.clone())
+                .unwrap_or_default();
             stack.push((
                 eff_indent,
                 parent_prefix,
@@ -743,7 +749,10 @@ fn find_duplicate_yaml_keys(raw: &[u8]) -> Vec<String> {
                 stack.pop();
             }
             if stack.last().is_none_or(|(ind, _, _, _)| *ind < eff_indent) {
-                let parent_prefix = stack.last().map(|(_, _, lk, _)| lk.clone()).unwrap_or_default();
+                let parent_prefix = stack
+                    .last()
+                    .map(|(_, _, lk, _)| lk.clone())
+                    .unwrap_or_default();
                 stack.push((
                     eff_indent,
                     parent_prefix,
@@ -823,9 +832,7 @@ pub(crate) fn validate_strict_fields(
             .get("x-kubernetes-embedded-resource")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if is_embedded
-            && let Some(md) = val.get("metadata").and_then(Value::as_object)
-        {
+        if is_embedded && let Some(md) = val.get("metadata").and_then(Value::as_object) {
             for mk in md.keys() {
                 if !ALLOWED_METADATA_FIELDS.contains(&mk.as_str()) {
                     let mp = if path.is_empty() {
@@ -848,10 +855,8 @@ pub(crate) fn validate_strict_fields(
             Value::Object(map) => {
                 let props = s_obj.get("properties").and_then(Value::as_object);
                 let add_props = s_obj.get("additionalProperties");
-                let allows_additional = matches!(
-                    add_props,
-                    Some(Value::Bool(true)) | Some(Value::Object(_))
-                );
+                let allows_additional =
+                    matches!(add_props, Some(Value::Bool(true)) | Some(Value::Object(_)));
                 for (k, v) in map {
                     let child_path = if path.is_empty() {
                         k.clone()
@@ -1015,9 +1020,20 @@ mod tests {
         assert!(validate_strict_fields(&q, &bad_top, &meta, None, None).is_err());
 
         let yaml_dup = b"apiVersion: mygroup.example.com/v1beta1\nkind: Foo\nmetadata:\n  name: mytest\nspec:\n  foo: foo1\n  foo: foo2\n";
-        let preserve_schema = json!({ "type": "object", "x-kubernetes-preserve-unknown-fields": true });
-        let yaml_err = validate_strict_fields(&q, &valid, &meta, Some(yaml_dup), Some(Some(&preserve_schema))).unwrap_err();
-        assert!(yaml_err.contains("duplicate field \"spec.foo\""), "got: {yaml_err}");
+        let preserve_schema =
+            json!({ "type": "object", "x-kubernetes-preserve-unknown-fields": true });
+        let yaml_err = validate_strict_fields(
+            &q,
+            &valid,
+            &meta,
+            Some(yaml_dup),
+            Some(Some(&preserve_schema)),
+        )
+        .unwrap_err();
+        assert!(
+            yaml_err.contains("duplicate field \"spec.foo\""),
+            "got: {yaml_err}"
+        );
 
         let crd_schema = json!({
             "type": "object",
@@ -1047,9 +1063,16 @@ mod tests {
                 }
             }
         });
-        let cr_err = validate_strict_fields(&q, &bad_cr, &meta, None, Some(Some(&crd_schema))).unwrap_err();
-        assert!(cr_err.contains("unknown field \"spec.extraNested\""), "got: {cr_err}");
-        assert!(cr_err.contains("unknown field \"spec.embedded.metadata.unknownMeta\""), "got: {cr_err}");
+        let cr_err =
+            validate_strict_fields(&q, &bad_cr, &meta, None, Some(Some(&crd_schema))).unwrap_err();
+        assert!(
+            cr_err.contains("unknown field \"spec.extraNested\""),
+            "got: {cr_err}"
+        );
+        assert!(
+            cr_err.contains("unknown field \"spec.embedded.metadata.unknownMeta\""),
+            "got: {cr_err}"
+        );
 
         let bad_meta = json!({
             "apiVersion": "v1",
