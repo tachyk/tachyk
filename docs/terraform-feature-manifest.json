@@ -149,7 +149,8 @@
         { "flag": "--overlay-wg-key-file", "doc": "File holding the local WireGuard private key (required for --overlay-mode wireguard)." },
         { "flag": "--cni", "doc": "Pod CNI provider mode: builtin (tachyk-net) | external (Bring-Your-Own-CNI)." },
         { "flag": "--cni-conf-dir", "doc": "Directory containing external CNI configuration files (.conflist/.conf/.json)." },
-        { "flag": "--cni-bin-dir", "doc": "Directory containing external CNI plugin binaries (CNI_PATH)." }
+        { "flag": "--cni-bin-dir", "doc": "Directory containing external CNI plugin binaries (CNI_PATH)." },
+        { "flag": "--image-store", "doc": "Container image rootfs storage driver: auto | composefs | overlayfs." }
       ]
     },
     {
@@ -210,6 +211,7 @@
         { "flag": "--cni", "doc": "Pod CNI provider mode: builtin (tachyk-net) | external (Bring-Your-Own-CNI)." },
         { "flag": "--cni-conf-dir", "doc": "Directory containing external CNI configuration files (.conflist/.conf/.json)." },
         { "flag": "--cni-bin-dir", "doc": "Directory containing external CNI plugin binaries (CNI_PATH)." },
+        { "flag": "--image-store", "doc": "Container image rootfs storage driver: auto | composefs | overlayfs." },
         { "flag": "--peer", "doc": "Existing Raft cluster peer address (host:port) to send the join RPC to." },
         { "flag": "--node-id", "doc": "Unique numeric Raft node ID for the joining node." },
         { "flag": "--raft-addr", "doc": "Raft listen address of the joining node (defaults to <node-ip>:<7500+node_id>)." }
