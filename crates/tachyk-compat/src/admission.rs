@@ -2170,6 +2170,124 @@ pub(crate) async fn call_conversion_webhook(
     Ok(converted)
 }
 
+/// Proxies an aggregated API request for an APIService to its backing Kubernetes Service
+/// over HTTPS using the configured caBundle or cluster root CA.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn proxy_apiservice_request(
+    store: &Store,
+    svc_ns: &str,
+    svc_name: &str,
+    svc_port: u16,
+    ca_bundle_b64: Option<&str>,
+    method: &str,
+    path_and_query: &str,
+    content_type: Option<&str>,
+    accept: Option<&str>,
+    body: &[u8],
+) -> Result<(u16, String, Vec<u8>), (u16, String)> {
+    let (host, target_port) = resolve_service_backend(store, svc_ns, svc_name, svc_port)
+        .map_err(|e| (503u16, format!("apiservice backend unavailable: {e}")))?;
+    let connect_addr = if host.contains(':') {
+        format!("[{host}]:{target_port}")
+    } else {
+        format!("{host}:{target_port}")
+    };
+    let sni_name = format!("{svc_name}.{svc_ns}.svc");
+    let host_header = format!("{sni_name}:{svc_port}");
+    let ca_pem_opt = decode_ca_bundle_pem(ca_bundle_b64)
+        .map_err(|e| (500u16, format!("invalid APIService caBundle: {e}")))?;
+
+    let mut header = format!(
+        "{method} {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nX-Remote-User: system:admin\r\nX-Remote-Group: system:masters\r\nConnection: close\r\n"
+    );
+    if let Some(ct) = content_type.filter(|s| !s.is_empty()) {
+        header.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    if let Some(ac) = accept.filter(|s| !s.is_empty()) {
+        header.push_str(&format!("Accept: {ac}\r\n"));
+    }
+    if !body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
+        header.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    header.push_str("\r\n");
+
+    let timeout = Duration::from_secs(15);
+    let resp_bytes = tokio::time::timeout(timeout, async {
+        let tcp = TcpStream::connect(&connect_addr)
+            .await
+            .map_err(|e| (503u16, format!("connect {connect_addr}: {e}")))?;
+        let pem = ca_pem_opt
+            .as_deref()
+            .unwrap_or_else(|| crate::bootstrap::cluster_root_ca_pem());
+        let client_cfg = tachyk_security::build_ca_client_tls_config(pem)
+            .map_err(|e| (500u16, format!("build APIService TLS config: {e}")))?;
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+        let sni = rustls::pki_types::ServerName::try_from(sni_name.clone()).map_err(|e| {
+            (
+                500u16,
+                format!("invalid APIService TLS SNI '{sni_name}': {e}"),
+            )
+        })?;
+        let mut tls_stream = connector
+            .connect(sni, tcp)
+            .await
+            .map_err(|e| (503u16, format!("TLS handshake {connect_addr}: {e}")))?;
+        tls_stream
+            .write_all(header.as_bytes())
+            .await
+            .map_err(|e| (502u16, format!("write header: {e}")))?;
+        if !body.is_empty() {
+            tls_stream
+                .write_all(body)
+                .await
+                .map_err(|e| (502u16, format!("write body: {e}")))?;
+        }
+        let mut buf = Vec::new();
+        tls_stream
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| (502u16, format!("read response: {e}")))?;
+        Ok::<Vec<u8>, (u16, String)>(buf)
+    })
+    .await
+    .map_err(|_| (504u16, "apiservice backend timed out".to_string()))??;
+
+    let body_start = resp_bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .ok_or_else(|| {
+            (
+                502u16,
+                "malformed HTTP response from APIService".to_string(),
+            )
+        })?;
+    let headers_str = std::str::from_utf8(&resp_bytes[..body_start]).unwrap_or("");
+    let status_code: u16 = headers_str
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(502);
+    let resp_ct = headers_str
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-type") {
+                Some(v.trim().to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "application/json".to_string());
+    let decoded_body = decode_http_response_body(headers_str, &resp_bytes[body_start..])
+        .map_err(|e| (502u16, e))?;
+    Ok((status_code, resp_ct, decoded_body))
+}
+
 // ---------------------------------------------------------------------------
 // RFC 6902 JSONPatch
 // ---------------------------------------------------------------------------

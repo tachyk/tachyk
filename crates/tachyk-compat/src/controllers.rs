@@ -63,6 +63,23 @@ fn put_json(store: &Store, key: &str, obj: &mut Value) {
     }
 }
 
+/// Updates an existing object only if the key is still present with the same UID and
+/// has not started deletion concurrently, preventing status reconciliation from resurrecting
+/// objects deleted by concurrent GC or DELETE requests.
+fn put_existing_json(store: &Store, key: &str, expected_uid: &str, obj: &mut Value) -> bool {
+    let Some(current) = get_json(store, key) else {
+        return false;
+    };
+    if extract_uid(&current).as_deref() != Some(expected_uid) {
+        return false;
+    }
+    if has_deletion_timestamp(&current) && !has_deletion_timestamp(obj) {
+        return false;
+    }
+    put_json(store, key, obj);
+    true
+}
+
 fn list_json(store: &Store, prefix: &str) -> Vec<(String, Value)> {
     store
         .list_prefix(prefix.as_bytes())
@@ -831,8 +848,9 @@ fn reconcile_replicaset_or_rc(
     };
 
     // Cap per-owner materialized pods to prevent single-node saturation from
-    // synthetic high-replica workloads (e.g. MutatingAdmissionPolicy setting replicas=1337).
-    const MAX_REPLICASET_PODS: usize = 32;
+    // synthetic high-replica workloads (e.g. MutatingAdmissionPolicy setting replicas=1337)
+    // while allowing 100-pod conformance ReplicationController/GC tests.
+    const MAX_REPLICASET_PODS: usize = 128;
     let desired = (owner
         .get("spec")
         .and_then(|s| s.get("replicas"))
@@ -1003,7 +1021,7 @@ fn reconcile_replicaset_or_rc(
         }
         root.insert("status".to_string(), st);
     }
-    put_json(store, &key, &mut owner);
+    put_existing_json(store, &key, &owner_uid, &mut owner);
 }
 
 // ---------------------------------------------------------------------------
@@ -1729,7 +1747,7 @@ fn reconcile_deployment_status_only(store: &Store, ns: &str, name: &str, ts: &st
             }),
         );
     }
-    put_json(store, &key, &mut dep);
+    put_existing_json(store, &key, &dep_uid, &mut dep);
 }
 
 // ---------------------------------------------------------------------------
@@ -3645,7 +3663,7 @@ mod tests {
         );
 
         let pods_after_first = list_json(&store, &store_prefix("v1", "pods", Some("default")));
-        assert_eq!(pods_after_first.len(), 32);
+        assert_eq!(pods_after_first.len(), 128);
         // Re-reconciling while all pods are still Pending must not spawn any additional pods.
         reconcile_workload(
             &store,
@@ -3657,7 +3675,7 @@ mod tests {
             ts,
         );
         let pods_after_second = list_json(&store, &store_prefix("v1", "pods", Some("default")));
-        assert_eq!(pods_after_second.len(), 32);
+        assert_eq!(pods_after_second.len(), 128);
 
         // Spec replicas on the Deployment remains 1337 as mutated.
         let stored_dep = get_json(&store, &dep_key).unwrap();
@@ -4148,5 +4166,54 @@ mod tests {
                 "both old and new RS must keep 1 replica during rollover with maxUnavailable=0"
             );
         }
+    }
+
+    #[test]
+    fn replication_controller_materializes_100_pods_and_status_update_does_not_resurrect() {
+        let dir = std::env::temp_dir().join(format!("tachyk-rc-100-{}", next_ctrl_uid("t")));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir, tachyk_store::StoreConfig::default()).unwrap();
+        let registry = EndpointRegistry::new();
+        let ts = "2026-12-24T00:00:00Z";
+
+        let rc_key = store_key("v1", "replicationcontrollers", Some("default"), "rc-100");
+        let mut rc = json!({
+            "apiVersion": "v1",
+            "kind": "ReplicationController",
+            "metadata": { "name": "rc-100", "namespace": "default", "uid": "uid-rc-100", "generation": 1 },
+            "spec": {
+                "replicas": 100,
+                "selector": { "app": "rc100" },
+                "template": {
+                    "metadata": { "labels": { "app": "rc100" } },
+                    "spec": { "containers": [{ "name": "c", "image": "busybox" }] }
+                }
+            }
+        });
+        put_json(&store, &rc_key, &mut rc);
+        reconcile_workload(
+            &store,
+            &registry,
+            "v1",
+            "replicationcontrollers",
+            "default",
+            "rc-100",
+            ts,
+        );
+        let updated = get_json(&store, &rc_key).unwrap();
+        assert_eq!(updated["status"]["replicas"], json!(100));
+        let pods = list_json(&store, &store_prefix("v1", "pods", Some("default")));
+        assert_eq!(pods.len(), 100);
+
+        // Deleting the object prevents put_existing_json from resurrecting it.
+        let _ = store.delete(rc_key.as_bytes());
+        let mut stale = updated;
+        assert!(!put_existing_json(
+            &store,
+            &rc_key,
+            "uid-rc-100",
+            &mut stale
+        ));
+        assert!(get_json(&store, &rc_key).is_none());
     }
 }
