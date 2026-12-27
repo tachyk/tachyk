@@ -4572,6 +4572,43 @@ async fn dispatch_request(
                 None
             };
             if route.group == "v1"
+                && route.plural == "pods"
+                && let Some(ref existing_pod) = old_obj
+            {
+                let old_containers = existing_pod
+                    .get("spec")
+                    .and_then(|s| s.get("containers"))
+                    .and_then(Value::as_array);
+                let new_containers = obj
+                    .get("spec")
+                    .and_then(|s| s.get("containers"))
+                    .and_then(Value::as_array);
+                if let (Some(old_cs), Some(new_cs)) = (old_containers, new_containers) {
+                    for new_c in new_cs {
+                        let cname = new_c.get("name").and_then(Value::as_str).unwrap_or("");
+                        if let Some(old_c) = old_cs
+                            .iter()
+                            .find(|c| c.get("name").and_then(Value::as_str) == Some(cname))
+                            && old_c.get("resources") != new_c.get("resources")
+                        {
+                            let err = k8s_status_error(
+                                422,
+                                "Invalid",
+                                &format!(
+                                    "Pod \"{name}\" is invalid: spec: Forbidden: pod updates may not change container resources directly"
+                                ),
+                            );
+                            return json_value_response(
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                &err,
+                                version,
+                                keep_alive,
+                            );
+                        }
+                    }
+                }
+            }
+            if route.group == "v1"
                 && let Err(msg) = validate_configmap_or_secret(route.plural, &obj, old_obj.as_ref())
             {
                 let err = k8s_status_error(422, "Invalid", &msg);
