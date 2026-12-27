@@ -1693,6 +1693,7 @@ dependencies = [
 name = "tachyk-wal"
 version = "0.3.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "crc32fast",
  "crossbeam-channel",
