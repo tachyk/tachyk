@@ -4,8 +4,10 @@ use crate::admission::{
 };
 use crate::api_machinery::{
     accepts_only_table, accepts_table, build_aggregated_discovery_apis,
-    build_aggregated_discovery_core, build_table_response, decode_continue_token,
-    encode_continue_token, negotiate_aggregated_discovery, parse_dry_run, validate_strict_fields,
+    build_aggregated_discovery_core, build_table_response, continue_token_ttl_secs,
+    current_unix_secs, decode_continue_token_full, encode_continue_token_with_key,
+    is_continue_token_expired, negotiate_aggregated_discovery, parse_dry_run,
+    validate_strict_fields,
 };
 use crate::auth_review::{
     TokenSigner, build_token_request_response, evaluate_k8s_rbac_from_store,
@@ -3720,18 +3722,45 @@ async fn dispatch_request(
                 },
                 _ => None,
             };
-            let (continue_rv, start_offset): (Option<u64>, usize) = match query.get("continue") {
-                Some(tok) if !tok.is_empty() => match decode_continue_token(tok) {
-                    Ok((rv, off)) => (Some(rv), off),
+            let now_secs = current_unix_secs();
+            let rev = store.status().revision;
+            let (continue_rv, start_offset, continue_last_key): (
+                Option<u64>,
+                usize,
+                Option<String>,
+            ) = match query.get("continue") {
+                Some(tok) if !tok.is_empty() => match decode_continue_token_full(tok) {
+                    Ok(ct) => {
+                        if is_continue_token_expired(&ct, now_secs, continue_token_ttl_secs()) {
+                            let resume_tok = encode_continue_token_with_key(
+                                rev,
+                                ct.offset,
+                                ct.last_key,
+                                now_secs,
+                            );
+                            let err = json!({
+                                "kind": "Status",
+                                "apiVersion": "v1",
+                                "metadata": {
+                                    "continue": resume_tok,
+                                },
+                                "status": "Failure",
+                                "message": "The provided continue parameter is too old to display a consistent list result. You can start a new list without the continue parameter, or use the continue token in this response to retrieve the remainder of the results. Continuing with the provided token results in an inconsistent list - objects that were created, modified, or deleted between the time the first chunk was returned and now may show up in the list.",
+                                "reason": "Expired",
+                                "code": 410,
+                            });
+                            return json_value_response(StatusCode::GONE, &err, version, keep_alive);
+                        }
+                        (Some(ct.rv), ct.offset, ct.last_key)
+                    }
                     Err(msg) => {
                         let err = k8s_status_error(410, "Expired", &msg);
                         return json_value_response(StatusCode::GONE, &err, version, keep_alive);
                     }
                 },
-                _ => (None, 0),
+                _ => (None, 0, None),
             };
             let entries = store.list_prefix(prefix.as_bytes());
-            let rev = store.status().revision;
             let wants_table = accepts_table(accept_header.as_deref());
             let crd_read_entry = state.crds.lookup_entry(&route.group, route.plural);
             let crd_read_schema = crd_read_entry.as_ref().and_then(|e| e.schema.clone());
@@ -3742,6 +3771,7 @@ async fn dispatch_request(
             // Fast path: no pagination, no table rendering, no selectors, no CRD defaulting/conversion.
             if limit.is_none()
                 && start_offset == 0
+                && continue_last_key.is_none()
                 && !wants_table
                 && selector.is_empty()
                 && field_selector.is_empty()
@@ -3857,25 +3887,52 @@ async fn dispatch_request(
                 }
             }
 
-            if start_offset > matched.len() {
-                let err = k8s_status_error(
-                    410,
-                    "Expired",
-                    "the continue parameter passed is beyond the end of the collection",
-                );
-                return json_value_response(StatusCode::GONE, &err, version, keep_alive);
-            }
+            let item_sort_key = |obj: &Value| -> String {
+                let m = obj.get("metadata");
+                let ns = m
+                    .and_then(|v| v.get("namespace"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let name = m
+                    .and_then(|v| v.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if ns.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{ns}/{name}")
+                }
+            };
+            let effective_start = if let Some(ref last_key) = continue_last_key {
+                matched
+                    .iter()
+                    .position(|obj| item_sort_key(obj).as_str() > last_key.as_str())
+                    .unwrap_or(matched.len())
+            } else {
+                if start_offset > matched.len() {
+                    let err = k8s_status_error(
+                        410,
+                        "Expired",
+                        "the continue parameter passed is beyond the end of the collection",
+                    );
+                    return json_value_response(StatusCode::GONE, &err, version, keep_alive);
+                }
+                start_offset
+            };
 
             let total = matched.len();
             let list_rv = continue_rv.unwrap_or(rev);
             let end_offset = match limit {
-                Some(n) if n > 0 => (start_offset + n).min(total),
+                Some(n) if n > 0 => (effective_start + n).min(total),
                 _ => total,
             };
-            let page = &matched[start_offset..end_offset];
+            let page = &matched[effective_start..end_offset];
             let (next_continue, remaining_count) = if end_offset < total {
+                let last_key = page.last().map(item_sort_key);
                 (
-                    Some(encode_continue_token(list_rv, end_offset)),
+                    Some(encode_continue_token_with_key(
+                        list_rv, end_offset, last_key, now_secs,
+                    )),
                     Some(total - end_offset),
                 )
             } else {
@@ -11938,4 +11995,101 @@ Connection: close
         let _ = tx.send(());
         let _ = srv.await;
     }
+    #[tokio::test]
+    async fn expired_continue_token_returns_410_with_resume_token_from_last_key() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        for i in 0..5 {
+            let name = format!("item-{i:02}");
+            let body = serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": { "name": name, "namespace": "default" },
+                "data": { "k": i.to_string() }
+            })
+            .to_string();
+            let (code, _) = http_req(
+                addr,
+                "POST",
+                "/api/v1/namespaces/default/configmaps",
+                Some(&body),
+            )
+            .await;
+            assert_eq!(code, 201);
+        }
+
+        // First page: limit=2 -> item-00, item-01
+        let (code1, body1) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/configmaps?limit=2",
+            None,
+        )
+        .await;
+        assert_eq!(code1, 200);
+        let j1: Value = serde_json::from_str(&body1).unwrap();
+        assert_eq!(j1["items"].as_array().unwrap().len(), 2);
+        let cont1 = j1["metadata"]["continue"].as_str().unwrap();
+
+        // Simulate compaction by crafting an expired token with the same last_key.
+        let decoded = decode_continue_token_full(cont1).unwrap();
+        assert_eq!(decoded.last_key.as_deref(), Some("default/item-01"));
+        let expired_tok =
+            encode_continue_token_with_key(decoded.rv, decoded.offset, decoded.last_key.clone(), 1);
+
+        // Delete an earlier item (item-00) while waiting for compaction.
+        let (del_code, _) = http_req(
+            addr,
+            "DELETE",
+            "/api/v1/namespaces/default/configmaps/item-00",
+            None,
+        )
+        .await;
+        assert_eq!(del_code, 200);
+
+        // Expired continue token must return 410 Expired with metadata.continue set.
+        let (exp_code, exp_body) = http_req(
+            addr,
+            "GET",
+            &format!("/api/v1/namespaces/default/configmaps?limit=2&continue={expired_tok}"),
+            None,
+        )
+        .await;
+        assert_eq!(exp_code, 410);
+        let j_exp: Value = serde_json::from_str(&exp_body).unwrap();
+        assert_eq!(j_exp["reason"], "Expired");
+        let resume_tok = j_exp["metadata"]["continue"].as_str().unwrap();
+        assert!(!resume_tok.is_empty());
+
+        // Resuming with the inconsistent continue token must yield item-02, item-03.
+        let (code2, body2) = http_req(
+            addr,
+            "GET",
+            &format!("/api/v1/namespaces/default/configmaps?limit=2&continue={resume_tok}"),
+            None,
+        )
+        .await;
+        assert_eq!(code2, 200);
+        let j2: Value = serde_json::from_str(&body2).unwrap();
+        let names2: Vec<&str> = j2["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names2, vec!["item-02", "item-03"]);
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
 }

@@ -1007,22 +1007,60 @@ pub(crate) fn validate_strict_fields(
     Ok(())
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct ContinueToken {
-    v: u8,
-    rv: u64,
-    offset: usize,
+pub(crate) const DEFAULT_CONTINUE_TOKEN_TTL_SECS: u64 = 30;
+
+pub(crate) fn continue_token_ttl_secs() -> u64 {
+    std::env::var("TACHYK_CONTINUE_TOKEN_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_CONTINUE_TOKEN_TTL_SECS)
 }
 
-/// Encodes a deterministic base64url list pagination page_token.
-pub(crate) fn encode_continue_token(rv: u64, offset: usize) -> String {
-    let page_token = ContinueToken { v: 1, rv, offset };
+pub(crate) fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ContinueToken {
+    pub(crate) v: u8,
+    pub(crate) rv: u64,
+    pub(crate) offset: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ts: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_key: Option<String>,
+}
+
+/// Encodes a base64url list pagination continue token with timestamp and optional last-key cursor.
+pub(crate) fn encode_continue_token_with_key(
+    rv: u64,
+    offset: usize,
+    last_key: Option<String>,
+    ts_secs: u64,
+) -> String {
+    let page_token = ContinueToken {
+        v: 1,
+        rv,
+        offset,
+        ts: Some(ts_secs),
+        last_key,
+    };
     let bytes = serde_json::to_vec(&page_token).unwrap_or_default();
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// Decodes a list pagination page_token. Returns `Err` (mapped to 410 Gone) if malformed or expired.
-pub(crate) fn decode_continue_token(token: &str) -> Result<(u64, usize), String> {
+/// Encodes a deterministic base64url list pagination page_token.
+#[cfg(test)]
+pub(crate) fn encode_continue_token(rv: u64, offset: usize) -> String {
+    encode_continue_token_with_key(rv, offset, None, current_unix_secs())
+}
+
+/// Decodes a list pagination continue token in full.
+pub(crate) fn decode_continue_token_full(token: &str) -> Result<ContinueToken, String> {
     let bytes = URL_SAFE_NO_PAD
         .decode(token)
         .map_err(|_| "the continue parameter passed was malformed or expired".to_string())?;
@@ -1031,7 +1069,20 @@ pub(crate) fn decode_continue_token(token: &str) -> Result<(u64, usize), String>
     if page_token.v != 1 {
         return Err("the continue parameter version is unsupported or expired".to_string());
     }
-    Ok((page_token.rv, page_token.offset))
+    Ok(page_token)
+}
+
+/// Returns true when the continue token has aged past the compaction TTL window.
+pub(crate) fn is_continue_token_expired(tok: &ContinueToken, now_secs: u64, ttl_secs: u64) -> bool {
+    tok.ts
+        .is_some_and(|issued| now_secs.saturating_sub(issued) >= ttl_secs)
+}
+
+/// Decodes a list pagination page_token. Returns `Err` (mapped to 410 Gone) if malformed or expired.
+#[cfg(test)]
+pub(crate) fn decode_continue_token(token: &str) -> Result<(u64, usize), String> {
+    let pt = decode_continue_token_full(token)?;
+    Ok((pt.rv, pt.offset))
 }
 
 #[cfg(test)]
@@ -1044,6 +1095,14 @@ mod tests {
         assert_eq!(decode_continue_token(&tok).unwrap(), (42, 10));
         assert!(decode_continue_token("not-valid-base64!!!").is_err());
         assert!(decode_continue_token(&URL_SAFE_NO_PAD.encode(b"{}")).is_err());
+
+        let keyed = encode_continue_token_with_key(99, 40, Some("ns/item-0039".to_string()), 1000);
+        let decoded = decode_continue_token_full(&keyed).unwrap();
+        assert_eq!(decoded.rv, 99);
+        assert_eq!(decoded.offset, 40);
+        assert_eq!(decoded.last_key.as_deref(), Some("ns/item-0039"));
+        assert!(!is_continue_token_expired(&decoded, 1029, 30));
+        assert!(is_continue_token_expired(&decoded, 1030, 30));
     }
 
     #[test]
