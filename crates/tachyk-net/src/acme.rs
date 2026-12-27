@@ -432,7 +432,8 @@ pub fn build_tls_alpn01_cert(domain: &str, key_auth: &str) -> Result<Arc<Certifi
 #[serde(rename_all = "camelCase")]
 struct AcmeDirectory {
     new_nonce: String,
-    new_account: String,
+    #[serde(rename = "newAccount")]
+    new_account_url: String,
     new_order: String,
 }
 
@@ -442,7 +443,8 @@ struct AcmeOrderResponse {
     #[serde(default)]
     authorizations: Vec<String>,
     finalize: String,
-    certificate: Option<String>,
+    #[serde(rename = "certificate")]
+    certificate_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -742,7 +744,7 @@ impl AcmeClient {
 
         // 4. Poll order until valid & certificate URL is populated
         for _ in 0..self.config.max_poll_attempts {
-            if order.status == "valid" && order.certificate.is_some() {
+            if order.status == "valid" && order.certificate_url.is_some() {
                 break;
             }
             if order.status == "invalid" {
@@ -765,7 +767,7 @@ impl AcmeClient {
             order = serde_json::from_value(poll_val)?;
         }
 
-        let cert_url = order.certificate.ok_or(AcmeError::Timeout)?;
+        let cert_url = order.certificate_url.ok_or(AcmeError::Timeout)?;
         let cert_pem = self
             .signed_post_text(
                 &cert_url,
@@ -860,7 +862,7 @@ impl AcmeClient {
 
         let (_, location) = self
             .signed_post_json(
-                &dir.new_account,
+                &dir.new_account_url,
                 &kp,
                 None,
                 &dir.new_nonce,
