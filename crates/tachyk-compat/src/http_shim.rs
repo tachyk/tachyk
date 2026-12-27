@@ -4428,6 +4428,9 @@ async fn dispatch_request(
                     if let Some(dts) = old_md.get("deletionTimestamp") {
                         md.insert("deletionTimestamp".to_string(), dts.clone());
                     }
+                    if let Some(gen_val) = old_md.get("generation") {
+                        md.insert("generation".to_string(), gen_val.clone());
+                    }
                 }
                 if meta.has_status
                     && let Some(root) = obj.as_object_mut()
@@ -4463,6 +4466,9 @@ async fn dispatch_request(
                     version,
                     keep_alive,
                 );
+            }
+            if route.group == "v1" && route.plural == "pods" {
+                apply_pod_container_defaults(&mut obj);
             }
             let old_spec_for_gen = old_obj.as_ref().and_then(|o| o.get("spec")).cloned();
             let old_del_for_gen = old_obj
@@ -4695,7 +4701,19 @@ async fn dispatch_request(
                     }
                 }
             }
+            if !created
+                && let Some(old_gen) = old_obj
+                    .as_ref()
+                    .and_then(|o| o.get("metadata"))
+                    .and_then(|m| m.get("generation"))
+                && let Some(md) = obj.get_mut("metadata").and_then(Value::as_object_mut)
+            {
+                md.insert("generation".to_string(), old_gen.clone());
+            }
             enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
+            if route.group == "v1" && route.plural == "pods" {
+                apply_pod_container_defaults(&mut obj);
+            }
             let (adm_group, adm_ver) = split_group_version(&route.group);
             let old_svc_type = if route.group == "v1" && route.plural == "services" {
                 old_obj
@@ -6010,7 +6028,7 @@ fn enrich_object(obj: &mut Value, meta: &ResourceMeta, ns: Option<&str>, name: &
                 .or_insert_with(|| Value::String(next_uid()));
             m.entry("creationTimestamp".to_string())
                 .or_insert_with(|| Value::String(rfc3339_now()));
-            m.insert("generation".to_string(), json!(1));
+            m.entry("generation".to_string()).or_insert_with(|| json!(1));
             m.insert(
                 "resourceVersion".to_string(),
                 Value::String(rev.to_string()),
@@ -9798,6 +9816,19 @@ mod tests {
         assert_eq!(st3, 200, "{body3}");
         let patched_spec: Value = serde_json::from_str(&body3).unwrap();
         assert_eq!(patched_spec["metadata"]["generation"], 2);
+
+        // Subsequent spec updates must keep incrementing generation (2 -> 3).
+        let (st4, body4) = http_req_with_headers(
+            addr,
+            "PATCH",
+            "/api/v1/namespaces/default/pods/gen-pod",
+            &[("Content-Type", "application/merge-patch+json")],
+            Some(r#"{"spec":{"activeDeadlineSeconds":120}}"#),
+        )
+        .await;
+        assert_eq!(st4, 200, "{body4}");
+        let patched_spec2: Value = serde_json::from_str(&body4).unwrap();
+        assert_eq!(patched_spec2["metadata"]["generation"], 3);
 
         let _ = tx.send(());
         let _ = srv.await;
