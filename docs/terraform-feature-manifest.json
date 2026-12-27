@@ -345,6 +345,20 @@
       ]
     },
     {
+      "name": "dev",
+      "doc": "Start or manage a zero-config local Kubernetes development cluster.",
+      "flags": [
+        { "flag": "--name", "doc": "Cluster instance name for running multiple isolated local dev clusters side-by-side." },
+        { "flag": "--port", "doc": "Local port to bind the Kubernetes API server on 127.0.0.1 (defaults to 6443 if free)." },
+        { "flag": "--detach", "doc": "Run the local dev cluster in the background as a detached daemon." },
+        { "flag": "--ephemeral", "doc": "Use an ephemeral temporary data directory removed automatically on exit." },
+        { "flag": "--apply", "doc": "Apply one or more Kubernetes YAML/JSON manifest files or directories on boot." },
+        { "flag": "--wait-ready", "doc": "Wait until /readyz returns 200 OK before reporting ready." },
+        { "flag": "--kubeconfig", "doc": "Write the standalone kubeconfig to a specific path." },
+        { "flag": "--no-kubeconfig-merge", "doc": "Do not merge the tachyk-dev context into ~/.kube/config." }
+      ]
+    },
+    {
       "name": "bench",
       "doc": "Run reproducible latency, throughput, and RSS memory benchmarks (local or remote via --addr).",
       "flags": [
