@@ -1220,6 +1220,15 @@ pub(crate) fn api_resource_entries(meta: &ResourceMeta) -> Vec<Value> {
             "verbs": ["get", "patch", "update"]
         }));
     }
+    if meta.api_version == "v1" && meta.plural == "namespaces" {
+        entries.push(json!({
+            "name": "namespaces/finalize",
+            "singularName": "",
+            "namespaced": false,
+            "kind": "Namespace",
+            "verbs": ["update"]
+        }));
+    }
     if meta.api_version == "v1" && meta.plural == "services" {
         entries.push(json!({
             "name": "services/proxy",
