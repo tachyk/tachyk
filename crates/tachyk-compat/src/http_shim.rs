@@ -4793,13 +4793,31 @@ async fn dispatch_request(
                     .get("spec")
                     .and_then(|s| s.get("containers"))
                     .and_then(Value::as_array);
+                let canonical_resources = |v: Option<&Value>| -> Value {
+                    let Some(map) = v.and_then(Value::as_object) else {
+                        return Value::Object(serde_json::Map::new());
+                    };
+                    let mut out = serde_json::Map::new();
+                    for (k, val) in map {
+                        match val {
+                            Value::Null => {}
+                            Value::Object(m) if m.is_empty() => {}
+                            Value::Array(a) if a.is_empty() => {}
+                            other => {
+                                out.insert(k.clone(), other.clone());
+                            }
+                        }
+                    }
+                    Value::Object(out)
+                };
                 if let (Some(old_cs), Some(new_cs)) = (old_containers, new_containers) {
                     for new_c in new_cs {
                         let cname = new_c.get("name").and_then(Value::as_str).unwrap_or("");
                         if let Some(old_c) = old_cs
                             .iter()
                             .find(|c| c.get("name").and_then(Value::as_str) == Some(cname))
-                            && old_c.get("resources") != new_c.get("resources")
+                            && canonical_resources(old_c.get("resources"))
+                                != canonical_resources(new_c.get("resources"))
                         {
                             let err = k8s_status_error(
                                 422,
