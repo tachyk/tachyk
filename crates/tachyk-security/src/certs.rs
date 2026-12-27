@@ -28,6 +28,8 @@ pub enum SecurityError {
     MissingCert,
     #[error("PEM decode error: {0}")]
     Pem(String),
+    #[error("FIPS 140-3 policy violation: {0}")]
+    FipsPolicyViolation(String),
 }
 
 /// Generates a standalone self-signed cluster Root CA certificate in PEM format.
@@ -113,7 +115,7 @@ pub fn generate_cluster_tls_bundle(
 
     let provider = aws_lc_rs_provider();
     let mut cfg = ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
+        .with_protocol_versions(crate::fips::active_protocol_versions())?
         .with_no_client_auth()
         .with_single_cert(cert_chain, key_der)?;
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -138,7 +140,7 @@ pub fn build_ca_client_tls_config(ca_pem: &str) -> Result<Arc<ClientConfig>, Sec
     }
     let provider = aws_lc_rs_provider();
     let cfg = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
+        .with_protocol_versions(crate::fips::active_protocol_versions())?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(cfg))
@@ -233,7 +235,7 @@ fn pem_error(err: rustls::pki_types::pem::Error) -> SecurityError {
     }
 }
 
-fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, SecurityError> {
+pub(crate) fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, SecurityError> {
     let pem = fs::read(path)?;
     let certs = CertificateDer::pem_slice_iter(&pem)
         .collect::<Result<Vec<_>, _>>()
@@ -334,7 +336,7 @@ pub fn extract_cn_from_der(der: &[u8]) -> Option<String> {
     found
 }
 
-fn build_ca_params() -> CertificateParams {
+pub(crate) fn build_ca_params() -> CertificateParams {
     let mut ca_params = CertificateParams::default();
     let mut ca_dn = DistinguishedName::new();
     ca_dn.push(DnType::CommonName, "tachyk-ca");
@@ -351,12 +353,13 @@ fn build_ca_params() -> CertificateParams {
 
 /// Installs the process-wide aws-lc-rs rustls CryptoProvider (idempotent).
 pub fn install_default_crypto_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let provider = crate::fips::active_crypto_provider();
+    let _ = (*provider).clone().install_default();
 }
 
-fn aws_lc_rs_provider() -> Arc<rustls::crypto::CryptoProvider> {
+pub(crate) fn aws_lc_rs_provider() -> Arc<rustls::crypto::CryptoProvider> {
     install_default_crypto_provider();
-    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    crate::fips::active_crypto_provider()
 }
 
 /// Generated ECDSA P-256 private key and X.509 certificate chain PEM for a projected PodCertificate volume.
@@ -399,9 +402,7 @@ pub fn issue_pod_certificate_pem(
         max_expiration_seconds
     };
     let now = std::time::SystemTime::now();
-    if let Some(nb) = now.checked_sub(std::time::Duration::from_secs(60)) {
-        params.not_before = nb.into();
-    }
+    params.not_before = now.into();
     if let Some(na) = now.checked_add(std::time::Duration::from_secs(duration_secs)) {
         params.not_after = na.into();
     }

@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+fips = ["tachyk-wal/fips"]
+fips-module = ["fips", "tachyk-wal/fips-module"]
+
 [dependencies]
 bytes.workspace = true
 hashbrown.workspace = true

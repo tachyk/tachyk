@@ -16,6 +16,7 @@ pub(crate) struct CrdEntry {
     pub group: String,
     pub version: String,
     pub api_version: String,
+    pub storage_api_version: String,
     pub plural: String,
     pub singular: String,
     pub kind: String,
@@ -138,6 +139,33 @@ impl CrdRegistry {
                     .to_string()
             })?;
 
+        let storage_ver_name = versions
+            .iter()
+            .filter_map(Value::as_object)
+            .find(|v| v.get("storage").and_then(Value::as_bool) == Some(true))
+            .and_then(|v| v.get("name").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                versions
+                    .iter()
+                    .filter_map(Value::as_object)
+                    .filter(|v| v.get("served").and_then(Value::as_bool).unwrap_or(true))
+                    .find_map(|v| {
+                        v.get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    })
+            })
+            .or_else(|| {
+                versions.iter().filter_map(Value::as_object).find_map(|v| {
+                    v.get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+            })
+            .unwrap_or("v1");
+        let storage_api_version = format!("{group}/{storage_ver_name}");
+
         let mut parsed = Vec::new();
         for ver in versions {
             let Some(v_obj) = ver.as_object() else {
@@ -168,6 +196,7 @@ impl CrdRegistry {
                 group: group.clone(),
                 version: ver_name.to_string(),
                 api_version,
+                storage_api_version: storage_api_version.clone(),
                 plural: plural.clone(),
                 singular: singular.clone(),
                 kind: kind.clone(),
@@ -204,6 +233,43 @@ impl CrdRegistry {
         guard
             .get(&(group_version.to_string(), plural.to_string()))
             .cloned()
+    }
+
+    /// Returns the canonical storage `<group>/<version>` when it differs from the requested
+    /// served `group_version` so multi-version CRDs share a single backing keyspace.
+    pub(crate) fn storage_group_version(
+        &self,
+        group_version: &str,
+        plural: &str,
+    ) -> Option<String> {
+        let guard = self.entries.read();
+        let entry = guard.get(&(group_version.to_string(), plural.to_string()))?;
+        if entry.storage_api_version != group_version {
+            Some(entry.storage_api_version.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Looks up CRD metadata by storage `<group>/<version>` and plural, including when the
+    /// storage version has `served: false`.
+    pub(crate) fn lookup_by_storage(
+        &self,
+        storage_group_version: &str,
+        plural: &str,
+    ) -> Option<ResourceMeta> {
+        let guard = self.entries.read();
+        if let Some(entry) = guard.get(&(storage_group_version.to_string(), plural.to_string())) {
+            return Some(entry.to_meta());
+        }
+        guard
+            .values()
+            .find(|e| e.storage_api_version == storage_group_version && e.plural == plural)
+            .map(|e| {
+                let mut m = e.to_meta();
+                m.api_version = Cow::Owned(storage_group_version.to_string());
+                m
+            })
     }
 
     pub(crate) fn api_groups(&self) -> Vec<Value> {

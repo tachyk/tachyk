@@ -663,3 +663,224 @@ async fn deleting_running_pod_stops_containers_and_cleans_artifacts() {
     let _ = stop_cp.send(());
     cp_handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn peer_node_preserves_pod_containers_and_readiness_probe_never_restarts() {
+    let (dir, ep, stop_cp, cp_handle) = start_control_plane(256).await;
+
+    let spawn_node = |node_name: &str, subdir: &str| {
+        let cfg = AgentConfig {
+            endpoint: ep.clone(),
+            node_name: node_name.to_string(),
+            cpu_millis: Some(2000),
+            mem_mib: Some(2048),
+            runtime_mode: RuntimeMode::Sandbox,
+            work_dir: dir.path().join(subdir),
+            heartbeat_interval: Duration::from_millis(100),
+            grace_period: Duration::from_millis(200),
+            ..AgentConfig::default()
+        };
+        let agent = NodeAgent::new(cfg).unwrap();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            agent
+                .run(async move {
+                    let _ = stop_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+        (stop_tx, handle)
+    };
+
+    let (stop_a, ag_a) = spawn_node("node-a", "work-a");
+    let (stop_b, ag_b) = spawn_node("node-b", "work-b");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Failing readiness probe (exec false) must keep container unready and never restart it,
+    // and peer node-b must never delete pod_containers/probe-ns/readiness-pod.
+    let probes_json = serde_json::json!({
+        "readiness": {
+            "action": { "Exec": { "command": ["/bin/sh", "-c", "exit 1"], "env": {}, "working_dir": null } },
+            "initial_delay_seconds": 0,
+            "period_seconds": 1,
+            "timeout_seconds": 1,
+            "success_threshold": 1,
+            "failure_threshold": 1
+        }
+    })
+    .to_string();
+    let containers_json = serde_json::json!([
+        {
+            "name": "app",
+            "image": "",
+            "command": ["/bin/sh", "-c", "sleep 30"],
+            "args": [],
+            "env": { "TACHYK_PROBES_JSON": probes_json },
+            "volume_mounts": []
+        }
+    ])
+    .to_string();
+    let mut env = BTreeMap::new();
+    env.insert("TACHYK_CONTAINERS_JSON".to_string(), containers_json);
+
+    let pod = Pod {
+        namespace: "probe-ns".to_string(),
+        name: "readiness-pod".to_string(),
+        cpu_millis: 100,
+        mem_mib: 64,
+        phase: PodPhase::Scheduled,
+        node_name: Some("node-a".to_string()),
+        runtime_spec: PodRuntimeSpec {
+            command: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "sleep 30".to_string(),
+            ],
+            env,
+            restart_policy: RestartPolicy::Always,
+            ..PodRuntimeSpec::default()
+        },
+        ..Pod::default()
+    };
+    let key = pod_key("probe-ns", "readiness-pod");
+    let mut cli = Client::connect(&ep).await.unwrap();
+    cli.put(key.as_bytes(), &pod.encode(), false).await.unwrap();
+
+    let _ = wait_for_pod_phase(&ep, &key, PodPhase::Running, Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let raw_cs = cli
+        .get(b"pod_containers/probe-ns/readiness-pod")
+        .await
+        .unwrap()
+        .expect("peer node-b must not delete pod_containers record owned by node-a");
+    let statuses: Vec<serde_json::Value> = serde_json::from_slice(&raw_cs.value).unwrap();
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0]["state"], "running");
+    assert_eq!(statuses[0]["ready"], false);
+    assert_eq!(statuses[0]["restart_count"], 0);
+
+    cli.delete(key.as_bytes(), false).await.unwrap();
+    let _ = stop_a.send(());
+    let _ = stop_b.send(());
+    ag_a.await.unwrap();
+    ag_b.await.unwrap();
+    let _ = stop_cp.send(());
+    cp_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn prestop_http_hook_executes_on_pod_delete_within_grace_window() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let (dir, ep, stop_cp, cp_handle) = start_control_plane(256).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_port = listener.local_addr().unwrap().port();
+    let (hook_tx, hook_rx) = oneshot::channel::<String>();
+    let hook_srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+            let _ = hook_tx.send(req);
+        }
+    });
+
+    let cfg = AgentConfig {
+        endpoint: ep.clone(),
+        node_name: "node-prestop".to_string(),
+        cpu_millis: Some(2000),
+        mem_mib: Some(2048),
+        runtime_mode: RuntimeMode::Sandbox,
+        work_dir: dir.path().join("work-prestop"),
+        heartbeat_interval: Duration::from_millis(100),
+        grace_period: Duration::from_millis(200),
+        ..AgentConfig::default()
+    };
+    let agent = NodeAgent::new(cfg).unwrap();
+    let (stop_ag, ag_rx) = oneshot::channel::<()>();
+    let ag_handle = tokio::spawn(async move {
+        agent
+            .run(async move {
+                let _ = ag_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let lc_json = serde_json::json!({
+        "pre_stop": {
+            "action": {
+                "HttpGet": {
+                    "host": "127.0.0.1",
+                    "port": hook_port,
+                    "path": "/echo?msg=prestop",
+                    "scheme": "Http",
+                    "headers": {}
+                }
+            },
+            "sleep_seconds": null
+        }
+    })
+    .to_string();
+    let containers_json = serde_json::json!([
+        {
+            "name": "app",
+            "image": "",
+            "command": ["/bin/sh", "-c", "sleep 30"],
+            "args": [],
+            "env": { "TACHYK_LIFECYCLE_JSON": lc_json },
+            "volume_mounts": []
+        }
+    ])
+    .to_string();
+    let mut env = BTreeMap::new();
+    env.insert("TACHYK_CONTAINERS_JSON".to_string(), containers_json);
+
+    let pod = Pod {
+        namespace: "hook-ns".to_string(),
+        name: "prestop-pod".to_string(),
+        cpu_millis: 100,
+        mem_mib: 64,
+        phase: PodPhase::Scheduled,
+        node_name: Some("node-prestop".to_string()),
+        runtime_spec: PodRuntimeSpec {
+            command: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "sleep 30".to_string(),
+            ],
+            env,
+            restart_policy: RestartPolicy::Never,
+            ..PodRuntimeSpec::default()
+        },
+        ..Pod::default()
+    };
+    let key = pod_key("hook-ns", "prestop-pod");
+    let mut cli = Client::connect(&ep).await.unwrap();
+    cli.put(key.as_bytes(), &pod.encode(), false).await.unwrap();
+    let _ = wait_for_pod_phase(&ep, &key, PodPhase::Running, Duration::from_secs(5)).await;
+
+    cli.delete(key.as_bytes(), false).await.unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(5), hook_rx)
+        .await
+        .expect("preStop HTTP hook must arrive before timeout")
+        .expect("preStop HTTP hook channel must receive request");
+    assert!(
+        received.contains("GET /echo?msg=prestop HTTP/1.1"),
+        "unexpected preStop request: {received}"
+    );
+
+    let _ = hook_srv.await;
+    let _ = stop_ag.send(());
+    ag_handle.await.unwrap();
+    let _ = stop_cp.send(());
+    cp_handle.await.unwrap();
+}

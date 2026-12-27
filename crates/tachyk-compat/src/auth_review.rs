@@ -1,4 +1,9 @@
-use aws_lc_rs::{hmac, rand as aws_rand};
+use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair,
+    UnparsedPublicKey,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
@@ -12,37 +17,84 @@ const DEFAULT_EXPIRATION_SECS: i64 = 3600;
 const MIN_EXPIRATION_SECS: i64 = 600;
 const MAX_EXPIRATION_SECS: i64 = 4_294_967_296;
 
-/// Signs compact ServiceAccount JWT tokens using HMAC-SHA256 via `aws-lc-rs`.
+/// Signs compact ServiceAccount JWT tokens using ECDSA P-256 (ES256) via `aws-lc-rs`,
+/// exposing OIDC discovery metadata and a standard JWKS document.
 pub(crate) struct TokenSigner {
-    key: hmac::Key,
+    key_pair: EcdsaKeyPair,
+    rng: SystemRandom,
+    public_key_bytes: Vec<u8>,
+    kid: String,
     issuer: String,
 }
 
 impl TokenSigner {
     pub(crate) fn new_random() -> Self {
-        let mut secret = [0u8; 32];
-        if aws_rand::fill(&mut secret).is_err() {
-            // Deterministic fallback only if OS CSPRNG fails.
-            for (i, b) in secret.iter_mut().enumerate() {
-                *b = (i as u8).wrapping_mul(31).wrapping_add(17);
-            }
-        }
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .expect("generate ES256 ServiceAccount signing key");
+        let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref())
+            .expect("load ES256 ServiceAccount signing key");
+        let public_key_bytes = key_pair.public_key().as_ref().to_vec();
+        let kid_digest = digest(&SHA256, &public_key_bytes);
+        let kid = URL_SAFE_NO_PAD.encode(kid_digest.as_ref());
         Self {
-            key: hmac::Key::new(hmac::HMAC_SHA256, &secret),
+            key_pair,
+            rng,
+            public_key_bytes,
+            kid,
             issuer: DEFAULT_ISSUER.to_string(),
         }
     }
 
+    pub(crate) fn openid_configuration_json(&self) -> Value {
+        let base = self.issuer.trim_end_matches('/');
+        json!({
+            "issuer": self.issuer,
+            "jwks_uri": format!("{base}/openid/v1/jwks"),
+            "response_types_supported": ["id_token"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["ES256"],
+        })
+    }
+
+    pub(crate) fn jwks_json(&self) -> Value {
+        // Uncompressed SEC1 P-256 public key: 0x04 || X (32 bytes) || Y (32 bytes)
+        let (x_b64, y_b64) =
+            if self.public_key_bytes.len() == 65 && self.public_key_bytes[0] == 0x04 {
+                (
+                    URL_SAFE_NO_PAD.encode(&self.public_key_bytes[1..33]),
+                    URL_SAFE_NO_PAD.encode(&self.public_key_bytes[33..65]),
+                )
+            } else {
+                (String::new(), String::new())
+            };
+        json!({
+            "keys": [{
+                "use": "sig",
+                "kty": "EC",
+                "kid": self.kid,
+                "crv": "P-256",
+                "alg": "ES256",
+                "x": x_b64,
+                "y": y_b64,
+            }]
+        })
+    }
+
     pub(crate) fn sign_jwt(&self, payload: &Value) -> String {
         let header = json!({
-            "alg": "HS256",
+            "alg": "ES256",
+            "kid": self.kid,
             "typ": "JWT",
         });
         let header_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap_or_default());
         let payload_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(payload).unwrap_or_default());
         let signing_input = format!("{header_b64}.{payload_b64}");
-        let tag = hmac::sign(&self.key, signing_input.as_bytes());
-        let sig_b64 = URL_SAFE_NO_PAD.encode(tag.as_ref());
+        let sig = self
+            .key_pair
+            .sign(&self.rng, signing_input.as_bytes())
+            .expect("sign ES256 JWT");
+        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
         format!("{signing_input}.{sig_b64}")
     }
 
@@ -109,7 +161,8 @@ impl TokenSigner {
         let sig = URL_SAFE_NO_PAD
             .decode(parts[2])
             .map_err(|e| format!("invalid signature base64url: {e}"))?;
-        hmac::verify(&self.key, signing_input.as_bytes(), &sig)
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &self.public_key_bytes)
+            .verify(signing_input.as_bytes(), &sig)
             .map_err(|_| "JWT signature verification failed".to_string())?;
         let payload_bytes = URL_SAFE_NO_PAD
             .decode(parts[1])
@@ -846,7 +899,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn token_request_generates_verifiable_hs256_jwt() {
+    fn token_request_generates_verifiable_es256_jwt() {
         let signer = TokenSigner::new_random();
         let req = json!({
             "apiVersion": "authentication.k8s.io/v1",
@@ -864,7 +917,21 @@ mod tests {
         let resp = build_token_request_response(&signer, "team-a", "builder", "sa-uid-42", &req)
             .expect("token request");
         let token = resp["status"]["token"].as_str().expect("token");
-        let claims = signer.verify_jwt(token).expect("valid HS256 JWT");
+        let claims = signer.verify_jwt(token).expect("valid ES256 JWT");
+        let hdr: Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(token.split('.').next().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hdr["alg"], "ES256");
+        let oidc = signer.openid_configuration_json();
+        assert_eq!(oidc["id_token_signing_alg_values_supported"][0], "ES256");
+        let jwks = signer.jwks_json();
+        assert_eq!(jwks["keys"][0]["kty"], "EC");
+        assert_eq!(jwks["keys"][0]["crv"], "P-256");
+        assert_eq!(jwks["keys"][0]["alg"], "ES256");
+        assert_eq!(jwks["keys"][0]["kid"], hdr["kid"]);
         assert_eq!(claims["sub"], "system:serviceaccount:team-a:builder");
         assert_eq!(claims["aud"], json!(["https://api.example.com"]));
         assert_eq!(claims["kubernetes.io"]["namespace"], "team-a");

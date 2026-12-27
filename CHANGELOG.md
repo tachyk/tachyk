@@ -41,6 +41,11 @@ All notable changes are documented here. Format follows
 - External gRPC CSI v1 driver client in `tachyk-agent` that talks to CSI plugins over Unix domain sockets, covering the Identity, Controller, and Node services (8 RPCs) plus CSI plugin discovery, with no additional third-party crates.
 - Multi-node CNI overlay reconciler in `tachyk-net` that programs VXLAN and WireGuard tunnels and routes for cross-node Pod CIDR traffic, driven by events and off the forwarding hot path.
 - CycloneDX 1.5 SBOM and in-toto SLSA v1 provenance generation (`scripts/generate-sbom-provenance.sh`) wired into the Linux and macOS release workflows alongside Cosign signing.
+- Automatic per-node `spec.podCIDR` / `spec.podCIDRs` allocation in `tachyk-compat`: `tachyk serve` carves non-overlapping `/24` subnets (default) out of the cluster pod CIDR (`--cluster-cidr`, default `10.244.0.0/16`, `--node-cidr-mask-size`), keeping existing or manually configured CIDRs reserved.
+- CNI overlay startup wiring in `tachyk-agent`: `tachyk agent` and `tachyk join` accept `--overlay-mode none|vxlan|wireguard`, `--overlay-interface`, `--overlay-port`, and `--overlay-wg-key-file`; when enabled, the agent runs VXLAN/WireGuard peer sync against mirrored Node objects and uses the node's `spec.podCIDR` for pod IPAM, with no overhead in the default `none` mode.
+- FIPS 140-3 build profile (`fips` feature) in `tachyk-security` using the `aws-lc-rs` FIPS module, with TLS 1.3 cipher enforcement and startup validation reported as `fips=` in the `tachyk serve` banner.
+- Automatic zero-downtime mTLS certificate rotation in `tachyk-security`: a reloadable server TLS configuration and `CertRotator` that watches certificate and key files and hot-swaps them for new connections without restarting `tachyk serve`.
+- HashiCorp Vault Transit KMS backend in `tachyk-wal` for WAL segment and snapshot envelope encryption, selected through `TACHYK_KMS_PROVIDER` and configured with `TACHYK_VAULT_*` environment variables.
 
 ### Changed
 - Replaced the unmaintained `rustls-pemfile` crate with the PEM parser in `rustls-pki-types` (`PemObject`) in `tachyk-security` (RUSTSEC-2025-0134).
