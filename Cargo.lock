@@ -1515,6 +1515,8 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "flate2",
+ "h2",
+ "http",
  "libc",
  "parking_lot",
  "reqwest",
