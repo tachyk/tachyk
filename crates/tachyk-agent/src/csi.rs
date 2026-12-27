@@ -28,7 +28,21 @@ pub enum CsiError {
     NotStaged(String),
     #[error("invalid identifier or path: {0}")]
     InvalidPath(String),
+    #[error("CSI gRPC {method} failed with status {code}: {message}")]
+    GrpcStatus {
+        method: String,
+        code: u32,
+        message: String,
+    },
+    #[error("CSI gRPC protocol error on {method}: {detail}")]
+    GrpcProtocol { method: String, detail: String },
+    #[error("CSI gRPC {method} timed out after {timeout_ms} ms")]
+    GrpcTimeout { method: String, timeout_ms: u64 },
 }
+
+#[path = "csi_grpc.rs"]
+pub mod grpc;
+pub use grpc::ExternalGrpcCsiDriver;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AccessMode {

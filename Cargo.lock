@@ -1515,6 +1515,8 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "flate2",
+ "h2",
+ "http",
  "libc",
  "parking_lot",
  "reqwest",
@@ -1522,6 +1524,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tachyk-api",
+ "tachyk-net",
  "tachyk-scheduler",
  "tachyk-store",
  "tachyk-wal",
@@ -1693,6 +1696,7 @@ dependencies = [
 name = "tachyk-wal"
 version = "0.3.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "crc32fast",
  "crossbeam-channel",

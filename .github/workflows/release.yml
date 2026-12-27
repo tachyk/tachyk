@@ -73,11 +73,13 @@ jobs:
           output-file: dist-release/tachyk-${{ github.ref_name }}-sbom.spdx.json
           upload-artifact: false
           upload-release-assets: false
+      - name: cyclonedx sbom and slsa provenance
+        run: ./scripts/generate-sbom-provenance.sh --out-dir dist-release --version "$GITHUB_REF_NAME" dist-release/*.tar.gz dist-release/SHA256SUMS
       - uses: sigstore/cosign-installer@v3
       - name: sign
         working-directory: dist-release
         run: |
-          for f in SHA256SUMS tachyk-*-sbom.spdx.json; do
+          for f in SHA256SUMS tachyk-*-sbom.spdx.json tachyk-*.cdx.json tachyk-*.intoto.jsonl; do
             cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
           done
       - uses: actions/attest-build-provenance@v2
@@ -86,10 +88,12 @@ jobs:
             dist-release/*.tar.gz
             dist-release/SHA256SUMS
             dist-release/*.spdx.json
+            dist-release/*.cdx.json
+            dist-release/*.intoto.jsonl
       - env:
           GH_TOKEN: ${{ github.token }}
         working-directory: dist-release
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes *.tar.gz SHA256SUMS *.spdx.json *.sigstore.json
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes *.tar.gz SHA256SUMS *.spdx.json *.cdx.json *.intoto.jsonl *.sigstore.json
 
   build-macos:
     runs-on: macos-latest
@@ -186,14 +190,20 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/download-artifact@v8
         with:
           name: darwin
       - run: sha256sum *.tar.gz > SHA256SUMS-darwin
+      - name: cyclonedx sbom and slsa provenance
+        run: |
+          ./scripts/generate-sbom-provenance.sh --out-dir . --version "$GITHUB_REF_NAME" *.tar.gz SHA256SUMS-darwin
+          mv "tachyk-${GITHUB_REF_NAME#v}.intoto.jsonl" "tachyk-${GITHUB_REF_NAME#v}-darwin.intoto.jsonl"
       - uses: sigstore/cosign-installer@v3
       - name: sign
         run: |
-          for f in SHA256SUMS-darwin; do
+          for f in SHA256SUMS-darwin tachyk-*.intoto.jsonl; do
             cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
           done
       - uses: actions/attest-build-provenance@v2
@@ -201,6 +211,7 @@ jobs:
           subject-path: |
             *.tar.gz
             SHA256SUMS-darwin
+            *-darwin.intoto.jsonl
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber *.tar.gz SHA256SUMS-darwin *.sigstore.json
+        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber *.tar.gz SHA256SUMS-darwin *-darwin.intoto.jsonl *.sigstore.json

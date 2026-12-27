@@ -113,6 +113,12 @@ enum Commands {
         /// Optional embedded live web dashboard HTTP listen address (e.g. 127.0.0.1:8080).
         #[arg(long)]
         dashboard: Option<std::net::SocketAddr>,
+        /// Cluster-wide IPv4 pod CIDR from which per-node pod CIDRs are carved.
+        #[arg(long, env = "TACHYK_CLUSTER_CIDR", default_value = "10.244.0.0/16")]
+        cluster_cidr: String,
+        /// Prefix length of the pod CIDR assigned to each node.
+        #[arg(long, env = "TACHYK_NODE_CIDR_MASK_SIZE", default_value_t = 24)]
+        node_cidr_mask_size: u8,
     },
     /// Pull and unpack OCI container images into the local content-addressed rootfs cache.
     Image {
@@ -237,6 +243,18 @@ enum Commands {
         /// Persist pod status transitions durably (fdatasync) on the server.
         #[arg(long)]
         durable: bool,
+        /// Pod network overlay: none | vxlan | wireguard (default none: single-node, no overlay overhead).
+        #[arg(long, env = "TACHYK_OVERLAY_MODE")]
+        overlay_mode: Option<String>,
+        /// Underlay parent interface for the VXLAN overlay.
+        #[arg(long, env = "TACHYK_OVERLAY_INTERFACE")]
+        overlay_interface: Option<String>,
+        /// Overlay UDP port (VXLAN: 4789 or 8472; WireGuard listen port, default 51820).
+        #[arg(long, env = "TACHYK_OVERLAY_PORT")]
+        overlay_port: Option<u16>,
+        /// File holding the local WireGuard private key (required for --overlay-mode wireguard).
+        #[arg(long, env = "TACHYK_OVERLAY_WG_KEY_FILE")]
+        overlay_wg_key_file: Option<PathBuf>,
     },
     /// Benchmark end-to-end Pod cold-start (Put -> Scheduled -> Agent Spawn -> Running -> Succeeded).
     BenchAgent {
@@ -315,6 +333,18 @@ enum Commands {
         /// Worker pod working directory.
         #[arg(long)]
         work_dir: Option<PathBuf>,
+        /// Pod network overlay: none | vxlan | wireguard (default none: single-node, no overlay overhead).
+        #[arg(long, env = "TACHYK_OVERLAY_MODE")]
+        overlay_mode: Option<String>,
+        /// Underlay parent interface for the VXLAN overlay.
+        #[arg(long, env = "TACHYK_OVERLAY_INTERFACE")]
+        overlay_interface: Option<String>,
+        /// Overlay UDP port (VXLAN: 4789 or 8472; WireGuard listen port, default 51820).
+        #[arg(long, env = "TACHYK_OVERLAY_PORT")]
+        overlay_port: Option<u16>,
+        /// File holding the local WireGuard private key (required for --overlay-mode wireguard).
+        #[arg(long, env = "TACHYK_OVERLAY_WG_KEY_FILE")]
+        overlay_wg_key_file: Option<PathBuf>,
         /// Existing Raft cluster peer address (host:port) to send the join RPC to.
         #[arg(long)]
         peer: Option<std::net::SocketAddr>,
@@ -401,6 +431,31 @@ enum Commands {
     },
 }
 
+/// Merges overlay CLI flags with environment defaults.
+fn overlay_settings_from_cli(
+    mode: Option<String>,
+    interface: Option<String>,
+    port: Option<u16>,
+    wg_key_file: Option<PathBuf>,
+    node_ip: Option<&str>,
+) -> Result<tachyk_agent::overlay_sync::OverlaySettings, String> {
+    let mut settings = tachyk_agent::overlay_sync::OverlaySettings::from_env()?;
+    if let Some(m) = mode {
+        settings.mode = m.parse()?;
+    }
+    if interface.is_some() {
+        settings.interface = interface;
+    }
+    if port.is_some() {
+        settings.port = port;
+    }
+    if wg_key_file.is_some() {
+        settings.wg_private_key_file = wg_key_file;
+    }
+    settings.node_ip = node_ip.and_then(|ip| ip.trim().parse().ok());
+    Ok(settings)
+}
+
 fn main() {
     tachyk_security::install_default_crypto_provider();
     let cli = Cli::parse();
@@ -433,7 +488,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             k8s_http,
             k8s_tokens,
             dashboard,
+            cluster_cidr,
+            node_cidr_mask_size,
         } => {
+            let node_cidr_cfg =
+                tachyk_compat::node_cidr::NodeCidrConfig::new(&cluster_cidr, node_cidr_mask_size)?;
+            tachyk_compat::node_cidr::configure_node_cidrs(node_cidr_cfg);
             let caps = tachyk_api::probe_and_apply_process_tuning(mlock);
             let endpoint = Endpoint::parse(&listen)?;
             let wal_cfg = tachyk_wal::WalConfig {
@@ -751,7 +811,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             work_dir,
             heartbeat_ms,
             durable,
+            overlay_mode,
+            overlay_interface,
+            overlay_port,
+            overlay_wg_key_file,
         } => {
+            agent_cli::set_overlay_cli(overlay_settings_from_cli(
+                overlay_mode,
+                overlay_interface,
+                overlay_port,
+                overlay_wg_key_file,
+                None,
+            )?);
             let addr = cli
                 .addr
                 .ok_or("--addr <uds|tcp> is required for tachyk agent")?;
@@ -822,10 +893,21 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             node_ip,
             runtime,
             work_dir,
+            overlay_mode,
+            overlay_interface,
+            overlay_port,
+            overlay_wg_key_file,
             peer,
             node_id,
             raft_addr,
         } => {
+            agent_cli::set_overlay_cli(overlay_settings_from_cli(
+                overlay_mode,
+                overlay_interface,
+                overlay_port,
+                overlay_wg_key_file,
+                node_ip.as_deref(),
+            )?);
             if let Some(target_url) = url {
                 let clean_addr = target_url
                     .trim()

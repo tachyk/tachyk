@@ -13,8 +13,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tachyk_wal::format::{SnapshotEntry, WalOp};
-use tachyk_wal::{
-    DurabilityToken, RecoveryStats, SnapshotStats, Wal, WalConfig, WalError, WalRuntimeInfo,
+use tachyk_wal::{DurabilityToken, RecoveryStats, SnapshotStats, Wal, WalError, WalRuntimeInfo};
+pub use tachyk_wal::{
+    KmsError, KmsProvider, LocalKekProvider, WalConfig, WrappedDek, ZeroizingKey,
 };
 use thiserror::Error;
 use tokio::sync::broadcast;

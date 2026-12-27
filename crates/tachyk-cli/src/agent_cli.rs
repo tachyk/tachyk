@@ -9,6 +9,49 @@ use tachyk_scheduler::{
 };
 use tachyk_store::WatchEventKind;
 
+/// Overlay settings set from CLI flags; fall back to environment variables.
+static OVERLAY_CLI: std::sync::OnceLock<tachyk_agent::overlay_sync::OverlaySettings> =
+    std::sync::OnceLock::new();
+
+/// Records overlay flags parsed by the CLI before the agent starts.
+pub fn set_overlay_cli(settings: tachyk_agent::overlay_sync::OverlaySettings) {
+    let _ = OVERLAY_CLI.set(settings);
+}
+
+fn overlay_settings() -> tachyk_agent::overlay_sync::OverlaySettings {
+    match OVERLAY_CLI.get() {
+        Some(s) => s.clone(),
+        None => tachyk_agent::overlay_sync::OverlaySettings::from_env().unwrap_or_else(|err| {
+            eprintln!("overlay: {err}; overlay disabled");
+            Default::default()
+        }),
+    }
+}
+
+/// Runs the agent until Ctrl-C, with overlay peer sync alongside it when enabled.
+async fn run_with_overlay(
+    agent: std::sync::Arc<NodeAgent>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let overlay = agent.start_overlay()?;
+    if overlay.is_some() {
+        println!(
+            "overlay sync started: mode={} node={}",
+            overlay_settings().mode.as_str(),
+            agent.node_name()
+        );
+    }
+    let result = std::sync::Arc::clone(&agent)
+        .run(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await;
+    if let Some(handle) = overlay {
+        handle.shutdown().await;
+    }
+    result?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_agent_command_with_ip(
     addr: String,
@@ -39,6 +82,7 @@ pub async fn run_agent_command_with_ip(
         heartbeat_interval: Duration::from_millis(heartbeat_ms.max(250)),
         grace_period: Duration::from_secs(2),
         durable_status_updates: durable,
+        overlay: overlay_settings(),
     };
 
     let agent = NodeAgent::new(cfg)?;
@@ -55,12 +99,7 @@ pub async fn run_agent_command_with_ip(
         caps.cgroups_v2_mounted,
         caps.cgroups_v2_writable,
     );
-    agent
-        .run(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
-    Ok(())
+    run_with_overlay(agent).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -87,6 +126,7 @@ pub async fn run_agent_command(
         heartbeat_interval: Duration::from_millis(heartbeat_ms.max(250)),
         grace_period: Duration::from_secs(2),
         durable_status_updates: durable,
+        overlay: overlay_settings(),
     };
 
     {
@@ -104,12 +144,7 @@ pub async fn run_agent_command(
             caps.cgroups_v2_mounted,
             caps.cgroups_v2_writable,
         );
-        agent
-            .run(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
-            .await?;
-        Ok(())
+        run_with_overlay(agent).await
     }
 }
 
