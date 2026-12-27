@@ -123,10 +123,16 @@ tachyk join --url 10.0.0.10:7443 --wg-auto-mesh
 # Worker node behind NAT opting into the control-plane relay fallback
 tachyk join --url 10.0.0.10:7443 --wg-auto-mesh --wg-relay --wg-relay-addr 203.0.113.10:51821
 ```
+## 9. Pure-Rust Netlink Cutover & eBPF Dataplane (`--ebpf-lb`, `--ebpf-policy`)
 
-## 9. CLI Commands & Tests
+- **Netlink Overlay Cutover (`NetlinkExecutor` in `crates/tachyk-net/src/overlay.rs`):** Executes VXLAN interface creation, MTU/UP state, `AF_BRIDGE` FDB entries, permanent ARP neighbors, IPv4 routes (`NETLINK_ROUTE`), and WireGuard device/peer configuration (`NETLINK_GENERIC` `WG_CMD_SET_DEVICE`) directly over `AF_NETLINK`, falling back transparently to `LinuxExecutor` when netlink is unavailable. Tracked via `tachyk_netlink_overlay_ops_total{mode="netlink"|"fallback"}`.
+- **Atomic `nf_tables` Service Proxy Cutover (`crates/tachyk-net/src/service_proxy.rs`):** `ServiceProxyReconciler` prioritizes eBPF Service LB (when `--ebpf-lb` is enabled and attached), then pure-Rust `AF_NETLINK` `NETLINK_NETFILTER` atomic batch commits (`render_nftables_batch` + `NftNetlinkClient::commit_batch`), and finally `iptables-restore` as a probed fallback. Tracked via `tachyk_service_proxy_commits_total{backend="ebpf"|"netlink_nftables"|"iptables_fallback"}`.
+- **eBPF Service Load Balancing (`crates/tachyk-net/src/ebpf_lb.rs`, `tachyk net --ebpf-lb`):** Pure-Rust `cgroup/connect4`, `cgroup/connect6`, and `sockops` BPF bytecode loaded via `bpf(2)` for ClusterIP and NodePort translation with automatic fallback to netlink `nf_tables`. Tracked via `tachyk_ebpf_lb_syncs_total{mode}`, `tachyk_ebpf_lb_services_active`, and `tachyk_ebpf_lb_backends_active`.
+- **eBPF NetworkPolicy Enforcement (`crates/tachyk-net/src/ebpf_policy.rs`, `tachyk net --ebpf-policy`):** Compiles `NetworkPolicyEngine` verdicts into BPF policy and endpoint-state maps, probing Linux 6.6+ TCX hooks, classic TC (`SCHED_CLS`), `cgroup_skb`, and automatic userspace fallback in order. Verified by the NetworkPolicy conformance suite in `crates/tachyk-net/tests/network_policy_conformance.rs` and tracked via `tachyk_ebpf_policy_packets_total{direction,verdict}`, `tachyk_ebpf_policy_syncs_total{hook}`, and `tachyk_ebpf_policy_rules_active`.
+
+## 10. CLI Commands & Tests
 
 - `tachyk svc create|get|list|delete|endpoints ...`
-- `tachyk net --addr <uds|tcp> --dns-bind <ip:port> --proxy-bind <ip:port> [--proxy-service <ns/name>]`
+- `tachyk net --addr <uds|tcp> --dns-bind <ip:port> [--proxy-bind <ip:port>] [--proxy-service <ns/name>] [--sockmap] [--ebpf-lb] [--ebpf-policy]`
 - `tachyk bench-net --addr <uds|tcp> --dns-addr <ip:port> --proxy-addr <ip:port> ...`
-- Verified by unit, E2E, and CNI 1.0.0 conformance tests in `crates/tachyk-net/src/`, `crates/tachyk-net/tests/net_e2e.rs`,  `crates/tachyk-net/tests/cni_conformance.rs`, `crates/tachyk-net/tests/wg_mesh_e2e.rs`, and `crates/tachyk-compat/tests/wg_mesh_http.rs`.
+- Verified by unit, E2E, CNI 1.0.0 conformance, WireGuard auto-mesh, and NetworkPolicy conformance tests in `crates/tachyk-net/src/`, `crates/tachyk-net/tests/net_e2e.rs`, `crates/tachyk-net/tests/cni_conformance.rs`, `crates/tachyk-net/tests/wg_mesh_e2e.rs`, `crates/tachyk-compat/tests/wg_mesh_http.rs`, and `crates/tachyk-net/tests/network_policy_conformance.rs`.

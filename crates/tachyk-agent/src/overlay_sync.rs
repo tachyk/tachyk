@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tachyk_api::{Client, Endpoint};
 use tachyk_net::cni::IpamAllocator;
 use tachyk_net::overlay::{
-    DEFAULT_WG_LISTEN_PORT, K8S_NODES_PREFIX, LinuxExecutor, OverlayBackend, OverlayConfig,
+    DEFAULT_WG_LISTEN_PORT, K8S_NODES_PREFIX, NetlinkExecutor, OverlayBackend, OverlayConfig,
     OverlayExecutor, OverlayPlan, OverlayReconciler, VXLAN_PORT_IANA, apply_plan, diff_plans,
     run_overlay_sync,
 };
@@ -372,7 +372,7 @@ pub fn start_overlay(
             keypair,
             settings.wg_relay,
             settings.wg_relay_addr,
-            LinuxExecutor,
+            NetlinkExecutor::new(),
             ipam,
         )));
     }
@@ -383,7 +383,7 @@ pub fn start_overlay(
         endpoint,
         node_name,
         reconciler,
-        LinuxExecutor,
+        NetlinkExecutor::new(),
         ipam,
     )))
 }
