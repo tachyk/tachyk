@@ -1375,6 +1375,7 @@ pub(crate) fn handle_pod_exec_or_attach(
                         &store_owned,
                         node_name,
                         &target,
+                        Some((&ns_owned, &name_owned, container.as_deref())),
                         command,
                         stdin,
                         stdout,
@@ -1444,6 +1445,7 @@ async fn run_remote_exec_session<IO>(
     store: &Store,
     node_name: &str,
     target: &OciExecTarget,
+    pod_ref: Option<(&str, &str, Option<&str>)>,
     command: Vec<String>,
     stdin: bool,
     stdout: bool,
@@ -1484,6 +1486,9 @@ async fn run_remote_exec_session<IO>(
         stdout,
         stderr,
         timeout_secs: 30,
+        namespace: pod_ref.map(|(ns, _, _)| ns.to_string()),
+        pod_name: pod_ref.map(|(_, pod, _)| pod.to_string()),
+        container_name: pod_ref.and_then(|(_, _, c)| c.map(ToString::to_string)),
     };
     let Ok(req_bytes) = serde_json::to_vec(&wire_req) else {
         let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
@@ -2869,6 +2874,7 @@ mod exec_tests {
                 &store_srv,
                 "node-2",
                 &target,
+                None,
                 vec!["cat".to_string()],
                 true,
                 true,
@@ -3179,6 +3185,7 @@ mod exec_tests {
                 &srv_store,
                 "worker-2",
                 &target,
+                None,
                 vec![
                     "/bin/sh".to_string(),
                     "-c".to_string(),

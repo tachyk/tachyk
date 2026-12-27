@@ -1318,7 +1318,7 @@ impl NodeAgent {
                 let _ = wait_for_oci_state_ready(
                     &mut child,
                     oci_cleanup.as_ref(),
-                    Duration::from_millis(500),
+                    Duration::from_millis(2000),
                 )
                 .await;
                 let started_at_ms = now_ms();
@@ -1916,7 +1916,7 @@ impl NodeAgent {
                     let _ = wait_for_oci_state_ready(
                         &mut child,
                         oci_cleanup.as_ref(),
-                        Duration::from_millis(500),
+                        Duration::from_millis(2000),
                     )
                     .await;
 
@@ -2115,6 +2115,17 @@ impl NodeAgent {
                         &log_file,
                     );
 
+                    {
+                        let mut guard = statuses_c.lock().await;
+                        if let Some(st) = guard.get_mut(idx) {
+                            st.oci_binary = None;
+                            st.oci_container_id = None;
+                            st.oci_root = None;
+                        }
+                    }
+                    agent
+                        .publish_container_statuses(&key_c, &pod_state_c, &statuses_c)
+                        .await;
                     if let Some((bin, cid, oci_root)) = &oci_cleanup {
                         let _ = std::process::Command::new(bin)
                             .arg("--root")
@@ -2396,7 +2407,7 @@ impl NodeAgent {
                                             let _ = wait_for_oci_state_ready(
                                                 &mut child,
                                                 oci_cleanup.as_ref(),
-                                                Duration::from_millis(500),
+                                                Duration::from_millis(2000),
                                             )
                                             .await;
                                             {
@@ -2703,7 +2714,7 @@ impl NodeAgent {
             let _ = wait_for_oci_state_ready(
                 &mut child,
                 oci_cleanup.as_ref(),
-                Duration::from_millis(500),
+                Duration::from_millis(2000),
             )
             .await;
 
@@ -2947,6 +2958,74 @@ impl NodeAgent {
                 };
             }
 
+            let should_restart = match pod.runtime_spec.restart_policy {
+                RestartPolicy::Never => false,
+                RestartPolicy::OnFailure => exit_code != 0,
+                RestartPolicy::Always => true,
+            };
+
+            if should_restart {
+                let next_restarts = pod.runtime_status.restarts.saturating_add(1);
+                let last_term = ContainerLastTerminated {
+                    exit_code,
+                    reason: pod.runtime_status.reason.clone(),
+                    message: pod.runtime_status.message.clone(),
+                    started_at_ms: pod.runtime_status.started_at_ms,
+                    finished_at_ms: pod.runtime_status.finished_at_ms,
+                };
+                let status_vec = vec![ContainerRuntimeStatus {
+                    name: container_name.clone(),
+                    image: container_image.clone(),
+                    state: "waiting".to_string(),
+                    ready: false,
+                    started: false,
+                    restart_count: next_restarts,
+                    exit_code: Some(exit_code),
+                    reason: Some("CrashLoopBackOff".to_string()),
+                    message: pod.runtime_status.message.clone(),
+                    started_at_ms: pod.runtime_status.started_at_ms,
+                    finished_at_ms: pod.runtime_status.finished_at_ms,
+                    log_path: Some(stderr_log.to_string_lossy().into_owned()),
+                    oci_binary: None,
+                    oci_container_id: None,
+                    oci_root: None,
+                    last_terminated: Some(last_term),
+                }];
+                if let Ok(raw) = serde_json::to_vec(&status_vec) {
+                    self.report_raw_kv(
+                        &format!("pod_containers/{}/{}", pod.namespace, pod.name),
+                        &raw,
+                    )
+                    .await;
+                }
+            } else {
+                let status_vec = vec![ContainerRuntimeStatus {
+                    name: container_name.clone(),
+                    image: container_image.clone(),
+                    state: "terminated".to_string(),
+                    ready: false,
+                    started: false,
+                    restart_count: pod.runtime_status.restarts,
+                    exit_code: Some(exit_code),
+                    reason: pod.runtime_status.reason.clone(),
+                    message: pod.runtime_status.message.clone(),
+                    started_at_ms: pod.runtime_status.started_at_ms,
+                    finished_at_ms: pod.runtime_status.finished_at_ms,
+                    log_path: Some(stderr_log.to_string_lossy().into_owned()),
+                    oci_binary: None,
+                    oci_container_id: None,
+                    oci_root: None,
+                    last_terminated: None,
+                }];
+                if let Ok(raw) = serde_json::to_vec(&status_vec) {
+                    self.report_raw_kv(
+                        &format!("pod_containers/{}/{}", pod.namespace, pod.name),
+                        &raw,
+                    )
+                    .await;
+                }
+            }
+
             if let Some((bin, cid, oci_root)) = &oci_cleanup {
                 let _ = std::process::Command::new(bin)
                     .arg("--root")
@@ -2960,12 +3039,6 @@ impl NodeAgent {
                 unmount_overlay_rootfs(merged);
             }
             cleanup_pod_cgroup(cgroup_dir.as_deref());
-
-            let should_restart = match pod.runtime_spec.restart_policy {
-                RestartPolicy::Never => false,
-                RestartPolicy::OnFailure => exit_code != 0,
-                RestartPolicy::Always => true,
-            };
 
             if !should_restart {
                 pod.phase = if exit_code == 0 {
@@ -3198,9 +3271,46 @@ async fn execute_remote_exec_request(
     let mut seq: u64 = 0;
     let out_prefix = format!("{POD_EXEC_OUT_PREFIX}{}/", req.req_id);
 
-    let resolved_root =
-        crate::streams::detect_oci_container_root(&req.container_id, req.root.as_deref())
-            .or_else(|| req.root.clone().filter(|s| !s.is_empty()));
+    let mut effective_cid = req.container_id.clone();
+    let mut effective_root = req.root.clone().filter(|s| !s.is_empty());
+    let mut resolved_root =
+        crate::streams::detect_oci_container_root(&effective_cid, effective_root.as_deref());
+    if resolved_root.is_none() {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        loop {
+            if let (Some(ns), Some(pod_name)) = (req.namespace.as_deref(), req.pod_name.as_deref())
+                && let Ok(Some(entry)) = out_cli
+                    .get(format!("pod_containers/{ns}/{pod_name}").as_bytes())
+                    .await
+                && let Ok(statuses) = serde_json::from_slice::<Vec<ContainerRuntimeStatus>>(&entry.value)
+            {
+                let matched = match req.container_name.as_deref().filter(|s| !s.is_empty()) {
+                    Some(cname) => statuses.iter().find(|s| s.name == cname),
+                    None => statuses.first(),
+                };
+                if let Some(st) = matched
+                    && let Some(ref cid) = st.oci_container_id
+                    && !cid.is_empty()
+                {
+                    effective_cid = cid.clone();
+                    if let Some(ref r) = st.oci_root
+                        && !r.is_empty()
+                    {
+                        effective_root = Some(r.clone());
+                    }
+                }
+            }
+            resolved_root = crate::streams::detect_oci_container_root(
+                &effective_cid,
+                effective_root.as_deref(),
+            );
+            if resolved_root.is_some() || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    let resolved_root = resolved_root.or(effective_root);
     let mut argv = Vec::with_capacity(req.command.len() + 5);
     argv.push(req.binary);
     if let Some(ref root) = resolved_root {
@@ -3208,7 +3318,7 @@ async fn execute_remote_exec_request(
         argv.push(root.clone());
     }
     argv.push("exec".to_string());
-    argv.push(req.container_id);
+    argv.push(effective_cid);
     argv.extend(req.command);
 
     let mut exec_req = ExecRequest::new(argv);
