@@ -114,10 +114,38 @@ async fn spawn_mock_acme_server(
     let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
 
+    let mut ca_params_for_issuer = CertificateParams::default();
+    ca_params_for_issuer.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let mut dn2 = DistinguishedName::new();
+    dn2.push(DnType::CommonName, "tachyk-test-acme-ca");
+    ca_params_for_issuer.distinguished_name = dn2;
+    let ca_key_for_issuer = KeyPair::from_pem(&ca_key.serialize_pem()).unwrap();
+    let acme_issuer = Issuer::new(ca_params_for_issuer, ca_key_for_issuer);
+    let srv_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let srv_params =
+        CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()]).unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &acme_issuer).unwrap();
+    let srv_certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(srv_cert.pem().as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+    let srv_key_der =
+        rustls::pki_types::PrivateKeyDer::from_pem_slice(srv_key.serialize_pem().as_bytes())
+            .unwrap();
+    let acme_tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(srv_certs, srv_key_der)
+    .unwrap();
+    let acme_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(acme_tls_cfg));
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let state = Arc::new(MockAcmeState {
-        base_url: format!("http://{addr}"),
+        base_url: format!("https://{addr}"),
         gw_http_addr,
         ca_cert_pem: ca_cert.pem(),
         ca_key_pem: ca_key.serialize_pem(),
@@ -134,9 +162,11 @@ async fn spawn_mock_acme_server(
                 _ = &mut rx => break,
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { break };
+                    let acc = acme_acceptor.clone();
                     let st_conn = Arc::clone(&st);
                     tokio::spawn(async move {
-                        let io = TokioIo::new(stream);
+                        let Ok(tls_stream) = acc.accept(stream).await else { return };
+                        let io = TokioIo::new(tls_stream);
                         let svc = service_fn(move |req| {
                             handle_mock_acme(req, Arc::clone(&st_conn))
                         });
@@ -563,7 +593,7 @@ async fn live_gateway_proxy_weighted_split_redirect_headers_and_acme_tls() {
             poll_interval: Duration::from_millis(20),
             max_poll_attempts: 20,
             encryption_key: Some(enc_key),
-            custom_ca_pem: None,
+            custom_ca_pem: Some(acme_srv.ca_cert_pem.clone()),
             node_id: "node-1".to_string(),
         },
         Arc::clone(&store),
