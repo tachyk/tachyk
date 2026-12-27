@@ -1517,6 +1517,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "parking_lot",
+ "reqwest",
  "rustls",
  "serde",
  "serde-saphyr",
