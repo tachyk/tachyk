@@ -285,6 +285,7 @@ cargo xtask docs-check  # documentation drift gate
 
 ## Documentation
 
+- [Roadmap](ROADMAP.md) (Linux kernel performance phases, disaster recovery and backups, conformance, security, and ecosystem)
 - [Kubernetes 1.38 API Conformance](docs/conformance.md) (58/58 live HTTP/1.1 + HTTP/2 API checks, `hydrophone` runner instructions)
 - [Store and WAL](docs/store-and-wal.md)
 - [Raft High Availability](docs/raft-ha.md)

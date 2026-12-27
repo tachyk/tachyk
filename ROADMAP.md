@@ -1,0 +1,103 @@
+# tachyk Roadmap
+
+This roadmap lists what the open-source `tachyk` project has shipped and what comes next. It covers three tracks:
+
+1. [Linux kernel performance and security](#1-linux-kernel-performance-and-security)
+2. [Disaster recovery, backups, and state operations](#2-disaster-recovery-backups-and-state-operations)
+3. [Conformance, security, and ecosystem](#3-conformance-security-and-ecosystem)
+
+Status labels:
+
+- **Shipped**: merged to `main`.
+- **Remaining**: part of a phase that has started, not merged yet.
+- **Planned**: not started.
+- **Gated**: only started when measurements show a real need.
+
+Roadmap items are goals, not release commitments. Dates and scope can change. Performance and security changes land only with tests and, where the change targets speed, a measured A/B comparison on the exact commit.
+
+## 1. Linux kernel performance and security
+
+`tachyk` already relies on several Linux kernel features: an `io_uring` write-ahead log (`SQPOLL`, registered buffers, `DEFER_TASKRUN`, `RWF_DSYNC`), `SO_REUSEPORT`, `TCP_NODELAY`, per-pod `overlayfs`, cgroup v2 sampling, and `MADV_HUGEPAGE`. The phases below extend that baseline. Every feature is probed at startup and falls back to the current behavior when the kernel, capabilities, or configuration do not support it. See [Linux Kernel Tuning](docs/kernel-tuning.md) for the current baseline.
+
+### Phase 1: Quick wins
+
+Small, low-risk changes with measurable results. Most of this phase shipped in [PR #29](https://github.com/tachyk/tachyk/pull/29).
+
+| Item | Change | Status |
+| --- | --- | --- |
+| 1.1 | Real `splice(2)` bidirectional L4 TCP forwarding with a runtime `pipe2` + `splice(2)` probe and fallback to `tokio::io::copy_bidirectional` | Shipped (PR #29) |
+| 1.2 | cgroup v2 and PSI sampling: `cpu.stat`, `memory.events`, aggregated `io.stat`, and `/proc/pressure/{cpu,memory,io}` | Shipped (PR #29) |
+| 1.3 | Built-in Prometheus `/metrics` for the node agent and kernel series on the `tachyk serve` `/metrics` endpoint | Shipped (PR #29) |
+| 1.4 | `pidfd_open(2)` / `pidfd_send_signal(2)` container exit monitoring and signalling | Shipped (PR #29) |
+| 1.5 | Landlock LSM ABI version probe | Shipped (PR #29) |
+| 1.5 | Active Landlock self-sandboxing for `tachyk serve` and `tachyk agent` after startup, restricting filesystem access to the WAL directory, data directory, certificates, and sockets | Remaining |
+| 1.6 | `ZeroizingKey` backed by page-aligned anonymous `mmap` with `MADV_DONTDUMP` and best-effort `mlock` | Shipped (PR #29) |
+| 1.7 | `overlayfs` `metacopy=on` for pod root filesystems, with automatic fallback | Shipped (PR #29) |
+| 1.8 | `FICLONE` reflink, then `copy_file_range(2)`, then byte copy for layer and root filesystem duplication | Shipped (PR #29) |
+| 1.9 | Wire the existing `SockmapDataplane` (eBPF `SOCKMAP` / `SK_MSG`) into `tachyk net` behind an opt-in flag, with the userspace proxy as fallback | Remaining |
+
+### Phase 2: Core differentiators
+
+Larger changes that remove userspace overhead and external command dependencies.
+
+| Item | Change | Status |
+| --- | --- | --- |
+| 2.1 | Pure-Rust netlink: `rtnetlink` and nf_tables replace calls to `ip`, `bridge`, `wg`, `iptables`, and `iptables-restore` for the overlay network and Service NAT, keeping the command path as a probed fallback | Planned |
+| 2.2 | eBPF Service load balancing for ClusterIP and NodePort through `cgroup/connect4` / `connect6` and `sockops` programs written with `aya`, with fallback to netlink nf_tables | Planned |
+| 2.3 | eBPF NetworkPolicy enforcement on TCX hooks (TC on older kernels) or cgroup hooks, driven by the existing policy verdicts, and passing NetworkPolicy conformance | Planned |
+| 2.4 | `composefs` / `EROFS` image store with `fs-verity` and shared content-addressed backing files | Planned |
+| 2.5 | idmapped mounts (`mount_setattr` + `MOUNT_ATTR_IDMAP`) for `fsGroup` and persistent volume ownership instead of recursive `chown` | Planned |
+| 2.6 | PSI-triggered eviction and scheduling hints, reacting to sustained pressure rather than single spikes | Planned |
+
+### Phase 3: Moonshots
+
+Started only when measurements show that the current path is the bottleneck.
+
+| Item | Change | Status |
+| --- | --- | --- |
+| 3.1 | kTLS offload for the API server, watch fan-out, and Raft mTLS in non-FIPS builds; FIPS builds keep TLS in userspace inside the validated module | Gated |
+| 3.2 | XDP fast path for NodePort and LoadBalancer traffic on supported network interfaces | Gated |
+| 3.3 | `io_uring` network receive with provided buffer rings for large watch fan-out | Gated |
+| 3.4 | `memfd_secret` storage for key material as optional hardening | Gated |
+
+### Out of scope
+
+These kernel features were evaluated and are not planned, because they bring no demonstrated benefit for `tachyk` or add risk: `sched_ext`, `futex_waitv`, `MSG_ZEROCOPY` for watch fan-out, `TCP_FASTOPEN`, THP `always`, `mseal`, and XDP for the control plane. Metrics stay built into `tachyk serve` and `tachyk agent`; there is no separate exporter process.
+
+## 2. Disaster recovery, backups, and state operations
+
+### Shipped and verified
+
+| Capability | Details |
+| --- | --- |
+| S3-compatible PITR backups | `tachyk backup --dest <s3://bucket/prefix \| file:///path/to/backup>` archives snapshots and WAL segments with a manifest and CRC32 integrity checks. |
+| WAL snapshots | Atomic binary snapshots with CRC32, followed by WAL compaction; recovery replays valid WAL frames and truncates torn tails. |
+| Full cluster restore | `tachyk restore --src <uri> [--target-rev <N> \| --target-time <RFC3339>]` restores to the latest state, an exact revision, or a point in time. |
+| Raft quorum and split-brain protection | Mutating requests on a minority node that has lost quorum fail with `503 Service Unavailable` instead of being accepted, and the minority reconciles with the majority after the partition heals ([PR #30](https://github.com/tachyk/tachyk/pull/30)). Pre-vote and leader-lease checks prevent stale reads and split-brain writes. |
+
+See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raft-ha.md).
+
+### Upcoming
+
+| Capability | Details | Target |
+| --- | --- | --- |
+| Named snapshots, diff, and atomic rollback | Save named point-in-time snapshots of cluster state, compare live state with a snapshot, and atomically restore a snapshot while keeping revisions monotonic, emitting watch events, and creating a safety snapshot before each rollback. Implemented with `tachyk rollback` subcommands; queued for review. | Next |
+| `tachyk migrate` | Live migration of workloads and state between nodes or clusters. | v0.5.0 |
+| `tachyk replay` | Replay WAL history and incident timelines for recovery analysis and debugging. | v0.5.0 |
+| Multi-cluster DR federation | Disaster recovery across clusters, with failover to a standby cluster. | v0.6.0 |
+
+## 3. Conformance, security, and ecosystem
+
+| Area | Details | Status |
+| --- | --- | --- |
+| Kubernetes 1.38 API compatibility | Live HTTP/1.1 and HTTP/2 API conformance checks, documented in [Kubernetes 1.38 API Conformance](docs/conformance.md). | Shipped |
+| CNCF Kubernetes 1.38 conformance | Pass and publish the official CNCF conformance suite (467 `[Conformance]` specs) run with `hydrophone` on a multi-node cluster, and keep it passing on later releases. | Target |
+| OpenSSF Scorecard | Scorecard workflow on `main` with results published to code scanning and api.scorecard.dev. | Shipped |
+| Cosign and SLSA release signing | Keyless Cosign signatures and SLSA provenance for release files. Releases `v0.1.0`, `v0.2.1`, and `v0.3.0` are signed retroactively by the `sign-existing-releases.yml` workflow. See [Verifying Release Signatures](README.md#verifying-release-signatures). | Shipped |
+| CI/CD templates | Issue and pull request templates for the repository, and reusable workflow templates for projects that deploy `tachyk`. | Planned |
+| Built-in Prometheus `/metrics` | Prometheus metrics served directly by `tachyk serve` and `tachyk agent`, including kernel, cgroup v2, and PSI series. | Shipped |
+| Grafana dashboards | Published Grafana dashboards built on the built-in `/metrics` series. | Planned |
+
+## Contributing
+
+Proposals and bug reports go to [GitHub Issues](https://github.com/tachyk/tachyk/issues). See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
