@@ -579,7 +579,7 @@ pub(crate) async fn handle_pod_log(
                     )
                     .unwrap_or_default()
                 };
-                let body_text = format_file_log_bytes(&raw, tail_lines);
+                let body_text = format_file_log_bytes(&raw, tail_lines, limit_bytes);
                 if !body_text.is_empty() {
                     let payload = send_chunk(body_text.as_bytes());
                     let _ = write_ws_frame(&mut ws, opcode, &payload).await;
