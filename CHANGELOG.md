@@ -65,6 +65,18 @@ All notable changes are documented here. Format follows
 - Pods report `ContainersNotReady` on container configuration errors in `tachyk-compat`.
 - `PodCertificate` requests use the exact requested lifetime and return proper `maxExpirationSeconds` validation errors in `tachyk-security` and `tachyk-compat`.
 - Pods with the default `ClusterFirst` DNS policy receive the cluster DNS Service in `/etc/resolv.conf` instead of the host resolver, and `ip_forward` and `route_localnet` are enabled for Pod and Service traffic in `tachyk-agent`, `tachyk-compat`, and `tachyk-net`.
+- Remote multi-node `pods/exec` relay in `tachyk-compat` and `tachyk-agent`: `exec` requests for Pods whose OCI container runs on another node are forwarded over the store to the owning worker agent and stream stdin, stdout, stderr, and the exit code back over WebSocket (`v4`/`v5.channel.k8s.io`), while local exec keeps the direct fast path without extra overhead.
+- Multi-node Pod status reports the real node `InternalIP` as `podIP` and `hostIP` instead of `127.0.0.1` in `tachyk-compat`.
+- Upstream DNS discovery reads the `systemd-resolved` upstream resolver file on Ubuntu 24.04, and Cluster DNS DNAT traffic to `10.96.0.10:53` is masqueraded correctly in `tachyk-net`.
+- `kubectl logs --timestamps` prepends RFC 3339 timestamps to disk-backed and synced Pod logs in `tachyk-compat`.
+- OCI cgroup v2 resource limits are wired into container specs, and live in-place Pod resize updates cgroup limits without restarting containers in `tachyk-agent` and `tachyk-compat`.
+- `PodCertificateRequest` objects are issued through the external signer flow, and unlabeled full watch deletes are filtered correctly in `tachyk-compat` and `tachyk-security`.
+- Remaining AdmissionWebhook fixes (timeouts, `pods/attach`, response pruning, and storage migration) and `ValidatingAdmissionPolicy` `namespaceObject` binding in `tachyk-compat`.
+- CRD OpenAPI v2/v3 schema publishing and strict `fieldValidation` handling in `tachyk-compat`.
+- `ResourceQuota` reconciles extended resource, storage, and object count usage and resets stale status in `tachyk-compat`.
+- CRD `ConversionWebhook` conversion on `GET`/`LIST` and on live watch streams before field selector filtering in `tachyk-compat`.
+- StatefulSet reverse-ordinal rolling updates with revision tracking, and Deployment orphan ReplicaSet adoption, proportional scaling, rolling update bounds, and scale-down of the active ReplicaSet in `tachyk-compat`.
+- Volume materialization uses temp files unique per write, `metadata.generation` is preserved across updates, and waiting init containers report `PodInitializing` in `tachyk-agent` and `tachyk-compat`.
 
 ### Changed
 - Replaced the unmaintained `rustls-pemfile` crate with the PEM parser in `rustls-pki-types` (`PemObject`) in `tachyk-security` (RUSTSEC-2025-0134).
