@@ -1947,7 +1947,12 @@ async fn call_webhook(
         }
     })
     .await
-    .map_err(|_| format!("context deadline exceeded (webhook timed out after {}s)", timeout.as_secs()))??;
+    .map_err(|_| {
+        format!(
+            "context deadline exceeded (webhook timed out after {}s)",
+            timeout.as_secs()
+        )
+    })??;
 
     let body_start = resp_bytes
         .windows(4)
@@ -2062,8 +2067,13 @@ pub(crate) async fn call_conversion_webhook(
             let client_cfg = tachyk_security::build_ca_client_tls_config(pem)
                 .map_err(|e| format!("build conversion webhook TLS config: {e}"))?;
             let connector = tokio_rustls::TlsConnector::from(client_cfg);
-            let sni = rustls::pki_types::ServerName::try_from(target.sni_name.clone())
-                .map_err(|e| format!("invalid conversion webhook TLS SNI '{}': {e}", target.sni_name))?;
+            let sni =
+                rustls::pki_types::ServerName::try_from(target.sni_name.clone()).map_err(|e| {
+                    format!(
+                        "invalid conversion webhook TLS SNI '{}': {e}",
+                        target.sni_name
+                    )
+                })?;
             let mut tls_stream = connector
                 .connect(sni, tcp)
                 .await
@@ -2101,7 +2111,12 @@ pub(crate) async fn call_conversion_webhook(
         }
     })
     .await
-    .map_err(|_| format!("context deadline exceeded (conversion webhook timed out after {}s)", timeout.as_secs()))??;
+    .map_err(|_| {
+        format!(
+            "context deadline exceeded (conversion webhook timed out after {}s)",
+            timeout.as_secs()
+        )
+    })??;
 
     let body_start = resp_bytes
         .windows(4)
@@ -3621,13 +3636,17 @@ mod tests {
             let body_pos = req_str.find("\r\n\r\n").unwrap() + 4;
             let review: Value = serde_json::from_str(&req_str[body_pos..]).unwrap();
             let uid = review["request"]["uid"].as_str().unwrap_or("");
-            let desired = review["request"]["desiredAPIVersion"].as_str().unwrap_or("");
+            let desired = review["request"]["desiredAPIVersion"]
+                .as_str()
+                .unwrap_or("");
             let mut converted = Vec::new();
             for obj in review["request"]["objects"].as_array().unwrap() {
                 let mut out = obj.clone();
                 if let Some(m) = out.as_object_mut() {
                     m.insert("apiVersion".to_string(), Value::String(desired.to_string()));
-                    if let Some(hp) = m.remove("hostPort").and_then(|v| v.as_str().map(ToString::to_string))
+                    if let Some(hp) = m
+                        .remove("hostPort")
+                        .and_then(|v| v.as_str().map(ToString::to_string))
                         && let Some((h, p)) = hp.split_once(':')
                     {
                         m.insert("host".to_string(), Value::String(h.to_string()));
@@ -3644,7 +3663,8 @@ mod tests {
                     "result": { "status": "Success" },
                     "convertedObjects": converted
                 }
-            })).unwrap();
+            }))
+            .unwrap();
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 resp_body.len()
@@ -3720,8 +3740,10 @@ mod tests {
                 "validationActions": ["Deny"]
             }
         });
-        reg.upsert_from_object("validatingadmissionpolicies", &policy).unwrap();
-        reg.upsert_from_object("validatingadmissionpolicybindings", &binding).unwrap();
+        reg.upsert_from_object("validatingadmissionpolicies", &policy)
+            .unwrap();
+        reg.upsert_from_object("validatingadmissionpolicybindings", &binding)
+            .unwrap();
 
         let deny_req = AdmissionRequest {
             uid: "u1".to_string(),
@@ -3735,7 +3757,9 @@ mod tests {
             old_object: None,
         };
         let dec = reg.admit_with_store(deny_req, Some(&store)).await;
-        assert!(matches!(dec, AdmissionDecision::Deny { message, .. } if message.contains("too many replicas in prod")));
+        assert!(
+            matches!(dec, AdmissionDecision::Deny { message, .. } if message.contains("too many replicas in prod"))
+        );
     }
 
     #[tokio::test]

@@ -22,8 +22,7 @@ use crate::controllers::{
 };
 use crate::crd::{
     CRD_GROUP_VERSION, CRD_PLURAL, CrdRegistry, apply_schema_defaults, migrate_crd_storage_version,
-    populate_crd_status, prune_unknown_fields,
-    validate_cr_against_schema,
+    populate_crd_status, prune_unknown_fields, validate_cr_against_schema,
 };
 use crate::hpa::{HpaControllerState, spawn_hpa_controller};
 use crate::lifecycle::{
@@ -2233,6 +2232,19 @@ async fn dispatch_request(
             .get("timeoutSeconds")
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|&s| s > 0);
+        let watch_conv_wh = if lookup_builtin_resource(&route.group, route.plural).is_none() {
+            state
+                .crds
+                .lookup_entry(&route.group, route.plural)
+                .and_then(|e| e.conversion_webhook)
+        } else {
+            None
+        };
+        let watch_desired_av = if watch_conv_wh.is_some() {
+            Some(route.group.to_string())
+        } else {
+            crd_version_override.map(str::to_string)
+        };
         return start_watch_stream(
             Arc::clone(&state),
             meta,
@@ -2243,7 +2255,8 @@ async fn dispatch_request(
             allow_bookmarks,
             send_initial_events,
             timeout_seconds,
-            crd_version_override.map(str::to_string),
+            watch_desired_av,
+            watch_conv_wh,
             version,
         );
     }
@@ -3651,15 +3664,11 @@ async fn dispatch_request(
                     }
                 }
                 if !to_convert_objs.is_empty()
-                    && let Ok(converted) = call_conversion_webhook(
-                        conv_wh,
-                        &route.group,
-                        to_convert_objs,
-                        Some(store),
-                    )
-                    .await
+                    && let Ok(converted) =
+                        call_conversion_webhook(conv_wh, &route.group, to_convert_objs, Some(store))
+                            .await
                 {
-                    for (idx, conv_obj) in to_convert_idx.into_iter().zip(converted.into_iter()) {
+                    for (idx, conv_obj) in to_convert_idx.into_iter().zip(converted) {
                         raw_objs[idx] = conv_obj;
                     }
                 }
@@ -3676,8 +3685,7 @@ async fn dispatch_request(
                     apply_schema_defaults(&mut obj, schema);
                 }
                 if (selector.is_empty() || matches_label_selector(&obj, selector))
-                    && (field_selector.is_empty()
-                        || matches_field_selector(&obj, field_selector))
+                    && (field_selector.is_empty() || matches_field_selector(&obj, field_selector))
                 {
                     matched.push(obj);
                 }
@@ -3744,7 +3752,9 @@ async fn dispatch_request(
                 Some(e) => {
                     let raw = trim_ascii_bytes(&e.value);
                     let crd_read_entry = state.crds.lookup_entry(&route.group, route.plural);
-                    let crd_read_schema = crd_read_entry.as_ref().and_then(|entry| entry.schema.clone());
+                    let crd_read_schema = crd_read_entry
+                        .as_ref()
+                        .and_then(|entry| entry.schema.clone());
                     let crd_conv_wh = crd_read_entry
                         .as_ref()
                         .and_then(|entry| entry.conversion_webhook.clone());
@@ -3770,7 +3780,12 @@ async fn dispatch_request(
                         if accepts_table(accept_header.as_deref()) {
                             let table =
                                 build_table_response(&[obj], store.status().revision, None, None);
-                            return json_value_response(StatusCode::OK, &table, version, keep_alive);
+                            return json_value_response(
+                                StatusCode::OK,
+                                &table,
+                                version,
+                                keep_alive,
+                            );
                         }
                         return json_value_response(StatusCode::OK, &obj, version, keep_alive);
                     }
@@ -5459,6 +5474,45 @@ fn finalize_object_deletion(
     true
 }
 
+async fn maybe_convert_watch_event(
+    ev: &BroadcastWatchEvent,
+    desired_av: Option<&str>,
+    conv_wh: Option<&WebhookClientConfig>,
+    store: &Store,
+) -> Option<BroadcastWatchEvent> {
+    let (Some(target_av), Some(wh), Some(raw)) = (desired_av, conv_wh, ev.raw_object.as_ref())
+    else {
+        return None;
+    };
+    let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
+        return None;
+    };
+    if obj.get("apiVersion").and_then(Value::as_str) == Some(target_av) {
+        return None;
+    }
+    let Ok(mut converted) = call_conversion_webhook(wh, target_av, vec![obj], Some(store)).await
+    else {
+        return None;
+    };
+    let conv_obj = converted.pop()?;
+    let conv_raw = Bytes::from(serde_json::to_vec(&conv_obj).ok()?);
+    let frame = if ev.is_delete {
+        build_deleted_frame(&conv_raw, ev.revision)
+    } else if ev.prev_object.is_some() {
+        build_modified_frame(&conv_raw, ev.revision)
+    } else {
+        build_added_frame(&conv_raw, ev.revision)
+    };
+    Some(BroadcastWatchEvent {
+        key: ev.key.clone(),
+        revision: ev.revision,
+        is_delete: ev.is_delete,
+        raw_object: Some(conv_raw),
+        prev_object: ev.prev_object.clone(),
+        frame: Arc::new(frame),
+    })
+}
+
 #[inline]
 fn maybe_rewrite_watch_frame(frame: Bytes, override_api_version: Option<&str>) -> Bytes {
     let Some(target_av) = override_api_version else {
@@ -5492,6 +5546,7 @@ fn start_watch_stream(
     send_initial_events: bool,
     timeout_seconds: Option<u64>,
     override_api_version: Option<String>,
+    conversion_webhook: Option<WebhookClientConfig>,
     version: Version,
 ) -> Response<ShimBody> {
     // Subscribe BEFORE collecting replay state so no concurrent writes are missed.
@@ -5793,13 +5848,25 @@ fn start_watch_stream(
                 }
                 ev_res = rx.recv() => {
                     match ev_res {
-                        Ok(ev) => {
-                            if !ev.key.starts_with(&prefix) {
+                        Ok(raw_ev) => {
+                            if !raw_ev.key.starts_with(&prefix) {
                                 continue;
                             }
-                            if ev.revision <= last_sent_rev {
+                            if raw_ev.revision <= last_sent_rev {
                                 continue;
                             }
+                            let converted_ev = if conversion_webhook.is_some() {
+                                maybe_convert_watch_event(
+                                    &raw_ev,
+                                    ov,
+                                    conversion_webhook.as_ref(),
+                                    &state.store,
+                                )
+                                .await
+                            } else {
+                                None
+                            };
+                            let ev: &BroadcastWatchEvent = converted_ev.as_ref().unwrap_or(&raw_ev);
                             if has_filters {
                                 if is_resumed_watch
                                     && seen_keys.insert(ev.key.clone())
@@ -5814,7 +5881,7 @@ fn start_watch_stream(
                                     matched_keys.insert(ev.key.clone());
                                 }
                                 let now_matches =
-                                    watch_event_matches_filters(&ev, &selector, &field_selector);
+                                    watch_event_matches_filters(ev, &selector, &field_selector);
                                 if ev.is_delete {
                                     let was_matched = matched_keys.remove(&ev.key);
                                     if !was_matched && !now_matches {

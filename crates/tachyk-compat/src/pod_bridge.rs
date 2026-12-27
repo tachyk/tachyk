@@ -4023,10 +4023,7 @@ fn load_pod_certificate_entries(
             "serviceAccountName".to_string(),
             Value::String(sa_name.to_string()),
         );
-        spec_obj.insert(
-            "serviceAccountUID".to_string(),
-            Value::String(sa_uid),
-        );
+        spec_obj.insert("serviceAccountUID".to_string(), Value::String(sa_uid));
         spec_obj.insert("nodeName".to_string(), Value::String(node_name.to_string()));
         spec_obj.insert("nodeUID".to_string(), Value::String(node_uid));
         spec_obj.insert(
@@ -4055,10 +4052,7 @@ fn load_pod_certificate_entries(
                 Value::Object(ann_map),
             );
         }
-        let pcr_uid = format!(
-            "pcr-{:016x}",
-            store.status().revision.wrapping_add(1)
-        );
+        let pcr_uid = format!("pcr-{:016x}", store.status().revision.wrapping_add(1));
         let pcr_doc = json!({
             "apiVersion": "certificates.k8s.io/v1beta1",
             "kind": "PodCertificateRequest",
@@ -4833,22 +4827,46 @@ mod tests {
         assert!(bundle_text.contains("BEGIN CERTIFICATE"));
 
         // Verify PodCertificateRequest was created in store and signer-issued chain is adopted on refresh.
-        let pcr_key = b"k8s/certificates.k8s.io/v1beta1/podcertificaterequests/default/pcr-p1-certs";
-        let pcr_entry = store.get(pcr_key).expect("PodCertificateRequest should be created");
+        let pcr_key =
+            b"k8s/certificates.k8s.io/v1beta1/podcertificaterequests/default/pcr-p1-certs";
+        let pcr_entry = store
+            .get(pcr_key)
+            .expect("PodCertificateRequest should be created");
         let mut pcr_obj: Value = serde_json::from_slice(&pcr_entry.value).unwrap();
         assert_eq!(pcr_obj["spec"]["signerName"], "example.com/signer");
         assert_eq!(pcr_obj["spec"]["podName"], "p1");
-        assert!(!pcr_obj["spec"]["pkixPublicKey"].as_str().unwrap_or("").is_empty());
-        assert!(!pcr_obj["spec"]["proofOfPossession"].as_str().unwrap_or("").is_empty());
-        let signed_chain = "-----BEGIN CERTIFICATE-----\nSIGNED-BY-EXTERNAL-CA\n-----END CERTIFICATE-----\n";
+        assert!(
+            !pcr_obj["spec"]["pkixPublicKey"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
+        );
+        assert!(
+            !pcr_obj["spec"]["proofOfPossession"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
+        );
+        let signed_chain =
+            "-----BEGIN CERTIFICATE-----\nSIGNED-BY-EXTERNAL-CA\n-----END CERTIFICATE-----\n";
         pcr_obj["status"] = json!({
             "certificateChain": signed_chain,
             "conditions": [{ "type": "Issued", "status": "True" }]
         });
-        store.put(pcr_key.to_vec(), serde_json::to_vec(&pcr_obj).unwrap()).unwrap();
+        store
+            .put(pcr_key.to_vec(), serde_json::to_vec(&pcr_obj).unwrap())
+            .unwrap();
         let (vols2, _) = resolve_pod_volumes(&store, &signer, "default", "p1", &pod).unwrap();
-        let bundle2 = vols2.iter().find(|v| v.name == "certs").unwrap().files.iter().find(|f| f.path == "bundle.pem").unwrap();
-        let bundle2_text = String::from_utf8(BASE64_STD.decode(&bundle2.content_b64).unwrap()).unwrap();
+        let bundle2 = vols2
+            .iter()
+            .find(|v| v.name == "certs")
+            .unwrap()
+            .files
+            .iter()
+            .find(|f| f.path == "bundle.pem")
+            .unwrap();
+        let bundle2_text =
+            String::from_utf8(BASE64_STD.decode(&bundle2.content_b64).unwrap()).unwrap();
         assert!(bundle2_text.contains("SIGNED-BY-EXTERNAL-CA"));
 
         // Missing required CTB returns Err
