@@ -20,6 +20,7 @@ All notable changes are documented here. Format follows
   buffered history replay is sorted by revision.
 - Updated `rcgen` from 0.13 to 0.14 and ported the certificate issuance code in `tachyk-security` to the new `Issuer` API. Generated keys stay ECDSA P-256 (`KeyPair::generate_for`), because `KeyPair::generate` now defaults to P-384.
 - Dependency updates: `sha2` 0.11, `thiserror` 2.0.24, `sigstore/cosign-installer` v4.1.4 (Cosign v3.1.5), `actions/attest-build-provenance` v4.2.2, and `anchore/sbom-action` v0.24.4.
+- Updated `parking_lot` from 0.12.5 to 0.13.0. The ClusterFuzzLite builder now installs nightly-2026-12-25 (Rust 1.103), because `parking_lot` 0.13 requires Rust 1.95 or newer and the pinned base builder ships Rust 1.91.
 
 ### Removed
 - The proprietary enterprise crate (offline license verification, tamper-evident
