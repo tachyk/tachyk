@@ -1042,3 +1042,113 @@ mod tests {
         assert!(target.join(UNPACKED_MARKER_FILE).exists());
     }
 }
+
+/// Kernel fast-path used by `fast_copy_file`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastCopyMethod {
+    /// Zero-copy copy-on-write reflink via Linux `FICLONE` ioctl (XFS/Btrfs/bcachefs).
+    Ficlone,
+    /// In-kernel copy via Linux `copy_file_range(2)` without userspace buffer bounce.
+    CopyFileRange,
+    /// Portable userspace `io::copy` fallback.
+    UserspaceCopy,
+}
+
+/// Copies a regular file from `src` to `dst` using the fastest kernel path available:
+/// Linux `FICLONE` reflink ioctl -> `copy_file_range(2)` -> userspace `io::copy`.
+pub fn fast_copy_file(src: &Path, dst: &Path) -> io::Result<(u64, FastCopyMethod)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::{Seek, SeekFrom};
+        use std::os::fd::AsRawFd;
+
+        // Linux <linux/fs.h>: #define FICLONE _IOW(0x94, 9, int) == 0x40049409
+        const FICLONE: libc::c_ulong = 0x4004_9409;
+
+        let mut src_file = File::open(src)?;
+        let src_len = src_file.metadata()?.len();
+        let mut dst_file = File::create(dst)?;
+
+        // 1. Try instant CoW reflink via FICLONE.
+        // SAFETY: Both fds are valid open regular files; FICLONE takes src_fd as c_int.
+        let clone_rc = unsafe {
+            libc::ioctl(
+                dst_file.as_raw_fd(),
+                FICLONE as libc::Ioctl,
+                src_file.as_raw_fd(),
+            )
+        };
+        if clone_rc == 0 {
+            return Ok((src_len, FastCopyMethod::Ficlone));
+        }
+
+        // 2. Try in-kernel copy_file_range(2).
+        let mut copied: u64 = 0;
+        let mut cfr_failed = false;
+        while copied < src_len {
+            let remaining = (src_len - copied).min(usize::MAX as u64) as usize;
+            // SAFETY: Valid open fds with null offsets (kernel advances file offsets).
+            let n = unsafe {
+                libc::copy_file_range(
+                    src_file.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    dst_file.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    remaining,
+                    0,
+                )
+            };
+            if n > 0 {
+                copied = copied.saturating_add(n as u64);
+            } else if n == 0 {
+                break;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                cfr_failed = true;
+                break;
+            }
+        }
+        if !cfr_failed && copied == src_len {
+            return Ok((copied, FastCopyMethod::CopyFileRange));
+        }
+
+        // 3. Portable userspace fallback (rewind and truncate cleanly).
+        src_file.seek(SeekFrom::Start(0))?;
+        dst_file.seek(SeekFrom::Start(0))?;
+        dst_file.set_len(0)?;
+        let n = io::copy(&mut src_file, &mut dst_file)?;
+        Ok((n, FastCopyMethod::UserspaceCopy))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let n = fs::copy(src, dst)?;
+        Ok((n, FastCopyMethod::UserspaceCopy))
+    }
+}
+
+#[cfg(test)]
+mod fast_copy_tests {
+    use super::*;
+
+    #[test]
+    fn fast_copy_file_preserves_exact_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("layer.blob");
+        let dst = tmp.path().join("layer.copy");
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        fs::write(&src, &payload).unwrap();
+
+        let (bytes, method) = fast_copy_file(&src, &dst).unwrap();
+        assert_eq!(bytes, payload.len() as u64);
+        assert_eq!(fs::read(&dst).unwrap(), payload);
+        #[cfg(target_os = "linux")]
+        assert!(matches!(
+            method,
+            FastCopyMethod::Ficlone | FastCopyMethod::CopyFileRange | FastCopyMethod::UserspaceCopy
+        ));
+    }
+}

@@ -871,14 +871,46 @@ pub struct OverlayRootfs {
     pub mounted_overlay: bool,
 }
 
+/// Probes whether the running Linux kernel's `overlay` driver exposes `metacopy=on`
+/// (Linux 4.19+, avoids full file copy-up on metadata-only changes).
+pub fn probe_overlayfs_metacopy_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        probe_overlayfs_supported() && Path::new("/sys/module/overlay/parameters/metacopy").exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Formats the Linux `overlayfs` mount data string (`lowerdir=...,upperdir=...,workdir=...`).
 pub fn build_overlay_mount_options(lowerdir: &Path, upperdir: &Path, workdir: &Path) -> String {
-    format!(
-        "lowerdir={},upperdir={},workdir={}",
-        lowerdir.display(),
-        upperdir.display(),
-        workdir.display()
-    )
+    build_overlay_mount_options_with_metacopy(lowerdir, upperdir, workdir, false)
+}
+
+/// Formats the Linux `overlayfs` mount data string, optionally enabling `metacopy=on`.
+pub fn build_overlay_mount_options_with_metacopy(
+    lowerdir: &Path,
+    upperdir: &Path,
+    workdir: &Path,
+    metacopy: bool,
+) -> String {
+    if metacopy {
+        format!(
+            "lowerdir={},upperdir={},workdir={},metacopy=on",
+            lowerdir.display(),
+            upperdir.display(),
+            workdir.display()
+        )
+    } else {
+        format!(
+            "lowerdir={},upperdir={},workdir={}",
+            lowerdir.display(),
+            upperdir.display(),
+            workdir.display()
+        )
+    }
 }
 
 /// Prepares (or reuses) a shared read-only rootfs skeleton in `template_dir` containing
@@ -948,27 +980,38 @@ pub fn prepare_overlay_rootfs(lowerdir: &Path, pod_workdir: &Path) -> io::Result
         fs::create_dir_all(&work)?;
         fs::create_dir_all(&merged)?;
 
-        let opts = build_overlay_mount_options(lowerdir, &upper, &work);
-        if let (Ok(c_src), Ok(c_tgt), Ok(c_fs), Ok(c_opts)) = (
+        let try_metacopy = probe_overlayfs_metacopy_supported();
+        let candidates: Vec<String> = if try_metacopy {
+            vec![
+                build_overlay_mount_options_with_metacopy(lowerdir, &upper, &work, true),
+                build_overlay_mount_options(lowerdir, &upper, &work),
+            ]
+        } else {
+            vec![build_overlay_mount_options(lowerdir, &upper, &work)]
+        };
+        if let (Ok(c_src), Ok(c_tgt), Ok(c_fs)) = (
             CString::new("overlay"),
             CString::new(merged.to_string_lossy().as_bytes()),
             CString::new("overlay"),
-            CString::new(opts.as_bytes()),
         ) {
-            let ret = unsafe {
-                libc::mount(
-                    c_src.as_ptr(),
-                    c_tgt.as_ptr(),
-                    c_fs.as_ptr(),
-                    0,
-                    c_opts.as_ptr().cast(),
-                )
-            };
-            if ret == 0 {
-                return Ok(OverlayRootfs {
-                    root_path: merged,
-                    mounted_overlay: true,
-                });
+            for opts in candidates {
+                if let Ok(c_opts) = CString::new(opts.as_bytes()) {
+                    let ret = unsafe {
+                        libc::mount(
+                            c_src.as_ptr(),
+                            c_tgt.as_ptr(),
+                            c_fs.as_ptr(),
+                            0,
+                            c_opts.as_ptr().cast(),
+                        )
+                    };
+                    if ret == 0 {
+                        return Ok(OverlayRootfs {
+                            root_path: merged,
+                            mounted_overlay: true,
+                        });
+                    }
+                }
             }
         }
         Ok(OverlayRootfs {
@@ -2698,5 +2741,184 @@ mod oci_tests {
             out_none,
             "search custom.local\nnameserver 1.2.3.4\noptions ndots:2\n"
         );
+    }
+}
+
+static PIDFD_EXITS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns the total number of process exits observed via Linux `pidfd_open(2)`.
+pub fn pidfd_exits_total() -> u64 {
+    PIDFD_EXITS_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Probes whether the running kernel supports `pidfd_open(2)` (Linux 5.3+, no capabilities required).
+pub fn probe_pidfd_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        PidFd::open(std::process::id()).is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Race-free Linux process descriptor backed by `pidfd_open(2)` and `pidfd_send_signal(2)`.
+#[cfg(target_os = "linux")]
+pub struct PidFd {
+    fd: std::os::fd::RawFd,
+    counted_exit: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+impl PidFd {
+    /// Opens a process file descriptor for `pid`.
+    pub fn open(pid: u32) -> io::Result<Self> {
+        // SAFETY: `SYS_pidfd_open` takes a pid_t and flags (0).
+        let fd =
+            unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint) };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self {
+                fd: fd as std::os::fd::RawFd,
+                counted_exit: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+    }
+
+    /// Sends `signal` race-freely to the exact process referenced by this pidfd.
+    pub fn send_signal(&self, signal: i32) -> io::Result<()> {
+        // SAFETY: `self.fd` is a valid pidfd, siginfo is null, flags is 0.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.fd,
+                signal as libc::c_int,
+                std::ptr::null::<libc::c_void>(),
+                0 as libc::c_uint,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// Non-blocking check for whether the process has exited (`POLLIN` on pidfd).
+    pub fn try_wait_exited(&self) -> io::Result<bool> {
+        self.wait_exit(0)
+    }
+
+    /// Waits up to `timeout_ms` milliseconds (`-1` for indefinite) for process exit.
+    pub fn wait_exit(&self, timeout_ms: i32) -> io::Result<bool> {
+        let mut pfd = libc::pollfd {
+            fd: self.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid 1-element pollfd struct with an open pidfd.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        let exited = rc > 0 && (pfd.revents & libc::POLLIN) != 0;
+        if exited
+            && !self
+                .counted_exit
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            PIDFD_EXITS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(exited)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PidFd {
+    fn drop(&mut self) {
+        // SAFETY: `self.fd` is owned by this `PidFd`.
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
+}
+
+/// Sends a signal to `pid` via `pidfd_open` + `pidfd_send_signal` on Linux, falling back
+/// cleanly to `kill(2)` when `pidfd` is unavailable.
+pub fn signal_pid_race_free(pid: u32, signal: i32) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(pfd) = PidFd::open(pid) {
+            return pfd.send_signal(signal);
+        }
+        // SAFETY: Fallback to standard kill(2) when pidfd is unsupported.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, signal as libc::c_int) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, signal);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "pidfd signalling requires Linux",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod kernel_phase1_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn overlay_metacopy_options_and_probe_are_non_fatal() {
+        let lower = Path::new("/var/lib/tachyk/lower");
+        let upper = Path::new("/var/lib/tachyk/upper");
+        let work = Path::new("/var/lib/tachyk/work");
+        let plain = build_overlay_mount_options(lower, upper, work);
+        assert_eq!(
+            plain,
+            "lowerdir=/var/lib/tachyk/lower,upperdir=/var/lib/tachyk/upper,workdir=/var/lib/tachyk/work"
+        );
+        let with_meta = build_overlay_mount_options_with_metacopy(lower, upper, work, true);
+        assert!(with_meta.ends_with(",metacopy=on"));
+        let _ = probe_overlayfs_metacopy_supported();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pidfd_monitors_child_exit_and_signals_sleeping_child() {
+        assert!(probe_pidfd_supported());
+        let before_exits = pidfd_exits_total();
+
+        // 1. Short-lived child exits on its own; wait_exit observes POLLIN.
+        let mut short_child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pfd_short = PidFd::open(short_child.id()).unwrap();
+        assert!(pfd_short.wait_exit(5_000).unwrap());
+        let _ = short_child.wait();
+
+        // 2. Sleeping child is terminated race-freely via pidfd_send_signal(SIGKILL).
+        let mut sleep_child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .unwrap();
+        let pfd_sleep = PidFd::open(sleep_child.id()).unwrap();
+        pfd_sleep.send_signal(libc::SIGKILL).unwrap();
+        assert!(pfd_sleep.wait_exit(5_000).unwrap());
+        let _ = sleep_child.wait();
+
+        assert!(pidfd_exits_total() >= before_exits + 2);
     }
 }
