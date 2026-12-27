@@ -41,9 +41,28 @@
   - `restore_to_revision`: restores the base snapshot plus WAL frames up to an exact inclusive MVCC revision.
   - `restore_to_timestamp`: parses an RFC 3339 timestamp (`parse_rfc3339_unix_secs`) and restores cluster state as of that point in time.
 
-## 5. CLI Commands & Verification
+## 5. Read-Only WAL Replay & Incident Timelines (`tachyk-wal/src/replay.rs`)
+
+- **Strict read-only inspection:** `tachyk replay` reads `snapshot.bin` and `wal.log` (including KMS-encrypted segments via `kms_from_env()`) or local PITR backup archives (`manifest.json` + `snapshots/` + `segments/`) without ever mutating, truncating, or writing into the source directory. Torn WAL tails are reported in the output without altering `wal.log`.
+- **Filtering & output:** Supports inclusive `--from-rev`/`--to-rev` MVCC revision bounds, `--from-time`/`--to-time` RFC 3339 timestamp bounds, `--filter-prefix`, and `--format table|json`.
+- **Sandboxed snapshot export:** `--export-snapshot <path>` writes a CRC32-verified binary `tachyk-wal` snapshot of the reconstructed state at the end of the replay window (atomically via temp-file + rename, refusing to write inside the source WAL directory).
+
+## 6. Live Workload & Cluster State Migration (`tachyk migrate`)
+
+- **Node-to-node migration (`tachyk migrate node`):**
+  - Validates destination capacity, labels, node affinity, and taints/tolerations before mutating state (`--dry-run` prints the plan with zero writes).
+  - Cordons the source node with `node.kubernetes.io/unschedulable:NoSchedule`, drains active pods (retargeting to `--to <node>` or marking `Pending` for the live scheduler), and polls readiness (`--timeout-secs`, `--require-running`).
+  - Automatically rolls back every mutated pod and uncordons the source node (unless `--keep-cordoned`) on any write error or readiness timeout.
+- **Cluster-to-cluster migration (`tachyk migrate cluster`):**
+  - Transfers namespace-scoped (`--namespace`), prefix-scoped (`--prefix`), or full cluster state between live `tachyk serve` endpoints or `file://` data directories.
+  - Supports `--dry-run` key diffs, default-on post-transfer SHA-256 + CRC32 readback verification, JSON audit bundle export (`--export-bundle`), and `--atomic-cutover` (pre-migration destination snapshot, automatic destination rollback on error, durable cutover marker under `_tachyk/migrations/`, and optional `--cutover-drain-source`).
+
+## 7. CLI Commands & Verification
 
 - `tachyk put|get|delete|list|watch|status|snapshot|bench ...`
 - `tachyk backup --dest <s3://bucket/prefix | file:///path/to/backup>`
 - `tachyk restore --src <s3://bucket/prefix | file:///path/to/backup> [--target-rev <N> | --target-time <RFC3339>]`
-- Verified by unit, `SIGKILL` crash-recovery, torn-tail, `O_DIRECT`/`io_uring`, and S3/local PITR round-trip tests in `crates/tachyk-wal/` and `crates/tachyk-store/`.
+- `tachyk replay [--wal-dir <path>] [--from-rev <N>] [--to-rev <N>] [--from-time <RFC3339>] [--to-time <RFC3339>] [--filter-prefix <pfx>] [--format table|json] [--export-snapshot <path>]`
+- `tachyk migrate node --from <node> [--to <node>] [--namespace <ns>] [--dry-run] [--timeout-secs <N>] [--require-running] [--format table|json]`
+- `tachyk migrate cluster --from <endpoint> --to <endpoint> [--namespace <ns>] [--prefix <pfx>] [--dry-run] [--atomic-cutover] [--cutover-drain-source] [--export-bundle <path>] [--format table|json]`
+- Verified by unit, `SIGKILL` crash-recovery, torn-tail, `O_DIRECT`/`io_uring`, S3/local PITR, read-only WAL replay, and live multi-daemon migration tests in `crates/tachyk-wal/`, `crates/tachyk-store/`, and `crates/tachyk-cli/tests/migrate_replay_e2e.rs`.
