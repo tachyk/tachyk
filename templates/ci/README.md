@@ -1,0 +1,51 @@
+# CI/CD templates
+
+Templates for projects that deploy `tachyk` with GitHub Actions, plus the
+issue and pull request templates of this repository.
+
+## Reusable deploy workflow
+
+`.github/workflows/reusable-deploy-tachyk.yml` is a reusable workflow
+(`on: workflow_call`). It:
+
+1. resolves the release tag (`latest` by default);
+2. downloads the Linux release tarball and `SHA256SUMS`;
+3. verifies the Cosign signature of `SHA256SUMS` against the `release.yml` workflow identity (unless `verify-signature: false`);
+4. checks the tarball checksum and installs `tachyk`;
+5. starts `tachyk serve --k8s-http <addr>` and checks `/healthz`, `/readyz`, and that `/metrics` exports `tachyk_store_revision` and `tachyk_http_requests_total`;
+6. uploads the server log as the `tachyk-serve-log` artifact.
+
+| Input | Default | Description |
+| --- | --- | --- |
+| `version` | `latest` | Release tag to install, for example `v0.3.0`. |
+| `k8s-http-addr` | `127.0.0.1:6443` | Listen address of the Kubernetes HTTP shim. |
+| `serve-args` | empty | Extra arguments appended to `tachyk serve`. |
+| `verify-signature` | `true` | Verify the Cosign signature of `SHA256SUMS`. |
+| `keep-running` | `false` | Leave the smoke-tested server running until the job ends. |
+
+| Output | Description |
+| --- | --- |
+| `version` | Release tag that was installed. |
+| `metrics-url` | URL of the `/metrics` endpoint used by the smoke test. |
+
+## Caller workflows
+
+- `deploy-tachyk.yml`: installs and smoke-tests a release on manual dispatch and on pushes to `main`.
+- `deploy-tachyk-manifests.yml`: smoke-tests a pinned release, then starts `tachyk serve` and applies the manifests in `manifests/` with `kubectl`.
+
+Copy a caller into `.github/workflows/` in your project. Pin `@main` to a
+release tag or commit SHA if you want a fixed version of the reusable
+workflow.
+
+## Repository templates
+
+- `.github/ISSUE_TEMPLATE/bug_report.yml`
+- `.github/ISSUE_TEMPLATE/feature_request.yml`
+- `.github/ISSUE_TEMPLATE/config.yml`
+- `.github/PULL_REQUEST_TEMPLATE.md`
+
+## Validation
+
+```sh
+actionlint .github/workflows/reusable-deploy-tachyk.yml templates/ci/*.yml
+```

@@ -1,0 +1,67 @@
+name: Bug report
+description: Report a problem with tachyk.
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please do not report security vulnerabilities here; see SECURITY.md for private reporting.
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What happened, and what did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include the exact commands, manifests, or API requests.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: tachyk version
+      description: Output of "tachyk --version", or the release tag or commit SHA.
+      placeholder: v0.3.0
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - API server and Kubernetes compatibility shim
+        - Store and WAL
+        - Raft high availability
+        - Scheduler
+        - Node agent and runtime
+        - Networking, CNI, and DNS
+        - Autoscaling
+        - Security (non-sensitive bugs only)
+        - CLI
+        - Installer, container image, or appliance
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, kernel version, CPU architecture, and cloud provider or bare metal.
+      placeholder: Linux 6.12, x86_64, Hetzner Cloud
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and output
+      description: Relevant log lines. Remove tokens, certificates, and other secrets.
+      render: text
+    validations:
+      required: false
