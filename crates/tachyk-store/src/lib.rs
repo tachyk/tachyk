@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod hugepage;
 
 use bytes::Bytes;
