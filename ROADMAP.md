@@ -56,8 +56,8 @@ Started only when measurements show that the current path is the bottleneck.
 
 | Item | Change | Status |
 | --- | --- | --- |
-| 3.0a | Pure-Rust Linux Seccomp-BPF syscall filter profiles (`tachyk serve --seccomp`, `tachyk_seccomp_enforced`) with forked-process `EPERM` verification | Shipped |
-| 3.0b | Pure-Rust cgroup v2 resource enforcement (`memory.high`, `memory.max`, `cpu.max`, `pids.max`) and live usage reader in `tachyk-agent` with `tachyk_cgroup_enforcements_total` | Shipped |
+| 3.0a | Pure-Rust Linux Seccomp-BPF syscall filter profiles (`tachyk serve --seccomp`, `tachyk agent --seccomp` via async-signal-safe `pre_exec`, `tachyk_seccomp_enforced`) with live Linux `EPERM` verification | Shipped |
+| 3.0b | Pure-Rust cgroup v2 resource enforcement (`memory.high`, `memory.max`, `cpu.max`, `pids.max`) wired into `tachyk-agent` workload spawn/teardown and live usage reader with `tachyk_cgroup_enforcements_total` | Shipped |
 | 3.0c | `TCP_FASTOPEN`, multi-listener `SO_REUSEPORT` (`bind_multi_reuseport_listeners`), and configurable socket buffer tuning in `tachyk-api::kernel_tune` | Shipped |
 | 3.1 | kTLS offload for the API server, watch fan-out, and Raft mTLS in non-FIPS builds; FIPS builds keep TLS in userspace inside the validated module | Gated |
 | 3.2 | XDP fast path for NodePort and LoadBalancer traffic on supported network interfaces | Gated |

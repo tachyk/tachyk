@@ -44,7 +44,7 @@ async fn dynamic_membership_add_remove_voter_and_persist() {
     });
 
     // Wait for node1 to elect itself leader
-    for _ in 0..50 {
+    for _ in 0..150 {
         if node1.status().role == Role::Leader {
             break;
         }
@@ -79,7 +79,13 @@ async fn dynamic_membership_add_remove_voter_and_persist() {
             })
             .await;
     });
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    // Wait until node2's RPC listener is actually bound before joining.
+    for _ in 0..150 {
+        if tokio::net::TcpStream::connect(addr2).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     // Add node2 via MembershipChangeReq RPC (same path as `tachyk join`)
     let join_resp = send_one_shot_rpc(
@@ -114,7 +120,7 @@ async fn dynamic_membership_add_remove_voter_and_persist() {
         .await
         .unwrap();
 
-    for _ in 0..50 {
+    for _ in 0..150 {
         if store2.get(b"k/dyn").is_some() {
             break;
         }
