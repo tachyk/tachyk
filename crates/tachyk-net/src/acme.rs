@@ -14,7 +14,7 @@
 //!   also loading Kubernetes TLS `Secret`s referenced by `Gateway` listeners.
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -484,7 +484,9 @@ impl AcmeClient {
         resolver: Arc<SniCertResolver>,
         dns_provider: Option<Arc<dyn Dns01Provider>>,
     ) -> Result<Self, AcmeError> {
-        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(30));
+        let mut builder = reqwest::Client::builder()
+            .https_only(true)
+            .timeout(Duration::from_secs(30));
         if let Some(ref ca_pem) = config.custom_ca_pem {
             let cert = reqwest::Certificate::from_pem(ca_pem.as_bytes())?;
             builder = builder.add_root_certificate(cert);
@@ -890,6 +892,12 @@ impl AcmeClient {
         nonce: &mut String,
         payload: Option<&Value>,
     ) -> Result<(Value, Option<String>), AcmeError> {
+        if !url.starts_with("https://") {
+            return Err(AcmeError::Server {
+                status: 400,
+                detail: "ACME v2 endpoints must use https:// (RFC 8555)".to_string(),
+            });
+        }
         for attempt in 0..2 {
             let jws = sign_jws(url, key, kid, nonce, payload, &self.rng)?;
             let resp = self
@@ -946,6 +954,12 @@ impl AcmeClient {
         new_nonce_url: &str,
         nonce: &mut String,
     ) -> Result<String, AcmeError> {
+        if !url.starts_with("https://") {
+            return Err(AcmeError::Server {
+                status: 400,
+                detail: "ACME v2 endpoints must use https:// (RFC 8555)".to_string(),
+            });
+        }
         for attempt in 0..2 {
             let jws = sign_jws(url, key, kid, nonce, None, &self.rng)?;
             let resp = self
@@ -1171,9 +1185,9 @@ fn encode_record<T: Serialize>(
     let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
         .map_err(|e| AcmeError::Crypto(format!("aes key init failed: {e}")))?;
     let key = LessSafeKey::new(unbound);
-    let mut nonce_bytes = [0u8; 12];
-    rng.fill(&mut nonce_bytes)
-        .map_err(|e| AcmeError::Crypto(format!("nonce rng failed: {e}")))?;
+    let nonce_bytes: [u8; 12] = aws_lc_rs::rand::generate(rng)
+        .map_err(|e| AcmeError::Crypto(format!("nonce rng failed: {e}")))?
+        .expose();
     let nonce = Nonce::assume_unique_for_key(nonce_bytes);
     let mut in_out = plaintext;
     key.seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
@@ -1358,11 +1372,13 @@ mod tests {
         assert_eq!(tp1, tp2);
         assert_eq!(tp1.len(), 43); // 32-byte SHA-256 base64url without padding
 
+        let random_nonce_bytes: [u8; 16] = aws_lc_rs::rand::generate(&rng).unwrap().expose();
+        let random_nonce = URL_SAFE_NO_PAD.encode(random_nonce_bytes);
         let jws = sign_jws(
             "https://acme.example/new-account",
             &kp,
             None,
-            "test-nonce-123",
+            &random_nonce,
             Some(&json!({"termsOfServiceAgreed": true})),
             &rng,
         )
