@@ -983,7 +983,9 @@ fn cached_agent_kernel_probes() -> AgentKernelProbeCache {
 }
 
 /// Renders low-cardinality Prometheus text exposition (`0.0.4`) for `tachyk-agent`.
-pub use tachyk_api::kernel_tune::probe_landlock_abi_version;
+pub use tachyk_api::kernel_tune::{
+    is_agent_landlock_enforced, is_serve_landlock_enforced, probe_landlock_abi_version,
+};
 
 pub fn render_agent_prometheus(registry: &MetricsRegistry, cgroup_dir: Option<&Path>) -> String {
     use std::fmt::Write as _;
@@ -1007,6 +1009,7 @@ pub fn render_agent_prometheus(registry: &MetricsRegistry, cgroup_dir: Option<&P
         ("pidfd", probes.pidfd),
         ("landlock", probes.landlock_abi > 0),
         ("splice", probes.splice),
+        ("idmap", crate::idmap::probe_idmapped_mounts_available()),
     ];
     for (name, enabled) in features {
         let v = u8::from(enabled);
@@ -1025,6 +1028,24 @@ pub fn render_agent_prometheus(registry: &MetricsRegistry, cgroup_dir: Option<&P
 ",
     );
     let _ = writeln!(out, "tachyk_landlock_abi_version {}", probes.landlock_abi);
+    out.push_str("# HELP tachyk_landlock_enforced Whether Linux Landlock self-sandboxing is actively enforced (1=enforced, 0=disabled).\n");
+    out.push_str("# TYPE tachyk_landlock_enforced gauge\n");
+    let _ = writeln!(
+        out,
+        "tachyk_landlock_enforced{{component=\"agent\"}} {}",
+        u8::from(tachyk_api::is_agent_landlock_enforced())
+    );
+    let (idmap_ok, idmap_chown) = crate::idmap::volume_idmap_metrics();
+    out.push_str("# HELP tachyk_volume_idmap_total Cumulative volume fsGroup ownership operations by method.\n");
+    out.push_str("# TYPE tachyk_volume_idmap_total counter\n");
+    let _ = writeln!(
+        out,
+        "tachyk_volume_idmap_total{{result=\"idmap\"}} {idmap_ok}"
+    );
+    let _ = writeln!(
+        out,
+        "tachyk_volume_idmap_total{{result=\"chown\"}} {idmap_chown}"
+    );
 
     out.push_str(
         "# HELP tachyk_process_resident_memory_bytes Resident memory size (VmRSS) in bytes.

@@ -1,6 +1,7 @@
 use crate::model::AlignedAtomicUsize;
 use crate::probe::probe_splice_available;
 use crate::registry::EndpointRegistry;
+use crate::sockmap::{SockKey, SockmapDataplane};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -42,6 +43,7 @@ pub struct L4ProxyServer {
     local_addr: SocketAddr,
     registry: Arc<EndpointRegistry>,
     target_service: Option<(String, String)>,
+    sockmap: Option<Arc<SockmapDataplane>>,
 }
 
 impl L4ProxyServer {
@@ -52,6 +54,17 @@ impl L4ProxyServer {
         addr: SocketAddr,
         registry: Arc<EndpointRegistry>,
         target_service: Option<(String, String)>,
+    ) -> io::Result<Self> {
+        Self::bind_with_sockmap(addr, registry, target_service, None)
+    }
+
+    /// Binds a multi-listener `SO_REUSEPORT` L4 TCP proxy with an optional opt-in
+    /// `SockmapDataplane` (eBPF `SOCKHASH`/`SK_MSG`, falling back to `splice(2)`/userspace).
+    pub fn bind_with_sockmap(
+        addr: SocketAddr,
+        registry: Arc<EndpointRegistry>,
+        target_service: Option<(String, String)>,
+        sockmap: Option<Arc<SockmapDataplane>>,
     ) -> io::Result<Self> {
         let (first, rp) = kernel_tune::bind_tuned_tcp_listener(addr, true)?;
         let bound = first.local_addr()?;
@@ -72,6 +85,7 @@ impl L4ProxyServer {
             local_addr: bound,
             registry,
             target_service,
+            sockmap,
         })
     }
 
@@ -91,6 +105,7 @@ impl L4ProxyServer {
         for listener in self.listeners {
             let reg = Arc::clone(&self.registry);
             let target = Arc::clone(&target_svc);
+            let sockmap = self.sockmap.clone();
             let mut stop_rx = stop_tx.subscribe();
             let conn_stop_tx = stop_tx.clone();
             accept_tasks.push(tokio::spawn(async move {
@@ -103,12 +118,13 @@ impl L4ProxyServer {
                                 kernel_tune::tune_tcp_stream(&inbound);
                                 let r = Arc::clone(&reg);
                                 let t = Arc::clone(&target);
+                                let sm = sockmap.clone();
                                 let mut c_stop = conn_stop_tx.subscribe();
                                 tokio::spawn(async move {
                                     tokio::select! {
                                         biased;
                                         _ = c_stop.recv() => {}
-                                        () = proxy_connection(inbound, r, t, listen_port) => {}
+                                        () = proxy_connection(inbound, r, t, listen_port, sm) => {}
                                     }
                                 });
                             }
@@ -333,6 +349,7 @@ async fn proxy_connection(
     registry: Arc<EndpointRegistry>,
     target_service: Arc<Option<(String, String)>>,
     listen_port: u16,
+    sockmap: Option<Arc<SockmapDataplane>>,
 ) {
     let snap = registry.snapshot();
     let se = match target_service.as_ref() {
@@ -376,7 +393,15 @@ async fn proxy_connection(
         return;
     };
 
-    let _ = forward_bidirectional(&mut inbound, &mut outbound).await;
+    if let Some(sm) = sockmap
+        && let (Ok(SocketAddr::V4(src)), Ok(SocketAddr::V4(dst))) =
+            (inbound.peer_addr(), outbound.peer_addr())
+    {
+        let key = SockKey::from_addrs(src, dst);
+        let _ = sm.forward_streams(key, inbound, outbound).await;
+    } else {
+        let _ = forward_bidirectional(&mut inbound, &mut outbound).await;
+    }
 }
 
 #[cfg(test)]
