@@ -50,6 +50,11 @@
       "flags": []
     },
     {
+      "name": "registry",
+      "doc": "Run the built-in OCI Distribution v2 pull-through cache / registry mirror server.",
+      "flags": []
+    },
+    {
       "name": "cert",
       "doc": "Generate and issue zero-dependency cluster CA, server, and client mTLS certificates.",
       "flags": []
@@ -163,7 +168,8 @@
         { "flag": "--cni", "doc": "Pod CNI provider mode: builtin (tachyk-net) | external (Bring-Your-Own-CNI)." },
         { "flag": "--cni-conf-dir", "doc": "Directory containing external CNI configuration files (.conflist/.conf/.json)." },
         { "flag": "--cni-bin-dir", "doc": "Directory containing external CNI plugin binaries (CNI_PATH)." },
-        { "flag": "--image-store", "doc": "Container image rootfs storage driver: auto | composefs | overlayfs." }
+        { "flag": "--image-store", "doc": "Container image rootfs storage driver: auto | composefs | overlayfs." },
+        { "flag": "--registry-mirror", "doc": "Optional OCI registry mirror URL (e.g. http://10.0.0.1:5000) tried before upstream registries." }
       ]
     },
     {
@@ -232,6 +238,7 @@
         { "flag": "--cni-conf-dir", "doc": "Directory containing external CNI configuration files (.conflist/.conf/.json)." },
         { "flag": "--cni-bin-dir", "doc": "Directory containing external CNI plugin binaries (CNI_PATH)." },
         { "flag": "--image-store", "doc": "Container image rootfs storage driver: auto | composefs | overlayfs." },
+        { "flag": "--registry-mirror", "doc": "Optional OCI registry mirror URL (e.g. http://10.0.0.1:5000) tried before upstream registries." },
         { "flag": "--peer", "doc": "Existing Raft cluster peer address (host:port) to send the join RPC to." },
         { "flag": "--node-id", "doc": "Unique numeric Raft node ID for the joining node." },
         { "flag": "--raft-addr", "doc": "Raft listen address of the joining node (defaults to <node-ip>:<7500+node_id>)." }
