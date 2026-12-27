@@ -272,6 +272,7 @@ async fn p0_init_containers_probes_and_streaming_integration() {
     let (_snap, mut log_rx) = logs.follow(&LogQuery {
         tail_lines: None,
         since_seconds: None,
+        since_time_ns: None,
         timestamps: true,
         follow: true,
     });

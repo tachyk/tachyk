@@ -31,6 +31,7 @@ pub(crate) const EXEC_SUBPROTOCOLS: &[&str] =
     &["v5.channel.k8s.io", "v4.channel.k8s.io", "channel.k8s.io"];
 
 pub(crate) const PORTFORWARD_SUBPROTOCOLS: &[&str] = &[
+    "SPDY/3.1+portforward.k8s.io",
     "v5.channel.k8s.io",
     "v4.channel.k8s.io",
     "portforward.k8s.io",
@@ -216,6 +217,107 @@ where
     write_ws_frame(io, WS_OP_BINARY, &frame).await
 }
 
+/// Cancel-safe buffered RFC 6455 WebSocket frame reader safe for use inside `tokio::select!`.
+#[derive(Default)]
+struct WsFrameReader {
+    buf: Vec<u8>,
+}
+
+impl WsFrameReader {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(4096),
+        }
+    }
+
+    fn try_parse_frame(&mut self) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+        if self.buf.len() < 2 {
+            return Ok(None);
+        }
+        let opcode = self.buf[0] & 0x0F;
+        let masked = (self.buf[1] & 0x80) != 0;
+        let len7 = (self.buf[1] & 0x7F) as usize;
+        let (payload_len, mut pos) = if len7 == 126 {
+            if self.buf.len() < 4 {
+                return Ok(None);
+            }
+            (u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize, 4)
+        } else if len7 == 127 {
+            if self.buf.len() < 10 {
+                return Ok(None);
+            }
+            let len64 = u64::from_be_bytes([
+                self.buf[2],
+                self.buf[3],
+                self.buf[4],
+                self.buf[5],
+                self.buf[6],
+                self.buf[7],
+                self.buf[8],
+                self.buf[9],
+            ]);
+            if len64 > 16 * 1024 * 1024 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "websocket frame exceeds maximum size",
+                ));
+            }
+            (len64 as usize, 10)
+        } else {
+            (len7, 2)
+        };
+        if payload_len > 16 * 1024 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "websocket frame exceeds maximum size",
+            ));
+        }
+        let mask_len = if masked { 4 } else { 0 };
+        let total = pos + mask_len + payload_len;
+        if self.buf.len() < total {
+            return Ok(None);
+        }
+        let mask = if masked {
+            let m = [
+                self.buf[pos],
+                self.buf[pos + 1],
+                self.buf[pos + 2],
+                self.buf[pos + 3],
+            ];
+            pos += 4;
+            Some(m)
+        } else {
+            None
+        };
+        let mut payload = self.buf[pos..pos + payload_len].to_vec();
+        self.buf.drain(..total);
+        if let Some(m) = mask {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= m[i & 3];
+            }
+        }
+        Ok(Some((opcode, payload)))
+    }
+
+    async fn read_frame<R>(&mut self, io: &mut R) -> std::io::Result<Option<(u8, Vec<u8>)>>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        loop {
+            if let Some(frame) = self.try_parse_frame()? {
+                return Ok(Some(frame));
+            }
+            let mut tmp = [0u8; 4096];
+            let n = io.read(&mut tmp).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn read_ws_frame<R>(io: &mut R) -> std::io::Result<Option<(u8, Vec<u8>)>>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -448,12 +550,45 @@ fn has_rfc3339_prefix(line: &str) -> bool {
         && b[17..19].iter().all(u8::is_ascii_digit)
 }
 
-fn format_rfc3339_utc_now() -> String {
-    let dur = std::time::SystemTime::now()
+fn now_epoch_ns() -> u128 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let total_secs = dur.as_secs();
-    let nanos = dur.subsec_nanos();
+        .unwrap_or_default()
+        .as_nanos()
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe as i64 - 719_468)
+}
+
+fn current_utc_year_month() -> (i64, u32) {
+    let total_secs = (now_epoch_ns() / 1_000_000_000) as u64;
+    let days = (total_secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32)
+}
+
+fn format_rfc3339_utc_ns(epoch_ns: u128) -> String {
+    let total_secs = (epoch_ns / 1_000_000_000) as u64;
+    let nanos = (epoch_ns % 1_000_000_000) as u32;
     let days = (total_secs / 86_400) as i64;
     let rem = total_secs % 86_400;
     let hour = rem / 3_600;
@@ -472,9 +607,130 @@ fn format_rfc3339_utc_now() -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{nanos:09}Z")
 }
 
+fn format_rfc3339_utc_now() -> String {
+    format_rfc3339_utc_ns(now_epoch_ns())
+}
+
+/// Parses an RFC3339 / RFC3339Nano timestamp (with `Z` or `±HH:MM` offset) into UTC epoch nanoseconds.
+pub(crate) fn parse_rfc3339_to_epoch_ns(s: &str) -> Option<u128> {
+    let s = s.trim();
+    let b = s.as_bytes();
+    if b.len() < 20 {
+        return None;
+    }
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: u64 = s[11..13].parse().ok()?;
+    let minute: u64 = s[14..16].parse().ok()?;
+    let second: u64 = s[17..19].parse().ok()?;
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let mut idx = 19;
+    let mut nanos: u64 = 0;
+    if idx < b.len() && b[idx] == b'.' {
+        idx += 1;
+        let start = idx;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        let frac = &s[start..idx];
+        if frac.is_empty() {
+            return None;
+        }
+        let mut scale: u64 = 100_000_000;
+        for ch in frac.bytes().take(9) {
+            nanos += u64::from(ch - b'0') * scale;
+            scale /= 10;
+        }
+    }
+    let tz_offset_secs: i64 = if idx < b.len() && (b[idx] == b'Z' || b[idx] == b'z') {
+        0
+    } else if idx + 6 <= b.len() && (b[idx] == b'+' || b[idx] == b'-') && b[idx + 3] == b':' {
+        let sign: i64 = if b[idx] == b'+' { 1 } else { -1 };
+        let off_h: i64 = s[idx + 1..idx + 3].parse().ok()?;
+        let off_m: i64 = s[idx + 4..idx + 6].parse().ok()?;
+        sign * (off_h * 3_600 + off_m * 60)
+    } else {
+        return None;
+    };
+    let days = days_from_civil(year, month, day)?;
+    let secs = days * 86_400 + (hour * 3_600 + minute * 60 + second) as i64 - tz_offset_secs;
+    if secs < 0 {
+        return None;
+    }
+    Some(u128::from(secs as u64) * 1_000_000_000 + u128::from(nanos))
+}
+
+/// Extracts a UTC epoch-nanosecond timestamp from either an RFC3339 prefix or a Kubernetes
+/// klog prefix (`[IWEF]MMDD HH:MM:SS.uuuuuu ...`).
+fn extract_line_timestamp_ns(line: &str, ref_year: i64, ref_month: u32) -> Option<u128> {
+    if has_rfc3339_prefix(line) {
+        let token = line.split_whitespace().next()?;
+        return parse_rfc3339_to_epoch_ns(token);
+    }
+    let b = line.as_bytes();
+    if b.len() >= 14
+        && matches!(b[0], b'I' | b'W' | b'E' | b'F')
+        && b[1..5].iter().all(u8::is_ascii_digit)
+        && b[5] == b' '
+        && b[6..8].iter().all(u8::is_ascii_digit)
+        && b[8] == b':'
+        && b[9..11].iter().all(u8::is_ascii_digit)
+        && b[11] == b':'
+        && b[12..14].iter().all(u8::is_ascii_digit)
+    {
+        let month: u32 = line[1..3].parse().ok()?;
+        let day: u32 = line[3..5].parse().ok()?;
+        let hour: u64 = line[6..8].parse().ok()?;
+        let minute: u64 = line[9..11].parse().ok()?;
+        let second: u64 = line[12..14].parse().ok()?;
+        if hour > 23 || minute > 59 || second > 60 {
+            return None;
+        }
+        let mut nanos: u64 = 0;
+        if b.len() > 14 && b[14] == b'.' {
+            let mut idx = 15;
+            let mut scale: u64 = 100_000_000;
+            while idx < b.len() && b[idx].is_ascii_digit() {
+                if scale > 0 {
+                    nanos += u64::from(b[idx] - b'0') * scale;
+                    scale /= 10;
+                }
+                idx += 1;
+            }
+        }
+        // Handle Dec/Jan year rollover cleanly.
+        let year = if ref_month == 1 && month == 12 {
+            ref_year - 1
+        } else if ref_month == 12 && month == 1 {
+            ref_year + 1
+        } else {
+            ref_year
+        };
+        let days = days_from_civil(year, month, day)?;
+        let secs = days * 86_400 + (hour * 3_600 + minute * 60 + second) as i64;
+        if secs < 0 {
+            return None;
+        }
+        return Some(u128::from(secs as u64) * 1_000_000_000 + u128::from(nanos));
+    }
+    None
+}
+
 fn format_file_log_bytes(
     raw: &str,
     tail_lines: Option<usize>,
+    since_cutoff_ns: Option<u128>,
     limit_bytes: Option<usize>,
     timestamps: bool,
 ) -> String {
@@ -482,8 +738,47 @@ fn format_file_log_bytes(
         return String::new();
     }
     let trailing_newline = raw.ends_with('\n');
-    let lines: Vec<&str> = raw.lines().collect();
-    let selected: &[&str] = match tail_lines {
+    let (ref_year, ref_month) = current_utc_year_month();
+    let all_lines: Vec<&str> = raw.lines().collect();
+    let lines: Vec<(&str, Option<u128>)> = if let Some(cutoff_ns) = since_cutoff_ns {
+        let parsed: Vec<(&str, Option<u128>)> = all_lines
+            .iter()
+            .map(|&l| (l, extract_line_timestamp_ns(l, ref_year, ref_month)))
+            .collect();
+        let any_ts = parsed.iter().any(|(_, ts)| ts.is_some());
+        if any_ts {
+            let mut out = Vec::with_capacity(parsed.len());
+            let mut keeping = false;
+            for (line, ts) in parsed {
+                match ts {
+                    Some(t) => {
+                        keeping = t >= cutoff_ns;
+                        if keeping {
+                            out.push((line, Some(t)));
+                        }
+                    }
+                    None if keeping => out.push((line, None)),
+                    None => {}
+                }
+            }
+            out
+        } else {
+            parsed
+        }
+    } else {
+        all_lines
+            .into_iter()
+            .map(|l| {
+                let ts = if timestamps {
+                    extract_line_timestamp_ns(l, ref_year, ref_month)
+                } else {
+                    None
+                };
+                (l, ts)
+            })
+            .collect()
+    };
+    let selected: &[(&str, Option<u128>)] = match tail_lines {
         None => &lines,
         Some(0) => &[],
         Some(n) => {
@@ -494,33 +789,37 @@ fn format_file_log_bytes(
     let out = if selected.is_empty() {
         String::new()
     } else if timestamps {
-        let ts = format_rfc3339_utc_now();
-        let mut buf = String::with_capacity(raw.len() + selected.len() * (ts.len() + 2));
-        for (idx, line) in selected.iter().enumerate() {
+        let fallback_ts = format_rfc3339_utc_now();
+        let mut buf = String::with_capacity(raw.len() + selected.len() * (fallback_ts.len() + 2));
+        for (idx, (line, parsed_ts)) in selected.iter().enumerate() {
             if idx > 0 {
                 buf.push('\n');
             }
             if has_rfc3339_prefix(line) {
                 buf.push_str(line);
             } else {
-                buf.push_str(&ts);
+                match parsed_ts {
+                    Some(ns) => buf.push_str(&format_rfc3339_utc_ns(*ns)),
+                    None => buf.push_str(&fallback_ts),
+                }
                 buf.push(' ');
                 buf.push_str(line);
             }
         }
-        if trailing_newline || tail_lines.is_some() {
+        if trailing_newline || tail_lines.is_some() || since_cutoff_ns.is_some() {
             buf.push('\n');
         }
         buf
+    } else if tail_lines.is_none() && since_cutoff_ns.is_none() {
+        raw.to_string()
     } else {
-        match tail_lines {
-            None => raw.to_string(),
-            Some(_) => {
-                let mut joined = selected.join("\n");
-                joined.push('\n');
-                joined
-            }
-        }
+        let mut joined = selected
+            .iter()
+            .map(|(l, _)| *l)
+            .collect::<Vec<_>>()
+            .join("\n");
+        joined.push('\n');
+        joined
     };
     truncate_log_bytes(out, limit_bytes)
 }
@@ -548,11 +847,19 @@ pub(crate) async fn handle_pod_log(
     let limit_bytes = query
         .get("limitBytes")
         .and_then(|v| v.parse::<usize>().ok());
+    let since_seconds = query
+        .get("sinceSeconds")
+        .and_then(|v| v.parse::<u64>().ok());
+    let since_time_ns = query
+        .get("sinceTime")
+        .and_then(|v| parse_rfc3339_to_epoch_ns(v));
+    let since_cutoff_ns = since_time_ns.or_else(|| {
+        since_seconds.map(|secs| now_epoch_ns().saturating_sub(u128::from(secs) * 1_000_000_000))
+    });
     let log_query = LogQuery {
         tail_lines: query.get("tailLines").and_then(|v| v.parse::<usize>().ok()),
-        since_seconds: query
-            .get("sinceSeconds")
-            .and_then(|v| v.parse::<u64>().ok()),
+        since_seconds,
+        since_time_ns,
         timestamps: query
             .get("timestamps")
             .is_some_and(|v| v == "true" || v == "1"),
@@ -674,7 +981,13 @@ pub(crate) async fn handle_pod_log(
                     )
                     .unwrap_or_default()
                 };
-                let body_text = format_file_log_bytes(&raw, tail_lines, limit_bytes, timestamps);
+                let body_text = format_file_log_bytes(
+                    &raw,
+                    tail_lines,
+                    since_cutoff_ns,
+                    limit_bytes,
+                    timestamps,
+                );
                 if !body_text.is_empty() {
                     let payload = send_chunk(body_text.as_bytes());
                     let _ = write_ws_frame(&mut ws, opcode, &payload).await;
@@ -728,6 +1041,7 @@ pub(crate) async fn handle_pod_log(
             let body_text = format_file_log_bytes(
                 &raw,
                 log_query.tail_lines,
+                since_cutoff_ns,
                 limit_bytes,
                 log_query.timestamps,
             );
@@ -778,7 +1092,13 @@ pub(crate) async fn handle_pod_log(
             if !initial.is_empty() {
                 offset = initial.len();
                 let text = String::from_utf8_lossy(&initial);
-                let out = format_file_log_bytes(&text, tail_lines, remaining, timestamps);
+                let out = format_file_log_bytes(
+                    &text,
+                    tail_lines,
+                    since_cutoff_ns,
+                    remaining,
+                    timestamps,
+                );
                 if let Some(ref mut rem) = remaining {
                     *rem = rem.saturating_sub(out.len());
                 }
@@ -803,7 +1123,7 @@ pub(crate) async fn handle_pod_log(
                     offset = bytes.len();
                     let formatted = if timestamps {
                         let text = String::from_utf8_lossy(raw_slice);
-                        format_file_log_bytes(&text, None, remaining, true).into_bytes()
+                        format_file_log_bytes(&text, None, None, remaining, true).into_bytes()
                     } else {
                         let mut s = raw_slice.to_vec();
                         if let Some(rem) = remaining
@@ -875,6 +1195,7 @@ pub(crate) async fn handle_pod_log(
         let body_text = format_file_log_bytes(
             &raw,
             log_query.tail_lines,
+            since_cutoff_ns,
             limit_bytes,
             log_query.timestamps,
         );
@@ -1037,9 +1358,7 @@ pub(crate) fn handle_pod_exec_or_attach(
                 if let Some(detected_root) =
                     detect_oci_container_root(&target.container_id, target.root.as_deref())
                 {
-                    if target.root.is_none() {
-                        target.root = Some(detected_root);
-                    }
+                    target.root = Some(detected_root);
                     run_exec_session(
                         &mut ws,
                         command,
@@ -1177,6 +1496,7 @@ async fn run_remote_exec_session<IO>(
 
     let mut exit_code = 0i32;
     let mut in_seq: u64 = 0;
+    let mut ws_reader = WsFrameReader::new();
     let deadline = tokio::time::sleep(Duration::from_secs(35));
     tokio::pin!(deadline);
 
@@ -1231,7 +1551,7 @@ async fn run_remote_exec_session<IO>(
                     Err(_) => break,
                 }
             }
-            frame = read_ws_frame(ws) => {
+            frame = ws_reader.read_frame(ws) => {
                 match frame {
                     Ok(Some((WS_OP_CLOSE, _))) | Ok(None) | Err(_) => {
                         if stdin
@@ -1365,6 +1685,7 @@ async fn run_exec_session<IO>(
 
     let mut child_stdin = session.take_stdin();
     let mut exit_code = 0i32;
+    let mut ws_reader = WsFrameReader::new();
 
     loop {
         tokio::select! {
@@ -1387,7 +1708,7 @@ async fn run_exec_session<IO>(
                     None => break,
                 }
             }
-            frame = read_ws_frame(ws) => {
+            frame = ws_reader.read_frame(ws) => {
                 match frame {
                     Ok(Some((WS_OP_CLOSE, _))) | Ok(None) | Err(_) => {
                         drop(child_stdin.take());
@@ -1469,6 +1790,7 @@ async fn run_attach_session<IO>(
         }
     }
 
+    let mut ws_reader = WsFrameReader::new();
     loop {
         tokio::select! {
             entry = rx.recv() => {
@@ -1487,7 +1809,7 @@ async fn run_attach_session<IO>(
                     Err(_) => break,
                 }
             }
-            frame = read_ws_frame(ws) => {
+            frame = ws_reader.read_frame(ws) => {
                 match frame {
                     Ok(Some((WS_OP_CLOSE, _))) | Ok(None) | Err(_) => break,
                     Ok(Some((WS_OP_PING, payload))) => {
@@ -1612,24 +1934,32 @@ where
         return;
     }
 
-    let mut tcp =
-        match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target_addr)).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                let msg = format!("error forwarding port {port}: {e}");
+    let primary_connect =
+        tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target_addr)).await;
+    let mut tcp = match primary_connect {
+        Ok(Ok(s)) => s,
+        primary_err => {
+            let localhost_addr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port);
+            if target_addr != localhost_addr
+                && let Ok(Ok(s)) =
+                    tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(localhost_addr))
+                        .await
+            {
+                s
+            } else {
+                let msg = match primary_err {
+                    Ok(Err(e)) => format!("error forwarding port {port}: {e}"),
+                    _ => format!("timed out connecting to {target_addr}"),
+                };
                 let _ = write_ws_channel_frame(ws, 1, msg.as_bytes()).await;
                 let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
                 return;
             }
-            Err(_) => {
-                let msg = format!("timed out connecting to {target_addr}");
-                let _ = write_ws_channel_frame(ws, 1, msg.as_bytes()).await;
-                let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
-                return;
-            }
-        };
+        }
+    };
 
     let mut tcp_buf = [0u8; 8192];
+    let mut ws_reader = WsFrameReader::new();
     loop {
         tokio::select! {
             res = tcp.read(&mut tcp_buf) => {
@@ -1642,7 +1972,7 @@ where
                     }
                 }
             }
-            frame = read_ws_frame(ws) => {
+            frame = ws_reader.read_frame(ws) => {
                 match frame {
                     Ok(Some((WS_OP_CLOSE, _))) | Ok(None) | Err(_) => break,
                     Ok(Some((WS_OP_PING, payload))) => {
@@ -2650,10 +2980,10 @@ mod exec_tests {
     #[test]
     fn format_file_log_bytes_prepends_rfc3339_timestamps_when_requested() {
         let raw = "I1224 10:40:12.610206 1 logs_generator.go:76] line 1\nI1224 10:40:13.000000 1 logs_generator.go:76] line 2\n";
-        let plain = format_file_log_bytes(raw, Some(1), None, false);
+        let plain = format_file_log_bytes(raw, Some(1), None, None, false);
         assert!(plain.starts_with("I1224 10:40:13"));
 
-        let stamped = format_file_log_bytes(raw, Some(1), None, true);
+        let stamped = format_file_log_bytes(raw, Some(1), None, None, true);
         let first_tok = stamped.split_whitespace().next().unwrap();
         assert!(
             has_rfc3339_prefix(first_tok),
@@ -2667,7 +2997,10 @@ mod exec_tests {
 
         // Already-timestamped lines must not be double-prefixed
         let already = "2026-12-24T10:40:12.123456789Z hello world\n";
-        assert_eq!(format_file_log_bytes(already, None, None, true), already);
+        assert_eq!(
+            format_file_log_bytes(already, None, None, None, true),
+            already
+        );
     }
 
     #[test]
@@ -2784,5 +3117,99 @@ mod exec_tests {
         assert!(store.list_prefix(POD_EXEC_REQ_PREFIX.as_bytes()).is_empty());
         assert!(store.list_prefix(POD_EXEC_OUT_PREFIX.as_bytes()).is_empty());
         assert!(store.list_prefix(POD_EXEC_IN_PREFIX.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn file_logs_filter_by_since_time_and_since_seconds_for_klog_and_rfc3339() {
+        let (year, _) = current_utc_year_month();
+        let mut raw = String::new();
+        for i in 0..25u32 {
+            let sec = 18 + (i * 200) / 1000;
+            let usec = ((i * 200) % 1000) * 1000;
+            raw.push_str(&format!(
+                "I1224 14:57:{sec:02}.{usec:06}       1 logs_generator.go:76] {i} GET /api/v1/pods 200\n"
+            ));
+        }
+        let older_cutoff =
+            parse_rfc3339_to_epoch_ns(&format!("{year:04}-12-24T14:57:18.000000Z")).unwrap();
+        let recent_cutoff =
+            parse_rfc3339_to_epoch_ns(&format!("{year:04}-12-24T14:57:21.000000Z")).unwrap();
+        let older = format_file_log_bytes(&raw, None, Some(older_cutoff), None, false);
+        let recent = format_file_log_bytes(&raw, None, Some(recent_cutoff), None, false);
+        assert_eq!(older.lines().count(), 25);
+        assert_eq!(recent.lines().count(), 10);
+        assert!(recent.lines().count() < older.lines().count());
+
+        // Verify RFC3339-prefixed lines also filter accurately.
+        let rfc_raw = "2026-12-24T14:57:18.100000000Z line0\n2026-12-24T14:57:20.500000000Z line1\n2026-12-24T14:57:22.900000000Z line2\n";
+        let mid = parse_rfc3339_to_epoch_ns("2026-12-24T14:57:20.000000000Z").unwrap();
+        let filtered = format_file_log_bytes(rfc_raw, None, Some(mid), None, false);
+        let lines: Vec<&str> = filtered.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with("line1"));
+        assert!(lines[1].ends_with("line2"));
+    }
+
+    #[tokio::test]
+    async fn exec_v5_stdin_close_and_exit_code_three_over_coalesced_frames() {
+        let (mut client_io, mut server_io) = tokio::io::duplex(4096);
+        let cmd = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "cat; echo stdin closed; exit 3".to_string(),
+        ];
+        let srv_task = tokio::spawn(async move {
+            run_exec_session(&mut server_io, cmd, None, true, true, true, true).await;
+        });
+
+        // Write coalesced CHANNEL_STDIN + CHANNEL_CLOSE frames in a single burst.
+        let mut stdin_frame = Vec::new();
+        write_ws_channel_frame(&mut stdin_frame, CHANNEL_STDIN, b"abcd1234")
+            .await
+            .unwrap();
+        write_ws_channel_frame(&mut stdin_frame, CHANNEL_CLOSE, &[CHANNEL_STDIN])
+            .await
+            .unwrap();
+        client_io.write_all(&stdin_frame).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        let mut got_stdout = Vec::new();
+        let mut got_status = String::new();
+        while let Ok(Some((op, payload))) = read_ws_frame(&mut client_io).await {
+            if op == WS_OP_CLOSE {
+                break;
+            }
+            if let Some((&ch, data)) = payload.split_first() {
+                match ch {
+                    CHANNEL_STDOUT => got_stdout.extend_from_slice(data),
+                    CHANNEL_ERROR => got_status = String::from_utf8_lossy(data).into_owned(),
+                    _ => {}
+                }
+            }
+        }
+        srv_task.await.unwrap();
+
+        let stdout_str = String::from_utf8_lossy(&got_stdout);
+        assert!(
+            stdout_str.contains("abcd1234"),
+            "stdout missing stdin: {stdout_str}"
+        );
+        assert!(
+            stdout_str.contains("stdin closed"),
+            "stdout missing close echo: {stdout_str}"
+        );
+        let st: Value = serde_json::from_str(&got_status).unwrap();
+        assert_eq!(st["status"], "Failure");
+        assert_eq!(st["reason"], "NonZeroExitCode");
+        assert_eq!(st["details"]["causes"][0]["reason"], "ExitCode");
+        assert_eq!(st["details"]["causes"][0]["message"], "3");
+
+        assert_eq!(
+            negotiate_subprotocol(
+                Some("SPDY/3.1+portforward.k8s.io, v5.channel.k8s.io"),
+                PORTFORWARD_SUBPROTOCOLS,
+            ),
+            Some("SPDY/3.1+portforward.k8s.io")
+        );
     }
 }

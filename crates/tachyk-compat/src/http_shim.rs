@@ -1,6 +1,7 @@
 use crate::admission::{
     ADMISSION_BETA_GROUP_VERSION, ADMISSION_GROUP_VERSION, AdmissionDecision, AdmissionOperation,
     AdmissionRegistry, AdmissionRequest, WebhookClientConfig, call_conversion_webhook,
+    proxy_apiservice_request,
 };
 use crate::api_machinery::{
     accepts_only_table, accepts_table, build_aggregated_discovery_apis,
@@ -30,9 +31,9 @@ use crate::hpa::{HpaControllerState, spawn_hpa_controller};
 use crate::lifecycle::{
     FOREGROUND_DELETION_FINALIZER, PropagationPolicy, add_finalizer, cascade_delete_dependents,
     extract_owner_uids, extract_uid, has_deletion_timestamp, has_finalizers,
-    is_protected_namespace, orphan_dependents, purge_namespace_resources, set_deletion_timestamp,
-    set_namespace_deletion_conditions, set_namespace_phase, try_finalize_foreground_owners,
-    try_finalize_terminating_namespace,
+    has_namespace_finalizers, is_protected_namespace, orphan_dependents, purge_namespace_resources,
+    remove_namespace_spec_finalizer, set_deletion_timestamp, set_namespace_deletion_conditions,
+    set_namespace_phase, try_finalize_foreground_owners, try_finalize_terminating_namespace,
 };
 use crate::networking::{
     DEFAULT_SERVICE_CIDR, ServiceNetworkAllocator, bootstrap_net_registry,
@@ -47,8 +48,9 @@ use crate::patch::{
     parse_patch_payload,
 };
 use crate::pod_bridge::{
-    delete_bridged_native_pod, list_pods_for_node_proxy, refresh_namespace_pod_volumes,
-    schedule_and_bridge_k8s_pod, schedule_pending_pods, spawn_native_pod_status_projector,
+    NoExecuteTaintManager, delete_bridged_native_pod, list_pods_for_node_proxy,
+    reconcile_no_execute_taints, refresh_namespace_pod_volumes, schedule_and_bridge_k8s_pod,
+    schedule_pending_pods, spawn_native_pod_status_projector,
 };
 use crate::policy_resources::{
     apply_and_validate_limit_ranges, check_pod_eviction_allowed, check_resource_quota,
@@ -510,6 +512,92 @@ struct ParsedRoute<'a> {
     subpath: Option<String>,
 }
 
+fn list_apiservice_api_groups(store: &Store) -> Vec<Value> {
+    let prefix = "k8s/apiregistration.k8s.io/v1/apiservices/_cluster/";
+    let mut by_group: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for entry in store.list_prefix(prefix.as_bytes()) {
+        let Ok(obj) = serde_json::from_slice::<Value>(&entry.value) else {
+            continue;
+        };
+        let Some(spec) = obj.get("spec").and_then(Value::as_object) else {
+            continue;
+        };
+        if spec.get("service").is_none_or(Value::is_null) {
+            continue;
+        }
+        let Some(group) = spec
+            .get("group")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(ver) = spec
+            .get("version")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let list = by_group.entry(group.to_string()).or_default();
+        if !list.iter().any(|v| v == ver) {
+            list.push(ver.to_string());
+        }
+    }
+    by_group
+        .into_iter()
+        .map(|(group, versions)| {
+            let preferred = versions.first().cloned().unwrap_or_default();
+            let ver_entries: Vec<Value> = versions
+                .iter()
+                .map(|v| json!({ "groupVersion": format!("{group}/{v}"), "version": v }))
+                .collect();
+            json!({
+                "name": group,
+                "versions": ver_entries,
+                "preferredVersion": {
+                    "groupVersion": format!("{group}/{preferred}"),
+                    "version": preferred
+                }
+            })
+        })
+        .collect()
+}
+
+fn lookup_apiservice_backend(
+    store: &Store,
+    group: &str,
+    version: &str,
+) -> Option<(String, String, u16, Option<String>)> {
+    let key = format!("k8s/apiregistration.k8s.io/v1/apiservices/_cluster/{version}.{group}");
+    let entry = store.get(key.as_bytes())?;
+    let obj: Value = serde_json::from_slice(&entry.value).ok()?;
+    let spec = obj.get("spec")?.as_object()?;
+    let svc = spec.get("service")?.as_object()?;
+    let ns = svc
+        .get("namespace")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let name = svc
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let port = svc
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .unwrap_or(443);
+    let ca_bundle = spec
+        .get("caBundle")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((ns, name, port, ca_bundle))
+}
+
 fn parse_resource_route(path: &str) -> Option<ParsedRoute<'_>> {
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if segs.len() < 3 {
@@ -527,6 +615,14 @@ fn parse_resource_route(path: &str) -> Option<ParsedRoute<'_>> {
 
 fn parse_group_tail<'a>(group: String, tail: &[&'a str]) -> Option<ParsedRoute<'a>> {
     match tail {
+        ["namespaces", name, sub @ ("status" | "finalize")] if group == "v1" => Some(ParsedRoute {
+            group,
+            plural: "namespaces",
+            namespace: None,
+            name: Some(name),
+            subresource: Some(sub),
+            subpath: None,
+        }),
         ["namespaces", ns, plural] => Some(ParsedRoute {
             group,
             plural,
@@ -1319,6 +1415,7 @@ struct ShimState {
     net_allocator: ServiceNetworkAllocator,
     token_signer: Arc<TokenSigner>,
     default_rbac: Arc<RbacEngine>,
+    taint_manager: Arc<NoExecuteTaintManager>,
     metrics: ShimMetrics,
     config: HttpShimConfig,
 }
@@ -1446,23 +1543,35 @@ where
         Arc::clone(&token_signer),
         listen_port,
     );
+    let taint_manager = NoExecuteTaintManager::new();
     let (cron_stop_tx, mut cron_stop_rx) = oneshot::channel::<()>();
     {
         let cron_store = Arc::clone(&store);
         let cron_reg = Arc::clone(&config.endpoint_registry);
         let cron_signer = Arc::clone(&token_signer);
+        let cron_taint_mgr = Arc::clone(&taint_manager);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
+            let mut ticks: u64 = 0;
             loop {
                 tokio::select! {
                     biased;
                     _ = &mut cron_stop_rx => break,
                     _ = interval.tick() => {
+                        ticks = ticks.wrapping_add(1);
                         let ts = rfc3339_now();
-                        tick_cronjobs(&cron_store, &cron_reg, &ts);
-                        schedule_pending_pods(&cron_store, &cron_signer, listen_port);
+                        reconcile_no_execute_taints(
+                            &cron_store,
+                            &cron_taint_mgr,
+                            std::time::Instant::now(),
+                            &ts,
+                        );
+                        if ticks.is_multiple_of(10) {
+                            tick_cronjobs(&cron_store, &cron_reg, &ts);
+                            schedule_pending_pods(&cron_store, &cron_signer, listen_port);
+                        }
                     }
                 }
             }
@@ -1502,6 +1611,7 @@ where
         net_allocator,
         token_signer,
         default_rbac: RbacEngine::with_default_roles(),
+        taint_manager,
         metrics: ShimMetrics::default(),
         config,
     });
@@ -2240,6 +2350,13 @@ async fn dispatch_request(
                         groups.push(g);
                     }
                 }
+                for g in list_apiservice_api_groups(&state.store) {
+                    if let Some(name) = g.get("name").and_then(Value::as_str)
+                        && seen.insert(name.to_string())
+                    {
+                        groups.push(g);
+                    }
+                }
                 let v = json!({
                     "kind": "APIGroupList",
                     "apiVersion": "v1",
@@ -2311,6 +2428,7 @@ async fn dispatch_request(
                     let target_group = segs[1];
                     let mut all_groups = builtin_api_groups();
                     all_groups.extend(state.crds.api_groups());
+                    all_groups.extend(list_apiservice_api_groups(&state.store));
                     if let Some(mut grp) = all_groups
                         .into_iter()
                         .find(|g| g.get("name").and_then(Value::as_str) == Some(target_group))
@@ -2328,6 +2446,73 @@ async fn dispatch_request(
                         builtin_resource_list(&gv).or_else(|| state.crds.resource_list(&gv))
                     {
                         return json_value_response(StatusCode::OK, &v, version, keep_alive);
+                    }
+                }
+            }
+        }
+    }
+
+    // Aggregated APIService reverse proxy for /apis/<group>/<version>[/...]
+    {
+        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.len() >= 3 && segs[0] == "apis" {
+            let gv = format!("{}/{}", segs[1], segs[2]);
+            if builtin_resource_list(&gv).is_none()
+                && state.crds.resource_list(&gv).is_none()
+                && let Some((svc_ns, svc_name, svc_port, ca_bundle)) =
+                    lookup_apiservice_backend(&state.store, segs[1], segs[2])
+            {
+                let path_and_query = req
+                    .uri()
+                    .path_and_query()
+                    .map(|pq| pq.as_str().to_string())
+                    .unwrap_or_else(|| path.clone());
+                let body_bytes = match req.into_body().collect().await {
+                    Ok(c) => c.to_bytes(),
+                    Err(e) => {
+                        let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                        return json_value_response(
+                            StatusCode::BAD_REQUEST,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                };
+                match proxy_apiservice_request(
+                    &state.store,
+                    &svc_ns,
+                    &svc_name,
+                    svc_port,
+                    ca_bundle.as_deref(),
+                    method.as_str(),
+                    &path_and_query,
+                    content_type.as_deref(),
+                    accept_header.as_deref(),
+                    &body_bytes,
+                )
+                .await
+                {
+                    Ok((st, resp_ct, resp_body)) => {
+                        let code = StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_GATEWAY);
+                        let mut resp = Response::new(ShimBody::Full(Some(Bytes::from(resp_body))));
+                        *resp.status_mut() = code;
+                        *resp.version_mut() = version;
+                        if let Ok(hv) = HeaderValue::from_str(&resp_ct) {
+                            resp.headers_mut().insert(http::header::CONTENT_TYPE, hv);
+                        }
+                        return resp;
+                    }
+                    Err((st, msg)) => {
+                        let code =
+                            StatusCode::from_u16(st).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+                        let reason = if st == 503 {
+                            "ServiceUnavailable"
+                        } else {
+                            "InternalError"
+                        };
+                        let err = k8s_status_error(st, reason, &msg);
+                        return json_value_response(code, &err, version, keep_alive);
                     }
                 }
             }
@@ -2663,6 +2848,87 @@ async fn dispatch_request(
 
     let store = &state.store;
     if let Some(sub) = route.subresource {
+        if route.group == "v1" && route.plural == "namespaces" && sub == "finalize" {
+            let Some(name) = route.name else {
+                let err = k8s_status_error(400, "BadRequest", "namespace name is required");
+                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            };
+            if method != Method::PUT {
+                let err = k8s_status_error(405, "MethodNotAllowed", "method not allowed");
+                return json_value_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    &err,
+                    version,
+                    keep_alive,
+                );
+            }
+            let incoming: Value = match decode_request_body(
+                content_type.as_deref(),
+                &body_bytes,
+                "v1",
+                "Namespace",
+            ) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let err = k8s_status_error(400, "BadRequest", &msg);
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            };
+            let key = storage_key("v1", "namespaces", None, name);
+            let Some(existing_entry) = store.get(key.as_bytes()) else {
+                let err =
+                    k8s_status_error(404, "NotFound", &format!("namespaces \"{name}\" not found"));
+                return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+            };
+            let mut ns_obj: Value =
+                serde_json::from_slice(&existing_entry.value).unwrap_or_else(|_| json!({}));
+            if let Err(msg) =
+                check_resource_version_conflict(existing_entry.mod_revision, &ns_obj, &incoming)
+            {
+                let err = k8s_status_error(409, "Conflict", &msg);
+                return json_value_response(StatusCode::CONFLICT, &err, version, keep_alive);
+            }
+            let new_spec_fins = incoming
+                .get("spec")
+                .and_then(|s| s.get("finalizers"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(root) = ns_obj.as_object_mut() {
+                let spec = root
+                    .entry("spec".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(spec_map) = spec.as_object_mut() {
+                    if new_spec_fins.is_empty() {
+                        spec_map.remove("finalizers");
+                    } else {
+                        spec_map.insert("finalizers".to_string(), Value::Array(new_spec_fins));
+                    }
+                }
+            }
+            if has_deletion_timestamp(&ns_obj) && !has_namespace_finalizers(&ns_obj) {
+                let ts = rfc3339_now();
+                let finalized = finalize_object_deletion(
+                    &state,
+                    "v1",
+                    "namespaces",
+                    None,
+                    name,
+                    &key,
+                    &mut ns_obj,
+                    &ts,
+                );
+                if finalized {
+                    return json_value_response(StatusCode::OK, &ns_obj, version, keep_alive);
+                }
+            }
+            set_resource_version(&mut ns_obj, store.status().revision + 1);
+            let encoded = serde_json::to_vec(&ns_obj).unwrap_or_default();
+            if let Ok(rec) = store.put(key.into_bytes(), encoded) {
+                set_resource_version(&mut ns_obj, rec.revision);
+            }
+            return json_value_response(StatusCode::OK, &ns_obj, version, keep_alive);
+        }
         if sub == "proxy"
             && route.group == "v1"
             && route.plural == "nodes"
@@ -4634,6 +4900,15 @@ async fn dispatch_request(
                 if !has_phase {
                     set_namespace_phase(&mut obj, "Active");
                 }
+                let has_spec_fins = obj.get("spec").and_then(|s| s.get("finalizers")).is_some();
+                if !has_spec_fins && let Some(root) = obj.as_object_mut() {
+                    let spec = root
+                        .entry("spec".to_string())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(sm) = spec.as_object_mut() {
+                        sm.insert("finalizers".to_string(), json!(["kubernetes"]));
+                    }
+                }
             }
             if route.group == "v1" && route.plural == "persistentvolumeclaims" {
                 let has_phase = obj
@@ -4701,6 +4976,28 @@ async fn dispatch_request(
                 }
                 let ts = rfc3339_now();
                 populate_crd_status(&mut obj, &ts);
+            }
+            if route.group == "apiregistration.k8s.io/v1" && route.plural == "apiservices" {
+                let has_conds = obj
+                    .get("status")
+                    .and_then(|s| s.get("conditions"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                if !has_conds && let Some(root) = obj.as_object_mut() {
+                    let ts = rfc3339_now();
+                    root.insert(
+                        "status".to_string(),
+                        json!({
+                            "conditions": [{
+                                "type": "Available",
+                                "status": "True",
+                                "lastTransitionTime": ts,
+                                "reason": "Passed",
+                                "message": "all checks passed"
+                            }]
+                        }),
+                    );
+                }
             }
             if route.group == "v1" && route.plural == "services" {
                 state.net_allocator.allocate_for_service(&mut obj);
@@ -5105,7 +5402,12 @@ async fn dispatch_request(
                 let ts = rfc3339_now();
                 populate_crd_status(&mut obj, &ts);
             }
-            if has_deletion_timestamp(&obj) && !has_finalizers(&obj) {
+            let has_active_fins = if route.group == "v1" && route.plural == "namespaces" {
+                has_namespace_finalizers(&obj)
+            } else {
+                has_finalizers(&obj)
+            };
+            if has_deletion_timestamp(&obj) && !has_active_fins {
                 let ts = rfc3339_now();
                 let finalized = finalize_object_deletion(
                     &state,
@@ -5456,7 +5758,12 @@ async fn dispatch_request(
                 let ts = rfc3339_now();
                 populate_crd_status(&mut obj, &ts);
             }
-            if !created && has_deletion_timestamp(&obj) && !has_finalizers(&obj) {
+            let has_active_fins = if route.group == "v1" && route.plural == "namespaces" {
+                has_namespace_finalizers(&obj)
+            } else {
+                has_finalizers(&obj)
+            };
+            if !created && has_deletion_timestamp(&obj) && !has_active_fins {
                 let ts = rfc3339_now();
                 let finalized = finalize_object_deletion(
                     &state,
@@ -5645,7 +5952,10 @@ async fn dispatch_request(
                 set_namespace_phase(&mut obj, "Terminating");
                 let remaining =
                     purge_namespace_resources(store, &state.crds, &state.admission, name, &ts);
-                if has_finalizers(&obj) || remaining > 0 {
+                if remaining == 0 {
+                    remove_namespace_spec_finalizer(&mut obj, "kubernetes");
+                }
+                if has_namespace_finalizers(&obj) || remaining > 0 {
                     set_namespace_deletion_conditions(&mut obj, &ts, remaining);
                     let encoded = serde_json::to_vec(&obj).unwrap_or_default();
                     let rec = match store.put(key.into_bytes(), encoded) {
@@ -5830,7 +6140,10 @@ async fn dispatch_request(
                         &obj_name,
                         &ts,
                     );
-                    if has_finalizers(&obj) || remaining > 0 {
+                    if remaining == 0 {
+                        remove_namespace_spec_finalizer(&mut obj, "kubernetes");
+                    }
+                    if has_namespace_finalizers(&obj) || remaining > 0 {
                         let encoded = serde_json::to_vec(&obj).unwrap_or_default();
                         let rec = match store.put(entry.key.clone(), encoded) {
                             Ok(rec) => rec,
@@ -5946,6 +6259,12 @@ fn sync_after_write(
         }
     }
     if group == "v1" && plural == "nodes" {
+        reconcile_no_execute_taints(
+            &state.store,
+            &state.taint_manager,
+            std::time::Instant::now(),
+            &ts,
+        );
         schedule_pending_pods(&state.store, &state.token_signer, state.listen_port);
         reconcile_on_node_event(&state.store, &state.config.endpoint_registry, &ts);
         return;
@@ -6499,8 +6818,25 @@ fn start_watch_stream(
                 if !is_json_object(raw) {
                     continue;
                 }
+                let converted_raw: Option<Bytes> = if let (Some(wh), Some(target_av)) =
+                    (conversion_webhook.as_ref(), ov)
+                    && let Ok(obj) = serde_json::from_slice::<Value>(raw)
+                    && obj.get("apiVersion").and_then(Value::as_str) != Some(target_av)
+                {
+                    match call_conversion_webhook(wh, target_av, vec![obj], Some(&state.store))
+                        .await
+                    {
+                        Ok(mut out) if !out.is_empty() => {
+                            serde_json::to_vec(&out.remove(0)).ok().map(Bytes::from)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let effective_raw: &[u8] = converted_raw.as_deref().unwrap_or(raw);
                 if has_filters {
-                    let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
+                    let Ok(obj) = serde_json::from_slice::<Value>(effective_raw) else {
                         continue;
                     };
                     if (!selector.is_empty() && !matches_label_selector(&obj, &selector))
@@ -6515,7 +6851,7 @@ fn start_watch_stream(
                 }
                 initial_items.push((
                     entry.mod_revision,
-                    build_added_frame(raw, entry.mod_revision),
+                    build_added_frame(effective_raw, entry.mod_revision),
                 ));
             }
             initial_items.sort_by_key(|(rev, _)| *rev);
@@ -6546,8 +6882,25 @@ fn start_watch_stream(
                     if !is_json_object(raw) {
                         continue;
                     }
+                    let converted_raw: Option<Bytes> = if let (Some(wh), Some(target_av)) =
+                        (conversion_webhook.as_ref(), ov)
+                        && let Ok(obj) = serde_json::from_slice::<Value>(raw)
+                        && obj.get("apiVersion").and_then(Value::as_str) != Some(target_av)
+                    {
+                        match call_conversion_webhook(wh, target_av, vec![obj], Some(&state.store))
+                            .await
+                        {
+                            Ok(mut out) if !out.is_empty() => {
+                                serde_json::to_vec(&out.remove(0)).ok().map(Bytes::from)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let effective_raw: &[u8] = converted_raw.as_deref().unwrap_or(raw);
                     if has_filters {
-                        let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
+                        let Ok(obj) = serde_json::from_slice::<Value>(effective_raw) else {
                             continue;
                         };
                         if (!selector.is_empty() && !matches_label_selector(&obj, &selector))
@@ -6562,7 +6915,7 @@ fn start_watch_stream(
                     }
                     replay_items.push((
                         entry.mod_revision,
-                        build_added_frame(raw, entry.mod_revision),
+                        build_added_frame(effective_raw, entry.mod_revision),
                     ));
                 }
                 replay_items.sort_by_key(|(rev, _)| *rev);
@@ -6957,6 +7310,28 @@ fn apply_pod_container_defaults(pod: &mut Value) {
     let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) else {
         return;
     };
+    if spec
+        .get("terminationGracePeriodSeconds")
+        .is_none_or(Value::is_null)
+    {
+        spec.insert("terminationGracePeriodSeconds".to_string(), json!(30));
+    }
+    let sa_opt = spec
+        .get("serviceAccountName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            spec.get("serviceAccount")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .map(ToString::to_string);
+    if let Some(sa) = sa_opt {
+        spec.entry("serviceAccountName".to_string())
+            .or_insert_with(|| Value::String(sa.clone()));
+        spec.entry("serviceAccount".to_string())
+            .or_insert_with(|| Value::String(sa));
+    }
     for field in ["containers", "initContainers", "ephemeralContainers"] {
         if let Some(arr) = spec.get_mut(field).and_then(Value::as_array_mut) {
             for c in arr {
@@ -7062,10 +7437,11 @@ fn set_pod_deletion_grace_period(
         .get("gracePeriodSeconds")
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|g| *g >= 0);
-    let from_body = serde_json::from_slice::<Value>(body_bytes)
-        .ok()
-        .and_then(|v| v.get("gracePeriodSeconds").and_then(Value::as_i64))
-        .filter(|g| *g >= 0);
+    let from_body =
+        crate::protobuf::decode_request_body(None, body_bytes, "meta.k8s.io/v1", "DeleteOptions")
+            .ok()
+            .and_then(|v| v.get("gracePeriodSeconds").and_then(Value::as_i64))
+            .filter(|g| *g >= 0);
     let from_spec = obj
         .get("spec")
         .and_then(|s| s.get("terminationGracePeriodSeconds"))
@@ -8400,8 +8776,7 @@ mod tests {
         // 3. JSON CRUD for ClusterRole, ClusterRoleBinding, Role, RoleBinding
         let (st, cr_body) = http_req(
             addr,
-            "POST",
-            "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+            "POST",            "/apis/rbac.authorization.k8s.io/v1/clusterroles",
             Some(r#"{"metadata":{"name":"conformance-role"},"rules":[{"apiGroups":["*"],"resources":["*"],"verbs":["*"]}]}"#),
         )
         .await;
@@ -12280,14 +12655,12 @@ Connection: close
             })
             .await;
         });
-
         for i in 0..5 {
             let name = format!("item-{i:02}");
             let body = serde_json::json!({
                 "apiVersion": "v1",
                 "kind": "ConfigMap",
-                "metadata": { "name": name, "namespace": "default" },
-                "data": { "k": i.to_string() }
+                "metadata": { "name": name, "namespace": "default" },                "data": { "k": i.to_string() }
             })
             .to_string();
             let (code, _) = http_req(
@@ -12395,6 +12768,186 @@ Connection: close
         )
         .await;
         assert_eq!(svc_code, 301);
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn pod_create_defaults_termination_grace_and_empty_put_preserves_generation_one() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let create_body = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "gen-check", "namespace": "default" },
+            "spec": {
+                "containers": [{ "name": "app", "image": "busybox:1.36" }]
+            }
+        })
+        .to_string();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(&create_body),
+        )
+        .await;
+        assert_eq!(code, 201);
+        let mut pod: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(pod["metadata"]["generation"], 1);
+        assert_eq!(pod["spec"]["terminationGracePeriodSeconds"], 30);
+
+        // Simulate a client PUT that omits deprecated spec.serviceAccount.
+        if let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) {
+            spec.remove("serviceAccount");
+        }
+        let put_body = pod.to_string();
+        let (put_code, put_resp) = http_req(
+            addr,
+            "PUT",
+            "/api/v1/namespaces/default/pods/gen-check",
+            Some(&put_body),
+        )
+        .await;
+        assert_eq!(put_code, 200);
+        let updated: Value = serde_json::from_str(&put_resp).unwrap();
+        assert_eq!(
+            updated["metadata"]["generation"], 1,
+            "empty Pod PUT must keep generation at 1"
+        );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn namespace_finalize_subresource_manages_spec_finalizers_and_deletion() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces",
+            Some(r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"fin-ns"}}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "create ns: {body}");
+
+        let (code, body) = http_req(
+            addr,
+            "PUT",
+            "/api/v1/namespaces/fin-ns/finalize",
+            Some(r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"fin-ns"},"spec":{"finalizers":["kubernetes","e2e.example.com/fakeFinalizer"]}}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "add spec finalizer: {body}");
+        let ns: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            ns["spec"]["finalizers"],
+            json!(["kubernetes", "e2e.example.com/fakeFinalizer"])
+        );
+
+        let (code, body) = http_req(addr, "DELETE", "/api/v1/namespaces/fin-ns", None).await;
+        assert_eq!(code, 200, "delete ns with spec finalizer: {body}");
+        let ns: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(ns["status"]["phase"], "Terminating");
+        assert!(ns["metadata"]["deletionTimestamp"].is_string());
+        assert_eq!(
+            ns["spec"]["finalizers"],
+            json!(["e2e.example.com/fakeFinalizer"])
+        );
+
+        let (code, _) = http_req(addr, "GET", "/api/v1/namespaces/fin-ns", None).await;
+        assert_eq!(
+            code, 200,
+            "terminating ns must remain while spec finalizer exists"
+        );
+
+        let (code, body) = http_req(
+            addr,
+            "PUT",
+            "/api/v1/namespaces/fin-ns/finalize",
+            Some(r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"fin-ns"},"spec":{"finalizers":[]}}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "clear spec finalizer: {body}");
+
+        let (code, _) = http_req(addr, "GET", "/api/v1/namespaces/fin-ns", None).await;
+        assert_eq!(code, 404, "ns must be removed once spec finalizers clear");
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn apiservice_advertises_discovery_sets_available_and_proxies_group() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/apis/apiregistration.k8s.io/v1/apiservices",
+            Some(r#"{"apiVersion":"apiregistration.k8s.io/v1","kind":"APIService","metadata":{"name":"v1alpha1.wardle.example.com"},"spec":{"group":"wardle.example.com","version":"v1alpha1","groupPriorityMinimum":1000,"versionPriority":15,"service":{"namespace":"default","name":"sample-api","port":443}}}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "create apiservice: {body}");
+        let created: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created["status"]["conditions"][0]["type"], "Available");
+        assert_eq!(created["status"]["conditions"][0]["status"], "True");
+
+        let (code, apis_body) = http_req(addr, "GET", "/apis", None).await;
+        assert_eq!(code, 200);
+        assert!(
+            apis_body.contains("wardle.example.com"),
+            "missing group in /apis: {apis_body}"
+        );
+
+        let (code, grp_body) = http_req(addr, "GET", "/apis/wardle.example.com", None).await;
+        assert_eq!(code, 200, "GET /apis/wardle.example.com: {grp_body}");
+
+        // Without endpoints yet, aggregated group requests return 503 ServiceUnavailable.
+        let (code, proxy_body) = http_req(
+            addr,
+            "GET",
+            "/apis/wardle.example.com/v1alpha1/namespaces/default/flunders",
+            None,
+        )
+        .await;
+        assert_eq!(
+            code, 503,
+            "expected 503 without backing endpoints: {proxy_body}"
+        );
 
         let _ = tx.send(());
         let _ = srv.await;

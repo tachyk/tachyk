@@ -473,6 +473,40 @@ pub fn oci_state_root(work_root: &Path) -> PathBuf {
     work_root.join(".oci-state")
 }
 
+/// Waits briefly for an OCI runtime (`crun` / `runc`) to materialize its container state
+/// sentinel (`status` or `state.json`) under `state_root/<cid>` before probes, lifecycle
+/// hooks, or `pods/exec` invoke `<oci_bin> exec <cid>`.
+///
+/// Short-circuits immediately if the child process exits so fast-exiting containers incur
+/// no extra latency.
+pub async fn wait_for_oci_state_ready(
+    child: &mut Child,
+    oci_cleanup: Option<&(PathBuf, String, PathBuf)>,
+    timeout: Duration,
+) -> bool {
+    let Some((_, cid, state_root)) = oci_cleanup else {
+        return true;
+    };
+    let cid_dir = state_root.join(cid);
+    let crun_status = cid_dir.join("status");
+    let runc_state = cid_dir.join("state.json");
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if crun_status.exists() || runc_state.exists() {
+            return true;
+        }
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return false;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let step = Duration::from_millis(10).min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(step).await;
+    }
+}
+
 pub fn pod_workdir_path(work_root: &Path, namespace: &str, name: &str) -> PathBuf {
     work_root.join(pod_workdir_folder_name(namespace, name))
 }
@@ -2764,6 +2798,52 @@ mod oci_tests {
             let mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o777);
         }
+    }
+
+    #[tokio::test]
+    async fn wait_for_oci_state_ready_detects_status_and_short_circuits_on_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_root = oci_state_root(dir.path());
+        let cid = "tachyk-test-ready-1".to_string();
+        let cid_dir = state_root.join(&cid);
+        fs::create_dir_all(&cid_dir).unwrap();
+
+        let mut sleeper = Command::new("sleep").arg("5").spawn().unwrap();
+        let status_path = cid_dir.join("status");
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = fs::write(&status_path, b"{}");
+        });
+        let cleanup = (
+            PathBuf::from("/usr/bin/crun"),
+            cid.clone(),
+            state_root.clone(),
+        );
+        let ready =
+            wait_for_oci_state_ready(&mut sleeper, Some(&cleanup), Duration::from_secs(1)).await;
+        let _ = writer.await;
+        let _ = sleeper.kill().await;
+        let _ = sleeper.wait().await;
+        assert!(ready, "expected ready once crun status file appears");
+
+        let mut fast_exit = Command::new("true").spawn().unwrap();
+        let missing_cleanup = (
+            PathBuf::from("/usr/bin/crun"),
+            "tachyk-fast-exit".to_string(),
+            state_root,
+        );
+        let t0 = std::time::Instant::now();
+        let exited = wait_for_oci_state_ready(
+            &mut fast_exit,
+            Some(&missing_cleanup),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(!exited, "fast-exiting process must return false");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "must short-circuit on child exit instead of waiting full timeout"
+        );
     }
 
     #[test]

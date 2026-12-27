@@ -54,6 +54,28 @@ pub(crate) fn has_finalizers(obj: &Value) -> bool {
         .is_some_and(|arr| !arr.is_empty())
 }
 
+pub(crate) fn has_namespace_spec_finalizers(obj: &Value) -> bool {
+    obj.get("spec")
+        .and_then(|s| s.get("finalizers"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+}
+
+pub(crate) fn has_namespace_finalizers(obj: &Value) -> bool {
+    has_finalizers(obj) || has_namespace_spec_finalizers(obj)
+}
+
+pub(crate) fn remove_namespace_spec_finalizer(obj: &mut Value, finalizer: &str) {
+    if let Some(list) = obj
+        .get_mut("spec")
+        .and_then(Value::as_object_mut)
+        .and_then(|s| s.get_mut("finalizers"))
+        .and_then(Value::as_array_mut)
+    {
+        list.retain(|v| v.as_str() != Some(finalizer));
+    }
+}
+
 pub(crate) fn has_deletion_timestamp(obj: &Value) -> bool {
     obj.get("metadata")
         .and_then(|m| m.get("deletionTimestamp"))
@@ -448,8 +470,15 @@ pub(crate) fn try_finalize_terminating_namespace(
         return;
     }
     let remaining = purge_namespace_resources(store, crds, admission, ns_name, ts);
-    if !has_finalizers(&ns_obj) && remaining == 0 && count_namespace_resources(store, ns_name) == 0
-    {
+    let total_remaining = if remaining == 0 {
+        count_namespace_resources(store, ns_name)
+    } else {
+        remaining
+    };
+    if total_remaining == 0 {
+        remove_namespace_spec_finalizer(&mut ns_obj, "kubernetes");
+    }
+    if !has_namespace_finalizers(&ns_obj) && total_remaining == 0 {
         let _ = store.delete(ns_key.as_bytes());
     } else {
         set_namespace_deletion_conditions(&mut ns_obj, ts, remaining);
