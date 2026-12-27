@@ -49,6 +49,19 @@ All notable changes are documented here. Format follows
 - FIPS 140-3 build profile (`fips` feature) in `tachyk-security` using the `aws-lc-rs` FIPS module, with TLS 1.3 cipher enforcement and startup validation reported as `fips=` in the `tachyk serve` banner.
 - Automatic zero-downtime mTLS certificate rotation in `tachyk-security`: a reloadable server TLS configuration and `CertRotator` that watches certificate and key files and hot-swaps them for new connections without restarting `tachyk serve`.
 - HashiCorp Vault Transit KMS backend in `tachyk-wal` for WAL segment and snapshot envelope encryption, selected through `TACHYK_KMS_PROVIDER` and configured with `TACHYK_VAULT_*` environment variables.
+- ES256-signed ServiceAccount JWTs and OIDC discovery in `tachyk-compat`: `/.well-known/openid-configuration` and `/openid/v1/jwks` publish the issuer metadata and public signing keys for ServiceAccount token verification.
+
+### Fixed
+- Multi-version CRDs now share the canonical storage version across reads, writes, and watches, so watch events are delivered consistently across served versions in `tachyk-compat`.
+- Filtered watch resume from a specific `resourceVersion` keeps pending `MODIFIED` events before a subsequent delete in `tachyk-compat`.
+- Admission webhooks return HTTP `500` on fail-closed errors, `DELETE` requests and `pods/attach` pass through admission, and `namespaceSelector` matching works for cluster-scoped resources in `tachyk-compat`.
+- Multi-node agents no longer delete `pod_containers` entries of Pods owned by peer nodes, container `startedAt` timestamps are preserved across restarts, and probes are isolated per container in `tachyk-agent` and `tachyk-compat`.
+- Termination messages are read from the real `work/termination-log` bind mount and honor the `File` termination message policy in `tachyk-agent`.
+- `preStop` hooks receive the full shutdown grace window and run on liveness kills, and `postStart` startup is retried in `tachyk-agent`.
+- Corrected swapped protobuf field numbers in `ClusterTrustBundleProjection` and `CertificateSigningRequest`, and deduplicated projected `ClusterTrustBundle` PEM certificates in `tachyk-compat`.
+- Pods report `ContainersNotReady` on container configuration errors in `tachyk-compat`.
+- `PodCertificate` requests use the exact requested lifetime and return proper `maxExpirationSeconds` validation errors in `tachyk-security` and `tachyk-compat`.
+- Pods with the default `ClusterFirst` DNS policy receive the cluster DNS Service in `/etc/resolv.conf` instead of the host resolver, and `ip_forward` and `route_localnet` are enabled for Pod and Service traffic in `tachyk-agent`, `tachyk-compat`, and `tachyk-net`.
 
 ### Changed
 - Replaced the unmaintained `rustls-pemfile` crate with the PEM parser in `rustls-pki-types` (`PemObject`) in `tachyk-security` (RUSTSEC-2025-0134).
