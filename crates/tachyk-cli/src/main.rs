@@ -3,6 +3,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod agent_cli;
 mod autoscaler_cli;
+mod migrate_cli;
 mod net_cli;
 mod raft_cli;
 mod sched_cli;
@@ -498,6 +499,38 @@ enum Commands {
         /// Restore as of this RFC 3339 timestamp (e.g. 2026-12-23T15:00:00Z).
         #[arg(long, conflicts_with = "target_rev")]
         target_time: Option<String>,
+    },
+    /// Live migration of workloads between nodes or cluster state between clusters.
+    Migrate {
+        #[command(subcommand)]
+        cmd: migrate_cli::MigrateCmd,
+    },
+    /// Read-only, sandboxed replay of WAL history and incident timelines for debugging and recovery analysis.
+    Replay {
+        /// WAL or PITR backup directory to inspect (defaults to global --data-dir).
+        #[arg(long)]
+        wal_dir: Option<PathBuf>,
+        /// Inclusive lower MVCC revision bound.
+        #[arg(long)]
+        from_rev: Option<u64>,
+        /// Inclusive upper MVCC revision bound.
+        #[arg(long)]
+        to_rev: Option<u64>,
+        /// Inclusive lower RFC 3339 timestamp bound (e.g. 2026-12-27T10:00:00Z).
+        #[arg(long)]
+        from_time: Option<String>,
+        /// Inclusive upper RFC 3339 timestamp bound (e.g. 2026-12-27T12:00:00Z).
+        #[arg(long)]
+        to_time: Option<String>,
+        /// Filter replayed events and exported snapshot entries by key prefix.
+        #[arg(long)]
+        filter_prefix: Option<String>,
+        /// Output format: table | json.
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Export the reconstructed sandboxed state as a verified binary snapshot to this path.
+        #[arg(long)]
+        export_snapshot: Option<PathBuf>,
     },
     /// Run reproducible latency, throughput, and RSS memory benchmarks (local or remote via --addr).
     Bench {
@@ -1438,6 +1471,59 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 summary.replayed_wal_records,
                 summary.restored_max_rev
             );
+        }
+        Commands::Migrate { cmd } => {
+            let tls = sec_cli::ClientTlsOpts {
+                ca: cli.tls_ca.clone(),
+                cert: cli.tls_cert.clone(),
+                key: cli.tls_key.clone(),
+                server_name: cli.tls_server_name.clone(),
+            };
+            migrate_cli::run_migrate(cmd, &cli.data_dir, cli.addr.as_deref(), &tls).await?;
+        }
+        Commands::Replay {
+            wal_dir,
+            from_rev,
+            to_rev,
+            from_time,
+            to_time,
+            filter_prefix,
+            format,
+            export_snapshot,
+        } => {
+            if format != "table" && format != "json" {
+                return Err(format!(
+                    "unsupported --format '{format}' (expected 'table' or 'json')"
+                )
+                .into());
+            }
+            let from_time_unix_secs = match from_time {
+                Some(ref s) => Some(tachyk_wal::pitr::parse_rfc3339_unix_secs(s)?),
+                None => None,
+            };
+            let to_time_unix_secs = match to_time {
+                Some(ref s) => Some(tachyk_wal::pitr::parse_rfc3339_unix_secs(s)?),
+                None => None,
+            };
+            let dir = wal_dir.as_deref().unwrap_or(&cli.data_dir);
+            let kms = tachyk_wal::kms_from_env()?;
+            let report = tachyk_wal::replay::replay_dir(
+                dir,
+                &tachyk_wal::replay::ReplayOptions {
+                    from_rev,
+                    to_rev,
+                    from_time_unix_secs,
+                    to_time_unix_secs,
+                    filter_prefix,
+                    export_snapshot,
+                    kms,
+                },
+            )?;
+            if format == "json" {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", tachyk_wal::replay::format_replay_table(&report));
+            }
         }
         Commands::Snapshot => {
             let stats = if let Some(addr) = &cli.addr {

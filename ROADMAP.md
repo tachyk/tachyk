@@ -82,6 +82,8 @@ These kernel features were evaluated and are not planned, because they bring no 
 | WAL snapshots | Atomic binary snapshots with CRC32, followed by WAL compaction; recovery replays valid WAL frames and truncates torn tails. |
 | Full cluster restore | `tachyk restore --src <uri> [--target-rev <N> \| --target-time <RFC3339>]` restores to the latest state, an exact revision, or a point in time. |
 | Raft quorum and split-brain protection | Mutating requests on a minority node that has lost quorum fail with `503 Service Unavailable` instead of being accepted, and the minority reconciles with the majority after the partition heals ([PR #30](https://github.com/tachyk/tachyk/pull/30)). Pre-vote and leader-lease checks prevent stale reads and split-brain writes. |
+| Live node & cluster migration (`tachyk migrate`) | `tachyk migrate node` cordons and drains a node, reschedules workloads onto eligible Ready nodes, verifies readiness, and automatically rolls back pod bindings and cordoning on failure. `tachyk migrate cluster` transfers namespace or full state between clusters or data directories with `--dry-run`, SHA-256 + CRC32 readback verification, and `--atomic-cutover` with rollback on error. |
+| Read-only WAL & incident replay (`tachyk replay`) | `tachyk replay` inspects live data directories (including KMS-encrypted WALs) and PITR backup archives in strict read-only sandboxed mode with revision/timestamp/prefix filters, `table` or `json` output, and verified binary snapshot export (`--export-snapshot`). |
 
 See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raft-ha.md).
 
@@ -90,8 +92,6 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 | Capability | Details | Target |
 | --- | --- | --- |
 | Named snapshots, diff, and atomic rollback | Save named point-in-time snapshots of cluster state, compare live state with a snapshot, and atomically restore a snapshot while keeping revisions monotonic, emitting watch events, and creating a safety snapshot before each rollback. Implemented with `tachyk rollback` subcommands; queued for review. | Next |
-| `tachyk migrate` | Live migration of workloads and state between nodes or clusters. | v0.5.0 |
-| `tachyk replay` | Replay WAL history and incident timelines for recovery analysis and debugging. | v0.5.0 |
 | Multi-cluster DR federation | Disaster recovery across clusters, with failover to a standby cluster. | v0.6.0 |
 
 ## 3. Conformance, security, and ecosystem
