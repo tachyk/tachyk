@@ -1757,8 +1757,12 @@ version = "0.3.0"
 dependencies = [
  "bytes",
  "clap",
+ "crc32fast",
  "libc",
  "mimalloc",
+ "serde",
+ "serde_json",
+ "sha2",
  "tachyk-agent",
  "tachyk-api",
  "tachyk-compat",

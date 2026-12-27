@@ -290,6 +290,25 @@
       ]
     },
     {
+      "name": "migrate",
+      "doc": "Live migration of workloads between nodes or cluster state between clusters.",
+      "flags": []
+    },
+    {
+      "name": "replay",
+      "doc": "Read-only, sandboxed replay of WAL history and incident timelines for debugging and recovery analysis.",
+      "flags": [
+        { "flag": "--wal-dir", "doc": "WAL or PITR backup directory to inspect (defaults to global --data-dir)." },
+        { "flag": "--from-rev", "doc": "Inclusive lower MVCC revision bound." },
+        { "flag": "--to-rev", "doc": "Inclusive upper MVCC revision bound." },
+        { "flag": "--from-time", "doc": "Inclusive lower RFC 3339 timestamp bound (e.g. 2026-12-27T10:00:00Z)." },
+        { "flag": "--to-time", "doc": "Inclusive upper RFC 3339 timestamp bound (e.g. 2026-12-27T12:00:00Z)." },
+        { "flag": "--filter-prefix", "doc": "Filter replayed events and exported snapshot entries by key prefix." },
+        { "flag": "--format", "doc": "Output format: table | json." },
+        { "flag": "--export-snapshot", "doc": "Export the reconstructed sandboxed state as a verified binary snapshot to this path." }
+      ]
+    },
+    {
       "name": "bench",
       "doc": "Run reproducible latency, throughput, and RSS memory benchmarks (local or remote via --addr).",
       "flags": [
