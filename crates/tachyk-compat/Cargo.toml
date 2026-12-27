@@ -16,7 +16,7 @@ parking_lot.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde_yaml.workspace = true
+serde-saphyr.workspace = true
 tachyk-agent = { path = "../tachyk-agent" }
 tachyk-net = { path = "../tachyk-net" }
 tachyk-scheduler = { path = "../tachyk-scheduler" }

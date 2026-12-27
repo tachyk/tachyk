@@ -29,7 +29,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum CompatError {
     #[error("YAML parse error: {0}")]
-    Yaml(#[from] serde_yaml::Error),
+    Yaml(#[from] serde_saphyr::Error),
     #[error("unsupported Kubernetes resource: apiVersion={0}, kind={1}")]
     UnsupportedKind(String, String),
     #[error("missing required field: {0}")]
@@ -77,7 +77,7 @@ struct RawManifest {
     api_version: Option<String>,
     kind: Option<String>,
     metadata: Option<RawMetadata>,
-    spec: Option<serde_yaml::Value>,
+    spec: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -235,15 +235,19 @@ fn extract_resources(c: Option<&RawContainer>) -> Result<(u64, u64), CompatError
     Ok((cpu, mem))
 }
 
+fn yaml_value_error(err: serde_json::Error) -> CompatError {
+    CompatError::Yaml(serde::de::Error::custom(err.to_string()))
+}
+
 /// Parses a single- or multi-document (`---`) Kubernetes YAML string into `tachyk` resources.
 pub fn parse_k8s_yaml(yaml: &str) -> Result<Vec<K8sResource>, CompatError> {
     let mut out = Vec::new();
-    for doc in serde_yaml::Deserializer::from_str(yaml) {
-        let val = serde_yaml::Value::deserialize(doc)?;
+    let docs: Vec<serde_json::Value> = serde_saphyr::from_multiple(yaml)?;
+    for val in docs {
         if val.is_null() {
             continue;
         }
-        let raw: RawManifest = serde_yaml::from_value(val)?;
+        let raw: RawManifest = serde_json::from_value(val).map_err(yaml_value_error)?;
         let api_version = raw
             .api_version
             .ok_or(CompatError::MissingField("apiVersion"))?;
@@ -257,7 +261,7 @@ pub fn parse_k8s_yaml(yaml: &str) -> Result<Vec<K8sResource>, CompatError> {
         match (api_version.as_str(), kind.as_str()) {
             ("v1", "Pod") => {
                 let spec: RawPodSpec = match raw.spec {
-                    Some(v) => serde_yaml::from_value(v)?,
+                    Some(v) => serde_json::from_value(v).map_err(yaml_value_error)?,
                     None => RawPodSpec::default(),
                 };
                 let first = spec.containers.first();
@@ -301,7 +305,7 @@ pub fn parse_k8s_yaml(yaml: &str) -> Result<Vec<K8sResource>, CompatError> {
             }
             ("v1", "Service") => {
                 let spec: RawServiceSpec = match raw.spec {
-                    Some(v) => serde_yaml::from_value(v)?,
+                    Some(v) => serde_json::from_value(v).map_err(yaml_value_error)?,
                     None => RawServiceSpec::default(),
                 };
                 let cluster_ip = match spec.cluster_ip.as_deref() {
@@ -326,7 +330,7 @@ pub fn parse_k8s_yaml(yaml: &str) -> Result<Vec<K8sResource>, CompatError> {
             }
             ("apps/v1", "Deployment") => {
                 let spec: RawDeploymentSpec = match raw.spec {
-                    Some(v) => serde_yaml::from_value(v)?,
+                    Some(v) => serde_json::from_value(v).map_err(yaml_value_error)?,
                     None => RawDeploymentSpec::default(),
                 };
                 let pod_spec = spec.template.and_then(|t| t.spec).unwrap_or_default();

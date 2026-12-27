@@ -36,7 +36,7 @@
 
 ## 6. Supply Chain & Immutable Appliance Posture
 
-- **Signed releases:** Every release tarball, `SHA256SUMS`, `SHA256SUMS-darwin`, and SPDX SBOM (`tachyk-<tag>-sbom.spdx.json`) is signed with Sigstore Cosign keyless OIDC and ships with GitHub SLSA build provenance attestations (plus optional Apple Developer ID notarization for macOS). See [SECURITY.md](../SECURITY.md) for verification commands.
+- **Signed releases:** Every release tarball, `SHA256SUMS`, `SHA256SUMS-darwin`, the SPDX SBOM (`tachyk-<tag>-sbom.spdx.json`), the CycloneDX SBOM, and the SLSA provenance file (`tachyk-<version>.intoto.jsonl`) are signed with Sigstore Cosign keyless OIDC and ship with GitHub SLSA build provenance attestations (plus optional Apple Developer ID notarization for macOS). See [SECURITY.md](../SECURITY.md) for verification commands.
 - **Read-only UKI appliance:** For hardened immutable node deployments, see [appliance/README.md](../appliance/README.md) (`tachyk OS` UEFI Secure Boot UKI + `EROFS`/`composefs`/`fs-verity` + TPM 2.0 PCR 7/11).
 
 ## 7. CLI Flags
