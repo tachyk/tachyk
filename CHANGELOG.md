@@ -31,7 +31,14 @@ All notable changes are documented here. Format follows
   Enterprise modules are distributed separately; the Apache-2.0 core, including
   the JSONL security audit log (`--audit-log`), is unchanged.
 
+### Fixed
+- `tachyk-net::dns`: `DnsServer::bind_with_upstream` now retries ephemeral port (`:0`) UDP+TCP binding up to 16 times when the companion TCP port is occupied in Linux/BSD's independent TCP ephemeral port pool, eliminating intermittent `has_tcp()` failures in parallel runs.
+- `tachyk-raft`: Prevented an active Leader from granting `PreVoteReq` to stale/joining peers (`leader_alive` now checks `g.role == Role::Leader`), short-circuited `run_election` immediately upon reaching quorum, and scaled election/replication RPC timeouts with `election_timeout_max_ms` (minimum 500 ms) so parallel WAL `fsync` contention does not cause spurious election or quorum timeouts.
+
 ### Added
+- **Workload runtime cgroup v2 & Seccomp-BPF wiring (`tachyk-agent`)**:
+  - Wired `CgroupV2Manager` into `tachyk-agent`'s workload spawn and teardown path (`spawn_pod_process_with_isolation` / `cleanup_pod_cgroup`), translating pod CPU/memory limits via `CgroupLimits::from_k8s_resources`, attaching spawned PIDs to `cgroup.procs`, removing empty pod cgroup directories on exit, and degrading cleanly on unprivileged hosts with `tachyk_cgroup_enforcements_total{result="enforced"|"fallback"}`.
+  - Added `tachyk agent --seccomp` (`AgentConfig::enable_seccomp`) and async-signal-safe `tachyk_api::install_precompiled_seccomp_bpf` to apply `SeccompProfile::for_workload()` in `pre_exec` for direct process workloads (`Sandbox`), recording `tachyk_seccomp_enforced{component="agent"}` and verified with live Linux integration tests checking `/proc/self/status` (`Seccomp: 2`, `NoNewPrivs: 1`) and `EPERM` on `SYS_unshare`.
 - **Linux kernel Phase 3 hardening, cgroup v2 enforcement, and socket tuning**:
   - Pure-Rust Linux Seccomp-BPF syscall filter profiles (`tachyk-api::seccomp`, `SeccompProfile::for_serve()`, `SeccompProfile::for_workload()`, `apply_seccomp_profile`) wired to opt-in `tachyk serve --seccomp` with `AUDIT_ARCH` validation, `PR_SET_NO_NEW_PRIVS`, `tachyk_seccomp_enforced` Prometheus gauge, and a live forked-process Linux test proving blocked syscalls return `EPERM` while allowed syscalls succeed (measured overhead on Linux 6.12 `--release`: **+10.7 ns/syscall**, 79.0 ns -> 89.7 ns across 200,000 `SYS_getpid` calls).
   - Pure-Rust cgroup v2 resource enforcement and live reader (`tachyk-agent::cgroup::CgroupV2Manager`, `CgroupLimits::from_k8s_resources`) writing `memory.high` (85% of `memory.max`), `memory.max`, `cpu.max`, `pids.max`, and `cgroup.procs`, with unprivileged fallback and `tachyk_cgroup_enforcements_total{result="enforced"|"fallback"}` Prometheus counters.
