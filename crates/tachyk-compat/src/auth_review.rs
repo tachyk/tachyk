@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tachyk_security::rbac::{RbacEngine, Verb};
 use tachyk_store::Store;
 
+#[cfg(test)]
 const DEFAULT_ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
 const DEFAULT_EXPIRATION_SECS: i64 = 3600;
 const MIN_EXPIRATION_SECS: i64 = 600;
@@ -28,6 +29,7 @@ pub(crate) struct TokenSigner {
 }
 
 impl TokenSigner {
+    #[cfg(test)]
     pub(crate) fn new_random() -> Self {
         Self::new_with_issuer(DEFAULT_ISSUER.to_string())
     }
