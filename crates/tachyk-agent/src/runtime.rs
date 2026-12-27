@@ -308,6 +308,8 @@ pub struct PodVolumeSpec {
     pub kind: String,
     #[serde(default)]
     pub medium: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_path: Option<String>,
     #[serde(default)]
     pub files: Vec<PodVolumeFile>,
 }
@@ -566,6 +568,37 @@ pub fn materialize_pod_volumes_with_fs_group(
     fs::create_dir_all(volumes_root)?;
     for vol in volumes {
         let vol_dir = volumes_root.join(sanitize_path_component(&vol.name));
+        if (vol.kind == "persistentVolumeClaim" || vol.kind == "hostPath")
+            && let Some(ref backing_str) = vol.host_path
+            && !backing_str.is_empty()
+        {
+            let backing = Path::new(backing_str);
+            fs::create_dir_all(backing)?;
+            #[cfg(unix)]
+            {
+                let already_linked = fs::symlink_metadata(&vol_dir)
+                    .ok()
+                    .filter(|m| m.file_type().is_symlink())
+                    .and_then(|_| fs::read_link(&vol_dir).ok())
+                    .is_some_and(|t| t == backing);
+                if !already_linked {
+                    if let Ok(meta) = fs::symlink_metadata(&vol_dir) {
+                        if meta.file_type().is_symlink() || meta.is_file() {
+                            let _ = fs::remove_file(&vol_dir);
+                        } else if meta.is_dir() {
+                            let _ = fs::remove_dir_all(&vol_dir);
+                        }
+                    }
+                    std::os::unix::fs::symlink(backing, &vol_dir)?;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(&vol_dir)?;
+            }
+            apply_fs_group(backing, fs_group, true);
+            continue;
+        }
         fs::create_dir_all(&vol_dir)?;
         if vol.kind == "emptyDir" {
             #[cfg(unix)]
@@ -2474,12 +2507,14 @@ mod oci_tests {
                 name: "results".to_string(),
                 kind: "emptyDir".to_string(),
                 medium: None,
+                host_path: None,
                 files: Vec::new(),
             },
             PodVolumeSpec {
                 name: "podinfo".to_string(),
                 kind: "files".to_string(),
                 medium: None,
+                host_path: None,
                 files: vec![
                     PodVolumeFile {
                         path: "labels".to_string(),
@@ -2506,6 +2541,7 @@ mod oci_tests {
             name: "podinfo".to_string(),
             kind: "files".to_string(),
             medium: None,
+            host_path: None,
             files: vec![PodVolumeFile {
                 path: "labels".to_string(),
                 content_b64: BASE64_STD.encode(b"tier=\"backend\""),
@@ -2606,6 +2642,7 @@ mod oci_tests {
             name: "kube-api-access".to_string(),
             kind: "projected".to_string(),
             medium: None,
+            host_path: None,
             files: vec![
                 PodVolumeFile {
                     path: "token".to_string(),
@@ -2654,12 +2691,14 @@ mod oci_tests {
                 name: "opt-secret".to_string(),
                 kind: "files".to_string(),
                 medium: None,
+                host_path: None,
                 files: vec![],
             },
             PodVolumeSpec {
                 name: "podinfo".to_string(),
                 kind: "files".to_string(),
                 medium: None,
+                host_path: None,
                 files: vec![PodVolumeFile {
                     path: "labels".to_string(),
                     content_b64: BASE64_STD.encode(b"app=\"v1\""),
@@ -2680,6 +2719,7 @@ mod oci_tests {
                 name: "opt-secret".to_string(),
                 kind: "files".to_string(),
                 medium: None,
+                host_path: None,
                 files: vec![
                     PodVolumeFile {
                         path: "data-1".to_string(),
@@ -2697,6 +2737,7 @@ mod oci_tests {
                 name: "podinfo".to_string(),
                 kind: "files".to_string(),
                 medium: None,
+                host_path: None,
                 files: vec![PodVolumeFile {
                     path: "labels".to_string(),
                     content_b64: BASE64_STD.encode(b"app=\"v2\""),
@@ -2724,6 +2765,7 @@ mod oci_tests {
                 name: "opt-secret".to_string(),
                 kind: "files".to_string(),
                 medium: None,
+                host_path: None,
                 files: vec![PodVolumeFile {
                     path: "data-1".to_string(),
                     content_b64: BASE64_STD.encode(b"secret-value-updated"),
@@ -2734,6 +2776,7 @@ mod oci_tests {
                 name: "podinfo".to_string(),
                 kind: "files".to_string(),
                 medium: None,
+                host_path: None,
                 files: vec![PodVolumeFile {
                     path: "labels".to_string(),
                     content_b64: BASE64_STD.encode(b"app=\"v2\""),
@@ -2839,6 +2882,7 @@ mod oci_tests {
                 name: "memvol".to_string(),
                 kind: "emptyDir".to_string(),
                 medium: Some("Memory".to_string()),
+                host_path: None,
                 files: vec![],
             }])
             .unwrap(),
@@ -2896,6 +2940,7 @@ mod oci_tests {
                 name: "shared-mem".to_string(),
                 kind: "emptyDir".to_string(),
                 medium: Some("Memory".to_string()),
+                host_path: None,
                 files: vec![],
             }])
             .unwrap(),
@@ -2955,6 +3000,7 @@ mod oci_tests {
             name: "secret-vol".to_string(),
             kind: "files".to_string(),
             medium: None,
+            host_path: None,
             files: vec![PodVolumeFile {
                 path: "data-1".to_string(),
                 content_b64: BASE64_STD.encode(b"secret-val"),
