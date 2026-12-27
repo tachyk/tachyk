@@ -6,6 +6,10 @@ All notable changes are documented here. Format follows
 
 ## [Unreleased]
 
+### Changed
+- CodeQL now runs on every pull request targeting `main`, including pull requests that only change Markdown files or files under `docs/`. The `paths-ignore` filter on the `pull_request` trigger was removed so that every merged change has a CodeQL result, which the OpenSSF Scorecard SAST check measures. Pushes to `main` and the weekly scan are unchanged.
+- `cargo xtask hygiene` no longer flags the `Co-authored-by: dependabot[bot]` trailer that GitHub adds to Dependabot commits. Five squash-merged Dependabot commits on `main` carry that trailer, which made the hygiene scan fail on `main` and on every pull request. Other bot co-author trailers are still flagged.
+
 ### Removed
 - The proprietary enterprise crate (offline license verification, tamper-evident
   audit chain, multi-cluster federation registry, and embedded dashboard) is no
