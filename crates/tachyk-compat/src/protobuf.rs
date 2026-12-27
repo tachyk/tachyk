@@ -384,6 +384,7 @@ pub(crate) fn decode_k8s_protobuf(
         "Endpoints" => decode_endpoints(raw, &mut root)?,
         "EndpointSlice" => decode_endpoint_slice(raw, &mut root)?,
         "CustomResourceDefinition" => decode_custom_resource_definition(raw, &mut root)?,
+        "APIService" => decode_api_service(raw, &mut root)?,
         "MutatingAdmissionPolicy" => decode_mutating_admission_policy(raw, &mut root)?,
         "MutatingAdmissionPolicyBinding" => {
             decode_mutating_admission_policy_binding(raw, &mut root)?
@@ -4117,6 +4118,135 @@ fn decode_crd_conversion(buf: &[u8]) -> Result<Value, String> {
         }
     }
     Ok(Value::Object(conv))
+}
+
+fn decode_api_service(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
+    use base64::Engine as _;
+    let mut r = PbReader::new(raw);
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                root.insert("metadata".to_string(), decode_object_meta(r.read_bytes()?)?);
+            }
+            (2, 2) => {
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut spec = Map::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => {
+                            let mut svcr = PbReader::new(sr.read_bytes()?);
+                            let mut svc = Map::new();
+                            while !svcr.is_eof() {
+                                let (f2, wt2) = svcr.read_tag()?;
+                                match (f2, wt2) {
+                                    (1, 2) => insert_non_empty(
+                                        &mut svc,
+                                        "namespace",
+                                        svcr.read_string()?,
+                                    ),
+                                    (2, 2) => {
+                                        insert_non_empty(&mut svc, "name", svcr.read_string()?)
+                                    }
+                                    (3, 0) => {
+                                        svc.insert(
+                                            "port".to_string(),
+                                            json!(svcr.read_varint()? as i32),
+                                        );
+                                    }
+                                    _ => svcr.skip_field(wt2)?,
+                                }
+                            }
+                            if !svc.is_empty() {
+                                spec.insert("service".to_string(), Value::Object(svc));
+                            }
+                        }
+                        (2, 2) => insert_non_empty(&mut spec, "group", sr.read_string()?),
+                        (3, 2) => insert_non_empty(&mut spec, "version", sr.read_string()?),
+                        (4, 0) => {
+                            if sr.read_varint()? != 0 {
+                                spec.insert("insecureSkipTLSVerify".to_string(), Value::Bool(true));
+                            }
+                        }
+                        (5, 2) => {
+                            let ca = sr.read_bytes()?;
+                            if !ca.is_empty() {
+                                spec.insert(
+                                    "caBundle".to_string(),
+                                    Value::String(
+                                        base64::engine::general_purpose::STANDARD.encode(ca),
+                                    ),
+                                );
+                            }
+                        }
+                        (6, 0) => {
+                            spec.insert(
+                                "groupPriorityMinimum".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (7, 0) => {
+                            spec.insert(
+                                "versionPriority".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !spec.is_empty() {
+                    root.insert("spec".to_string(), Value::Object(spec));
+                }
+            }
+            (3, 2) => {
+                let mut str_r = PbReader::new(r.read_bytes()?);
+                let mut status = Map::new();
+                let mut conditions = Vec::new();
+                while !str_r.is_eof() {
+                    let (sf, swt) = str_r.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => {
+                            let mut cr = PbReader::new(str_r.read_bytes()?);
+                            let mut c = Map::new();
+                            while !cr.is_eof() {
+                                let (cf, cwt) = cr.read_tag()?;
+                                match (cf, cwt) {
+                                    (1, 2) => insert_non_empty(&mut c, "type", cr.read_string()?),
+                                    (2, 2) => insert_non_empty(&mut c, "status", cr.read_string()?),
+                                    (3, 2) => {
+                                        if let Some(ts) = decode_time_rfc3339(cr.read_bytes()?)? {
+                                            c.insert(
+                                                "lastTransitionTime".to_string(),
+                                                Value::String(ts),
+                                            );
+                                        }
+                                    }
+                                    (4, 2) => insert_non_empty(&mut c, "reason", cr.read_string()?),
+                                    (5, 2) => {
+                                        insert_non_empty(&mut c, "message", cr.read_string()?)
+                                    }
+                                    _ => cr.skip_field(cwt)?,
+                                }
+                            }
+                            if !c.is_empty() {
+                                conditions.push(Value::Object(c));
+                            }
+                        }
+                        _ => str_r.skip_field(swt)?,
+                    }
+                }
+                if !conditions.is_empty() {
+                    status.insert("conditions".to_string(), Value::Array(conditions));
+                }
+                if !status.is_empty() {
+                    root.insert("status".to_string(), Value::Object(status));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(())
 }
 
 fn decode_custom_resource_definition(

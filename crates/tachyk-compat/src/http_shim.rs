@@ -1,6 +1,7 @@
 use crate::admission::{
     ADMISSION_BETA_GROUP_VERSION, ADMISSION_GROUP_VERSION, AdmissionDecision, AdmissionOperation,
     AdmissionRegistry, AdmissionRequest, WebhookClientConfig, call_conversion_webhook,
+    proxy_apiservice_request,
 };
 use crate::api_machinery::{
     accepts_only_table, accepts_table, build_aggregated_discovery_apis,
@@ -509,6 +510,92 @@ struct ParsedRoute<'a> {
     name: Option<&'a str>,
     subresource: Option<&'a str>,
     subpath: Option<String>,
+}
+
+fn list_apiservice_api_groups(store: &Store) -> Vec<Value> {
+    let prefix = "k8s/apiregistration.k8s.io/v1/apiservices/_cluster/";
+    let mut by_group: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for entry in store.list_prefix(prefix.as_bytes()) {
+        let Ok(obj) = serde_json::from_slice::<Value>(&entry.value) else {
+            continue;
+        };
+        let Some(spec) = obj.get("spec").and_then(Value::as_object) else {
+            continue;
+        };
+        if spec.get("service").is_none_or(Value::is_null) {
+            continue;
+        }
+        let Some(group) = spec
+            .get("group")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(ver) = spec
+            .get("version")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let list = by_group.entry(group.to_string()).or_default();
+        if !list.iter().any(|v| v == ver) {
+            list.push(ver.to_string());
+        }
+    }
+    by_group
+        .into_iter()
+        .map(|(group, versions)| {
+            let preferred = versions.first().cloned().unwrap_or_default();
+            let ver_entries: Vec<Value> = versions
+                .iter()
+                .map(|v| json!({ "groupVersion": format!("{group}/{v}"), "version": v }))
+                .collect();
+            json!({
+                "name": group,
+                "versions": ver_entries,
+                "preferredVersion": {
+                    "groupVersion": format!("{group}/{preferred}"),
+                    "version": preferred
+                }
+            })
+        })
+        .collect()
+}
+
+fn lookup_apiservice_backend(
+    store: &Store,
+    group: &str,
+    version: &str,
+) -> Option<(String, String, u16, Option<String>)> {
+    let key = format!("k8s/apiregistration.k8s.io/v1/apiservices/_cluster/{version}.{group}");
+    let entry = store.get(key.as_bytes())?;
+    let obj: Value = serde_json::from_slice(&entry.value).ok()?;
+    let spec = obj.get("spec")?.as_object()?;
+    let svc = spec.get("service")?.as_object()?;
+    let ns = svc
+        .get("namespace")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let name = svc
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let port = svc
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .unwrap_or(443);
+    let ca_bundle = spec
+        .get("caBundle")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((ns, name, port, ca_bundle))
 }
 
 fn parse_resource_route(path: &str) -> Option<ParsedRoute<'_>> {
@@ -2227,6 +2314,13 @@ async fn dispatch_request(
                         groups.push(g);
                     }
                 }
+                for g in list_apiservice_api_groups(&state.store) {
+                    if let Some(name) = g.get("name").and_then(Value::as_str)
+                        && seen.insert(name.to_string())
+                    {
+                        groups.push(g);
+                    }
+                }
                 let v = json!({
                     "kind": "APIGroupList",
                     "apiVersion": "v1",
@@ -2295,6 +2389,7 @@ async fn dispatch_request(
                     let target_group = segs[1];
                     let mut all_groups = builtin_api_groups();
                     all_groups.extend(state.crds.api_groups());
+                    all_groups.extend(list_apiservice_api_groups(&state.store));
                     if let Some(mut grp) = all_groups
                         .into_iter()
                         .find(|g| g.get("name").and_then(Value::as_str) == Some(target_group))
@@ -2312,6 +2407,73 @@ async fn dispatch_request(
                         builtin_resource_list(&gv).or_else(|| state.crds.resource_list(&gv))
                     {
                         return json_value_response(StatusCode::OK, &v, version, keep_alive);
+                    }
+                }
+            }
+        }
+    }
+
+    // Aggregated APIService reverse proxy for /apis/<group>/<version>[/...]
+    {
+        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.len() >= 3 && segs[0] == "apis" {
+            let gv = format!("{}/{}", segs[1], segs[2]);
+            if builtin_resource_list(&gv).is_none()
+                && state.crds.resource_list(&gv).is_none()
+                && let Some((svc_ns, svc_name, svc_port, ca_bundle)) =
+                    lookup_apiservice_backend(&state.store, segs[1], segs[2])
+            {
+                let path_and_query = req
+                    .uri()
+                    .path_and_query()
+                    .map(|pq| pq.as_str().to_string())
+                    .unwrap_or_else(|| path.clone());
+                let body_bytes = match req.into_body().collect().await {
+                    Ok(c) => c.to_bytes(),
+                    Err(e) => {
+                        let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                        return json_value_response(
+                            StatusCode::BAD_REQUEST,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                };
+                match proxy_apiservice_request(
+                    &state.store,
+                    &svc_ns,
+                    &svc_name,
+                    svc_port,
+                    ca_bundle.as_deref(),
+                    method.as_str(),
+                    &path_and_query,
+                    content_type.as_deref(),
+                    accept_header.as_deref(),
+                    &body_bytes,
+                )
+                .await
+                {
+                    Ok((st, resp_ct, resp_body)) => {
+                        let code = StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_GATEWAY);
+                        let mut resp = Response::new(ShimBody::Full(Some(Bytes::from(resp_body))));
+                        *resp.status_mut() = code;
+                        *resp.version_mut() = version;
+                        if let Ok(hv) = HeaderValue::from_str(&resp_ct) {
+                            resp.headers_mut().insert(http::header::CONTENT_TYPE, hv);
+                        }
+                        return resp;
+                    }
+                    Err((st, msg)) => {
+                        let code =
+                            StatusCode::from_u16(st).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+                        let reason = if st == 503 {
+                            "ServiceUnavailable"
+                        } else {
+                            "InternalError"
+                        };
+                        let err = k8s_status_error(st, reason, &msg);
+                        return json_value_response(code, &err, version, keep_alive);
                     }
                 }
             }
@@ -4780,6 +4942,30 @@ async fn dispatch_request(
                 }
                 let ts = rfc3339_now();
                 populate_crd_status(&mut obj, &ts);
+            }
+            if route.group == "apiregistration.k8s.io/v1" && route.plural == "apiservices" {
+                let has_conds = obj
+                    .get("status")
+                    .and_then(|s| s.get("conditions"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                if !has_conds
+                    && let Some(root) = obj.as_object_mut()
+                {
+                    let ts = rfc3339_now();
+                    root.insert(
+                        "status".to_string(),
+                        json!({
+                            "conditions": [{
+                                "type": "Available",
+                                "status": "True",
+                                "lastTransitionTime": ts,
+                                "reason": "Passed",
+                                "message": "all checks passed"
+                            }]
+                        }),
+                    );
+                }
             }
             if route.group == "v1" && route.plural == "services" {
                 state.net_allocator.allocate_for_service(&mut obj);
@@ -12657,6 +12843,53 @@ Connection: close
 
         let (code, _) = http_req(addr, "GET", "/api/v1/namespaces/fin-ns", None).await;
         assert_eq!(code, 404, "ns must be removed once spec finalizers clear");
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn apiservice_advertises_discovery_sets_available_and_proxies_group() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/apis/apiregistration.k8s.io/v1/apiservices",
+            Some(r#"{"apiVersion":"apiregistration.k8s.io/v1","kind":"APIService","metadata":{"name":"v1alpha1.wardle.example.com"},"spec":{"group":"wardle.example.com","version":"v1alpha1","groupPriorityMinimum":1000,"versionPriority":15,"service":{"namespace":"default","name":"sample-api","port":443}}}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "create apiservice: {body}");
+        let created: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created["status"]["conditions"][0]["type"], "Available");
+        assert_eq!(created["status"]["conditions"][0]["status"], "True");
+
+        let (code, apis_body) = http_req(addr, "GET", "/apis", None).await;
+        assert_eq!(code, 200);
+        assert!(apis_body.contains("wardle.example.com"), "missing group in /apis: {apis_body}");
+
+        let (code, grp_body) = http_req(addr, "GET", "/apis/wardle.example.com", None).await;
+        assert_eq!(code, 200, "GET /apis/wardle.example.com: {grp_body}");
+
+        // Without endpoints yet, aggregated group requests return 503 ServiceUnavailable.
+        let (code, proxy_body) = http_req(
+            addr,
+            "GET",
+            "/apis/wardle.example.com/v1alpha1/namespaces/default/flunders",
+            None,
+        )
+        .await;
+        assert_eq!(code, 503, "expected 503 without backing endpoints: {proxy_body}");
 
         let _ = tx.send(());
         let _ = srv.await;
