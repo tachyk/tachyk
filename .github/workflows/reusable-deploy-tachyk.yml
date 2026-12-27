@@ -1,0 +1,156 @@
+name: reusable-deploy-tachyk
+
+# Reusable workflow for projects that deploy tachyk.
+#
+# Installs a signed tachyk release from GitHub Releases, verifies its
+# SHA256SUMS checksum and, optionally, its Cosign signature, then starts
+# `tachyk serve` with the Kubernetes HTTP shim and smoke-tests /healthz,
+# /readyz, and the Prometheus /metrics endpoint.
+#
+# Caller example:
+#
+#   jobs:
+#     deploy:
+#       uses: tachyk/tachyk/.github/workflows/reusable-deploy-tachyk.yml@main
+#       with:
+#         version: v0.3.0
+#
+# See templates/ci/ for caller workflows and docs/observability.md.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Release tag to install (for example v0.3.0), or "latest".
+        required: false
+        type: string
+        default: latest
+      k8s-http-addr:
+        description: Listen address of the Kubernetes HTTP shim that serves /healthz and /metrics.
+        required: false
+        type: string
+        default: 127.0.0.1:6443
+      serve-args:
+        description: Extra arguments appended to "tachyk serve".
+        required: false
+        type: string
+        default: ""
+      verify-signature:
+        description: Verify the Cosign signature of SHA256SUMS before installing.
+        required: false
+        type: boolean
+        default: true
+      keep-running:
+        description: Leave the smoke-tested tachyk serve process running after the job.
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      version:
+        description: Release tag that was installed.
+        value: ${{ jobs.deploy.outputs.version }}
+      metrics-url:
+        description: URL of the Prometheus /metrics endpoint of the smoke-tested server.
+        value: ${{ jobs.deploy.outputs.metrics-url }}
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.install.outputs.version }}
+      metrics-url: ${{ steps.smoke.outputs.metrics-url }}
+    steps:
+      - name: Install Cosign
+        if: inputs.verify-signature
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Download and verify release
+        id: install
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          VERIFY_SIGNATURE: ${{ inputs.verify-signature }}
+        run: |
+          set -euo pipefail
+          repo=tachyk/tachyk
+          version="$RELEASE_VERSION"
+          if [ "$version" = "latest" ]; then
+            version=$(curl -fsSL "https://api.github.com/repos/$repo/releases/latest" \
+              | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)
+          fi
+          test -n "$version"
+          case "$(uname -m)" in
+            x86_64|amd64) arch=x86_64 ;;
+            aarch64|arm64) arch=aarch64 ;;
+            *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          name="tachyk-$version-linux-$arch"
+          base="https://github.com/$repo/releases/download/$version"
+          dir="$RUNNER_TEMP/tachyk-release"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/$name.tar.gz" "$base/$name.tar.gz"
+          curl -fsSL -o "$dir/SHA256SUMS" "$base/SHA256SUMS"
+          if [ "$VERIFY_SIGNATURE" = "true" ]; then
+            curl -fsSL -o "$dir/SHA256SUMS.sigstore.json" "$base/SHA256SUMS.sigstore.json"
+            cosign verify-blob \
+              --bundle "$dir/SHA256SUMS.sigstore.json" \
+              --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/.*$' \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "$dir/SHA256SUMS"
+          fi
+          (cd "$dir" && grep " $name.tar.gz\$" SHA256SUMS > sum.txt && test -s sum.txt && sha256sum -c sum.txt)
+          tar -xzf "$dir/$name.tar.gz" -C "$dir"
+          mkdir -p "$HOME/.local/bin"
+          install -m 0755 "$dir/$name/tachyk" "$HOME/.local/bin/tachyk"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/tachyk" --version
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Start tachyk serve and smoke-test endpoints
+        id: smoke
+        env:
+          K8S_HTTP_ADDR: ${{ inputs.k8s-http-addr }}
+          SERVE_ARGS: ${{ inputs.serve-args }}
+          KEEP_RUNNING: ${{ inputs.keep-running }}
+        run: |
+          set -euo pipefail
+          data_dir="$RUNNER_TEMP/tachyk-data"
+          mkdir -p "$data_dir"
+          # SERVE_ARGS is a caller-provided argument list and is split on whitespace.
+          # shellcheck disable=SC2086
+          nohup tachyk serve --data-dir "$data_dir" --k8s-http "$K8S_HTTP_ADDR" $SERVE_ARGS \
+            > "$RUNNER_TEMP/tachyk-serve.log" 2>&1 &
+          pid=$!
+          echo "$pid" > "$RUNNER_TEMP/tachyk-serve.pid"
+          base="http://$K8S_HTTP_ADDR"
+          for _ in $(seq 1 60); do
+            if curl -fsS -o /dev/null "$base/healthz"; then
+              break
+            fi
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo "tachyk serve exited early" >&2
+              cat "$RUNNER_TEMP/tachyk-serve.log" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          curl -fsS "$base/healthz"
+          curl -fsS "$base/readyz"
+          curl -fsS "$base/metrics" > "$RUNNER_TEMP/tachyk-metrics.txt"
+          grep -q '^tachyk_store_revision ' "$RUNNER_TEMP/tachyk-metrics.txt"
+          grep -q '^# TYPE tachyk_http_requests_total counter' "$RUNNER_TEMP/tachyk-metrics.txt"
+          echo "metrics-url=$base/metrics" >> "$GITHUB_OUTPUT"
+          if [ "$KEEP_RUNNING" != "true" ]; then
+            kill "$pid"
+            wait "$pid" || true
+          fi
+
+      - name: Upload server log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tachyk-serve-log
+          path: ${{ runner.temp }}/tachyk-serve.log
+          if-no-files-found: ignore

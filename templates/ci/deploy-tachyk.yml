@@ -1,0 +1,27 @@
+# Example caller workflow: deploy and smoke-test a tachyk release.
+#
+# Copy this file to .github/workflows/deploy-tachyk.yml in your project and
+# adjust the trigger and inputs. It calls the reusable workflow maintained in
+# tachyk/tachyk.
+name: deploy-tachyk
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: tachyk release tag, or latest
+        required: false
+        default: latest
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    uses: tachyk/tachyk/.github/workflows/reusable-deploy-tachyk.yml@main
+    with:
+      version: ${{ inputs.version || 'latest' }}
+      k8s-http-addr: 127.0.0.1:6443
+      verify-signature: true

@@ -7,3 +7,4 @@ publish = false
 description = "Repository maintenance tasks for tachyk (cargo xtask)"
 
 [dependencies]
+serde_json = { workspace = true }
