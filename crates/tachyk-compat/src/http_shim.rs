@@ -6933,6 +6933,25 @@ fn apply_pod_container_defaults(pod: &mut Value) {
     let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) else {
         return;
     };
+    if spec.get("terminationGracePeriodSeconds").is_none_or(Value::is_null) {
+        spec.insert("terminationGracePeriodSeconds".to_string(), json!(30));
+    }
+    let sa_opt = spec
+        .get("serviceAccountName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            spec.get("serviceAccount")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .map(ToString::to_string);
+    if let Some(sa) = sa_opt {
+        spec.entry("serviceAccountName".to_string())
+            .or_insert_with(|| Value::String(sa.clone()));
+        spec.entry("serviceAccount".to_string())
+            .or_insert_with(|| Value::String(sa));
+    }
     for field in ["containers", "initContainers", "ephemeralContainers"] {
         if let Some(arr) = spec.get_mut(field).and_then(Value::as_array_mut) {
             for c in arr {
@@ -7038,7 +7057,7 @@ fn set_pod_deletion_grace_period(
         .get("gracePeriodSeconds")
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|g| *g >= 0);
-    let from_body = serde_json::from_slice::<Value>(body_bytes)
+    let from_body = crate::protobuf::decode_request_body(None, body_bytes, "meta.k8s.io/v1", "DeleteOptions")
         .ok()
         .and_then(|v| v.get("gracePeriodSeconds").and_then(Value::as_i64))
         .filter(|g| *g >= 0);
@@ -12371,6 +12390,64 @@ Connection: close
         )
         .await;
         assert_eq!(svc_code, 301);
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn pod_create_defaults_termination_grace_and_empty_put_preserves_generation_one() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let create_body = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "gen-check", "namespace": "default" },
+            "spec": {
+                "containers": [{ "name": "app", "image": "busybox:1.36" }]
+            }
+        })
+        .to_string();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(&create_body),
+        )
+        .await;
+        assert_eq!(code, 201);
+        let mut pod: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(pod["metadata"]["generation"], 1);
+        assert_eq!(pod["spec"]["terminationGracePeriodSeconds"], 30);
+
+        // Simulate a client PUT that omits deprecated spec.serviceAccount.
+        if let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) {
+            spec.remove("serviceAccount");
+        }
+        let put_body = pod.to_string();
+        let (put_code, put_resp) = http_req(
+            addr,
+            "PUT",
+            "/api/v1/namespaces/default/pods/gen-check",
+            Some(&put_body),
+        )
+        .await;
+        assert_eq!(put_code, 200);
+        let updated: Value = serde_json::from_str(&put_resp).unwrap();
+        assert_eq!(
+            updated["metadata"]["generation"], 1,
+            "empty Pod PUT must keep generation at 1"
+        );
 
         let _ = tx.send(());
         let _ = srv.await;
