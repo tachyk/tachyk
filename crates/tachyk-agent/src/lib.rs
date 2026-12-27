@@ -3294,7 +3294,8 @@ async fn execute_remote_exec_request(
                 && let Ok(Some(entry)) = out_cli
                     .get(format!("pod_containers/{ns}/{pod_name}").as_bytes())
                     .await
-                && let Ok(statuses) = serde_json::from_slice::<Vec<ContainerRuntimeStatus>>(&entry.value)
+                && let Ok(statuses) =
+                    serde_json::from_slice::<Vec<ContainerRuntimeStatus>>(&entry.value)
             {
                 let matched = match req.container_name.as_deref().filter(|s| !s.is_empty()) {
                     Some(cname) => statuses.iter().find(|s| s.name == cname),
