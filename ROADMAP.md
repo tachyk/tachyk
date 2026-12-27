@@ -108,6 +108,8 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 | Cluster Node Autoscaler | Pure-Rust `NodePool` autoscaler (`tachyk autoscaler`) with blank-OS `#cloud-config` bootstrap, Hetzner Cloud API v1 provider, and cooldown-based cordon/drain/delete scale-down. See [Autoscaling](docs/autoscaling.md). | Shipped |
 | Grafana dashboards | Published Grafana dashboards built on the built-in `/metrics` series, in [`dashboards/`](dashboards/README.md) and validated by `cargo xtask dashboards-check`. See [Observability](docs/observability.md). | Shipped |
 | Secrets encryption at rest | Per-secret envelope encryption (`AES-256-GCM` / `ChaCha20-Poly1305`) with resource-bound AAD, `EncryptionConfiguration` YAML/JSON, KMS v2 Unix socket provider, and zero-downtime `tachyk secrets rotate` CLI. See [Secrets Encryption at Rest](docs/secrets-encryption.md). | Shipped |
+| Zero-downtime rolling upgrades | Native `tachyk upgrade plan|apply|status|rollback` with Raft leader step-down, SHA-256 artifact verification, atomic staged binary swaps, worker cordon/drain/uncordon, and automatic rollback. See [Zero-Downtime Rolling Upgrades](docs/upgrades.md). | Shipped |
+| GitOps compatibility (Argo CD, Flux, Helm) | Verified CRD registration, dynamic discovery, Server-Side Apply, Watch streams with bookmarks, `/status` subresources, finalizers, and Helm v3 release Secrets. See [GitOps Compatibility](docs/gitops.md). | Shipped |
 
 ## 4. Networking and node connectivity
 
