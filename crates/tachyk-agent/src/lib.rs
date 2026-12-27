@@ -236,6 +236,8 @@ impl NodeAgent {
         // (Cilium, Calico, Flannel, Multus) own pod IPAM and routing without conflict.
         let overlay_mode = if cfg.cni.mode.is_external() {
             overlay_sync::OverlayMode::None
+        } else if cfg.overlay.wg_auto_mesh && cfg.overlay.mode == overlay_sync::OverlayMode::None {
+            overlay_sync::OverlayMode::Wireguard
         } else {
             cfg.overlay.mode
         };
@@ -303,10 +305,14 @@ impl NodeAgent {
         if self.cfg.cni.mode.is_external() {
             return Ok(None);
         }
+        let mut overlay = self.cfg.overlay.clone();
+        if overlay.wg_auto_mesh && overlay.wg_private_key_file.is_none() {
+            overlay.wg_private_key_file = Some(self.cfg.work_dir.join("wg-mesh.key"));
+        }
         overlay_sync::start_overlay(
             self.cfg.endpoint.clone(),
             self.cfg.node_name.clone(),
-            self.cfg.overlay.clone(),
+            overlay,
             Arc::clone(&self.pod_ipam),
         )
     }
