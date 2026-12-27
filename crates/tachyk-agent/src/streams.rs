@@ -40,6 +40,7 @@ impl LogEntry {
 pub struct LogQuery {
     pub tail_lines: Option<usize>,
     pub since_seconds: Option<u64>,
+    pub since_time_ns: Option<u128>,
     pub timestamps: bool,
     pub follow: bool,
 }
@@ -143,8 +144,12 @@ impl PodLogBuffer {
 
     fn collect_filtered(guard: &LogBufferInner, q: &LogQuery, now: u64) -> Vec<String> {
         let cutoff = q
-            .since_seconds
-            .map(|secs| now.saturating_sub(secs.saturating_mul(1000)));
+            .since_time_ns
+            .map(|ns| (ns / 1_000_000) as u64)
+            .or_else(|| {
+                q.since_seconds
+                    .map(|secs| now.saturating_sub(secs.saturating_mul(1000)))
+            });
         let filtered: Vec<&LogEntry> = guard
             .entries
             .iter()
@@ -671,6 +676,7 @@ mod tests {
         let tailed = buf.query(&LogQuery {
             tail_lines: Some(2),
             since_seconds: None,
+            since_time_ns: None,
             timestamps: false,
             follow: false,
         });
@@ -679,6 +685,7 @@ mod tests {
         let with_ts = buf.query(&LogQuery {
             tail_lines: Some(1),
             since_seconds: Some(5),
+            since_time_ns: None,
             timestamps: true,
             follow: false,
         });
@@ -688,6 +695,7 @@ mod tests {
         let (snapshot, mut rx) = buf.follow(&LogQuery {
             tail_lines: Some(1),
             since_seconds: None,
+            since_time_ns: None,
             timestamps: false,
             follow: true,
         });
