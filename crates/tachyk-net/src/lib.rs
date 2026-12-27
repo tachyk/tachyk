@@ -36,8 +36,11 @@ pub use policy::{
     NetworkPolicyEgressRule, NetworkPolicyEngine, NetworkPolicyIngressRule, NetworkPolicyPeer,
     NetworkPolicyPort, PolicyDirection, PolicyProtocol, PolicyVerdict, cidr_contains,
 };
-pub use probe::NetCapabilities;
-pub use proxy::L4ProxyServer;
+pub use probe::{NetCapabilities, probe_splice_available};
+pub use proxy::{
+    L4ProxyServer, ProxyForwardMetrics, forward_bidirectional, forward_bidirectional_splice,
+    forward_bidirectional_userspace, proxy_forward_metrics,
+};
 pub use registry::{
     EndpointRegistry, K8S_ENDPOINTSLICES_PREFIX, K8S_PODS_PREFIX, K8S_SERVICES_PREFIX,
     PodDnsRecord, RegistrySnapshot, ServiceEndpoints, ServicePortEntry, run_registry_sync,
