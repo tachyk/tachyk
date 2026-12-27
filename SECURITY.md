@@ -33,6 +33,8 @@ installer.
 
 Every release tarball, `SHA256SUMS`, `SHA256SUMS-darwin`, the SPDX SBOM (`tachyk-<tag>-sbom.spdx.json`), the CycloneDX SBOM, and the SLSA provenance file (`tachyk-<version>.intoto.jsonl`) is signed with Sigstore Cosign using keyless GitHub Actions OIDC. Each file ships with a `<file>.sigstore.json` bundle. Tarballs and checksum files also carry GitHub SLSA build provenance attestations.
 
+The releases `v0.1.0`, `v0.2.1`, and `v0.3.0` receive their missing Cosign bundles and their `.intoto.jsonl` provenance file after publication from `.github/workflows/sign-existing-releases.yml`. Bundles added this way verify with `--certificate-identity='https://github.com/tachyk/tachyk/.github/workflows/sign-existing-releases.yml@refs/heads/main'` instead of the `release.yml` identity.
+
 Verify the Cosign signature (replace `<tag>`, for example `v0.3.0`):
 
 ```sh
