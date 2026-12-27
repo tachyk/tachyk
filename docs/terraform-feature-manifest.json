@@ -33,7 +33,10 @@
         { "flag": "--k8s-http", "doc": "Optional HTTP/1.1 + HTTP/2 Kubernetes API compatibility shim listen address (e.g. 127.0.0.1:6443)." },
         { "flag": "--k8s-token", "doc": "Optional static bearer tokens for the K8s HTTP shim in token=subject format (comma-separated)." },
         { "flag": "--cluster-cidr", "doc": "Cluster-wide IPv4 pod CIDR from which per-node pod CIDRs are carved." },
-        { "flag": "--node-cidr-mask-size", "doc": "Prefix length of the pod CIDR assigned to each node." }
+        { "flag": "--node-cidr-mask-size", "doc": "Prefix length of the pod CIDR assigned to each node." },
+        { "flag": "--cni", "doc": "Pod CNI provider mode: builtin (tachyk-net) | external (Bring-Your-Own-CNI)." },
+        { "flag": "--cni-conf-dir", "doc": "Directory containing external CNI configuration files (.conflist/.conf/.json)." },
+        { "flag": "--cni-bin-dir", "doc": "Directory containing external CNI plugin binaries (CNI_PATH)." }
       ]
     },
     {
@@ -143,7 +146,10 @@
         { "flag": "--overlay-mode", "doc": "Pod network overlay: none | vxlan | wireguard (default none: single-node, no overlay overhead)." },
         { "flag": "--overlay-interface", "doc": "Underlay parent interface for the VXLAN overlay." },
         { "flag": "--overlay-port", "doc": "Overlay UDP port (VXLAN: 4789 or 8472; WireGuard listen port, default 51820)." },
-        { "flag": "--overlay-wg-key-file", "doc": "File holding the local WireGuard private key (required for --overlay-mode wireguard)." }
+        { "flag": "--overlay-wg-key-file", "doc": "File holding the local WireGuard private key (required for --overlay-mode wireguard)." },
+        { "flag": "--cni", "doc": "Pod CNI provider mode: builtin (tachyk-net) | external (Bring-Your-Own-CNI)." },
+        { "flag": "--cni-conf-dir", "doc": "Directory containing external CNI configuration files (.conflist/.conf/.json)." },
+        { "flag": "--cni-bin-dir", "doc": "Directory containing external CNI plugin binaries (CNI_PATH)." }
       ]
     },
     {
@@ -194,10 +200,16 @@
         { "flag": "--node-ip", "doc": "Advertised node IPv4 address (auto-detected when omitted)." },
         { "flag": "--runtime", "doc": "Worker container runtime backend (auto, oci, linux-ns, sandbox)." },
         { "flag": "--work-dir", "doc": "Worker pod working directory." },
+        { "flag": "--seccomp", "doc": "Enable Linux Seccomp-BPF syscall filtering for spawned workloads." },
+        { "flag": "--landlock", "doc": "Enable Linux Landlock LSM filesystem confinement for spawned workloads." },
+        { "flag": "--label", "doc": "Extra node label in key=value format (repeatable)." },
         { "flag": "--overlay-mode", "doc": "Pod network overlay: none | vxlan | wireguard (default none: single-node, no overlay overhead)." },
         { "flag": "--overlay-interface", "doc": "Underlay parent interface for the VXLAN overlay." },
         { "flag": "--overlay-port", "doc": "Overlay UDP port (VXLAN: 4789 or 8472; WireGuard listen port, default 51820)." },
         { "flag": "--overlay-wg-key-file", "doc": "File holding the local WireGuard private key (required for --overlay-mode wireguard)." },
+        { "flag": "--cni", "doc": "Pod CNI provider mode: builtin (tachyk-net) | external (Bring-Your-Own-CNI)." },
+        { "flag": "--cni-conf-dir", "doc": "Directory containing external CNI configuration files (.conflist/.conf/.json)." },
+        { "flag": "--cni-bin-dir", "doc": "Directory containing external CNI plugin binaries (CNI_PATH)." },
         { "flag": "--peer", "doc": "Existing Raft cluster peer address (host:port) to send the join RPC to." },
         { "flag": "--node-id", "doc": "Unique numeric Raft node ID for the joining node." },
         { "flag": "--raft-addr", "doc": "Raft listen address of the joining node (defaults to <node-ip>:<7500+node_id>)." }
@@ -210,6 +222,11 @@
         { "flag": "--node-id", "doc": "Numeric Raft node ID to remove from the cluster." },
         { "flag": "--peer", "doc": "Existing Raft cluster peer address (host:port) to send the leave RPC to." }
       ]
+    },
+    {
+      "name": "autoscaler",
+      "doc": "Automatic cloud worker node provisioning and scale-down (Node Autoscaler).",
+      "flags": []
     },
     {
       "name": "cluster",
