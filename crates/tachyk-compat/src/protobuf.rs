@@ -762,7 +762,6 @@ fn decode_namespace(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), Str
     Ok(())
 }
 
-
 fn decode_namespace_condition(buf: &[u8]) -> Result<Value, String> {
     let mut r = PbReader::new(buf);
     let mut cond = Map::new();
@@ -9176,12 +9175,19 @@ mod tests {
         let val = decode_request_body(Some(K8S_PROTOBUF_CONTENT_TYPE), &env, "v1", "Namespace")
             .expect("decode Namespace with status.conditions");
         assert_eq!(val["status"]["phase"], "Active");
-        let conds = val["status"]["conditions"].as_array().expect("conditions array");
+        let conds = val["status"]["conditions"]
+            .as_array()
+            .expect("conditions array");
         assert_eq!(conds.len(), 1);
         assert_eq!(conds[0]["type"], "StatusUpdate");
         assert_eq!(conds[0]["status"], "True");
         assert_eq!(conds[0]["reason"], "E2E");
         assert_eq!(conds[0]["message"], "Updated by test");
-        assert!(conds[0]["lastTransitionTime"].as_str().unwrap().starts_with("2023-11-14T"));
+        assert!(
+            conds[0]["lastTransitionTime"]
+                .as_str()
+                .unwrap()
+                .starts_with("2023-11-14T")
+        );
     }
 }

@@ -978,19 +978,50 @@ mod tests {
             }
         });
 
-        store.put(b"k8s/v1/replicationcontrollers/default/rc1".to_vec(), serde_json::to_vec(&rc1).unwrap()).unwrap();
-        store.put(b"k8s/v1/replicationcontrollers/default/rc2".to_vec(), serde_json::to_vec(&rc2).unwrap()).unwrap();
-        store.put(b"k8s/v1/pods/default/pod-single".to_vec(), serde_json::to_vec(&pod_single).unwrap()).unwrap();
-        store.put(b"k8s/v1/pods/default/pod-shared".to_vec(), serde_json::to_vec(&pod_shared).unwrap()).unwrap();
+        store
+            .put(
+                b"k8s/v1/replicationcontrollers/default/rc1".to_vec(),
+                serde_json::to_vec(&rc1).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/v1/replicationcontrollers/default/rc2".to_vec(),
+                serde_json::to_vec(&rc2).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/v1/pods/default/pod-single".to_vec(),
+                serde_json::to_vec(&pod_single).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/v1/pods/default/pod-shared".to_vec(),
+                serde_json::to_vec(&pod_shared).unwrap(),
+            )
+            .unwrap();
 
-        let remaining = cascade_delete_dependents(&store, &crds, &admission, "uid-rc1", "2026-12-24T00:00:00Z");
+        let remaining =
+            cascade_delete_dependents(&store, &crds, &admission, "uid-rc1", "2026-12-24T00:00:00Z");
         assert!(!remaining, "rc1 should not remain blocked by shared pod");
-        assert!(store.get(b"k8s/v1/pods/default/pod-single").is_none(), "single-owner pod must be deleted");
+        assert!(
+            store.get(b"k8s/v1/pods/default/pod-single").is_none(),
+            "single-owner pod must be deleted"
+        );
 
-        let shared_entry = store.get(b"k8s/v1/pods/default/pod-shared").expect("shared pod must survive");
+        let shared_entry = store
+            .get(b"k8s/v1/pods/default/pod-shared")
+            .expect("shared pod must survive");
         let shared_val: Value = serde_json::from_slice(&shared_entry.value).unwrap();
-        assert!(shared_val["metadata"].get("deletionTimestamp").is_none(), "shared pod must have nil deletionTimestamp");
-        let refs = shared_val["metadata"]["ownerReferences"].as_array().unwrap();
+        assert!(
+            shared_val["metadata"].get("deletionTimestamp").is_none(),
+            "shared pod must have nil deletionTimestamp"
+        );
+        let refs = shared_val["metadata"]["ownerReferences"]
+            .as_array()
+            .unwrap();
         assert_eq!(refs.len(), 1, "stale ownerReference must be removed");
         assert_eq!(refs[0]["uid"], "uid-rc2");
     }

@@ -147,7 +147,12 @@ pub(crate) fn ensure_extension_apiserver_auth_configmap(store: &Store) {
     });
     if let Some(existing) = store.get(key.as_bytes()) {
         if let Ok(mut obj) = serde_json::from_slice::<Value>(&existing.value) {
-            if obj.get("data").and_then(|d| d.get("requestheader-client-ca-file")).and_then(Value::as_str) == Some(ca_pem) {
+            if obj
+                .get("data")
+                .and_then(|d| d.get("requestheader-client-ca-file"))
+                .and_then(Value::as_str)
+                == Some(ca_pem)
+            {
                 return;
             }
             if let Some(root) = obj.as_object_mut() {
