@@ -12,6 +12,7 @@ members = [
     "crates/tachyk-compat",
     "crates/tachyk-enterprise",
     "crates/tachyk-cli",
+    "xtask",
 ]
 
 [workspace.package]
