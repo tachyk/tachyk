@@ -491,6 +491,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             cluster_cidr,
             node_cidr_mask_size,
         } => {
+            let fips = tachyk_security::validate_fips_startup()?;
             let node_cidr_cfg =
                 tachyk_compat::node_cidr::NodeCidrConfig::new(&cluster_cidr, node_cidr_mask_size)?;
             tachyk_compat::node_cidr::configure_node_cidrs(node_cidr_cfg);
@@ -574,7 +575,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let bound = server.local_endpoint()?;
             let wr = store.wal_runtime();
             println!(
-                "tachyk serve listening on {bound} (data_dir={}, raft={:?}, scheduler={scheduler}, durable_bindings={durable_bindings}, wal={}, fallocate={}, reuseport={}, quickack={}, timerslack={}, mlock={})",
+                "tachyk serve listening on {bound} (data_dir={}, raft={:?}, scheduler={scheduler}, durable_bindings={durable_bindings}, wal={}, fallocate={}, reuseport={}, quickack={}, timerslack={}, mlock={}, fips={})",
                 cli.data_dir.display(),
                 node_id,
                 wr.backend,
@@ -582,7 +583,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 caps.reuseport,
                 caps.quickack,
                 caps.timerslack_1ns,
-                caps.mlock
+                caps.mlock,
+                fips.enabled
             );
             let _ = std::io::stdout().flush();
 

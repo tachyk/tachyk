@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+fips = []
+fips-module = ["fips", "aws-lc-rs/fips"]
+
 [dependencies]
 aws-lc-rs.workspace = true
 sha2.workspace = true
