@@ -65,7 +65,7 @@ binary check, control-plane start (29 ms, 18.4 MiB RSS), durable Kubernetes YAML
 
 Workspace crates: `tachyk-wal`, `tachyk-store`, `tachyk-api`, `tachyk-raft`,
 `tachyk-scheduler`, `tachyk-agent`, `tachyk-net`, `tachyk-security`,
-`tachyk-compat`, `tachyk-cli`.
+`tachyk-compat`, `tachyk-cli`; `xtask` holds the repository checks.
 
 ## Benchmarks
 
@@ -282,6 +282,14 @@ cargo build --release
 
 Requires Rust stable (edition 2024) and Linux ≥ 5.10 for `io_uring`;
 older kernels fall back to `pwrite` + `fdatasync`.
+
+Repository checks are collected in the `xtask` crate:
+
+```sh
+cargo xtask check       # fmt, clippy, tests, hygiene, and docs-check
+cargo xtask hygiene     # scan tracked files and git history
+cargo xtask docs-check  # documentation drift gate
+```
 
 ## Documentation
 
