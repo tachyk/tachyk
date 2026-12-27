@@ -250,6 +250,7 @@ pub async fn run_svc_cmd(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_net_daemon(
     addr: String,
     dns_bind: SocketAddr,
