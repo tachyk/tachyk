@@ -85,6 +85,9 @@ enum Commands {
         /// Enable Linux Landlock LSM self-sandboxing + PR_SET_NO_NEW_PRIVS after startup.
         #[arg(long)]
         landlock: bool,
+        /// Enable Linux Seccomp-BPF syscall filtering (default-allow / deny dangerous syscalls).
+        #[arg(long)]
+        seccomp: bool,
         /// Disable Linux io_uring WAL backend (forces pwrite+fdatasync for A/B testing).
         #[arg(long)]
         disable_io_uring: bool,
@@ -477,6 +480,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             pin_cores,
             mlock,
             landlock,
+            seccomp,
             disable_io_uring,
             node_id,
             raft_addr,
@@ -515,6 +519,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     tachyk_api::LandlockPolicy::for_serve(cli.data_dir.clone(), extra_ro, extra_rw);
                 let report = tachyk_api::apply_landlock_sandbox(&policy);
                 tachyk_api::record_landlock_enforced("serve", report.enforced);
+            }
+            if seccomp {
+                let profile = tachyk_api::SeccompProfile::for_serve();
+                let report = tachyk_api::apply_seccomp_profile(&profile);
+                tachyk_api::record_seccomp_enforced("serve", report.enforced);
             }
             let endpoint = Endpoint::parse(&listen)?;
             let kms = tachyk_wal::kms_from_env()?;
