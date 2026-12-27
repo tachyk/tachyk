@@ -83,6 +83,8 @@ pub async fn run_agent_command_with_ip(
         grace_period: Duration::from_secs(2),
         durable_status_updates: durable,
         overlay: overlay_settings(),
+        enable_seccomp: false,
+        cgroup_root: None,
     };
 
     let agent = NodeAgent::new(cfg)?;
@@ -112,6 +114,7 @@ pub async fn run_agent_command(
     work_dir: Option<PathBuf>,
     heartbeat_ms: u64,
     durable: bool,
+    seccomp: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let endpoint = Endpoint::parse(&addr)?;
     let runtime_mode: RuntimeMode = runtime.parse()?;
@@ -127,6 +130,8 @@ pub async fn run_agent_command(
         grace_period: Duration::from_secs(2),
         durable_status_updates: durable,
         overlay: overlay_settings(),
+        enable_seccomp: seccomp,
+        cgroup_root: None,
     };
 
     {

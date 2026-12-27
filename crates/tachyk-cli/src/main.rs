@@ -241,6 +241,9 @@ enum Commands {
         /// Persist pod status transitions durably (fdatasync) on the server.
         #[arg(long)]
         durable: bool,
+        /// Enable Linux Seccomp-BPF syscall filtering for spawned workloads.
+        #[arg(long)]
+        seccomp: bool,
         /// Pod network overlay: none | vxlan | wireguard (default none: single-node, no overlay overhead).
         #[arg(long, env = "TACHYK_OVERLAY_MODE")]
         overlay_mode: Option<String>,
@@ -789,6 +792,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             work_dir,
             heartbeat_ms,
             durable,
+            seccomp,
             overlay_mode,
             overlay_interface,
             overlay_port,
@@ -813,6 +817,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 work_dir,
                 heartbeat_ms,
                 durable,
+                seccomp,
             )
             .await?;
         }

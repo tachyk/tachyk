@@ -239,6 +239,16 @@ pub fn detect_host_resources() -> HostResources {
     }
 }
 
+/// Optional Linux workload isolation settings applied when spawning a pod process.
+#[derive(Debug, Clone, Default)]
+pub struct WorkloadIsolationOptions {
+    /// When true, applies `SeccompProfile::for_workload()` via async-signal-safe `pre_exec`
+    /// on direct process workloads (`RuntimeBackendKind::Sandbox`).
+    pub enable_seccomp: bool,
+    /// Optional cgroup v2 root directory (defaults to `/sys/fs/cgroup/tachyk` when `None`).
+    pub cgroup_root: Option<PathBuf>,
+}
+
 pub struct SpawnedPodProcess {
     pub child: Child,
     pub pid: u32,
@@ -249,6 +259,8 @@ pub struct SpawnedPodProcess {
     pub backend_name: String,
     pub oci_cleanup: Option<(PathBuf, String, PathBuf)>,
     pub overlay_merged: Option<PathBuf>,
+    pub cgroup_dir: Option<PathBuf>,
+    pub seccomp_enforced: bool,
 }
 
 pub(crate) fn sanitize_path_component(s: &str) -> String {
@@ -665,6 +677,22 @@ pub fn spawn_pod_process(
     node_name: &str,
     pod: &Pod,
 ) -> io::Result<SpawnedPodProcess> {
+    spawn_pod_process_with_isolation(
+        backend,
+        work_root,
+        node_name,
+        pod,
+        &WorkloadIsolationOptions::default(),
+    )
+}
+
+pub fn spawn_pod_process_with_isolation(
+    backend: &RuntimeBackendKind,
+    work_root: &Path,
+    node_name: &str,
+    pod: &Pod,
+    isolation: &WorkloadIsolationOptions,
+) -> io::Result<SpawnedPodProcess> {
     let workdir = pod_workdir_path(work_root, &pod.namespace, &pod.name);
     let volumes_dir = pod
         .runtime_spec
@@ -673,7 +701,15 @@ pub fn spawn_pod_process(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| workdir.join("volumes"));
-    spawn_pod_process_in_workdir(backend, work_root, &workdir, &volumes_dir, node_name, pod)
+    spawn_pod_process_in_workdir_with_isolation(
+        backend,
+        work_root,
+        &workdir,
+        &volumes_dir,
+        node_name,
+        pod,
+        isolation,
+    )
 }
 
 pub fn spawn_pod_process_in_workdir(
@@ -683,6 +719,26 @@ pub fn spawn_pod_process_in_workdir(
     volumes_dir: &Path,
     node_name: &str,
     pod: &Pod,
+) -> io::Result<SpawnedPodProcess> {
+    spawn_pod_process_in_workdir_with_isolation(
+        backend,
+        work_root,
+        workdir,
+        volumes_dir,
+        node_name,
+        pod,
+        &WorkloadIsolationOptions::default(),
+    )
+}
+
+pub fn spawn_pod_process_in_workdir_with_isolation(
+    backend: &RuntimeBackendKind,
+    work_root: &Path,
+    workdir: &Path,
+    volumes_dir: &Path,
+    node_name: &str,
+    pod: &Pod,
+    isolation: &WorkloadIsolationOptions,
 ) -> io::Result<SpawnedPodProcess> {
     let dir_name = workdir
         .file_name()
@@ -808,6 +864,20 @@ pub fn spawn_pod_process_in_workdir(
     }
 
     let mem_limit_mib = pod.mem_mib;
+    // Pre-compile Seccomp-BPF filter in the parent before fork() so pre_exec performs
+    // zero heap allocations (async-signal-safe). Only applied to direct process workloads
+    // (Sandbox); OCI runtimes and unshare require mount/unshare before exec'ing the container.
+    let seccomp_bpf: Option<Vec<tachyk_api::SockFilter>> = if isolation.enable_seccomp
+        && matches!(backend, RuntimeBackendKind::Sandbox)
+        && tachyk_api::probe_seccomp_available()
+    {
+        Some(tachyk_api::compile_bpf_program(
+            &tachyk_api::SeccompProfile::for_workload(),
+        ))
+    } else {
+        None
+    };
+    let seccomp_enforced = seccomp_bpf.is_some();
     #[cfg(unix)]
     unsafe {
         cmd.pre_exec(move || {
@@ -847,6 +917,16 @@ pub fn spawn_pod_process_in_workdir(
                 }
             }
 
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            if let Some(ref insns) = seccomp_bpf
+                && let Err(errno) = tachyk_api::install_precompiled_seccomp_bpf(insns)
+            {
+                return Err(io::Error::from_raw_os_error(errno));
+            }
+
             Ok(())
         });
     }
@@ -854,6 +934,36 @@ pub fn spawn_pod_process_in_workdir(
     let child = cmd.spawn()?;
     let pid = child.id().unwrap_or(0);
     let pgid = i32::try_from(pid).unwrap_or(0);
+
+    // Best-effort cgroup v2 resource enforcement (graceful fallback when unprivileged).
+    let cgroup_dir = if pod.cpu_millis > 0 || pod.mem_mib > 0 || isolation.cgroup_root.is_some() {
+        let limits = crate::cgroup::CgroupLimits::from_k8s_resources(
+            (pod.cpu_millis > 0).then_some(pod.cpu_millis),
+            (pod.mem_mib > 0).then_some(pod.mem_mib.saturating_mul(1024 * 1024)),
+            Some(512),
+        );
+        let root = isolation
+            .cgroup_root
+            .clone()
+            .unwrap_or_else(crate::cgroup::CgroupV2Manager::default_cgroup_root);
+        let leaf = format!("{}-{pid}", pod.name);
+        let report = crate::cgroup::CgroupV2Manager::ensure_pod_cgroup(
+            &root,
+            &pod.namespace,
+            &leaf,
+            &limits,
+        );
+        if report.enforced {
+            if pid > 0 {
+                let _ = crate::cgroup::CgroupV2Manager::attach_pid(&report.cgroup_dir, pid);
+            }
+            Some(report.cgroup_dir)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     Ok(SpawnedPodProcess {
         child,
@@ -865,6 +975,8 @@ pub fn spawn_pod_process_in_workdir(
         backend_name: backend.as_str(),
         oci_cleanup,
         overlay_merged,
+        cgroup_dir,
+        seccomp_enforced,
     })
 }
 
@@ -1914,6 +2026,13 @@ pub fn cleanup_pod_oci_containers(
 ) {
     let pod_dir = pod_workdir_path(work_root, namespace, name);
     cleanup_pod_dir_oci_containers(backend, &pod_dir);
+}
+
+/// Removes a stopped workload's cgroup v2 directory best-effort.
+pub fn cleanup_pod_cgroup(cgroup_dir: Option<&Path>) {
+    if let Some(dir) = cgroup_dir {
+        crate::cgroup::CgroupV2Manager::remove_pod_cgroup(dir);
+    }
 }
 
 /// Removes a deleted Pod's temporary bundle and volume workdir best-effort.
