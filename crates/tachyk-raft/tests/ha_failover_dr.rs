@@ -12,6 +12,23 @@ use tempfile::TempDir;
 use tokio::sync::oneshot;
 
 fn free_addr() -> SocketAddr {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    // Allocate outside Linux's default ephemeral client range (32768..60999) so
+    // parallel tests and outbound TcpStream::connect() cannot steal a node's port
+    // between free_addr() and RaftNode::run() (or across kill/restart).
+    static NEXT_PORT: AtomicU16 = AtomicU16::new(19_000);
+    let pid_offset = ((std::process::id() % 90) as u16) * 100;
+    for _ in 0..500 {
+        let port = NEXT_PORT
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(pid_offset);
+        if !(10_000..32_000).contains(&port) {
+            continue;
+        }
+        if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            return l.local_addr().unwrap();
+        }
+    }
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     l.local_addr().unwrap()
 }

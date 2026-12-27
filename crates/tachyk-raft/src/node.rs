@@ -1079,10 +1079,13 @@ impl RaftNode {
                     }
                     g.peer_last_ack.insert(peer_id, Instant::now());
                     if success {
-                        g.match_index.insert(peer_id, match_index);
-                        g.next_index.insert(peer_id, match_index + 1);
-                        if match_index >= g.storage.last_index() {
-                            return Some(match_index);
+                        let prev_match = *g.match_index.get(&peer_id).unwrap_or(&0);
+                        let new_match = prev_match.max(match_index);
+                        g.match_index.insert(peer_id, new_match);
+                        let prev_next = *g.next_index.get(&peer_id).unwrap_or(&1);
+                        g.next_index.insert(peer_id, prev_next.max(new_match + 1));
+                        if new_match >= g.storage.last_index() {
+                            return Some(new_match);
                         }
                     } else {
                         // Backtrack next_index cleanly
