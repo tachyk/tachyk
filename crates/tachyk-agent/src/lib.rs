@@ -116,6 +116,8 @@ pub struct ContainerSpecInput {
     pub working_dir: Option<String>,
     #[serde(default)]
     pub volume_mounts: Vec<ContainerVolumeMount>,
+    #[serde(default)]
+    pub restart_policy: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1001,21 +1003,22 @@ impl NodeAgent {
     /// Publishes live `pod_init_statuses/{ns}/{name}` on every transition and retries
     /// failing init containers under `RestartPolicy::Always` / `OnFailure`.
     async fn run_oci_init_containers(
-        &self,
+        self: &Arc<Self>,
         key: &str,
         pod: &mut Pod,
         pod_workdir: &std::path::Path,
         volumes_dir: &std::path::Path,
         cancel_rx: &mut watch::Receiver<bool>,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<JoinHandle<()>>, String> {
         let Some(raw_json) = pod.runtime_spec.env.get("TACHYK_INIT_LAUNCH_JSON").cloned() else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let init_specs: Vec<ContainerSpecInput> =
             match serde_json::from_str::<Vec<ContainerSpecInput>>(&raw_json) {
                 Ok(v) if !v.is_empty() => v,
-                _ => return Ok(()),
+                _ => return Ok(Vec::new()),
             };
+        let mut sidecar_handles: Vec<JoinHandle<()>> = Vec::new();
 
         let init_status_key = format!("pod_init_statuses/{}/{}", pod.namespace, pod.name);
         let mut init_statuses: Vec<ContainerRuntimeStatus> = init_specs
@@ -1188,6 +1191,192 @@ impl NodeAgent {
                 }
                 self.report_pod_status(key, pod).await;
 
+                if ic.restart_policy.as_deref() == Some("Always") {
+                    // Native sidecar initContainer: run optional postStart & startupProbe,
+                    // mark started+ready once startup succeeds, then supervise in background
+                    // so app containers can start immediately.
+                    let mut lifecycle_cfg: PodLifecycleConfig = c_pod
+                        .runtime_spec
+                        .env
+                        .get("TACHYK_LIFECYCLE_JSON")
+                        .and_then(|raw| serde_json::from_str(raw).ok())
+                        .unwrap_or_default();
+                    if let Some((bin, cid, oci_root)) = &oci_cleanup {
+                        lifecycle_cfg.rewrite_exec_for_oci(bin, Some(oci_root.as_path()), cid);
+                    }
+                    if let Some(post_start) = lifecycle_cfg.post_start.clone() {
+                        tokio::spawn(async move {
+                            let _ =
+                                execute_post_start_hook(&post_start, Duration::from_secs(10)).await;
+                        });
+                    }
+                    let mut probe_cfg: PodProbeConfig = c_pod
+                        .runtime_spec
+                        .env
+                        .get("TACHYK_PROBES_JSON")
+                        .and_then(|raw| serde_json::from_str(raw).ok())
+                        .unwrap_or_default();
+                    if let Some((bin, cid, oci_root)) = &oci_cleanup {
+                        probe_cfg.rewrite_exec_for_oci(bin, Some(oci_root.as_path()), cid);
+                    }
+                    let startup_spec = probe_cfg.startup.clone();
+                    let mut sidecar_started = startup_spec.is_none();
+                    let mut early_exit: Option<i32> = None;
+                    if let Some(startup) = startup_spec {
+                        let probe_state = crate::probes::PodReadinessState::new(true, false);
+                        let mut probe_sub = probe_state.subscribe();
+                        let (probe_cancel_tx, probe_cancel_rx) = watch::channel(false);
+                        let probe_handle = ProbeRunner::spawn(
+                            PodProbeConfig {
+                                startup: Some(startup),
+                                liveness: None,
+                                readiness: None,
+                            },
+                            Arc::clone(&probe_state),
+                            probe_cancel_rx,
+                        );
+                        loop {
+                            let snap = probe_sub.borrow().clone();
+                            if snap.started {
+                                sidecar_started = true;
+                                break;
+                            }
+                            if !snap.alive {
+                                break;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = cancel_rx.changed() => {
+                                    let _ = probe_cancel_tx.send(true);
+                                    let _ = probe_handle.await;
+                                    terminate_process_group(
+                                        &mut child,
+                                        pgid,
+                                        self.cfg.grace_period,
+                                        oci_cleanup.as_ref(),
+                                    ).await;
+                                    if let Some(ref merged) = overlay_merged {
+                                        unmount_overlay_rootfs(merged);
+                                    }
+                                    return Err("cancelled".to_string());
+                                }
+                                res = child.wait() => {
+                                    let code = match res {
+                                        Ok(st) => st.code().unwrap_or(-1),
+                                        Err(_) => -1,
+                                    };
+                                    early_exit = Some(code);
+                                    break;
+                                }
+                                ch = probe_sub.changed() => {
+                                    if ch.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = probe_cancel_tx.send(true);
+                        let _ = probe_handle.await;
+                    }
+                    if sidecar_started && early_exit.is_none() {
+                        init_statuses[idx].ready = true;
+                        init_statuses[idx].started = true;
+                        if let Ok(raw) = serde_json::to_vec(&init_statuses) {
+                            self.report_raw_kv(&init_status_key, &raw).await;
+                        }
+                        let grace = self.cfg.grace_period;
+                        let mut sc_cancel = cancel_rx.clone();
+                        let pre_stop = lifecycle_cfg.pre_stop.clone();
+                        let h = tokio::spawn(async move {
+                            tokio::select! {
+                                biased;
+                                _ = sc_cancel.changed() => {
+                                    if let Some(ref hook) = pre_stop {
+                                        let timeout = grace.max(Duration::from_secs(5));
+                                        let _ = execute_lifecycle_hook(hook, timeout).await;
+                                    }
+                                    terminate_process_group(
+                                        &mut child,
+                                        pgid,
+                                        grace,
+                                        oci_cleanup.as_ref(),
+                                    ).await;
+                                }
+                                _ = child.wait() => {
+                                    if let Some((bin, cid, oci_root)) = &oci_cleanup {
+                                        let _ = std::process::Command::new(bin)
+                                            .arg("--root")
+                                            .arg(oci_root)
+                                            .args(["delete", "-f", cid])
+                                            .stdout(std::process::Stdio::null())
+                                            .stderr(std::process::Stdio::null())
+                                            .status();
+                                    }
+                                }
+                            }
+                            if let Some(ref merged) = overlay_merged {
+                                unmount_overlay_rootfs(merged);
+                            }
+                        });
+                        sidecar_handles.push(h);
+                        break;
+                    }
+                    // Sidecar failed startupProbe or exited early: clean up and retry with backoff.
+                    if early_exit.is_none() {
+                        terminate_process_group(
+                            &mut child,
+                            pgid,
+                            self.cfg.grace_period,
+                            oci_cleanup.as_ref(),
+                        ).await;
+                    } else if let Some((bin, cid, oci_root)) = &oci_cleanup {
+                        let _ = std::process::Command::new(bin)
+                            .arg("--root")
+                            .arg(oci_root)
+                            .args(["delete", "-f", cid])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                    if let Some(ref merged) = overlay_merged {
+                        unmount_overlay_rootfs(merged);
+                    }
+                    let exit_code = early_exit.unwrap_or(-1);
+                    let finished_at_ms = now_ms();
+                    restarts = restarts.saturating_add(1);
+                    let fail_msg = format!(
+                        "sidecar init container {} failed startup (exit {exit_code})",
+                        ic.name
+                    );
+                    init_statuses[idx].last_terminated = Some(ContainerLastTerminated {
+                        exit_code,
+                        reason: Some("Error".to_string()),
+                        message: Some(fail_msg),
+                        started_at_ms,
+                        finished_at_ms,
+                    });
+                    init_statuses[idx].state = "waiting".to_string();
+                    init_statuses[idx].ready = false;
+                    init_statuses[idx].started = false;
+                    init_statuses[idx].restart_count = restarts;
+                    init_statuses[idx].exit_code = Some(exit_code);
+                    init_statuses[idx].reason = Some("CrashLoopBackOff".to_string());
+                    init_statuses[idx].finished_at_ms = finished_at_ms;
+                    init_statuses[idx].oci_binary = None;
+                    init_statuses[idx].oci_container_id = None;
+                    init_statuses[idx].oci_root = None;
+                    if let Ok(raw) = serde_json::to_vec(&init_statuses) {
+                        self.report_raw_kv(&init_status_key, &raw).await;
+                    }
+                    let exp = restarts.min(4);
+                    let backoff = Duration::from_millis((150u64 << exp).min(1500));
+                    tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => return Err("cancelled".to_string()),
+                        () = tokio::time::sleep(backoff) => continue,
+                    }
+                }
+
                 let wait_res = tokio::select! {
                     biased;
                     _ = cancel_rx.changed() => {
@@ -1301,7 +1490,7 @@ impl NodeAgent {
             }
         }
 
-        Ok(())
+        Ok(sidecar_handles)
     }
 
     async fn run_multi_container_pod_lifecycle(
@@ -1330,10 +1519,12 @@ impl NodeAgent {
         }
 
         // Execute OCI initContainers sequentially if specified in pod env.
-        if let Err(err) = self
+        let sidecar_handles = match self
             .run_oci_init_containers(&key, &mut pod, &pod_workdir, &volumes_dir, &mut cancel_rx)
             .await
         {
+            Ok(handles) => handles,
+            Err(err) => {
             if *cancel_rx.borrow() {
                 return;
             }
@@ -1343,10 +1534,11 @@ impl NodeAgent {
             pod.runtime_status.exit_code = Some(-1);
             pod.runtime_status.reason = Some("InitContainerError".to_string());
             pod.runtime_status.message = Some(msg);
-            pod.runtime_status.finished_at_ms = now_ms();
-            self.report_pod_status(&key, &pod).await;
-            return;
-        }
+                pod.runtime_status.finished_at_ms = now_ms();
+                self.report_pod_status(&key, &pod).await;
+                return;
+            }
+        };
 
         // Execute initContainers sequentially if specified in pod env.
         if let Some(init_json) = pod.runtime_spec.env.get("TACHYK_INIT_CONTAINERS_JSON")
@@ -2163,6 +2355,10 @@ impl NodeAgent {
         for h in handles {
             let _ = h.await;
         }
+        for h in sidecar_handles {
+            let _ = h.await;
+        }
+
         let _ = eph_stop_tx.send(true);
         let _ = eph_handle.await;
     }
@@ -2246,7 +2442,7 @@ impl NodeAgent {
                 let pod_workdir = pod_workdir_path(&self.cfg.work_dir, &pod.namespace, &pod.name);
                 let volumes_dir = pod_workdir.join("volumes");
                 let _ = materialize_volumes_from_env(&volumes_dir, &pod.runtime_spec.env);
-                if let Err(err) = self
+                let _sidecar_handles = match self
                     .run_oci_init_containers(
                         &key,
                         &mut pod,
@@ -2256,6 +2452,8 @@ impl NodeAgent {
                     )
                     .await
                 {
+                    Ok(handles) => handles,
+                    Err(err) => {
                     if *cancel_rx.borrow() {
                         self.readiness.remove(&key).await;
                         return;
@@ -2267,10 +2465,11 @@ impl NodeAgent {
                     pod.runtime_status.reason = Some("InitContainerError".to_string());
                     pod.runtime_status.message = Some(msg);
                     pod.runtime_status.finished_at_ms = now_ms();
-                    self.report_pod_status(&key, &pod).await;
-                    self.readiness.remove(&key).await;
-                    return;
-                }
+                        self.report_pod_status(&key, &pod).await;
+                        self.readiness.remove(&key).await;
+                        return;
+                    }
+                };
             }
 
             // Execute initContainers sequentially if specified in pod env.
@@ -3161,5 +3360,74 @@ mod w7_node_tests {
         .unwrap();
         assert_eq!(msg_trunc.len(), 4096);
         assert!(msg_trunc.ends_with("TAIL"));
+    }
+
+    #[tokio::test]
+    async fn sidecar_init_container_starts_in_background_and_stops_on_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AgentConfig {
+            work_dir: dir.path().to_path_buf(),
+            grace_period: Duration::from_millis(100),
+            ..AgentConfig::default()
+        };
+        let agent = NodeAgent::new(cfg).unwrap();
+        let mut pod = Pod {
+            namespace: "default".to_string(),
+            name: "sidecar-test".to_string(),
+            cpu_millis: 100,
+            mem_mib: 64,
+            node_selector: Default::default(),
+            phase: PodPhase::Scheduled,
+            node_name: Some("node-1".to_string()),
+            created_at_ns: 1,
+            scheduled_at_ns: 2,
+            runtime_spec: Default::default(),
+            runtime_status: Default::default(),
+            pod_ip: None,
+            priority: 0,
+            owner_deployment: None,
+            labels: Default::default(),
+            pod_port: None,
+            tolerations: Vec::new(),
+            node_affinity: None,
+            pod_affinity: None,
+            pod_anti_affinity: None,
+            topology_spread_constraints: Vec::new(),
+            extended_resources: Default::default(),
+        };
+        let init_spec = vec![ContainerSpecInput {
+            name: "sidecar".to_string(),
+            image: String::new(),
+            command: vec!["sleep".to_string(), "30".to_string()],
+            args: Vec::new(),
+            env: Default::default(),
+            working_dir: None,
+            volume_mounts: Vec::new(),
+            restart_policy: Some("Always".to_string()),
+        }];
+        pod.runtime_spec.env.insert(
+            "TACHYK_INIT_LAUNCH_JSON".to_string(),
+            serde_json::to_string(&init_spec).unwrap(),
+        );
+        let pod_workdir = pod_workdir_path(dir.path(), &pod.namespace, &pod.name);
+        let volumes_dir = pod_workdir.join("volumes");
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+
+        let handles = tokio::time::timeout(
+            Duration::from_secs(3),
+            agent.run_oci_init_containers("pods/default/sidecar-test", &mut pod, &pod_workdir, &volumes_dir, &mut cancel_rx),
+        )
+        .await
+        .expect("sidecar initContainer must not block waiting for exit")
+        .expect("sidecar initContainer should succeed");
+        assert_eq!(handles.len(), 1, "expected one background sidecar handle");
+
+        let _ = cancel_tx.send(true);
+        for h in handles {
+            tokio::time::timeout(Duration::from_secs(2), h)
+                .await
+                .expect("sidecar handle must stop promptly on cancel")
+                .unwrap();
+        }
     }
 }

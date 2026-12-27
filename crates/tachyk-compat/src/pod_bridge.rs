@@ -88,6 +88,8 @@ pub(crate) struct ResolvedContainerSpec {
     pub working_dir: Option<String>,
     #[serde(default)]
     pub volume_mounts: Vec<ResolvedVolumeMount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_policy: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -255,6 +257,7 @@ pub(crate) fn sync_ephemeral_container_specs(
             env: c_env,
             working_dir: c_workdir,
             volume_mounts: c_mounts,
+            restart_policy: None,
         });
     }
     if let Ok(raw) = serde_json::to_vec(&resolved) {
@@ -2466,6 +2469,7 @@ fn project_k8s_pod_to_native(
                 env: c_env,
                 working_dir: c_workdir,
                 volume_mounts: c_mounts,
+                restart_policy: None,
             });
         }
 
@@ -2636,6 +2640,17 @@ fn project_k8s_pod_to_native(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+            if let Some(probes_json) = serialize_k8s_container_probes(ic) {
+                ic_env.insert("TACHYK_PROBES_JSON".to_string(), probes_json);
+            }
+            if let Some(lc_json) = serialize_k8s_container_lifecycle(ic) {
+                ic_env.insert("TACHYK_LIFECYCLE_JSON".to_string(), lc_json);
+            }
+            let ic_restart_policy = ic
+                .get("restartPolicy")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
             resolved_init_containers.push(ResolvedContainerSpec {
                 name: ic_name,
                 image: ic_image,
@@ -2644,6 +2659,7 @@ fn project_k8s_pod_to_native(
                 env: ic_env,
                 working_dir: ic_workdir,
                 volume_mounts: ic_mounts,
+                restart_policy: ic_restart_policy,
             });
         }
     }
