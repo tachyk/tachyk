@@ -1210,6 +1210,115 @@ impl ShimMetrics {
         self.duration_count.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn compute_cluster_gpu_metrics(store: &Store) -> (u64, u64) {
+        let mut seen_nodes = std::collections::HashSet::new();
+        let mut total_gpus: u64 = 0;
+
+        for entry in store.list_prefix(tachyk_scheduler::NODES_PREFIX) {
+            if let Ok(node) = tachyk_scheduler::Node::decode(&entry.value) {
+                seen_nodes.insert(node.name.clone());
+                if node.ready {
+                    for (res, qty) in &node.extended_allocatable {
+                        if tachyk_agent::gpu::is_gpu_resource_name(res) {
+                            total_gpus = total_gpus.saturating_add(*qty);
+                        }
+                    }
+                }
+            }
+        }
+        for entry in store.list_prefix(b"k8s/v1/nodes/_cluster/") {
+            if let Ok(node) = serde_json::from_slice::<Value>(&entry.value)
+                && let Some(nname) = node
+                    .get("metadata")
+                    .and_then(|m| m.get("name"))
+                    .and_then(Value::as_str)
+                && !seen_nodes.contains(nname)
+                && let Some(alloc) = node
+                    .get("status")
+                    .and_then(|s| s.get("allocatable"))
+                    .and_then(Value::as_object)
+            {
+                for (res, val) in alloc {
+                    if tachyk_agent::gpu::is_gpu_resource_name(res) {
+                        let qty = match val {
+                            Value::Number(n) => n.as_u64(),
+                            Value::String(s) => s.trim().parse::<u64>().ok(),
+                            _ => None,
+                        };
+                        if let Some(q) = qty {
+                            total_gpus = total_gpus.saturating_add(q);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut seen_pods = std::collections::HashSet::new();
+        let mut allocated_gpus: u64 = 0;
+
+        // Check K8s pods first so deletionTimestamp / K8s phase is authoritative for bridged pods.
+        for entry in store.list_prefix(b"k8s/v1/pods/") {
+            if let Ok(pod) = serde_json::from_slice::<Value>(&entry.value) {
+                let ns = pod
+                    .get("metadata")
+                    .and_then(|m| m.get("namespace"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("default");
+                let name = pod
+                    .get("metadata")
+                    .and_then(|m| m.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let id = format!("{ns}/{name}");
+                seen_pods.insert(id);
+                let deleting = pod
+                    .get("metadata")
+                    .and_then(|m| m.get("deletionTimestamp"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                let phase = pod
+                    .get("status")
+                    .and_then(|s| s.get("phase"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let bound = pod
+                    .get("spec")
+                    .and_then(|s| s.get("nodeName"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                if !deleting && bound && !matches!(phase, "Succeeded" | "Failed") {
+                    for (res, qty) in crate::pod_bridge::pod_effective_extended_resources(&pod) {
+                        if tachyk_agent::gpu::is_gpu_resource_name(&res) {
+                            allocated_gpus = allocated_gpus.saturating_add(qty);
+                        }
+                    }
+                }
+            }
+        }
+        for entry in store.list_prefix(tachyk_scheduler::PODS_PREFIX) {
+            if let Ok(pod) = tachyk_scheduler::Pod::decode(&entry.value) {
+                let id = format!("{}/{}", pod.namespace, pod.name);
+                if seen_pods.contains(&id) {
+                    continue;
+                }
+                if pod.node_name.is_some()
+                    && !matches!(
+                        pod.phase,
+                        tachyk_scheduler::PodPhase::Succeeded | tachyk_scheduler::PodPhase::Failed
+                    )
+                {
+                    for (res, qty) in &pod.extended_resources {
+                        if tachyk_agent::gpu::is_gpu_resource_name(res) {
+                            allocated_gpus = allocated_gpus.saturating_add(*qty);
+                        }
+                    }
+                }
+            }
+        }
+
+        (total_gpus, allocated_gpus)
+    }
+
     fn render_prometheus(
         &self,
         store: &Store,
@@ -1528,6 +1637,13 @@ impl ShimMetrics {
                 "tachyk_cni_operations_total{{mode=\"{mode}\",command=\"{command}\",result=\"{result}\"}} {count}"
             );
         }
+        let (gpu_total, gpu_allocated) = Self::compute_cluster_gpu_metrics(store);
+        out.push_str("# HELP tachyk_gpu_devices_total Total allocatable GPU device slots advertised across Ready cluster nodes.\n");
+        out.push_str("# TYPE tachyk_gpu_devices_total gauge\n");
+        let _ = writeln!(out, "tachyk_gpu_devices_total {gpu_total}");
+        out.push_str("# HELP tachyk_gpu_devices_allocated Currently allocated GPU device slots across active scheduled and running Pods.\n");
+        out.push_str("# TYPE tachyk_gpu_devices_allocated gauge\n");
+        let _ = writeln!(out, "tachyk_gpu_devices_allocated {gpu_allocated}");
         let dns_m = tachyk_net::dns_metrics();
         out.push_str("# HELP tachyk_dns_queries_total Cumulative DNS queries processed by the in-memory cluster DNS server.\n");
         out.push_str("# TYPE tachyk_dns_queries_total counter\n");
