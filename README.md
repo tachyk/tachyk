@@ -23,7 +23,7 @@ State lives in memory and is made durable by an async group-commit WAL on
 - Encryption at rest: KMS envelope encryption (AES-256-GCM) for WAL segments and snapshots, with a pluggable `KmsProvider` (Vault Transit, cloud KMS, PKCS#11 HSM) and KEK rotation
 - Multi-node pod networking: VXLAN or WireGuard overlay peer sync (`--overlay-mode vxlan|wireguard`) and per-node `spec.podCIDR` allocation from the cluster pod CIDR for pod IPAM
 - Storage and log limits (`/log` `limitBytes`, PV/PVC status, `fsGroup`, shared `emptyDir`), scheduling predicates, `LimitRange` defaulting and preemption, and `metrics.k8s.io/v1beta1` node and pod resource metrics
-- mTLS (TLS 1.3 via `aws-lc-rs`) + K8s RBAC, Prometheus `/metrics`, Cosign/SLSA signed releases, and a read-only `tachyk OS` UKI + `composefs` appliance (`appliance/`)
+- mTLS (TLS 1.3 via `aws-lc-rs`) with automatic certificate hot-rotation (`CertRotator`), optional FIPS 140-3 build profiles (`--features fips` / `--features fips-module`), K8s RBAC, Linux Landlock (`--landlock`) + Seccomp-BPF (`--seccomp`) self-sandboxing, pure-Rust cgroup v2 enforcement, Prometheus `/metrics`, Cosign/SLSA signed releases, and a read-only `tachyk OS` UKI + `composefs` appliance (`appliance/`)
 
 > Status: v0.3.0. APIs and on-disk formats may change before 1.0.
 
