@@ -586,15 +586,47 @@ pub(crate) fn build_openapi_v2(crds: &CrdRegistry) -> Value {
             "description": "ObjectMeta is metadata that all persisted resources must have.",
             "type": "object",
             "properties": {
-                "name": { "type": "string" },
-                "namespace": { "type": "string" },
-                "uid": { "type": "string" },
-                "resourceVersion": { "type": "string" },
-                "generation": { "type": "integer", "format": "int64" },
-                "creationTimestamp": { "type": "string", "format": "date-time" },
-                "labels": { "type": "object", "additionalProperties": { "type": "string" } },
-                "annotations": { "type": "object", "additionalProperties": { "type": "string" } },
-                "managedFields": { "type": "array", "items": { "type": "object" } }
+                "name": {
+                    "type": "string",
+                    "description": "Name must be unique within a namespace."
+                },
+                "namespace": {
+                    "type": "string",
+                    "description": "Namespace defines the space within which each name must be unique."
+                },
+                "uid": {
+                    "type": "string",
+                    "description": "UID is the unique in time and space value for this object."
+                },
+                "resourceVersion": {
+                    "type": "string",
+                    "description": "An opaque value that represents the internal version of this object."
+                },
+                "generation": {
+                    "type": "integer",
+                    "format": "int64",
+                    "description": "A sequence number representing a specific generation of the desired state."
+                },
+                "creationTimestamp": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC."
+                },
+                "labels": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "Map of string keys and values that can be used to organize and categorize objects."
+                },
+                "annotations": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "Annotations is an unstructured key value map stored with a resource."
+                },
+                "managedFields": {
+                    "type": "array",
+                    "items": { "type": "object" },
+                    "description": "ManagedFields maps workflow-id and version to the set of fields that are managed by that workflow."
+                }
             }
         }),
     );
@@ -759,18 +791,55 @@ pub(crate) fn build_openapi_v3_gv(crds: &CrdRegistry, gv_path: &str) -> Option<V
     schemas.insert(
         "io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta".to_string(),
         json!({
+            "description": "ObjectMeta is metadata that all persisted resources must have.",
             "type": "object",
             "properties": {
-                "name": { "type": "string" },
-                "namespace": { "type": "string" },
-                "uid": { "type": "string" },
-                "resourceVersion": { "type": "string" },
-                "generation": { "type": "integer", "format": "int64" },
-                "creationTimestamp": { "type": "string", "format": "date-time" },
-                "deletionTimestamp": { "type": "string", "format": "date-time" },
-                "labels": { "type": "object", "additionalProperties": { "type": "string" } },
-                "annotations": { "type": "object", "additionalProperties": { "type": "string" } },
-                "finalizers": { "type": "array", "items": { "type": "string" } }
+                "name": {
+                    "type": "string",
+                    "description": "Name must be unique within a namespace."
+                },
+                "namespace": {
+                    "type": "string",
+                    "description": "Namespace defines the space within which each name must be unique."
+                },
+                "uid": {
+                    "type": "string",
+                    "description": "UID is the unique in time and space value for this object."
+                },
+                "resourceVersion": {
+                    "type": "string",
+                    "description": "An opaque value that represents the internal version of this object."
+                },
+                "generation": {
+                    "type": "integer",
+                    "format": "int64",
+                    "description": "A sequence number representing a specific generation of the desired state."
+                },
+                "creationTimestamp": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC."
+                },
+                "deletionTimestamp": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "DeletionTimestamp is RFC 3339 date and time at which this resource will be deleted."
+                },
+                "labels": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "Map of string keys and values that can be used to organize and categorize objects."
+                },
+                "annotations": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "Annotations is an unstructured key value map stored with a resource."
+                },
+                "finalizers": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Must be empty before the object is deleted from the registry."
+                }
             }
         }),
     );
@@ -1086,5 +1155,21 @@ mod tests {
             v3_def["properties"]["spec"]["description"],
             "Specification of Foo"
         );
+    }
+
+    #[test]
+    fn openapi_v2_and_v3_include_object_meta_creation_timestamp_description() {
+        let crds = CrdRegistry::new();
+        let v2 = build_openapi_v2(&crds);
+        let v2_desc = v2["definitions"]["io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"]["properties"]["creationTimestamp"]["description"]
+            .as_str()
+            .expect("v2 creationTimestamp description");
+        assert!(v2_desc.contains("CreationTimestamp is a timestamp"));
+
+        let v3 = build_openapi_v3_gv(&crds, "api/v1").expect("api/v1 v3 doc");
+        let v3_desc = v3["components"]["schemas"]["io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"]["properties"]["creationTimestamp"]["description"]
+            .as_str()
+            .expect("v3 creationTimestamp description");
+        assert!(v3_desc.contains("CreationTimestamp is a timestamp"));
     }
 }
