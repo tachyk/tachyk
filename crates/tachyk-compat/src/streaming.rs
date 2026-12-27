@@ -16,7 +16,7 @@ use std::time::Duration;
 use tachyk_agent::streams::{
     ExecOutputChunk, ExecRequest, LogQuery, LogStreamKind, POD_EXEC_IN_PREFIX, POD_EXEC_OUT_PREFIX,
     POD_EXEC_REQ_PREFIX, PodExecSession, PodLogRegistry, RemoteExecOutputChunk, RemoteExecRequest,
-    RemoteExecStdinChunk, detect_oci_container_root, is_oci_container_local,
+    RemoteExecStdinChunk, detect_oci_container_root,
 };
 use tachyk_store::{Store, WatchEventKind};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2672,6 +2672,7 @@ mod exec_tests {
 
     #[test]
     fn is_oci_container_local_detects_existing_vs_missing_root() {
+        use tachyk_agent::streams::is_oci_container_local;
         let dir = tempfile::tempdir().unwrap();
         let cid = "tachyk-test-container-99";
         let target = OciExecTarget {
