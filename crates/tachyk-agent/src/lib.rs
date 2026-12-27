@@ -993,6 +993,308 @@ impl NodeAgent {
         self.report_pod_status(pod_key, &pod_snapshot).await;
     }
 
+    /// Runs pod `initContainers` sequentially inside the configured runtime backend
+    /// (with OCI image pulling and shared pod volumes) before any app containers start.
+    /// Publishes live `pod_init_statuses/{ns}/{name}` on every transition and retries
+    /// failing init containers under `RestartPolicy::Always` / `OnFailure`.
+    async fn run_oci_init_containers(
+        &self,
+        key: &str,
+        pod: &mut Pod,
+        pod_workdir: &std::path::Path,
+        volumes_dir: &std::path::Path,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        let Some(raw_json) = pod.runtime_spec.env.get("TACHYK_INIT_LAUNCH_JSON").cloned() else {
+            return Ok(());
+        };
+        let init_specs: Vec<ContainerSpecInput> =
+            match serde_json::from_str::<Vec<ContainerSpecInput>>(&raw_json) {
+                Ok(v) if !v.is_empty() => v,
+                _ => return Ok(()),
+            };
+
+        let init_status_key = format!("pod_init_statuses/{}/{}", pod.namespace, pod.name);
+        let mut init_statuses: Vec<ContainerRuntimeStatus> = init_specs
+            .iter()
+            .map(|c| {
+                let c_dir = pod_workdir
+                    .join("init")
+                    .join(sanitize_path_component(&c.name));
+                let log_path = c_dir.join("output.log").to_string_lossy().into_owned();
+                ContainerRuntimeStatus {
+                    name: c.name.clone(),
+                    image: c.image.clone(),
+                    state: "waiting".to_string(),
+                    ready: false,
+                    started: false,
+                    restart_count: 0,
+                    exit_code: None,
+                    reason: Some("PodInitializing".to_string()),
+                    message: None,
+                    started_at_ms: 0,
+                    finished_at_ms: 0,
+                    log_path: Some(log_path),
+                    oci_binary: None,
+                    oci_container_id: None,
+                    oci_root: None,
+                    last_terminated: None,
+                }
+            })
+            .collect();
+
+        if let Ok(raw) = serde_json::to_vec(&init_statuses) {
+            self.report_raw_kv(&init_status_key, &raw).await;
+        }
+        pod.phase = PodPhase::Starting;
+        self.report_pod_status(key, pod).await;
+
+        let cache_dir = self.cfg.work_dir.join("oci-cache");
+        let restart_policy = pod.runtime_spec.restart_policy;
+
+        for (idx, ic) in init_specs.iter().enumerate() {
+            let mut restarts: u32 = 0;
+            loop {
+                if *cancel_rx.borrow() {
+                    return Err("cancelled".to_string());
+                }
+
+                // Pull OCI image for this init container if specified.
+                let rootfs = if !ic.image.is_empty() {
+                    let pull_res = tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => return Err("cancelled".to_string()),
+                        res = crate::oci_image::pull_image(&ic.image, &cache_dir) => res,
+                    };
+                    match pull_res {
+                        Ok(path) => Some(path),
+                        Err(err) => {
+                            let msg = format!("failed to pull init image {}: {err}", ic.image);
+                            init_statuses[idx].state = "waiting".to_string();
+                            init_statuses[idx].reason = Some("ErrImagePull".to_string());
+                            init_statuses[idx].message = Some(msg.clone());
+                            if let Ok(raw) = serde_json::to_vec(&init_statuses) {
+                                self.report_raw_kv(&init_status_key, &raw).await;
+                            }
+                            if restart_policy == RestartPolicy::Never {
+                                return Err(msg);
+                            }
+                            restarts = restarts.saturating_add(1);
+                            let delay = image_pull_backoff_delay(restarts);
+                            tokio::select! {
+                                biased;
+                                _ = cancel_rx.changed() => return Err("cancelled".to_string()),
+                                () = tokio::time::sleep(delay) => continue,
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let c_dir = pod_workdir
+                    .join("init")
+                    .join(sanitize_path_component(&ic.name));
+                let _ = std::fs::create_dir_all(&c_dir);
+
+                let mut c_env = ic.env.clone();
+                if let Some(ref rf) = rootfs {
+                    c_env.insert("TACHYK_ROOTFS".to_string(), rf.display().to_string());
+                }
+                if !ic.image.is_empty() {
+                    c_env.insert("TACHYK_IMAGE".to_string(), ic.image.clone());
+                }
+                if let Some(ref wd) = ic.working_dir {
+                    c_env.insert("TACHYK_WORKDIR".to_string(), wd.clone());
+                }
+                c_env.insert(
+                    "TACHYK_POD_VOLUMES_DIR".to_string(),
+                    volumes_dir.display().to_string(),
+                );
+                if let Ok(mj) = serde_json::to_string(&ic.volume_mounts) {
+                    c_env.insert("TACHYK_MOUNTS_JSON".to_string(), mj);
+                }
+                for passthrough in [
+                    "TACHYK_VOLUMES_JSON",
+                    "TACHYK_HOST_ALIASES_JSON",
+                    "TACHYK_HOST_NETWORK",
+                    "TACHYK_DNS_CONFIG_JSON",
+                ] {
+                    if let Some(v) = pod.runtime_spec.env.get(passthrough) {
+                        c_env.insert(passthrough.to_string(), v.clone());
+                    }
+                }
+                c_env.insert("TACHYK_COMBINED_LOG".to_string(), "1".to_string());
+
+                let mut c_pod = pod.clone();
+                c_pod.runtime_spec.command = ic.command.clone();
+                c_pod.runtime_spec.args = ic.args.clone();
+                c_pod.runtime_spec.env = c_env;
+
+                let spawned = match spawn_pod_process_in_workdir(
+                    &self.backend,
+                    &self.cfg.work_dir,
+                    &c_dir,
+                    volumes_dir,
+                    &self.cfg.node_name,
+                    &c_pod,
+                ) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let msg = format!("failed to spawn init container {}: {err}", ic.name);
+                        init_statuses[idx].state = "terminated".to_string();
+                        init_statuses[idx].exit_code = Some(-1);
+                        init_statuses[idx].reason = Some("StartError".to_string());
+                        init_statuses[idx].message = Some(msg.clone());
+                        init_statuses[idx].finished_at_ms = now_ms();
+                        if let Ok(raw) = serde_json::to_vec(&init_statuses) {
+                            self.report_raw_kv(&init_status_key, &raw).await;
+                        }
+                        return Err(msg);
+                    }
+                };
+
+                let mut child = spawned.child;
+                let pgid = spawned.pgid;
+                let oci_cleanup = spawned.oci_cleanup;
+                let overlay_merged = spawned.overlay_merged;
+                let log_file = spawned.stderr_log;
+                let started_at_ms = now_ms();
+
+                init_statuses[idx].state = "running".to_string();
+                init_statuses[idx].ready = false;
+                init_statuses[idx].started = true;
+                init_statuses[idx].started_at_ms = started_at_ms;
+                init_statuses[idx].restart_count = restarts;
+                init_statuses[idx].reason = None;
+                init_statuses[idx].message = None;
+                init_statuses[idx].log_path = Some(log_file.to_string_lossy().into_owned());
+                if let Some((ref bin, ref cid, ref oci_root)) = oci_cleanup {
+                    init_statuses[idx].oci_binary = Some(bin.to_string_lossy().into_owned());
+                    init_statuses[idx].oci_container_id = Some(cid.clone());
+                    init_statuses[idx].oci_root = Some(oci_root.to_string_lossy().into_owned());
+                }
+                if let Ok(raw) = serde_json::to_vec(&init_statuses) {
+                    self.report_raw_kv(&init_status_key, &raw).await;
+                }
+                self.report_pod_status(key, pod).await;
+
+                let wait_res = tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => {
+                        terminate_process_group(
+                            &mut child,
+                            pgid,
+                            self.cfg.grace_period,
+                            oci_cleanup.as_ref(),
+                        ).await;
+                        if let Some(ref merged) = overlay_merged {
+                            unmount_overlay_rootfs(merged);
+                        }
+                        return Err("cancelled".to_string());
+                    }
+                    res = child.wait() => res,
+                };
+
+                if let Some((bin, cid, oci_root)) = &oci_cleanup {
+                    let _ = std::process::Command::new(bin)
+                        .arg("--root")
+                        .arg(oci_root)
+                        .args(["delete", "-f", cid])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+                if let Some(ref merged) = overlay_merged {
+                    unmount_overlay_rootfs(merged);
+                }
+
+                self.sync_container_log_to_store(&pod.namespace, &pod.name, &ic.name, &log_file)
+                    .await;
+
+                let finished_at_ms = now_ms();
+                let exit_code = match wait_res {
+                    Ok(st) => st.code().unwrap_or(-1),
+                    Err(_) => -1,
+                };
+
+                if exit_code == 0 {
+                    init_statuses[idx].state = "terminated".to_string();
+                    init_statuses[idx].ready = true;
+                    init_statuses[idx].started = false;
+                    init_statuses[idx].exit_code = Some(0);
+                    init_statuses[idx].reason = Some("Completed".to_string());
+                    init_statuses[idx].finished_at_ms = finished_at_ms;
+                    init_statuses[idx].oci_binary = None;
+                    init_statuses[idx].oci_container_id = None;
+                    init_statuses[idx].oci_root = None;
+                    if let Ok(raw) = serde_json::to_vec(&init_statuses) {
+                        self.report_raw_kv(&init_status_key, &raw).await;
+                    }
+                    self.report_pod_status(key, pod).await;
+                    break;
+                }
+
+                let fail_msg = format!("init container {} exited with code {exit_code}", ic.name);
+                if restart_policy == RestartPolicy::Never {
+                    init_statuses[idx].state = "terminated".to_string();
+                    init_statuses[idx].ready = false;
+                    init_statuses[idx].started = false;
+                    init_statuses[idx].exit_code = Some(exit_code);
+                    init_statuses[idx].reason = Some("Error".to_string());
+                    init_statuses[idx].message = Some(fail_msg.clone());
+                    init_statuses[idx].finished_at_ms = finished_at_ms;
+                    init_statuses[idx].oci_binary = None;
+                    init_statuses[idx].oci_container_id = None;
+                    init_statuses[idx].oci_root = None;
+                    if let Ok(raw) = serde_json::to_vec(&init_statuses) {
+                        self.report_raw_kv(&init_status_key, &raw).await;
+                    }
+                    return Err(fail_msg);
+                }
+
+                // RestartAlways / OnFailure: record lastState, increment restartCount, keep Pod Pending.
+                restarts = restarts.saturating_add(1);
+                init_statuses[idx].last_terminated = Some(ContainerLastTerminated {
+                    exit_code,
+                    reason: Some("Error".to_string()),
+                    message: Some(fail_msg),
+                    started_at_ms,
+                    finished_at_ms,
+                });
+                init_statuses[idx].state = "waiting".to_string();
+                init_statuses[idx].ready = false;
+                init_statuses[idx].started = false;
+                init_statuses[idx].restart_count = restarts;
+                init_statuses[idx].exit_code = Some(exit_code);
+                init_statuses[idx].reason = Some(if restarts > 1 {
+                    "CrashLoopBackOff".to_string()
+                } else {
+                    "Error".to_string()
+                });
+                init_statuses[idx].finished_at_ms = finished_at_ms;
+                init_statuses[idx].oci_binary = None;
+                init_statuses[idx].oci_container_id = None;
+                init_statuses[idx].oci_root = None;
+                if let Ok(raw) = serde_json::to_vec(&init_statuses) {
+                    self.report_raw_kv(&init_status_key, &raw).await;
+                }
+                pod.phase = PodPhase::Starting;
+                self.report_pod_status(key, pod).await;
+
+                let exp = restarts.min(4);
+                let backoff = Duration::from_millis((150u64 << exp).min(1500));
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => return Err("cancelled".to_string()),
+                    () = tokio::time::sleep(backoff) => {}
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     async fn run_multi_container_pod_lifecycle(
         self: Arc<Self>,
         key: String,
@@ -1012,6 +1314,25 @@ impl NodeAgent {
             pod.phase = PodPhase::Failed;
             pod.runtime_status.exit_code = Some(-1);
             pod.runtime_status.reason = Some("CreateContainerConfigError".to_string());
+            pod.runtime_status.message = Some(msg);
+            pod.runtime_status.finished_at_ms = now_ms();
+            self.report_pod_status(&key, &pod).await;
+            return;
+        }
+
+        // Execute OCI initContainers sequentially if specified in pod env.
+        if let Err(err) = self
+            .run_oci_init_containers(&key, &mut pod, &pod_workdir, &volumes_dir, &mut cancel_rx)
+            .await
+        {
+            if *cancel_rx.borrow() {
+                return;
+            }
+            let msg = format!("init container failed: {err}");
+            eprintln!("tachyk-agent [ERROR] pod={key} stage=init_container error={err}");
+            pod.phase = PodPhase::Failed;
+            pod.runtime_status.exit_code = Some(-1);
+            pod.runtime_status.reason = Some("InitContainerError".to_string());
             pod.runtime_status.message = Some(msg);
             pod.runtime_status.finished_at_ms = now_ms();
             self.report_pod_status(&key, &pod).await;
@@ -1239,8 +1560,8 @@ impl NodeAgent {
                         .get("TACHYK_LIFECYCLE_JSON")
                         .and_then(|raw| serde_json::from_str(raw).ok())
                         .unwrap_or_default();
-                    if let Some((bin, cid)) = &oci_cleanup {
-                        lifecycle_cfg.rewrite_exec_for_oci(bin, cid);
+                    if let Some((bin, cid, oci_root)) = &oci_cleanup {
+                        lifecycle_cfg.rewrite_exec_for_oci(bin, Some(oci_root.as_path()), cid);
                     }
                     if let Some(post_start) = lifecycle_cfg.post_start.clone() {
                         tokio::spawn(async move {
@@ -1255,8 +1576,8 @@ impl NodeAgent {
                         .get("TACHYK_PROBES_JSON")
                         .and_then(|raw| serde_json::from_str(raw).ok())
                         .unwrap_or_default();
-                    if let Some((bin, cid)) = &oci_cleanup {
-                        probe_cfg.rewrite_exec_for_oci(bin, cid);
+                    if let Some((bin, cid, oci_root)) = &oci_cleanup {
+                        probe_cfg.rewrite_exec_for_oci(bin, Some(oci_root.as_path()), cid);
                     }
                     let has_probes = probe_cfg.startup.is_some()
                         || probe_cfg.liveness.is_some()
@@ -1292,10 +1613,10 @@ impl NodeAgent {
                             st.message = None;
                             st.started_at_ms = started_at_ms;
                             st.log_path = Some(log_file.to_string_lossy().into_owned());
-                            if let Some((ref bin, ref cid)) = oci_cleanup {
+                            if let Some((ref bin, ref cid, ref oci_root)) = oci_cleanup {
                                 st.oci_binary = Some(bin.to_string_lossy().into_owned());
                                 st.oci_container_id = Some(cid.clone());
-                                st.oci_root = None;
+                                st.oci_root = Some(oci_root.to_string_lossy().into_owned());
                             } else {
                                 st.oci_binary = None;
                                 st.oci_container_id = None;
@@ -1427,8 +1748,10 @@ impl NodeAgent {
                         &log_file,
                     );
 
-                    if let Some((bin, cid)) = &oci_cleanup {
+                    if let Some((bin, cid, oci_root)) = &oci_cleanup {
                         let _ = std::process::Command::new(bin)
+                            .arg("--root")
+                            .arg(oci_root)
                             .args(["delete", "-f", cid])
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null())
@@ -1708,10 +2031,12 @@ impl NodeAgent {
                                             st.started_at_ms = now_ms();
                                             st.log_path =
                                                 Some(log_file.to_string_lossy().into_owned());
-                                            if let Some((ref bin, ref cid)) = oci_cleanup {
+                                            if let Some((ref bin, ref cid, ref oci_root)) = oci_cleanup {
                                                 st.oci_binary =
                                                     Some(bin.to_string_lossy().into_owned());
                                                 st.oci_container_id = Some(cid.clone());
+                                                st.oci_root =
+                                                    Some(oci_root.to_string_lossy().into_owned());
                                             }
                                         }
                                         if let Ok(raw) = serde_json::to_vec(&*g) {
@@ -1763,8 +2088,10 @@ impl NodeAgent {
                                         Ok(st) => st.code().unwrap_or(-1),
                                         Err(_) => -1,
                                     };
-                                    if let Some((bin, cid)) = &oci_cleanup {
+                                    if let Some((bin, cid, oci_root)) = &oci_cleanup {
                                         let _ = std::process::Command::new(bin)
+                                            .arg("--root")
+                                            .arg(oci_root)
                                             .args(["delete", "-f", cid])
                                             .stdout(std::process::Stdio::null())
                                             .stderr(std::process::Stdio::null())
@@ -1893,6 +2220,38 @@ impl NodeAgent {
                     .insert("TACHYK_ROOTFS".to_string(), rootfs.display().to_string());
             }
 
+            // Execute OCI initContainers sequentially if specified in pod env.
+            {
+                let pod_workdir = pod_workdir_path(&self.cfg.work_dir, &pod.namespace, &pod.name);
+                let volumes_dir = pod_workdir.join("volumes");
+                let _ = materialize_volumes_from_env(&volumes_dir, &pod.runtime_spec.env);
+                if let Err(err) = self
+                    .run_oci_init_containers(
+                        &key,
+                        &mut pod,
+                        &pod_workdir,
+                        &volumes_dir,
+                        &mut cancel_rx,
+                    )
+                    .await
+                {
+                    if *cancel_rx.borrow() {
+                        self.readiness.remove(&key).await;
+                        return;
+                    }
+                    let msg = format!("init container failed: {err}");
+                    eprintln!("tachyk-agent [ERROR] pod={key} stage=init_container error={err}");
+                    pod.phase = PodPhase::Failed;
+                    pod.runtime_status.exit_code = Some(-1);
+                    pod.runtime_status.reason = Some("InitContainerError".to_string());
+                    pod.runtime_status.message = Some(msg);
+                    pod.runtime_status.finished_at_ms = now_ms();
+                    self.report_pod_status(&key, &pod).await;
+                    self.readiness.remove(&key).await;
+                    return;
+                }
+            }
+
             // Execute initContainers sequentially if specified in pod env.
             if let Some(init_json) = pod.runtime_spec.env.get("TACHYK_INIT_CONTAINERS_JSON")
                 && let Ok(init_specs) = serde_json::from_str::<Vec<InitContainerSpec>>(init_json)
@@ -1957,8 +2316,8 @@ impl NodeAgent {
                 .get("TACHYK_LIFECYCLE_JSON")
                 .and_then(|raw| serde_json::from_str(raw).ok())
                 .unwrap_or_default();
-            if let Some((bin, cid)) = &oci_cleanup {
-                lifecycle_cfg.rewrite_exec_for_oci(bin, cid);
+            if let Some((bin, cid, oci_root)) = &oci_cleanup {
+                lifecycle_cfg.rewrite_exec_for_oci(bin, Some(oci_root.as_path()), cid);
             }
             if let Some(post_start) = lifecycle_cfg.post_start.clone() {
                 tokio::spawn(async move {
@@ -1973,8 +2332,8 @@ impl NodeAgent {
                 .get("TACHYK_PROBES_JSON")
                 .and_then(|raw| serde_json::from_str(raw).ok())
                 .unwrap_or_default();
-            if let Some((bin, cid)) = &oci_cleanup {
-                probe_cfg.rewrite_exec_for_oci(bin, cid);
+            if let Some((bin, cid, oci_root)) = &oci_cleanup {
+                probe_cfg.rewrite_exec_for_oci(bin, Some(oci_root.as_path()), cid);
             }
             let has_probes = probe_cfg.startup.is_some()
                 || probe_cfg.liveness.is_some()
@@ -2026,9 +2385,11 @@ impl NodeAgent {
                     log_path: Some(stderr_log.to_string_lossy().into_owned()),
                     oci_binary: oci_cleanup
                         .as_ref()
-                        .map(|(b, _)| b.to_string_lossy().into_owned()),
-                    oci_container_id: oci_cleanup.as_ref().map(|(_, id)| id.clone()),
-                    oci_root: None,
+                        .map(|(b, _, _)| b.to_string_lossy().into_owned()),
+                    oci_container_id: oci_cleanup.as_ref().map(|(_, id, _)| id.clone()),
+                    oci_root: oci_cleanup
+                        .as_ref()
+                        .map(|(_, _, r)| r.to_string_lossy().into_owned()),
                     last_terminated: None,
                 }];
                 if let Ok(raw) = serde_json::to_vec(&status_vec) {
@@ -2102,9 +2463,9 @@ impl NodeAgent {
                                 started_at_ms: pod.runtime_status.started_at_ms,
                                 finished_at_ms: 0,
                                 log_path: Some(stderr_log.to_string_lossy().into_owned()),
-                                oci_binary: oci_cleanup.as_ref().map(|(b, _)| b.to_string_lossy().into_owned()),
-                                oci_container_id: oci_cleanup.as_ref().map(|(_, id)| id.clone()),
-                                oci_root: None,
+                                oci_binary: oci_cleanup.as_ref().map(|(b, _, _)| b.to_string_lossy().into_owned()),
+                                oci_container_id: oci_cleanup.as_ref().map(|(_, id, _)| id.clone()),
+                                oci_root: oci_cleanup.as_ref().map(|(_, _, r)| r.to_string_lossy().into_owned()),
                                 last_terminated: None,
                             }];
                             if let Ok(raw) = serde_json::to_vec(&status_vec) {
@@ -2188,8 +2549,10 @@ impl NodeAgent {
                 };
             }
 
-            if let Some((bin, cid)) = &oci_cleanup {
+            if let Some((bin, cid, oci_root)) = &oci_cleanup {
                 let _ = std::process::Command::new(bin)
+                    .arg("--root")
+                    .arg(oci_root)
                     .args(["delete", "-f", cid])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -2435,11 +2798,15 @@ async fn execute_remote_exec_request(
     let mut seq: u64 = 0;
     let out_prefix = format!("{POD_EXEC_OUT_PREFIX}{}/", req.req_id);
 
+    let resolved_root = req
+        .root
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| crate::streams::detect_oci_container_root(&req.container_id, None));
     let mut argv = Vec::with_capacity(req.command.len() + 5);
     argv.push(req.binary);
-    if let Some(ref root) = req.root
-        && !root.is_empty()
-    {
+    if let Some(ref root) = resolved_root {
         argv.push("--root".to_string());
         argv.push(root.clone());
     }

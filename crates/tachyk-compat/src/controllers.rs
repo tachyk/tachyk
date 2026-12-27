@@ -226,7 +226,13 @@ fn pod_is_terminated(pod: &Value) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn has_real_nodes(store: &Store) -> bool {
+    !store.list_prefix(b"nodes/").is_empty()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_pod_from_template(
+    store: &Store,
     ns: &str,
     name: &str,
     template: &Value,
@@ -288,6 +294,24 @@ fn build_pod_from_template(
         }
     }
 
+    if has_real_nodes(store) {
+        return json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": Value::Object(metadata),
+            "spec": spec,
+            "status": {
+                "phase": "Pending",
+                "conditions": [
+                    {
+                        "type": "Ready",
+                        "status": "False",
+                        "lastTransitionTime": ts
+                    }
+                ]
+            }
+        });
+    }
     let pod_ip = next_pod_ip();
     json!({
         "apiVersion": "v1",
@@ -889,6 +913,7 @@ fn reconcile_replicaset_or_rc(
                 continue;
             }
             let mut pod = build_pod_from_template(
+                store,
                 ns,
                 &cand,
                 &template,
@@ -985,18 +1010,26 @@ fn reconcile_replicaset_or_rc(
 // Deployment (RollingUpdate, Revision Rollback, ReplicaSet Management)
 // ---------------------------------------------------------------------------
 
-fn parse_int_or_percent(val: Option<&Value>, total: i64, default_pct: i64) -> i64 {
+fn parse_int_or_percent(val: Option<&Value>, total: i64, default_pct: i64, round_up: bool) -> i64 {
+    let pct_to_int = |pct: i64| -> i64 {
+        let p = pct.clamp(0, 100);
+        if round_up {
+            ((total * p) + 99) / 100
+        } else {
+            (total * p) / 100
+        }
+    };
     match val {
         Some(Value::Number(n)) => n.as_i64().unwrap_or(1).max(0),
         Some(Value::String(s)) => {
             if let Some(pct_str) = s.strip_suffix('%')
                 && let Ok(pct) = pct_str.trim().parse::<i64>()
             {
-                return ((total * pct) + 99) / 100;
+                return pct_to_int(pct);
             }
             s.trim().parse::<i64>().unwrap_or(1).max(0)
         }
-        _ => ((total * default_pct) + 99) / 100,
+        _ => pct_to_int(default_pct),
     }
 }
 
@@ -1183,12 +1216,12 @@ fn reconcile_deployment(
         .and_then(|s| s.get("strategy"))
         .and_then(|st| st.get("rollingUpdate"));
     let max_surge = if strategy_type == "RollingUpdate" {
-        parse_int_or_percent(ru.and_then(|r| r.get("maxSurge")), desired, 25)
+        parse_int_or_percent(ru.and_then(|r| r.get("maxSurge")), desired, 25, true)
     } else {
         0
     };
     let max_unavail = if strategy_type == "RollingUpdate" {
-        parse_int_or_percent(ru.and_then(|r| r.get("maxUnavailable")), desired, 25)
+        parse_int_or_percent(ru.and_then(|r| r.get("maxUnavailable")), desired, 25, false)
     } else {
         desired
     };
@@ -1428,25 +1461,37 @@ fn reconcile_deployment(
                 owned_rs[active_idx].1 = fresh;
             }
 
-            // 2. Scale down old RSes (oldest revision first) while preserving min_available.
+            // 2. Scale down old RSes (oldest revision first) while preserving min_available
+            // and accounting for unavailable pods in the active (new) RS.
             let mut total_available: i64 = owned_rs.iter().map(|(_, r)| rs_ready_replicas(r)).sum();
+            let new_rep_now = rs_desired_replicas(&owned_rs[active_idx].1);
+            let new_ready_now = rs_ready_replicas(&owned_rs[active_idx].1);
+            let new_unready_now = (new_rep_now - new_ready_now).max(0);
+            let mut max_scaled_down = (current_total - min_available - new_unready_now).max(0);
             let mut old_indices: Vec<usize> = (0..owned_rs.len())
                 .filter(|&i| i != active_idx && rs_desired_replicas(&owned_rs[i].1) > 0)
                 .collect();
             old_indices.sort_by_key(|&i| rs_revision(&owned_rs[i].1));
 
             for idx in old_indices {
+                if max_scaled_down == 0 {
+                    break;
+                }
                 let old_rep = rs_desired_replicas(&owned_rs[idx].1);
                 let old_ready = rs_ready_replicas(&owned_rs[idx].1);
                 let old_unready = (old_rep - old_ready).max(0);
-                // Always safe to scale down unready old pods; ready old pods only above min_available.
-                let can_drop_ready = (total_available - min_available).max(0).min(old_ready);
-                let drop_count = (old_unready + can_drop_ready).min(old_rep);
+                // Prefer scaling down unready old pods first, bounded by max_scaled_down.
+                let drop_unready = old_unready.min(max_scaled_down);
+                let can_drop_ready = (total_available - min_available)
+                    .max(0)
+                    .min(old_ready)
+                    .min(max_scaled_down - drop_unready);
+                let drop_count = (drop_unready + can_drop_ready).min(old_rep);
                 if drop_count > 0 {
                     let target_rep = old_rep - drop_count;
-                    let ready_dropped = (drop_count - old_unready).max(0);
-                    total_available = (total_available - ready_dropped).max(0);
+                    total_available = (total_available - can_drop_ready).max(0);
                     current_total = (current_total - drop_count).max(0);
+                    max_scaled_down = (max_scaled_down - drop_count).max(0);
                     let (rs_key, rs) = &mut owned_rs[idx];
                     let rname = rs
                         .get("metadata")
@@ -1849,6 +1894,7 @@ fn reconcile_statefulset(
             );
             extra_labels.insert("controller-revision-hash".to_string(), rev_name.clone());
             let mut pod = build_pod_from_template(
+                store,
                 ns,
                 &pod_name,
                 &template,
@@ -1895,6 +1941,7 @@ fn reconcile_statefulset(
             );
             extra_labels.insert("controller-revision-hash".to_string(), rev_name.clone());
             let mut pod = build_pod_from_template(
+                store,
                 ns,
                 &pod_name,
                 &template,
@@ -2094,6 +2141,7 @@ fn reconcile_daemonset(store: &Store, registry: &EndpointRegistry, ns: &str, nam
             let pod_name = format!("{name}-{suffix}");
             let pod_key = store_key("v1", "pods", Some(ns), &pod_name);
             let mut pod = build_pod_from_template(
+                store,
                 ns,
                 &pod_name,
                 &template,
@@ -2819,6 +2867,7 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
             );
             let hostname = format!("{name}-{index}");
             let mut pod = build_pod_from_template(
+                store,
                 ns,
                 &cand,
                 &template,
@@ -2862,6 +2911,7 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
                     continue;
                 }
                 let mut pod = build_pod_from_template(
+                    store,
                     ns,
                     &cand,
                     &template,
@@ -4013,5 +4063,90 @@ mod tests {
             updated["status"]["conditions"][0]["reason"],
             "MaxFailedIndexesExceeded"
         );
+    }
+    #[test]
+    fn deployment_rollover_keeps_old_rs_until_new_rs_ready_and_floors_max_unavailable() {
+        assert_eq!(parse_int_or_percent(Some(&json!("25%")), 10, 25, true), 3);
+        assert_eq!(parse_int_or_percent(Some(&json!("25%")), 10, 25, false), 2);
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let registry = EndpointRegistry::new();
+        let ns_obj = json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": { "name": "default" },
+            "status": { "phase": "Active" }
+        });
+        store
+            .put(
+                b"k8s/v1/namespaces/default".to_vec(),
+                serde_json::to_vec(&ns_obj).unwrap(),
+            )
+            .unwrap();
+        store.put(b"nodes/node-1".to_vec(), b"{}".to_vec()).unwrap();
+
+        let dep_v1 = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": { "name": "rollover", "namespace": "default", "uid": "dep-1", "generation": 1 },
+            "spec": {
+                "replicas": 1,
+                "selector": { "matchLabels": { "app": "rollover" } },
+                "strategy": { "type": "RollingUpdate", "rollingUpdate": { "maxSurge": 1, "maxUnavailable": 0 } },
+                "template": {
+                    "metadata": { "labels": { "app": "rollover", "v": "1" } },
+                    "spec": { "containers": [{ "name": "c", "image": "bad-image:v1" }] }
+                }
+            }
+        });
+        let dep_key = store_key("apps/v1", "deployments", Some("default"), "rollover");
+        store
+            .put(
+                dep_key.as_bytes().to_vec(),
+                serde_json::to_vec(&dep_v1).unwrap(),
+            )
+            .unwrap();
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "deployments",
+            "default",
+            "rollover",
+            "2026-01-01T00:00:00Z",
+        );
+
+        // Update template to v2 while v1 pod is still unready (Pending/not Ready).
+        let mut dep_v2 = get_json(&store, &dep_key).unwrap();
+        dep_v2["metadata"]["generation"] = json!(2);
+        dep_v2["spec"]["template"]["metadata"]["labels"]["v"] = json!("2");
+        dep_v2["spec"]["template"]["spec"]["containers"][0]["image"] = json!("good-image:v2");
+        store
+            .put(
+                dep_key.as_bytes().to_vec(),
+                serde_json::to_vec(&dep_v2).unwrap(),
+            )
+            .unwrap();
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "deployments",
+            "default",
+            "rollover",
+            "2026-01-01T00:00:01Z",
+        );
+
+        let rs_prefix = store_prefix("apps/v1", "replicasets", Some("default"));
+        let rses = list_json(&store, &rs_prefix);
+        assert_eq!(rses.len(), 2);
+        for (_, rs) in &rses {
+            assert_eq!(
+                rs["spec"]["replicas"].as_i64(),
+                Some(1),
+                "both old and new RS must keep 1 replica during rollover with maxUnavailable=0"
+            );
+        }
     }
 }
