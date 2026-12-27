@@ -3976,6 +3976,7 @@ pub(crate) fn enforce_pod_active_deadlines(
         }
 
         crate::networking::on_pod_changed(store, endpoint_registry, &ns, &pod, &ts);
+        crate::policy_resources::reconcile_pdbs_in_namespace(store, &ns);
         crate::controllers::reconcile_on_pod_event(store, endpoint_registry, &ns, &pod, &ts);
         terminated += 1;
     }
@@ -4031,6 +4032,7 @@ pub(crate) fn spawn_native_pod_status_projector(
                             &k8s_pod,
                             &ts,
                         );
+                        crate::policy_resources::reconcile_pdbs_in_namespace(&store, &pod.namespace);
                         crate::controllers::reconcile_on_pod_event(
                             &store,
                             &endpoint_registry,
@@ -4061,6 +4063,7 @@ pub(crate) fn spawn_native_pod_status_projector(
                             &k8s_pod,
                             &ts,
                         );
+                        crate::policy_resources::reconcile_pdbs_in_namespace(&store, &pod.namespace);
                         crate::controllers::reconcile_on_pod_event(
                             &store,
                             &endpoint_registry,

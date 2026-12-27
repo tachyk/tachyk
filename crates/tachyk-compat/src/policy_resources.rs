@@ -1008,7 +1008,8 @@ fn compute_pdb_status(pdb: &Value, pods: &[Value]) -> Value {
         "status": da_status,
         "observedGeneration": observed_gen,
         "reason": da_reason,
-        "message": ""
+        "message": "",
+        "lastTransitionTime": crate::http_shim::rfc3339_now()
     });
     if let Some(existing) = conds
         .iter_mut()
