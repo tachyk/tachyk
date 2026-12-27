@@ -17,7 +17,7 @@ State lives in memory and is made durable by an async group-commit WAL on
 - Group-commit WAL with `io_uring` (`SQPOLL`, `DEFER_TASKRUN`, `RWF_DONTCACHE`, `RWF_ATOMIC`), `fdatasync` barrier per batch, `MADV_HUGEPAGE` staging buffers, S3-compatible PITR backups, read-only WAL timeline replay (`tachyk replay`), and live node/cluster state migration (`tachyk migrate`)
 - 3-node Raft HA with quorum-lease reads, sub-second leader failover, and dynamic `tachyk join` / `tachyk leave` membership changes
 - Kubernetes 1.38 HTTP/1.1 + HTTP/2 shim: core/`apps/v1`/`batch/v1` resources, dynamic CRDs (`apiextensions.k8s.io/v1`), Server-Side Apply, `/status`, `/openapi/v2`, admission webhooks + in-process Rust CEL, and 58/58 live API conformance checks passing
-- OCI runtime support (`crun`, `runc`) with a pure-Rust `composefs`/`EROFS` content-addressed image store (`--image-store auto|composefs|overlayfs`, SHA-256 deduplication, `fs-verity`, automatic `overlayfs` fallback), standard volumes, CSI lifecycle, `initContainers`, probes, `logs`/`exec`/`port-forward`, `NetworkPolicy`, Gateway API, and eBPF `SOCKMAP` dataplane
+- OCI runtime support (`crun`, `runc`) with a pure-Rust `composefs`/`EROFS` content-addressed image store (`--image-store auto|composefs|overlayfs`, SHA-256 deduplication, `fs-verity`, automatic `overlayfs` fallback), built-in OCI Distribution v2 pull-through registry mirror (`tachyk registry serve`, `--registry-mirror`, `--offline`, and air-gapped `tachyk image export`/`import` bundles), standard volumes, CSI lifecycle, `initContainers`, probes, `logs`/`exec`/`port-forward`, `NetworkPolicy`, Gateway API, and eBPF `SOCKMAP` dataplane
 - Advanced scheduler constraints: node/pod affinities, `PreferNoSchedule` taints, topology spread, and GPU resource accounting (`nvidia.com/gpu`, `amd.com/gpu`)
 - Horizontal Pod Autoscaling & Cluster Node Autoscaler: active `HorizontalPodAutoscaler` reconciler (`autoscaling/v1`/`v2`, `metrics.k8s.io/v1beta1`) plus a pure-Rust cloud Node Autoscaler (`tachyk autoscaler`) with blank-OS Cloud-Init bootstrapping, Hetzner Cloud provisioning, and cooldown-based cordon/drain/scale-down
 - Encryption at rest: KMS envelope encryption (AES-256-GCM) for WAL segments and snapshots, with a pluggable `KmsProvider` (Vault Transit, cloud KMS, PKCS#11 HSM) and KEK rotation
@@ -292,6 +292,7 @@ cargo xtask docs-check  # documentation drift gate
 - [Scheduler](docs/scheduler.md)
 - [Networking](docs/networking.md)
 - [Node Agent and Runtime](docs/node-agent.md)
+- [OCI Registry Mirror and Air-Gap Image Bundles](docs/registry-mirror.md)
 - [Autoscaling (Pod HPA and Cluster Node Autoscaler)](docs/autoscaling.md)
 - [Security and Kubernetes Compatibility](docs/security-and-compat.md)
 - [Observability](docs/observability.md) (Prometheus `/metrics` reference, Grafana dashboards in [`dashboards/`](dashboards/README.md), and CI/CD templates)
