@@ -145,6 +145,53 @@ struct NamespaceUsage {
     req_mem: u64,
     lim_cpu: u64,
     lim_mem: u64,
+    req_ephemeral_storage: u64,
+    lim_ephemeral_storage: u64,
+    req_storage: u64,
+    pvc_by_storage_class: std::collections::BTreeMap<String, (u64, u64)>,
+    extended_requests: std::collections::BTreeMap<String, u64>,
+    extended_limits: std::collections::BTreeMap<String, u64>,
+}
+
+fn accumulate_pod_extra_resources(pod: &Value, usage: &mut NamespaceUsage) {
+    let Some(containers) = pod
+        .get("spec")
+        .and_then(|s| s.get("containers"))
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    for c in containers {
+        let Some(res) = c.get("resources") else {
+            continue;
+        };
+        if let Some(reqs) = res.get("requests").and_then(Value::as_object) {
+            for (k, v) in reqs {
+                let Some(s) = v.as_str() else { continue };
+                if k == "ephemeral-storage" {
+                    usage.req_ephemeral_storage = usage
+                        .req_ephemeral_storage
+                        .saturating_add(parse_memory_bytes(s).unwrap_or(0));
+                } else if k.contains('/') {
+                    let qty = s.trim().parse::<u64>().unwrap_or(0);
+                    *usage.extended_requests.entry(k.clone()).or_insert(0) += qty;
+                }
+            }
+        }
+        if let Some(lims) = res.get("limits").and_then(Value::as_object) {
+            for (k, v) in lims {
+                let Some(s) = v.as_str() else { continue };
+                if k == "ephemeral-storage" {
+                    usage.lim_ephemeral_storage = usage
+                        .lim_ephemeral_storage
+                        .saturating_add(parse_memory_bytes(s).unwrap_or(0));
+                } else if k.contains('/') {
+                    let qty = s.trim().parse::<u64>().unwrap_or(0);
+                    *usage.extended_limits.entry(k.clone()).or_insert(0) += qty;
+                }
+            }
+        }
+    }
 }
 
 fn service_quota_increments(svc: &Value) -> (u64, u64) {
@@ -249,6 +296,7 @@ fn compute_namespace_usage(store: &Store, ns: &str, quota: Option<&Value>) -> Na
             usage.req_mem = usage.req_mem.saturating_add(rm);
             usage.lim_cpu = usage.lim_cpu.saturating_add(lc);
             usage.lim_mem = usage.lim_mem.saturating_add(lm);
+            accumulate_pod_extra_resources(&pod, &mut usage);
         }
     }
     let svcs = store.list_prefix(format!("k8s/v1/services/{ns}/").as_bytes());
@@ -266,9 +314,34 @@ fn compute_namespace_usage(store: &Store, ns: &str, quota: Option<&Value>) -> Na
     usage.secrets = store
         .list_prefix(format!("k8s/v1/secrets/{ns}/").as_bytes())
         .len() as u64;
-    usage.pvcs = store
-        .list_prefix(format!("k8s/v1/persistentvolumeclaims/{ns}/").as_bytes())
-        .len() as u64;
+    let pvc_entries = store.list_prefix(format!("k8s/v1/persistentvolumeclaims/{ns}/").as_bytes());
+    usage.pvcs = pvc_entries.len() as u64;
+    for entry in &pvc_entries {
+        if let Ok(pvc) = serde_json::from_slice::<Value>(&entry.value) {
+            let bytes = pvc
+                .get("spec")
+                .and_then(|s| s.get("resources"))
+                .and_then(|r| r.get("requests"))
+                .and_then(|r| r.get("storage"))
+                .and_then(Value::as_str)
+                .and_then(parse_memory_bytes)
+                .unwrap_or(0);
+            usage.req_storage = usage.req_storage.saturating_add(bytes);
+            if let Some(sc) = pvc
+                .get("spec")
+                .and_then(|s| s.get("storageClassName"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let sc_entry = usage
+                    .pvc_by_storage_class
+                    .entry(sc.to_string())
+                    .or_insert((0, 0));
+                sc_entry.0 += 1;
+                sc_entry.1 = sc_entry.1.saturating_add(bytes);
+            }
+        }
+    }
     usage.replicationcontrollers = store
         .list_prefix(format!("k8s/v1/replicationcontrollers/{ns}/").as_bytes())
         .len() as u64;
@@ -311,7 +384,41 @@ fn quota_used_value_for_key(
         "requests.memory" | "memory" => Some((usage.req_mem, format_memory_bytes(usage.req_mem))),
         "limits.cpu" => Some((usage.lim_cpu, format_cpu_millicores(usage.lim_cpu))),
         "limits.memory" => Some((usage.lim_mem, format_memory_bytes(usage.lim_mem))),
+        "ephemeral-storage" | "requests.ephemeral-storage" => Some((
+            usage.req_ephemeral_storage,
+            format_memory_bytes(usage.req_ephemeral_storage),
+        )),
+        "limits.ephemeral-storage" => Some((
+            usage.lim_ephemeral_storage,
+            format_memory_bytes(usage.lim_ephemeral_storage),
+        )),
+        "requests.storage" => Some((usage.req_storage, format_memory_bytes(usage.req_storage))),
         other => {
+            if let Some((sc, suffix)) = other.split_once(".storageclass.storage.k8s.io/") {
+                let (cnt, bytes) = usage
+                    .pvc_by_storage_class
+                    .get(sc)
+                    .copied()
+                    .unwrap_or((0, 0));
+                if suffix == "persistentvolumeclaims" {
+                    return Some((cnt, cnt.to_string()));
+                }
+                if suffix == "requests.storage" {
+                    return Some((bytes, format_memory_bytes(bytes)));
+                }
+            }
+            if let Some(ext) = other.strip_prefix("requests.")
+                && ext.contains('/')
+            {
+                let v = usage.extended_requests.get(ext).copied().unwrap_or(0);
+                return Some((v, v.to_string()));
+            }
+            if let Some(ext) = other.strip_prefix("limits.")
+                && ext.contains('/')
+            {
+                let v = usage.extended_limits.get(ext).copied().unwrap_or(0);
+                return Some((v, v.to_string()));
+            }
             if let Some(rest) = other.strip_prefix("count/") {
                 let prefix = match rest.split_once('.') {
                     Some((plural, grp)) => format!("k8s/{grp}/v1/{plural}/{ns}/"),
@@ -332,7 +439,14 @@ fn parse_hard_limit(key: &str, raw: &Value) -> Option<u64> {
     let s = raw.as_str()?;
     match key {
         "requests.cpu" | "cpu" | "limits.cpu" => parse_cpu_millicores(s),
-        "requests.memory" | "memory" | "limits.memory" => parse_memory_bytes(s),
+        "requests.memory"
+        | "memory"
+        | "limits.memory"
+        | "ephemeral-storage"
+        | "requests.ephemeral-storage"
+        | "limits.ephemeral-storage"
+        | "requests.storage" => parse_memory_bytes(s),
+        k if k.ends_with(".storageclass.storage.k8s.io/requests.storage") => parse_memory_bytes(s),
         _ => s.trim().parse::<u64>().ok(),
     }
 }
@@ -377,6 +491,12 @@ pub(crate) fn check_resource_quota(
             req_mem: current.req_mem,
             lim_cpu: current.lim_cpu,
             lim_mem: current.lim_mem,
+            req_ephemeral_storage: current.req_ephemeral_storage,
+            lim_ephemeral_storage: current.lim_ephemeral_storage,
+            req_storage: current.req_storage,
+            pvc_by_storage_class: current.pvc_by_storage_class.clone(),
+            extended_requests: current.extended_requests.clone(),
+            extended_limits: current.extended_limits.clone(),
         };
         if group == "v1" {
             match plural {
@@ -1111,6 +1231,78 @@ mod tests {
             }
         });
         assert!(check_resource_quota(&store, ns, "v1", "services", &lb_no_np).is_ok());
+    }
+
+    #[test]
+    fn resource_quota_tracks_ephemeral_storage_extended_and_replicaset_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let ns = "rq-ext";
+        let quota = json!({
+            "apiVersion": "v1",
+            "kind": "ResourceQuota",
+            "metadata": { "name": "q1", "namespace": ns },
+            "spec": {
+                "hard": {
+                    "count/replicasets.apps": "5",
+                    "ephemeral-storage": "50Gi",
+                    "requests.storage": "10Gi",
+                    "gold.storageclass.storage.k8s.io/persistentvolumeclaims": "10",
+                    "gold.storageclass.storage.k8s.io/requests.storage": "10Gi",
+                    "requests.example.com/dongle": "3"
+                }
+            }
+        });
+        store
+            .put(
+                format!("k8s/v1/resourcequotas/{ns}/q1").into_bytes(),
+                serde_json::to_vec(&quota).unwrap(),
+            )
+            .unwrap();
+        let rs = json!({
+            "apiVersion": "apps/v1",
+            "kind": "ReplicaSet",
+            "metadata": { "name": "rs1", "namespace": ns }
+        });
+        store
+            .put(
+                format!("k8s/apps/v1/replicasets/{ns}/rs1").into_bytes(),
+                serde_json::to_vec(&rs).unwrap(),
+            )
+            .unwrap();
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "p1", "namespace": ns },
+            "spec": {
+                "containers": [{
+                    "name": "c",
+                    "image": "busybox",
+                    "resources": {
+                        "requests": {
+                            "ephemeral-storage": "1Gi",
+                            "example.com/dongle": "2"
+                        }
+                    }
+                }]
+            }
+        });
+        store
+            .put(
+                format!("k8s/v1/pods/{ns}/p1").into_bytes(),
+                serde_json::to_vec(&pod).unwrap(),
+            )
+            .unwrap();
+        reconcile_resource_quotas(&store, ns);
+        let updated: Value = serde_json::from_slice(
+            &store.get(format!("k8s/v1/resourcequotas/{ns}/q1").as_bytes()).unwrap().value,
+        )
+        .unwrap();
+        assert_eq!(updated["status"]["used"]["count/replicasets.apps"], "1");
+        assert_eq!(updated["status"]["used"]["requests.example.com/dongle"], "2");
+        assert_eq!(updated["status"]["used"]["gold.storageclass.storage.k8s.io/persistentvolumeclaims"], "0");
+        assert_eq!(updated["status"]["used"]["requests.storage"], "0");
+        assert_ne!(updated["status"]["used"]["ephemeral-storage"], "0");
     }
 
     #[test]
