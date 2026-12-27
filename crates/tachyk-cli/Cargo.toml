@@ -22,9 +22,6 @@ serde_json.workspace = true
 sha2.workspace = true
 libc.workspace = true
 mimalloc.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
 tachyk-agent = { path = "../tachyk-agent" }
 tachyk-api = { path = "../tachyk-api" }
 tachyk-compat = { path = "../tachyk-compat" }

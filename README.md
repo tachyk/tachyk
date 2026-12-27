@@ -291,6 +291,8 @@ cargo xtask docs-check  # documentation drift gate
 - [Kubernetes 1.38 API Conformance](docs/conformance.md) (58/58 live HTTP/1.1 + HTTP/2 API checks, `hydrophone` runner instructions)
 - [Store and WAL](docs/store-and-wal.md)
 - [Raft High Availability](docs/raft-ha.md)
+- [Zero-Downtime Rolling Upgrades](docs/upgrades.md) (`tachyk upgrade plan`, `apply`, `status`, and `rollback` with automatic rollback)
+- [GitOps Compatibility (Argo CD, Flux, and Helm)](docs/gitops.md)
 - [Scheduler](docs/scheduler.md)
 - [Networking](docs/networking.md)
 - [Node Agent and Runtime](docs/node-agent.md)
