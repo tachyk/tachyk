@@ -31,6 +31,7 @@ pub(crate) const EXEC_SUBPROTOCOLS: &[&str] =
     &["v5.channel.k8s.io", "v4.channel.k8s.io", "channel.k8s.io"];
 
 pub(crate) const PORTFORWARD_SUBPROTOCOLS: &[&str] = &[
+    "SPDY/3.1+portforward.k8s.io",
     "v5.channel.k8s.io",
     "v4.channel.k8s.io",
     "portforward.k8s.io",
@@ -214,6 +215,106 @@ where
     frame.push(channel);
     frame.extend_from_slice(data);
     write_ws_frame(io, WS_OP_BINARY, &frame).await
+}
+
+/// Cancel-safe buffered RFC 6455 WebSocket frame reader safe for use inside `tokio::select!`.
+#[derive(Default)]
+struct WsFrameReader {
+    buf: Vec<u8>,
+}
+
+impl WsFrameReader {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(4096),
+        }
+    }
+
+    fn try_parse_frame(&mut self) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+        if self.buf.len() < 2 {
+            return Ok(None);
+        }
+        let opcode = self.buf[0] & 0x0F;
+        let masked = (self.buf[1] & 0x80) != 0;
+        let len7 = (self.buf[1] & 0x7F) as usize;
+        let (payload_len, mut pos) = if len7 == 126 {
+            if self.buf.len() < 4 {
+                return Ok(None);
+            }
+            (u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize, 4)
+        } else if len7 == 127 {
+            if self.buf.len() < 10 {
+                return Ok(None);
+            }
+            let len64 = u64::from_be_bytes([
+                self.buf[2],
+                self.buf[3],
+                self.buf[4],
+                self.buf[5],
+                self.buf[6],
+                self.buf[7],
+                self.buf[8],
+                self.buf[9],
+            ]);
+            if len64 > 16 * 1024 * 1024 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "websocket frame exceeds maximum size",
+                ));
+            }
+            (len64 as usize, 10)
+        } else {
+            (len7, 2)
+        };
+        if payload_len > 16 * 1024 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "websocket frame exceeds maximum size",
+            ));
+        }
+        let mask_len = if masked { 4 } else { 0 };
+        let total = pos + mask_len + payload_len;
+        if self.buf.len() < total {
+            return Ok(None);
+        }
+        let mask = if masked {
+            let m = [
+                self.buf[pos],
+                self.buf[pos + 1],
+                self.buf[pos + 2],
+                self.buf[pos + 3],
+            ];
+            pos += 4;
+            Some(m)
+        } else {
+            None
+        };
+        let mut payload = self.buf[pos..pos + payload_len].to_vec();
+        self.buf.drain(..total);
+        if let Some(m) = mask {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= m[i & 3];
+            }
+        }
+        Ok(Some((opcode, payload)))
+    }
+
+    async fn read_frame<R>(&mut self, io: &mut R) -> std::io::Result<Option<(u8, Vec<u8>)>>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        loop {
+            if let Some(frame) = self.try_parse_frame()? {
+                return Ok(Some(frame));
+            }
+            let mut tmp = [0u8; 4096];
+            let n = io.read(&mut tmp).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+    }
 }
 
 pub(crate) async fn read_ws_frame<R>(io: &mut R) -> std::io::Result<Option<(u8, Vec<u8>)>>
@@ -1394,6 +1495,7 @@ async fn run_remote_exec_session<IO>(
 
     let mut exit_code = 0i32;
     let mut in_seq: u64 = 0;
+    let mut ws_reader = WsFrameReader::new();
     let deadline = tokio::time::sleep(Duration::from_secs(35));
     tokio::pin!(deadline);
 
@@ -1448,7 +1550,7 @@ async fn run_remote_exec_session<IO>(
                     Err(_) => break,
                 }
             }
-            frame = read_ws_frame(ws) => {
+            frame = ws_reader.read_frame(ws) => {
                 match frame {
                     Ok(Some((WS_OP_CLOSE, _))) | Ok(None) | Err(_) => {
                         if stdin
@@ -1582,6 +1684,7 @@ async fn run_exec_session<IO>(
 
     let mut child_stdin = session.take_stdin();
     let mut exit_code = 0i32;
+    let mut ws_reader = WsFrameReader::new();
 
     loop {
         tokio::select! {
@@ -1604,7 +1707,7 @@ async fn run_exec_session<IO>(
                     None => break,
                 }
             }
-            frame = read_ws_frame(ws) => {
+            frame = ws_reader.read_frame(ws) => {
                 match frame {
                     Ok(Some((WS_OP_CLOSE, _))) | Ok(None) | Err(_) => {
                         drop(child_stdin.take());
@@ -1686,6 +1789,7 @@ async fn run_attach_session<IO>(
         }
     }
 
+    let mut ws_reader = WsFrameReader::new();
     loop {
         tokio::select! {
             entry = rx.recv() => {
@@ -1704,7 +1808,7 @@ async fn run_attach_session<IO>(
                     Err(_) => break,
                 }
             }
-            frame = read_ws_frame(ws) => {
+            frame = ws_reader.read_frame(ws) => {
                 match frame {
                     Ok(Some((WS_OP_CLOSE, _))) | Ok(None) | Err(_) => break,
                     Ok(Some((WS_OP_PING, payload))) => {
@@ -1829,24 +1933,35 @@ where
         return;
     }
 
-    let mut tcp =
-        match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target_addr)).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                let msg = format!("error forwarding port {port}: {e}");
+    let primary_connect =
+        tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target_addr)).await;
+    let mut tcp = match primary_connect {
+        Ok(Ok(s)) => s,
+        primary_err => {
+            let localhost_addr =
+                SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port);
+            if target_addr != localhost_addr
+                && let Ok(Ok(s)) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    TcpStream::connect(localhost_addr),
+                )
+                .await
+            {
+                s
+            } else {
+                let msg = match primary_err {
+                    Ok(Err(e)) => format!("error forwarding port {port}: {e}"),
+                    _ => format!("timed out connecting to {target_addr}"),
+                };
                 let _ = write_ws_channel_frame(ws, 1, msg.as_bytes()).await;
                 let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
                 return;
             }
-            Err(_) => {
-                let msg = format!("timed out connecting to {target_addr}");
-                let _ = write_ws_channel_frame(ws, 1, msg.as_bytes()).await;
-                let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
-                return;
-            }
-        };
+        }
+    };
 
     let mut tcp_buf = [0u8; 8192];
+    let mut ws_reader = WsFrameReader::new();
     loop {
         tokio::select! {
             res = tcp.read(&mut tcp_buf) => {
@@ -1859,7 +1974,7 @@ where
                     }
                 }
             }
-            frame = read_ws_frame(ws) => {
+            frame = ws_reader.read_frame(ws) => {
                 match frame {
                     Ok(Some((WS_OP_CLOSE, _))) | Ok(None) | Err(_) => break,
                     Ok(Some((WS_OP_PING, payload))) => {
@@ -3035,5 +3150,62 @@ mod exec_tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].ends_with("line1"));
         assert!(lines[1].ends_with("line2"));
+    }
+
+    #[tokio::test]
+    async fn exec_v5_stdin_close_and_exit_code_three_over_coalesced_frames() {
+        let (mut client_io, mut server_io) = tokio::io::duplex(4096);
+        let cmd = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "cat; echo stdin closed; exit 3".to_string(),
+        ];
+        let srv_task = tokio::spawn(async move {
+            run_exec_session(&mut server_io, cmd, None, true, true, true, true).await;
+        });
+
+        // Write coalesced CHANNEL_STDIN + CHANNEL_CLOSE frames in a single burst.
+        let mut stdin_frame = Vec::new();
+        write_ws_channel_frame(&mut stdin_frame, CHANNEL_STDIN, b"abcd1234")
+            .await
+            .unwrap();
+        write_ws_channel_frame(&mut stdin_frame, CHANNEL_CLOSE, &[CHANNEL_STDIN])
+            .await
+            .unwrap();
+        client_io.write_all(&stdin_frame).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        let mut got_stdout = Vec::new();
+        let mut got_status = String::new();
+        while let Ok(Some((op, payload))) = read_ws_frame(&mut client_io).await {
+            if op == WS_OP_CLOSE {
+                break;
+            }
+            if let Some((&ch, data)) = payload.split_first() {
+                match ch {
+                    CHANNEL_STDOUT => got_stdout.extend_from_slice(data),
+                    CHANNEL_ERROR => got_status = String::from_utf8_lossy(data).into_owned(),
+                    _ => {}
+                }
+            }
+        }
+        srv_task.await.unwrap();
+
+        let stdout_str = String::from_utf8_lossy(&got_stdout);
+        assert!(stdout_str.contains("abcd1234"), "stdout missing stdin: {stdout_str}");
+        assert!(stdout_str.contains("stdin closed"), "stdout missing close echo: {stdout_str}");
+        let st: Value = serde_json::from_str(&got_status).unwrap();
+        assert_eq!(st["status"], "Failure");
+        assert_eq!(st["reason"], "NonZeroExitCode");
+        assert_eq!(st["details"]["causes"][0]["reason"], "ExitCode");
+        assert_eq!(st["details"]["causes"][0]["message"], "3");
+
+        assert_eq!(
+            negotiate_subprotocol(
+                Some("SPDY/3.1+portforward.k8s.io, v5.channel.k8s.io"),
+                PORTFORWARD_SUBPROTOCOLS,
+            ),
+            Some("SPDY/3.1+portforward.k8s.io")
+        );
     }
 }
