@@ -3043,9 +3043,35 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
         .get("spec")
         .and_then(|s| s.get("containers"))
         .and_then(Value::as_array);
+    let has_init_containers = k8s_pod
+        .get("spec")
+        .and_then(|s| s.get("initContainers"))
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let init_incomplete = has_init_containers
+        && (native.runtime_status.reason.as_deref() == Some("InitContainerError")
+            || matches!(
+                native.phase,
+                PodPhase::Pending | PodPhase::Scheduled | PodPhase::Starting
+            ));
     let mut c_statuses: Vec<Value> = if let Some(ref pcs) = per_container {
         pcs.iter()
-            .map(|st| format_agent_container_status(st, &ts))
+            .map(|st| {
+                let mut v = format_agent_container_status(st, &ts);
+                if init_incomplete
+                    && st.state == "waiting"
+                    && let Some(wm) = v
+                        .get_mut("state")
+                        .and_then(|s| s.get_mut("waiting"))
+                        .and_then(Value::as_object_mut)
+                {
+                    wm.insert(
+                        "reason".to_string(),
+                        Value::String("PodInitializing".to_string()),
+                    );
+                }
+                v
+            })
             .collect()
     } else {
         let mut list = Vec::new();
@@ -3079,6 +3105,12 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
                         }
                         term.insert("finishedAt".to_string(), Value::String(ts.clone()));
                         json!({ "terminated": Value::Object(term) })
+                    }
+                    PodPhase::Failed
+                        if native.runtime_status.reason.as_deref()
+                            == Some("InitContainerError") =>
+                    {
+                        json!({ "waiting": { "reason": "PodInitializing" } })
                     }
                     PodPhase::Failed => {
                         let mut term = Map::new();

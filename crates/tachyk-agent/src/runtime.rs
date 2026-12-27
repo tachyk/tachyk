@@ -1234,7 +1234,7 @@ pub fn build_oci_config_json(
         } else {
             let pod_ip = pod.pod_ip.as_deref().unwrap_or("127.0.0.1");
             let mut hosts_content = format!(
-                "# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{pod_ip}\t{oci_hostname}\n"
+                "# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\nfe00::0\tip6-localnet\nfe00::0\tip6-mcastprefix\nfe00::1\tip6-allnodes\nfe00::2\tip6-allrouters\n{pod_ip}\t{oci_hostname}\n"
             );
             if let Some(raw_ha) = pod.runtime_spec.env.get("TACHYK_HOST_ALIASES_JSON")
                 && let Ok(aliases) = serde_json::from_str::<Vec<PodHostAlias>>(raw_ha)
