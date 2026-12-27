@@ -5885,7 +5885,10 @@ mod tests {
             }
         });
         store
-            .put(k8s_key.as_bytes().to_vec(), serde_json::to_vec(&k8s_pod).unwrap())
+            .put(
+                k8s_key.as_bytes().to_vec(),
+                serde_json::to_vec(&k8s_pod).unwrap(),
+            )
             .unwrap();
 
         // Case 1: init1 completed, init2 failed -> [init2]
@@ -5967,7 +5970,10 @@ mod tests {
             .find(|c| c["type"] == "Initialized")
             .unwrap();
         assert_eq!(init_cond["status"], "False");
-        assert_eq!(init_cond["message"], "containers with incomplete status: [init2]");
+        assert_eq!(
+            init_cond["message"],
+            "containers with incomplete status: [init2]"
+        );
 
         // Case 2: init1 waiting/restarting, init2 waiting -> [init1 init2]
         let st_both_incomplete = vec![

@@ -20,8 +20,7 @@ use crate::runtime::{
     ContainerVolumeMount, HostResources, RuntimeBackendKind, RuntimeCapabilities, RuntimeMode,
     detect_host_resources, materialize_volumes_from_env, pod_workdir_path, sanitize_path_component,
     spawn_pod_process, spawn_pod_process_in_workdir, terminate_process_group,
-    wait_for_oci_state_ready,
-    unmount_overlay_rootfs,
+    unmount_overlay_rootfs, wait_for_oci_state_ready,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -1328,7 +1327,8 @@ impl NodeAgent {
                             pgid,
                             self.cfg.grace_period,
                             oci_cleanup.as_ref(),
-                        ).await;
+                        )
+                        .await;
                     } else if let Some((bin, cid, oci_root)) = &oci_cleanup {
                         let _ = std::process::Command::new(bin)
                             .arg("--root")
@@ -1525,15 +1525,15 @@ impl NodeAgent {
         {
             Ok(handles) => handles,
             Err(err) => {
-            if *cancel_rx.borrow() {
-                return;
-            }
-            let msg = format!("init container failed: {err}");
-            eprintln!("tachyk-agent [ERROR] pod={key} stage=init_container error={err}");
-            pod.phase = PodPhase::Failed;
-            pod.runtime_status.exit_code = Some(-1);
-            pod.runtime_status.reason = Some("InitContainerError".to_string());
-            pod.runtime_status.message = Some(msg);
+                if *cancel_rx.borrow() {
+                    return;
+                }
+                let msg = format!("init container failed: {err}");
+                eprintln!("tachyk-agent [ERROR] pod={key} stage=init_container error={err}");
+                pod.phase = PodPhase::Failed;
+                pod.runtime_status.exit_code = Some(-1);
+                pod.runtime_status.reason = Some("InitContainerError".to_string());
+                pod.runtime_status.message = Some(msg);
                 pod.runtime_status.finished_at_ms = now_ms();
                 self.report_pod_status(&key, &pod).await;
                 return;
@@ -2454,17 +2454,19 @@ impl NodeAgent {
                 {
                     Ok(handles) => handles,
                     Err(err) => {
-                    if *cancel_rx.borrow() {
-                        self.readiness.remove(&key).await;
-                        return;
-                    }
-                    let msg = format!("init container failed: {err}");
-                    eprintln!("tachyk-agent [ERROR] pod={key} stage=init_container error={err}");
-                    pod.phase = PodPhase::Failed;
-                    pod.runtime_status.exit_code = Some(-1);
-                    pod.runtime_status.reason = Some("InitContainerError".to_string());
-                    pod.runtime_status.message = Some(msg);
-                    pod.runtime_status.finished_at_ms = now_ms();
+                        if *cancel_rx.borrow() {
+                            self.readiness.remove(&key).await;
+                            return;
+                        }
+                        let msg = format!("init container failed: {err}");
+                        eprintln!(
+                            "tachyk-agent [ERROR] pod={key} stage=init_container error={err}"
+                        );
+                        pod.phase = PodPhase::Failed;
+                        pod.runtime_status.exit_code = Some(-1);
+                        pod.runtime_status.reason = Some("InitContainerError".to_string());
+                        pod.runtime_status.message = Some(msg);
+                        pod.runtime_status.finished_at_ms = now_ms();
                         self.report_pod_status(&key, &pod).await;
                         self.readiness.remove(&key).await;
                         return;
@@ -3415,7 +3417,13 @@ mod w7_node_tests {
 
         let handles = tokio::time::timeout(
             Duration::from_secs(3),
-            agent.run_oci_init_containers("pods/default/sidecar-test", &mut pod, &pod_workdir, &volumes_dir, &mut cancel_rx),
+            agent.run_oci_init_containers(
+                "pods/default/sidecar-test",
+                &mut pod,
+                &pod_workdir,
+                &volumes_dir,
+                &mut cancel_rx,
+            ),
         )
         .await
         .expect("sidecar initContainer must not block waiting for exit")
