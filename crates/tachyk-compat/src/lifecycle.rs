@@ -222,11 +222,39 @@ pub(crate) fn cascade_delete_dependents(
 
     while let Some(uid) = queue.pop_front() {
         let entries = store.list_prefix(b"k8s/");
+        let mut live_owners = HashSet::new();
+        for entry in &entries {
+            if let Ok(obj) = serde_json::from_slice::<Value>(&entry.value)
+                && !has_deletion_timestamp(&obj)
+                && let Some(obj_uid) = extract_uid(&obj)
+                && !visited.contains(&obj_uid)
+            {
+                live_owners.insert(obj_uid);
+            }
+        }
         for entry in entries {
             let Ok(mut dep) = serde_json::from_slice::<Value>(&entry.value) else {
                 continue;
             };
             if !object_owned_by(&dep, &uid) {
+                continue;
+            }
+            // If another ownerReference still points to an existing, non-deleting owner,
+            // preserve the dependent and strip only the stale ownerReference.
+            let has_other_live_owner = extract_owner_uids(&dep)
+                .iter()
+                .any(|other_uid| other_uid != &uid && live_owners.contains(other_uid));
+            if has_other_live_owner {
+                if let Some(refs) = dep
+                    .get_mut("metadata")
+                    .and_then(|m| m.get_mut("ownerReferences"))
+                    .and_then(Value::as_array_mut)
+                {
+                    refs.retain(|r| r.get("uid").and_then(Value::as_str) != Some(uid.as_str()));
+                }
+                if let Ok(encoded) = serde_json::to_vec(&dep) {
+                    let _ = store.put(entry.key.clone(), encoded);
+                }
                 continue;
             }
             let key_str = String::from_utf8_lossy(&entry.key).into_owned();
@@ -906,5 +934,64 @@ mod tests {
         try_finalize_terminating_namespace(&store, &crds, &admission, "ord-ns", ts);
         assert!(store.get(b"k8s/v1/configmaps/ord-ns/cm1").is_none());
         assert!(store.get(b"k8s/v1/namespaces/_cluster/ord-ns").is_none());
+    }
+
+    #[test]
+    fn cascade_delete_preserves_dependents_with_another_live_owner() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = Store::open(dir.path(), StoreConfig::default()).expect("store");
+        let crds = CrdRegistry::new();
+        let admission = AdmissionRegistry::new();
+
+        // Owner 1 (being deleted) and Owner 2 (remains live)
+        let rc1 = json!({
+            "apiVersion": "v1",
+            "kind": "ReplicationController",
+            "metadata": { "name": "rc1", "namespace": "default", "uid": "uid-rc1" }
+        });
+        let rc2 = json!({
+            "apiVersion": "v1",
+            "kind": "ReplicationController",
+            "metadata": { "name": "rc2", "namespace": "default", "uid": "uid-rc2" }
+        });
+        let pod_single = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "pod-single",
+                "namespace": "default",
+                "uid": "uid-pod-single",
+                "ownerReferences": [{ "apiVersion": "v1", "kind": "ReplicationController", "name": "rc1", "uid": "uid-rc1" }]
+            }
+        });
+        let pod_shared = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "pod-shared",
+                "namespace": "default",
+                "uid": "uid-pod-shared",
+                "ownerReferences": [
+                    { "apiVersion": "v1", "kind": "ReplicationController", "name": "rc1", "uid": "uid-rc1" },
+                    { "apiVersion": "v1", "kind": "ReplicationController", "name": "rc2", "uid": "uid-rc2" }
+                ]
+            }
+        });
+
+        store.put(b"k8s/v1/replicationcontrollers/default/rc1".to_vec(), serde_json::to_vec(&rc1).unwrap()).unwrap();
+        store.put(b"k8s/v1/replicationcontrollers/default/rc2".to_vec(), serde_json::to_vec(&rc2).unwrap()).unwrap();
+        store.put(b"k8s/v1/pods/default/pod-single".to_vec(), serde_json::to_vec(&pod_single).unwrap()).unwrap();
+        store.put(b"k8s/v1/pods/default/pod-shared".to_vec(), serde_json::to_vec(&pod_shared).unwrap()).unwrap();
+
+        let remaining = cascade_delete_dependents(&store, &crds, &admission, "uid-rc1", "2026-12-24T00:00:00Z");
+        assert!(!remaining, "rc1 should not remain blocked by shared pod");
+        assert!(store.get(b"k8s/v1/pods/default/pod-single").is_none(), "single-owner pod must be deleted");
+
+        let shared_entry = store.get(b"k8s/v1/pods/default/pod-shared").expect("shared pod must survive");
+        let shared_val: Value = serde_json::from_slice(&shared_entry.value).unwrap();
+        assert!(shared_val["metadata"].get("deletionTimestamp").is_none(), "shared pod must have nil deletionTimestamp");
+        let refs = shared_val["metadata"]["ownerReferences"].as_array().unwrap();
+        assert_eq!(refs.len(), 1, "stale ownerReference must be removed");
+        assert_eq!(refs[0]["uid"], "uid-rc2");
     }
 }
