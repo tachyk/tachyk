@@ -295,6 +295,7 @@ cargo xtask docs-check  # documentation drift gate
 - [Security and Kubernetes Compatibility](docs/security-and-compat.md)
 - [Linux Kernel Tuning](docs/kernel-tuning.md)
 - [Binary API Protocol](docs/api-protocol.md)
+- [Terraform / OpenTofu Module Sync](docs/terraform-sync.md)
 - [tachyk OS Read-Only UKI Appliance](appliance/README.md)
 - [Terraform and OpenTofu modules](https://github.com/tachyk/terraform-null-tachyk) for 18 public cloud, private cloud, and bare-metal targets
 
