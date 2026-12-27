@@ -1822,7 +1822,7 @@ fn classify_resource_label(path: &str) -> &'static str {
     match path {
         "/metrics" => "metrics",
         "/healthz" | "/livez" | "/readyz" => "health",
-        "/version" | "/api" | "/api/v1" | "/apis" | "/openapi/v2" => "discovery",
+        "/version" | "/api" | "/api/v1" | "/apis" | "/openapi/v2" | "/.well-known/openid-configuration" | "/openid/v1/jwks" => "discovery",
         p if p.starts_with("/apis/") && p.split('/').filter(|s| !s.is_empty()).count() == 3 => {
             "discovery"
         }
@@ -1884,6 +1884,14 @@ async fn dispatch_request(
                     "gitVersion": "v1.38.0-tachyk",
                     "platform": format!("linux/{}", std::env::consts::ARCH)
                 });
+                return json_value_response(StatusCode::OK, &v, version, keep_alive);
+            }
+            "/.well-known/openid-configuration" => {
+                let v = state.token_signer.openid_configuration_json();
+                return json_value_response(StatusCode::OK, &v, version, keep_alive);
+            }
+            "/openid/v1/jwks" => {
+                let v = state.token_signer.jwks_json();
                 return json_value_response(StatusCode::OK, &v, version, keep_alive);
             }
             "/api" => {
