@@ -7,6 +7,9 @@ All notable changes are documented here. Format follows
 ## [Unreleased]
 
 ### Added
+- `cargo xtask` repository tasks in the pure-Rust `xtask` workspace crate: `cargo xtask check` (format, clippy, tests, hygiene, and documentation checks), `cargo xtask hygiene` (repository hygiene scan), and `cargo xtask docs-check` (documentation drift gate).
+- Hard documentation drift gate in CI (`cargo xtask docs-check`): every workspace crate under `crates/` must be listed in `README.md`, local links and anchors in `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, and `docs/*.md` must resolve, and `CHANGELOG.md` must keep an `## [Unreleased]` section and match the workspace version.
+- The CI hygiene scan and documentation drift gate also run on docs-only pull requests, which keep the fast path that skips the Rust build, lint, and test steps. The fast path now also covers `assets/`, `LICENSE*`, and `NOTICE`.
 - README: feature list entries for Horizontal Pod Autoscaling, WAL encryption at rest, VXLAN/WireGuard overlay peer sync and node pod CIDR allocation, and storage and log limits; bare-metal Kubernetes distribution benchmark tables (Scaleway Elastic Metal, Batch 1 and Batch 2); links to the Terraform/OpenTofu modules; CLI walkthrough version note; and release signature scope for `v0.3.0` and `v0.4.0`.
 - ClusterFuzzLite continuous fuzzing (`.clusterfuzzlite/`, `.github/workflows/cflite.yml`) with three `cargo-fuzz` targets in `fuzz/`: Kubernetes YAML manifest parsing, WAL frame and snapshot decoding, and CPU/memory quantity parsing.
 - Container image for `ghcr.io/tachyk/tachyk` (`Dockerfile`), built on pull requests and published from `main` and release tags by `.github/workflows/container.yml`, signed with Cosign keyless OIDC and carrying a GitHub SLSA build provenance attestation.
