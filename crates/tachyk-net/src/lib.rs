@@ -2,6 +2,7 @@ pub mod cni;
 pub mod dns;
 pub mod gateway;
 pub mod model;
+pub mod overlay;
 pub mod policy;
 pub mod probe;
 pub mod proxy;
@@ -22,6 +23,13 @@ pub use gateway::{
 pub use model::{
     AlignedAtomicUsize, EndpointTarget, LbPolicy, NetModelError, SERVICES_PREFIX, Service,
     service_key,
+};
+pub use overlay::{
+    DEFAULT_VXLAN_VNI, DEFAULT_WG_LISTEN_PORT, K8S_NODES_PREFIX, LinuxExecutor, OverlayBackend,
+    OverlayCommand, OverlayConfig, OverlayDiff, OverlayError, OverlayExecutor, OverlayPeer,
+    OverlayPlan, OverlayReconciler, VXLAN_DEVICE, WG_PUBKEY_ANNOTATION, WIREGUARD_DEVICE,
+    apply_plan, diff_plans, peers_from_node_objects, peers_from_store, render_vxlan_plan,
+    render_wireguard_plan, run_overlay_sync, vtep_mac_for_cidr,
 };
 pub use policy::{
     EndpointIdentity, IpBlock, LabelSelector, LabelSelectorRequirement, NetworkPolicy,
