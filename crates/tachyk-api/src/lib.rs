@@ -2,10 +2,6 @@ pub mod kernel_tune;
 pub mod protocol;
 pub mod seccomp;
 
-#[cfg(target_os = "linux")]
-pub use kernel_tune::{
-    apply_workload_process_hardening_pre_exec, enforce_prepared_landlock_ruleset,
-};
 pub use kernel_tune::{
     KernelCapabilities, LandlockEnforcementReport, LandlockPolicy, PreparedLandlockRuleset,
     TcpListenerTuneOptions, apply_landlock_sandbox, apply_process_non_dumpable,
@@ -14,6 +10,10 @@ pub use kernel_tune::{
     prepare_landlock_ruleset, probe_and_apply_process_tuning, probe_landlock_abi_version,
     probe_memfd_create_available, probe_process_dumpable, probe_tcp_fastopen_available,
     record_landlock_enforced, record_landlock_workload_enforcement, seal_memfd_size,
+};
+#[cfg(target_os = "linux")]
+pub use kernel_tune::{
+    apply_workload_process_hardening_pre_exec, enforce_prepared_landlock_ruleset,
 };
 pub use rustls;
 pub use seccomp::{

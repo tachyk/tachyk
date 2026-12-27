@@ -877,27 +877,27 @@ pub fn spawn_pod_process_in_workdir_with_isolation(
     // Pre-build the per-pod Landlock LSM ruleset in the parent before fork() so pre_exec
     // performs zero heap allocations (async-signal-safe). Only applied to direct process
     // workloads (Sandbox); OCI runtimes and unshare need broader filesystem access pre-exec.
-    let prepared_landlock: Option<tachyk_api::PreparedLandlockRuleset> = if isolation.enable_landlock
-    {
-        let pod_tmp = workdir.join("tmp");
-        let _ = fs::create_dir_all(&pod_tmp);
-        cmd.env("TMPDIR", &pod_tmp);
-        let prepared = if matches!(backend, RuntimeBackendKind::Sandbox) {
-            let policy = tachyk_api::LandlockPolicy::for_workload(
-                workdir.to_path_buf(),
-                Some(volumes_dir.to_path_buf()),
-                Vec::new(),
-                Vec::new(),
-            );
-            tachyk_api::prepare_landlock_ruleset(&policy)
+    let prepared_landlock: Option<tachyk_api::PreparedLandlockRuleset> =
+        if isolation.enable_landlock {
+            let pod_tmp = workdir.join("tmp");
+            let _ = fs::create_dir_all(&pod_tmp);
+            cmd.env("TMPDIR", &pod_tmp);
+            let prepared = if matches!(backend, RuntimeBackendKind::Sandbox) {
+                let policy = tachyk_api::LandlockPolicy::for_workload(
+                    workdir.to_path_buf(),
+                    Some(volumes_dir.to_path_buf()),
+                    Vec::new(),
+                    Vec::new(),
+                );
+                tachyk_api::prepare_landlock_ruleset(&policy)
+            } else {
+                None
+            };
+            tachyk_api::record_landlock_workload_enforcement(prepared.is_some());
+            prepared
         } else {
             None
         };
-        tachyk_api::record_landlock_workload_enforcement(prepared.is_some());
-        prepared
-    } else {
-        None
-    };
     let landlock_enforced = prepared_landlock.is_some();
     #[cfg(target_os = "linux")]
     let landlock_ruleset_fd: Option<i32> = prepared_landlock.as_ref().map(|r| r.raw_fd());

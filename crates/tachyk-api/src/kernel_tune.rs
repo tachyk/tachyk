@@ -692,7 +692,9 @@ pub fn prepare_landlock_ruleset(policy: &LandlockPolicy) -> Option<PreparedLandl
 pub unsafe fn enforce_prepared_landlock_ruleset(ruleset_fd: i32) -> Result<(), i32> {
     // SAFETY: Setting PR_SET_NO_NEW_PRIVS is async-signal-safe and required for unprivileged Landlock.
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
-        let errno = io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM);
+        let errno = io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EPERM);
         unsafe {
             libc::close(ruleset_fd);
         }
@@ -701,7 +703,9 @@ pub unsafe fn enforce_prepared_landlock_ruleset(ruleset_fd: i32) -> Result<(), i
     // SAFETY: `ruleset_fd` is a valid open Landlock ruleset fd and flags == 0.
     let rc = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32) };
     let errno = if rc != 0 {
-        io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM)
+        io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EPERM)
     } else {
         0
     };
@@ -1008,12 +1012,8 @@ mod landlock_tests {
     fn landlock_workload_policy_scopes_rw_to_pod_and_excludes_sensitive_host_paths() {
         let workdir = PathBuf::from("/var/lib/tachyk/pods/default-web");
         let vols = PathBuf::from("/var/lib/tachyk/pods/default-web/volumes");
-        let policy = LandlockPolicy::for_workload(
-            workdir.clone(),
-            Some(vols.clone()),
-            vec![],
-            vec![],
-        );
+        let policy =
+            LandlockPolicy::for_workload(workdir.clone(), Some(vols.clone()), vec![], vec![]);
         assert!(policy.rw_paths.contains(&workdir));
         assert!(policy.rw_paths.contains(&vols));
         assert!(!policy.rw_paths.contains(&PathBuf::from("/tmp")));
@@ -1050,7 +1050,8 @@ mod landlock_tests {
         let rw_file = allowed_rw.path().join("pod-output.txt");
         let handle = std::thread::spawn(move || {
             // SAFETY: `child_fd` is a valid duplicated Landlock ruleset fd owned by this thread.
-            unsafe { enforce_prepared_landlock_ruleset(child_fd) }.expect("enforce prepared ruleset");
+            unsafe { enforce_prepared_landlock_ruleset(child_fd) }
+                .expect("enforce prepared ruleset");
             std::fs::write(&rw_file, b"ok").expect("write in allowed workdir");
             assert_eq!(std::fs::read(&rw_file).expect("read allowed"), b"ok");
             let err = std::fs::read(&secret).expect_err("read outside allow-list must fail");
