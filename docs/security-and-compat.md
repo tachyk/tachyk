@@ -54,3 +54,8 @@
 
 - `tachyk serve ... [--tls-cert <p> --tls-key <p> --tls-client-ca <p>] [--k8s-http <addr>] [--rbac] [--k8s-token <token=user>] [--audit-log <p>]`
 - `tachyk cert init|issue ...`, `tachyk apply -f <file.yaml> [--dry-run]`, `tachyk bench-security ...`
+
+### 2.3 Workload Sandbox Confinement & Process Hardening
+
+- **Per-Workload Landlock LSM (`tachyk agent --landlock`):** Pre-builds a per-pod Landlock ruleset in the parent process before `fork()` and enforces it inside `pre_exec` without heap allocation. Each workload receives read-write access only to its own `workdir`, private `TMPDIR` (`workdir/tmp`), volumes directory, and pseudo-devices, denying access to sibling pods and host secrets with `EACCES`.
+- **Non-Dumpable & Capability Bounding-Set Hardening (`tachyk serve --no-dumpable`, `tachyk agent --landlock|--seccomp`):** Sets `PR_SET_DUMPABLE(0)` to block unprivileged `ptrace` attachment and core dumps, and best-effort drops dangerous capabilities (`CAP_SYS_ADMIN`, `CAP_SYS_MODULE`, `CAP_SYS_PTRACE`, `CAP_BPF`, `CAP_NET_ADMIN`, etc.) via `PR_CAPBSET_DROP` in `pre_exec` before Landlock and Seccomp-BPF enforcement.
