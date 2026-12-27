@@ -5303,7 +5303,13 @@ async fn dispatch_request(
                 }
             }
             if let Some(ns_name) = ns {
-                try_finalize_terminating_namespace(store, &state.crds, &state.admission, ns_name, &rfc3339_now());
+                try_finalize_terminating_namespace(
+                    store,
+                    &state.crds,
+                    &state.admission,
+                    ns_name,
+                    &rfc3339_now(),
+                );
             }
             try_finalize_foreground_owners(store, &state.crds, &state.admission, &owner_uids);
             let status = json!({
@@ -5454,7 +5460,13 @@ async fn dispatch_request(
                     }
                 }
                 if let Some(ns_name) = obj_ns {
-                    try_finalize_terminating_namespace(store, &state.crds, &state.admission, ns_name, &rfc3339_now());
+                    try_finalize_terminating_namespace(
+                        store,
+                        &state.crds,
+                        &state.admission,
+                        ns_name,
+                        &rfc3339_now(),
+                    );
                 }
                 try_finalize_foreground_owners(store, &state.crds, &state.admission, &owner_uids);
                 deleted_items.push(obj);
@@ -5730,7 +5742,13 @@ fn finalize_object_deletion(
         cascade_delete_dependents(store, &state.crds, &state.admission, &uid, ts);
     }
     if let Some(ns_name) = ns {
-        try_finalize_terminating_namespace(store, &state.crds, &state.admission, ns_name, &rfc3339_now());
+        try_finalize_terminating_namespace(
+            store,
+            &state.crds,
+            &state.admission,
+            ns_name,
+            &rfc3339_now(),
+        );
     }
     try_finalize_foreground_owners(store, &state.crds, &state.admission, &owner_uids);
     true

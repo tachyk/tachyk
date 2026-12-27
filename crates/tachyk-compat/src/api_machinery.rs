@@ -991,7 +991,9 @@ pub(crate) fn validate_strict_fields(
     if let Some(raw) = raw_json {
         for (line_no, short_key, full_path) in find_duplicate_yaml_keys(raw) {
             if is_apply && let Some(line) = line_no {
-                errors.push(format!("line {line}: key \"{short_key}\" already set in map"));
+                errors.push(format!(
+                    "line {line}: key \"{short_key}\" already set in map"
+                ));
             } else {
                 errors.push(format!("duplicate field \"{full_path}\""));
             }
@@ -1112,7 +1114,8 @@ mod tests {
             }
         });
         let cr_err =
-            validate_strict_fields(&q, &bad_cr, &meta, None, Some(Some(&crd_schema)), false).unwrap_err();
+            validate_strict_fields(&q, &bad_cr, &meta, None, Some(Some(&crd_schema)), false)
+                .unwrap_err();
         assert!(
             cr_err.contains("unknown field \"spec.extraNested\""),
             "got: {cr_err}"
@@ -1146,7 +1149,8 @@ mod tests {
         // Combined duplicate + unknown field must report both errors.
         let both_raw = br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","badMeta":1},"extraTop":1,"data":{"a":"1","a":"2"}}"#;
         let both_val: Value = serde_json::from_slice(both_raw).unwrap();
-        let err = validate_strict_fields(&q, &both_val, &meta, Some(both_raw), None, false).unwrap_err();
+        let err =
+            validate_strict_fields(&q, &both_val, &meta, Some(both_raw), None, false).unwrap_err();
         assert!(err.contains("duplicate field"), "missing duplicate: {err}");
         assert!(
             err.contains("unknown field \"extraTop\""),
@@ -1168,7 +1172,9 @@ mod tests {
             "metadata": { "name": "w1" },
             "a": { "b": [{ "c": "d" }] }
         });
-        assert!(validate_strict_fields(&q, &cr, &meta, None, Some(Some(&crd_schema)), false).is_ok());
+        assert!(
+            validate_strict_fields(&q, &cr, &meta, None, Some(Some(&crd_schema)), false).is_ok()
+        );
     }
 
     #[test]
@@ -1187,10 +1193,12 @@ mod tests {
     fn strict_field_validation_order_and_apply_formatting() {
         let mut q = HashMap::new();
         q.insert("fieldValidation".to_string(), "Strict".to_string());
-        let deploy_meta = crate::resources::lookup_builtin_resource("apps/v1", "deployments").unwrap();
+        let deploy_meta =
+            crate::resources::lookup_builtin_resource("apps/v1", "deployments").unwrap();
         let raw = br#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"d"},"spec":{"replicas":1,"replicas":2,"unknownField":"x"}}"#;
         let val: Value = serde_json::from_slice(raw).unwrap();
-        let err = validate_strict_fields(&q, &val, &deploy_meta, Some(raw), None, false).unwrap_err();
+        let err =
+            validate_strict_fields(&q, &val, &deploy_meta, Some(raw), None, false).unwrap_err();
         assert_eq!(
             err,
             r#"strict decoding error: unknown field "spec.unknownField", duplicate field "spec.replicas""#
@@ -1235,9 +1243,19 @@ mod tests {
             true,
         )
         .unwrap_err();
-        assert!(err_apply.contains(".unknownField: field not declared in schema"), "got: {err_apply}");
-        assert!(err_apply.contains(".metadata.unknownMeta: field not declared in schema"), "got: {err_apply}");
-        assert!(err_apply.contains(".spec.template.metadata.unknownSubMeta: field not declared in schema"), "got: {err_apply}");
+        assert!(
+            err_apply.contains(".unknownField: field not declared in schema"),
+            "got: {err_apply}"
+        );
+        assert!(
+            err_apply.contains(".metadata.unknownMeta: field not declared in schema"),
+            "got: {err_apply}"
+        );
+        assert!(
+            err_apply
+                .contains(".spec.template.metadata.unknownSubMeta: field not declared in schema"),
+            "got: {err_apply}"
+        );
 
         let dup_yaml = b"\napiVersion: mygroup.example.com/v1\nkind: Foo\nmetadata:\n  name: mytest\nspec:\n  unknown: uk1\n  foo: foo1\n  foo: foo2\n";
         let preserve_schema = json!({

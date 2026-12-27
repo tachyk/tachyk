@@ -257,7 +257,10 @@ pub(crate) fn set_namespace_deletion_conditions(ns_obj: &mut Value, ts: &str, re
         .entry("status".to_string())
         .or_insert_with(|| json!({}));
     if let Some(st) = status.as_object_mut() {
-        st.insert("phase".to_string(), Value::String("Terminating".to_string()));
+        st.insert(
+            "phase".to_string(),
+            Value::String("Terminating".to_string()),
+        );
         let content_rem_status = if remaining > 0 { "True" } else { "False" };
         let content_rem_reason = if remaining > 0 {
             "SomeResourcesRemain"
@@ -445,7 +448,8 @@ pub(crate) fn try_finalize_terminating_namespace(
         return;
     }
     let remaining = purge_namespace_resources(store, crds, admission, ns_name, ts);
-    if !has_finalizers(&ns_obj) && remaining == 0 && count_namespace_resources(store, ns_name) == 0 {
+    if !has_finalizers(&ns_obj) && remaining == 0 && count_namespace_resources(store, ns_name) == 0
+    {
         let _ = store.delete(ns_key.as_bytes());
     } else {
         set_namespace_deletion_conditions(&mut ns_obj, ts, remaining);
@@ -825,19 +829,48 @@ mod tests {
             "metadata": { "name": "cm1", "namespace": "ord-ns" },
             "data": { "k": "v" }
         });
-        store.put(b"k8s/v1/namespaces/_cluster/ord-ns".to_vec(), serde_json::to_vec(&ns).unwrap()).unwrap();
-        store.put(b"k8s/v1/pods/ord-ns/p1".to_vec(), serde_json::to_vec(&pod).unwrap()).unwrap();
-        store.put(b"k8s/v1/configmaps/ord-ns/cm1".to_vec(), serde_json::to_vec(&cm).unwrap()).unwrap();
+        store
+            .put(
+                b"k8s/v1/namespaces/_cluster/ord-ns".to_vec(),
+                serde_json::to_vec(&ns).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/v1/pods/ord-ns/p1".to_vec(),
+                serde_json::to_vec(&pod).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/v1/configmaps/ord-ns/cm1".to_vec(),
+                serde_json::to_vec(&cm).unwrap(),
+            )
+            .unwrap();
 
         try_finalize_terminating_namespace(&store, &crds, &admission, "ord-ns", ts);
 
         // Pod must have deletionTimestamp; ConfigMap must still exist; Namespace must have condition.
-        let pod_after: Value = serde_json::from_slice(&store.get(b"k8s/v1/pods/ord-ns/p1").unwrap().value).unwrap();
+        let pod_after: Value =
+            serde_json::from_slice(&store.get(b"k8s/v1/pods/ord-ns/p1").unwrap().value).unwrap();
         assert!(has_deletion_timestamp(&pod_after));
-        assert!(store.get(b"k8s/v1/configmaps/ord-ns/cm1").is_some(), "ConfigMap must wait for Pod deletion");
-        let ns_after: Value = serde_json::from_slice(&store.get(b"k8s/v1/namespaces/_cluster/ord-ns").unwrap().value).unwrap();
+        assert!(
+            store.get(b"k8s/v1/configmaps/ord-ns/cm1").is_some(),
+            "ConfigMap must wait for Pod deletion"
+        );
+        let ns_after: Value = serde_json::from_slice(
+            &store
+                .get(b"k8s/v1/namespaces/_cluster/ord-ns")
+                .unwrap()
+                .value,
+        )
+        .unwrap();
         let conds = ns_after["status"]["conditions"].as_array().unwrap();
-        assert!(conds.iter().any(|c| c["type"] == "NamespaceDeletionContentFailure"));
+        assert!(
+            conds
+                .iter()
+                .any(|c| c["type"] == "NamespaceDeletionContentFailure")
+        );
 
         // Remove Pod (simulating finalizer removal) -> ConfigMap and Namespace are now purged.
         store.delete(b"k8s/v1/pods/ord-ns/p1").unwrap();

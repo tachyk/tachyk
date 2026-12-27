@@ -1045,6 +1045,9 @@ mod tests {
             kind_desc.contains("Kind is a string value"),
             "missing kind description: {kind_desc}"
         );
-        assert_eq!(def["properties"]["spec"]["description"], "Specification of Foo");
+        assert_eq!(
+            def["properties"]["spec"]["description"],
+            "Specification of Foo"
+        );
     }
 }
