@@ -1032,7 +1032,11 @@ fn extract_service_ports(svc_obj: &Value) -> Vec<ServicePortSpec> {
 
 fn resolve_target_port_for_pod(sp: &ServicePortSpec, pod: &MatchedPod) -> Option<u16> {
     if let Some(ref port_name) = sp.target_port_name {
-        return pod.named_ports.get(port_name).copied();
+        let proto = sp.protocol.to_ascii_uppercase();
+        return pod
+            .named_ports
+            .get(&(port_name.clone(), proto))
+            .copied();
     }
     Some(sp.target_port)
 }
@@ -1045,7 +1049,7 @@ struct MatchedPod {
     hostname: Option<String>,
     ready: bool,
     terminating: bool,
-    named_ports: BTreeMap<String, u16>,
+    named_ports: BTreeMap<(String, String), u16>,
 }
 
 fn is_pod_ready(pod_obj: &Value) -> bool {
@@ -1068,7 +1072,7 @@ fn is_pod_ready(pod_obj: &Value) -> bool {
         == Some("Running")
 }
 
-fn extract_pod_named_ports(pod_obj: &Value) -> BTreeMap<String, u16> {
+fn extract_pod_named_ports(pod_obj: &Value) -> BTreeMap<(String, String), u16> {
     let mut map = BTreeMap::new();
     if let Some(containers) = pod_obj
         .get("spec")
@@ -1085,7 +1089,13 @@ fn extract_pod_named_ports(pod_obj: &Value) -> BTreeMap<String, u16> {
                         p.get("containerPort").and_then(Value::as_u64),
                     ) && let Ok(port_u16) = u16::try_from(cp)
                     {
-                        map.insert(name.to_string(), port_u16);
+                        let proto = p
+                            .get("protocol")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("TCP")
+                            .to_ascii_uppercase();
+                        map.insert((name.to_string(), proto), port_u16);
                     }
                 }
             }
@@ -1642,4 +1652,47 @@ mod tests {
                 .is_empty()
         );
     }
+    #[test]
+    fn endpointslice_named_port_matches_protocol() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let registry = EndpointRegistry::new();
+
+        let pod1 = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "pod1", "namespace": "default", "uid": "u1", "labels": { "app": "demo" } },
+            "spec": { "containers": [{ "name": "c", "ports": [{ "name": "example", "containerPort": 3000, "protocol": "TCP" }] }] },
+            "status": { "phase": "Running", "podIP": "10.244.0.10", "conditions": [{ "type": "Ready", "status": "True" }] }
+        });
+        let pod2 = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "pod2", "namespace": "default", "uid": "u2", "labels": { "app": "demo" } },
+            "spec": { "containers": [{ "name": "c", "ports": [{ "name": "example", "containerPort": 3001, "protocol": "UDP" }] }] },
+            "status": { "phase": "Running", "podIP": "10.244.0.11", "conditions": [{ "type": "Ready", "status": "True" }] }
+        });
+        store.put(b"k8s/v1/pods/default/pod1".to_vec(), serde_json::to_vec(&pod1).unwrap()).unwrap();
+        store.put(b"k8s/v1/pods/default/pod2".to_vec(), serde_json::to_vec(&pod2).unwrap()).unwrap();
+
+        let svc = json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "udp-svc", "namespace": "default", "uid": "s1" },
+            "spec": {
+                "selector": { "app": "demo" },
+                "ports": [{ "name": "p", "port": 80, "targetPort": "example", "protocol": "UDP" }]
+            }
+        });
+        reconcile_service(&store, &registry, "default", "udp-svc", &svc, "2026-01-01T00:00:00Z");
+
+        let slice_raw = store.get(b"k8s/discovery.k8s.io/v1/endpointslices/default/udp-svc").unwrap();
+        let slice: Value = serde_json::from_slice(&slice_raw.value).unwrap();
+        let eps = slice["endpoints"].as_array().unwrap();
+        assert_eq!(eps.len(), 1);
+        assert_eq!(eps[0]["targetRef"]["name"], "pod2");
+        assert_eq!(slice["ports"][0]["port"], 3001);
+        assert_eq!(slice["ports"][0]["protocol"], "UDP");
+    }
+
 }
