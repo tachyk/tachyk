@@ -2,6 +2,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod agent_cli;
+mod autoscaler_cli;
 mod net_cli;
 mod raft_cli;
 mod sched_cli;
@@ -343,6 +344,15 @@ enum Commands {
         /// Worker pod working directory.
         #[arg(long)]
         work_dir: Option<PathBuf>,
+        /// Enable Linux Seccomp-BPF syscall filtering for spawned workloads.
+        #[arg(long)]
+        seccomp: bool,
+        /// Enable Linux Landlock LSM filesystem confinement for spawned workloads.
+        #[arg(long)]
+        landlock: bool,
+        /// Extra node label in key=value format (repeatable).
+        #[arg(long = "label", value_name = "KEY=VALUE")]
+        labels: Vec<String>,
         /// Pod network overlay: none | vxlan | wireguard (default none: single-node, no overlay overhead).
         #[arg(long, env = "TACHYK_OVERLAY_MODE")]
         overlay_mode: Option<String>,
@@ -373,6 +383,11 @@ enum Commands {
         /// Existing Raft cluster peer address (host:port) to send the leave RPC to.
         #[arg(long, default_value = "127.0.0.1:7501")]
         peer: std::net::SocketAddr,
+    },
+    /// Automatic cloud worker node provisioning and scale-down (Node Autoscaler).
+    Autoscaler {
+        #[command(subcommand)]
+        cmd: autoscaler_cli::AutoscalerCmd,
     },
     Cluster {
         #[command(subcommand)]
@@ -889,6 +904,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             node_ip,
             runtime,
             work_dir,
+            seccomp,
+            landlock,
+            labels,
             overlay_mode,
             overlay_interface,
             overlay_port,
@@ -923,6 +941,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         "joining worker {effective_name} ({effective_ip}) to {clean_addr} with token"
                     );
                 }
+                let mut parsed_labels = std::collections::BTreeMap::new();
+                for item in &labels {
+                    let (k, v) = item
+                        .split_once('=')
+                        .ok_or_else(|| format!("invalid --label '{item}': expected KEY=VALUE"))?;
+                    parsed_labels.insert(k.to_string(), v.to_string());
+                }
                 agent_cli::run_agent_command_with_ip(
                     clean_addr,
                     effective_name,
@@ -933,6 +958,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     work_dir,
                     5_000,
                     false,
+                    seccomp,
+                    landlock,
+                    parsed_labels,
                 )
                 .await?;
             } else if let (Some(peer), Some(node_id)) = (peer, node_id) {
@@ -992,6 +1020,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 other => return Err(format!("unexpected raft response: {other:?}").into()),
             }
+        }
+        Commands::Autoscaler { cmd } => {
+            autoscaler_cli::run_autoscaler_cmd(cmd).await?;
         }
         Commands::Cluster { cmd } => {
             raft_cli::run_cluster_cmd(cli.addr.as_deref(), cmd).await?;
