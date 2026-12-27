@@ -12,7 +12,7 @@ ARG TACHYK_OS_VERSION=0.3.0
 # ------------------------------------------------------------------------------
 # Stage 1: Build static musl tachyk binary
 # ------------------------------------------------------------------------------
-FROM rust:${RUST_VERSION}-bookworm AS rust-builder
+FROM rust:${RUST_VERSION}-bookworm@sha256:300ec56abce8cc9448ddea2172747d048ed902a3090e6b57babb2bf19f754081 AS rust-builder
 
 ARG TARGET_ARCH
 ENV CARGO_TERM_COLOR=never
@@ -41,7 +41,7 @@ RUN case "${TARGET_ARCH}" in \
 # ------------------------------------------------------------------------------
 # Stage 2: Build static PID 1 launcher (/init) with musl
 # ------------------------------------------------------------------------------
-FROM debian:bookworm-slim AS init-builder
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS init-builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       gcc musl-tools \
@@ -54,7 +54,7 @@ RUN musl-gcc -static -O2 -Wall -Wextra -Werror -s init.c -o /usr/local/bin/tachy
 # ------------------------------------------------------------------------------
 # Stage 3: UKI & composefs appliance builder image
 # ------------------------------------------------------------------------------
-FROM debian:trixie-slim AS uki-builder
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS uki-builder
 
 ARG TARGET_ARCH
 ARG SOURCE_DATE_EPOCH
