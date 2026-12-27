@@ -6028,7 +6028,8 @@ fn enrich_object(obj: &mut Value, meta: &ResourceMeta, ns: Option<&str>, name: &
                 .or_insert_with(|| Value::String(next_uid()));
             m.entry("creationTimestamp".to_string())
                 .or_insert_with(|| Value::String(rfc3339_now()));
-            m.entry("generation".to_string()).or_insert_with(|| json!(1));
+            m.entry("generation".to_string())
+                .or_insert_with(|| json!(1));
             m.insert(
                 "resourceVersion".to_string(),
                 Value::String(rev.to_string()),

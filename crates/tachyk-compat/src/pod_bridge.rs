@@ -2314,10 +2314,7 @@ fn project_k8s_pod_to_native(
                     .and_then(|r| r.get("memory"))
                     .and_then(Value::as_str)
                     .and_then(crate::policy_resources::parse_memory_bytes);
-                if cpu_req.is_some()
-                    || cpu_lim.is_some()
-                    || mem_req.is_some()
-                    || mem_lim.is_some()
+                if cpu_req.is_some() || cpu_lim.is_some() || mem_req.is_some() || mem_lim.is_some()
                 {
                     let cgroup_res = json!({
                         "cpu_request_millis": cpu_req,

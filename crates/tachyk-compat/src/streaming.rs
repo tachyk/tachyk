@@ -11,15 +11,15 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tachyk_agent::streams::{
-    ExecOutputChunk, ExecRequest, LogQuery, LogStreamKind, POD_EXEC_IN_PREFIX,
-    POD_EXEC_OUT_PREFIX, POD_EXEC_REQ_PREFIX, PodExecSession, PodLogRegistry,
-    RemoteExecOutputChunk, RemoteExecRequest, RemoteExecStdinChunk, is_oci_container_local,
+    ExecOutputChunk, ExecRequest, LogQuery, LogStreamKind, POD_EXEC_IN_PREFIX, POD_EXEC_OUT_PREFIX,
+    POD_EXEC_REQ_PREFIX, PodExecSession, PodLogRegistry, RemoteExecOutputChunk, RemoteExecRequest,
+    RemoteExecStdinChunk, is_oci_container_local,
 };
-use tachyk_store::WatchEventKind;
 use tachyk_store::Store;
+use tachyk_store::WatchEventKind;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -988,7 +988,6 @@ fn normalize_k8s_exit_code(code: i32) -> i32 {
         code.unsigned_abs().clamp(1, 255) as i32
     }
 }
-
 
 static REMOTE_EXEC_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -2255,7 +2254,8 @@ mod exec_tests {
         let mut req_watch = store_agent.watch(b"pod_exec_req/node-2/".to_vec());
         let agent_task = tokio::spawn(async move {
             let ev = req_watch.recv().await.unwrap();
-            let req: RemoteExecRequest = serde_json::from_slice(ev.value.as_ref().unwrap()).unwrap();
+            let req: RemoteExecRequest =
+                serde_json::from_slice(ev.value.as_ref().unwrap()).unwrap();
             assert_eq!(req.container_id, "remote-cid-42");
             assert_eq!(req.command, vec!["cat"]);
             assert!(req.stdin);
@@ -2320,10 +2320,14 @@ mod exec_tests {
         });
 
         // Client sends stdin + v5 CHANNEL_CLOSE(0)
-        write_ws_channel_frame(&mut client_ws, CHANNEL_STDIN, b"hello-node2
-")
-            .await
-            .unwrap();
+        write_ws_channel_frame(
+            &mut client_ws,
+            CHANNEL_STDIN,
+            b"hello-node2
+",
+        )
+        .await
+        .unwrap();
         write_ws_channel_frame(&mut client_ws, CHANNEL_CLOSE, &[CHANNEL_STDIN])
             .await
             .unwrap();
@@ -2345,8 +2349,11 @@ mod exec_tests {
         srv_task.await.unwrap();
         agent_task.await.unwrap();
 
-        assert_eq!(got_stdout, b"hello-node2
-");
+        assert_eq!(
+            got_stdout,
+            b"hello-node2
+"
+        );
         let parsed: Value = serde_json::from_str(&got_status).unwrap();
         assert_eq!(parsed["status"], "Success");
         assert!(store.list_prefix(POD_EXEC_REQ_PREFIX.as_bytes()).is_empty());
