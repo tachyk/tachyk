@@ -232,7 +232,7 @@ gh attestation verify oci://ghcr.io/tachyk/tachyk:main --repo tachyk/tachyk
 
 ## Fuzzing
 
-`fuzz/` contains `cargo-fuzz` targets for Kubernetes YAML parsing, WAL and snapshot decoding, and quantity parsing. ClusterFuzzLite builds and runs them on every pull request and on a daily schedule. To run a target locally:
+`fuzz/` contains `cargo-fuzz` targets for Kubernetes YAML parsing, WAL and snapshot decoding, and quantity parsing. ClusterFuzzLite builds and runs them on every pull request and on a daily schedule. The [defensive security CI suite](docs/defensive-security-ci.md) also runs a bounded `cargo-fuzz` smoke test of each target. To run a target locally:
 
 ```sh
 cargo +nightly fuzz run parse_k8s_yaml
@@ -294,6 +294,7 @@ cargo xtask docs-check  # documentation drift gate
 - [Node Agent and Runtime](docs/node-agent.md)
 - [Autoscaling (Pod HPA and Cluster Node Autoscaler)](docs/autoscaling.md)
 - [Security and Kubernetes Compatibility](docs/security-and-compat.md)
+- [Defensive Security CI](docs/defensive-security-ci.md) (dependency audit, fuzz smoke, API auth and contract fuzzing, hardening regression tests, Kubescape, and kube-bench on every product change)
 - [Linux Kernel Tuning](docs/kernel-tuning.md)
 - [Binary API Protocol](docs/api-protocol.md)
 - [Terraform / OpenTofu Module Sync](docs/terraform-sync.md)

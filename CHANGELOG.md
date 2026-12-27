@@ -6,6 +6,11 @@ All notable changes are documented here. Format follows
 
 ## [Unreleased]
 
+### Added
+- Defensive security CI suite (`.github/workflows/defensive-security.yml`) that runs on every pull request and push to `main` touching product files, plus a daily schedule: `cargo-audit` and `cargo-deny` (advisories, licenses, bans, sources) with a new `deny.toml`, a bounded `cargo-fuzz` smoke run, Schemathesis contract fuzzing against a live `tachyk serve` with RBAC, hardening regression tests for RBAC, NetworkPolicy, Seccomp-BPF, Landlock, and mTLS, and Kubescape (NSA, MITRE) and kube-bench posture scans.
+- `cargo xtask api-auth-check` verifies that every operation in the served OpenAPI document rejects requests with missing or invalid credentials and accepts the configured admin token.
+- `cargo xtask scan-report <kubescape|kube-bench> <report.json>` gates scanner JSON reports and fails closed on missing, malformed, or empty reports and on failed high or critical Kubescape controls.
+
 ### Documentation
 - Roadmap: added the networking and node connectivity track with the planned optional node-to-node WireGuard auto-mesh (automatic key exchange on `tachyk join`, control-plane peer discovery and endpoint updates, optional control-plane relay fallback for nodes behind NAT).
 
