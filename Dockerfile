@@ -13,6 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends cmake clang && 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY xtask ./xtask
 
 RUN cargo build --release --locked -p tachyk-cli --bin tachyk \
     && install -m 0755 target/release/tachyk /usr/local/bin/tachyk

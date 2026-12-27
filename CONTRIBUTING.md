@@ -5,11 +5,25 @@ Bug reports and patches are welcome.
 ## Before sending a PR
 
 ```sh
-cargo fmt --all
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-scripts/hygiene-check.sh
+cargo xtask check
 ```
+
+`cargo xtask check` runs `cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets --locked -- -D warnings`,
+`cargo test --workspace --locked`, the repository hygiene scan
+(`cargo xtask hygiene`), and the documentation drift gate
+(`cargo xtask docs-check`). The individual tasks can also be run on their own.
+
+The documentation drift gate fails when a workspace crate under `crates/` is
+not listed in `README.md`, when a local link or `#anchor` in `README.md`,
+`CONTRIBUTING.md`, `SECURITY.md`, or `docs/*.md` does not resolve, or when
+`CHANGELOG.md` has no `## [Unreleased]` section or no section for the current
+workspace version.
+
+Pull requests that change only documentation or static files (`*.md`,
+`docs/`, `assets/`, `LICENSE*`, `NOTICE`) take the CI fast path: the required
+`check` job runs `cargo xtask hygiene` and `cargo xtask docs-check` and skips
+the Rust build, lint, and test steps.
 
 - One logical change per PR. Keep refactors separate from behavior changes.
 - Add a test for every bug fix.
