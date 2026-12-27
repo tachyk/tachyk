@@ -202,9 +202,18 @@ enum Commands {
         /// Optional path to an S3 credentials file (JSON or INI/env KEY=VALUE format) for scheduled S3 backups.
         #[arg(long, env = "TACHYK_S3_CREDENTIALS_FILE")]
         s3_credentials_file: Option<PathBuf>,
+<<<<<<< HEAD
         /// Enable cluster-wide strict multi-tenancy namespace isolation (blocks cross-namespace Service/DNS discovery and traffic by default and enforces baseline Pod Security Standards on tenant namespaces).
         #[arg(long, env = "TACHYK_MULTI_TENANCY_ISOLATION")]
         multi_tenancy_isolation: bool,
+=======
+        /// Root directory for built-in local-path CSI persistent volumes and snapshots.
+        #[arg(long, env = "TACHYK_LOCAL_STORAGE_PATH", default_value = tachyk_agent::csi::DEFAULT_LOCAL_STORAGE_PATH)]
+        local_storage_path: PathBuf,
+        /// Enable built-in local-path CSI driver and default StorageClass/VolumeSnapshotClass (enabled by default).
+        #[arg(long, env = "TACHYK_ENABLE_LOCAL_CSI", default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+        enable_local_csi: bool,
+>>>>>>> 412a476 (feat(storage): add built-in local-path CSI provisioner and VolumeSnapshot controller)
     },
     /// Pull and unpack OCI container images into the local content-addressed rootfs cache.
     Image {
@@ -381,6 +390,12 @@ enum Commands {
         /// Optional OCI registry mirror URL (e.g. http://10.0.0.1:5000) tried before upstream registries.
         #[arg(long, env = "TACHYK_REGISTRY_MIRROR")]
         registry_mirror: Option<String>,
+        /// Root directory for built-in local-path CSI persistent volumes and snapshots.
+        #[arg(long, env = "TACHYK_LOCAL_STORAGE_PATH", default_value = tachyk_agent::csi::DEFAULT_LOCAL_STORAGE_PATH)]
+        local_storage_path: PathBuf,
+        /// Enable built-in local-path CSI driver and default StorageClass/VolumeSnapshotClass (enabled by default).
+        #[arg(long, env = "TACHYK_ENABLE_LOCAL_CSI", default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+        enable_local_csi: bool,
     },
     /// Benchmark end-to-end Pod cold-start (Put -> Scheduled -> Agent Spawn -> Running -> Succeeded).
     BenchAgent {
@@ -519,6 +534,12 @@ enum Commands {
         /// Optional OCI registry mirror URL (e.g. http://10.0.0.1:5000) tried before upstream registries.
         #[arg(long, env = "TACHYK_REGISTRY_MIRROR")]
         registry_mirror: Option<String>,
+        /// Root directory for built-in local-path CSI persistent volumes and snapshots.
+        #[arg(long, env = "TACHYK_LOCAL_STORAGE_PATH", default_value = tachyk_agent::csi::DEFAULT_LOCAL_STORAGE_PATH)]
+        local_storage_path: PathBuf,
+        /// Enable built-in local-path CSI driver and default StorageClass/VolumeSnapshotClass (enabled by default).
+        #[arg(long, env = "TACHYK_ENABLE_LOCAL_CSI", default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+        enable_local_csi: bool,
         /// Existing Raft cluster peer address (host:port) to send the join RPC to.
         #[arg(long)]
         peer: Option<std::net::SocketAddr>,
@@ -811,7 +832,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             s3_backup_retention,
             s3_backup_encryption_key_file,
             s3_credentials_file,
+<<<<<<< HEAD
             multi_tenancy_isolation,
+=======
+            local_storage_path,
+            enable_local_csi,
+>>>>>>> 412a476 (feat(storage): add built-in local-path CSI provisioner and VolumeSnapshot controller)
         } => {
             if wg_relay && !wg_auto_mesh {
                 return Err("--wg-relay requires --wg-auto-mesh".into());
@@ -1067,7 +1093,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         bearer_tokens,
                     }),
                     wg_mesh: wg_mesh_registry.clone(),
+<<<<<<< HEAD
                     multi_tenancy_isolation,
+=======
+                    local_storage: tachyk_compat::storage::LocalStorageConfig {
+                        enabled: enable_local_csi,
+                        root_dir: local_storage_path.clone(),
+                        ..tachyk_compat::storage::LocalStorageConfig::default()
+                    },
+>>>>>>> 412a476 (feat(storage): add built-in local-path CSI provisioner and VolumeSnapshot controller)
                     ..tachyk_compat::http_shim::HttpShimConfig::default()
                 };
                 let advertised_ip = tachyk_agent::detect_node_ip();
@@ -1417,7 +1451,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             cni_bin_dir,
             image_store,
             registry_mirror,
+            local_storage_path,
+            enable_local_csi,
         } => {
+            if enable_local_csi {
+                let _ = tachyk_agent::csi::LocalPathCsiDriver::new(local_storage_path);
+            }
             agent_cli::set_image_store_cli(tachyk_agent::composefs::ImageStoreMode::parse(
                 &image_store,
             )?);
@@ -1536,10 +1575,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             cni_bin_dir,
             image_store,
             registry_mirror,
+            local_storage_path,
+            enable_local_csi,
             peer,
             node_id,
             raft_addr,
         } => {
+            if enable_local_csi {
+                let _ = tachyk_agent::csi::LocalPathCsiDriver::new(local_storage_path);
+            }
             agent_cli::set_image_store_cli(tachyk_agent::composefs::ImageStoreMode::parse(
                 &image_store,
             )?);
