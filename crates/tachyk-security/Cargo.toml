@@ -9,7 +9,6 @@ crossbeam-channel.workspace = true
 parking_lot.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
-rustls-pemfile.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
