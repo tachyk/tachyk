@@ -1,0 +1,68 @@
+# Example caller workflow: smoke-test tachyk, then apply this project's
+# Kubernetes manifests with kubectl against the Kubernetes HTTP shim.
+#
+# Copy this file to .github/workflows/deploy-tachyk-manifests.yml in your
+# project. Manifests are read from the "manifests/" directory.
+name: deploy-tachyk-manifests
+
+on:
+  pull_request:
+    paths:
+      - 'manifests/**'
+      - '.github/workflows/deploy-tachyk-manifests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tachyk:
+    uses: tachyk/tachyk/.github/workflows/reusable-deploy-tachyk.yml@main
+    with:
+      version: v0.3.0
+
+  # Separate job on a fresh runner: install the same verified release again,
+  # start tachyk serve, and apply the manifests.
+  apply:
+    needs: tachyk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install tachyk
+        env:
+          TACHYK_VERSION: ${{ needs.tachyk.outputs.version }}
+          TACHYK_INSTALL_DIR: ${{ runner.temp }}/bin
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/install.sh | sh
+          echo "$TACHYK_INSTALL_DIR" >> "$GITHUB_PATH"
+
+      - name: Start tachyk serve
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tachyk-data"
+          nohup tachyk serve --data-dir "$RUNNER_TEMP/tachyk-data" --k8s-http 127.0.0.1:6443 \
+            > "$RUNNER_TEMP/tachyk-serve.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            if curl -fsS -o /dev/null http://127.0.0.1:6443/readyz; then
+              exit 0
+            fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/tachyk-serve.log" >&2
+          exit 1
+
+      - name: Apply manifests
+        run: |
+          set -euo pipefail
+          kubectl --server http://127.0.0.1:6443 apply -f manifests/
+          kubectl --server http://127.0.0.1:6443 get pods -A
+
+      - name: Check metrics
+        env:
+          METRICS_URL: ${{ needs.tachyk.outputs.metrics-url }}
+        run: |
+          set -euo pipefail
+          curl -fsS http://127.0.0.1:6443/metrics | grep '^tachyk_store_revision '
+          echo "Smoke-test metrics endpoint from the reusable workflow: $METRICS_URL"

@@ -7,11 +7,16 @@ All notable changes are documented here. Format follows
 ## [Unreleased]
 
 ### Added
+- Grafana dashboards in `dashboards/` built only on metrics exported by `tachyk`: control plane and API latency, Raft and io_uring WAL, node cgroup v2 and PSI, networking, DNS, eBPF, and CNI, and the node autoscaler.
+- `cargo xtask dashboards-check` validates the dashboard JSON files and fails when a query references a `tachyk_*` metric that is not declared in `crates/`. It also runs as part of `cargo xtask check`.
+- Issue forms (`.github/ISSUE_TEMPLATE/bug_report.yml`, `feature_request.yml`, `config.yml`) and a pull request template (`.github/PULL_REQUEST_TEMPLATE.md`).
+- Reusable deploy workflow `.github/workflows/reusable-deploy-tachyk.yml` for projects that deploy `tachyk`, with caller workflows in `templates/ci/`. It verifies the release signature and checksum, starts `tachyk serve`, and smoke-tests `/healthz`, `/readyz`, and `/metrics`.
 - Defensive security CI suite (`.github/workflows/defensive-security.yml`) that runs on every pull request and push to `main` touching product files, plus a daily schedule: `cargo-audit` and `cargo-deny` (advisories, licenses, bans, sources) with a new `deny.toml`, a bounded `cargo-fuzz` smoke run, Schemathesis contract fuzzing against a live `tachyk serve` with RBAC, hardening regression tests for RBAC, NetworkPolicy, Seccomp-BPF, Landlock, and mTLS, and Kubescape (NSA, MITRE) and kube-bench posture scans.
 - `cargo xtask api-auth-check` verifies that every operation in the served OpenAPI document rejects requests with missing or invalid credentials and accepts the configured admin token.
 - `cargo xtask scan-report <kubescape|kube-bench> <report.json>` gates scanner JSON reports and fails closed on missing, malformed, or empty reports and on failed high or critical Kubescape controls.
 
 ### Documentation
+- Added [Observability](docs/observability.md) with the Prometheus metric reference, dashboard import instructions, and CI/CD template usage. The roadmap marks Grafana dashboards and CI/CD templates as shipped.
 - Roadmap: added the networking and node connectivity track with the planned optional node-to-node WireGuard auto-mesh (automatic key exchange on `tachyk join`, control-plane peer discovery and endpoint updates, optional control-plane relay fallback for nodes behind NAT).
 
 ### Changed

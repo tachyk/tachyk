@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/tachyk/tachyk/security/policy
+    about: Report security issues privately as described in SECURITY.md. Do not open a public issue.
+  - name: Question or discussion
+    url: https://github.com/tachyk/tachyk/issues?q=is%3Aissue+label%3Aquestion
+    about: Search existing questions, or email maintainers@tachyk.dev.

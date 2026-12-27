@@ -1,0 +1,98 @@
+# Observability
+
+`tachyk` exports Prometheus metrics directly. `tachyk serve --k8s-http`
+serves `/metrics` on the Kubernetes HTTP shim address, and `tachyk agent`
+serves `/metrics` from its built-in metrics server. The node autoscaler
+prints its series with `tachyk autoscaler run --print-metrics`.
+
+Ready-made Grafana dashboards built on these series are published in
+[`dashboards/`](../dashboards/README.md).
+
+## Grafana dashboards
+
+| Dashboard | File | Contents |
+| --- | --- | --- |
+| Control plane and API latency | `dashboards/control-plane-api-latency.json` | API request rate by resource, status, and method, 5xx ratio, mean latency from the request duration summary, active watch streams, broadcast watch events, MVCC revisions and live keys, resident memory, open file descriptors. |
+| Raft and io_uring WAL | `dashboards/raft-io-uring-wal.json` | Active WAL backend (`io_uring_sqpoll`, `io_uring`, `pwrite_fdatasync`), `io_uring` kernel probe, WAL size and growth, logical revision versus WAL-durable revision. |
+| Node cgroup v2 and PSI | `dashboards/node-cgroup-v2-psi.json` | PSI CPU, memory, and I/O averages and stall time, cgroup v2 CPU throttling, memory usage and events, block I/O, cgroup and Landlock enforcement, idmapped volume operations, pidfd exits, sandbox status. |
+| Networking, DNS, eBPF, and CNI | `dashboards/networking-dns-ebpf-cni.json` | CNI operations and errors by mode, command, and result, L4 proxy forwarded bytes by dataplane mode, sockmap redirects and fallbacks, service dataplane mode, networking kernel probes. |
+| Node autoscaler | `dashboards/node-autoscaler.json` | Managed and provisioning nodes, scale-up and scale-down totals and rates, autoscaler errors. |
+
+Known gaps, stated so dashboards are not misread:
+
+- Raft consensus state (term, votes, elections, replication progress) is not exported on `/metrics`. The Raft and io_uring WAL dashboard uses the WAL and durability series instead.
+- The built-in in-memory DNS server does not export query counters on `/metrics` yet. The networking dashboard covers the CNI, proxy, and sockmap series.
+- `tachyk_http_request_duration_seconds` is a summary without quantiles, so latency panels show the mean (`_sum` divided by `_count`).
+
+## Metric reference
+
+### Control plane (`tachyk serve --k8s-http`)
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `tachyk_http_requests_total` | counter | `method`, `resource`, `status` |
+| `tachyk_http_request_duration_seconds_sum`, `tachyk_http_request_duration_seconds_count` | summary | none |
+| `tachyk_watch_active_streams` | gauge | none |
+| `tachyk_watch_events_broadcast_total` | counter | none |
+| `tachyk_store_live_keys` | gauge | none |
+| `tachyk_store_revision` | gauge | none |
+| `tachyk_store_durable_revision` | gauge | none |
+| `tachyk_wal_bytes_total` | gauge | none |
+| `tachyk_wal_backend_info` | gauge | `backend` |
+| `tachyk_kernel_feature_enabled` | gauge | `feature` |
+| `tachyk_landlock_abi_version` | gauge | none |
+| `tachyk_landlock_enforced`, `tachyk_seccomp_enforced` | gauge | `component` |
+| `tachyk_process_resident_memory_bytes`, `tachyk_process_open_fds` | gauge | none |
+| `tachyk_proxy_forward_bytes_total` | counter | `mode` (`splice`, `userspace`) |
+| `tachyk_sockmap_redirects_total`, `tachyk_sockmap_fallback_total` | counter | none |
+| `tachyk_service_dataplane_info` | gauge | `mode` |
+| `tachyk_volume_idmap_total` | counter | `result` (`idmap`, `chown`) |
+| `tachyk_landlock_enforcements_total`, `tachyk_cgroup_enforcements_total` | counter | `result` (`enforced`, `fallback`) |
+| `tachyk_cni_operations_total` | counter | `mode` (`builtin`, `external`), `command`, `result` (`ok`, `error`) |
+
+### Node agent (`tachyk agent`)
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `tachyk_kernel_feature_enabled` | gauge | `feature` |
+| `tachyk_landlock_abi_version`, `tachyk_landlock_enforced`, `tachyk_seccomp_enforced` | gauge | `component` on the enforcement gauges |
+| `tachyk_landlock_enforcements_total`, `tachyk_cgroup_enforcements_total`, `tachyk_volume_idmap_total` | counter | `result` |
+| `tachyk_process_resident_memory_bytes`, `tachyk_process_open_fds` | gauge | none |
+| `tachyk_pidfd_exits_total` | counter | none |
+| `tachyk_node_pressure_{cpu,memory,io}_{some,full}_avg10` | gauge | none |
+| `tachyk_node_pressure_{cpu,memory,io}_{some,full}_total_usec` | counter | none |
+| `tachyk_cgroup_cpu_throttled_seconds_total`, `tachyk_cgroup_cpu_periods_total`, `tachyk_cgroup_cpu_throttled_periods_total` | counter | none |
+| `tachyk_cgroup_memory_events_total` | counter | `event` (`low`, `high`, `max`, `oom`, `oom_kill`) |
+| `tachyk_cgroup_memory_bytes` | gauge | `kind` (`current`, `working_set`) |
+| `tachyk_cgroup_io_bytes_total` | counter | `op` (`read`, `write`) |
+| `tachyk_agent_tracked_nodes`, `tachyk_agent_tracked_pods` | gauge | none |
+
+The cgroup v2 series are exported when the agent knows its cgroup directory.
+PSI series are exported when the kernel provides `/proc/pressure`.
+
+### Node autoscaler
+
+| Metric | Type |
+| --- | --- |
+| `tachyk_autoscaler_scale_up_total`, `tachyk_autoscaler_scale_down_total`, `tachyk_autoscaler_errors_total` | counter |
+| `tachyk_autoscaler_managed_nodes`, `tachyk_autoscaler_provisioning_nodes` | gauge |
+
+## Dashboard validation
+
+`cargo xtask dashboards-check` validates every file in `dashboards/`:
+
+- the file is valid JSON and has `title`, `uid`, `schemaVersion`, `panels`, and `templating.list`;
+- dashboard `uid`s are unique, and panel `id`s are unique within a dashboard;
+- every panel has a `type`, a `title`, and a `gridPos`, and every query target has an `expr`;
+- every `tachyk_*` metric referenced in a query is declared by a Prometheus `# HELP` or `# TYPE` line or emitted as a sample in the Rust sources under `crates/`.
+
+The check is part of `cargo xtask check`, so CI rejects dashboards that
+reference metrics `tachyk` does not export. Unit tests in `xtask` cover
+invalid JSON, unknown metrics, and duplicate uids.
+
+## CI/CD templates
+
+- `.github/ISSUE_TEMPLATE/bug_report.yml` and `.github/ISSUE_TEMPLATE/feature_request.yml` are issue forms; `.github/ISSUE_TEMPLATE/config.yml` points security reports to the private reporting process.
+- `.github/PULL_REQUEST_TEMPLATE.md` is the pull request checklist.
+- `.github/workflows/reusable-deploy-tachyk.yml` is a reusable workflow (`workflow_call`) for projects that deploy `tachyk`. It installs a release, verifies the Cosign signature of `SHA256SUMS` and the tarball checksum, starts `tachyk serve --k8s-http`, and checks `/healthz`, `/readyz`, and `/metrics`.
+- `templates/ci/deploy-tachyk.yml` and `templates/ci/deploy-tachyk-manifests.yml` are caller workflows. See [templates/ci/README.md](../templates/ci/README.md).
