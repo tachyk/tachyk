@@ -15,6 +15,14 @@ pub(crate) fn now_rfc3339() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    epoch_secs_to_rfc3339(secs)
+}
+
+pub(crate) fn epoch_ms_to_rfc3339(ms: u64) -> String {
+    epoch_secs_to_rfc3339(ms / 1000)
+}
+
+pub(crate) fn epoch_secs_to_rfc3339(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let hour = rem / 3600;

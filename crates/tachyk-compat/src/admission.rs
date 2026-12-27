@@ -36,6 +36,7 @@ pub enum AdmissionOperation {
     Create,
     Update,
     Delete,
+    Connect,
 }
 
 impl AdmissionOperation {
@@ -44,6 +45,7 @@ impl AdmissionOperation {
             Self::Create => "CREATE",
             Self::Update => "UPDATE",
             Self::Delete => "DELETE",
+            Self::Connect => "CONNECT",
         }
     }
 }
@@ -81,6 +83,14 @@ impl AdmissionDecision {
             message,
             status_code: 403,
             reason: "Forbidden".to_string(),
+        }
+    }
+
+    fn deny_internal(message: String) -> Self {
+        Self::Deny {
+            message,
+            status_code: 500,
+            reason: "InternalError".to_string(),
         }
     }
 
@@ -260,34 +270,58 @@ impl WebhookConfig {
             return false;
         }
         // Check namespaceSelector if configured and non-empty.
-        if selector_is_non_empty(self.namespace_selector.as_ref()) {
-            let Some(sel) = self.namespace_selector.as_ref() else {
-                return false;
-            };
-            let Some(ns_name) = req.namespace.as_deref().filter(|s| !s.is_empty()) else {
-                return false;
-            };
-            let mut ns_labels = Map::new();
-            ns_labels.insert(
-                "kubernetes.io/metadata.name".to_string(),
-                Value::String(ns_name.to_string()),
-            );
-            if let Some(st) = store {
-                let ns_key = format!("k8s/v1/namespaces/_cluster/{ns_name}");
-                if let Some(entry) = st.get(ns_key.as_bytes())
-                    && let Ok(ns_obj) = serde_json::from_slice::<Value>(&entry.value)
-                    && let Some(lbls) = ns_obj
-                        .get("metadata")
-                        .and_then(|m| m.get("labels"))
-                        .and_then(Value::as_object)
+        // Per Kubernetes admission semantics:
+        // - For Namespace objects themselves, match against the Namespace object's own labels.
+        // - For other cluster-scoped objects (namespace is None), namespaceSelector does not exclude them.
+        if selector_is_non_empty(self.namespace_selector.as_ref())
+            && let Some(sel) = self.namespace_selector.as_ref()
+        {
+            if req.group.is_empty() && req.resource == "namespaces" {
+                let target_obj = if req.operation == AdmissionOperation::Delete {
+                    req.old_object.as_ref().unwrap_or(&req.object)
+                } else {
+                    &req.object
+                };
+                let mut ns_labels = Map::new();
+                ns_labels.insert(
+                    "kubernetes.io/metadata.name".to_string(),
+                    Value::String(req.name.clone()),
+                );
+                if let Some(lbls) = target_obj
+                    .get("metadata")
+                    .and_then(|m| m.get("labels"))
+                    .and_then(Value::as_object)
                 {
                     for (k, v) in lbls {
                         ns_labels.insert(k.clone(), v.clone());
                     }
                 }
-            }
-            if !value_matches_label_selector(&ns_labels, sel) {
-                return false;
+                if !value_matches_label_selector(&ns_labels, sel) {
+                    return false;
+                }
+            } else if let Some(ns_name) = req.namespace.as_deref().filter(|s| !s.is_empty()) {
+                let mut ns_labels = Map::new();
+                ns_labels.insert(
+                    "kubernetes.io/metadata.name".to_string(),
+                    Value::String(ns_name.to_string()),
+                );
+                if let Some(st) = store {
+                    let ns_key = format!("k8s/v1/namespaces/_cluster/{ns_name}");
+                    if let Some(entry) = st.get(ns_key.as_bytes())
+                        && let Ok(ns_obj) = serde_json::from_slice::<Value>(&entry.value)
+                        && let Some(lbls) = ns_obj
+                            .get("metadata")
+                            .and_then(|m| m.get("labels"))
+                            .and_then(Value::as_object)
+                    {
+                        for (k, v) in lbls {
+                            ns_labels.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                if !value_matches_label_selector(&ns_labels, sel) {
+                    return false;
+                }
             }
         }
         // Check objectSelector if configured and non-empty.
@@ -719,7 +753,7 @@ impl AdmissionRegistry {
                         && let Err(e) = apply_json_patch(&mut req.object, &ops)
                         && !webhook.fail_open()
                     {
-                        return AdmissionDecision::deny_forbidden(format!(
+                        return AdmissionDecision::deny_internal(format!(
                             "mutating webhook '{}' produced invalid JSONPatch: {e}",
                             webhook.name
                         ));
@@ -733,7 +767,7 @@ impl AdmissionRegistry {
                 }
                 Err(e) => {
                     if !webhook.fail_open() {
-                        return AdmissionDecision::deny_forbidden(format!(
+                        return AdmissionDecision::deny_internal(format!(
                             "failed calling mutating webhook '{}': {e}",
                             webhook.name
                         ));
@@ -801,7 +835,7 @@ impl AdmissionRegistry {
                 }
                 Err(e) => {
                     if !webhook.fail_open() {
-                        return AdmissionDecision::deny_forbidden(format!(
+                        return AdmissionDecision::deny_internal(format!(
                             "failed calling validating webhook '{}': {e}",
                             webhook.name
                         ));

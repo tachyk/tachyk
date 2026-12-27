@@ -2,8 +2,10 @@ pub mod backend;
 pub mod format;
 pub mod kms;
 pub mod pitr;
+pub mod vault_kms;
 
 pub use kms::{KmsError, KmsProvider, LocalKekProvider, WrappedDek, ZeroizingKey};
+pub use vault_kms::{VaultTransitConfig, VaultTransitKms, kms_from_env, kms_from_lookup};
 
 pub use backend::{WalBackendKind, WalKernelCaps};
 

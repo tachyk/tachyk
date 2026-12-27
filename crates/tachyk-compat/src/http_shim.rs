@@ -466,7 +466,8 @@ fn parse_storage_key<'a>(
     let ns = parts.next()?;
     let name = parts.next()?;
     let gv = format!("{group}/{version}");
-    let meta = lookup_resource(crds, &gv, plural)?;
+    let meta =
+        lookup_builtin_resource(&gv, plural).or_else(|| crds.lookup_by_storage(&gv, plural))?;
     Some((meta, ns, name))
 }
 
@@ -664,8 +665,22 @@ impl WatchHub {
                     biased;
                     _ = &mut stop_rx => break,
                     res = watch.recv() => {
-                        let Ok(ev) = res else {
-                            continue;
+                        let ev = match res {
+                            Ok(ev) => ev,
+                            Err(tachyk_store::WatchError::Lagged(_)) => {
+                                live_objects.clear();
+                                for e in store.list_prefix(K8S_PREFIX.as_bytes()) {
+                                    let raw = trim_ascii_bytes(&e.value);
+                                    if is_json_object(raw) {
+                                        live_objects.insert(
+                                            String::from_utf8_lossy(&e.key).into_owned(),
+                                            Bytes::copy_from_slice(raw),
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                            Err(tachyk_store::WatchError::Closed) => break,
                         };
                         let key_str = String::from_utf8_lossy(&ev.key).into_owned();
                         match ev.kind {
@@ -821,6 +836,24 @@ fn build_added_frame(raw_obj: &[u8], rev: u64) -> Bytes {
     }
     let mut buf = Vec::with_capacity(raw_obj.len() + 30);
     buf.extend_from_slice(br#"{"type":"ADDED","object":"#);
+    buf.extend_from_slice(raw_obj);
+    buf.extend_from_slice(b"}\n");
+    Bytes::from(buf)
+}
+
+fn build_modified_frame(raw_obj: &[u8], rev: u64) -> Bytes {
+    if let Ok(mut obj) = serde_json::from_slice::<Value>(raw_obj) {
+        set_resource_version(&mut obj, rev);
+        let ev = json!({
+            "type": "MODIFIED",
+            "object": obj,
+        });
+        let mut buf = serde_json::to_vec(&ev).unwrap_or_default();
+        buf.push(b'\n');
+        return Bytes::from(buf);
+    }
+    let mut buf = Vec::with_capacity(raw_obj.len() + 33);
+    buf.extend_from_slice(br#"{"type":"MODIFIED","object":"#);
     buf.extend_from_slice(raw_obj);
     buf.extend_from_slice(b"}\n");
     Bytes::from(buf)
@@ -1609,12 +1642,12 @@ fn validate_pod_certificate_volumes(pod: &Value) -> Result<(), String> {
             {
                 if max_exp < 3600 {
                     return Err(format!(
-                        "Pod is invalid: spec.volumes[{vi}].projected.sources[{si}].podCertificate.maxExpirationSeconds: Invalid value: {max_exp}: must be at least 3600"
+                        "Pod is invalid: spec.volumes[{vi}].projected.sources[{si}].podCertificate.maxExpirationSeconds: Invalid value: {max_exp}: if provided, maxExpirationSeconds must be >= 3600"
                     ));
                 }
                 if max_exp > 7_862_400 {
                     return Err(format!(
-                        "Pod is invalid: spec.volumes[{vi}].projected.sources[{si}].podCertificate.maxExpirationSeconds: Invalid value: {max_exp}: must be no more than 7862400"
+                        "Pod is invalid: spec.volumes[{vi}].projected.sources[{si}].podCertificate.maxExpirationSeconds: Invalid value: {max_exp}: if provided, maxExpirationSeconds must be <= 7862400"
                     ));
                 }
             }
@@ -1789,7 +1822,13 @@ fn classify_resource_label(path: &str) -> &'static str {
     match path {
         "/metrics" => "metrics",
         "/healthz" | "/livez" | "/readyz" => "health",
-        "/version" | "/api" | "/api/v1" | "/apis" | "/openapi/v2" => "discovery",
+        "/version"
+        | "/api"
+        | "/api/v1"
+        | "/apis"
+        | "/openapi/v2"
+        | "/.well-known/openid-configuration"
+        | "/openid/v1/jwks" => "discovery",
         p if p.starts_with("/apis/") && p.split('/').filter(|s| !s.is_empty()).count() == 3 => {
             "discovery"
         }
@@ -1851,6 +1890,14 @@ async fn dispatch_request(
                     "gitVersion": "v1.38.0-tachyk",
                     "platform": format!("linux/{}", std::env::consts::ARCH)
                 });
+                return json_value_response(StatusCode::OK, &v, version, keep_alive);
+            }
+            "/.well-known/openid-configuration" => {
+                let v = state.token_signer.openid_configuration_json();
+                return json_value_response(StatusCode::OK, &v, version, keep_alive);
+            }
+            "/openid/v1/jwks" => {
+                let v = state.token_signer.jwks_json();
                 return json_value_response(StatusCode::OK, &v, version, keep_alive);
             }
             "/api" => {
@@ -2143,10 +2190,26 @@ async fn dispatch_request(
         );
     }
 
+    // Resolve canonical storage groupVersion for multi-version CRDs so all served versions
+    // share a single backing keyspace and watch stream. Zero-cost borrow for built-in resources.
+    let storage_group: std::borrow::Cow<'_, str> =
+        if lookup_builtin_resource(&route.group, route.plural).is_some() {
+            std::borrow::Cow::Borrowed(route.group.as_str())
+        } else if let Some(sg) = state.crds.storage_group_version(&route.group, route.plural) {
+            std::borrow::Cow::Owned(sg)
+        } else {
+            std::borrow::Cow::Borrowed(route.group.as_str())
+        };
+    let crd_version_override: Option<&str> = if storage_group.as_ref() != route.group.as_str() {
+        Some(route.group.as_str())
+    } else {
+        None
+    };
+
     // Streaming Watch (GET ...?watch=true) with zero-copy broadcast fan-out,
     // resourceVersion resume, and optional K8s BOOKMARK frames.
     if is_watch {
-        let prefix = storage_prefix(&route.group, route.plural, route.namespace);
+        let prefix = storage_prefix(&storage_group, route.plural, route.namespace);
         let selector = query.get("labelSelector").cloned().unwrap_or_default();
         let field_selector = query.get("fieldSelector").cloned().unwrap_or_default();
         let requested_rv = query
@@ -2172,6 +2235,7 @@ async fn dispatch_request(
             allow_bookmarks,
             send_initial_events,
             timeout_seconds,
+            crd_version_override.map(str::to_string),
             version,
         );
     }
@@ -2206,6 +2270,37 @@ async fn dispatch_request(
                 );
             }
             "attach" if method == Method::GET || method == Method::POST => {
+                let adm_req = AdmissionRequest {
+                    uid: format!("connect-{}-{}", state.store.status().revision + 1, name),
+                    operation: AdmissionOperation::Connect,
+                    group: String::new(),
+                    version: "v1".to_string(),
+                    resource: "pods/attach".to_string(),
+                    namespace: Some(ns.to_string()),
+                    name: name.to_string(),
+                    object: json!({
+                        "apiVersion": "v1",
+                        "kind": "PodAttachOptions",
+                        "metadata": {
+                            "name": name,
+                            "namespace": ns,
+                        }
+                    }),
+                    old_object: None,
+                };
+                if let AdmissionDecision::Deny {
+                    message,
+                    status_code,
+                    reason,
+                } = state
+                    .admission
+                    .admit_with_store(adm_req, Some(&state.store))
+                    .await
+                {
+                    let err = k8s_status_error(status_code, &reason, &message);
+                    let code = StatusCode::from_u16(status_code).unwrap_or(StatusCode::FORBIDDEN);
+                    return json_value_response(code, &err, version, keep_alive);
+                }
                 return handle_pod_exec_or_attach(
                     req,
                     &state.store,
@@ -2614,7 +2709,7 @@ async fn dispatch_request(
                     k8s_status_error(400, "BadRequest", "resource name is required for /approval");
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
             };
-            let key = storage_key(&route.group, route.plural, None, name);
+            let key = storage_key(&storage_group, route.plural, None, name);
             return match method.as_str() {
                 "GET" => match store.get(key.as_bytes()) {
                     Some(e) => json_bytes_response(
@@ -2840,7 +2935,7 @@ async fn dispatch_request(
             } else {
                 None
             };
-            let key = storage_key(&route.group, route.plural, ns, name);
+            let key = storage_key(&storage_group, route.plural, ns, name);
             return match method.as_str() {
                 "GET" => match store.get(key.as_bytes()) {
                     Some(e) => {
@@ -3101,11 +3196,19 @@ async fn dispatch_request(
         } else {
             None
         };
-        let key = storage_key(&route.group, route.plural, ns, name);
+        let key = storage_key(&storage_group, route.plural, ns, name);
         return match method.as_str() {
             "GET" => match store.get(key.as_bytes()) {
                 Some(e) => {
                     let raw = trim_ascii_bytes(&e.value);
+                    if let Some(av) = crd_version_override
+                        && let Ok(mut obj) = serde_json::from_slice::<Value>(raw)
+                    {
+                        if let Some(m) = obj.as_object_mut() {
+                            m.insert("apiVersion".to_string(), Value::String(av.to_string()));
+                        }
+                        return json_value_response(StatusCode::OK, &obj, version, keep_alive);
+                    }
                     if is_json_object(raw) {
                         json_bytes_response(
                             StatusCode::OK,
@@ -3392,7 +3495,7 @@ async fn dispatch_request(
 
     match (method.as_str(), route.name) {
         ("GET", None) => {
-            let prefix = storage_prefix(&route.group, route.plural, route.namespace);
+            let prefix = storage_prefix(&storage_group, route.plural, route.namespace);
             let selector = query.get("labelSelector").map(String::as_str).unwrap_or("");
             let field_selector = query.get("fieldSelector").map(String::as_str).unwrap_or("");
             let limit: Option<usize> = match query.get("limit") {
@@ -3429,13 +3532,14 @@ async fn dispatch_request(
                 .lookup_entry(&route.group, route.plural)
                 .and_then(|e| e.schema);
 
-            // Fast path: no pagination, no table rendering, no selectors, no CRD defaulting.
+            // Fast path: no pagination, no table rendering, no selectors, no CRD defaulting/conversion.
             if limit.is_none()
                 && start_offset == 0
                 && !wants_table
                 && selector.is_empty()
                 && field_selector.is_empty()
                 && crd_read_schema.is_none()
+                && crd_version_override.is_none()
             {
                 let approx_len = 128 + entries.iter().map(|e| e.value.len() + 1).sum::<usize>();
                 let mut buf = Vec::with_capacity(approx_len);
@@ -3467,6 +3571,11 @@ async fn dispatch_request(
                 if let Ok(mut obj) = serde_json::from_slice::<Value>(raw)
                     && obj.is_object()
                 {
+                    if let Some(av) = crd_version_override
+                        && let Some(m) = obj.as_object_mut()
+                    {
+                        m.insert("apiVersion".to_string(), Value::String(av.to_string()));
+                    }
                     if let Some(ref schema) = crd_read_schema {
                         apply_schema_defaults(&mut obj, schema);
                     }
@@ -3535,7 +3644,7 @@ async fn dispatch_request(
             } else {
                 None
             };
-            let key = storage_key(&route.group, route.plural, ns, name);
+            let key = storage_key(&storage_group, route.plural, ns, name);
             match store.get(key.as_bytes()) {
                 Some(e) => {
                     let raw = trim_ascii_bytes(&e.value);
@@ -3553,10 +3662,17 @@ async fn dispatch_request(
                             build_table_response(&[obj], store.status().revision, None, None);
                         return json_value_response(StatusCode::OK, &table, version, keep_alive);
                     }
-                    if let Some(ref schema) = crd_read_schema
+                    if (crd_read_schema.is_some() || crd_version_override.is_some())
                         && let Ok(mut obj) = serde_json::from_slice::<Value>(raw)
                     {
-                        apply_schema_defaults(&mut obj, schema);
+                        if let Some(av) = crd_version_override
+                            && let Some(m) = obj.as_object_mut()
+                        {
+                            m.insert("apiVersion".to_string(), Value::String(av.to_string()));
+                        }
+                        if let Some(ref schema) = crd_read_schema {
+                            apply_schema_defaults(&mut obj, schema);
+                        }
                         return json_value_response(StatusCode::OK, &obj, version, keep_alive);
                     }
                     if is_json_object(raw) {
@@ -3812,7 +3928,7 @@ async fn dispatch_request(
                 }
                 for _ in 0..16 {
                     let candidate = generate_k8s_name(&gen_prefix);
-                    let candidate_key = storage_key(&route.group, route.plural, ns, &candidate);
+                    let candidate_key = storage_key(&storage_group, route.plural, ns, &candidate);
                     if store.get(candidate_key.as_bytes()).is_none() {
                         name = candidate;
                         break;
@@ -3822,7 +3938,7 @@ async fn dispatch_request(
                     name = generate_k8s_name(&gen_prefix);
                 }
             }
-            let key = storage_key(&route.group, route.plural, ns, &name);
+            let key = storage_key(&storage_group, route.plural, ns, &name);
             if store.get(key.as_bytes()).is_some() {
                 let err = k8s_status_error(
                     409,
@@ -3984,7 +4100,20 @@ async fn dispatch_request(
             if route.group == "v1" && route.plural == "services" {
                 state.net_allocator.allocate_for_service(&mut obj);
             }
+            if crd_version_override.is_some()
+                && let Some(m) = obj.as_object_mut()
+            {
+                m.insert(
+                    "apiVersion".to_string(),
+                    Value::String(storage_group.as_ref().to_string()),
+                );
+            }
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+            if let Some(av) = crd_version_override
+                && let Some(m) = obj.as_object_mut()
+            {
+                m.insert("apiVersion".to_string(), Value::String(av.to_string()));
+            }
             let is_crd = route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL;
             let mut post_rev = 0u64;
             if let Ok(rec) = store.put(key.clone().into_bytes(), encoded.clone()) {
@@ -4104,7 +4233,7 @@ async fn dispatch_request(
             } else {
                 None
             };
-            let key = storage_key(&route.group, route.plural, ns, name);
+            let key = storage_key(&storage_group, route.plural, ns, name);
             let Some(existing_entry) = store.get(key.as_bytes()) else {
                 let err = k8s_status_error(
                     404,
@@ -4260,7 +4389,20 @@ async fn dispatch_request(
             if should_bump_gen {
                 bump_generation(&mut obj);
             }
+            if crd_version_override.is_some()
+                && let Some(m) = obj.as_object_mut()
+            {
+                m.insert(
+                    "apiVersion".to_string(),
+                    Value::String(storage_group.as_ref().to_string()),
+                );
+            }
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+            if let Some(av) = crd_version_override
+                && let Some(m) = obj.as_object_mut()
+            {
+                m.insert("apiVersion".to_string(), Value::String(av.to_string()));
+            }
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
             }
@@ -4299,7 +4441,7 @@ async fn dispatch_request(
             } else {
                 None
             };
-            let key = storage_key(&route.group, route.plural, ns, name);
+            let key = storage_key(&storage_group, route.plural, ns, name);
             let existing = store.get(key.as_bytes());
             let mut created = false;
             let old_obj = existing
@@ -4524,7 +4666,20 @@ async fn dispatch_request(
             if should_bump_gen {
                 bump_generation(&mut obj);
             }
+            if crd_version_override.is_some()
+                && let Some(m) = obj.as_object_mut()
+            {
+                m.insert(
+                    "apiVersion".to_string(),
+                    Value::String(storage_group.as_ref().to_string()),
+                );
+            }
             let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+            if let Some(av) = crd_version_override
+                && let Some(m) = obj.as_object_mut()
+            {
+                m.insert("apiVersion".to_string(), Value::String(av.to_string()));
+            }
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
             }
@@ -4564,7 +4719,7 @@ async fn dispatch_request(
             } else {
                 None
             };
-            let key = storage_key(&route.group, route.plural, ns, name);
+            let key = storage_key(&storage_group, route.plural, ns, name);
             let Some(existing_entry) = store.get(key.as_bytes()) else {
                 let err = k8s_status_error(
                     404,
@@ -4575,6 +4730,31 @@ async fn dispatch_request(
             };
             let mut obj = serde_json::from_slice::<Value>(&existing_entry.value)
                 .unwrap_or_else(|_| json!({}));
+            let (adm_group, adm_ver) = split_group_version(&route.group);
+            let adm_req = AdmissionRequest {
+                uid: format!("delete-{}-{}", store.status().revision + 1, name),
+                operation: AdmissionOperation::Delete,
+                group: adm_group,
+                version: adm_ver,
+                resource: route.plural.to_string(),
+                namespace: ns.map(str::to_string),
+                name: name.to_string(),
+                object: Value::Null,
+                old_object: Some(obj.clone()),
+            };
+            if let AdmissionDecision::Deny {
+                message,
+                status_code,
+                reason,
+            } = state
+                .admission
+                .admit_with_store(adm_req, Some(&state.store))
+                .await
+            {
+                let err = k8s_status_error(status_code, &reason, &message);
+                let code = StatusCode::from_u16(status_code).unwrap_or(StatusCode::FORBIDDEN);
+                return json_value_response(code, &err, version, keep_alive);
+            }
             let ts = rfc3339_now();
             if dry_run {
                 if has_finalizers(&obj) {
@@ -4684,7 +4864,7 @@ async fn dispatch_request(
             };
             let selector = query.get("labelSelector").map(String::as_str).unwrap_or("");
             let field_selector = query.get("fieldSelector").map(String::as_str).unwrap_or("");
-            let prefix = storage_prefix(&route.group, route.plural, route.namespace);
+            let prefix = storage_prefix(&storage_group, route.plural, route.namespace);
             let entries = store.list_prefix(prefix.as_bytes());
             let ts = rfc3339_now();
             let mut deleted_items: Vec<Value> = Vec::new();
@@ -5114,6 +5294,27 @@ fn finalize_object_deletion(
     true
 }
 
+#[inline]
+fn maybe_rewrite_watch_frame(frame: Bytes, override_api_version: Option<&str>) -> Bytes {
+    let Some(target_av) = override_api_version else {
+        return frame;
+    };
+    let Ok(mut val) = serde_json::from_slice::<Value>(&frame) else {
+        return frame;
+    };
+    if let Some(obj) = val.get_mut("object").and_then(Value::as_object_mut) {
+        obj.insert(
+            "apiVersion".to_string(),
+            Value::String(target_av.to_string()),
+        );
+        if let Ok(mut buf) = serde_json::to_vec(&val) {
+            buf.push(b'\n');
+            return Bytes::from(buf);
+        }
+    }
+    frame
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_watch_stream(
     state: Arc<ShimState>,
@@ -5125,6 +5326,7 @@ fn start_watch_stream(
     allow_bookmarks: bool,
     send_initial_events: bool,
     timeout_seconds: Option<u64>,
+    override_api_version: Option<String>,
     version: Version,
 ) -> Response<ShimBody> {
     // Subscribe BEFORE collecting replay state so no concurrent writes are missed.
@@ -5147,7 +5349,10 @@ fn start_watch_stream(
             requested_rv.unwrap_or(0)
         };
         let has_filters = !selector.is_empty() || !field_selector.is_empty();
+        let is_resumed_watch = !send_initial_events && requested_rv.unwrap_or(0) > 0;
         let mut matched_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let ov = override_api_version.as_deref();
 
         // 1. K8s 1.38 WatchListClient (sendInitialEvents=true), initial ADDED snapshot
         // (no resourceVersion or resourceVersion=0), or resourceVersion=N resume replay.
@@ -5181,7 +5386,7 @@ fn start_watch_stream(
             }
             initial_items.sort_by_key(|(rev, _)| *rev);
             for (rev, frame) in initial_items {
-                if tx.send(frame).await.is_err() {
+                if tx.send(maybe_rewrite_watch_frame(frame, ov)).await.is_err() {
                     return;
                 }
                 if rev > last_sent_rev {
@@ -5228,7 +5433,7 @@ fn start_watch_stream(
                 }
                 replay_items.sort_by_key(|(rev, _)| *rev);
                 for (rev, frame) in replay_items {
-                    if tx.send(frame).await.is_err() {
+                    if tx.send(maybe_rewrite_watch_frame(frame, ov)).await.is_err() {
                         return;
                     }
                     if rev > last_sent_rev {
@@ -5264,14 +5469,12 @@ fn start_watch_stream(
                         }
                     }
                 }
-                let mut seen_hist_keys: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
                 for ev in hist_events {
                     if ev.revision <= last_sent_rev {
                         continue;
                     }
                     if has_filters {
-                        if seen_hist_keys.insert(ev.key.clone())
+                        if seen_keys.insert(ev.key.clone())
                             && !matched_keys.contains(&ev.key)
                             && let Some(ref prev) = ev.prev_object
                             && let Ok(prev_obj) = serde_json::from_slice::<Value>(prev)
@@ -5289,14 +5492,25 @@ fn start_watch_stream(
                                 last_sent_rev = ev.revision;
                                 continue;
                             }
-                            if tx.send(Bytes::clone(&ev.frame)).await.is_err() {
+                            if tx
+                                .send(maybe_rewrite_watch_frame(Bytes::clone(&ev.frame), ov))
+                                .await
+                                .is_err()
+                            {
                                 return;
                             }
                         } else {
                             let was_matched = matched_keys.contains(&ev.key);
                             match (was_matched, now_matches) {
                                 (true, true) => {
-                                    if tx.send(Bytes::clone(&ev.frame)).await.is_err() {
+                                    if tx
+                                        .send(maybe_rewrite_watch_frame(
+                                            Bytes::clone(&ev.frame),
+                                            ov,
+                                        ))
+                                        .await
+                                        .is_err()
+                                    {
                                         return;
                                     }
                                 }
@@ -5307,7 +5521,8 @@ fn start_watch_stream(
                                         .as_deref()
                                         .map(|raw| build_added_frame(raw, ev.revision))
                                         .unwrap_or_else(|| Bytes::clone(&ev.frame));
-                                    if tx.send(frame).await.is_err() {
+                                    if tx.send(maybe_rewrite_watch_frame(frame, ov)).await.is_err()
+                                    {
                                         return;
                                     }
                                 }
@@ -5318,7 +5533,8 @@ fn start_watch_stream(
                                         .as_deref()
                                         .map(|raw| build_deleted_frame(raw, ev.revision))
                                         .unwrap_or_else(|| Bytes::clone(&ev.frame));
-                                    if tx.send(frame).await.is_err() {
+                                    if tx.send(maybe_rewrite_watch_frame(frame, ov)).await.is_err()
+                                    {
                                         return;
                                     }
                                 }
@@ -5328,7 +5544,11 @@ fn start_watch_stream(
                         last_sent_rev = ev.revision;
                         continue;
                     }
-                    if tx.send(Bytes::clone(&ev.frame)).await.is_err() {
+                    if tx
+                        .send(maybe_rewrite_watch_frame(Bytes::clone(&ev.frame), ov))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                     last_sent_rev = ev.revision;
@@ -5354,17 +5574,25 @@ fn start_watch_stream(
                             continue;
                         }
                     }
-                    unpumped.push((
-                        entry.mod_revision,
-                        build_added_frame(raw, entry.mod_revision),
-                    ));
+                    let key_str = String::from_utf8_lossy(&entry.key).into_owned();
+                    let was_existing = entry.create_revision <= min_rev;
+                    if has_filters {
+                        seen_keys.insert(key_str.clone());
+                        matched_keys.insert(key_str);
+                    }
+                    let frame = if was_existing {
+                        build_modified_frame(raw, entry.mod_revision)
+                    } else {
+                        build_added_frame(raw, entry.mod_revision)
+                    };
+                    unpumped.push((entry.mod_revision, frame));
                 }
                 unpumped.sort_by_key(|(rev, _)| *rev);
                 for (rev, frame) in unpumped {
                     if rev <= last_sent_rev {
                         continue;
                     }
-                    if tx.send(frame).await.is_err() {
+                    if tx.send(maybe_rewrite_watch_frame(frame, ov)).await.is_err() {
                         return;
                     }
                     last_sent_rev = rev;
@@ -5408,6 +5636,18 @@ fn start_watch_stream(
                                 continue;
                             }
                             if has_filters {
+                                if is_resumed_watch
+                                    && seen_keys.insert(ev.key.clone())
+                                    && !matched_keys.contains(&ev.key)
+                                    && let Some(ref prev) = ev.prev_object
+                                    && let Ok(prev_obj) = serde_json::from_slice::<Value>(prev)
+                                    && (selector.is_empty()
+                                        || matches_label_selector(&prev_obj, &selector))
+                                    && (field_selector.is_empty()
+                                        || matches_field_selector(&prev_obj, &field_selector))
+                                {
+                                    matched_keys.insert(ev.key.clone());
+                                }
                                 let now_matches =
                                     watch_event_matches_filters(&ev, &selector, &field_selector);
                                 if ev.is_delete {
@@ -5418,14 +5658,14 @@ fn start_watch_stream(
                                         }
                                         continue;
                                     }
-                                    if tx.send(Bytes::clone(&ev.frame)).await.is_err() {
+                                    if tx.send(maybe_rewrite_watch_frame(Bytes::clone(&ev.frame), ov)).await.is_err() {
                                         break;
                                     }
                                 } else {
                                     let was_matched = matched_keys.contains(&ev.key);
                                     match (was_matched, now_matches) {
                                         (true, true) => {
-                                            if tx.send(Bytes::clone(&ev.frame)).await.is_err() {
+                                            if tx.send(maybe_rewrite_watch_frame(Bytes::clone(&ev.frame), ov)).await.is_err() {
                                                 break;
                                             }
                                         }
@@ -5436,7 +5676,7 @@ fn start_watch_stream(
                                                 .as_deref()
                                                 .map(|raw| build_added_frame(raw, ev.revision))
                                                 .unwrap_or_else(|| Bytes::clone(&ev.frame));
-                                            if tx.send(frame).await.is_err() {
+                                            if tx.send(maybe_rewrite_watch_frame(frame, ov)).await.is_err() {
                                                 break;
                                             }
                                         }
@@ -5447,7 +5687,7 @@ fn start_watch_stream(
                                                 .as_deref()
                                                 .map(|raw| build_deleted_frame(raw, ev.revision))
                                                 .unwrap_or_else(|| Bytes::clone(&ev.frame));
-                                            if tx.send(frame).await.is_err() {
+                                            if tx.send(maybe_rewrite_watch_frame(frame, ov)).await.is_err() {
                                                 break;
                                             }
                                         }
@@ -5465,7 +5705,7 @@ fn start_watch_stream(
                                 continue;
                             }
                             // Zero-copy Bytes clone from the shared Arc<Bytes> frame.
-                            if tx.send(Bytes::clone(&ev.frame)).await.is_err() {
+                            if tx.send(maybe_rewrite_watch_frame(Bytes::clone(&ev.frame), ov)).await.is_err() {
                                 break;
                             }
                             if ev.revision > last_sent_rev {
@@ -5931,7 +6171,6 @@ mod tests {
             })
             .await;
         });
-
         // Create two configmaps; record resourceVersion of the first.
         let (c, b1) = http_req(
             addr,
@@ -5943,7 +6182,6 @@ mod tests {
         assert_eq!(c, 201);
         let v1: Value = serde_json::from_str(&b1).unwrap();
         let rv1 = v1["metadata"]["resourceVersion"].as_str().unwrap();
-
         let (c, _) = http_req(
             addr,
             "POST",
@@ -8934,7 +9172,6 @@ mod tests {
             })
             .await;
         });
-
         let pod_default = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-auto"},"spec":{"containers":[{"name":"c","image":"busybox"}]}}"#;
         let (st, body) = http_req(
             addr,
@@ -10142,6 +10379,531 @@ Connection: close
             "expected DisruptionTarget condition on victim: {v2}"
         );
 
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn multi_version_crd_shares_storage_and_cross_version_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let crd = json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": { "name": "widgets.multi.example.com" },
+            "spec": {
+                "group": "multi.example.com",
+                "scope": "Cluster",
+                "names": {
+                    "plural": "widgets",
+                    "singular": "widget",
+                    "kind": "Widget"
+                },
+                "versions": [
+                    {
+                        "name": "v1beta1",
+                        "served": true,
+                        "storage": false,
+                        "schema": {
+                            "openAPIV3Schema": {
+                                "type": "object",
+                                "x-kubernetes-preserve-unknown-fields": true
+                            }
+                        }
+                    },
+                    {
+                        "name": "v1",
+                        "served": true,
+                        "storage": true,
+                        "schema": {
+                            "openAPIV3Schema": {
+                                "type": "object",
+                                "x-kubernetes-preserve-unknown-fields": true
+                            }
+                        }
+                    }
+                ]
+            }
+        });
+        let (st_crd, body_crd) = http_req(
+            addr,
+            "POST",
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            Some(&crd.to_string()),
+        )
+        .await;
+        assert_eq!(st_crd, 201, "{body_crd}");
+
+        // Create and immediately delete a probe CR via v1beta1 (matches fixtures.CreateNewV1CustomResourceDefinition).
+        let probe = json!({
+            "apiVersion": "multi.example.com/v1beta1",
+            "kind": "Widget",
+            "metadata": { "name": "setup-instance" },
+            "spec": { "foo": "bar" }
+        });
+        let (st_c, body_c) = http_req(
+            addr,
+            "POST",
+            "/apis/multi.example.com/v1beta1/widgets",
+            Some(&probe.to_string()),
+        )
+        .await;
+        assert_eq!(st_c, 201, "{body_c}");
+        let created: Value = serde_json::from_str(&body_c).unwrap();
+        let created_rv = created["metadata"]["resourceVersion"].as_str().unwrap();
+
+        // Cross-version GET on v1 must find the CR created via v1beta1 and report v1 apiVersion.
+        let (st_g, body_g) = http_req(
+            addr,
+            "GET",
+            "/apis/multi.example.com/v1/widgets/setup-instance",
+            None,
+        )
+        .await;
+        assert_eq!(st_g, 200, "{body_g}");
+        let got_v1: Value = serde_json::from_str(&body_g).unwrap();
+        assert_eq!(got_v1["apiVersion"], "multi.example.com/v1");
+
+        let (st_d, body_d) = http_req(
+            addr,
+            "DELETE",
+            "/apis/multi.example.com/v1beta1/widgets/setup-instance",
+            None,
+        )
+        .await;
+        assert_eq!(st_d, 200, "{body_d}");
+
+        // Watch on BOTH v1beta1 and v1 from created_rv must observe the DELETED event.
+        for ver in ["v1beta1", "v1"] {
+            let mut w = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET /apis/multi.example.com/{ver}/widgets?watch=true&resourceVersion={created_rv} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            );
+            w.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = [0u8; 4096];
+            let mut acc = String::new();
+            for _ in 0..10 {
+                let n = tokio::time::timeout(Duration::from_millis(500), w.read(&mut buf))
+                    .await
+                    .unwrap_or_else(|_| panic!("watch on {ver} timed out waiting for DELETED"))
+                    .unwrap();
+                if n == 0 {
+                    break;
+                }
+                acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if acc.contains("\"type\":\"DELETED\"") {
+                    break;
+                }
+            }
+            assert!(
+                acc.contains("\"type\":\"DELETED\"")
+                    && acc.contains(&format!("\"apiVersion\":\"multi.example.com/{ver}\"")),
+                "expected DELETED event for {ver}, got: {acc}"
+            );
+        }
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn watch_resume_from_specific_rv_preserves_modified_before_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        for iter in 0..8 {
+            let cm_name = format!("e2e-watch-rv-{iter}");
+            let path_item = format!("/api/v1/namespaces/default/configmaps/{cm_name}");
+
+            let cm0 = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": cm_name,
+                    "labels": { "watch-this-configmap": "from-resource-version" }
+                },
+                "data": { "mutation": "0" }
+            });
+            let (st0, b0) = http_req(
+                addr,
+                "POST",
+                "/api/v1/namespaces/default/configmaps",
+                Some(&cm0.to_string()),
+            )
+            .await;
+            assert_eq!(st0, 201, "{b0}");
+
+            let mut cm1: Value = serde_json::from_str(&b0).unwrap();
+            cm1["data"]["mutation"] = json!("1");
+            let (st1, b1) = http_req(addr, "PUT", &path_item, Some(&cm1.to_string())).await;
+            assert_eq!(st1, 200, "{b1}");
+            let v1: Value = serde_json::from_str(&b1).unwrap();
+            let rv1 = v1["metadata"]["resourceVersion"].as_str().unwrap();
+
+            let mut cm2 = v1.clone();
+            cm2["data"]["mutation"] = json!("2");
+            let (st2, b2) = http_req(addr, "PUT", &path_item, Some(&cm2.to_string())).await;
+            assert_eq!(st2, 200, "{b2}");
+
+            let (std, bd) = http_req(addr, "DELETE", &path_item, None).await;
+            assert_eq!(std, 200, "{bd}");
+
+            // Immediately start watching from rv1 with labelSelector (no sleep, exercising both
+            // history replay and live pump delivery).
+            let mut w = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET /api/v1/namespaces/default/configmaps?watch=true&resourceVersion={rv1}&labelSelector=watch-this-configmap%3Dfrom-resource-version HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            );
+            w.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = [0u8; 4096];
+            let mut acc = String::new();
+            for _ in 0..12 {
+                let n = tokio::time::timeout(Duration::from_millis(500), w.read(&mut buf))
+                    .await
+                    .unwrap_or_else(|_| panic!("iter {iter}: watch timed out; got: {acc}"))
+                    .unwrap();
+                if n == 0 {
+                    break;
+                }
+                acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if acc.contains("\"type\":\"DELETED\"") {
+                    break;
+                }
+            }
+            assert!(
+                !acc.contains("\"type\":\"ADDED\""),
+                "iter {iter}: must not rewrite MODIFIED to ADDED: {acc}"
+            );
+            assert!(
+                acc.contains("\"type\":\"MODIFIED\"") && acc.contains("\"mutation\":\"2\""),
+                "iter {iter}: missing MODIFIED mutation=2: {acc}"
+            );
+            assert!(
+                acc.contains("\"type\":\"DELETED\""),
+                "iter {iter}: missing DELETED: {acc}"
+            );
+        }
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    async fn spawn_mock_deny_webhook_server() -> (SocketAddr, tokio::sync::oneshot::Sender<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    Ok((mut sock, _)) = listener.accept() => {
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 16384];
+                            let n = sock.read(&mut buf).await.unwrap_or(0);
+                            let raw = String::from_utf8_lossy(&buf[..n]);
+                            let body_str = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("{}");
+                            let uid = serde_json::from_str::<Value>(body_str)
+                                .ok()
+                                .and_then(|v| v["request"]["uid"].as_str().map(str::to_string))
+                                .unwrap_or_else(|| "uid".to_string());
+                            let resp_json = json!({
+                                "apiVersion": "admission.k8s.io/v1",
+                                "kind": "AdmissionReview",
+                                "response": {
+                                    "uid": uid,
+                                    "allowed": false,
+                                    "status": {
+                                        "message": "denied by mock webhook"
+                                    }
+                                }
+                            })
+                            .to_string();
+                            let http = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                resp_json.len(),
+                                resp_json
+                            );
+                            let _ = sock.write_all(http.as_bytes()).await;
+                        });
+                    }
+                }
+            }
+        });
+        (addr, stop_tx)
+    }
+
+    #[tokio::test]
+    async fn listing_validating_webhooks_and_delete_collection_and_fail_closed_500() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let (wh_addr, wh_stop) = spawn_mock_deny_webhook_server().await;
+        let wh_url = format!("http://{wh_addr}/always-deny");
+
+        // Create 10 validating webhook configurations with a shared label (matches e2e listing validating webhooks).
+        for i in 0..10 {
+            let cfg = json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "ValidatingWebhookConfiguration",
+                "metadata": {
+                    "name": format!("list-val-wh-{i}"),
+                    "labels": { "e2e-list-test-uuid": "uuid-42" }
+                },
+                "webhooks": [{
+                    "name": "deny-cm.k8s.io",
+                    "admissionReviewVersions": ["v1"],
+                    "sideEffects": "None",
+                    "failurePolicy": "Fail",
+                    "clientConfig": { "url": wh_url },
+                    "rules": [{
+                        "apiGroups": [""],
+                        "apiVersions": ["v1"],
+                        "operations": ["CREATE"],
+                        "resources": ["configmaps"]
+                    }],
+                    "objectSelector": {
+                        "matchLabels": { "deny-me": "true" }
+                    }
+                }]
+            });
+            let (st, b) = http_req(
+                addr,
+                "POST",
+                "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations",
+                Some(&cfg.to_string()),
+            )
+            .await;
+            assert_eq!(st, 201, "{b}");
+        }
+
+        // Listing with labelSelector must return all 10.
+        let (st_l, b_l) = http_req(
+            addr,
+            "GET",
+            "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations?labelSelector=e2e-list-test-uuid%3Duuid-42",
+            None,
+        )
+        .await;
+        assert_eq!(st_l, 200, "{b_l}");
+        let list_v: Value = serde_json::from_str(&b_l).unwrap();
+        assert_eq!(list_v["items"].as_array().unwrap().len(), 10);
+
+        // Creating a matching ConfigMap must be denied (403).
+        let bad_cm = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": { "name": "blocked-cm", "labels": { "deny-me": "true" } }
+        });
+        let (st_deny, b_deny) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some(&bad_cm.to_string()),
+        )
+        .await;
+        assert_eq!(st_deny, 403, "{b_deny}");
+        assert!(b_deny.contains("denied"), "{b_deny}");
+
+        // DeleteCollection with labelSelector must remove all 10 from both store and AdmissionRegistry.
+        let (st_dc, b_dc) = http_req(
+            addr,
+            "DELETE",
+            "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations?labelSelector=e2e-list-test-uuid%3Duuid-42",
+            None,
+        )
+        .await;
+        assert_eq!(st_dc, 200, "{b_dc}");
+
+        // Now creating the ConfigMap must succeed.
+        let (st_ok, b_ok) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some(&bad_cm.to_string()),
+        )
+        .await;
+        assert_eq!(st_ok, 201, "{b_ok}");
+
+        // Fail-closed unreachable webhook must return 500 InternalError (not 403 Forbidden).
+        let fc = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": { "name": "fail-closed-wh" },
+            "webhooks": [{
+                "name": "fail-closed.k8s.io",
+                "admissionReviewVersions": ["v1"],
+                "sideEffects": "None",
+                "failurePolicy": "Fail",
+                "clientConfig": { "url": "http://127.0.0.1:1/unreachable" },
+                "rules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "operations": ["CREATE"],
+                    "resources": ["configmaps"]
+                }],
+                "objectSelector": {
+                    "matchLabels": { "trigger-fail-closed": "true" }
+                }
+            }]
+        });
+        let (st_fc_cfg, b_fc_cfg) = http_req(
+            addr,
+            "POST",
+            "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations",
+            Some(&fc.to_string()),
+        )
+        .await;
+        assert_eq!(st_fc_cfg, 201, "{b_fc_cfg}");
+
+        let fc_cm = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": { "name": "fc-cm", "labels": { "trigger-fail-closed": "true" } }
+        });
+        let (st_fc, b_fc) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some(&fc_cm.to_string()),
+        )
+        .await;
+        assert_eq!(
+            st_fc, 500,
+            "fail-closed webhook must return 500 InternalError: {b_fc}"
+        );
+        let fc_err: Value = serde_json::from_str(&b_fc).unwrap();
+        assert_eq!(fc_err["reason"], "InternalError");
+
+        // DELETE admission + pods/attach CONNECT admission + cluster-scoped CRD namespaceSelector.
+        let del_attach_wh = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": { "name": "del-attach-crd-wh" },
+            "webhooks": [{
+                "name": "deny-del-attach-crd.k8s.io",
+                "admissionReviewVersions": ["v1"],
+                "sideEffects": "None",
+                "failurePolicy": "Fail",
+                "clientConfig": { "url": wh_url },
+                "namespaceSelector": { "matchLabels": { "nonexistent-ns-label": "true" } },
+                "rules": [
+                    {
+                        "apiGroups": ["apiextensions.k8s.io"],
+                        "apiVersions": ["v1"],
+                        "operations": ["CREATE"],
+                        "resources": ["customresourcedefinitions"]
+                    }
+                ]
+            }, {
+                "name": "deny-del-and-attach.k8s.io",
+                "admissionReviewVersions": ["v1"],
+                "sideEffects": "None",
+                "failurePolicy": "Fail",
+                "clientConfig": { "url": wh_url },
+                "rules": [
+                    {
+                        "apiGroups": [""],
+                        "apiVersions": ["v1"],
+                        "operations": ["DELETE"],
+                        "resources": ["configmaps"]
+                    },
+                    {
+                        "apiGroups": [""],
+                        "apiVersions": ["v1"],
+                        "operations": ["CONNECT"],
+                        "resources": ["pods/attach"]
+                    }
+                ]
+            }]
+        });
+        let (st_da, b_da) = http_req(
+            addr,
+            "POST",
+            "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations",
+            Some(&del_attach_wh.to_string()),
+        )
+        .await;
+        assert_eq!(st_da, 201, "{b_da}");
+
+        // DELETE on configmap must be denied by webhook.
+        let (st_del, b_del) = http_req(
+            addr,
+            "DELETE",
+            "/api/v1/namespaces/default/configmaps/blocked-cm",
+            None,
+        )
+        .await;
+        assert_eq!(st_del, 403, "DELETE must be admitted by webhook: {b_del}");
+
+        // CONNECT on pods/attach must be denied by webhook.
+        let (st_att, b_att) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods/demo-pod/attach?container=c",
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_att, 403,
+            "pods/attach must be admitted by webhook: {b_att}"
+        );
+
+        // Cluster-scoped CRD creation must NOT be excluded by namespaceSelector.
+        let denied_crd = json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": { "name": "blocked.deny.example.com" },
+            "spec": {
+                "group": "deny.example.com",
+                "scope": "Namespaced",
+                "names": { "plural": "blocked", "kind": "Blocked" },
+                "versions": [{ "name": "v1", "served": true, "storage": true }]
+            }
+        });
+        let (st_crd, b_crd) = http_req(
+            addr,
+            "POST",
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            Some(&denied_crd.to_string()),
+        )
+        .await;
+        assert_eq!(
+            st_crd, 403,
+            "cluster-scoped CRD must be admitted despite namespaceSelector: {b_crd}"
+        );
+
+        let _ = wh_stop.send(());
         let _ = tx.send(());
         let _ = srv.await;
     }

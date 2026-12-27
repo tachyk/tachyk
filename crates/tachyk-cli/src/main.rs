@@ -491,14 +491,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             cluster_cidr,
             node_cidr_mask_size,
         } => {
+            let fips = tachyk_security::validate_fips_startup()?;
             let node_cidr_cfg =
                 tachyk_compat::node_cidr::NodeCidrConfig::new(&cluster_cidr, node_cidr_mask_size)?;
             tachyk_compat::node_cidr::configure_node_cidrs(node_cidr_cfg);
             let caps = tachyk_api::probe_and_apply_process_tuning(mlock);
             let endpoint = Endpoint::parse(&listen)?;
+            let kms = tachyk_wal::kms_from_env()?;
             let wal_cfg = tachyk_wal::WalConfig {
                 pin_writer_core: pin_cores,
                 enable_io_uring: !disable_io_uring,
+                kms,
                 ..tachyk_wal::WalConfig::default()
             };
             let cfg = StoreConfig {
@@ -509,11 +512,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let store = Arc::new(Store::open(&cli.data_dir, cfg)?);
             let mut raft_shutdown_tx: Option<tokio::sync::oneshot::Sender<()>> = None;
             let mut raft_handle: Option<tokio::task::JoinHandle<()>> = None;
-            let tls_cfg = match (&cli.tls_cert, &cli.tls_key, &tls_client_ca) {
+            let (tls_cfg, _cert_rotator) = match (&cli.tls_cert, &cli.tls_key, &tls_client_ca) {
                 (Some(c), Some(k), Some(ca)) => {
-                    Some(tachyk_security::build_server_tls_config(c, k, ca)?)
+                    let (cfg, resolver) =
+                        tachyk_security::build_reloadable_server_tls_config(c, k, ca)?;
+                    let rotator = tachyk_security::CertRotator::spawn(
+                        resolver,
+                        std::time::Duration::from_secs(30),
+                        None,
+                    );
+                    (Some(cfg), Some(rotator))
                 }
-                (None, None, None) => None,
+                (None, None, None) => (None, None),
                 _ => {
                     return Err(
                         "mTLS requires all three of --tls-cert, --tls-key, and --tls-client-ca"
@@ -574,7 +584,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let bound = server.local_endpoint()?;
             let wr = store.wal_runtime();
             println!(
-                "tachyk serve listening on {bound} (data_dir={}, raft={:?}, scheduler={scheduler}, durable_bindings={durable_bindings}, wal={}, fallocate={}, reuseport={}, quickack={}, timerslack={}, mlock={})",
+                "tachyk serve listening on {bound} (data_dir={}, raft={:?}, scheduler={scheduler}, durable_bindings={durable_bindings}, wal={}, fallocate={}, reuseport={}, quickack={}, timerslack={}, mlock={}, fips={})",
                 cli.data_dir.display(),
                 node_id,
                 wr.backend,
@@ -582,7 +592,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 caps.reuseport,
                 caps.quickack,
                 caps.timerslack_1ns,
-                caps.mlock
+                caps.mlock,
+                fips.enabled
             );
             let _ = std::io::stdout().flush();
 

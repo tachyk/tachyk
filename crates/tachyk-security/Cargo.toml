@@ -4,11 +4,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Enforces FIPS 140-3 TLS 1.3 cipher suites (AES-256-GCM / AES-128-GCM) and NIST curves.
+fips = []
+# Additionally compiles the validated AWS-LC FIPS C module (requires cmake, go, and bindgen).
+fips-module = ["fips", "rustls/fips"]
+
 [dependencies]
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

@@ -1,6 +1,8 @@
 pub mod audit;
 pub mod certs;
+pub mod fips;
 pub mod rbac;
+pub mod rotation;
 
 pub use audit::AuditLogger;
 pub use certs::{
@@ -9,4 +11,13 @@ pub use certs::{
     generate_cluster_tls_bundle, generate_root_ca_pem, init_cluster_certs,
     install_default_crypto_provider, issue_client_cert, issue_pod_certificate_pem,
 };
+pub use fips::{
+    FIPS_COMPILED, FIPS_MODULE_COMPILED, FipsStatus, active_crypto_provider,
+    active_protocol_versions, check_algorithm_allowed, check_algorithm_fips_strict,
+    fips_crypto_provider, fips_status, validate_fips_startup,
+};
 pub use rbac::{PolicyRule, RbacEngine, Role, RoleBinding, Verb};
+pub use rotation::{
+    AutoRenewConfig, CertRotator, ReloadableCertResolver, build_reloadable_client_tls_config,
+    build_reloadable_server_tls_config,
+};

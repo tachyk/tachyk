@@ -2100,7 +2100,12 @@ fn decode_volume(buf: &[u8]) -> Result<Value, String> {
                                                                     )?,
                                                                 );
                                                             }
-                                                            (4, 0) => {
+                                                            (4, 2) => insert_non_empty(
+                                                                &mut cm,
+                                                                "path",
+                                                                cr.read_string()?,
+                                                            ),
+                                                            (5, 0) => {
                                                                 cm.insert(
                                                                     "optional".to_string(),
                                                                     Value::Bool(
@@ -2108,11 +2113,6 @@ fn decode_volume(buf: &[u8]) -> Result<Value, String> {
                                                                     ),
                                                                 );
                                                             }
-                                                            (5, 2) => insert_non_empty(
-                                                                &mut cm,
-                                                                "path",
-                                                                cr.read_string()?,
-                                                            ),
                                                             _ => cr.skip_field(cwt)?,
                                                         }
                                                     }
@@ -6460,10 +6460,10 @@ fn decode_csr(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
                                 Value::String(BASE64_STD.encode(bytes)),
                             );
                         }
-                        (2, 2) => usages.push(Value::String(sr.read_string()?)),
-                        (3, 2) => insert_non_empty(&mut spec, "username", sr.read_string()?),
-                        (4, 2) => insert_non_empty(&mut spec, "uid", sr.read_string()?),
-                        (5, 2) => groups.push(Value::String(sr.read_string()?)),
+                        (2, 2) => insert_non_empty(&mut spec, "username", sr.read_string()?),
+                        (3, 2) => insert_non_empty(&mut spec, "uid", sr.read_string()?),
+                        (4, 2) => groups.push(Value::String(sr.read_string()?)),
+                        (5, 2) => usages.push(Value::String(sr.read_string()?)),
                         (7, 2) => insert_non_empty(&mut spec, "signerName", sr.read_string()?),
                         (8, 0) => {
                             spec.insert(
@@ -6510,8 +6510,7 @@ fn decode_csr(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
                                             );
                                         }
                                     }
-                                    (5, 2) => insert_non_empty(&mut c, "status", cr.read_string()?),
-                                    (6, 2) => {
+                                    (5, 2) => {
                                         if let Some(ts) = decode_time_rfc3339(cr.read_bytes()?)? {
                                             c.insert(
                                                 "lastTransitionTime".to_string(),
@@ -6519,6 +6518,7 @@ fn decode_csr(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
                                             );
                                         }
                                     }
+                                    (6, 2) => insert_non_empty(&mut c, "status", cr.read_string()?),
                                     _ => cr.skip_field(cwt)?,
                                 }
                             }
@@ -8009,5 +8009,104 @@ mod tests {
             pod["spec"]["hostAliases"][0]["hostnames"],
             json!(["foo", "bar"])
         );
+    }
+
+    #[test]
+    fn decodes_cluster_trust_bundle_projection_path_and_optional() {
+        // ClusterTrustBundleProjection: 1=name, 2=signerName, 4=path (bytes), 5=optional (varint)
+        let mut ctb = Vec::new();
+        write_bytes_field(&mut ctb, 1, b"bundle-a");
+        write_bytes_field(&mut ctb, 4, b"trust-anchors.pem");
+        write_varint(&mut ctb, 5 << 3);
+        write_varint(&mut ctb, 1);
+
+        let mut vp = Vec::new();
+        write_bytes_field(&mut vp, 5, &ctb);
+
+        let mut proj = Vec::new();
+        write_bytes_field(&mut proj, 1, &vp);
+
+        let mut vs = Vec::new();
+        write_bytes_field(&mut vs, 26, &proj);
+
+        let mut vol = Vec::new();
+        write_bytes_field(&mut vol, 1, b"ctb-vol");
+        write_bytes_field(&mut vol, 2, &vs);
+
+        let mut pod_spec = Vec::new();
+        write_bytes_field(&mut pod_spec, 1, &vol);
+
+        let mut meta = Vec::new();
+        write_bytes_field(&mut meta, 1, b"pod-ctb");
+
+        let mut pod_raw = Vec::new();
+        write_bytes_field(&mut pod_raw, 1, &meta);
+        write_bytes_field(&mut pod_raw, 2, &pod_spec);
+
+        let mut tm = Vec::new();
+        write_bytes_field(&mut tm, 1, b"v1");
+        write_bytes_field(&mut tm, 2, b"Pod");
+        let mut unk = Vec::new();
+        write_bytes_field(&mut unk, 1, &tm);
+        write_bytes_field(&mut unk, 2, &pod_raw);
+        let mut body = b"k8s\x00".to_vec();
+        body.extend_from_slice(&unk);
+
+        let decoded = decode_k8s_protobuf(&body, "v1", "Pod").unwrap();
+        let ctb_val =
+            &decoded["spec"]["volumes"][0]["projected"]["sources"][0]["clusterTrustBundle"];
+        assert_eq!(ctb_val["name"], "bundle-a");
+        assert_eq!(ctb_val["path"], "trust-anchors.pem");
+        assert_eq!(ctb_val["optional"], true);
+    }
+
+    #[test]
+    fn decodes_csr_spec_and_approval_condition_wire_numbers() {
+        // CertificateSigningRequestSpec: 1=request, 2=username, 3=uid, 4=groups, 5=usages, 7=signerName
+        let mut spec = Vec::new();
+        write_bytes_field(&mut spec, 1, b"CSR-BYTES");
+        write_bytes_field(&mut spec, 2, b"system:admin");
+        write_bytes_field(&mut spec, 3, b"uid-1");
+        write_bytes_field(&mut spec, 4, b"system:masters");
+        write_bytes_field(&mut spec, 5, b"client auth");
+        write_bytes_field(&mut spec, 7, b"example.com/signer");
+
+        // CertificateSigningRequestCondition: 1=type, 2=reason, 3=message, 6=status ("True")
+        let mut cond = Vec::new();
+        write_bytes_field(&mut cond, 1, b"Approved");
+        write_bytes_field(&mut cond, 2, b"E2E");
+        write_bytes_field(&mut cond, 3, b"Set from test");
+        write_bytes_field(&mut cond, 6, b"True");
+
+        let mut status = Vec::new();
+        write_bytes_field(&mut status, 1, &cond);
+
+        let mut meta = Vec::new();
+        write_bytes_field(&mut meta, 1, b"test-csr");
+
+        let mut csr_raw = Vec::new();
+        write_bytes_field(&mut csr_raw, 1, &meta);
+        write_bytes_field(&mut csr_raw, 2, &spec);
+        write_bytes_field(&mut csr_raw, 3, &status);
+
+        let mut tm = Vec::new();
+        write_bytes_field(&mut tm, 1, b"certificates.k8s.io/v1");
+        write_bytes_field(&mut tm, 2, b"CertificateSigningRequest");
+        let mut unk = Vec::new();
+        write_bytes_field(&mut unk, 1, &tm);
+        write_bytes_field(&mut unk, 2, &csr_raw);
+        let mut body = b"k8s\x00".to_vec();
+        body.extend_from_slice(&unk);
+
+        let decoded =
+            decode_k8s_protobuf(&body, "certificates.k8s.io/v1", "CertificateSigningRequest")
+                .unwrap();
+        assert_eq!(decoded["spec"]["username"], "system:admin");
+        assert_eq!(decoded["spec"]["uid"], "uid-1");
+        assert_eq!(decoded["spec"]["groups"][0], "system:masters");
+        assert_eq!(decoded["spec"]["usages"][0], "client auth");
+        assert_eq!(decoded["spec"]["signerName"], "example.com/signer");
+        assert_eq!(decoded["status"]["conditions"][0]["type"], "Approved");
+        assert_eq!(decoded["status"]["conditions"][0]["status"], "True");
     }
 }
