@@ -4448,11 +4448,11 @@ mod tests {
         };
         assert!(
             err.contains("context deadline exceeded"),
-            "expected context deadline exceeded, got: {err}"
+            "expected context deadline exceeded"
         );
         assert!(
             err.contains("/always-allow-delay-5s?timeout=1s"),
-            "expected webhook path with ?timeout=1s, got: {err}"
+            "expected webhook path with ?timeout=1s"
         );
         server.abort();
     }
