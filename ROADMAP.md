@@ -44,9 +44,9 @@ Larger changes that remove userspace overhead and external command dependencies.
 | Item | Change | Status |
 | --- | --- | --- |
 | 2.1 | Pure-Rust `AF_NETLINK` `rtnetlink` client (`RTM_GETLINK`, `RTM_GETROUTE`, `RTM_NEWLINK`) and `nf_tables` netlink prober + atomic batch wire encoder in `tachyk-net`, keeping command execution as a probed fallback | Shipped |
-| 2.1b | Full cutover of `overlay.rs` VXLAN/WireGuard peer mutations and `service_proxy.rs` DNAT rule commits onto the pure-Rust netlink client | Remaining |
-| 2.2 | eBPF Service load balancing for ClusterIP and NodePort through `cgroup/connect4` / `connect6` and `sockops` programs written with `aya`, with fallback to netlink nf_tables | Planned |
-| 2.3 | eBPF NetworkPolicy enforcement on TCX hooks (TC on older kernels) or cgroup hooks, driven by the existing policy verdicts, and passing NetworkPolicy conformance | Planned |
+| 2.1b | Full cutover of `overlay.rs` VXLAN/WireGuard peer mutations (`NetlinkExecutor`, `rtnetlink` + WireGuard `NETLINK_GENERIC`) and `service_proxy.rs` atomic `nf_tables` DNAT rule commits onto the pure-Rust netlink client, with command execution as a probed fallback | Shipped |
+| 2.2 | Pure-Rust eBPF Service load balancing for ClusterIP and NodePort (`cgroup/connect4`, `cgroup/connect6`, `sockops`) via `tachyk net --ebpf-lb`, with automatic fallback to netlink `nf_tables` and Prometheus metrics | Shipped |
+| 2.3 | Pure-Rust eBPF NetworkPolicy enforcement on TCX/TC or `cgroup_skb` hooks via `tachyk net --ebpf-policy`, driven by `NetworkPolicyEngine` verdicts with automatic fallback, Prometheus metrics, and NetworkPolicy conformance suite | Shipped |
 | 2.4 | Bring-Your-Own-CNI (`--cni=external`, `--cni-conf-dir`, `--cni-bin-dir`) with full CNI 1.0.0 `.conflist` chaining, reverse-order `DEL` rollback, dual-stack result parsing, Prometheus counters, and pure-Rust conformance suite | Shipped |
 | 2.4 | `composefs` / `EROFS` image store (`--image-store auto|composefs|overlayfs`) with `fs-verity`, pure-Rust EROFS v1 builder, shared SHA-256 content-addressed backing store, automatic `overlayfs` fallback, and Prometheus metrics | Shipped |
 | 2.5 | idmapped mounts (`open_tree` + `mount_setattr` + `MOUNT_ATTR_IDMAP`) for `fsGroup` volume ownership with automatic `chown` fallback and `tachyk_volume_idmap_total` metrics | Shipped |
