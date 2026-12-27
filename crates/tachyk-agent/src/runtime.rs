@@ -306,6 +306,117 @@ pub struct PodHostAlias {
     pub hostnames: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContainerCgroupResources {
+    #[serde(default)]
+    pub cpu_request_millis: Option<u64>,
+    #[serde(default)]
+    pub cpu_limit_millis: Option<u64>,
+    #[serde(default)]
+    pub memory_request_bytes: Option<u64>,
+    #[serde(default)]
+    pub memory_limit_bytes: Option<u64>,
+}
+
+/// Converts Kubernetes CPU millicores request to OCI Linux CPU shares (range 2..=262144).
+pub fn k8s_cpu_millis_to_oci_shares(millis: u64) -> u64 {
+    ((millis.saturating_mul(1024)) / 1000).clamp(2, 262_144)
+}
+
+/// Builds an OCI `linux.resources` JSON object for container launch.
+/// Returns `None` when no CPU or memory constraints are configured.
+pub fn build_oci_linux_resources_json(res: &ContainerCgroupResources) -> Option<String> {
+    let mut cpu_fields = Vec::new();
+    if let Some(req_m) = res.cpu_request_millis.filter(|&v| v > 0) {
+        cpu_fields.push(format!(r#""shares": {}"#, k8s_cpu_millis_to_oci_shares(req_m)));
+    }
+    if let Some(lim_m) = res.cpu_limit_millis.filter(|&v| v > 0) {
+        let quota = lim_m.saturating_mul(100);
+        cpu_fields.push(format!(r#""quota": {quota}, "period": 100000"#));
+    }
+    let mut mem_fields = Vec::new();
+    if let Some(lim_b) = res.memory_limit_bytes.filter(|&v| v > 0) {
+        mem_fields.push(format!(r#""limit": {lim_b}"#));
+    }
+    if let Some(req_b) = res.memory_request_bytes.filter(|&v| v > 0) {
+        mem_fields.push(format!(r#""reservation": {req_b}"#));
+    }
+    let mut parts = Vec::new();
+    if !cpu_fields.is_empty() {
+        parts.push(format!(r#""cpu": {{ {} }}"#, cpu_fields.join(", ")));
+    }
+    if !mem_fields.is_empty() {
+        parts.push(format!(r#""memory": {{ {} }}"#, mem_fields.join(", ")));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("{{ {} }}", parts.join(", ")))
+    }
+}
+
+/// Builds an OCI `LinuxResources` JSON payload for `crun update --resources -`.
+/// Explicitly resets removed limits (`quota: -1`, `memory.limit: -1`) so cgroup v2
+/// `cpu.max` and `memory.max` return to `max` on limit removal.
+pub fn build_oci_update_resources_json(res: &ContainerCgroupResources) -> String {
+    let shares = res
+        .cpu_request_millis
+        .filter(|&v| v > 0)
+        .map(k8s_cpu_millis_to_oci_shares)
+        .unwrap_or(2);
+    let quota: i64 = res
+        .cpu_limit_millis
+        .filter(|&v| v > 0)
+        .map(|m| (m.saturating_mul(100)).min(i64::MAX as u64) as i64)
+        .unwrap_or(-1);
+    let mem_limit: i64 = res
+        .memory_limit_bytes
+        .filter(|&v| v > 0)
+        .map(|b| b.min(i64::MAX as u64) as i64)
+        .unwrap_or(-1);
+    let mut mem_parts = vec![format!(r#""limit": {mem_limit}"#)];
+    if let Some(req_b) = res.memory_request_bytes.filter(|&v| v > 0) {
+        mem_parts.push(format!(r#""reservation": {req_b}"#));
+    }
+    format!(
+        r#"{{ "cpu": {{ "shares": {shares}, "quota": {quota}, "period": 100000 }}, "memory": {{ {} }} }}"#,
+        mem_parts.join(", ")
+    )
+}
+
+/// Applies an in-place cgroup resource update to a running OCI container via `<oci_bin> update`.
+pub async fn apply_oci_cgroup_update(
+    oci_bin: &str,
+    oci_root: Option<&str>,
+    container_id: &str,
+    res: &ContainerCgroupResources,
+) -> io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let payload = build_oci_update_resources_json(res);
+    let mut cmd = tokio::process::Command::new(oci_bin);
+    if let Some(root) = oci_root.filter(|s| !s.is_empty()) {
+        cmd.args(["--root", root]);
+    }
+    cmd.args(["update", "--resources", "-", container_id]);
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+    let out = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "oci update timed out"))??;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(io::Error::other(format!("oci update failed: {}", err.trim())));
+    }
+    Ok(())
+}
+
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContainerVolumeMount {
     pub name: String,
@@ -1344,6 +1455,27 @@ pub fn build_oci_config_json(
         r#"      { "type": "uts" }"#.to_string(),
         r#"      { "type": "mount" }"#.to_string(),
     ];
+    if euid == 0 {
+        namespaces.push(r#"      { "type": "cgroup" }"#.to_string());
+        mounts.push(
+            r#"    {
+      "destination": "/sys/fs/cgroup",
+      "type": "cgroup",
+      "source": "cgroup",
+      "options": ["nosuid", "noexec", "nodev", "relatime", "ro"]
+    }"#
+            .to_string(),
+        );
+    }
+    let resources_block = if euid == 0
+        && let Some(raw_res) = pod.runtime_spec.env.get("TACHYK_CONTAINER_RESOURCES_JSON")
+        && let Ok(parsed_res) = serde_json::from_str::<ContainerCgroupResources>(raw_res)
+        && let Some(res_json) = build_oci_linux_resources_json(&parsed_res)
+    {
+        format!(",\n    \"resources\": {res_json}")
+    } else {
+        String::new()
+    };
     let mappings_block = if euid != 0 {
         namespaces.push(r#"      { "type": "user" }"#.to_string());
         format!(
@@ -1400,7 +1532,7 @@ pub fn build_oci_config_json(
   "linux": {{
     "namespaces": [
 {}
-    ]{}
+    ]{}{}
   }}
 }}
 "#,
@@ -1430,6 +1562,7 @@ pub fn build_oci_config_json(
             ",
 "
         ),
+        resources_block,
         mappings_block
     )
 }
@@ -2026,6 +2159,35 @@ mod oci_tests {
         assert!(!cfg.contains("TACHYK_POD_VOLUMES_DIR"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn oci_cgroup_resources_json_formats_cpu_and_memory_bounds() {
+        let res = ContainerCgroupResources {
+            cpu_request_millis: Some(100),
+            cpu_limit_millis: Some(250),
+            memory_request_bytes: Some(64 * 1024 * 1024),
+            memory_limit_bytes: Some(128 * 1024 * 1024),
+        };
+        let launch_json = build_oci_linux_resources_json(&res).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&launch_json).unwrap();
+        assert_eq!(v["cpu"]["shares"], 102);
+        assert_eq!(v["cpu"]["quota"], 25000);
+        assert_eq!(v["cpu"]["period"], 100000);
+        assert_eq!(v["memory"]["limit"], 128 * 1024 * 1024);
+        assert_eq!(v["memory"]["reservation"], 64 * 1024 * 1024);
+
+        let cleared = ContainerCgroupResources {
+            cpu_request_millis: Some(50),
+            cpu_limit_millis: None,
+            memory_request_bytes: None,
+            memory_limit_bytes: None,
+        };
+        let upd: serde_json::Value =
+            serde_json::from_str(&build_oci_update_resources_json(&cleared)).unwrap();
+        assert_eq!(upd["cpu"]["shares"], 51);
+        assert_eq!(upd["cpu"]["quota"], -1);
+        assert_eq!(upd["memory"]["limit"], -1);
     }
 
     #[test]
