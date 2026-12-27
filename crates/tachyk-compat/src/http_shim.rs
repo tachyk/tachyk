@@ -324,6 +324,11 @@ fn lookup_dotted_field<'a>(obj: &'a Value, path: &str) -> Option<std::borrow::Co
         Value::Bool(true) => Some(Cow::Borrowed("true")),
         Value::Bool(false) => Some(Cow::Borrowed("false")),
         Value::Number(n) => Some(Cow::Owned(n.to_string())),
+        // Kubernetes core/v1 Event selectable field "source" maps to source.component.
+        Value::Object(map) if path == "source" => map
+            .get("component")
+            .and_then(Value::as_str)
+            .map(Cow::Borrowed),
         _ => None,
     }
 }
@@ -338,17 +343,26 @@ fn matches_field_selector(obj: &Value, selector: &str) -> bool {
             continue;
         }
         if let Some((k, v)) = e.split_once("!=") {
-            if lookup_dotted_field(obj, k.trim()).as_deref() == Some(v.trim()) {
+            let expected = v.trim();
+            let actual = lookup_dotted_field(obj, k.trim());
+            let actual_str = actual.as_deref().unwrap_or("");
+            if actual_str == expected {
                 return false;
             }
         } else if let Some((k, v)) = e.split_once("==") {
-            if lookup_dotted_field(obj, k.trim()).as_deref() != Some(v.trim()) {
+            let expected = v.trim();
+            let actual = lookup_dotted_field(obj, k.trim());
+            let actual_str = actual.as_deref().unwrap_or("");
+            if actual_str != expected {
                 return false;
             }
-        } else if let Some((k, v)) = e.split_once('=')
-            && lookup_dotted_field(obj, k.trim()).as_deref() != Some(v.trim())
-        {
-            return false;
+        } else if let Some((k, v)) = e.split_once('=') {
+            let expected = v.trim();
+            let actual = lookup_dotted_field(obj, k.trim());
+            let actual_str = actual.as_deref().unwrap_or("");
+            if actual_str != expected {
+                return false;
+            }
         }
     }
     true
@@ -9812,4 +9826,63 @@ Connection: close
         let _ = tx.send(());
         let _ = srv.await;
     }
+
+    #[tokio::test]
+    async fn event_field_selector_matches_source_component_and_log_enforces_limit_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let ev = r#"{"apiVersion":"v1","kind":"Event","metadata":{"name":"ev-1"},"involvedObject":{"kind":"Pod","name":"target-pod","namespace":"default","uid":"uid-1"},"reason":"Started","message":"started","source":{"component":"eventTest"},"type":"Normal"}"#;
+        let (st, body) = http_req(addr, "POST", "/api/v1/namespaces/default/events", Some(ev)).await;
+        assert_eq!(st, 201, "{body}");
+
+        let (st_list, body_list) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/events?fieldSelector=involvedObject.name%3Dtarget-pod%2Csource%3DeventTest%2Ctype%3DNormal",
+            None,
+        )
+        .await;
+        assert_eq!(st_list, 200, "{body_list}");
+        let list: Value = serde_json::from_str(&body_list).unwrap();
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+
+        // Pod log with limitBytes=1 must truncate to 1 byte.
+        let pod = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"log-limit-pod"},"spec":{"containers":[{"name":"app","image":"busybox:1.36"}]}}"#;
+        let (st_p, body_p) = http_req(addr, "POST", "/api/v1/namespaces/default/pods", Some(pod)).await;
+        assert_eq!(st_p, 201, "{body_p}");
+        let _ = store.put(
+            b"pod_logs/default/log-limit-pod/app".to_vec(),
+            b"line-0\nline-1\nline-2\n".to_vec(),
+        );
+        let (st_l, body_l) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/log-limit-pod/log?container=app&limitBytes=1",
+            None,
+        )
+        .await;
+        assert_eq!(st_l, 200, "{body_l}");
+        assert_eq!(body_l, "l");
+
+        let (st_l2, body_l2) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/log-limit-pod/log?container=app&tailLines=2&limitBytes=8",
+            None,
+        )
+        .await;
+        assert_eq!(st_l2, 200, "{body_l2}");
+        assert_eq!(body_l2, "line-1\nl");
+
 }
