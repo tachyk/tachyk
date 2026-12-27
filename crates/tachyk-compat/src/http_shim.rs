@@ -644,11 +644,13 @@ impl WatchHub {
         {
             return Err(oldest.revision);
         }
-        Ok(guard
+        let mut out: Vec<Arc<BroadcastWatchEvent>> = guard
             .iter()
             .filter(|ev| ev.revision > min_rev && ev.key.starts_with(prefix))
             .cloned()
-            .collect())
+            .collect();
+        out.sort_by_key(|ev| ev.revision);
+        Ok(out)
     }
 
     fn publish(&self, ev: Arc<BroadcastWatchEvent>) {
@@ -6254,11 +6256,13 @@ fn start_watch_stream(
         let _guard = ActiveStreamGuard {
             hub: Arc::clone(&state.watch_hub),
         };
-        let mut last_sent_rev: u64 = if send_initial_events {
+        let initial_cutoff_rev: u64 = if send_initial_events {
             0
         } else {
             requested_rv.unwrap_or(0)
         };
+        let mut last_sent_rev: u64 = initial_cutoff_rev;
+        let mut sent_revs: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let has_filters = !selector.is_empty() || !field_selector.is_empty();
         let is_resumed_watch = !send_initial_events && requested_rv.unwrap_or(0) > 0;
         let mut matched_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -6347,6 +6351,7 @@ fn start_watch_stream(
                     if tx.send(maybe_rewrite_watch_frame(frame, ov)).await.is_err() {
                         return;
                     }
+                    sent_revs.insert(rev);
                     if rev > last_sent_rev {
                         last_sent_rev = rev;
                     }
@@ -6381,7 +6386,7 @@ fn start_watch_stream(
                     }
                 }
                 for ev in hist_events {
-                    if ev.revision <= last_sent_rev {
+                    if ev.revision <= initial_cutoff_rev || !sent_revs.insert(ev.revision) {
                         continue;
                     }
                     if has_filters {
@@ -6497,8 +6502,15 @@ fn start_watch_stream(
                             if !raw_ev.key.starts_with(&prefix) {
                                 continue;
                             }
-                            if raw_ev.revision <= last_sent_rev {
+                            if raw_ev.revision <= initial_cutoff_rev
+                                || raw_ev.revision.saturating_add(4096) <= last_sent_rev
+                                || !sent_revs.insert(raw_ev.revision)
+                            {
                                 continue;
+                            }
+                            if sent_revs.len() > 8192 {
+                                let floor = last_sent_rev.saturating_sub(4096);
+                                sent_revs.retain(|&r| r > floor);
                             }
                             let converted_ev = if conversion_webhook.is_some() {
                                 maybe_convert_watch_event(
@@ -6590,10 +6602,13 @@ fn start_watch_stream(
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            match state.watch_hub.events_after(&prefix, last_sent_rev) {
+                            let replay_from = last_sent_rev.saturating_sub(256).max(initial_cutoff_rev);
+                            match state.watch_hub.events_after(&prefix, replay_from) {
                                 Ok(missed) => {
                                     for missed_ev in missed {
-                                        if missed_ev.revision <= last_sent_rev {
+                                        if missed_ev.revision <= initial_cutoff_rev
+                                            || !sent_revs.insert(missed_ev.revision)
+                                        {
                                             continue;
                                         }
                                         if tx
@@ -6606,7 +6621,9 @@ fn start_watch_stream(
                                         {
                                             break;
                                         }
-                                        last_sent_rev = missed_ev.revision;
+                                        if missed_ev.revision > last_sent_rev {
+                                            last_sent_rev = missed_ev.revision;
+                                        }
                                     }
                                 }
                                 Err(oldest_rev) => {
