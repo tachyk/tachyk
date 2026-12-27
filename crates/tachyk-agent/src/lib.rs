@@ -1,3 +1,4 @@
+pub mod cgroup;
 pub mod csi;
 pub mod env;
 pub mod idmap;

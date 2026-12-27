@@ -962,6 +962,8 @@ struct AgentKernelProbeCache {
     overlayfs_metacopy: bool,
     pidfd: bool,
     landlock_abi: u32,
+    seccomp: bool,
+    tcp_fastopen: bool,
     splice: bool,
 }
 
@@ -977,6 +979,8 @@ fn cached_agent_kernel_probes() -> AgentKernelProbeCache {
             overlayfs_metacopy: crate::runtime::probe_overlayfs_metacopy_supported(),
             pidfd: crate::runtime::probe_pidfd_supported(),
             landlock_abi: tachyk_api::kernel_tune::probe_landlock_abi_version(),
+            seccomp: tachyk_api::probe_seccomp_available(),
+            tcp_fastopen: tachyk_api::probe_tcp_fastopen_available(),
             splice: tachyk_net::probe_splice_available(),
         }
     })
@@ -985,6 +989,10 @@ fn cached_agent_kernel_probes() -> AgentKernelProbeCache {
 /// Renders low-cardinality Prometheus text exposition (`0.0.4`) for `tachyk-agent`.
 pub use tachyk_api::kernel_tune::{
     is_agent_landlock_enforced, is_serve_landlock_enforced, probe_landlock_abi_version,
+    probe_tcp_fastopen_available,
+};
+pub use tachyk_api::seccomp::{
+    is_agent_seccomp_enforced, is_serve_seccomp_enforced, probe_seccomp_available,
 };
 
 pub fn render_agent_prometheus(registry: &MetricsRegistry, cgroup_dir: Option<&Path>) -> String {
@@ -1008,6 +1016,8 @@ pub fn render_agent_prometheus(registry: &MetricsRegistry, cgroup_dir: Option<&P
         ("overlayfs_metacopy", probes.overlayfs_metacopy),
         ("pidfd", probes.pidfd),
         ("landlock", probes.landlock_abi > 0),
+        ("seccomp", probes.seccomp),
+        ("tcp_fastopen", probes.tcp_fastopen),
         ("splice", probes.splice),
         ("idmap", crate::idmap::probe_idmapped_mounts_available()),
     ];
@@ -1034,6 +1044,24 @@ pub fn render_agent_prometheus(registry: &MetricsRegistry, cgroup_dir: Option<&P
         out,
         "tachyk_landlock_enforced{{component=\"agent\"}} {}",
         u8::from(tachyk_api::is_agent_landlock_enforced())
+    );
+    out.push_str("# HELP tachyk_seccomp_enforced Whether Linux Seccomp-BPF syscall filtering is actively enforced (1=enforced, 0=disabled).\n");
+    out.push_str("# TYPE tachyk_seccomp_enforced gauge\n");
+    let _ = writeln!(
+        out,
+        "tachyk_seccomp_enforced{{component=\"agent\"}} {}",
+        u8::from(tachyk_api::is_agent_seccomp_enforced())
+    );
+    let (cg_ok, cg_fb) = crate::cgroup::cgroup_enforcement_totals();
+    out.push_str("# HELP tachyk_cgroup_enforcements_total Cumulative cgroup v2 resource limit enforcement operations by outcome.\n");
+    out.push_str("# TYPE tachyk_cgroup_enforcements_total counter\n");
+    let _ = writeln!(
+        out,
+        "tachyk_cgroup_enforcements_total{{result=\"enforced\"}} {cg_ok}"
+    );
+    let _ = writeln!(
+        out,
+        "tachyk_cgroup_enforcements_total{{result=\"fallback\"}} {cg_fb}"
     );
     let (idmap_ok, idmap_chown) = crate::idmap::volume_idmap_metrics();
     out.push_str("# HELP tachyk_volume_idmap_total Cumulative volume fsGroup ownership operations by method.\n");
