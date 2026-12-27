@@ -9,6 +9,15 @@ All notable changes are documented here. Format follows
 ### Changed
 - CodeQL now runs on every pull request targeting `main`, including pull requests that only change Markdown files or files under `docs/`. The `paths-ignore` filter on the `pull_request` trigger was removed so that every merged change has a CodeQL result, which the OpenSSF Scorecard SAST check measures. Pushes to `main` and the weekly scan are unchanged.
 - `cargo xtask hygiene` no longer flags the `Co-authored-by: dependabot[bot]` trailer that GitHub adds to Dependabot commits. Five squash-merged Dependabot commits on `main` carry that trailer, which made the hygiene scan fail on `main` and on every pull request. Other bot co-author trailers are still flagged.
+- Kubernetes API shim watch performance: larger HTTP/2 flow-control windows
+  (1 MiB stream, 4 MiB connection, adaptive window), a byte-level fast path
+  that updates `metadata.resourceVersion` on watch events without a full JSON
+  parse, a single parse of the stored object on PATCH, coalescing of queued
+  watch frames into chunks of up to 16 KiB, and a fixed-size sliding bitset
+  instead of a per-watcher `HashSet` for revision deduplication.
+- Watch streams keep out-of-order revisions produced by concurrent store
+  shards: each stream tracks the revisions it has already delivered, and
+  buffered history replay is sorted by revision.
 
 ### Removed
 - The proprietary enterprise crate (offline license verification, tamper-evident
