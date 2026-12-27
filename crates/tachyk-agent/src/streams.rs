@@ -758,4 +758,31 @@ mod tests {
         fwd.join().await;
         let _ = pod_srv.await;
     }
+
+    #[test]
+    fn detect_oci_container_root_finds_explicit_crun_and_runc_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let crun_root = dir.path().join("crun");
+        let cid = "tachyk-test-123";
+        std::fs::create_dir_all(crun_root.join(cid)).unwrap();
+        std::fs::write(crun_root.join(cid).join("status"), b"{}").unwrap();
+
+        let root_str = crun_root.to_str().unwrap();
+        assert_eq!(
+            detect_oci_container_root(cid, Some(root_str)).as_deref(),
+            Some(root_str)
+        );
+        assert!(is_oci_container_local(cid, Some(root_str)));
+        assert_eq!(detect_oci_container_root("missing-cid", Some(root_str)), None);
+        assert!(!is_oci_container_local("missing-cid", Some(root_str)));
+
+        let runc_root = dir.path().join("runc");
+        std::fs::create_dir_all(runc_root.join("runc-cid")).unwrap();
+        std::fs::write(runc_root.join("runc-cid").join("state.json"), b"{}").unwrap();
+        let runc_str = runc_root.to_str().unwrap();
+        assert_eq!(
+            detect_oci_container_root("runc-cid", Some(runc_str)).as_deref(),
+            Some(runc_str)
+        );
+    }
 }

@@ -227,7 +227,7 @@ fn pod_is_terminated(pod: &Value) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn has_real_nodes(store: &Store) -> bool {
-    !store.list_prefix(b"k8s/v1/nodes/").is_empty()
+    !store.list_prefix(b"nodes/").is_empty()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1010,12 +1010,7 @@ fn reconcile_replicaset_or_rc(
 // Deployment (RollingUpdate, Revision Rollback, ReplicaSet Management)
 // ---------------------------------------------------------------------------
 
-fn parse_int_or_percent(
-    val: Option<&Value>,
-    total: i64,
-    default_pct: i64,
-    round_up: bool,
-) -> i64 {
+fn parse_int_or_percent(val: Option<&Value>, total: i64, default_pct: i64, round_up: bool) -> i64 {
     let pct_to_int = |pct: i64| -> i64 {
         let p = pct.clamp(0, 100);
         if round_up {
@@ -4089,18 +4084,7 @@ mod tests {
                 serde_json::to_vec(&ns_obj).unwrap(),
             )
             .unwrap();
-        let node_obj = json!({
-            "apiVersion": "v1",
-            "kind": "Node",
-            "metadata": { "name": "node-1" },
-            "status": { "conditions": [{ "type": "Ready", "status": "True" }] }
-        });
-        store
-            .put(
-                b"k8s/v1/nodes/_cluster/node-1".to_vec(),
-                serde_json::to_vec(&node_obj).unwrap(),
-            )
-            .unwrap();
+        store.put(b"nodes/node-1".to_vec(), b"{}".to_vec()).unwrap();
 
         let dep_v1 = json!({
             "apiVersion": "apps/v1",
@@ -4117,16 +4101,42 @@ mod tests {
             }
         });
         let dep_key = store_key("apps/v1", "deployments", Some("default"), "rollover");
-        store.put(dep_key.as_bytes().to_vec(), serde_json::to_vec(&dep_v1).unwrap()).unwrap();
-        reconcile_workload(&store, &registry, "apps/v1", "deployments", "default", "rollover", "2026-01-01T00:00:00Z");
+        store
+            .put(
+                dep_key.as_bytes().to_vec(),
+                serde_json::to_vec(&dep_v1).unwrap(),
+            )
+            .unwrap();
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "deployments",
+            "default",
+            "rollover",
+            "2026-01-01T00:00:00Z",
+        );
 
         // Update template to v2 while v1 pod is still unready (Pending/not Ready).
         let mut dep_v2 = get_json(&store, &dep_key).unwrap();
         dep_v2["metadata"]["generation"] = json!(2);
         dep_v2["spec"]["template"]["metadata"]["labels"]["v"] = json!("2");
         dep_v2["spec"]["template"]["spec"]["containers"][0]["image"] = json!("good-image:v2");
-        store.put(dep_key.as_bytes().to_vec(), serde_json::to_vec(&dep_v2).unwrap()).unwrap();
-        reconcile_workload(&store, &registry, "apps/v1", "deployments", "default", "rollover", "2026-01-01T00:00:01Z");
+        store
+            .put(
+                dep_key.as_bytes().to_vec(),
+                serde_json::to_vec(&dep_v2).unwrap(),
+            )
+            .unwrap();
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "deployments",
+            "default",
+            "rollover",
+            "2026-01-01T00:00:01Z",
+        );
 
         let rs_prefix = store_prefix("apps/v1", "replicasets", Some("default"));
         let rses = list_json(&store, &rs_prefix);
@@ -4139,5 +4149,4 @@ mod tests {
             );
         }
     }
-
 }

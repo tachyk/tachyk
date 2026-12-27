@@ -1035,7 +1035,7 @@ pub(crate) struct ContinueToken {
     pub(crate) last_key: Option<String>,
 }
 
-/// Encodes a base64url list pagination continue token with timestamp and optional last-key cursor.
+/// Encodes a base64url list pagination continue token with timestamp and optional last-key marker.
 pub(crate) fn encode_continue_token_with_key(
     rv: u64,
     offset: usize,

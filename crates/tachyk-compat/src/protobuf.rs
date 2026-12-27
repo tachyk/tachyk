@@ -8590,8 +8590,17 @@ mod tests {
         let mut env = b"k8s\0".to_vec();
         env.extend_from_slice(&unk);
 
-        let v = decode_request_body(Some("application/vnd.kubernetes.protobuf"), &env, "v1", "Service").unwrap();
-        assert_eq!(v["status"]["loadBalancer"]["ingress"][0]["ip"], "203.0.113.1");
+        let v = decode_request_body(
+            Some("application/vnd.kubernetes.protobuf"),
+            &env,
+            "v1",
+            "Service",
+        )
+        .unwrap();
+        assert_eq!(
+            v["status"]["loadBalancer"]["ingress"][0]["ip"],
+            "203.0.113.1"
+        );
         assert_eq!(v["status"]["conditions"][0]["type"], "StatusUpdate");
         assert_eq!(v["status"]["conditions"][0]["status"], "True");
         assert_eq!(v["status"]["conditions"][0]["reason"], "E2E");
@@ -8669,8 +8678,13 @@ mod tests {
         let mut env = b"k8s\0".to_vec();
         env.extend_from_slice(&unk);
 
-        let v = decode_request_body(Some("application/vnd.kubernetes.protobuf"), &env, "v1", "Pod")
-            .unwrap();
+        let v = decode_request_body(
+            Some("application/vnd.kubernetes.protobuf"),
+            &env,
+            "v1",
+            "Pod",
+        )
+        .unwrap();
         let oref = &v["metadata"]["ownerReferences"][0];
         assert_eq!(oref["apiVersion"], "apps/v1");
         assert_eq!(oref["kind"], "ReplicaSet");
@@ -8679,5 +8693,4 @@ mod tests {
         assert_eq!(oref["controller"], true);
         assert_eq!(oref["blockOwnerDeletion"], true);
     }
-
 }
