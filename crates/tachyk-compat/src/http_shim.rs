@@ -24,6 +24,7 @@ use crate::crd::{
     CRD_GROUP_VERSION, CRD_PLURAL, CrdRegistry, apply_schema_defaults, populate_crd_status,
     validate_cr_against_schema,
 };
+use crate::hpa::{HpaControllerState, spawn_hpa_controller};
 use crate::lifecycle::{
     FOREGROUND_DELETION_FINALIZER, PropagationPolicy, add_finalizer, cascade_delete_dependents,
     extract_owner_uids, extract_uid, has_deletion_timestamp, has_finalizers,
@@ -135,6 +136,10 @@ pub struct HttpShimConfig {
     pub metrics_registry: Arc<MetricsRegistry>,
     /// Background interval for sampling host/container metrics (default 15s).
     pub metrics_sample_interval: Duration,
+    /// Background interval for the active HPA reconciler loop (default 15s).
+    pub hpa_sync_interval: Duration,
+    /// Side-channel HPA stabilization state shared across reconciliations.
+    pub hpa_state: Arc<HpaControllerState>,
 }
 
 impl Default for HttpShimConfig {
@@ -148,6 +153,8 @@ impl Default for HttpShimConfig {
             endpoint_registry: EndpointRegistry::new(),
             metrics_registry: MetricsRegistry::new(),
             metrics_sample_interval: Duration::from_secs(15),
+            hpa_sync_interval: Duration::from_secs(15),
+            hpa_state: HpaControllerState::new(),
         }
     }
 }
@@ -1146,6 +1153,13 @@ where
         Arc::clone(&config.metrics_registry),
         config.metrics_sample_interval,
     );
+    let hpa_stop = spawn_hpa_controller(
+        Arc::clone(&store),
+        Arc::clone(&config.endpoint_registry),
+        Arc::clone(&config.metrics_registry),
+        Arc::clone(&config.hpa_state),
+        config.hpa_sync_interval,
+    );
     let watch_hub = WatchHub::new();
     let pump_stop = watch_hub.spawn_pump(Arc::clone(&store), Arc::clone(&crds));
     let explicit_tls_acceptor = config.tls_config.as_ref().map(|cfg| {
@@ -1244,6 +1258,7 @@ where
             }
         }
     }
+    let _ = hpa_stop.send(());
     let _ = metrics_stop.send(());
     let _ = cron_stop_tx.send(());
     let _ = pump_stop.send(());

@@ -4,6 +4,7 @@ mod auth_review;
 mod bootstrap;
 mod controllers;
 mod crd;
+pub mod hpa;
 pub mod http_shim;
 mod lifecycle;
 pub mod metrics_api;
