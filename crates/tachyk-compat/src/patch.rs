@@ -164,26 +164,40 @@ fn merge_keyed_array(target: &mut Vec<Value>, patch: &[Value], merge_key: &str) 
             .collect();
         return;
     }
+    // Match Kubernetes strategicpatch: items present in the patch come first (merged with
+    // any existing item sharing the same merge key), followed by untouched target items.
+    let mut merged: Vec<Value> = Vec::with_capacity(target.len() + patch.len());
+    let mut consumed = vec![false; target.len()];
     for p_item in patch {
         let Some(p_key) = p_item.get(merge_key) else {
-            target.push(strip_patch_directives(p_item));
+            merged.push(strip_patch_directives(p_item));
             continue;
         };
         let existing_idx = target
             .iter()
-            .position(|t_item| t_item.get(merge_key) == Some(p_key));
+            .enumerate()
+            .position(|(i, t_item)| !consumed[i] && t_item.get(merge_key) == Some(p_key));
         if is_delete_directive(p_item) {
             if let Some(idx) = existing_idx {
-                target.remove(idx);
+                consumed[idx] = true;
             }
             continue;
         }
         if let Some(idx) = existing_idx {
-            apply_strategic_merge_patch(&mut target[idx], p_item);
+            consumed[idx] = true;
+            let mut item = target[idx].clone();
+            apply_strategic_merge_patch(&mut item, p_item);
+            merged.push(item);
         } else {
-            target.push(strip_patch_directives(p_item));
+            merged.push(strip_patch_directives(p_item));
         }
     }
+    for (i, t_item) in target.drain(..).enumerate() {
+        if !consumed[i] {
+            merged.push(t_item);
+        }
+    }
+    *target = merged;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -679,12 +693,31 @@ mod tests {
         assert_eq!(containers[0]["image"], "nginx:1.25");
         let env = containers[0]["env"].as_array().unwrap();
         assert_eq!(env.len(), 3);
-        assert_eq!(env[1]["value"], "22");
+        let env_b = env.iter().find(|e| e["name"] == "B").unwrap();
+        assert_eq!(env_b["value"], "22");
         let ports = containers[0]["ports"].as_array().unwrap();
         assert_eq!(ports.len(), 2);
         assert_eq!(ports[0]["name"], "http");
         assert_eq!(ports[0]["protocol"], "TCP");
         assert_eq!(pod["status"]["conditions"][0]["status"], "True");
+
+        // Adding a new container via StrategicMergePatch places the patched item first.
+        let mut sts_tpl = json!({
+            "spec": {
+                "containers": [{ "name": "webserver", "image": "agnhost:2.55" }]
+            }
+        });
+        let add_patch = json!({
+            "spec": {
+                "containers": [{ "name": "test-ss", "image": "pause:3.10.2" }]
+            }
+        });
+        apply_strategic_merge_patch(&mut sts_tpl, &add_patch);
+        let c = sts_tpl["spec"]["containers"].as_array().unwrap();
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0]["name"], "test-ss");
+        assert_eq!(c[0]["image"], "pause:3.10.2");
+        assert_eq!(c[1]["name"], "webserver");
     }
 
     #[test]
