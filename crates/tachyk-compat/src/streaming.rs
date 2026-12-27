@@ -16,7 +16,7 @@ use std::time::Duration;
 use tachyk_agent::streams::{
     ExecOutputChunk, ExecRequest, LogQuery, LogStreamKind, POD_EXEC_IN_PREFIX, POD_EXEC_OUT_PREFIX,
     POD_EXEC_REQ_PREFIX, PodExecSession, PodLogRegistry, RemoteExecOutputChunk, RemoteExecRequest,
-    RemoteExecStdinChunk, is_oci_container_local,
+    RemoteExecStdinChunk, detect_oci_container_root, is_oci_container_local,
 };
 use tachyk_store::{Store, WatchEventKind};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1033,27 +1033,53 @@ pub(crate) fn handle_pod_exec_or_attach(
         } else {
             let send_v4_status =
                 matches!(negotiated, Some("v4.channel.k8s.io" | "v5.channel.k8s.io"));
-            if let Some(ref target) = exec_target
-                && !is_oci_container_local(&target.container_id, target.root.as_deref())
-                && let Some(ref node_name) = pod_node_name
-            {
-                run_remote_exec_session(
-                    &mut ws,
-                    &store_owned,
-                    node_name,
-                    target,
-                    command,
-                    stdin,
-                    stdout,
-                    stderr,
-                    send_v4_status,
-                )
-                .await;
+            if let Some(mut target) = exec_target {
+                if let Some(detected_root) =
+                    detect_oci_container_root(&target.container_id, target.root.as_deref())
+                {
+                    if target.root.is_none() {
+                        target.root = Some(detected_root);
+                    }
+                    run_exec_session(
+                        &mut ws,
+                        command,
+                        Some(target),
+                        stdin,
+                        stdout,
+                        stderr,
+                        send_v4_status,
+                    )
+                    .await;
+                } else if let Some(ref node_name) = pod_node_name {
+                    run_remote_exec_session(
+                        &mut ws,
+                        &store_owned,
+                        node_name,
+                        &target,
+                        command,
+                        stdin,
+                        stdout,
+                        stderr,
+                        send_v4_status,
+                    )
+                    .await;
+                } else {
+                    run_exec_session(
+                        &mut ws,
+                        command,
+                        Some(target),
+                        stdin,
+                        stdout,
+                        stderr,
+                        send_v4_status,
+                    )
+                    .await;
+                }
             } else {
                 run_exec_session(
                     &mut ws,
                     command,
-                    exec_target,
+                    None,
                     stdin,
                     stdout,
                     stderr,

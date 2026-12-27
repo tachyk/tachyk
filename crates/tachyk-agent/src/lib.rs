@@ -1239,8 +1239,8 @@ impl NodeAgent {
                         .get("TACHYK_LIFECYCLE_JSON")
                         .and_then(|raw| serde_json::from_str(raw).ok())
                         .unwrap_or_default();
-                    if let Some((bin, cid)) = &oci_cleanup {
-                        lifecycle_cfg.rewrite_exec_for_oci(bin, cid);
+                    if let Some((bin, cid, oci_root)) = &oci_cleanup {
+                        lifecycle_cfg.rewrite_exec_for_oci(bin, Some(oci_root.as_path()), cid);
                     }
                     if let Some(post_start) = lifecycle_cfg.post_start.clone() {
                         tokio::spawn(async move {
@@ -1255,8 +1255,8 @@ impl NodeAgent {
                         .get("TACHYK_PROBES_JSON")
                         .and_then(|raw| serde_json::from_str(raw).ok())
                         .unwrap_or_default();
-                    if let Some((bin, cid)) = &oci_cleanup {
-                        probe_cfg.rewrite_exec_for_oci(bin, cid);
+                    if let Some((bin, cid, oci_root)) = &oci_cleanup {
+                        probe_cfg.rewrite_exec_for_oci(bin, Some(oci_root.as_path()), cid);
                     }
                     let has_probes = probe_cfg.startup.is_some()
                         || probe_cfg.liveness.is_some()
@@ -1292,10 +1292,10 @@ impl NodeAgent {
                             st.message = None;
                             st.started_at_ms = started_at_ms;
                             st.log_path = Some(log_file.to_string_lossy().into_owned());
-                            if let Some((ref bin, ref cid)) = oci_cleanup {
+                            if let Some((ref bin, ref cid, ref oci_root)) = oci_cleanup {
                                 st.oci_binary = Some(bin.to_string_lossy().into_owned());
                                 st.oci_container_id = Some(cid.clone());
-                                st.oci_root = None;
+                                st.oci_root = Some(oci_root.to_string_lossy().into_owned());
                             } else {
                                 st.oci_binary = None;
                                 st.oci_container_id = None;
@@ -1427,8 +1427,10 @@ impl NodeAgent {
                         &log_file,
                     );
 
-                    if let Some((bin, cid)) = &oci_cleanup {
+                    if let Some((bin, cid, oci_root)) = &oci_cleanup {
                         let _ = std::process::Command::new(bin)
+                            .arg("--root")
+                            .arg(oci_root)
                             .args(["delete", "-f", cid])
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null())
@@ -1708,10 +1710,12 @@ impl NodeAgent {
                                             st.started_at_ms = now_ms();
                                             st.log_path =
                                                 Some(log_file.to_string_lossy().into_owned());
-                                            if let Some((ref bin, ref cid)) = oci_cleanup {
+                                            if let Some((ref bin, ref cid, ref oci_root)) = oci_cleanup {
                                                 st.oci_binary =
                                                     Some(bin.to_string_lossy().into_owned());
                                                 st.oci_container_id = Some(cid.clone());
+                                                st.oci_root =
+                                                    Some(oci_root.to_string_lossy().into_owned());
                                             }
                                         }
                                         if let Ok(raw) = serde_json::to_vec(&*g) {
@@ -1763,8 +1767,10 @@ impl NodeAgent {
                                         Ok(st) => st.code().unwrap_or(-1),
                                         Err(_) => -1,
                                     };
-                                    if let Some((bin, cid)) = &oci_cleanup {
+                                    if let Some((bin, cid, oci_root)) = &oci_cleanup {
                                         let _ = std::process::Command::new(bin)
+                                            .arg("--root")
+                                            .arg(oci_root)
                                             .args(["delete", "-f", cid])
                                             .stdout(std::process::Stdio::null())
                                             .stderr(std::process::Stdio::null())
@@ -1957,8 +1963,8 @@ impl NodeAgent {
                 .get("TACHYK_LIFECYCLE_JSON")
                 .and_then(|raw| serde_json::from_str(raw).ok())
                 .unwrap_or_default();
-            if let Some((bin, cid)) = &oci_cleanup {
-                lifecycle_cfg.rewrite_exec_for_oci(bin, cid);
+            if let Some((bin, cid, oci_root)) = &oci_cleanup {
+                lifecycle_cfg.rewrite_exec_for_oci(bin, Some(oci_root.as_path()), cid);
             }
             if let Some(post_start) = lifecycle_cfg.post_start.clone() {
                 tokio::spawn(async move {
@@ -1973,8 +1979,8 @@ impl NodeAgent {
                 .get("TACHYK_PROBES_JSON")
                 .and_then(|raw| serde_json::from_str(raw).ok())
                 .unwrap_or_default();
-            if let Some((bin, cid)) = &oci_cleanup {
-                probe_cfg.rewrite_exec_for_oci(bin, cid);
+            if let Some((bin, cid, oci_root)) = &oci_cleanup {
+                probe_cfg.rewrite_exec_for_oci(bin, Some(oci_root.as_path()), cid);
             }
             let has_probes = probe_cfg.startup.is_some()
                 || probe_cfg.liveness.is_some()
@@ -2026,9 +2032,11 @@ impl NodeAgent {
                     log_path: Some(stderr_log.to_string_lossy().into_owned()),
                     oci_binary: oci_cleanup
                         .as_ref()
-                        .map(|(b, _)| b.to_string_lossy().into_owned()),
-                    oci_container_id: oci_cleanup.as_ref().map(|(_, id)| id.clone()),
-                    oci_root: None,
+                        .map(|(b, _, _)| b.to_string_lossy().into_owned()),
+                    oci_container_id: oci_cleanup.as_ref().map(|(_, id, _)| id.clone()),
+                    oci_root: oci_cleanup
+                        .as_ref()
+                        .map(|(_, _, r)| r.to_string_lossy().into_owned()),
                     last_terminated: None,
                 }];
                 if let Ok(raw) = serde_json::to_vec(&status_vec) {
@@ -2102,9 +2110,9 @@ impl NodeAgent {
                                 started_at_ms: pod.runtime_status.started_at_ms,
                                 finished_at_ms: 0,
                                 log_path: Some(stderr_log.to_string_lossy().into_owned()),
-                                oci_binary: oci_cleanup.as_ref().map(|(b, _)| b.to_string_lossy().into_owned()),
-                                oci_container_id: oci_cleanup.as_ref().map(|(_, id)| id.clone()),
-                                oci_root: None,
+                                oci_binary: oci_cleanup.as_ref().map(|(b, _, _)| b.to_string_lossy().into_owned()),
+                                oci_container_id: oci_cleanup.as_ref().map(|(_, id, _)| id.clone()),
+                                oci_root: oci_cleanup.as_ref().map(|(_, _, r)| r.to_string_lossy().into_owned()),
                                 last_terminated: None,
                             }];
                             if let Ok(raw) = serde_json::to_vec(&status_vec) {
@@ -2188,8 +2196,10 @@ impl NodeAgent {
                 };
             }
 
-            if let Some((bin, cid)) = &oci_cleanup {
+            if let Some((bin, cid, oci_root)) = &oci_cleanup {
                 let _ = std::process::Command::new(bin)
+                    .arg("--root")
+                    .arg(oci_root)
                     .args(["delete", "-f", cid])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())

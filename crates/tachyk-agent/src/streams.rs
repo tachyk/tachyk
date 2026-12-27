@@ -441,45 +441,45 @@ pub enum RemoteExecOutputChunk {
     Error { message: String },
 }
 
-/// Returns true when the OCI container state directory exists on the local host.
-pub fn is_oci_container_local(container_id: &str, root: Option<&str>) -> bool {
+/// Resolves the OCI state root directory containing `container_id` on the local host.
+pub fn detect_oci_container_root(container_id: &str, root: Option<&str>) -> Option<String> {
     use std::path::{Path, PathBuf};
     if let Some(r) = root.filter(|s| !s.is_empty()) {
         let base = Path::new(r).join(container_id);
-        return base.join("status").exists() || base.join("state.json").exists();
+        if base.join("status").exists() || base.join("state.json").exists() {
+            return Some(r.to_string());
+        }
+        return None;
     }
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(6);
+    let mut roots: Vec<(PathBuf, &str)> = Vec::with_capacity(6);
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
         && !xdg.is_empty()
     {
-        candidates.push(
-            PathBuf::from(&xdg)
-                .join("crun")
-                .join(container_id)
-                .join("status"),
-        );
-        candidates.push(
-            PathBuf::from(&xdg)
-                .join("runc")
-                .join(container_id)
-                .join("state.json"),
-        );
+        roots.push((PathBuf::from(&xdg).join("crun"), "status"));
+        roots.push((PathBuf::from(&xdg).join("runc"), "state.json"));
     }
     #[cfg(unix)]
     {
         let euid = unsafe { libc::geteuid() };
-        candidates.push(PathBuf::from(format!(
-            "/run/user/{euid}/crun/{container_id}/status"
-        )));
-        candidates.push(PathBuf::from(format!(
-            "/run/user/{euid}/runc/{container_id}/state.json"
-        )));
+        roots.push((PathBuf::from(format!("/run/user/{euid}/crun")), "status"));
+        roots.push((
+            PathBuf::from(format!("/run/user/{euid}/runc")),
+            "state.json",
+        ));
     }
-    candidates.push(PathBuf::from(format!("/run/crun/{container_id}/status")));
-    candidates.push(PathBuf::from(format!(
-        "/run/runc/{container_id}/state.json"
-    )));
-    candidates.iter().any(|p| p.exists())
+    roots.push((PathBuf::from("/run/crun"), "status"));
+    roots.push((PathBuf::from("/run/runc"), "state.json"));
+    for (dir, sentinel) in roots {
+        if dir.join(container_id).join(sentinel).exists() {
+            return Some(dir.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Returns true when the OCI container state directory exists on the local host.
+pub fn is_oci_container_local(container_id: &str, root: Option<&str>) -> bool {
+    detect_oci_container_root(container_id, root).is_some()
 }
 
 fn build_exec_command(req: &ExecRequest) -> Command {

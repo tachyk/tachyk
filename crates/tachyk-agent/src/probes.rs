@@ -324,8 +324,14 @@ pub struct PodLifecycleConfig {
 }
 
 impl PodLifecycleConfig {
-    pub fn rewrite_exec_for_oci(&mut self, oci_bin: &std::path::Path, cid: &str) {
+    pub fn rewrite_exec_for_oci(
+        &mut self,
+        oci_bin: &std::path::Path,
+        oci_root: Option<&std::path::Path>,
+        cid: &str,
+    ) {
         let bin = oci_bin.to_string_lossy().into_owned();
+        let root_str = oci_root.map(|r| r.to_string_lossy().into_owned());
         let rewrite = |handler: &mut LifecycleHookHandler| {
             if let Some(ProbeAction::Exec {
                 command,
@@ -334,8 +340,12 @@ impl PodLifecycleConfig {
             }) = handler.action.as_mut()
                 && !command.is_empty()
             {
-                let mut wrapped = Vec::with_capacity(command.len() + 3);
+                let mut wrapped = Vec::with_capacity(command.len() + 5);
                 wrapped.push(bin.clone());
+                if let Some(ref r) = root_str {
+                    wrapped.push("--root".to_string());
+                    wrapped.push(r.clone());
+                }
                 wrapped.push("exec".to_string());
                 wrapped.push(cid.to_string());
                 wrapped.append(command);
@@ -413,8 +423,14 @@ pub async fn execute_post_start_hook(
 
 impl PodProbeConfig {
     /// Rewrites any `Exec` probe action to run inside the OCI container via `<oci_bin> exec <cid> -- <cmd...>`.
-    pub fn rewrite_exec_for_oci(&mut self, oci_bin: &std::path::Path, cid: &str) {
+    pub fn rewrite_exec_for_oci(
+        &mut self,
+        oci_bin: &std::path::Path,
+        oci_root: Option<&std::path::Path>,
+        cid: &str,
+    ) {
         let bin = oci_bin.to_string_lossy().into_owned();
+        let root_str = oci_root.map(|r| r.to_string_lossy().into_owned());
         let rewrite = |spec: &mut ProbeSpec| {
             if let ProbeAction::Exec {
                 command,
@@ -423,8 +439,12 @@ impl PodProbeConfig {
             } = &mut spec.action
                 && !command.is_empty()
             {
-                let mut wrapped = Vec::with_capacity(command.len() + 3);
+                let mut wrapped = Vec::with_capacity(command.len() + 5);
                 wrapped.push(bin.clone());
+                if let Some(ref r) = root_str {
+                    wrapped.push("--root".to_string());
+                    wrapped.push(r.clone());
+                }
                 wrapped.push("exec".to_string());
                 wrapped.push(cid.to_string());
                 wrapped.append(command);
@@ -1422,7 +1442,11 @@ mod tests {
                 headers: BTreeMap::new(),
             })),
         };
-        cfg.rewrite_exec_for_oci(std::path::Path::new("/usr/bin/crun"), "ctr-123");
+        cfg.rewrite_exec_for_oci(
+            std::path::Path::new("/usr/bin/crun"),
+            Some(std::path::Path::new("/var/lib/tachyk/.oci-state")),
+            "ctr-123",
+        );
         match &cfg.liveness.as_ref().unwrap().action {
             ProbeAction::Exec {
                 command,
@@ -1433,6 +1457,8 @@ mod tests {
                     command,
                     &vec![
                         "/usr/bin/crun".to_string(),
+                        "--root".to_string(),
+                        "/var/lib/tachyk/.oci-state".to_string(),
                         "exec".to_string(),
                         "ctr-123".to_string(),
                         "cat".to_string(),
