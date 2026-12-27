@@ -988,8 +988,8 @@ fn cached_agent_kernel_probes() -> AgentKernelProbeCache {
 
 /// Renders low-cardinality Prometheus text exposition (`0.0.4`) for `tachyk-agent`.
 pub use tachyk_api::kernel_tune::{
-    is_agent_landlock_enforced, is_serve_landlock_enforced, probe_landlock_abi_version,
-    probe_tcp_fastopen_available,
+    is_agent_landlock_enforced, is_serve_landlock_enforced, landlock_workload_enforcement_totals,
+    probe_landlock_abi_version, probe_tcp_fastopen_available,
 };
 pub use tachyk_api::seccomp::{
     is_agent_seccomp_enforced, is_serve_seccomp_enforced, probe_seccomp_available,
@@ -1051,6 +1051,17 @@ pub fn render_agent_prometheus(registry: &MetricsRegistry, cgroup_dir: Option<&P
         out,
         "tachyk_seccomp_enforced{{component=\"agent\"}} {}",
         u8::from(tachyk_api::is_agent_seccomp_enforced())
+    );
+    let (ll_ok, ll_fb) = tachyk_api::landlock_workload_enforcement_totals();
+    out.push_str("# HELP tachyk_landlock_enforcements_total Cumulative per-workload Landlock LSM confinement operations by outcome.\n");
+    out.push_str("# TYPE tachyk_landlock_enforcements_total counter\n");
+    let _ = writeln!(
+        out,
+        "tachyk_landlock_enforcements_total{{result=\"enforced\"}} {ll_ok}"
+    );
+    let _ = writeln!(
+        out,
+        "tachyk_landlock_enforcements_total{{result=\"fallback\"}} {ll_fb}"
     );
     let (cg_ok, cg_fb) = crate::cgroup::cgroup_enforcement_totals();
     out.push_str("# HELP tachyk_cgroup_enforcements_total Cumulative cgroup v2 resource limit enforcement operations by outcome.\n");
