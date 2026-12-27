@@ -18,6 +18,24 @@ pub fn set_overlay_cli(settings: tachyk_agent::overlay_sync::OverlaySettings) {
     let _ = OVERLAY_CLI.set(settings);
 }
 
+/// CNI settings set from CLI flags; fall back to environment variables.
+static CNI_CLI: std::sync::OnceLock<tachyk_net::cni::CniSettings> = std::sync::OnceLock::new();
+
+/// Records CNI flags parsed by the CLI before the agent starts.
+pub fn set_cni_cli(settings: tachyk_net::cni::CniSettings) {
+    let _ = CNI_CLI.set(settings);
+}
+
+fn cni_settings() -> tachyk_net::cni::CniSettings {
+    match CNI_CLI.get() {
+        Some(s) => s.clone(),
+        None => tachyk_net::cni::CniSettings::from_env().unwrap_or_else(|err| {
+            eprintln!("cni: {err}; falling back to builtin");
+            Default::default()
+        }),
+    }
+}
+
 fn overlay_settings() -> tachyk_agent::overlay_sync::OverlaySettings {
     match OVERLAY_CLI.get() {
         Some(s) => s.clone(),
@@ -86,6 +104,7 @@ pub async fn run_agent_command_with_ip(
         grace_period: Duration::from_secs(2),
         durable_status_updates: durable,
         overlay: overlay_settings(),
+        cni: cni_settings(),
         enable_seccomp: seccomp,
         enable_landlock: landlock,
         harden_workloads: false,
@@ -136,6 +155,7 @@ pub async fn run_agent_command(
         grace_period: Duration::from_secs(2),
         durable_status_updates: durable,
         overlay: overlay_settings(),
+        cni: cni_settings(),
         enable_seccomp: seccomp,
         enable_landlock: landlock,
         harden_workloads: landlock || seccomp,
