@@ -415,13 +415,17 @@ pub fn materialize_pod_volumes_with_fs_group(
                 .unwrap_or_else(|_| f.content_b64.as_bytes().to_vec());
             let unchanged = fs::read(&target).is_ok_and(|cur| cur == bytes);
             if !unchanged {
+                static TMP_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let tmp_name = format!(
-                    ".{}.tmp-{}",
+                    ".{}.tmp-{}-{}",
                     target
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("file"),
-                    std::process::id()
+                    std::process::id(),
+                    seq
                 );
                 let tmp_path = target.with_file_name(tmp_name);
                 fs::write(&tmp_path, &bytes)?;
@@ -2022,6 +2026,51 @@ mod oci_tests {
         assert!(!cfg.contains("TACHYK_POD_VOLUMES_DIR"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn materialize_pod_volumes_concurrent_calls_do_not_race_on_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let volumes_dir = dir.path().join("volumes");
+        let vols = vec![PodVolumeSpec {
+            name: "kube-api-access".to_string(),
+            kind: "projected".to_string(),
+            medium: None,
+            files: vec![
+                PodVolumeFile {
+                    path: "token".to_string(),
+                    content_b64: BASE64_STD.encode(b"jwt-token-v1"),
+                    mode: Some(0o644),
+                },
+                PodVolumeFile {
+                    path: "ca.crt".to_string(),
+                    content_b64: BASE64_STD.encode(b"ca-cert-pem"),
+                    mode: Some(0o644),
+                },
+                PodVolumeFile {
+                    path: "namespace".to_string(),
+                    content_b64: BASE64_STD.encode(b"default"),
+                    mode: Some(0o644),
+                },
+            ],
+        }];
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let vdir = volumes_dir.clone();
+            let mut v = vols.clone();
+            v[0].files[0].content_b64 = BASE64_STD.encode(format!("jwt-token-{i}"));
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..10 {
+                    materialize_pod_volumes(&vdir, &v).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(volumes_dir.join("kube-api-access/token").exists());
+        assert!(volumes_dir.join("kube-api-access/ca.crt").exists());
+        assert!(volumes_dir.join("kube-api-access/namespace").exists());
     }
 
     #[test]
