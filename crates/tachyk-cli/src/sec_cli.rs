@@ -6,8 +6,9 @@ use std::time::Instant;
 use tachyk_api::{Client, Endpoint, Server, ServerSecurity};
 use tachyk_compat::{K8sResource, parse_k8s_yaml};
 use tachyk_security::{
-    PolicyRule, RbacEngine, Role, RoleBinding, Verb, build_client_tls_config,
-    build_server_tls_config, init_cluster_certs, issue_client_cert,
+    CipherSuite, PolicyRule, RbacEngine, Role, RoleBinding, SecretsEncryptor, Verb,
+    build_client_tls_config, build_server_tls_config, generate_random_key, init_cluster_certs,
+    issue_client_cert, write_key_file_0600,
 };
 use tachyk_store::{Store, StoreConfig};
 use tempfile::TempDir;
@@ -36,6 +37,176 @@ pub enum CertCmd {
         #[arg(long)]
         out: PathBuf,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SecretsCmd {
+    /// Generate a new cryptographically random 256-bit KEK file with 0600 permissions.
+    Keygen {
+        /// Output path for the generated 256-bit base64 key file.
+        #[arg(long)]
+        out: PathBuf,
+        /// AEAD cipher suite when writing an optional EncryptionConfiguration template.
+        #[arg(long, default_value = "aes-256-gcm")]
+        cipher: String,
+        /// Key ID label to embed when writing an optional EncryptionConfiguration template.
+        #[arg(long, default_value = "key-v1")]
+        key_id: String,
+        /// Optional path to also write a ready-to-use Kubernetes EncryptionConfiguration YAML.
+        #[arg(long)]
+        write_config: Option<PathBuf>,
+    },
+    /// Zero-downtime re-encryption of all stored Secret objects to the active primary key.
+    Rotate {
+        /// Path to Kubernetes EncryptionConfiguration YAML/JSON file.
+        #[arg(long, env = "TACHYK_ENCRYPTION_PROVIDER_CONFIG")]
+        encryption_provider_config: Option<PathBuf>,
+        /// Path to a 256-bit local KEK file.
+        #[arg(long, env = "TACHYK_SECRETS_ENCRYPTION_KEY_FILE")]
+        secrets_encryption_key_file: Option<PathBuf>,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show active Secrets encryption provider, primary key ID, and encrypted vs plaintext counts.
+    Status {
+        /// Path to Kubernetes EncryptionConfiguration YAML/JSON file.
+        #[arg(long, env = "TACHYK_ENCRYPTION_PROVIDER_CONFIG")]
+        encryption_provider_config: Option<PathBuf>,
+        /// Path to a 256-bit local KEK file.
+        #[arg(long, env = "TACHYK_SECRETS_ENCRYPTION_KEY_FILE")]
+        secrets_encryption_key_file: Option<PathBuf>,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+pub fn run_secrets_cmd(data_dir: &Path, cmd: SecretsCmd) -> Result<(), Box<dyn std::error::Error>> {
+    match cmd {
+        SecretsCmd::Keygen {
+            out,
+            cipher,
+            key_id,
+            write_config,
+        } => {
+            let suite = CipherSuite::parse(&cipher)?;
+            let key = generate_random_key()?;
+            write_key_file_0600(&out, &key)?;
+            println!(
+                "generated 256-bit KEK at {} (mode 0600, cipher={}, key_id={key_id})",
+                out.display(),
+                suite.as_str()
+            );
+            if let Some(cfg_path) = write_config {
+                let provider_block = match suite {
+                    CipherSuite::Aes256Gcm => "aesgcm",
+                    CipherSuite::ChaCha20Poly1305 => "chacha20poly1305",
+                };
+                let yaml = format!(
+                    "apiVersion: apiserver.config.k8s.io/v1\nkind: EncryptionConfiguration\nresources:\n  - resources:\n      - secrets\n    providers:\n      - {provider_block}:\n          keys:\n            - name: {key_id}\n              secretFile: {}\n      - identity: {{}}\n",
+                    out.display()
+                );
+                if let Some(parent) = cfg_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&cfg_path, yaml)?;
+                println!("wrote EncryptionConfiguration to {}", cfg_path.display());
+            }
+        }
+        SecretsCmd::Rotate {
+            encryption_provider_config,
+            secrets_encryption_key_file,
+            json,
+        } => {
+            let encryptor = SecretsEncryptor::from_cli_opts(
+                encryption_provider_config.as_deref(),
+                secrets_encryption_key_file.as_deref(),
+            )?
+            .ok_or("secrets rotate requires --encryption-provider-config or --secrets-encryption-key-file")?;
+            let store = Store::open(
+                data_dir,
+                StoreConfig {
+                    secrets_encryptor: Some(Arc::new(encryptor)),
+                    ..StoreConfig::default()
+                },
+            )?;
+            let report = store.rotate_encrypted_secrets()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "rotated {} of {} secrets to provider={} key_id={} (already_current={}, remaining_plaintext={})",
+                    report.rotated_count,
+                    report.total_scanned,
+                    report.primary_provider,
+                    report.primary_key_id,
+                    report.already_current_count,
+                    report.remaining_plaintext
+                );
+            }
+            if report.remaining_plaintext > 0 {
+                return Err(format!(
+                    "{} plaintext secrets still remain after rotation",
+                    report.remaining_plaintext
+                )
+                .into());
+            }
+        }
+        SecretsCmd::Status {
+            encryption_provider_config,
+            secrets_encryption_key_file,
+            json,
+        } => {
+            let encryptor = SecretsEncryptor::from_cli_opts(
+                encryption_provider_config.as_deref(),
+                secrets_encryption_key_file.as_deref(),
+            )?
+            .map(Arc::new);
+            let store = Store::open(
+                data_dir,
+                StoreConfig {
+                    secrets_encryptor: encryptor,
+                    ..StoreConfig::default()
+                },
+            )?;
+            let status = store.secrets_encryption_status();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!(
+                    "secrets_encryption: {}",
+                    if status.enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                );
+                if let Some(p) = &status.provider {
+                    println!("  provider:   {p}");
+                }
+                if let Some(k) = &status.primary_key_id {
+                    println!("  primary_id: {k}");
+                }
+                if let Some(c) = &status.cipher {
+                    println!("  cipher:     {c}");
+                }
+                if !status.configured_key_ids.is_empty() {
+                    println!("  key_ids:    {}", status.configured_key_ids.join(", "));
+                }
+                println!(
+                    "  secrets:    total={} encrypted={} plaintext={}",
+                    status.total_secrets, status.encrypted_secrets, status.plaintext_secrets
+                );
+                for (kid, count) in &status.by_key_id {
+                    println!("    key_id={kid}: {count}");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Subcommand, Debug)]
@@ -502,4 +673,114 @@ pub async fn run_bench_security(
         parsed.len() as f64 / (total_ms / 1000.0)
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod secrets_cli_tests {
+    use super::*;
+
+    #[test]
+    fn cli_secrets_keygen_status_and_rotate_end_to_end() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        let key_v1 = dir.path().join("kek-v1.key");
+        let key_v2 = dir.path().join("kek-v2.key");
+        let cfg_v1 = dir.path().join("enc-v1.yaml");
+        let cfg_v2 = dir.path().join("enc-v2.yaml");
+
+        // 1. Keygen v1 + config
+        run_secrets_cmd(
+            &data_dir,
+            SecretsCmd::Keygen {
+                out: key_v1.clone(),
+                cipher: "aes-256-gcm".into(),
+                key_id: "key-v1".into(),
+                write_config: Some(cfg_v1.clone()),
+            },
+        )
+        .unwrap();
+        assert!(key_v1.exists());
+        assert!(cfg_v1.exists());
+
+        // 2. Write a legacy plaintext secret into the store
+        {
+            let store = Store::open(&data_dir, StoreConfig::default()).unwrap();
+            store
+                .put(
+                    b"k8s/v1/secrets/default/db-pass".as_slice(),
+                    br#"{"kind":"Secret","data":{"pw":"Q0xJX1RFU1RfU0VDUkVU"}}"#.as_slice(),
+                )
+                .unwrap();
+            store.flush().unwrap();
+        }
+
+        // 3. Status shows 1 plaintext secret before rotation
+        run_secrets_cmd(
+            &data_dir,
+            SecretsCmd::Status {
+                encryption_provider_config: Some(cfg_v1.clone()),
+                secrets_encryption_key_file: None,
+                json: true,
+            },
+        )
+        .unwrap();
+
+        // 4. Rotate plaintext -> key-v1
+        run_secrets_cmd(
+            &data_dir,
+            SecretsCmd::Rotate {
+                encryption_provider_config: Some(cfg_v1.clone()),
+                secrets_encryption_key_file: None,
+                json: false,
+            },
+        )
+        .unwrap();
+
+        // 5. Keygen v2 and build rotation config (key-v2 primary, key-v1 fallback)
+        run_secrets_cmd(
+            &data_dir,
+            SecretsCmd::Keygen {
+                out: key_v2.clone(),
+                cipher: "aes-256-gcm".into(),
+                key_id: "key-v2".into(),
+                write_config: None,
+            },
+        )
+        .unwrap();
+        let yaml_v2 = format!(
+            "apiVersion: apiserver.config.k8s.io/v1\nkind: EncryptionConfiguration\nresources:\n  - resources:\n      - secrets\n    providers:\n      - aesgcm:\n          keys:\n            - name: key-v2\n              secretFile: {}\n            - name: key-v1\n              secretFile: {}\n      - identity: {{}}\n",
+            key_v2.display(),
+            key_v1.display()
+        );
+        fs::write(&cfg_v2, yaml_v2).unwrap();
+
+        // 6. Rotate key-v1 -> key-v2
+        run_secrets_cmd(
+            &data_dir,
+            SecretsCmd::Rotate {
+                encryption_provider_config: Some(cfg_v2.clone()),
+                secrets_encryption_key_file: None,
+                json: true,
+            },
+        )
+        .unwrap();
+
+        // 7. Verify secret reads back identically with key-v2 only
+        let enc_v2_only =
+            SecretsEncryptor::from_key_file(&key_v2, "key-v2", CipherSuite::Aes256Gcm).unwrap();
+        let store = Store::open(
+            &data_dir,
+            StoreConfig {
+                secrets_encryptor: Some(Arc::new(enc_v2_only)),
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+        let got = store.get(b"k8s/v1/secrets/default/db-pass").unwrap();
+        assert!(String::from_utf8_lossy(&got.value).contains("Q0xJX1RFU1RfU0VDUkVU"));
+        let status = store.secrets_encryption_status();
+        assert_eq!(status.encrypted_secrets, 1);
+        assert_eq!(status.plaintext_secrets, 0);
+        assert_eq!(status.by_key_id.get("key-v2"), Some(&1));
+    }
 }
