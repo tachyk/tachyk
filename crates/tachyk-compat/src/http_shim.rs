@@ -1050,8 +1050,96 @@ impl ShimMetrics {
         out.push_str("# HELP tachyk_wal_bytes_total Total bytes persisted in the WAL.\n");
         out.push_str("# TYPE tachyk_wal_bytes_total gauge\n");
         let _ = writeln!(out, "tachyk_wal_bytes_total {}", st.wal_bytes);
+
+        let wal_backend_name = store.wal_runtime().backend.to_string();
+        out.push_str(
+            "# HELP tachyk_wal_backend_info Active WAL I/O backend (value is always 1).\n",
+        );
+        out.push_str("# TYPE tachyk_wal_backend_info gauge\n");
+        let _ = writeln!(
+            out,
+            "tachyk_wal_backend_info{{backend=\"{wal_backend_name}\"}} 1"
+        );
+
+        let probes = cached_serve_kernel_probes(&wal_backend_name);
+        out.push_str("# HELP tachyk_kernel_feature_enabled Runtime-probed Linux kernel feature availability (1=enabled, 0=disabled).\n");
+        out.push_str("# TYPE tachyk_kernel_feature_enabled gauge\n");
+        for (name, enabled) in [
+            ("io_uring", probes.io_uring),
+            ("splice", probes.splice),
+            ("sockmap", probes.sockmap),
+            ("landlock", probes.landlock_abi > 0),
+            ("psi", probes.psi),
+            ("cgroups_v2", probes.cgroups_v2),
+        ] {
+            let v = u8::from(enabled);
+            let _ = writeln!(
+                out,
+                "tachyk_kernel_feature_enabled{{feature=\"{name}\"}} {v}"
+            );
+        }
+
+        out.push_str("# HELP tachyk_landlock_abi_version Linux Landlock LSM ABI version (0 when unavailable).\n");
+        out.push_str("# TYPE tachyk_landlock_abi_version gauge\n");
+        let _ = writeln!(out, "tachyk_landlock_abi_version {}", probes.landlock_abi);
+
+        let self_m = tachyk_agent::metrics::sample_process_self_metrics();
+        out.push_str(
+            "# HELP tachyk_process_resident_memory_bytes Resident memory size (VmRSS) in bytes.\n",
+        );
+        out.push_str("# TYPE tachyk_process_resident_memory_bytes gauge\n");
+        let _ = writeln!(
+            out,
+            "tachyk_process_resident_memory_bytes {}",
+            self_m.resident_memory_bytes
+        );
+        out.push_str("# HELP tachyk_process_open_fds Number of open file descriptors.\n");
+        out.push_str("# TYPE tachyk_process_open_fds gauge\n");
+        let _ = writeln!(out, "tachyk_process_open_fds {}", self_m.open_fds);
+
+        let proxy_m = tachyk_net::proxy_forward_metrics();
+        out.push_str("# HELP tachyk_proxy_forward_bytes_total Cumulative L4 proxy forwarded bytes by dataplane mode.\n");
+        out.push_str("# TYPE tachyk_proxy_forward_bytes_total counter\n");
+        let _ = writeln!(
+            out,
+            "tachyk_proxy_forward_bytes_total{{mode=\"splice\"}} {}",
+            proxy_m.splice_bytes_total
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_proxy_forward_bytes_total{{mode=\"userspace\"}} {}",
+            proxy_m.userspace_bytes_total
+        );
         out
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ServeKernelProbeCache {
+    io_uring: bool,
+    splice: bool,
+    sockmap: bool,
+    landlock_abi: u32,
+    psi: bool,
+    cgroups_v2: bool,
+}
+
+static SERVE_KERNEL_PROBES: std::sync::OnceLock<ServeKernelProbeCache> = std::sync::OnceLock::new();
+
+fn cached_serve_kernel_probes(wal_backend_name: &str) -> ServeKernelProbeCache {
+    *SERVE_KERNEL_PROBES.get_or_init(|| {
+        let net = tachyk_net::NetCapabilities::probe();
+        let rt = tachyk_agent::runtime::RuntimeCapabilities::probe();
+        let io_uring = wal_backend_name.starts_with("io_uring");
+        ServeKernelProbeCache {
+            io_uring,
+            splice: net.splice_available,
+            sockmap: net.cap_bpf && net.cap_net_admin && net.bpf_syscall_ok,
+            landlock_abi: tachyk_agent::metrics::probe_landlock_abi_version(),
+            psi: tachyk_agent::metrics::probe_psi_available(),
+            cgroups_v2: rt.cgroups_v2_mounted,
+        }
+    })
 }
 
 struct ShimState {
@@ -7099,6 +7187,28 @@ mod tests {
         assert!(body.contains("tachyk_store_revision 1"), "{body}");
         assert!(body.contains("tachyk_store_durable_revision "), "{body}");
         assert!(body.contains("tachyk_wal_bytes_total "), "{body}");
+        assert!(
+            body.contains("tachyk_wal_backend_info{backend=\""),
+            "{body}"
+        );
+        assert!(
+            body.contains("tachyk_kernel_feature_enabled{feature=\"splice\"}"),
+            "{body}"
+        );
+        assert!(body.contains("tachyk_landlock_abi_version "), "{body}");
+        assert!(
+            body.contains("tachyk_process_resident_memory_bytes "),
+            "{body}"
+        );
+        assert!(body.contains("tachyk_process_open_fds "), "{body}");
+        assert!(
+            body.contains("tachyk_proxy_forward_bytes_total{mode=\"splice\"}"),
+            "{body}"
+        );
+        assert!(
+            body.contains("tachyk_proxy_forward_bytes_total{mode=\"userspace\"}"),
+            "{body}"
+        );
 
         let _ = tx.send(());
         let _ = srv.await;
