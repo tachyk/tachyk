@@ -1879,6 +1879,8 @@ dependencies = [
  "hashbrown",
  "libc",
  "parking_lot",
+ "serde",
+ "tachyk-security",
  "tachyk-wal",
  "tempfile",
  "thiserror",
