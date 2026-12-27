@@ -1382,6 +1382,36 @@ impl ShimMetrics {
                 "tachyk_cni_operations_total{{mode=\"{mode}\",command=\"{command}\",result=\"{result}\"}} {count}"
             );
         }
+        let dns_m = tachyk_net::dns_metrics();
+        out.push_str("# HELP tachyk_dns_queries_total Cumulative DNS queries processed by the in-memory cluster DNS server.\n");
+        out.push_str("# TYPE tachyk_dns_queries_total counter\n");
+        let _ = writeln!(out, "tachyk_dns_queries_total {}", dns_m.queries_total);
+        out.push_str("# HELP tachyk_dns_cache_hits_total Cumulative upstream DNS cache hits.\n");
+        out.push_str("# TYPE tachyk_dns_cache_hits_total counter\n");
+        let _ = writeln!(
+            out,
+            "tachyk_dns_cache_hits_total {}",
+            dns_m.cache_hits_total
+        );
+        out.push_str(
+            "# HELP tachyk_dns_cache_misses_total Cumulative upstream DNS cache misses.\n",
+        );
+        out.push_str("# TYPE tachyk_dns_cache_misses_total counter\n");
+        let _ = writeln!(
+            out,
+            "tachyk_dns_cache_misses_total {}",
+            dns_m.cache_misses_total
+        );
+        out.push_str("# HELP tachyk_dns_upstream_errors_total Cumulative upstream DNS forwarding errors, timeouts, and SERVFAIL/REFUSED responses.\n");
+        out.push_str("# TYPE tachyk_dns_upstream_errors_total counter\n");
+        let _ = writeln!(
+            out,
+            "tachyk_dns_upstream_errors_total {}",
+            dns_m.upstream_errors_total
+        );
+        out.push_str("# HELP tachyk_dns_truncated_total Cumulative UDP DNS responses truncated with TC=1 for TCP fallback.\n");
+        out.push_str("# TYPE tachyk_dns_truncated_total counter\n");
+        let _ = writeln!(out, "tachyk_dns_truncated_total {}", dns_m.truncated_total);
         out
     }
 }

@@ -1,9 +1,10 @@
+use crate::dns_config::DnsRuntimeConfig;
 use crate::model::{AlignedAtomicUsize, EndpointTarget, LbPolicy, SERVICES_PREFIX, Service};
 use parking_lot::RwLock;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tachyk_api::{Client, Endpoint};
@@ -14,6 +15,7 @@ use tokio::sync::watch;
 pub const K8S_SERVICES_PREFIX: &[u8] = b"k8s/v1/services/";
 pub const K8S_PODS_PREFIX: &[u8] = b"k8s/v1/pods/";
 pub const K8S_ENDPOINTSLICES_PREFIX: &[u8] = b"k8s/discovery.k8s.io/v1/endpointslices/";
+pub const K8S_DNS_CONFIGMAPS_PREFIX: &[u8] = b"k8s/v1/configmaps/kube-system/";
 
 /// A single port entry on a Kubernetes or native Service, including resolved endpoints.
 #[derive(Debug, Clone)]
@@ -26,12 +28,13 @@ pub struct ServicePortEntry {
     pub endpoints: Vec<EndpointTarget>,
 }
 
-/// DNS identity record for a Running/Ready Pod.
+/// DNS identity record for a Running/Ready Pod (supports dual-stack IPv4 + IPv6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PodDnsRecord {
     pub namespace: String,
     pub name: String,
     pub ip: Ipv4Addr,
+    pub ips_v6: Vec<Ipv6Addr>,
     pub hostname: Option<String>,
     pub subdomain: Option<String>,
     pub ready: bool,
@@ -40,6 +43,8 @@ pub struct PodDnsRecord {
 #[derive(Debug)]
 pub struct ServiceEndpoints {
     pub service: Service,
+    pub cluster_ips_v6: Vec<Ipv6Addr>,
+    pub is_headless: bool,
     pub endpoints: Vec<EndpointTarget>,
     pub ports: Vec<ServicePortEntry>,
     pub session_affinity_timeout_secs: u32,
@@ -49,6 +54,7 @@ pub struct ServiceEndpoints {
 
 impl ServiceEndpoints {
     pub fn new(service: Service, endpoints: Vec<EndpointTarget>) -> Self {
+        let is_headless = service.is_headless();
         let default_port = ServicePortEntry {
             name: String::new(),
             protocol: "TCP".to_string(),
@@ -59,6 +65,8 @@ impl ServiceEndpoints {
         };
         Self {
             service,
+            cluster_ips_v6: Vec::new(),
+            is_headless,
             endpoints,
             ports: vec![default_port],
             session_affinity_timeout_secs: 10_800,
@@ -74,14 +82,42 @@ impl ServiceEndpoints {
         session_affinity_timeout_secs: u32,
         publish_not_ready_addresses: bool,
     ) -> Self {
+        let is_headless = service.is_headless();
         Self {
             service,
+            cluster_ips_v6: Vec::new(),
+            is_headless,
             endpoints,
             ports,
             session_affinity_timeout_secs,
             publish_not_ready_addresses,
             rr_index: AlignedAtomicUsize::default(),
         }
+    }
+
+    pub fn with_ports_dual_stack(
+        service: Service,
+        cluster_ips_v6: Vec<Ipv6Addr>,
+        is_headless: bool,
+        endpoints: Vec<EndpointTarget>,
+        ports: Vec<ServicePortEntry>,
+        session_affinity_timeout_secs: u32,
+        publish_not_ready_addresses: bool,
+    ) -> Self {
+        Self {
+            service,
+            cluster_ips_v6,
+            is_headless,
+            endpoints,
+            ports,
+            session_affinity_timeout_secs,
+            publish_not_ready_addresses,
+            rr_index: AlignedAtomicUsize::default(),
+        }
+    }
+
+    pub fn is_headless(&self) -> bool {
+        self.is_headless
     }
 
     /// Selects a healthy backend index & target according to `lb_policy`, optionally skipping
@@ -150,9 +186,12 @@ pub struct RegistrySnapshot {
     pub by_name: HashMap<(String, String), Arc<ServiceEndpoints>>,
     pub by_port: HashMap<u16, Arc<ServiceEndpoints>>,
     pub by_cluster_ip: HashMap<Ipv4Addr, (String, String)>,
+    pub by_cluster_ip_v6: HashMap<Ipv6Addr, (String, String)>,
     pub pod_records: HashMap<Ipv4Addr, PodDnsRecord>,
+    pub pod_records_v6: HashMap<Ipv6Addr, PodDnsRecord>,
     pub by_subdomain: HashMap<(String, String), Vec<PodDnsRecord>>,
     pub external_names: HashMap<(String, String), String>,
+    pub dns_config: Arc<DnsRuntimeConfig>,
 }
 
 impl RegistrySnapshot {
@@ -182,8 +221,18 @@ impl RegistrySnapshot {
             .map(|(ns, name)| (ns.as_str(), name.as_str()))
     }
 
+    pub fn lookup_cluster_ip_v6(&self, ip: Ipv6Addr) -> Option<(&str, &str)> {
+        self.by_cluster_ip_v6
+            .get(&ip)
+            .map(|(ns, name)| (ns.as_str(), name.as_str()))
+    }
+
     pub fn lookup_pod_ip(&self, ip: Ipv4Addr) -> Option<&PodDnsRecord> {
         self.pod_records.get(&ip)
+    }
+
+    pub fn lookup_pod_ip_v6(&self, ip: Ipv6Addr) -> Option<&PodDnsRecord> {
+        self.pod_records_v6.get(&ip)
     }
 
     pub fn lookup_subdomain_pods(&self, namespace: &str, subdomain: &str) -> &[PodDnsRecord] {
@@ -210,6 +259,8 @@ struct K8sServiceRecord {
     name: String,
     svc_type: String,
     cluster_ip: Ipv4Addr,
+    cluster_ips_v6: Vec<Ipv6Addr>,
+    headless: bool,
     external_name: Option<String>,
     selector: BTreeMap<String, String>,
     ports: Vec<K8sServicePortDef>,
@@ -224,6 +275,7 @@ struct K8sPodRecord {
     name: String,
     labels: BTreeMap<String, String>,
     pod_ip: Option<Ipv4Addr>,
+    pod_ips_v6: Vec<Ipv6Addr>,
     hostname: Option<String>,
     subdomain: Option<String>,
     ready: bool,
@@ -241,7 +293,7 @@ struct K8sEndpointSlicePort {
 
 #[derive(Debug, Clone)]
 struct K8sEndpointSliceEndpoint {
-    ip: Ipv4Addr,
+    ip: IpAddr,
     hostname: Option<String>,
     pod_name: Option<String>,
     ready: bool,
@@ -262,6 +314,8 @@ struct RegistryState {
     k8s_services: HashMap<String, K8sServiceRecord>,
     k8s_pods: HashMap<String, K8sPodRecord>,
     k8s_slices: HashMap<String, K8sEndpointSliceRecord>,
+    dns_configmaps: HashMap<String, DnsRuntimeConfig>,
+    explicit_dns_config: Option<DnsRuntimeConfig>,
 }
 
 /// Lock-free read / atomic-swap endpoint registry fed by zero-polling Watch streams.
@@ -283,6 +337,8 @@ impl EndpointRegistry {
                 k8s_services: HashMap::new(),
                 k8s_pods: HashMap::new(),
                 k8s_slices: HashMap::new(),
+                dns_configmaps: HashMap::new(),
+                explicit_dns_config: None,
             }),
             gen_tx,
         })
@@ -426,6 +482,38 @@ impl EndpointRegistry {
         }
     }
 
+    /// Hot-reloads a DNS ConfigMap (`kube-system/tachyk-dns` or `kube-system/coredns`).
+    pub fn upsert_k8s_configmap_json(&self, key: String, raw: &[u8]) {
+        if !is_dns_configmap_key(&key) {
+            return;
+        }
+        if let Some(cfg) = DnsRuntimeConfig::from_configmap_json(raw) {
+            let mut st = self.state.write();
+            st.dns_configmaps.insert(key, cfg);
+            self.rebuild_locked(&st);
+        }
+    }
+
+    /// Removes a previously loaded DNS ConfigMap and falls back to remaining config/defaults.
+    pub fn remove_k8s_configmap(&self, key: &str) {
+        let mut st = self.state.write();
+        if st.dns_configmaps.remove(key).is_some() {
+            self.rebuild_locked(&st);
+        }
+    }
+
+    /// Explicitly sets in-memory DNS runtime configuration (useful for tests and direct wiring).
+    pub fn set_dns_config(&self, cfg: DnsRuntimeConfig) {
+        let mut st = self.state.write();
+        st.explicit_dns_config = Some(cfg);
+        self.rebuild_locked(&st);
+    }
+
+    /// Returns the active hot-reloaded DNS runtime configuration.
+    pub fn dns_config(&self) -> Arc<DnsRuntimeConfig> {
+        Arc::clone(&self.snapshot.read().dns_config)
+    }
+
     fn rebuild_locked(&self, st: &RegistryState) {
         // Carry over active connection counters for existing backend SocketAddrs.
         let prev = self.snapshot.read();
@@ -442,7 +530,9 @@ impl EndpointRegistry {
         let mut by_port: HashMap<u16, Arc<ServiceEndpoints>> =
             HashMap::with_capacity(st.services.len() + st.k8s_services.len());
         let mut by_cluster_ip: HashMap<Ipv4Addr, (String, String)> = HashMap::new();
+        let mut by_cluster_ip_v6: HashMap<Ipv6Addr, (String, String)> = HashMap::new();
         let mut pod_records: HashMap<Ipv4Addr, PodDnsRecord> = HashMap::new();
+        let mut pod_records_v6: HashMap<Ipv6Addr, PodDnsRecord> = HashMap::new();
         let mut by_subdomain: HashMap<(String, String), Vec<PodDnsRecord>> = HashMap::new();
         let mut external_names = st.external_names.clone();
 
@@ -451,20 +541,38 @@ impl EndpointRegistry {
             if pod.phase != PodPhase::Running {
                 continue;
             }
-            if let Some(ip_str) = &pod.pod_ip
-                && let Ok(ipv4) = ip_str.parse::<Ipv4Addr>()
-            {
-                pod_records.insert(
-                    ipv4,
-                    PodDnsRecord {
-                        namespace: pod.namespace.clone(),
-                        name: pod.name.clone(),
-                        ip: ipv4,
-                        hostname: None,
-                        subdomain: None,
-                        ready: true,
-                    },
-                );
+            if let Some(ip_str) = &pod.pod_ip {
+                match ip_str.parse::<IpAddr>() {
+                    Ok(IpAddr::V4(ipv4)) => {
+                        pod_records.insert(
+                            ipv4,
+                            PodDnsRecord {
+                                namespace: pod.namespace.clone(),
+                                name: pod.name.clone(),
+                                ip: ipv4,
+                                ips_v6: Vec::new(),
+                                hostname: None,
+                                subdomain: None,
+                                ready: true,
+                            },
+                        );
+                    }
+                    Ok(IpAddr::V6(ipv6)) => {
+                        pod_records_v6.insert(
+                            ipv6,
+                            PodDnsRecord {
+                                namespace: pod.namespace.clone(),
+                                name: pod.name.clone(),
+                                ip: Ipv4Addr::UNSPECIFIED,
+                                ips_v6: vec![ipv6],
+                                hostname: None,
+                                subdomain: None,
+                                ready: true,
+                            },
+                        );
+                    }
+                    Err(_) => {}
+                }
             }
         }
 
@@ -473,11 +581,12 @@ impl EndpointRegistry {
             if kpod.phase == "Failed" || kpod.phase == "Succeeded" || kpod.terminating {
                 continue;
             }
-            if let Some(ip) = kpod.pod_ip {
+            if kpod.pod_ip.is_some() || !kpod.pod_ips_v6.is_empty() {
                 let rec = PodDnsRecord {
                     namespace: kpod.namespace.clone(),
                     name: kpod.name.clone(),
-                    ip,
+                    ip: kpod.pod_ip.unwrap_or(Ipv4Addr::UNSPECIFIED),
+                    ips_v6: kpod.pod_ips_v6.clone(),
                     hostname: kpod.hostname.clone(),
                     subdomain: kpod.subdomain.clone(),
                     ready: kpod.ready,
@@ -488,7 +597,12 @@ impl EndpointRegistry {
                         .or_default()
                         .push(rec.clone());
                 }
-                pod_records.insert(ip, rec);
+                if let Some(ip) = kpod.pod_ip {
+                    pod_records.insert(ip, rec.clone());
+                }
+                for &ip6 in &kpod.pod_ips_v6 {
+                    pod_records_v6.insert(ip6, rec.clone());
+                }
             }
         }
         for list in by_subdomain.values_mut() {
@@ -597,7 +711,7 @@ impl EndpointRegistry {
                             if !ep.ready && !ksvc.publish_not_ready_addresses {
                                 continue;
                             }
-                            let addr = SocketAddr::new(IpAddr::V4(ep.ip), sp.port);
+                            let addr = SocketAddr::new(ep.ip, sp.port);
                             let active_conns = existing_conns
                                 .get(&addr)
                                 .cloned()
@@ -637,9 +751,6 @@ impl EndpointRegistry {
                         if !matched {
                             continue;
                         }
-                        let Some(ip) = kpod.pod_ip else {
-                            continue;
-                        };
                         let resolved_port = if let Some(ref pname) = pdef.target_port_name {
                             match kpod.named_ports.get(pname) {
                                 Some(&p) => p,
@@ -648,17 +759,27 @@ impl EndpointRegistry {
                         } else {
                             pdef.target_port_num.unwrap_or(pdef.port)
                         };
-                        let addr = SocketAddr::new(IpAddr::V4(ip), resolved_port);
-                        let active_conns = existing_conns
-                            .get(&addr)
-                            .cloned()
-                            .unwrap_or_else(|| Arc::new(AlignedAtomicUsize::default()));
                         let host_ident = kpod.hostname.as_deref().unwrap_or(&kpod.name);
-                        port_eps.push(EndpointTarget {
-                            addr,
-                            pod_key: format!("pods/{}/{host_ident}", ksvc.namespace),
-                            active_conns,
-                        });
+                        let mut pod_ips: Vec<IpAddr> =
+                            Vec::with_capacity(1 + kpod.pod_ips_v6.len());
+                        if let Some(ip4) = kpod.pod_ip {
+                            pod_ips.push(IpAddr::V4(ip4));
+                        }
+                        for &ip6 in &kpod.pod_ips_v6 {
+                            pod_ips.push(IpAddr::V6(ip6));
+                        }
+                        for ip in pod_ips {
+                            let addr = SocketAddr::new(ip, resolved_port);
+                            let active_conns = existing_conns
+                                .get(&addr)
+                                .cloned()
+                                .unwrap_or_else(|| Arc::new(AlignedAtomicUsize::default()));
+                            port_eps.push(EndpointTarget {
+                                addr,
+                                pod_key: format!("pods/{}/{host_ident}", ksvc.namespace),
+                                active_conns,
+                            });
+                        }
                     }
                 }
 
@@ -695,8 +816,10 @@ impl EndpointRegistry {
                 selector: ksvc.selector.clone(),
                 lb_policy: ksvc.lb_policy,
             };
-            let se = Arc::new(ServiceEndpoints::with_ports(
+            let se = Arc::new(ServiceEndpoints::with_ports_dual_stack(
                 net_svc,
+                ksvc.cluster_ips_v6.clone(),
+                ksvc.headless,
                 all_endpoints,
                 port_entries,
                 ksvc.session_affinity_timeout_secs,
@@ -705,19 +828,27 @@ impl EndpointRegistry {
             if !ksvc.cluster_ip.is_unspecified() {
                 by_cluster_ip.insert(ksvc.cluster_ip, ns_name.clone());
             }
+            for &ip6 in &ksvc.cluster_ips_v6 {
+                by_cluster_ip_v6.insert(ip6, ns_name.clone());
+            }
             for pe in &se.ports {
                 by_port.entry(pe.port).or_insert_with(|| Arc::clone(&se));
             }
             by_name.insert(ns_name, se);
         }
 
+        let dns_config = Arc::new(resolve_effective_dns_config(st));
+
         let new_snap = Arc::new(RegistrySnapshot {
             by_name,
             by_port,
             by_cluster_ip,
+            by_cluster_ip_v6,
             pod_records,
+            pod_records_v6,
             by_subdomain,
             external_names,
+            dns_config,
         });
         *self.snapshot.write() = new_snap;
         let next_gen = self.gen_tx.borrow().wrapping_add(1);
@@ -744,10 +875,32 @@ fn parse_k8s_service(raw: &[u8]) -> Option<K8sServiceRecord> {
         .get("externalName")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
-    let cluster_ip = match spec.get("clusterIP").and_then(Value::as_str) {
-        Some("None") | None => Ipv4Addr::UNSPECIFIED,
-        Some(s) => s.parse::<Ipv4Addr>().unwrap_or(Ipv4Addr::UNSPECIFIED),
-    };
+    let explicit_none = spec.get("clusterIP").and_then(Value::as_str) == Some("None");
+    let mut cluster_ip = Ipv4Addr::UNSPECIFIED;
+    let mut cluster_ips_v6: Vec<Ipv6Addr> = Vec::new();
+    if !explicit_none {
+        if let Some(s) = spec.get("clusterIP").and_then(Value::as_str) {
+            match s.parse::<IpAddr>() {
+                Ok(IpAddr::V4(v4)) => cluster_ip = v4,
+                Ok(IpAddr::V6(v6)) => cluster_ips_v6.push(v6),
+                Err(_) => {}
+            }
+        }
+        if let Some(arr) = spec.get("clusterIPs").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    match s.parse::<IpAddr>() {
+                        Ok(IpAddr::V4(v4)) if cluster_ip.is_unspecified() => cluster_ip = v4,
+                        Ok(IpAddr::V6(v6)) if !cluster_ips_v6.contains(&v6) => {
+                            cluster_ips_v6.push(v6);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    let headless = explicit_none || (cluster_ip.is_unspecified() && cluster_ips_v6.is_empty());
     let mut selector = BTreeMap::new();
     if let Some(sel) = spec.get("selector").and_then(Value::as_object) {
         for (k, v) in sel {
@@ -815,6 +968,8 @@ fn parse_k8s_service(raw: &[u8]) -> Option<K8sServiceRecord> {
         name,
         svc_type,
         cluster_ip,
+        cluster_ips_v6,
+        headless,
         external_name,
         selector,
         ports,
@@ -879,10 +1034,29 @@ fn parse_k8s_pod(raw: &[u8]) -> Option<K8sPodRecord> {
         .and_then(Value::as_str)
         .unwrap_or("Pending")
         .to_string();
-    let pod_ip = status
-        .and_then(|s| s.get("podIP"))
-        .and_then(Value::as_str)
-        .and_then(|s| s.parse::<Ipv4Addr>().ok());
+    let mut pod_ip: Option<Ipv4Addr> = None;
+    let mut pod_ips_v6: Vec<Ipv6Addr> = Vec::new();
+    if let Some(s) = status.and_then(|s| s.get("podIP")).and_then(Value::as_str) {
+        match s.parse::<IpAddr>() {
+            Ok(IpAddr::V4(v4)) => pod_ip = Some(v4),
+            Ok(IpAddr::V6(v6)) => pod_ips_v6.push(v6),
+            Err(_) => {}
+        }
+    }
+    if let Some(arr) = status
+        .and_then(|s| s.get("podIPs"))
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(s) = item.get("ip").and_then(Value::as_str) {
+                match s.parse::<IpAddr>() {
+                    Ok(IpAddr::V4(v4)) if pod_ip.is_none() => pod_ip = Some(v4),
+                    Ok(IpAddr::V6(v6)) if !pod_ips_v6.contains(&v6) => pod_ips_v6.push(v6),
+                    _ => {}
+                }
+            }
+        }
+    }
     let ready = status
         .and_then(|s| s.get("conditions"))
         .and_then(Value::as_array)
@@ -898,6 +1072,7 @@ fn parse_k8s_pod(raw: &[u8]) -> Option<K8sPodRecord> {
         name,
         labels,
         pod_ip,
+        pod_ips_v6,
         hostname,
         subdomain,
         ready,
@@ -965,7 +1140,7 @@ fn parse_k8s_endpoint_slice(raw: &[u8]) -> Option<K8sEndpointSliceRecord> {
                 .map(ToOwned::to_owned);
             if let Some(addrs) = ep.get("addresses").and_then(Value::as_array) {
                 for a in addrs {
-                    if let Some(ip) = a.as_str().and_then(|s| s.parse::<Ipv4Addr>().ok()) {
+                    if let Some(ip) = a.as_str().and_then(|s| s.parse::<IpAddr>().ok()) {
                         endpoints.push(K8sEndpointSliceEndpoint {
                             ip,
                             hostname: hostname.clone(),
@@ -996,7 +1171,8 @@ where
 
     'reconnect: loop {
         // Subscribe to all watches BEFORE ListPrefix so zero events can be missed.
-        let (svc_cli, pod_cli, k8s_svc_cli, k8s_pod_cli, k8s_es_cli) = match tokio::try_join!(
+        let (svc_cli, pod_cli, k8s_svc_cli, k8s_pod_cli, k8s_es_cli, k8s_cm_cli) = match tokio::try_join!(
+            Client::connect(&endpoint),
             Client::connect(&endpoint),
             Client::connect(&endpoint),
             Client::connect(&endpoint),
@@ -1019,12 +1195,14 @@ where
             mut k8s_svc_stream,
             mut k8s_pod_stream,
             mut k8s_es_stream,
+            mut k8s_cm_stream,
         ) = match tokio::try_join!(
             svc_cli.watch(SERVICES_PREFIX),
             pod_cli.watch(PODS_PREFIX),
             k8s_svc_cli.watch(K8S_SERVICES_PREFIX),
             k8s_pod_cli.watch(K8S_PODS_PREFIX),
             k8s_es_cli.watch(K8S_ENDPOINTSLICES_PREFIX),
+            k8s_cm_cli.watch(K8S_DNS_CONFIGMAPS_PREFIX),
         ) {
             Ok(tuple) => tuple,
             Err(_) => {
@@ -1091,6 +1269,12 @@ where
                     })
                     .collect();
                 registry.replace_k8s_all(ksvcs, kpods, kslices);
+            }
+            if let Ok(cm_entries) = list_cli.list_prefix(K8S_DNS_CONFIGMAPS_PREFIX).await {
+                for e in cm_entries {
+                    let k = String::from_utf8_lossy(&e.key).into_owned();
+                    registry.upsert_k8s_configmap_json(k, &e.value);
+                }
             }
         }
 
@@ -1208,9 +1392,55 @@ where
                         }
                     }
                 }
+                ev = k8s_cm_stream.recv() => {
+                    match ev {
+                        Ok(event) => {
+                            let key = String::from_utf8_lossy(&event.key).into_owned();
+                            match event.kind {
+                                WatchEventKind::Put => {
+                                    if let Some(val) = &event.value {
+                                        registry.upsert_k8s_configmap_json(key, val);
+                                    }
+                                }
+                                WatchEventKind::Delete => registry.remove_k8s_configmap(&key),
+                            }
+                        }
+                        Err(_) => {
+                            tokio::select! {
+                                biased;
+                                () = &mut shutdown => break 'reconnect,
+                                () = tokio::time::sleep(Duration::from_millis(15)) => continue 'reconnect,
+                            }
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+fn is_dns_configmap_key(key: &str) -> bool {
+    key == "k8s/v1/configmaps/kube-system/tachyk-dns"
+        || key == "k8s/v1/configmaps/kube-system/coredns"
+}
+
+fn resolve_effective_dns_config(st: &RegistryState) -> DnsRuntimeConfig {
+    if let Some(ref cfg) = st.explicit_dns_config {
+        return cfg.clone();
+    }
+    if let Some(cfg) = st
+        .dns_configmaps
+        .get("k8s/v1/configmaps/kube-system/tachyk-dns")
+    {
+        return cfg.clone();
+    }
+    if let Some(cfg) = st
+        .dns_configmaps
+        .get("k8s/v1/configmaps/kube-system/coredns")
+    {
+        return cfg.clone();
+    }
+    DnsRuntimeConfig::default()
 }
 
 #[inline]

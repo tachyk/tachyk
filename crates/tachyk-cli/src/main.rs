@@ -305,11 +305,17 @@ enum Commands {
         #[command(subcommand)]
         cmd: net_cli::SvcCmd,
     },
-    /// Run the lean networking daemon (Watch EndpointRegistry + In-Memory UDP DNS + L4 TCP Proxy).
+    /// Run the lean networking daemon (Watch EndpointRegistry + In-Memory UDP/TCP DNS + L4 TCP Proxy).
     Net {
-        /// UDP bind address for the in-memory DNS server.
+        /// UDP/TCP bind address for the in-memory DNS server.
         #[arg(long, default_value = "127.0.0.1:5353")]
         dns_bind: std::net::SocketAddr,
+        /// Optional upstream DNS resolver(s) (repeatable, e.g. --dns-upstream 1.1.1.1:53). Defaults to all nameservers in host /etc/resolv.conf.
+        #[arg(long = "dns-upstream")]
+        dns_upstream: Vec<std::net::SocketAddr>,
+        /// Maximum entries in the in-memory upstream DNS TTL cache (0 disables caching).
+        #[arg(long, default_value_t = tachyk_net::DEFAULT_DNS_CACHE_MAX_ENTRIES)]
+        dns_cache_size: usize,
         /// Optional TCP bind address for the L4 service proxy (disabled unless set or --proxy-service is provided).
         #[arg(long)]
         proxy_bind: Option<std::net::SocketAddr>,
@@ -945,6 +951,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Net {
             dns_bind,
+            dns_upstream,
+            dns_cache_size,
             proxy_bind,
             proxy_service,
             sockmap,
@@ -952,7 +960,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let addr = cli
                 .addr
                 .ok_or("--addr <uds|tcp> is required for tachyk net")?;
-            net_cli::run_net_daemon(addr, dns_bind, proxy_bind, proxy_service, sockmap).await?;
+            net_cli::run_net_daemon(
+                addr,
+                dns_bind,
+                dns_upstream,
+                dns_cache_size,
+                proxy_bind,
+                proxy_service,
+                sockmap,
+            )
+            .await?;
         }
         Commands::BenchNet {
             dns_addr,

@@ -17,12 +17,18 @@
 - Per-service `RoundRobin` and per-endpoint `LeastConn` counters are 64-byte cache-line aligned to prevent false sharing.
 - Two dedicated `Watch` streams on `services/` and `pods/` converge active endpoints only for pods in `PodPhase::Running` with a valid `pod_ip` matching all selector labels, with automatic full `ListPrefix` resync on `WatchError::Lagged` or reconnect.
 
-## 3. In-Memory UDP DNS (`dns.rs`)
+## 3. CoreDNS / Kubernetes DNS 1.1.0 Compatible In-Memory DNS (`dns.rs`, `dns_config.rs`)
 
-- Dependency-free, strictly bounds-checked RFC 1035 wire parser and encoder (malformed/truncated packets return `FORMERR` without panicking).
-- Resolves `<service>.<namespace>.svc.cluster.local`, `<service>.<namespace>.svc.tachyk.local`, `<service>.<namespace>.svc`, `<service>.<namespace>`, and `<service>` (implicit `default` namespace).
-- Directly synchronized with the Kubernetes HTTP shim (`tachyk-compat`) Service `ClusterIP`/`NodePort` allocator and `Endpoints` / `discovery.k8s.io/v1` `EndpointSlice` auto-sync controller.
-- Supports `A` (ClusterIP, or all active pod IPs for headless `0.0.0.0` services) and `SRV` records over multi-listener `SO_REUSEPORT` UDP sockets.
+- Dependency-free, strictly bounds-checked RFC 1035 / RFC 6891 (EDNS0) UDP + TCP wire parser and encoder (malformed/truncated packets return `FORMERR` without panicking; unsupported EDNS versions return `BADVERS`).
+- **Full Kubernetes DNS 1.1.0 specification parity:**
+  - `dns-version.cluster.local` `TXT` record (`"1.1.0"`).
+  - Authoritative `SOA` and `NS` records for `cluster.local` (and `tachyk.local`), `ns.dns.cluster.local` `A`/`AAAA`, and RFC 2308 negative `SOA` authority sections on authoritative `NXDOMAIN` and `NODATA`.
+  - Dual-stack `A` and `AAAA` resolution for ClusterIP Services, Headless Services, `EndpointSlice`s, Pods (`<a-b-c-d>.<ns>.pod.cluster.local` and dashed IPv6 `<ipv6>.<ns>.pod.cluster.local`), and `<hostname>.<subdomain>` pod records, with RFC 4074 `NOERROR` empty answers when a name exists for another RR type.
+  - `SRV` (`_<port>._<proto>.<svc>.<ns>.svc.cluster.local`), reverse `PTR` (`in-addr.arpa` and `ip6.arpa`), and `ExternalName` `CNAME` chaining (internal and upstream).
+- **EDNS0 & UDP/TCP truncation:** Negotiates client EDNS0 UDP payload size (512–4096 bytes) and sets `TC=1` cleanly at RR boundaries when UDP responses exceed the limit so clients retry over TCP (serving full responses up to 64 KiB).
+- **Hot-reloaded ConfigMap configuration:** Watches `kube-system/tachyk-dns` and `kube-system/coredns` ConfigMaps in real time (supporting `stubDomains`, `upstreamNameservers`, `hosts`, and CoreDNS `Corefile` syntax) with longest-suffix stub-domain routing and static host overrides.
+- **Multi-upstream failover & bounded LRU+TTL cache:** Discovers all nameservers from host `/etc/resolv.conf` (overridable via `tachyk net --dns-upstream`), fails over across upstreams on timeout/error/`SERVFAIL`/`REFUSED` with automatic UDP-to-TCP upstream retry on `TC=1`, and caches positive and negative (`NXDOMAIN`/`NODATA`) upstream responses in a 16-shard bounded LRU+TTL cache (`--dns-cache-size`, default `4096`).
+- **Prometheus metrics:** Exposes `tachyk_dns_queries_total`, `tachyk_dns_cache_hits_total`, `tachyk_dns_cache_misses_total`, `tachyk_dns_upstream_errors_total`, and `tachyk_dns_truncated_total` on `/metrics`.
 
 ## 4. L4 Proxy & eBPF `SOCKMAP` / `SK_MSG` Dataplane (`proxy.rs`, `sockmap.rs`, `probe.rs`)
 

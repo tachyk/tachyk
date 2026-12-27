@@ -8,7 +8,7 @@ use tachyk_api::{Client, Endpoint};
 use tachyk_net::{
     DNS_TYPE_A, DnsServer, EndpointRegistry, L4ProxyServer, LbPolicy, NetCapabilities,
     SERVICES_PREFIX, Service, ServiceProxyConfig, ServiceProxyReconciler, build_dns_query,
-    discover_upstream_dns, run_registry_sync, service_key,
+    discover_upstream_dns_all, run_registry_sync, service_key,
 };
 use tachyk_scheduler::{PODS_PREFIX, Pod, PodPhase, now_ns, pod_key};
 use tachyk_store::{Store, StoreConfig};
@@ -253,6 +253,8 @@ pub async fn run_svc_cmd(
 pub async fn run_net_daemon(
     addr: String,
     dns_bind: SocketAddr,
+    dns_upstreams: Vec<SocketAddr>,
+    dns_cache_size: usize,
     proxy_bind: Option<SocketAddr>,
     proxy_service: Option<String>,
     enable_sockmap: bool,
@@ -266,8 +268,17 @@ pub async fn run_net_daemon(
     });
 
     let registry = EndpointRegistry::new();
-    let upstream_dns = discover_upstream_dns();
-    let dns = DnsServer::bind_with_upstream(dns_bind, Arc::clone(&registry), upstream_dns)?;
+    let upstream_dns = if dns_upstreams.is_empty() {
+        discover_upstream_dns_all()
+    } else {
+        dns_upstreams
+    };
+    let dns = DnsServer::bind_with_config(
+        dns_bind,
+        Arc::clone(&registry),
+        upstream_dns.clone(),
+        dns_cache_size,
+    )?;
     let dns_local = dns.local_addr();
     let sockmap_dp = if enable_sockmap {
         Some(Arc::new(tachyk_net::SockmapDataplane::new(1024)))
