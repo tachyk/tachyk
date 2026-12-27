@@ -803,11 +803,26 @@ pub(crate) fn build_openapi_v3_gv(crds: &CrdRegistry, gv_path: &str) -> Option<V
     let mut paths = Map::new();
     for res in &resources {
         let mut obj_props = Map::new();
-        obj_props.insert("apiVersion".to_string(), json!({ "type": "string" }));
-        obj_props.insert("kind".to_string(), json!({ "type": "string" }));
+        obj_props.insert(
+            "apiVersion".to_string(),
+            json!({
+                "description": "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values.",
+                "type": "string"
+            }),
+        );
+        obj_props.insert(
+            "kind".to_string(),
+            json!({
+                "description": "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to.",
+                "type": "string"
+            }),
+        );
         obj_props.insert(
             "metadata".to_string(),
-            json!({ "$ref": "#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta" }),
+            json!({
+                "description": "Standard object's metadata.",
+                "allOf": [{ "$ref": "#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta" }]
+            }),
         );
         for (k, v) in &res.extra_properties {
             obj_props.insert(k.clone(), v.clone());
@@ -1047,6 +1062,28 @@ mod tests {
         );
         assert_eq!(
             def["properties"]["spec"]["description"],
+            "Specification of Foo"
+        );
+
+        let v3_doc = build_openapi_v3_gv(&crds, "apis/example.com/v1").unwrap();
+        let v3_def = &v3_doc["components"]["schemas"]["com.example.v1.Foo"];
+        assert_eq!(v3_def["description"], "Foo CRD for Testing");
+        let v3_av_desc = v3_def["properties"]["apiVersion"]["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            v3_av_desc.contains("APIVersion defines"),
+            "missing v3 apiVersion description: {v3_av_desc}"
+        );
+        let v3_kind_desc = v3_def["properties"]["kind"]["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            v3_kind_desc.contains("Kind is a string value"),
+            "missing v3 kind description: {v3_kind_desc}"
+        );
+        assert_eq!(
+            v3_def["properties"]["spec"]["description"],
             "Specification of Foo"
         );
     }
