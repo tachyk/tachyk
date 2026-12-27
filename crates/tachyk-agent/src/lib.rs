@@ -1,5 +1,6 @@
 pub mod csi;
 pub mod env;
+pub mod metrics;
 pub mod oci_image;
 pub mod probes;
 pub mod runtime;
@@ -782,19 +783,38 @@ impl NodeAgent {
         let (ns, name, agg_phase, first_exit, first_reason, first_msg) = {
             let p = pod_state.lock().await;
             let any_running = snapshot.iter().any(|c| c.state == "running");
+            let any_initial_creating = snapshot
+                .iter()
+                .any(|c| c.state == "waiting" && c.restart_count == 0 && !c.started);
             let any_waiting = snapshot.iter().any(|c| c.state == "waiting");
             let all_terminated =
                 !snapshot.is_empty() && snapshot.iter().all(|c| c.state == "terminated");
-            let phase = if any_running {
+            let all_succeeded = snapshot.iter().all(|c| c.exit_code == Some(0));
+            let will_restart_any = match p.runtime_spec.restart_policy {
+                RestartPolicy::Always => true,
+                RestartPolicy::OnFailure => !all_succeeded,
+                RestartPolicy::Never => false,
+            };
+            let phase = if any_initial_creating {
+                PodPhase::Starting
+            } else if any_running {
                 PodPhase::Running
             } else if all_terminated {
-                if snapshot.iter().all(|c| c.exit_code == Some(0)) {
+                if will_restart_any {
+                    PodPhase::Running
+                } else if all_succeeded {
                     PodPhase::Succeeded
                 } else {
                     PodPhase::Failed
                 }
             } else if any_waiting {
-                PodPhase::Starting
+                if p.runtime_spec.restart_policy == RestartPolicy::Always
+                    && snapshot.iter().any(|c| c.restart_count > 0)
+                {
+                    PodPhase::Running
+                } else {
+                    PodPhase::Starting
+                }
             } else {
                 p.phase
             };
