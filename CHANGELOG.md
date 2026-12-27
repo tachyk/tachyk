@@ -18,6 +18,8 @@ All notable changes are documented here. Format follows
 - Watch streams keep out-of-order revisions produced by concurrent store
   shards: each stream tracks the revisions it has already delivered, and
   buffered history replay is sorted by revision.
+- Updated `rcgen` from 0.13 to 0.14 and ported the certificate issuance code in `tachyk-security` to the new `Issuer` API. Generated keys stay ECDSA P-256 (`KeyPair::generate_for`), because `KeyPair::generate` now defaults to P-384.
+- Dependency updates: `sha2` 0.11, `thiserror` 2.0.24, `sigstore/cosign-installer` v4.1.4 (Cosign v3.1.5), `actions/attest-build-provenance` v4.2.2, and `anchore/sbom-action` v0.24.4.
 
 ### Removed
 - The proprietary enterprise crate (offline license verification, tamper-evident
