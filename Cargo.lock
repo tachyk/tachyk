@@ -1524,6 +1524,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tachyk-api",
+ "tachyk-net",
  "tachyk-scheduler",
  "tachyk-store",
  "tachyk-wal",

@@ -18,6 +18,7 @@ bytes.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
 tachyk-api = { path = "../tachyk-api" }
+tachyk-net = { path = "../tachyk-net" }
 tachyk-scheduler = { path = "../tachyk-scheduler" }
 tachyk-store = { path = "../tachyk-store" }
 thiserror.workspace = true
