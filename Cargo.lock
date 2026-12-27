@@ -1804,11 +1804,14 @@ dependencies = [
 name = "tachyk-net"
 version = "0.3.0"
 dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
  "bytes",
  "libc",
  "parking_lot",
  "serde",
  "serde_json",
+ "sha2",
  "socket2",
  "tachyk-api",
  "tachyk-scheduler",

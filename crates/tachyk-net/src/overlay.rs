@@ -127,7 +127,7 @@ impl OverlayConfig {
         }
     }
 
-    fn validate(&self) -> Result<(), OverlayError> {
+    pub(crate) fn validate(&self) -> Result<(), OverlayError> {
         let overhead = match self.backend {
             OverlayBackend::Vxlan => VXLAN_OVERHEAD,
             OverlayBackend::WireGuard => WIREGUARD_OVERHEAD,
@@ -178,7 +178,7 @@ pub struct OverlayCommand {
 }
 
 impl OverlayCommand {
-    fn new(program: &str, args: &[&str]) -> Self {
+    pub(crate) fn new(program: &str, args: &[&str]) -> Self {
         Self {
             program: program.to_string(),
             args: args.iter().map(|s| (*s).to_string()).collect(),
@@ -186,7 +186,7 @@ impl OverlayCommand {
         }
     }
 
-    fn tolerating(mut self, marker: &str) -> Self {
+    pub(crate) fn tolerating(mut self, marker: &str) -> Self {
         self.tolerate = Some(marker.to_string());
         self
     }
