@@ -356,7 +356,33 @@ pub fn pod_workdir_path(work_root: &Path, namespace: &str, name: &str) -> PathBu
 /// For `emptyDir`, ensures the directory exists without disturbing existing data.
 /// For `files` volumes (configMap/secret/downwardAPI/projected/serviceAccount),
 /// writes files atomically so running containers observe live downwardAPI updates.
+#[cfg(unix)]
+fn apply_fs_group(path: &Path, fs_group: Option<u32>, is_dir: bool) {
+    let Some(gid) = fs_group else {
+        return;
+    };
+    let _ = std::os::unix::fs::chown(path, None, Some(gid));
+    if is_dir {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(md) = fs::metadata(path) {
+            let mode = md.permissions().mode() | 0o2050;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn apply_fs_group(_path: &Path, _fs_group: Option<u32>, _is_dir: bool) {}
+
 pub fn materialize_pod_volumes(volumes_root: &Path, volumes: &[PodVolumeSpec]) -> io::Result<()> {
+    materialize_pod_volumes_with_fs_group(volumes_root, volumes, None)
+}
+
+pub fn materialize_pod_volumes_with_fs_group(
+    volumes_root: &Path,
+    volumes: &[PodVolumeSpec],
+    fs_group: Option<u32>,
+) -> io::Result<()> {
     fs::create_dir_all(volumes_root)?;
     for vol in volumes {
         let vol_dir = volumes_root.join(sanitize_path_component(&vol.name));
@@ -365,10 +391,13 @@ pub fn materialize_pod_volumes(volumes_root: &Path, volumes: &[PodVolumeSpec]) -
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&vol_dir, fs::Permissions::from_mode(0o777));
+                let mode = if fs_group.is_some() { 0o2777 } else { 0o777 };
+                let _ = fs::set_permissions(&vol_dir, fs::Permissions::from_mode(mode));
             }
+            apply_fs_group(&vol_dir, fs_group, true);
             continue;
         }
+        apply_fs_group(&vol_dir, fs_group, true);
         let mut expected = std::collections::BTreeSet::new();
         for f in &vol.files {
             let rel = f.path.trim_start_matches('/');
@@ -379,6 +408,7 @@ pub fn materialize_pod_volumes(volumes_root: &Path, volumes: &[PodVolumeSpec]) -
             let target = vol_dir.join(rel);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
+                apply_fs_group(parent, fs_group, true);
             }
             let bytes = BASE64_STD
                 .decode(&f.content_b64)
@@ -402,6 +432,7 @@ pub fn materialize_pod_volumes(volumes_root: &Path, volumes: &[PodVolumeSpec]) -
                     let _ =
                         fs::set_permissions(&tmp_path, fs::Permissions::from_mode(effective_mode));
                 }
+                apply_fs_group(&tmp_path, fs_group, false);
                 fs::rename(&tmp_path, &target)?;
             } else {
                 #[cfg(unix)]
@@ -411,6 +442,7 @@ pub fn materialize_pod_volumes(volumes_root: &Path, volumes: &[PodVolumeSpec]) -
                     let _ =
                         fs::set_permissions(&target, fs::Permissions::from_mode(effective_mode));
                 }
+                apply_fs_group(&target, fs_group, false);
             }
         }
         // Remove stale files (including nested KeyToPath files) dropped during a live update.
@@ -454,6 +486,13 @@ fn prune_stale_volume_files(
     }
 }
 
+pub fn extract_fs_group_from_env(env: &BTreeMap<String, String>) -> Option<u32> {
+    env.get("TACHYK_SECURITY_CONTEXT_JSON")
+        .and_then(|raw| serde_json::from_str::<ContainerSecurityContext>(raw).ok())
+        .and_then(|sc| sc.fs_group)
+        .and_then(|g| u32::try_from(g).ok())
+}
+
 pub fn materialize_volumes_from_env(
     volumes_root: &Path,
     env: &BTreeMap<String, String>,
@@ -463,7 +502,8 @@ pub fn materialize_volumes_from_env(
     };
     let volumes: Vec<PodVolumeSpec> = serde_json::from_str(raw)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    materialize_pod_volumes(volumes_root, &volumes)
+    let fs_group = extract_fs_group_from_env(env);
+    materialize_pod_volumes_with_fs_group(volumes_root, &volumes, fs_group)
 }
 
 /// Spawns a pod workload using the active runtime backend with isolated workdir,
@@ -1284,15 +1324,48 @@ pub fn build_oci_config_json(
                 });
             if is_memory_empty_dir {
                 let access = if vm.read_only { "ro" } else { "rw" };
-                mounts.push(format!(
-                    r#"    {{
+                let is_multi_container = pod.runtime_spec.env.contains_key("TACHYK_POD_VOLUMES_DIR");
+                let shm_root = Path::new("/dev/shm");
+                if is_multi_container && shm_root.is_dir() {
+                    let shared_mem_dir = shm_root
+                        .join("tachyk-volumes")
+                        .join(format!(
+                            "{}_{}",
+                            sanitize_path_component(&pod.namespace),
+                            sanitize_path_component(&pod.name)
+                        ))
+                        .join(sanitize_path_component(&vm.name));
+                    let _ = fs::create_dir_all(&shared_mem_dir);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(
+                            &shared_mem_dir,
+                            fs::Permissions::from_mode(0o777),
+                        );
+                    }
+                    apply_fs_group(&shared_mem_dir, extract_fs_group_from_env(&pod.runtime_spec.env), true);
+                    mounts.push(format!(
+                        r#"    {{
+      "destination": {},
+      "type": "bind",
+      "source": {},
+      "options": ["rbind", "{access}"]
+    }}"#,
+                        json_escape(&vm.mount_path),
+                        json_escape(&shared_mem_dir.to_string_lossy()),
+                    ));
+                } else {
+                    mounts.push(format!(
+                        r#"    {{
       "destination": {},
       "type": "tmpfs",
       "source": "tmpfs",
       "options": ["nosuid", "nodev", "mode=0777", "{access}"]
     }}"#,
-                    json_escape(&vm.mount_path),
-                ));
+                        json_escape(&vm.mount_path),
+                    ));
+                }
                 continue;
             }
             let vol_root = volumes_dir.join(sanitize_path_component(&vm.name));
@@ -2119,6 +2192,101 @@ mod oci_tests {
                 .any(|m| m["destination"] == "/cache" && m["type"] == "tmpfs"),
             "expected tmpfs mount for Memory emptyDir"
         );
+    }
+
+    #[test]
+    fn multi_container_memory_emptydir_uses_shared_bind_mount() {
+        let mut pod = sample_pod(BTreeMap::new());
+        pod.runtime_spec
+            .env
+            .insert("TACHYK_ROOTFS".to_string(), "/tmp/fake-rootfs".to_string());
+        pod.runtime_spec
+            .env
+            .insert("TACHYK_POD_VOLUMES_DIR".to_string(), "/tmp/work/volumes".to_string());
+        pod.runtime_spec.env.insert(
+            "TACHYK_VOLUMES_JSON".to_string(),
+            serde_json::to_string(&vec![PodVolumeSpec {
+                name: "shared-mem".to_string(),
+                kind: "emptyDir".to_string(),
+                medium: Some("Memory".to_string()),
+                files: vec![],
+            }])
+            .unwrap(),
+        );
+        pod.runtime_spec.env.insert(
+            "TACHYK_MOUNTS_JSON".to_string(),
+            serde_json::to_string(&vec![ContainerVolumeMount {
+                name: "shared-mem".to_string(),
+                mount_path: "/usr/share/volumeshare".to_string(),
+                sub_path: None,
+                read_only: false,
+            }])
+            .unwrap(),
+        );
+
+        let cfg_str = build_oci_config_json(
+            "/tmp/fake-rootfs",
+            Path::new("/tmp/work/containers/c1"),
+            &[],
+            "/bin/sh",
+            &["-c".to_string(), "sleep 10".to_string()],
+            "node-1",
+            &pod,
+            0,
+            0,
+        );
+        let cfg: serde_json::Value = serde_json::from_str(&cfg_str).expect("valid OCI JSON");
+        let mounts = cfg["mounts"].as_array().unwrap();
+        let m = mounts
+            .iter()
+            .find(|m| m["destination"] == "/usr/share/volumeshare")
+            .expect("shared emptyDir mount present");
+        if Path::new("/dev/shm").is_dir() {
+            assert_eq!(m["type"], "bind");
+            assert!(
+                m["source"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("/dev/shm/tachyk-volumes/")
+            );
+            let _ = fs::remove_dir_all(Path::new("/dev/shm/tachyk-volumes/default_p1"));
+        } else {
+            assert_eq!(m["type"], "tmpfs");
+        }
+    }
+
+    #[test]
+    fn extract_fs_group_and_materialize_volumes_preserves_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = BTreeMap::new();
+        env.insert(
+            "TACHYK_SECURITY_CONTEXT_JSON".to_string(),
+            r#"{"run_as_user":1000,"fs_group":2000}"#.to_string(),
+        );
+        assert_eq!(extract_fs_group_from_env(&env), Some(2000));
+        let vols = vec![PodVolumeSpec {
+            name: "secret-vol".to_string(),
+            kind: "files".to_string(),
+            medium: None,
+            files: vec![PodVolumeFile {
+                path: "data-1".to_string(),
+                content_b64: BASE64_STD.encode(b"secret-val"),
+                mode: Some(0o440),
+            }],
+        }];
+        env.insert(
+            "TACHYK_VOLUMES_JSON".to_string(),
+            serde_json::to_string(&vols).unwrap(),
+        );
+        materialize_volumes_from_env(dir.path(), &env).unwrap();
+        let p = dir.path().join("secret-vol").join("data-1");
+        assert_eq!(fs::read(&p).unwrap(), b"secret-val");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o440);
+        }
     }
 
     #[test]

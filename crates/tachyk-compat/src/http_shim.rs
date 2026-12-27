@@ -3871,6 +3871,40 @@ async fn dispatch_request(
                     set_namespace_phase(&mut obj, "Active");
                 }
             }
+            if route.group == "v1" && route.plural == "persistentvolumeclaims" {
+                let has_phase = obj
+                    .get("status")
+                    .and_then(|s| s.get("phase"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| !p.is_empty());
+                if !has_phase
+                    && let Some(root) = obj.as_object_mut()
+                {
+                    let st = root
+                        .entry("status".to_string())
+                        .or_insert_with(|| json!({}));
+                    if let Some(stm) = st.as_object_mut() {
+                        stm.insert("phase".to_string(), Value::String("Pending".to_string()));
+                    }
+                }
+            }
+            if route.group == "v1" && route.plural == "persistentvolumes" {
+                let has_phase = obj
+                    .get("status")
+                    .and_then(|s| s.get("phase"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| !p.is_empty());
+                if !has_phase
+                    && let Some(root) = obj.as_object_mut()
+                {
+                    let st = root
+                        .entry("status".to_string())
+                        .or_insert_with(|| json!({}));
+                    if let Some(stm) = st.as_object_mut() {
+                        stm.insert("phase".to_string(), Value::String("Available".to_string()));
+                    }
+                }
+            }
             if dry_run {
                 return json_value_response(StatusCode::CREATED, &obj, version, keep_alive);
             }
@@ -9737,6 +9771,43 @@ Connection: close
             imp_str2.starts_with("HTTP/1.1 200"),
             "expected 200 for authorized impersonated SA: {imp_str2}"
         );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn pvc_and_pv_creation_initializes_status_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let pv = r#"{"apiVersion":"v1","kind":"PersistentVolume","metadata":{"name":"pv-status-init"},"spec":{"capacity":{"storage":"1Gi"},"accessModes":["ReadWriteOnce"],"hostPath":{"path":"/tmp/pv"}}}"#;
+        let (st_pv, body_pv) = http_req(addr, "POST", "/api/v1/persistentvolumes", Some(pv)).await;
+        assert_eq!(st_pv, 201, "{body_pv}");
+        let created_pv: Value = serde_json::from_str(&body_pv).unwrap();
+        assert_eq!(created_pv["status"]["phase"], "Available");
+
+        let pvc = r#"{"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":"pvc-status-init"},"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Gi"}}}}"#;
+        let (st_pvc, body_pvc) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/persistentvolumeclaims",
+            Some(pvc),
+        )
+        .await;
+        assert_eq!(st_pvc, 201, "{body_pvc}");
+        let created_pvc: Value = serde_json::from_str(&body_pvc).unwrap();
+        assert_eq!(created_pvc["status"]["phase"], "Pending");
 
         let _ = tx.send(());
         let _ = srv.await;
