@@ -29,7 +29,8 @@ use crate::lifecycle::{
     FOREGROUND_DELETION_FINALIZER, PropagationPolicy, add_finalizer, cascade_delete_dependents,
     extract_owner_uids, extract_uid, has_deletion_timestamp, has_finalizers,
     is_protected_namespace, orphan_dependents, purge_namespace_resources, set_deletion_timestamp,
-    set_namespace_phase, try_finalize_foreground_owners, try_finalize_terminating_namespace,
+    set_namespace_deletion_conditions, set_namespace_phase, try_finalize_foreground_owners,
+    try_finalize_terminating_namespace,
 };
 use crate::networking::{
     DEFAULT_SERVICE_CIDR, ServiceNetworkAllocator, bootstrap_net_registry,
@@ -5244,6 +5245,7 @@ async fn dispatch_request(
                 let remaining =
                     purge_namespace_resources(store, &state.crds, &state.admission, name, &ts);
                 if has_finalizers(&obj) || remaining > 0 {
+                    set_namespace_deletion_conditions(&mut obj, &ts, remaining);
                     let encoded = serde_json::to_vec(&obj).unwrap_or_default();
                     if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                         set_resource_version(&mut obj, rec.revision);
@@ -5301,7 +5303,7 @@ async fn dispatch_request(
                 }
             }
             if let Some(ns_name) = ns {
-                try_finalize_terminating_namespace(store, ns_name);
+                try_finalize_terminating_namespace(store, &state.crds, &state.admission, ns_name, &rfc3339_now());
             }
             try_finalize_foreground_owners(store, &state.crds, &state.admission, &owner_uids);
             let status = json!({
@@ -5452,7 +5454,7 @@ async fn dispatch_request(
                     }
                 }
                 if let Some(ns_name) = obj_ns {
-                    try_finalize_terminating_namespace(store, ns_name);
+                    try_finalize_terminating_namespace(store, &state.crds, &state.admission, ns_name, &rfc3339_now());
                 }
                 try_finalize_foreground_owners(store, &state.crds, &state.admission, &owner_uids);
                 deleted_items.push(obj);
@@ -5728,7 +5730,7 @@ fn finalize_object_deletion(
         cascade_delete_dependents(store, &state.crds, &state.admission, &uid, ts);
     }
     if let Some(ns_name) = ns {
-        try_finalize_terminating_namespace(store, ns_name);
+        try_finalize_terminating_namespace(store, &state.crds, &state.admission, ns_name, &rfc3339_now());
     }
     try_finalize_foreground_owners(store, &state.crds, &state.admission, &owner_uids);
     true
