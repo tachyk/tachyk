@@ -21,7 +21,8 @@ use crate::controllers::{
     reconcile_rc_and_rs_in_namespace, reconcile_workload, tick_cronjobs,
 };
 use crate::crd::{
-    CRD_GROUP_VERSION, CRD_PLURAL, CrdRegistry, apply_schema_defaults, populate_crd_status,
+    CRD_GROUP_VERSION, CRD_PLURAL, CrdRegistry, apply_schema_defaults, migrate_crd_storage_version,
+    populate_crd_status, prune_unknown_fields,
     validate_cr_against_schema,
 };
 use crate::hpa::{HpaControllerState, spawn_hpa_controller};
@@ -2285,14 +2286,26 @@ async fn dispatch_request(
                     resource: "pods/attach".to_string(),
                     namespace: Some(ns.to_string()),
                     name: name.to_string(),
-                    object: json!({
-                        "apiVersion": "v1",
-                        "kind": "PodAttachOptions",
-                        "metadata": {
-                            "name": name,
-                            "namespace": ns,
+                    object: {
+                        let mut opts = json!({
+                            "apiVersion": "v1",
+                            "kind": "PodAttachOptions",
+                            "metadata": {
+                                "name": name,
+                                "namespace": ns,
+                            },
+                            "stdin": query.get("stdin").is_some_and(|v| v == "true" || v == "1"),
+                            "stdout": query.get("stdout").is_some_and(|v| v == "true" || v == "1"),
+                            "stderr": query.get("stderr").is_some_and(|v| v == "true" || v == "1"),
+                            "tty": query.get("tty").is_some_and(|v| v == "true" || v == "1"),
+                        });
+                        if let Some(c) = query.get("container").filter(|s| !s.is_empty())
+                            && let Some(m) = opts.as_object_mut()
+                        {
+                            m.insert("container".to_string(), Value::String(c.clone()));
                         }
-                    }),
+                        opts
+                    },
                     old_object: None,
                 };
                 if let AdmissionDecision::Deny {
@@ -3903,6 +3916,7 @@ async fn dispatch_request(
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
             }
             if let Some(Some(schema)) = crd_schema_arg {
+                prune_unknown_fields(&mut obj, schema);
                 apply_schema_defaults(&mut obj, schema);
                 if let Err(msg) = validate_cr_against_schema(&obj, schema, "") {
                     let err = k8s_status_error(422, "Invalid", &msg);
@@ -4003,6 +4017,14 @@ async fn dispatch_request(
                     return json_value_response(code, &err, version, keep_alive);
                 }
             };
+            if lookup_builtin_resource(&route.group, route.plural).is_none()
+                && let Some(schema) = state
+                    .crds
+                    .lookup_entry(&route.group, route.plural)
+                    .and_then(|e| e.schema)
+            {
+                prune_unknown_fields(&mut obj, &schema);
+            }
             if route.group == "v1" && route.plural == "pods" {
                 apply_pod_container_defaults(&mut obj);
             }
@@ -4117,9 +4139,23 @@ async fn dispatch_request(
                 );
             }
             if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
+                let crd_name_for_mig = obj
+                    .get("metadata")
+                    .and_then(|m| m.get("name"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let prev_storage = crd_name_for_mig
+                    .as_deref()
+                    .and_then(|n| state.crds.storage_version_for_crd_name(n));
                 if let Err(msg) = state.crds.upsert_from_crd(&obj) {
                     let err = k8s_status_error(400, "Invalid", &msg);
                     return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+                if let (Some((old_gv, plural)), Some(new_name)) =
+                    (prev_storage, crd_name_for_mig.as_deref())
+                    && let Some((new_gv, _)) = state.crds.storage_version_for_crd_name(new_name)
+                {
+                    migrate_crd_storage_version(store, &old_gv, &new_gv, &plural);
                 }
                 let ts = rfc3339_now();
                 populate_crd_status(&mut obj, &ts);
@@ -4211,6 +4247,7 @@ async fn dispatch_request(
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
             }
             if let Some(Some(schema)) = crd_schema_arg {
+                prune_unknown_fields(&mut obj, schema);
                 apply_schema_defaults(&mut obj, schema);
                 if let Err(msg) = validate_cr_against_schema(&obj, schema, "") {
                     let err = k8s_status_error(422, "Invalid", &msg);
@@ -4363,6 +4400,14 @@ async fn dispatch_request(
                     return json_value_response(code, &err, version, keep_alive);
                 }
             };
+            if lookup_builtin_resource(&route.group, route.plural).is_none()
+                && let Some(schema) = state
+                    .crds
+                    .lookup_entry(&route.group, route.plural)
+                    .and_then(|e| e.schema)
+            {
+                prune_unknown_fields(&mut obj, &schema);
+            }
             let should_bump_gen = old_spec_for_gen.as_ref() != obj.get("spec")
                 || old_del_for_gen.as_ref()
                     != obj.get("metadata").and_then(|m| m.get("deletionTimestamp"));
@@ -4385,9 +4430,23 @@ async fn dispatch_request(
                 );
             }
             if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
+                let crd_name_for_mig = obj
+                    .get("metadata")
+                    .and_then(|m| m.get("name"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let prev_storage = crd_name_for_mig
+                    .as_deref()
+                    .and_then(|n| state.crds.storage_version_for_crd_name(n));
                 if let Err(msg) = state.crds.upsert_from_crd(&obj) {
                     let err = k8s_status_error(400, "Invalid", &msg);
                     return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+                if let (Some((old_gv, plural)), Some(new_name)) =
+                    (prev_storage, crd_name_for_mig.as_deref())
+                    && let Some((new_gv, _)) = state.crds.storage_version_for_crd_name(new_name)
+                {
+                    migrate_crd_storage_version(store, &old_gv, &new_gv, &plural);
                 }
                 let ts = rfc3339_now();
                 populate_crd_status(&mut obj, &ts);
@@ -4599,6 +4658,14 @@ async fn dispatch_request(
                     return json_value_response(code, &err, version, keep_alive);
                 }
             };
+            if lookup_builtin_resource(&route.group, route.plural).is_none()
+                && let Some(schema) = state
+                    .crds
+                    .lookup_entry(&route.group, route.plural)
+                    .and_then(|e| e.schema)
+            {
+                prune_unknown_fields(&mut obj, &schema);
+            }
             let crd_entry = state.crds.lookup_entry(&route.group, route.plural);
             let crd_schema_arg = crd_entry.as_ref().map(|e| e.schema.as_ref());
             if let Err(msg) = validate_strict_fields(
@@ -4619,6 +4686,7 @@ async fn dispatch_request(
                 return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
             }
             if let Some(Some(schema)) = crd_schema_arg {
+                prune_unknown_fields(&mut obj, schema);
                 apply_schema_defaults(&mut obj, schema);
                 if let Err(msg) = validate_cr_against_schema(&obj, schema, "") {
                     let err = k8s_status_error(422, "Invalid", &msg);
@@ -4658,9 +4726,23 @@ async fn dispatch_request(
                 );
             }
             if route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL {
+                let crd_name_for_mig = obj
+                    .get("metadata")
+                    .and_then(|m| m.get("name"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let prev_storage = crd_name_for_mig
+                    .as_deref()
+                    .and_then(|n| state.crds.storage_version_for_crd_name(n));
                 if let Err(msg) = state.crds.upsert_from_crd(&obj) {
                     let err = k8s_status_error(400, "Invalid", &msg);
                     return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+                if let (Some((old_gv, plural)), Some(new_name)) =
+                    (prev_storage, crd_name_for_mig.as_deref())
+                    && let Some((new_gv, _)) = state.crds.storage_version_for_crd_name(new_name)
+                {
+                    migrate_crd_storage_version(store, &old_gv, &new_gv, &plural);
                 }
                 let ts = rfc3339_now();
                 populate_crd_status(&mut obj, &ts);
