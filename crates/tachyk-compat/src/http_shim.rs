@@ -2509,6 +2509,22 @@ async fn dispatch_request(
             && (route.plural == "services" || route.plural == "pods")
             && let (Some(ns), Some(name)) = (route.namespace, route.name)
         {
+            if (method == Method::GET || method == Method::HEAD)
+                && route.subpath.is_none()
+                && !path.ends_with('/')
+            {
+                let location = match raw_query.as_deref().filter(|q| !q.is_empty()) {
+                    Some(q) => format!("{path}/?{q}"),
+                    None => format!("{path}/"),
+                };
+                let mut resp = Response::new(ShimBody::Full(None));
+                *resp.status_mut() = StatusCode::MOVED_PERMANENTLY;
+                *resp.version_mut() = version;
+                if let Ok(hv) = HeaderValue::from_str(&location) {
+                    resp.headers_mut().insert(http::header::LOCATION, hv);
+                }
+                return resp;
+            }
             return handle_resource_proxy(
                 store,
                 route.plural,
@@ -12088,6 +12104,42 @@ Connection: close
             .map(|v| v["metadata"]["name"].as_str().unwrap())
             .collect();
         assert_eq!(names2, vec!["item-02", "item-03"]);
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn proxy_subresource_get_without_trailing_slash_returns_301() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let (code, _) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/demo/proxy?method=GET",
+            None,
+        )
+        .await;
+        assert_eq!(code, 301);
+
+        let (svc_code, _) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/services/demo/proxy",
+            None,
+        )
+        .await;
+        assert_eq!(svc_code, 301);
+
         let _ = tx.send(());
         let _ = srv.await;
     }
