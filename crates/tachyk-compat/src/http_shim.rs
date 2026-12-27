@@ -149,14 +149,11 @@ pub struct HttpShimConfig {
     pub hpa_state: Arc<HpaControllerState>,
     /// Optional WireGuard auto-mesh peer registry and metrics (`None` when disabled).
     pub wg_mesh: Option<Arc<tachyk_net::wg_mesh::WgMeshRegistry>>,
-<<<<<<< HEAD
     /// Enable cluster-wide strict multi-tenancy namespace isolation (default-deny cross-namespace
     /// DNS/traffic + baseline Pod Security Standards enforcement on tenant namespaces).
     pub multi_tenancy_isolation: bool,
-=======
     /// Built-in local-path CSI provisioner and VolumeSnapshot controller configuration.
     pub local_storage: LocalStorageConfig,
->>>>>>> 412a476 (feat(storage): add built-in local-path CSI provisioner and VolumeSnapshot controller)
 }
 
 impl Default for HttpShimConfig {
@@ -173,11 +170,8 @@ impl Default for HttpShimConfig {
             hpa_sync_interval: Duration::from_secs(15),
             hpa_state: HpaControllerState::new(),
             wg_mesh: None,
-<<<<<<< HEAD
             multi_tenancy_isolation: false,
-=======
             local_storage: LocalStorageConfig::default(),
->>>>>>> 412a476 (feat(storage): add built-in local-path CSI provisioner and VolumeSnapshot controller)
         }
     }
 }
