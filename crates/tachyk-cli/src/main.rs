@@ -110,9 +110,6 @@ enum Commands {
         /// Optional static bearer tokens for the K8s HTTP shim in token=subject format (comma-separated).
         #[arg(long = "k8s-token", value_delimiter = ',')]
         k8s_tokens: Vec<String>,
-        /// Optional embedded live web dashboard HTTP listen address (e.g. 127.0.0.1:8080).
-        #[arg(long)]
-        dashboard: Option<std::net::SocketAddr>,
         /// Cluster-wide IPv4 pod CIDR from which per-node pod CIDRs are carved.
         #[arg(long, env = "TACHYK_CLUSTER_CIDR", default_value = "10.244.0.0/16")]
         cluster_cidr: String,
@@ -124,11 +121,6 @@ enum Commands {
     Image {
         #[command(subcommand)]
         cmd: ImageCmd,
-    },
-    /// Verify and inspect offline Ed25519 enterprise licenses.
-    License {
-        #[command(subcommand)]
-        cmd: LicenseCmd,
     },
     /// Generate and issue zero-dependency cluster CA, server, and client mTLS certificates.
     Cert {
@@ -487,7 +479,6 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             audit_log,
             k8s_http,
             k8s_tokens,
-            dashboard,
             cluster_cidr,
             node_cidr_mask_size,
         } => {
@@ -673,31 +664,6 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }));
             }
-            if let Some(dash_addr) = dashboard {
-                let mut rx_dash = stop_tx.subscribe();
-                let st_dash = Arc::clone(&store);
-                let mode_str = if node_id.is_some() {
-                    format!("raft-node-{}", node_id.unwrap_or(0))
-                } else {
-                    "single-node".to_string()
-                };
-                println!("tachyk live dashboard listening on http://{dash_addr}");
-                bg_tasks.push(tokio::spawn(async move {
-                    if let Err(e) = tachyk_enterprise::dashboard::serve_dashboard(
-                        dash_addr,
-                        st_dash,
-                        mode_str,
-                        async move {
-                            let _ = rx_dash.recv().await;
-                        },
-                    )
-                    .await
-                    {
-                        eprintln!("dashboard server error: {e}");
-                    }
-                }));
-            }
-
             let mut rx_srv = stop_tx.subscribe();
             let stop_tx_sig = stop_tx.clone();
             tokio::spawn(async move {
@@ -730,44 +696,6 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 let dir = cache_dir.unwrap_or_else(|| cli.data_dir.join("oci-cache"));
                 let rootfs = tachyk_agent::oci_image::pull_image(&reference, &dir).await?;
                 println!("Pulled {reference} -> rootfs: {}", rootfs.display());
-            }
-        },
-        Commands::License { cmd } => match cmd {
-            LicenseCmd::Verify { file, pubkey_b64 } => {
-                let payload =
-                    tachyk_enterprise::license::verify_license_file(&file, pubkey_b64.as_deref())?;
-                println!(
-                    "License VALID: org={} tier={:?} max_nodes={} expires_at={} features={}",
-                    payload.org,
-                    payload.tier,
-                    payload.max_nodes,
-                    payload.expires_at,
-                    payload.features.join(",")
-                );
-            }
-            LicenseCmd::Status { file, pubkey_b64 } => {
-                let path = file.unwrap_or_else(|| cli.data_dir.join("license.json"));
-                if !path.exists() {
-                    println!(
-                        "License status: Community (no license file at {})",
-                        path.display()
-                    );
-                } else {
-                    match tachyk_enterprise::license::verify_license_file(
-                        &path,
-                        pubkey_b64.as_deref(),
-                    ) {
-                        Ok(p) => println!(
-                            "License status: {:?} (org={}, max_nodes={}, expires_at={})",
-                            p.tier, p.org, p.max_nodes, p.expires_at
-                        ),
-                        Err(e) => {
-                            return Err(
-                                format!("invalid license at {}: {e}", path.display()).into()
-                            );
-                        }
-                    }
-                }
             }
         },
         Commands::Cert { cmd } => {
@@ -1944,26 +1872,5 @@ enum ImageCmd {
         /// Optional cache directory (defaults to <data-dir>/oci-cache).
         #[arg(long)]
         cache_dir: Option<PathBuf>,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-enum LicenseCmd {
-    /// Verify a signed Ed25519 enterprise license JSON file offline.
-    Verify {
-        /// Path to the signed license JSON file.
-        file: PathBuf,
-        /// Optional base64-encoded 32-byte Ed25519 public key override.
-        #[arg(long)]
-        pubkey_b64: Option<String>,
-    },
-    /// Show the current cluster license tier and expiration status.
-    Status {
-        /// Optional path to the license file (defaults to <data-dir>/license.json).
-        #[arg(long)]
-        file: Option<PathBuf>,
-        /// Optional base64-encoded 32-byte Ed25519 public key override.
-        #[arg(long)]
-        pubkey_b64: Option<String>,
     },
 }
