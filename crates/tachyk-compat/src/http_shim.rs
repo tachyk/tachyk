@@ -1822,7 +1822,13 @@ fn classify_resource_label(path: &str) -> &'static str {
     match path {
         "/metrics" => "metrics",
         "/healthz" | "/livez" | "/readyz" => "health",
-        "/version" | "/api" | "/api/v1" | "/apis" | "/openapi/v2" | "/.well-known/openid-configuration" | "/openid/v1/jwks" => "discovery",
+        "/version"
+        | "/api"
+        | "/api/v1"
+        | "/apis"
+        | "/openapi/v2"
+        | "/.well-known/openid-configuration"
+        | "/openid/v1/jwks" => "discovery",
         p if p.starts_with("/apis/") && p.split('/').filter(|s| !s.is_empty()).count() == 3 => {
             "discovery"
         }
