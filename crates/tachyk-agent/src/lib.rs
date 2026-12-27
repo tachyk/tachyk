@@ -1378,17 +1378,22 @@ impl NodeAgent {
                                 }
                             })
                             .filter(|s| !s.is_empty());
-                        let diag = match (wait_err, log_tail) {
+                        let diag = match (wait_err.as_deref(), log_tail.as_deref()) {
                             (Some(we), Some(le)) => format!("{we}; output: {le}"),
-                            (Some(we), None) => we,
-                            (None, Some(le)) => le,
+                            (Some(we), None) => we.to_string(),
+                            (None, Some(le)) => le.to_string(),
                             (None, None) => format!("container exited with code {exit_code}"),
                         };
                         eprintln!(
                             "tachyk-agent [ERROR] pod={key_c} container={} stage=exit exit_code={exit_code} message={diag}",
                             c_spec.name
                         );
-                        ("Error".to_string(), term_message.or(Some(diag)))
+                        let status_msg = if term_msg_policy == "FallbackToLogsOnError" {
+                            term_message.or(Some(diag))
+                        } else {
+                            term_message.or(wait_err)
+                        };
+                        ("Error".to_string(), status_msg)
                     };
 
                     let finished_at_ms = now_ms();
@@ -2065,52 +2070,14 @@ impl NodeAgent {
                 .get("TACHYK_TERM_MSG_POLICY")
                 .map(String::as_str)
                 .unwrap_or("File");
-            let workdir_term_log = pod_workdir.join("termination-log");
-            let mut term_message: Option<String> = std::fs::read(&workdir_term_log)
-                .ok()
-                .and_then(|bytes| {
-                    if bytes.is_empty() {
-                        None
-                    } else {
-                        let slice = if bytes.len() > 4096 {
-                            &bytes[bytes.len() - 4096..]
-                        } else {
-                            &bytes[..]
-                        };
-                        Some(String::from_utf8_lossy(slice).into_owned())
-                    }
-                })
-                .or_else(|| {
-                    overlay_merged.as_ref().and_then(|merged| {
-                        let rel = term_msg_path.trim_start_matches('/');
-                        let p = merged.join(rel);
-                        std::fs::read(&p).ok().and_then(|bytes| {
-                            if bytes.is_empty() {
-                                None
-                            } else {
-                                let slice = if bytes.len() > 4096 {
-                                    &bytes[bytes.len() - 4096..]
-                                } else {
-                                    &bytes[..]
-                                };
-                                Some(String::from_utf8_lossy(slice).into_owned())
-                            }
-                        })
-                    })
-                });
-            if term_message.is_none()
-                && exit_code != 0
-                && term_msg_policy == "FallbackToLogsOnError"
-                && let Ok(bytes) = std::fs::read(&stderr_log)
-                && !bytes.is_empty()
-            {
-                let slice = if bytes.len() > 4096 {
-                    &bytes[bytes.len() - 4096..]
-                } else {
-                    &bytes[..]
-                };
-                term_message = Some(String::from_utf8_lossy(slice).into_owned());
-            }
+            let term_message = read_termination_message(
+                &pod_workdir,
+                overlay_merged.as_deref(),
+                term_msg_path,
+                term_msg_policy,
+                exit_code,
+                &stderr_log,
+            );
             if exit_code == 0 {
                 pod.runtime_status.reason = Some("Completed".to_string());
                 pod.runtime_status.message = term_message;
@@ -2126,17 +2093,21 @@ impl NodeAgent {
                         }
                     })
                     .filter(|s| !s.is_empty());
-                let diag = match (wait_err, stderr_tail) {
+                let diag = match (wait_err.as_deref(), stderr_tail.as_deref()) {
                     (Some(we), Some(se)) => format!("{we}; stderr: {se}"),
-                    (Some(we), None) => we,
-                    (None, Some(se)) => se,
+                    (Some(we), None) => we.to_string(),
+                    (None, Some(se)) => se.to_string(),
                     (None, None) => format!("container exited with code {exit_code}"),
                 };
                 eprintln!(
                     "tachyk-agent [ERROR] pod={key} stage=exit exit_code={exit_code} message={diag}"
                 );
                 pod.runtime_status.reason = Some("Error".to_string());
-                pod.runtime_status.message = term_message.or(Some(diag));
+                pod.runtime_status.message = if term_msg_policy == "FallbackToLogsOnError" {
+                    term_message.or(Some(diag))
+                } else {
+                    term_message.or(wait_err)
+                };
             }
 
             if let Some((bin, cid)) = &oci_cleanup {
@@ -2254,10 +2225,12 @@ pub(crate) fn read_termination_message(
         Some(String::from_utf8_lossy(slice).into_owned())
     };
 
+    let work_mount_term_log = container_workdir.join("work").join("termination-log");
     let workdir_term_log = container_workdir.join("termination-log");
-    let mut term_message = std::fs::read(&workdir_term_log)
+    let mut term_message = std::fs::read(&work_mount_term_log)
         .ok()
         .and_then(truncate_4k)
+        .or_else(|| std::fs::read(&workdir_term_log).ok().and_then(truncate_4k))
         .or_else(|| {
             overlay_merged.and_then(|merged| {
                 let rel = term_msg_path.trim_start_matches('/');
@@ -2420,5 +2393,50 @@ mod w7_node_tests {
             &output_log,
         );
         assert_eq!(msg_file_only, None);
+    }
+
+    #[test]
+    fn termination_message_reads_oci_work_bind_mount_and_truncates_4k() {
+        let dir = tempfile::tempdir().unwrap();
+        let work_dir = dir.path().join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let term_log = work_dir.join("termination-log");
+        let output_log = dir.path().join("output.log");
+        std::fs::write(&term_log, b"DONE").unwrap();
+        std::fs::write(&output_log, b"ignored stdout\n").unwrap();
+
+        let msg_custom = read_termination_message(
+            dir.path(),
+            None,
+            "/tmp/custom-termination-log",
+            "File",
+            0,
+            &output_log,
+        );
+        assert_eq!(msg_custom.as_deref(), Some("DONE"));
+
+        let msg_fallback_success = read_termination_message(
+            dir.path(),
+            None,
+            "/dev/termination-log",
+            "FallbackToLogsOnError",
+            0,
+            &output_log,
+        );
+        assert_eq!(msg_fallback_success.as_deref(), Some("DONE"));
+
+        let large = format!("{}TAIL", "x".repeat(5000));
+        std::fs::write(&term_log, large.as_bytes()).unwrap();
+        let msg_trunc = read_termination_message(
+            dir.path(),
+            None,
+            "/dev/termination-log",
+            "File",
+            0,
+            &output_log,
+        )
+        .unwrap();
+        assert_eq!(msg_trunc.len(), 4096);
+        assert!(msg_trunc.ends_with("TAIL"));
     }
 }
