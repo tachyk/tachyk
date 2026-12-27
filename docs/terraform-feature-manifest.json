@@ -41,7 +41,15 @@
         { "flag": "--wg-relay", "doc": "Enable optional control-plane UDP relay fallback for NAT-traversed WireGuard mesh peers (requires --wg-auto-mesh)." },
         { "flag": "--wg-relay-addr", "doc": "UDP bind address for the optional control-plane WireGuard mesh relay fallback." },
         { "flag": "--encryption-provider-config", "doc": "Path to Kubernetes EncryptionConfiguration YAML/JSON for Secrets encryption at rest." },
-        { "flag": "--secrets-encryption-key-file", "doc": "Path to a 256-bit local KEK file for envelope encryption of Kubernetes Secrets at rest." }
+        { "flag": "--secrets-encryption-key-file", "doc": "Path to a 256-bit local KEK file for envelope encryption of Kubernetes Secrets at rest." },
+        { "flag": "--s3-backup-endpoint", "doc": "Custom S3-compatible endpoint URL for scheduled cluster backups (AWS S3, R2, Hetzner, Scaleway, MinIO)." },
+        { "flag": "--s3-backup-bucket", "doc": "S3 bucket name for scheduled cluster backups (enables background backup loop when set with --s3-backup-interval)." },
+        { "flag": "--s3-backup-region", "doc": "S3 region name for scheduled cluster backups." },
+        { "flag": "--s3-backup-prefix", "doc": "Object key prefix for scheduled S3 cluster backups." },
+        { "flag": "--s3-backup-interval", "doc": "Interval between scheduled S3 cluster backups (e.g. 15m, 1h, 6h, 24h)." },
+        { "flag": "--s3-backup-retention", "doc": "Number of recent scheduled S3 backups to retain (0 disables automatic pruning)." },
+        { "flag": "--s3-backup-encryption-key-file", "doc": "Path to a 256-bit encryption key file for client-side AEAD encryption of scheduled S3 backups." },
+        { "flag": "--s3-credentials-file", "doc": "Optional path to an S3 credentials file (JSON or INI/env KEY=VALUE format) for scheduled S3 backups." }
       ]
     },
     {
@@ -285,18 +293,25 @@
     },
     {
       "name": "backup",
-      "doc": "Archive snapshot and incremental WAL segments to an S3-compatible or local destination.",
+      "doc": "Create, list, prune, and manage encrypted local or S3-compatible cluster backups (or PITR archive via --dest).",
       "flags": [
-        { "flag": "--dest", "doc": "Destination URI (e.g. s3://bucket/prefix or file:///path/to/backup)." }
+        { "flag": "--dest", "doc": "Legacy PITR destination URI (e.g. s3://bucket/prefix or file:///path/to/backup)." }
       ]
     },
     {
       "name": "restore",
-      "doc": "Restore a data directory from an S3-compatible or local PITR backup archive.",
+      "doc": "Restore a verified (and optionally AEAD-encrypted) local or S3 cluster backup into --data-dir (or PITR archive via --src).",
       "flags": [
-        { "flag": "--src", "doc": "Source backup URI (e.g. s3://bucket/prefix or file:///path/to/backup)." },
-        { "flag": "--target-rev", "doc": "Restore up to this MVCC revision (inclusive)." },
-        { "flag": "--target-time", "doc": "Restore as of this RFC 3339 timestamp (e.g. 2026-12-23T15:00:00Z)." }
+        { "flag": "--src", "doc": "Legacy PITR source backup URI (e.g. s3://bucket/prefix or file:///path/to/backup)." },
+        { "flag": "--target-rev", "doc": "Restore up to this MVCC revision (inclusive, PITR mode with --src)." },
+        { "flag": "--target-time", "doc": "Restore as of this RFC 3339 timestamp (e.g. 2026-12-23T15:00:00Z, PITR mode with --src)." },
+        { "flag": "--encrypt-key-file", "doc": "Path to the 256-bit encryption key file required to decrypt encrypted backups." },
+        { "flag": "--force", "doc": "Allow overwriting an existing non-empty --data-dir." },
+        { "flag": "--s3-endpoint", "doc": "Custom S3-compatible endpoint URL." },
+        { "flag": "--s3-region", "doc": "S3 region name." },
+        { "flag": "--s3-credentials-file", "doc": "Optional path to an S3 credentials file." },
+        { "flag": "--s3-path-style", "doc": "Force S3 path-style addressing." },
+        { "flag": "--json", "doc": "Output machine-readable JSON summary." }
       ]
     },
     {
