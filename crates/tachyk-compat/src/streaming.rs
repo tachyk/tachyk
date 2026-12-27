@@ -410,25 +410,96 @@ fn truncate_log_bytes(s: String, limit_bytes: Option<usize>) -> String {
     s[..end].to_string()
 }
 
+fn has_rfc3339_prefix(line: &str) -> bool {
+    let b = line.as_bytes();
+    if b.len() < 20 {
+        return false;
+    }
+    b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && (b[10] == b'T' || b[10] == b't')
+        && b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b':'
+        && b[14..16].iter().all(u8::is_ascii_digit)
+        && b[16] == b':'
+        && b[17..19].iter().all(u8::is_ascii_digit)
+}
+
+fn format_rfc3339_utc_now() -> String {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs();
+    let nanos = dur.subsec_nanos();
+    let days = (total_secs / 86_400) as i64;
+    let rem = total_secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{nanos:09}Z")
+}
+
 fn format_file_log_bytes(
     raw: &str,
     tail_lines: Option<usize>,
     limit_bytes: Option<usize>,
+    timestamps: bool,
 ) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    let out = match tail_lines {
-        None => raw.to_string(),
-        Some(0) => String::new(),
+    let trailing_newline = raw.ends_with('\n');
+    let lines: Vec<&str> = raw.lines().collect();
+    let selected: &[&str] = match tail_lines {
+        None => &lines,
+        Some(0) => &[],
         Some(n) => {
-            let lines: Vec<&str> = raw.lines().collect();
             let start = lines.len().saturating_sub(n);
-            let mut joined = lines[start..].join("\n");
-            if !joined.is_empty() {
-                joined.push('\n');
+            &lines[start..]
+        }
+    };
+    let out = if selected.is_empty() {
+        String::new()
+    } else if timestamps {
+        let ts = format_rfc3339_utc_now();
+        let mut buf = String::with_capacity(raw.len() + selected.len() * (ts.len() + 2));
+        for (idx, line) in selected.iter().enumerate() {
+            if idx > 0 {
+                buf.push('\n');
             }
-            joined
+            if has_rfc3339_prefix(line) {
+                buf.push_str(line);
+            } else {
+                buf.push_str(&ts);
+                buf.push(' ');
+                buf.push_str(line);
+            }
+        }
+        if trailing_newline || tail_lines.is_some() {
+            buf.push('\n');
+        }
+        buf
+    } else {
+        match tail_lines {
+            None => raw.to_string(),
+            Some(_) => {
+                let mut joined = selected.join("\n");
+                joined.push('\n');
+                joined
+            }
         }
     };
     truncate_log_bytes(out, limit_bytes)
@@ -583,7 +654,7 @@ pub(crate) async fn handle_pod_log(
                     )
                     .unwrap_or_default()
                 };
-                let body_text = format_file_log_bytes(&raw, tail_lines, limit_bytes);
+                let body_text = format_file_log_bytes(&raw, tail_lines, limit_bytes, timestamps);
                 if !body_text.is_empty() {
                     let payload = send_chunk(body_text.as_bytes());
                     let _ = write_ws_frame(&mut ws, opcode, &payload).await;
@@ -634,7 +705,7 @@ pub(crate) async fn handle_pod_log(
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .or_else(|| read_synced_pod_log(store, ns, name, container))
                 .unwrap_or_default();
-            let body_text = format_file_log_bytes(&raw, log_query.tail_lines, limit_bytes);
+            let body_text = format_file_log_bytes(&raw, log_query.tail_lines, limit_bytes, log_query.timestamps);
             let len = body_text.len();
             let mut resp = Response::new(ShimBody::Full(Some(Bytes::from(body_text))));
             *resp.status_mut() = StatusCode::OK;
@@ -657,6 +728,7 @@ pub(crate) async fn handle_pod_log(
         let name_owned = name.to_string();
         let store_clone = Arc::clone(store);
         let tail_lines = log_query.tail_lines;
+        let timestamps = log_query.timestamps;
         tokio::spawn(async move {
             let read_current =
                 |st: &Store, lp: &str, ns: &str, nm: &str, cn: Option<&str>| -> Vec<u8> {
@@ -681,7 +753,7 @@ pub(crate) async fn handle_pod_log(
             if !initial.is_empty() {
                 offset = initial.len();
                 let text = String::from_utf8_lossy(&initial);
-                let out = format_file_log_bytes(&text, tail_lines, remaining);
+                let out = format_file_log_bytes(&text, tail_lines, remaining, timestamps);
                 if let Some(ref mut rem) = remaining {
                     *rem = rem.saturating_sub(out.len());
                 }
@@ -702,18 +774,27 @@ pub(crate) async fn handle_pod_log(
                     cname_owned.as_deref(),
                 );
                 if bytes.len() > offset {
-                    let mut slice = &bytes[offset..];
+                    let raw_slice = &bytes[offset..];
                     offset = bytes.len();
+                    let formatted = if timestamps {
+                        let text = String::from_utf8_lossy(raw_slice);
+                        format_file_log_bytes(&text, None, remaining, true).into_bytes()
+                    } else {
+                        let mut s = raw_slice.to_vec();
+                        if let Some(rem) = remaining
+                            && s.len() > rem
+                        {
+                            s.truncate(rem);
+                        }
+                        s
+                    };
                     if let Some(ref mut rem) = remaining {
                         if *rem == 0 {
                             return;
                         }
-                        if slice.len() > *rem {
-                            slice = &slice[..*rem];
-                        }
-                        *rem = rem.saturating_sub(slice.len());
+                        *rem = rem.saturating_sub(formatted.len());
                     }
-                    let chunk = Bytes::copy_from_slice(slice);
+                    let chunk = Bytes::from(formatted);
                     if tx.send(chunk).await.is_err() {
                         return;
                     }
@@ -766,7 +847,7 @@ pub(crate) async fn handle_pod_log(
         && let Some(raw) = read_synced_pod_log(store, ns, name, container)
         && !raw.is_empty()
     {
-        let body_text = format_file_log_bytes(&raw, log_query.tail_lines, limit_bytes);
+        let body_text = format_file_log_bytes(&raw, log_query.tail_lines, limit_bytes, log_query.timestamps);
         let len = body_text.len();
         let mut resp = Response::new(ShimBody::Full(Some(Bytes::from(body_text))));
         *resp.status_mut() = StatusCode::OK;
@@ -2517,5 +2598,22 @@ mod exec_tests {
             resolve_container_exec_target(&store, "default", "target-pod", Some("debugger"))
                 .expect("ephemeral exec target");
         assert_eq!(target.container_id, "tachyk-eph-debugger");
+    }
+
+    #[test]
+    fn format_file_log_bytes_prepends_rfc3339_timestamps_when_requested() {
+        let raw = "I1224 10:40:12.610206 1 logs_generator.go:76] line 1\nI1224 10:40:13.000000 1 logs_generator.go:76] line 2\n";
+        let plain = format_file_log_bytes(raw, Some(1), None, false);
+        assert!(plain.starts_with("I1224 10:40:13"));
+
+        let stamped = format_file_log_bytes(raw, Some(1), None, true);
+        let first_tok = stamped.split_whitespace().next().unwrap();
+        assert!(has_rfc3339_prefix(first_tok), "expected RFC3339 prefix, got: {stamped}");
+        assert!(first_tok.ends_with('Z'), "expected UTC Z suffix, got: {first_tok}");
+        assert!(stamped.contains("line 2\n"));
+
+        // Already-timestamped lines must not be double-prefixed
+        let already = "2026-12-24T10:40:12.123456789Z hello world\n";
+        assert_eq!(format_file_log_bytes(already, None, None, true), already);
     }
 }
