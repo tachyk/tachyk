@@ -7,6 +7,13 @@ All notable changes are documented here. Format follows
 ## [Unreleased]
 
 ### Added
+- **Linux kernel Phase 1 performance, security, and built-in telemetry**:
+  - Real runtime `pipe2` + `splice(2)` capability probe and zero-copy bidirectional L4 TCP forwarding in `tachyk-net` (`probe.rs`, `proxy.rs`) integrated with Tokio's reactor (`try_io`), with automatic fallback to `tokio::io::copy_bidirectional` and low-cardinality `tachyk_proxy_forward_bytes_total{mode="splice"|"userspace"}` counters.
+  - Linux `cgroup v2` (`cpu.stat`, `memory.events`, aggregated `io.stat`), PSI (`/proc/pressure/{cpu,memory,io}`), and process self-metrics (`VmRSS`, open FDs) parsers and built-in Prometheus `/metrics` renderer & `AgentMetricsServer` in `tachyk-agent` (`metrics.rs`), plus expanded `tachyk serve` `/metrics` in `tachyk-compat` (`tachyk_kernel_feature_enabled`, `tachyk_wal_backend_info`, `tachyk_landlock_abi_version`, process RSS/FDs, and proxy forwarding counters).
+  - Hardened `ZeroizingKey` memory storage in `tachyk-wal` (`kms.rs`) using page-aligned anonymous `mmap` with `MADV_DONTDUMP` and best-effort `mlock` (degrading gracefully under restricted `RLIMIT_MEMLOCK`), plus a non-fatal Linux Landlock LSM ABI version probe (`probe_landlock_abi_version`) in `tachyk-api`.
+  - Container runtime kernel wins in `tachyk-agent`: race-free `pidfd_open(2)` / `pidfd_send_signal(2)` process supervision (`runtime.rs`), `overlayfs` `metacopy=on` probing with automatic fallback, and `FICLONE` -> `copy_file_range(2)` -> byte-copy fast-copy helper (`oci_image.rs`).
+
+### Added
 - `cargo xtask` repository tasks in the pure-Rust `xtask` workspace crate: `cargo xtask check` (format, clippy, tests, hygiene, and documentation checks), `cargo xtask hygiene` (repository hygiene scan), and `cargo xtask docs-check` (documentation drift gate).
 - Hard documentation drift gate in CI (`cargo xtask docs-check`): every workspace crate under `crates/` must be listed in `README.md`, local links and anchors in `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, and `docs/*.md` must resolve, and `CHANGELOG.md` must keep an `## [Unreleased]` section and match the workspace version.
 - The CI hygiene scan and documentation drift gate also run on docs-only pull requests, which keep the fast path that skips the Rust build, lint, and test steps. The fast path now also covers `assets/`, `LICENSE*`, and `NOTICE`.

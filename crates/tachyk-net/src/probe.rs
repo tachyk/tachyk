@@ -21,7 +21,7 @@ impl NetCapabilities {
         let reuseport_tcp = probe_reuseport(Type::STREAM, Protocol::TCP);
         let reuseport_udp = probe_reuseport(Type::DGRAM, Protocol::UDP);
         let quickack = probe_tcp_quickack();
-        let splice_available = cfg!(target_os = "linux");
+        let splice_available = probe_splice_available();
 
         let active_dataplane = if cap_bpf && cap_net_admin && bpf_syscall_ok {
             "ebpf-capable(userspace-l4)"
@@ -39,6 +39,85 @@ impl NetCapabilities {
             splice_available,
             active_dataplane,
         }
+    }
+}
+
+/// Probes at runtime whether the kernel supports non-blocking `pipe2` + `splice(2)`
+/// zero-copy data transfer. Returns `false` on non-Linux hosts or when blocked by seccomp.
+pub fn probe_splice_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::RawFd;
+        use std::ptr;
+
+        struct PipePair([RawFd; 2]);
+        impl PipePair {
+            fn new() -> Option<Self> {
+                let mut fds = [-1 as RawFd; 2];
+                // SAFETY: `fds` points to a valid 2-element RawFd array.
+                let rc =
+                    unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+                if rc == 0 { Some(Self(fds)) } else { None }
+            }
+        }
+        impl Drop for PipePair {
+            fn drop(&mut self) {
+                // SAFETY: Both descriptors were created by `pipe2` and are owned by `PipePair`.
+                unsafe {
+                    if self.0[0] >= 0 {
+                        libc::close(self.0[0]);
+                    }
+                    if self.0[1] >= 0 {
+                        libc::close(self.0[1]);
+                    }
+                }
+            }
+        }
+
+        let Some(p1) = PipePair::new() else {
+            return false;
+        };
+        let Some(p2) = PipePair::new() else {
+            return false;
+        };
+
+        let payload = *b"tkyk";
+        // SAFETY: `p1.0[1]` is a valid open pipe write fd and `payload` has 4 bytes.
+        let written = unsafe {
+            libc::write(
+                p1.0[1],
+                payload.as_ptr().cast::<libc::c_void>(),
+                payload.len(),
+            )
+        };
+        if written != payload.len() as isize {
+            return false;
+        }
+
+        // SAFETY: Both `p1.0[0]` and `p2.0[1]` are valid open pipe fds with null offsets.
+        let spliced = unsafe {
+            libc::splice(
+                p1.0[0],
+                ptr::null_mut(),
+                p2.0[1],
+                ptr::null_mut(),
+                payload.len(),
+                libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
+            )
+        };
+        if spliced != payload.len() as isize {
+            return false;
+        }
+
+        let mut out = [0u8; 4];
+        // SAFETY: `p2.0[0]` is a valid open pipe read fd and `out` has 4 writable bytes.
+        let read =
+            unsafe { libc::read(p2.0[0], out.as_mut_ptr().cast::<libc::c_void>(), out.len()) };
+        read == payload.len() as isize && out == payload
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
     }
 }
 
@@ -121,5 +200,18 @@ fn probe_tcp_quickack() -> bool {
     #[cfg(not(target_os = "linux"))]
     {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splice_runtime_probe_matches_capabilities() {
+        let caps = NetCapabilities::probe();
+        assert_eq!(caps.splice_available, probe_splice_available());
+        #[cfg(target_os = "linux")]
+        assert!(caps.splice_available);
     }
 }
