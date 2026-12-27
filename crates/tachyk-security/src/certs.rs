@@ -1,6 +1,6 @@
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair, KeyUsagePurpose, SanType,
+    Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKeyData, SanType,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -35,7 +35,7 @@ pub enum SecurityError {
 /// Generates a standalone self-signed cluster Root CA certificate in PEM format.
 pub fn generate_root_ca_pem() -> Result<String, SecurityError> {
     let ca_params = build_ca_params();
-    let ca_key = KeyPair::generate()?;
+    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
     let ca_cert = ca_params.self_signed(&ca_key)?;
     Ok(ca_cert.pem())
 }
@@ -65,7 +65,7 @@ pub fn generate_cluster_tls_bundle(
     extra_ips: &[IpAddr],
 ) -> Result<ClusterTlsBundle, SecurityError> {
     let ca_params = build_ca_params();
-    let ca_key = KeyPair::generate()?;
+    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
     let ca_cert = ca_params.self_signed(&ca_key)?;
     let ca_cert_pem = ca_cert.pem();
 
@@ -106,8 +106,8 @@ pub fn generate_cluster_tls_bundle(
     ];
     srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
 
-    let srv_key = KeyPair::generate()?;
-    let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key)?;
+    let srv_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let srv_cert = srv_params.signed_by(&srv_key, &Issuer::from_params(&ca_params, &ca_key))?;
 
     let cert_chain = vec![srv_cert.der().clone()];
     let key_der =
@@ -155,7 +155,7 @@ pub fn init_cluster_certs(out_dir: &Path) -> Result<(), SecurityError> {
     fs::create_dir_all(out_dir)?;
 
     let ca_params = build_ca_params();
-    let ca_key = KeyPair::generate()?;
+    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
     let ca_cert = ca_params.self_signed(&ca_key)?;
 
     fs::write(out_dir.join("ca.crt"), ca_cert.pem())?;
@@ -180,14 +180,14 @@ pub fn init_cluster_certs(out_dir: &Path) -> Result<(), SecurityError> {
         ExtendedKeyUsagePurpose::ServerAuth,
         ExtendedKeyUsagePurpose::ClientAuth,
     ];
-    let srv_key = KeyPair::generate()?;
-    let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key)?;
+    let srv_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let srv_cert = srv_params.signed_by(&srv_key, &Issuer::from_params(&ca_params, &ca_key))?;
     fs::write(out_dir.join("server.crt"), srv_cert.pem())?;
     fs::write(out_dir.join("server.key"), srv_key.serialize_pem())?;
 
     // Default admin & viewer client certificates
-    issue_with_ca(&ca_cert, &ca_key, "admin", Some("admin"), out_dir)?;
-    issue_with_ca(&ca_cert, &ca_key, "viewer", Some("viewer"), out_dir)?;
+    issue_with_ca(&ca_key, "admin", Some("admin"), out_dir)?;
+    issue_with_ca(&ca_key, "viewer", Some("viewer"), out_dir)?;
     Ok(())
 }
 
@@ -201,12 +201,10 @@ pub fn issue_client_cert(
     fs::create_dir_all(out_dir)?;
     let ca_key_pem = fs::read_to_string(ca_dir.join("ca.key"))?;
     let ca_key = KeyPair::from_pem(&ca_key_pem)?;
-    let ca_cert = build_ca_params().self_signed(&ca_key)?;
-    issue_with_ca(&ca_cert, &ca_key, cn, role, out_dir)
+    issue_with_ca(&ca_key, cn, role, out_dir)
 }
 
 fn issue_with_ca(
-    ca_cert: &rcgen::Certificate,
     ca_key: &KeyPair,
     cn: &str,
     role: Option<&str>,
@@ -221,8 +219,9 @@ fn issue_with_ca(
     params.distinguished_name = dn;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-    let key = KeyPair::generate()?;
-    let cert = params.signed_by(&key, ca_cert, ca_key)?;
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let ca_params = build_ca_params();
+    let cert = params.signed_by(&key, &Issuer::from_params(&ca_params, ca_key))?;
     fs::write(out_dir.join(format!("{cn}.crt")), cert.pem())?;
     fs::write(out_dir.join(format!("{cn}.key")), key.serialize_pem())?;
     Ok(())
@@ -380,7 +379,7 @@ pub fn issue_pod_certificate_pem(
     user_annotations: &std::collections::BTreeMap<String, String>,
 ) -> Result<IssuedPodCertificate, SecurityError> {
     let ca_params = build_ca_params();
-    let ca_key = KeyPair::generate()?;
+    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
     let ca_cert = ca_params.self_signed(&ca_key)?;
 
     let mut params = CertificateParams::default();
@@ -431,8 +430,8 @@ pub fn issue_pod_certificate_pem(
         params.subject_alt_names.push(SanType::DnsName(dns));
     }
 
-    let leaf_key = KeyPair::generate()?;
-    let leaf_cert = params.signed_by(&leaf_key, &ca_cert, &ca_key)?;
+    let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let leaf_cert = params.signed_by(&leaf_key, &Issuer::from_params(&ca_params, &ca_key))?;
     let cert_chain_pem = format!("{}{}", leaf_cert.pem(), ca_cert.pem());
     Ok(IssuedPodCertificate {
         private_key_pem: leaf_key.serialize_pem(),
@@ -453,9 +452,9 @@ pub struct GeneratedPodCertKeypair {
 pub fn generate_pod_certificate_keypair(
     pop_payload: &[u8],
 ) -> Result<GeneratedPodCertKeypair, SecurityError> {
-    let key = KeyPair::generate()?;
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
     let private_key_pem = key.serialize_pem();
-    let pkix_public_key_der = key.public_key_der();
+    let pkix_public_key_der = key.subject_public_key_info();
     let pkcs8_der = key.serialize_der();
     let signing_key =
         rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(pkcs8_der.into()))
