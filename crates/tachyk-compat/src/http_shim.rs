@@ -6591,8 +6591,25 @@ fn start_watch_stream(
                 if !is_json_object(raw) {
                     continue;
                 }
+                let converted_raw: Option<Bytes> = if let (Some(wh), Some(target_av)) =
+                    (conversion_webhook.as_ref(), ov)
+                    && let Ok(obj) = serde_json::from_slice::<Value>(raw)
+                    && obj.get("apiVersion").and_then(Value::as_str) != Some(target_av)
+                {
+                    match call_conversion_webhook(wh, target_av, vec![obj], Some(&state.store))
+                        .await
+                    {
+                        Ok(mut out) if !out.is_empty() => {
+                            serde_json::to_vec(&out.remove(0)).ok().map(Bytes::from)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let effective_raw: &[u8] = converted_raw.as_deref().unwrap_or(raw);
                 if has_filters {
-                    let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
+                    let Ok(obj) = serde_json::from_slice::<Value>(effective_raw) else {
                         continue;
                     };
                     if (!selector.is_empty() && !matches_label_selector(&obj, &selector))
@@ -6607,7 +6624,7 @@ fn start_watch_stream(
                 }
                 initial_items.push((
                     entry.mod_revision,
-                    build_added_frame(raw, entry.mod_revision),
+                    build_added_frame(effective_raw, entry.mod_revision),
                 ));
             }
             initial_items.sort_by_key(|(rev, _)| *rev);
@@ -6638,8 +6655,25 @@ fn start_watch_stream(
                     if !is_json_object(raw) {
                         continue;
                     }
+                    let converted_raw: Option<Bytes> = if let (Some(wh), Some(target_av)) =
+                        (conversion_webhook.as_ref(), ov)
+                        && let Ok(obj) = serde_json::from_slice::<Value>(raw)
+                        && obj.get("apiVersion").and_then(Value::as_str) != Some(target_av)
+                    {
+                        match call_conversion_webhook(wh, target_av, vec![obj], Some(&state.store))
+                            .await
+                        {
+                            Ok(mut out) if !out.is_empty() => {
+                                serde_json::to_vec(&out.remove(0)).ok().map(Bytes::from)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let effective_raw: &[u8] = converted_raw.as_deref().unwrap_or(raw);
                     if has_filters {
-                        let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
+                        let Ok(obj) = serde_json::from_slice::<Value>(effective_raw) else {
                             continue;
                         };
                         if (!selector.is_empty() && !matches_label_selector(&obj, &selector))
@@ -6654,7 +6688,7 @@ fn start_watch_stream(
                     }
                     replay_items.push((
                         entry.mod_revision,
-                        build_added_frame(raw, entry.mod_revision),
+                        build_added_frame(effective_raw, entry.mod_revision),
                     ));
                 }
                 replay_items.sort_by_key(|(rev, _)| *rev);
