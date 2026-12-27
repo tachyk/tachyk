@@ -3857,8 +3857,8 @@ async fn dispatch_request(
                             if let Err(e) = apply_server_side(
                                 &mut candidate,
                                 &incoming,
-                                field_manager,
                                 &meta.api_version,
+                                field_manager,
                                 force,
                                 Some("approval"),
                                 &rfc3339_now(),
@@ -4226,6 +4226,18 @@ async fn dispatch_request(
                 }
             },
             "PUT" => {
+                let dry_run = match parse_dry_run(&query) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        let err = k8s_status_error(400, "BadRequest", &msg);
+                        return json_value_response(
+                            StatusCode::BAD_REQUEST,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                };
                 let incoming: Value = match decode_request_body(
                     content_type.as_deref(),
                     &body_bytes,
@@ -4270,6 +4282,9 @@ async fn dispatch_request(
                     }
                 }
                 set_resource_version(&mut obj, store.status().revision + 1);
+                if dry_run {
+                    return json_value_response(StatusCode::OK, &obj, version, keep_alive);
+                }
                 let encoded = serde_json::to_vec(&obj).unwrap_or_default();
                 match store.put(key.into_bytes(), encoded) {
                     Ok(rec) => set_resource_version(&mut obj, rec.revision),
@@ -4315,6 +4330,18 @@ async fn dispatch_request(
                 json_value_response(StatusCode::OK, &obj, version, keep_alive)
             }
             "PATCH" => {
+                let dry_run = match parse_dry_run(&query) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        let err = k8s_status_error(400, "BadRequest", &msg);
+                        return json_value_response(
+                            StatusCode::BAD_REQUEST,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                };
                 let patch_kind = match PatchKind::from_content_type(content_type.as_deref()) {
                     Ok(k) => k,
                     Err(msg) => {
@@ -4479,6 +4506,9 @@ async fn dispatch_request(
                     }
                 }
                 set_resource_version(&mut obj, store.status().revision + 1);
+                if dry_run {
+                    return json_value_response(StatusCode::OK, &obj, version, keep_alive);
+                }
                 let encoded = serde_json::to_vec(&obj).unwrap_or_default();
                 match store.put(key.into_bytes(), encoded) {
                     Ok(rec) => set_resource_version(&mut obj, rec.revision),
@@ -5993,14 +6023,39 @@ async fn dispatch_request(
                     }
                 }
             }
-            if !created
-                && let Some(old_gen) = old_obj
-                    .as_ref()
-                    .and_then(|o| o.get("metadata"))
-                    .and_then(|m| m.get("generation"))
-                && let Some(md) = obj.get_mut("metadata").and_then(Value::as_object_mut)
-            {
-                md.insert("generation".to_string(), old_gen.clone());
+            if !created && let Some(ref old) = old_obj {
+                if let Some(old_md) = old.get("metadata").and_then(Value::as_object)
+                    && let Some(md) = obj.as_object_mut().and_then(|r| {
+                        r.entry("metadata".to_string())
+                            .or_insert_with(|| Value::Object(Map::new()))
+                            .as_object_mut()
+                    })
+                {
+                    if let Some(uid) = old_md.get("uid") {
+                        md.insert("uid".to_string(), uid.clone());
+                    }
+                    if let Some(ts) = old_md.get("creationTimestamp") {
+                        md.insert("creationTimestamp".to_string(), ts.clone());
+                    }
+                    if let Some(dts) = old_md.get("deletionTimestamp") {
+                        md.insert("deletionTimestamp".to_string(), dts.clone());
+                    }
+                    if let Some(old_gen) = old_md.get("generation") {
+                        md.insert("generation".to_string(), old_gen.clone());
+                    }
+                }
+                if meta.has_status
+                    && let Some(root) = obj.as_object_mut()
+                {
+                    match old.get("status") {
+                        Some(st) => {
+                            root.insert("status".to_string(), st.clone());
+                        }
+                        None => {
+                            root.remove("status");
+                        }
+                    }
+                }
             }
             enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
             if route.group == "v1" && route.plural == "pods" {
