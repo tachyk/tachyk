@@ -7,6 +7,7 @@ All notable changes are documented here. Format follows
 ## [Unreleased]
 
 ### Added
+- Dependabot configuration (`.github/dependabot.yml`) for weekly updates of Cargo dependencies and GitHub Actions.
 - OpenSSF Scorecard workflow (`.github/workflows/scorecard.yml`) that publishes supply-chain security results, plus the Scorecard badge in `README.md`.
 - Finalizer retention (`metadata.deletionTimestamp`), `ownerReferences` garbage collection (`Background`, `Foreground`, `Orphan`), and Namespace deletion lifecycle with system-namespace protection in `tachyk-compat`.
 - Pod streaming subresources (`/log`, `/exec`, `/attach`, `/portforward`) with RFC 6455 HTTP/1.1 WebSocket upgrade and Kubernetes 1.38 `v5.channel.k8s.io` / `v4.channel.k8s.io` channel multiplexing, plus Service and Pod `/proxy` forwarding in `tachyk-compat`.
@@ -38,6 +39,8 @@ All notable changes are documented here. Format follows
 - CycloneDX 1.5 SBOM and in-toto SLSA v1 provenance generation (`scripts/generate-sbom-provenance.sh`) wired into the Linux and macOS release workflows alongside Cosign signing.
 
 ### Changed
+- GitHub Actions in `ci.yml`, `codeql.yml`, and `release.yml` are pinned to full commit SHAs, and the base images in `appliance/Dockerfile` are pinned by digest.
+- Workflow `GITHUB_TOKEN` permissions follow least privilege: `codeql.yml` declares top-level `permissions: read-all`, and `release.yml` sets top-level `contents: read` while the publish jobs keep `contents: write` at the job level.
 - CI skips `cargo fmt`, `cargo clippy`, and `cargo test` in the `check` job for pull requests that only change Markdown files or files under `docs/`. CodeQL does not run on those pull requests either; pushes to `main` and the weekly scan are unchanged.
 
 ## [0.3.0] - 2026-12-23
