@@ -1037,9 +1037,7 @@ pub(crate) fn handle_pod_exec_or_attach(
                 if let Some(detected_root) =
                     detect_oci_container_root(&target.container_id, target.root.as_deref())
                 {
-                    if target.root.is_none() {
-                        target.root = Some(detected_root);
-                    }
+                    target.root = Some(detected_root);
                     run_exec_session(
                         &mut ws,
                         command,

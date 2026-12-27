@@ -20,6 +20,7 @@ use crate::runtime::{
     ContainerVolumeMount, HostResources, RuntimeBackendKind, RuntimeCapabilities, RuntimeMode,
     detect_host_resources, materialize_volumes_from_env, pod_workdir_path, sanitize_path_component,
     spawn_pod_process, spawn_pod_process_in_workdir, terminate_process_group,
+    wait_for_oci_state_ready,
     unmount_overlay_rootfs,
 };
 use serde::{Deserialize, Serialize};
@@ -1161,6 +1162,12 @@ impl NodeAgent {
                 let oci_cleanup = spawned.oci_cleanup;
                 let overlay_merged = spawned.overlay_merged;
                 let log_file = spawned.stderr_log;
+                let _ = wait_for_oci_state_ready(
+                    &mut child,
+                    oci_cleanup.as_ref(),
+                    Duration::from_millis(500),
+                )
+                .await;
                 let started_at_ms = now_ms();
 
                 init_statuses[idx].state = "running".to_string();
@@ -1555,6 +1562,12 @@ impl NodeAgent {
                     let oci_cleanup = spawned.oci_cleanup;
                     let overlay_merged = spawned.overlay_merged;
                     let log_file = spawned.stderr_log;
+                    let _ = wait_for_oci_state_ready(
+                        &mut child,
+                        oci_cleanup.as_ref(),
+                        Duration::from_millis(500),
+                    )
+                    .await;
 
                     let mut lifecycle_cfg: PodLifecycleConfig = c_pod
                         .runtime_spec
@@ -2024,6 +2037,12 @@ impl NodeAgent {
                                     let oci_cleanup = spawned.oci_cleanup;
                                     let overlay_merged = spawned.overlay_merged;
                                     let log_file = spawned.stderr_log;
+                                    let _ = wait_for_oci_state_ready(
+                                        &mut child,
+                                        oci_cleanup.as_ref(),
+                                        Duration::from_millis(500),
+                                    )
+                                    .await;
                                     {
                                         let mut g = eph_statuses_t.lock().await;
                                         if let Some(st) = g.get_mut(e_idx) {
@@ -2311,6 +2330,12 @@ impl NodeAgent {
             let oci_cleanup = spawned.oci_cleanup;
             let overlay_merged = spawned.overlay_merged;
             let stderr_log = spawned.stderr_log;
+            let _ = wait_for_oci_state_ready(
+                &mut child,
+                oci_cleanup.as_ref(),
+                Duration::from_millis(500),
+            )
+            .await;
 
             let mut lifecycle_cfg: PodLifecycleConfig = pod
                 .runtime_spec
@@ -2620,7 +2645,8 @@ impl NodeAgent {
     }
 }
 
-/// Sweeps any pod workdir under `work_dir` that is not in `live_workdirs` (excluding `oci-cache`),
+/// Sweeps any pod workdir under `work_dir` that is not in `live_workdirs` (excluding
+/// `oci-cache` and internal dot-directories such as `.oci-state` and `.rootfs-template`),
 /// force-stopping recorded OCI containers and removing the orphaned directory.
 pub(crate) fn cleanup_orphaned_pod_workdirs_sync(
     backend: &RuntimeBackendKind,
@@ -2638,7 +2664,7 @@ pub(crate) fn cleanup_orphaned_pod_workdirs_sync(
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name == "oci-cache" || live_workdirs.contains(name) {
+        if name == "oci-cache" || name.starts_with('.') || live_workdirs.contains(name) {
             continue;
         }
         crate::runtime::cleanup_pod_dir_oci_containers(backend, &path);
@@ -2800,12 +2826,9 @@ async fn execute_remote_exec_request(
     let mut seq: u64 = 0;
     let out_prefix = format!("{POD_EXEC_OUT_PREFIX}{}/", req.req_id);
 
-    let resolved_root = req
-        .root
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| crate::streams::detect_oci_container_root(&req.container_id, None));
+    let resolved_root =
+        crate::streams::detect_oci_container_root(&req.container_id, req.root.as_deref())
+            .or_else(|| req.root.clone().filter(|s| !s.is_empty()));
     let mut argv = Vec::with_capacity(req.command.len() + 5);
     argv.push(req.binary);
     if let Some(ref root) = resolved_root {
@@ -2981,9 +3004,15 @@ mod image_pull_backoff_tests {
     fn orphaned_pod_workdir_sweep_removes_stale_dirs_and_preserves_live_and_cache() {
         let dir = tempfile::tempdir().unwrap();
         let cache_dir = dir.path().join("oci-cache");
+        let oci_state_cid = crate::runtime::oci_state_root(dir.path()).join("tachyk-live-1");
+        let oci_status = oci_state_cid.join("status");
+        let rootfs_template = dir.path().join(".rootfs-template");
         let live_dir = dir.path().join("default_keep-pod");
         let stale_dir = dir.path().join("ephemeral-ns_sample-webhook");
         std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&oci_state_cid).unwrap();
+        std::fs::write(&oci_status, b"{}").unwrap();
+        std::fs::create_dir_all(&rootfs_template).unwrap();
         std::fs::create_dir_all(&live_dir).unwrap();
         std::fs::create_dir_all(stale_dir.join("containers/webhook")).unwrap();
         std::fs::write(stale_dir.join("containers/webhook/.oci-cid"), "stale-cid").unwrap();
@@ -2994,6 +3023,14 @@ mod image_pull_backoff_tests {
         cleanup_orphaned_pod_workdirs_sync(&RuntimeBackendKind::Sandbox, dir.path(), &live);
 
         assert!(cache_dir.exists(), "oci-cache must be preserved");
+        assert!(
+            oci_status.exists(),
+            ".oci-state/<cid>/status must be preserved across orphan sweeps"
+        );
+        assert!(
+            rootfs_template.exists(),
+            ".rootfs-template must be preserved across orphan sweeps"
+        );
         assert!(live_dir.exists(), "live pod workdir must be preserved");
         assert!(!stale_dir.exists(), "orphaned pod workdir must be removed");
     }
