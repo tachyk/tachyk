@@ -949,6 +949,131 @@ fn decode_service(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), Strin
                     root.insert("spec".to_string(), Value::Object(spec));
                 }
             }
+            (3, 2) => {
+                // ServiceStatus: 1=loadBalancer, 2=conditions
+                let mut sr = PbReader::new(r.read_bytes()?);
+                let mut status = Map::new();
+                let mut conditions = Vec::new();
+                while !sr.is_eof() {
+                    let (sf, swt) = sr.read_tag()?;
+                    match (sf, swt) {
+                        (1, 2) => {
+                            let mut lbr = PbReader::new(sr.read_bytes()?);
+                            let mut ingress_list = Vec::new();
+                            while !lbr.is_eof() {
+                                let (lf, lwt) = lbr.read_tag()?;
+                                if lf == 1 && lwt == 2 {
+                                    let mut ir = PbReader::new(lbr.read_bytes()?);
+                                    let mut item = Map::new();
+                                    let mut lb_ports = Vec::new();
+                                    while !ir.is_eof() {
+                                        let (inf, inwt) = ir.read_tag()?;
+                                        match (inf, inwt) {
+                                            (1, 2) => {
+                                                insert_non_empty(&mut item, "ip", ir.read_string()?)
+                                            }
+                                            (2, 2) => insert_non_empty(
+                                                &mut item,
+                                                "hostname",
+                                                ir.read_string()?,
+                                            ),
+                                            (3, 2) => {
+                                                let mut pr = PbReader::new(ir.read_bytes()?);
+                                                let mut p = Map::new();
+                                                while !pr.is_eof() {
+                                                    let (pf, pwt) = pr.read_tag()?;
+                                                    match (pf, pwt) {
+                                                        (1, 0) => {
+                                                            p.insert(
+                                                                "port".to_string(),
+                                                                json!(pr.read_varint()? as i32),
+                                                            );
+                                                        }
+                                                        (2, 2) => insert_non_empty(
+                                                            &mut p,
+                                                            "protocol",
+                                                            pr.read_string()?,
+                                                        ),
+                                                        (3, 2) => insert_non_empty(
+                                                            &mut p,
+                                                            "error",
+                                                            pr.read_string()?,
+                                                        ),
+                                                        _ => pr.skip_field(pwt)?,
+                                                    }
+                                                }
+                                                lb_ports.push(Value::Object(p));
+                                            }
+                                            (4, 2) => insert_non_empty(
+                                                &mut item,
+                                                "ipMode",
+                                                ir.read_string()?,
+                                            ),
+                                            _ => ir.skip_field(inwt)?,
+                                        }
+                                    }
+                                    if !lb_ports.is_empty() {
+                                        item.insert("ports".to_string(), Value::Array(lb_ports));
+                                    }
+                                    ingress_list.push(Value::Object(item));
+                                } else {
+                                    lbr.skip_field(lwt)?;
+                                }
+                            }
+                            status.insert(
+                                "loadBalancer".to_string(),
+                                json!({ "ingress": ingress_list }),
+                            );
+                        }
+                        (2, 2) => {
+                            let mut cr = PbReader::new(sr.read_bytes()?);
+                            let mut cond = Map::new();
+                            while !cr.is_eof() {
+                                let (cf, cwt) = cr.read_tag()?;
+                                match (cf, cwt) {
+                                    (1, 2) => {
+                                        insert_non_empty(&mut cond, "type", cr.read_string()?)
+                                    }
+                                    (2, 2) => {
+                                        insert_non_empty(&mut cond, "status", cr.read_string()?)
+                                    }
+                                    (3, 0) => {
+                                        cond.insert(
+                                            "observedGeneration".to_string(),
+                                            json!(cr.read_varint()? as i64),
+                                        );
+                                    }
+                                    (4, 2) => {
+                                        if let Some(ts) = decode_time_rfc3339(cr.read_bytes()?)? {
+                                            cond.insert(
+                                                "lastTransitionTime".to_string(),
+                                                Value::String(ts),
+                                            );
+                                        }
+                                    }
+                                    (5, 2) => {
+                                        insert_non_empty(&mut cond, "reason", cr.read_string()?)
+                                    }
+                                    (6, 2) => {
+                                        insert_non_empty(&mut cond, "message", cr.read_string()?)
+                                    }
+                                    _ => cr.skip_field(cwt)?,
+                                }
+                            }
+                            if !cond.is_empty() {
+                                conditions.push(Value::Object(cond));
+                            }
+                        }
+                        _ => sr.skip_field(swt)?,
+                    }
+                }
+                if !conditions.is_empty() {
+                    status.insert("conditions".to_string(), Value::Array(conditions));
+                }
+                if !status.is_empty() {
+                    root.insert("status".to_string(), Value::Object(status));
+                }
+            }
             _ => r.skip_field(wt)?,
         }
     }
@@ -8416,4 +8541,46 @@ mod tests {
         assert_eq!(decoded["status"]["conditions"][0]["type"], "Approved");
         assert_eq!(decoded["status"]["conditions"][0]["status"], "True");
     }
+    #[test]
+    fn decodes_service_status_load_balancer_and_conditions_protobuf() {
+        let mut ing_raw = Vec::new();
+        write_bytes_field(&mut ing_raw, 1, b"203.0.113.1");
+        let mut lb_raw = Vec::new();
+        write_bytes_field(&mut lb_raw, 1, &ing_raw);
+
+        let mut cond_raw = Vec::new();
+        write_bytes_field(&mut cond_raw, 1, b"StatusUpdate");
+        write_bytes_field(&mut cond_raw, 2, b"True");
+        write_bytes_field(&mut cond_raw, 5, b"E2E");
+        write_bytes_field(&mut cond_raw, 6, b"Set from e2e test");
+
+        let mut status_raw = Vec::new();
+        write_bytes_field(&mut status_raw, 1, &lb_raw);
+        write_bytes_field(&mut status_raw, 2, &cond_raw);
+
+        let mut meta_raw = Vec::new();
+        write_bytes_field(&mut meta_raw, 1, b"test-svc");
+        write_bytes_field(&mut meta_raw, 3, b"default");
+
+        let mut svc_raw = Vec::new();
+        write_bytes_field(&mut svc_raw, 1, &meta_raw);
+        write_bytes_field(&mut svc_raw, 3, &status_raw);
+
+        let mut tm = Vec::new();
+        write_bytes_field(&mut tm, 1, b"v1");
+        write_bytes_field(&mut tm, 2, b"Service");
+        let mut unk = Vec::new();
+        write_bytes_field(&mut unk, 1, &tm);
+        write_bytes_field(&mut unk, 2, &svc_raw);
+        let mut env = b"k8s\0".to_vec();
+        env.extend_from_slice(&unk);
+
+        let v = decode_request_body(Some("application/vnd.kubernetes.protobuf"), &env, "v1", "Service").unwrap();
+        assert_eq!(v["status"]["loadBalancer"]["ingress"][0]["ip"], "203.0.113.1");
+        assert_eq!(v["status"]["conditions"][0]["type"], "StatusUpdate");
+        assert_eq!(v["status"]["conditions"][0]["status"], "True");
+        assert_eq!(v["status"]["conditions"][0]["reason"], "E2E");
+        assert_eq!(v["status"]["conditions"][0]["message"], "Set from e2e test");
+    }
+
 }
