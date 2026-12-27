@@ -159,7 +159,7 @@ impl Default for HttpShimConfig {
     }
 }
 
-fn rfc3339_now() -> String {
+pub(crate) fn rfc3339_now() -> String {
     crate::bootstrap::now_rfc3339()
 }
 
@@ -910,7 +910,14 @@ fn watch_event_matches_filters(
         return false;
     }
     if !selector.is_empty() {
-        if ev.is_delete && obj.get("metadata").and_then(|m| m.get("labels")).is_none() {
+        let is_delete_stub = ev.is_delete
+            && obj.get("metadata").and_then(|m| m.get("labels")).is_none()
+            && obj.get("metadata").and_then(|m| m.get("uid")).is_none()
+            && obj
+                .get("metadata")
+                .and_then(|m| m.get("creationTimestamp"))
+                .is_none();
+        if is_delete_stub {
             return true;
         }
         if !matches_label_selector(&obj, selector) {
@@ -3298,6 +3305,16 @@ async fn dispatch_request(
                         &ts,
                     );
                 }
+                if route.plural == "podcertificaterequests"
+                    && let Some(ns_name) = ns
+                {
+                    refresh_namespace_pod_volumes(
+                        store,
+                        &state.token_signer,
+                        state.listen_port,
+                        ns_name,
+                    );
+                }
                 json_value_response(StatusCode::OK, &obj, version, keep_alive)
             }
             "PATCH" => {
@@ -3482,6 +3499,16 @@ async fn dispatch_request(
                         ns_name,
                         &obj,
                         &ts,
+                    );
+                }
+                if route.plural == "podcertificaterequests"
+                    && let Some(ns_name) = ns
+                {
+                    refresh_namespace_pod_volumes(
+                        store,
+                        &state.token_signer,
+                        state.listen_port,
+                        ns_name,
                     );
                 }
                 json_value_response(StatusCode::OK, &obj, version, keep_alive)
