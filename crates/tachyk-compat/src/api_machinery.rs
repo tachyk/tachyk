@@ -137,7 +137,11 @@ fn build_discovery_resources_for_gv(
             },
             "scope": if meta.namespaced { "Namespaced" } else { "Cluster" },
             "singularResource": meta.singular,
-            "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"],
+            "verbs": entries
+                .first()
+                .and_then(|e| e.get("verbs"))
+                .cloned()
+                .unwrap_or_else(|| json!(["get", "list", "watch", "create", "update", "patch", "delete"])),
         });
         if !meta.short_names.is_empty()
             && let Some(m) = res_obj.as_object_mut()

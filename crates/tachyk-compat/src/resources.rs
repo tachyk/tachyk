@@ -1060,6 +1060,33 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         has_scale: false,
         short_names: &[],
     },
+    // metrics.k8s.io/v1beta1
+    BuiltinResource {
+        group: "metrics.k8s.io",
+        version: "v1beta1",
+        api_version: "metrics.k8s.io/v1beta1",
+        plural: "nodes",
+        singular: "node",
+        kind: "NodeMetrics",
+        list_kind: "NodeMetricsList",
+        namespaced: false,
+        has_status: false,
+        has_scale: false,
+        short_names: &[],
+    },
+    BuiltinResource {
+        group: "metrics.k8s.io",
+        version: "v1beta1",
+        api_version: "metrics.k8s.io/v1beta1",
+        plural: "pods",
+        singular: "pod",
+        kind: "PodMetrics",
+        list_kind: "PodMetricsList",
+        namespaced: true,
+        has_status: false,
+        has_scale: false,
+        short_names: &[],
+    },
 ];
 
 pub(crate) fn lookup_builtin_resource(group_version: &str, plural: &str) -> Option<ResourceMeta> {
@@ -1080,12 +1107,26 @@ pub(crate) fn resource_categories(api_version: &str, plural: &str) -> &'static [
 }
 
 pub(crate) fn api_resource_entries(meta: &ResourceMeta) -> Vec<Value> {
+    let verbs: &[&str] = if meta.api_version == "metrics.k8s.io/v1beta1" {
+        &["get", "list"]
+    } else {
+        &[
+            "get",
+            "list",
+            "watch",
+            "create",
+            "update",
+            "patch",
+            "delete",
+            "deletecollection",
+        ]
+    };
     let mut main = json!({
         "name": meta.plural,
         "singularName": meta.singular,
         "namespaced": meta.namespaced,
         "kind": meta.kind,
-        "verbs": ["get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"]
+        "verbs": verbs
     });
     if !meta.short_names.is_empty()
         && let Some(obj) = main.as_object_mut()

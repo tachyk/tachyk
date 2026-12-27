@@ -77,6 +77,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tachyk_agent::metrics::MetricsRegistry;
 use tachyk_agent::streams::PodLogRegistry;
 use tachyk_net::EndpointRegistry;
 use tachyk_security::{RbacEngine, Verb, extract_cn_from_der};
@@ -130,6 +131,10 @@ pub struct HttpShimConfig {
     pub service_cidr: String,
     /// Shared live EndpointRegistry synced to tachyk-net DNS and VIP proxy tables.
     pub endpoint_registry: Arc<EndpointRegistry>,
+    /// Side-channel live metrics registry serving `metrics.k8s.io/v1beta1` and HPA.
+    pub metrics_registry: Arc<MetricsRegistry>,
+    /// Background interval for sampling host/container metrics (default 15s).
+    pub metrics_sample_interval: Duration,
 }
 
 impl Default for HttpShimConfig {
@@ -141,6 +146,8 @@ impl Default for HttpShimConfig {
             log_registry: PodLogRegistry::new(),
             service_cidr: DEFAULT_SERVICE_CIDR.to_string(),
             endpoint_registry: EndpointRegistry::new(),
+            metrics_registry: MetricsRegistry::new(),
+            metrics_sample_interval: Duration::from_secs(15),
         }
     }
 }
@@ -253,7 +260,7 @@ fn parse_set_selector<'a>(expr: &'a str, op: &str) -> Option<(&'a str, Vec<&'a s
     Some((key, values))
 }
 
-fn matches_label_selector(obj: &Value, selector: &str) -> bool {
+pub(crate) fn matches_label_selector(obj: &Value, selector: &str) -> bool {
     if selector.trim().is_empty() {
         return true;
     }
@@ -1134,6 +1141,11 @@ where
             }
         });
     }
+    let metrics_stop = crate::metrics_api::spawn_metrics_sampler(
+        Arc::clone(&store),
+        Arc::clone(&config.metrics_registry),
+        config.metrics_sample_interval,
+    );
     let watch_hub = WatchHub::new();
     let pump_stop = watch_hub.spawn_pump(Arc::clone(&store), Arc::clone(&crds));
     let explicit_tls_acceptor = config.tls_config.as_ref().map(|cfg| {
@@ -1232,6 +1244,7 @@ where
             }
         }
     }
+    let _ = metrics_stop.send(());
     let _ = cron_stop_tx.send(());
     let _ = pump_stop.send(());
     let _ = node_proj_stop.send(());
@@ -1290,7 +1303,7 @@ fn json_bytes_response(
     )
 }
 
-fn json_value_response(
+pub(crate) fn json_value_response(
     status: StatusCode,
     body: &Value,
     version: Version,
@@ -2098,6 +2111,21 @@ async fn dispatch_request(
                 return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
             }
         }
+    }
+
+    if route.group == "metrics.k8s.io/v1beta1" {
+        let label_selector = query.get("labelSelector").map(String::as_str);
+        return crate::metrics_api::handle_metrics_request(
+            &method,
+            route.plural,
+            route.namespace,
+            route.name,
+            label_selector,
+            &state.store,
+            &state.config.metrics_registry,
+            version,
+            keep_alive,
+        );
     }
 
     // Streaming Watch (GET ...?watch=true) with zero-copy broadcast fan-out,
