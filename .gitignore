@@ -10,3 +10,9 @@
 *~
 /tmp/
 .env
+
+# cargo-fuzz build output and generated corpora
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/coverage/

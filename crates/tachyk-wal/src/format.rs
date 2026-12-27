@@ -18,6 +18,7 @@ pub const SNAPSHOT_MAGIC: &[u8; 4] = b"TKSN";
 pub const SNAPSHOT_VERSION: u32 = 1;
 pub const SNAPSHOT_VERSION_ENCRYPTED: u32 = 2;
 pub const SNAPSHOT_HEADER_LEN: usize = 28;
+const SNAPSHOT_ENTRY_HEADER_LEN: usize = 32;
 
 const WAL_FRAME_AAD_DOMAIN: &[u8] = b"tachyk-wal-frame-v2";
 const SNAPSHOT_AAD_DOMAIN: &[u8] = b"tachyk-snap-v2";
@@ -614,6 +615,11 @@ fn deserialize_snapshot_entries(
     payload: &[u8],
     entry_count: usize,
 ) -> Result<Vec<SnapshotEntry>, FormatError> {
+    // Each entry occupies at least its 32-byte fixed header, so a declared count
+    // larger than the payload can hold is rejected before allocating.
+    if entry_count > payload.len() / SNAPSHOT_ENTRY_HEADER_LEN {
+        return Err(FormatError::Truncated);
+    }
     let mut entries = Vec::with_capacity(entry_count);
     let mut pos = 0usize;
     for _ in 0..entry_count {
@@ -845,4 +851,32 @@ fn decode_v2_snapshot(
         snapshot_rev,
         entries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_snapshot_rejects_entry_count_larger_than_payload() {
+        let mut snapshot = encode_snapshot(7, &[]).expect("encode empty snapshot");
+        // Declare an entry count that cannot fit in the (empty) payload.
+        snapshot[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(
+            decode_snapshot(snapshot.as_slice()),
+            Err(FormatError::Truncated)
+        ));
+
+        let entry = SnapshotEntry {
+            key: Bytes::from_static(b"key"),
+            value: Bytes::from_static(b"value"),
+            create_revision: 1,
+            mod_revision: 1,
+            version: 1,
+        };
+        let valid = encode_snapshot(7, std::slice::from_ref(&entry)).expect("encode snapshot");
+        let decoded = decode_snapshot(valid.as_slice()).expect("decode valid snapshot");
+        assert_eq!(decoded.entries.len(), 1);
+        assert_eq!(decoded.entries[0].key, entry.key);
+    }
 }
