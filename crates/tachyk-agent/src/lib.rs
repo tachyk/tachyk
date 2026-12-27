@@ -1,9 +1,11 @@
 pub mod csi;
 pub mod env;
+pub mod idmap;
 pub mod metrics;
 pub mod oci_image;
 pub mod overlay_sync;
 pub mod probes;
+pub mod psi_eviction;
 pub mod runtime;
 pub mod streams;
 pub mod volumes;

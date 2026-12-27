@@ -13,6 +13,18 @@ use std::net::SocketAddrV4;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tokio::net::TcpStream;
 
+static GLOBAL_SOCKMAP_REDIRECTS: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_SOCKMAP_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns process-wide cumulative sockmap redirect and fallback counters
+/// for Prometheus `tachyk_sockmap_redirects_total` and `tachyk_sockmap_fallback_total`.
+pub fn sockmap_global_metrics() -> (u64, u64) {
+    (
+        GLOBAL_SOCKMAP_REDIRECTS.load(Ordering::Relaxed),
+        GLOBAL_SOCKMAP_FALLBACKS.load(Ordering::Relaxed),
+    )
+}
+
 /// Linux `bpf(2)` command constants.
 pub const BPF_MAP_CREATE: i32 = 0;
 pub const BPF_MAP_UPDATE_ELEM: i32 = 2;
@@ -588,7 +600,7 @@ impl SockmapDataplane {
         let _ = self.register_socket(key, in_fd, policy);
         let _ = self.register_socket(peer_key, out_fd, SockPolicy::Redirect { peer: key });
 
-        let result = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+        let result = crate::proxy::forward_bidirectional(&mut inbound, &mut outbound).await;
 
         self.unregister_socket(&key);
         self.unregister_socket(&peer_key);
@@ -596,15 +608,18 @@ impl SockmapDataplane {
         let (tx_bytes, rx_bytes) = result?;
         let approx_packets =
             ((tx_bytes > 0) as u64 + tx_bytes / 1460) + ((rx_bytes > 0) as u64 + rx_bytes / 1460);
+        let delta = approx_packets.max(1);
         if self.mode() == SockmapMode::EbpfSockhash && matches!(policy, SockPolicy::Redirect { .. })
         {
             self.metrics
                 .redirected_packets
-                .fetch_add(approx_packets.max(1), Ordering::Relaxed);
+                .fetch_add(delta, Ordering::Relaxed);
+            GLOBAL_SOCKMAP_REDIRECTS.fetch_add(delta, Ordering::Relaxed);
         } else {
             self.metrics
                 .fallback_packets
-                .fetch_add(approx_packets.max(1), Ordering::Relaxed);
+                .fetch_add(delta, Ordering::Relaxed);
+            GLOBAL_SOCKMAP_FALLBACKS.fetch_add(delta, Ordering::Relaxed);
         }
         Ok((tx_bytes, rx_bytes))
     }

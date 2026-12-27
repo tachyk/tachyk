@@ -30,11 +30,11 @@ Small, low-risk changes with measurable results. Most of this phase shipped in [
 | 1.3 | Built-in Prometheus `/metrics` for the node agent and kernel series on the `tachyk serve` `/metrics` endpoint | Shipped (PR #29) |
 | 1.4 | `pidfd_open(2)` / `pidfd_send_signal(2)` container exit monitoring and signalling | Shipped (PR #29) |
 | 1.5 | Landlock LSM ABI version probe | Shipped (PR #29) |
-| 1.5 | Active Landlock self-sandboxing for `tachyk serve` and `tachyk agent` after startup, restricting filesystem access to the WAL directory, data directory, certificates, and sockets | Remaining |
+| 1.5 | Active Landlock self-sandboxing (`--landlock`) + `PR_SET_NO_NEW_PRIVS` for `tachyk serve` (and policy builder for `tachyk agent`), restricting filesystem access to the WAL directory, data directory, certificates, and sockets | Shipped |
 | 1.6 | `ZeroizingKey` backed by page-aligned anonymous `mmap` with `MADV_DONTDUMP` and best-effort `mlock` | Shipped (PR #29) |
 | 1.7 | `overlayfs` `metacopy=on` for pod root filesystems, with automatic fallback | Shipped (PR #29) |
 | 1.8 | `FICLONE` reflink, then `copy_file_range(2)`, then byte copy for layer and root filesystem duplication | Shipped (PR #29) |
-| 1.9 | Wire the existing `SockmapDataplane` (eBPF `SOCKMAP` / `SK_MSG`) into `tachyk net` behind an opt-in flag, with the userspace proxy as fallback | Remaining |
+| 1.9 | Wire the existing `SockmapDataplane` (eBPF `SOCKMAP` / `SK_MSG`) into `tachyk net --sockmap` with `splice(2)` / userspace proxy fallback and Prometheus counters | Shipped |
 
 ### Phase 2: Core differentiators
 
@@ -42,12 +42,13 @@ Larger changes that remove userspace overhead and external command dependencies.
 
 | Item | Change | Status |
 | --- | --- | --- |
-| 2.1 | Pure-Rust netlink: `rtnetlink` and nf_tables replace calls to `ip`, `bridge`, `wg`, `iptables`, and `iptables-restore` for the overlay network and Service NAT, keeping the command path as a probed fallback | Planned |
+| 2.1 | Pure-Rust `AF_NETLINK` `rtnetlink` client (`RTM_GETLINK`, `RTM_GETROUTE`, `RTM_NEWLINK`) and `nf_tables` netlink prober + atomic batch wire encoder in `tachyk-net`, keeping command execution as a probed fallback | Shipped |
+| 2.1b | Full cutover of `overlay.rs` VXLAN/WireGuard peer mutations and `service_proxy.rs` DNAT rule commits onto the pure-Rust netlink client | Remaining |
 | 2.2 | eBPF Service load balancing for ClusterIP and NodePort through `cgroup/connect4` / `connect6` and `sockops` programs written with `aya`, with fallback to netlink nf_tables | Planned |
 | 2.3 | eBPF NetworkPolicy enforcement on TCX hooks (TC on older kernels) or cgroup hooks, driven by the existing policy verdicts, and passing NetworkPolicy conformance | Planned |
 | 2.4 | `composefs` / `EROFS` image store with `fs-verity` and shared content-addressed backing files | Planned |
-| 2.5 | idmapped mounts (`mount_setattr` + `MOUNT_ATTR_IDMAP`) for `fsGroup` and persistent volume ownership instead of recursive `chown` | Planned |
-| 2.6 | PSI-triggered eviction and scheduling hints, reacting to sustained pressure rather than single spikes | Planned |
+| 2.5 | idmapped mounts (`open_tree` + `mount_setattr` + `MOUNT_ATTR_IDMAP`) for `fsGroup` volume ownership with automatic `chown` fallback and `tachyk_volume_idmap_total` metrics | Shipped |
+| 2.6 | PSI-triggered eviction (`PsiEvictionMonitor` with sustained-window hysteresis, QoS victim ordering, and Linux `POLLPRI` kernel triggers) plus PSI-aware node filtering and scoring in `tachyk-scheduler` | Shipped |
 
 ### Phase 3: Moonshots
 

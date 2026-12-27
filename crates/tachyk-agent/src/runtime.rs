@@ -481,23 +481,12 @@ pub fn pod_workdir_path(work_root: &Path, namespace: &str, name: &str) -> PathBu
 /// For `emptyDir`, ensures the directory exists without disturbing existing data.
 /// For `files` volumes (configMap/secret/downwardAPI/projected/serviceAccount),
 /// writes files atomically so running containers observe live downwardAPI updates.
-#[cfg(unix)]
 fn apply_fs_group(path: &Path, fs_group: Option<u32>, is_dir: bool) {
     let Some(gid) = fs_group else {
         return;
     };
-    let _ = std::os::unix::fs::chown(path, None, Some(gid));
-    if is_dir {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(md) = fs::metadata(path) {
-            let mode = md.permissions().mode() | 0o2050;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777));
-        }
-    }
+    let _ = crate::idmap::apply_fs_group_idmap_or_chown(path, gid, is_dir);
 }
-
-#[cfg(not(unix))]
-fn apply_fs_group(_path: &Path, _fs_group: Option<u32>, _is_dir: bool) {}
 
 pub fn materialize_pod_volumes(volumes_root: &Path, volumes: &[PodVolumeSpec]) -> io::Result<()> {
     materialize_pod_volumes_with_fs_group(volumes_root, volumes, None)
