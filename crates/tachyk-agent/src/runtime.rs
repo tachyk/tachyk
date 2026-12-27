@@ -247,7 +247,7 @@ pub struct SpawnedPodProcess {
     pub stdout_log: PathBuf,
     pub stderr_log: PathBuf,
     pub backend_name: String,
-    pub oci_cleanup: Option<(PathBuf, String)>,
+    pub oci_cleanup: Option<(PathBuf, String, PathBuf)>,
     pub overlay_merged: Option<PathBuf>,
 }
 
@@ -462,6 +462,12 @@ pub fn pod_workdir_folder_name(namespace: &str, name: &str) -> String {
         sanitize_path_component(namespace),
         sanitize_path_component(name)
     )
+}
+
+/// Deterministic OCI runtime state directory under `work_root` so `run`, `exec`,
+/// `update`, `kill`, and `delete` always share the same `--root` regardless of `XDG_RUNTIME_DIR`.
+pub fn oci_state_root(work_root: &Path) -> PathBuf {
+    work_root.join(".oci-state")
 }
 
 pub fn pod_workdir_path(work_root: &Path, namespace: &str, name: &str) -> PathBuf {
@@ -717,6 +723,8 @@ pub fn spawn_pod_process_in_workdir(
         RuntimeBackendKind::Oci { binary, .. } => {
             let seq = OCI_CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
             let cid = format!("tachyk-{}-{}-{seq}", dir_name, std::process::id());
+            let state_root = oci_state_root(work_root);
+            let _ = fs::create_dir_all(&state_root);
             let prepared = write_oci_config_with_template(
                 work_root, workdir, &program, &full_args, node_name, pod,
             )?;
@@ -724,9 +732,17 @@ pub fn spawn_pod_process_in_workdir(
                 overlay_merged = Some(prepared.root_path);
             }
             let _ = fs::write(workdir.join(".oci-cid"), cid.as_bytes());
-            oci_cleanup = Some((binary.clone(), cid.clone()));
+            let _ = fs::write(
+                workdir.join(".oci-root"),
+                state_root.to_string_lossy().as_bytes(),
+            );
+            oci_cleanup = Some((binary.clone(), cid.clone(), state_root.clone()));
             let mut c = Command::new(binary);
-            c.args(["run", "--bundle"]).arg(workdir).arg(&cid);
+            c.arg("--root")
+                .arg(&state_root)
+                .args(["run", "--bundle"])
+                .arg(workdir)
+                .arg(&cid);
             c
         }
         RuntimeBackendKind::LinuxNs { uts_ipc } => {
@@ -1702,10 +1718,12 @@ pub async fn terminate_process_group(
     child: &mut Child,
     pgid: i32,
     grace_period: Duration,
-    oci_cleanup: Option<&(PathBuf, String)>,
+    oci_cleanup: Option<&(PathBuf, String, PathBuf)>,
 ) {
-    if let Some((bin, cid)) = oci_cleanup {
+    if let Some((bin, cid, root)) = oci_cleanup {
         let _ = StdCommand::new(bin)
+            .arg("--root")
+            .arg(root)
             .args(["kill", cid, "SIGTERM"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1724,8 +1742,10 @@ pub async fn terminate_process_group(
         .await
         .is_err()
     {
-        if let Some((bin, cid)) = oci_cleanup {
+        if let Some((bin, cid, root)) = oci_cleanup {
             let _ = StdCommand::new(bin)
+                .arg("--root")
+                .arg(root)
                 .args(["kill", cid, "SIGKILL"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1742,14 +1762,18 @@ pub async fn terminate_process_group(
         let _ = child.wait().await;
     }
 
-    if let Some((bin, cid)) = oci_cleanup {
+    if let Some((bin, cid, root)) = oci_cleanup {
         let _ = StdCommand::new(bin)
+            .arg("--root")
+            .arg(root)
             .args(["kill", cid, "SIGKILL"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
         let _ = StdCommand::new(bin)
+            .arg("--root")
+            .arg(root)
             .args(["delete", "-f", cid])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1758,8 +1782,9 @@ pub async fn terminate_process_group(
     }
 }
 
-/// Collects all recorded OCI container IDs (`.oci-cid`) under a pod's workdir (root and `c-*` subdirs).
-fn collect_pod_oci_cids(pod_dir: &Path) -> Vec<String> {
+/// Collects all recorded OCI container IDs (`.oci-cid`) and optional state roots (`.oci-root`)
+/// under a pod's workdir (root and `c-*` subdirs).
+fn collect_pod_oci_cids(pod_dir: &Path) -> Vec<(String, Option<PathBuf>)> {
     let mut cids = Vec::new();
     let mut dirs = vec![pod_dir.to_path_buf()];
     if let Ok(entries) = fs::read_dir(pod_dir) {
@@ -1774,7 +1799,12 @@ fn collect_pod_oci_cids(pod_dir: &Path) -> Vec<String> {
         if let Ok(raw) = fs::read_to_string(d.join(".oci-cid")) {
             let cid = raw.trim();
             if !cid.is_empty() {
-                cids.push(cid.to_string());
+                let root = fs::read_to_string(d.join(".oci-root"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                cids.push((cid.to_string(), root));
             }
         }
     }
@@ -1788,14 +1818,22 @@ pub fn cleanup_pod_dir_oci_containers(backend: &RuntimeBackendKind, pod_dir: &Pa
         return;
     }
     if let RuntimeBackendKind::Oci { binary, .. } = backend {
-        for cid in collect_pod_oci_cids(pod_dir) {
-            let _ = StdCommand::new(binary)
+        for (cid, root) in collect_pod_oci_cids(pod_dir) {
+            let mut kill_cmd = StdCommand::new(binary);
+            if let Some(ref r) = root {
+                kill_cmd.arg("--root").arg(r);
+            }
+            let _ = kill_cmd
                 .args(["kill", &cid, "SIGKILL"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
-            let _ = StdCommand::new(binary)
+            let mut del_cmd = StdCommand::new(binary);
+            if let Some(ref r) = root {
+                del_cmd.arg("--root").arg(r);
+            }
+            let _ = del_cmd
                 .args(["delete", "-f", &cid])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -2397,15 +2435,30 @@ mod oci_tests {
         let c2_dir = pod_dir.join("c-sidecar");
         fs::create_dir_all(&c1_dir).unwrap();
         fs::create_dir_all(&c2_dir).unwrap();
+        let state_root = oci_state_root(&tmp);
         fs::write(pod_dir.join(".oci-cid"), "tachyk-root-1").unwrap();
+        fs::write(
+            pod_dir.join(".oci-root"),
+            state_root.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
         fs::write(c1_dir.join(".oci-cid"), "tachyk-app-2").unwrap();
+        fs::write(
+            c1_dir.join(".oci-root"),
+            state_root.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
         fs::write(c2_dir.join(".oci-cid"), "tachyk-sidecar-3").unwrap();
 
         let mut cids = collect_pod_oci_cids(&pod_dir);
         cids.sort();
         assert_eq!(
             cids,
-            vec!["tachyk-app-2", "tachyk-root-1", "tachyk-sidecar-3"]
+            vec![
+                ("tachyk-app-2".to_string(), Some(state_root.clone())),
+                ("tachyk-root-1".to_string(), Some(state_root)),
+                ("tachyk-sidecar-3".to_string(), None),
+            ]
         );
 
         cleanup_pod_oci_containers(&RuntimeBackendKind::Sandbox, &tmp, "dep-ns", "web-0");
