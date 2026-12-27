@@ -29,6 +29,10 @@ pub(crate) struct TokenSigner {
 
 impl TokenSigner {
     pub(crate) fn new_random() -> Self {
+        Self::new_with_issuer(DEFAULT_ISSUER.to_string())
+    }
+
+    pub(crate) fn new_with_issuer(issuer: String) -> Self {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
             .expect("generate ES256 ServiceAccount signing key");
@@ -42,8 +46,23 @@ impl TokenSigner {
             rng,
             public_key_bytes,
             kid,
-            issuer: DEFAULT_ISSUER.to_string(),
+            issuer,
         }
+    }
+
+    pub(crate) fn generate_jti(&self) -> String {
+        let mut bytes = [0u8; 16];
+        let _ = aws_lc_rs::rand::SecureRandom::fill(&self.rng, &mut bytes);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5],
+            bytes[6], bytes[7],
+            bytes[8], bytes[9],
+            bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        )
     }
 
     pub(crate) fn openid_configuration_json(&self) -> Value {
@@ -140,11 +159,13 @@ impl TokenSigner {
                 }),
             );
         }
+        let jti = self.generate_jti();
         let payload = json!({
             "aud": [aud],
             "exp": exp_secs,
             "iat": now_secs,
             "iss": self.issuer,
+            "jti": jti,
             "kubernetes.io": k8s_claim,
             "nbf": now_secs,
             "sub": format!("system:serviceaccount:{namespace}:{sa_name}"),
@@ -259,6 +280,7 @@ pub(crate) fn build_token_request_response(
         }
     }
 
+    let jti = signer.generate_jti();
     let payload = json!({
         "iss": signer.issuer,
         "sub": format!("system:serviceaccount:{namespace}:{sa_name}"),
@@ -266,6 +288,7 @@ pub(crate) fn build_token_request_response(
         "iat": now_secs,
         "nbf": now_secs,
         "exp": exp_secs,
+        "jti": jti,
         "kubernetes.io": k8s_claim,
     });
 
@@ -413,6 +436,14 @@ pub(crate) fn evaluate_token_review(
         .unwrap_or_else(|| format!("system:serviceaccount:{ns}:{sa_name}"));
 
     let mut extra = serde_json::Map::new();
+    if let Some(jti) = claims.get("jti").and_then(Value::as_str)
+        && !jti.is_empty()
+    {
+        extra.insert(
+            "authentication.kubernetes.io/credential-id".to_string(),
+            json!([format!("JTI={jti}")]),
+        );
+    }
     if let Some(pod) = k8s_claim.and_then(|k| k.get("pod")) {
         if let Some(pname) = pod.get("name").and_then(Value::as_str)
             && !pname.is_empty()
@@ -1063,5 +1094,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(review_bad_sig["status"]["authenticated"], json!(false));
+    }
+
+    #[test]
+    fn sa_token_includes_jti_and_token_review_emits_credential_id() {
+        let signer = TokenSigner::new_with_issuer("https://127.0.0.1:6443".to_string());
+        let oidc = signer.openid_configuration_json();
+        assert_eq!(oidc["issuer"], "https://127.0.0.1:6443");
+        assert_eq!(oidc["jwks_uri"], "https://127.0.0.1:6443/openid/v1/jwks");
+
+        let jwt = signer.sign_sa_token("default", "default", "sa-uid-1", Some("pod-a"), Some("pod-uid-1"), None, Some(3600));
+        let claims = signer.verify_jwt(&jwt).expect("verify jwt");
+        let jti = claims["jti"].as_str().expect("jti claim");
+        assert_eq!(jti.len(), 36);
+
+        let review = evaluate_token_review(&signer, &json!({ "spec": { "token": jwt } }))
+            .expect("evaluate token review");
+        assert_eq!(review["status"]["authenticated"], true);
+        let cred_ids = review["status"]["user"]["extra"]["authentication.kubernetes.io/credential-id"]
+            .as_array()
+            .expect("credential-id extra");
+        assert_eq!(cred_ids.len(), 1);
+        assert_eq!(cred_ids[0].as_str().unwrap(), format!("JTI={jti}"));
     }
 }
