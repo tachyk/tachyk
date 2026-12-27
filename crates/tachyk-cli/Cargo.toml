@@ -16,6 +16,10 @@ fips-module = ["fips", "tachyk-security/fips-module", "tachyk-api/fips-module", 
 [dependencies]
 bytes.workspace = true
 clap.workspace = true
+crc32fast.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 libc.workspace = true
 mimalloc.workspace = true
 tachyk-agent = { path = "../tachyk-agent" }
