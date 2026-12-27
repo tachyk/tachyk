@@ -3310,6 +3310,7 @@ async fn dispatch_request(
                     let ts = rfc3339_now();
                     on_pod_changed(store, &state.config.endpoint_registry, ns_name, &obj, &ts);
                     reconcile_pdbs_in_namespace(store, ns_name);
+                    reconcile_resource_quotas(store, ns_name);
                     reconcile_on_pod_event(
                         store,
                         &state.config.endpoint_registry,
@@ -3317,6 +3318,17 @@ async fn dispatch_request(
                         &obj,
                         &ts,
                     );
+                }
+                if route.group == "v1"
+                    && route.plural == "resourcequotas"
+                    && let Some(ns_name) = ns
+                {
+                    let rq_store = Arc::clone(&state.store);
+                    let rq_ns = ns_name.to_string();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        reconcile_resource_quotas(&rq_store, &rq_ns);
+                    });
                 }
                 if route.plural == "podcertificaterequests"
                     && let Some(ns_name) = ns
@@ -3506,6 +3518,7 @@ async fn dispatch_request(
                     let ts = rfc3339_now();
                     on_pod_changed(store, &state.config.endpoint_registry, ns_name, &obj, &ts);
                     reconcile_pdbs_in_namespace(store, ns_name);
+                    reconcile_resource_quotas(store, ns_name);
                     reconcile_on_pod_event(
                         store,
                         &state.config.endpoint_registry,
@@ -3513,6 +3526,17 @@ async fn dispatch_request(
                         &obj,
                         &ts,
                     );
+                }
+                if route.group == "v1"
+                    && route.plural == "resourcequotas"
+                    && let Some(ns_name) = ns
+                {
+                    let rq_store = Arc::clone(&state.store);
+                    let rq_ns = ns_name.to_string();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        reconcile_resource_quotas(&rq_store, &rq_ns);
+                    });
                 }
                 if route.plural == "podcertificaterequests"
                     && let Some(ns_name) = ns
@@ -5129,20 +5153,7 @@ fn sync_after_write(
 ) {
     let ts = rfc3339_now();
     if let Some(ns_name) = ns {
-        if group == "v1"
-            && matches!(
-                plural,
-                "resourcequotas"
-                    | "pods"
-                    | "services"
-                    | "configmaps"
-                    | "secrets"
-                    | "persistentvolumeclaims"
-                    | "replicationcontrollers"
-            )
-        {
-            reconcile_resource_quotas(&state.store, ns_name);
-        }
+        reconcile_resource_quotas(&state.store, ns_name);
         if (group == "policy/v1" && plural == "poddisruptionbudgets")
             || (group == "v1" && plural == "pods")
         {
@@ -5256,20 +5267,7 @@ fn sync_after_delete(
     ts: &str,
 ) {
     if let Some(ns_name) = ns {
-        if group == "v1"
-            && matches!(
-                plural,
-                "resourcequotas"
-                    | "pods"
-                    | "services"
-                    | "configmaps"
-                    | "secrets"
-                    | "persistentvolumeclaims"
-                    | "replicationcontrollers"
-            )
-        {
-            reconcile_resource_quotas(&state.store, ns_name);
-        }
+        reconcile_resource_quotas(&state.store, ns_name);
         if group == "v1" && plural == "pods" {
             reconcile_pdbs_in_namespace(&state.store, ns_name);
         }
