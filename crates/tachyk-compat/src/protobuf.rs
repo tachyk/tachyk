@@ -2825,6 +2825,20 @@ fn decode_statefulset(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), S
                                 json!(sr.read_varint()? as i32),
                             );
                         }
+                        (9, 2) => {
+                            let cond = decode_workload_condition(sr.read_bytes()?)?;
+                            if !cond.as_object().is_none_or(Map::is_empty) {
+                                match status.get_mut("conditions").and_then(Value::as_array_mut) {
+                                    Some(arr) => arr.push(cond),
+                                    None => {
+                                        status.insert(
+                                            "conditions".to_string(),
+                                            Value::Array(vec![cond]),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         (10, 0) => {
                             status.insert(
                                 "availableReplicas".to_string(),
@@ -8577,6 +8591,49 @@ mod tests {
 
         let v = decode_request_body(Some("application/vnd.kubernetes.protobuf"), &env, "v1", "Service").unwrap();
         assert_eq!(v["status"]["loadBalancer"]["ingress"][0]["ip"], "203.0.113.1");
+        assert_eq!(v["status"]["conditions"][0]["type"], "StatusUpdate");
+        assert_eq!(v["status"]["conditions"][0]["status"], "True");
+        assert_eq!(v["status"]["conditions"][0]["reason"], "E2E");
+        assert_eq!(v["status"]["conditions"][0]["message"], "Set from e2e test");
+    }
+
+    #[test]
+    fn decodes_statefulset_status_conditions_protobuf() {
+        let mut cond_raw = Vec::new();
+        write_bytes_field(&mut cond_raw, 1, b"StatusUpdate");
+        write_bytes_field(&mut cond_raw, 2, b"True");
+        write_bytes_field(&mut cond_raw, 4, b"E2E");
+        write_bytes_field(&mut cond_raw, 5, b"Set from e2e test");
+
+        let mut status_raw = Vec::new();
+        write_varint_field(&mut status_raw, 2, 1);
+        write_bytes_field(&mut status_raw, 9, &cond_raw);
+
+        let mut meta_raw = Vec::new();
+        write_bytes_field(&mut meta_raw, 1, b"ss");
+        write_bytes_field(&mut meta_raw, 3, b"default");
+
+        let mut sts_raw = Vec::new();
+        write_bytes_field(&mut sts_raw, 1, &meta_raw);
+        write_bytes_field(&mut sts_raw, 3, &status_raw);
+
+        let mut tm = Vec::new();
+        write_bytes_field(&mut tm, 1, b"apps/v1");
+        write_bytes_field(&mut tm, 2, b"StatefulSet");
+        let mut unk = Vec::new();
+        write_bytes_field(&mut unk, 1, &tm);
+        write_bytes_field(&mut unk, 2, &sts_raw);
+        let mut env = b"k8s\0".to_vec();
+        env.extend_from_slice(&unk);
+
+        let v = decode_request_body(
+            Some("application/vnd.kubernetes.protobuf"),
+            &env,
+            "apps/v1",
+            "StatefulSet",
+        )
+        .unwrap();
+        assert_eq!(v["status"]["replicas"], 1);
         assert_eq!(v["status"]["conditions"][0]["type"], "StatusUpdate");
         assert_eq!(v["status"]["conditions"][0]["status"], "True");
         assert_eq!(v["status"]["conditions"][0]["reason"], "E2E");
