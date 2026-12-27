@@ -106,6 +106,7 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 | Built-in Prometheus `/metrics` | Prometheus metrics served directly by `tachyk serve` and `tachyk agent`, including kernel, cgroup v2, and PSI series. | Shipped |
 | Cluster Node Autoscaler | Pure-Rust `NodePool` autoscaler (`tachyk autoscaler`) with blank-OS `#cloud-config` bootstrap, Hetzner Cloud API v1 provider, and cooldown-based cordon/drain/delete scale-down. See [Autoscaling](docs/autoscaling.md). | Shipped |
 | Grafana dashboards | Published Grafana dashboards built on the built-in `/metrics` series, in [`dashboards/`](dashboards/README.md) and validated by `cargo xtask dashboards-check`. See [Observability](docs/observability.md). | Shipped |
+| Secrets encryption at rest | Per-secret envelope encryption (`AES-256-GCM` / `ChaCha20-Poly1305`) with resource-bound AAD, `EncryptionConfiguration` YAML/JSON, KMS v2 Unix socket provider, and zero-downtime `tachyk secrets rotate` CLI. See [Secrets Encryption at Rest](docs/secrets-encryption.md). | Shipped |
 
 ## 4. Networking and node connectivity
 

@@ -145,6 +145,12 @@ enum Commands {
         /// UDP bind address for the optional control-plane WireGuard mesh relay fallback.
         #[arg(long, env = "TACHYK_WG_RELAY_ADDR", default_value = "0.0.0.0:51821")]
         wg_relay_addr: std::net::SocketAddr,
+        /// Path to Kubernetes EncryptionConfiguration YAML/JSON for Secrets encryption at rest.
+        #[arg(long, env = "TACHYK_ENCRYPTION_PROVIDER_CONFIG")]
+        encryption_provider_config: Option<PathBuf>,
+        /// Path to a 256-bit local KEK file for envelope encryption of Kubernetes Secrets at rest.
+        #[arg(long, env = "TACHYK_SECRETS_ENCRYPTION_KEY_FILE")]
+        secrets_encryption_key_file: Option<PathBuf>,
     },
     /// Pull and unpack OCI container images into the local content-addressed rootfs cache.
     Image {
@@ -160,6 +166,11 @@ enum Commands {
     Rbac {
         #[command(subcommand)]
         cmd: sec_cli::RbacCmd,
+    },
+    /// Manage Kubernetes Secrets encryption-at-rest keys, rotation, and status.
+    Secrets {
+        #[command(subcommand)]
+        cmd: sec_cli::SecretsCmd,
     },
     /// Apply standard Kubernetes YAML manifests (v1 Pod, v1 Service, apps/v1 Deployment).
     Apply {
@@ -654,6 +665,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             wg_auto_mesh,
             wg_relay,
             wg_relay_addr,
+            encryption_provider_config,
+            secrets_encryption_key_file,
         } => {
             if wg_relay && !wg_auto_mesh {
                 return Err("--wg-relay requires --wg-auto-mesh".into());
@@ -680,6 +693,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     extra_ro.push(p.clone());
                 }
                 if let Some(p) = &tls_client_ca {
+                    extra_ro.push(p.clone());
+                }
+                if let Some(p) = &encryption_provider_config {
+                    extra_ro.push(p.clone());
+                }
+                if let Some(p) = &secrets_encryption_key_file {
                     extra_ro.push(p.clone());
                 }
                 let mut extra_rw = Vec::new();
@@ -709,10 +728,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 kms,
                 ..tachyk_wal::WalConfig::default()
             };
+            let secrets_encryptor = tachyk_security::SecretsEncryptor::from_cli_opts(
+                encryption_provider_config.as_deref(),
+                secrets_encryption_key_file.as_deref(),
+            )?
+            .map(Arc::new);
             let cfg = StoreConfig {
                 wal: wal_cfg,
                 keep_history: !no_history,
                 watch_capacity: 32_768,
+                secrets_encryptor,
             };
             let store = Arc::new(Store::open(&cli.data_dir, cfg)?);
             let mut raft_shutdown_tx: Option<tokio::sync::oneshot::Sender<()>> = None;
@@ -978,6 +1003,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Rbac { cmd } => {
             sec_cli::run_rbac_cmd(cmd)?;
+        }
+        Commands::Secrets { cmd } => {
+            sec_cli::run_secrets_cmd(&cli.data_dir, cmd)?;
         }
         Commands::Apply {
             file,
