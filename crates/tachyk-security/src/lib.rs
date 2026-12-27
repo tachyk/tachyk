@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod certs;
+pub mod encryption;
 pub mod fips;
 pub mod rbac;
 pub mod rotation;
@@ -11,6 +12,12 @@ pub use certs::{
     build_server_tls_config, extract_cn_from_der, generate_cluster_tls_bundle,
     generate_pod_certificate_keypair, generate_root_ca_pem, init_cluster_certs,
     install_default_crypto_provider, issue_client_cert, issue_pod_certificate_pem,
+};
+pub use encryption::{
+    CipherSuite, DEFAULT_SECRETS_PREFIX, ENVELOPE_PREFIX, EncryptionConfigFile, EncryptionError,
+    EnvelopeHeader, KmsProvider, KmsStatus, KmsV2UnixSocketConfig, KmsV2UnixSocketProvider,
+    LocalKekProvider, SecretKeyBytes, SecretsEncryptor, generate_random_key, load_key_file,
+    write_key_file_0600,
 };
 pub use fips::{
     FIPS_COMPILED, FIPS_MODULE_COMPILED, FipsStatus, active_crypto_provider,
