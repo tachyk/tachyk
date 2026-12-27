@@ -1,14 +1,20 @@
 pub mod kernel_tune;
 pub mod protocol;
+pub mod seccomp;
 
 pub use kernel_tune::{
     KernelCapabilities, LandlockEnforcementReport, LandlockPolicy, TcpListenerTuneOptions,
-    apply_landlock_sandbox, bind_tuned_tcp_listener_with_options, create_anonymous_memfd,
-    is_agent_landlock_enforced, is_serve_landlock_enforced, probe_and_apply_process_tuning,
-    probe_landlock_abi_version, probe_memfd_create_available, record_landlock_enforced,
-    seal_memfd_size,
+    apply_landlock_sandbox, bind_multi_reuseport_listeners, bind_tuned_tcp_listener_with_options,
+    create_anonymous_memfd, is_agent_landlock_enforced, is_serve_landlock_enforced,
+    probe_and_apply_process_tuning, probe_landlock_abi_version, probe_memfd_create_available,
+    probe_tcp_fastopen_available, record_landlock_enforced, seal_memfd_size,
 };
 pub use rustls;
+pub use seccomp::{
+    SeccompAction, SeccompEnforcementReport, SeccompProfile, SockFilter, apply_seccomp_profile,
+    compile_bpf_program, is_agent_seccomp_enforced, is_serve_seccomp_enforced,
+    probe_seccomp_available, record_seccomp_enforced,
+};
 
 use bytes::{Buf, BytesMut};
 use protocol::{

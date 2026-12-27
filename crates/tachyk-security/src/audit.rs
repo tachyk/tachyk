@@ -14,9 +14,14 @@ struct AuditEntry {
     allowed: bool,
 }
 
+enum AuditMsg {
+    Entry(AuditEntry),
+    Flush(Sender<()>),
+}
+
 /// Non-blocking JSONL audit logger backed by a bounded channel + background writer thread.
 pub struct AuditLogger {
-    tx: Option<Sender<AuditEntry>>,
+    tx: Option<Sender<AuditMsg>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -28,24 +33,32 @@ impl AuditLogger {
             std::fs::create_dir_all(parent)?;
         }
         let file = OpenOptions::new().create(true).append(true).open(path)?;
-        let (tx, rx) = bounded::<AuditEntry>(16_384);
+        let (tx, rx) = bounded::<AuditMsg>(16_384);
         let worker = thread::Builder::new()
             .name("tachyk-audit".to_string())
             .spawn(move || {
                 let mut writer = BufWriter::with_capacity(64 * 1024, file);
-                while let Ok(ev) = rx.recv() {
-                    let decision = if ev.allowed { "allow" } else { "deny" };
-                    let _ = writeln!(
-                        writer,
-                        r#"{{"ts_ms":{},"subject":"{}","verb":"{}","resource":"{}","decision":"{}"}}"#,
-                        ev.ts_ms,
-                        escape_json(&ev.subject),
-                        ev.verb,
-                        escape_json(&ev.resource),
-                        decision
-                    );
-                    if rx.is_empty() {
-                        let _ = writer.flush();
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        AuditMsg::Entry(ev) => {
+                            let decision = if ev.allowed { "allow" } else { "deny" };
+                            let _ = writeln!(
+                                writer,
+                                r#"{{"ts_ms":{},"subject":"{}","verb":"{}","resource":"{}","decision":"{}"}}"#,
+                                ev.ts_ms,
+                                escape_json(&ev.subject),
+                                ev.verb,
+                                escape_json(&ev.resource),
+                                decision
+                            );
+                            if rx.is_empty() {
+                                let _ = writer.flush();
+                            }
+                        }
+                        AuditMsg::Flush(ack) => {
+                            let _ = writer.flush();
+                            let _ = ack.send(());
+                        }
                     }
                 }
                 let _ = writer.flush();
@@ -70,8 +83,18 @@ impl AuditLogger {
                 resource: resource.to_string(),
                 allowed,
             };
-            match tx.try_send(ev) {
+            match tx.try_send(AuditMsg::Entry(ev)) {
                 Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
+            }
+        }
+    }
+
+    /// Waits until all previously queued audit entries have been written and flushed to disk.
+    pub fn flush(&self) {
+        if let Some(tx) = &self.tx {
+            let (ack_tx, ack_rx) = bounded::<()>(1);
+            if tx.send(AuditMsg::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
             }
         }
     }

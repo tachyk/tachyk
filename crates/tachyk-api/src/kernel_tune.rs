@@ -37,9 +37,11 @@ pub struct KernelCapabilities {
     pub reuseport: bool,
     pub quickack: bool,
     pub tcp_defer_accept: bool,
+    pub tcp_fastopen: bool,
     pub thp_madvise: bool,
     pub mlock: bool,
     pub landlock_abi: u32,
+    pub seccomp: bool,
 }
 
 /// Optional Linux socket tuning parameters for TCP listeners.
@@ -51,6 +53,12 @@ pub struct TcpListenerTuneOptions {
     pub defer_accept_secs: Option<u32>,
     /// When set on Linux, applies best-effort `SO_BUSY_POLL` (microseconds).
     pub busy_poll_us: Option<u32>,
+    /// When set on Linux, applies `TCP_FASTOPEN` queue length (e.g. 256).
+    pub tcp_fastopen_qlen: Option<u32>,
+    /// Optional explicit `SO_SNDBUF` size in bytes (defaults to `SOCKET_BUF_BYTES`).
+    pub send_buf_bytes: Option<usize>,
+    /// Optional explicit `SO_RCVBUF` size in bytes (defaults to `SOCKET_BUF_BYTES`).
+    pub recv_buf_bytes: Option<usize>,
 }
 
 /// Probes and applies portable, best-effort process-level OS optimizations.
@@ -73,7 +81,7 @@ pub fn probe_and_apply_process_tuning(request_mlock: bool) -> KernelCapabilities
     #[cfg(not(target_os = "linux"))]
     let core_pinning = false;
 
-    let (reuseport, quickack, tcp_defer_accept) = probe_socket_features();
+    let (reuseport, quickack, tcp_defer_accept, tcp_fastopen) = probe_socket_features();
 
     #[cfg(target_os = "linux")]
     let thp_madvise = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
@@ -95,6 +103,7 @@ pub fn probe_and_apply_process_tuning(request_mlock: bool) -> KernelCapabilities
     };
 
     let landlock_abi = probe_landlock_abi_version();
+    let seccomp = crate::seccomp::probe_seccomp_available();
 
     KernelCapabilities {
         cpu_count,
@@ -103,15 +112,33 @@ pub fn probe_and_apply_process_tuning(request_mlock: bool) -> KernelCapabilities
         reuseport,
         quickack,
         tcp_defer_accept,
+        tcp_fastopen,
         thp_madvise,
         mlock,
         landlock_abi,
+        seccomp,
     }
 }
 
-fn probe_socket_features() -> (bool, bool, bool) {
+/// Probes whether Linux `TCP_FASTOPEN` server-side option is accepted by the kernel.
+pub fn probe_tcp_fastopen_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let Ok(sock) = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)) else {
+            return false;
+        };
+        set_tcp_fastopen_fd(sock.as_raw_fd(), 16)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn probe_socket_features() -> (bool, bool, bool, bool) {
     let Ok(sock) = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)) else {
-        return (false, false, false);
+        return (false, false, false, false);
     };
     #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
     let reuseport = sock.set_reuse_port(true).is_ok();
@@ -119,7 +146,7 @@ fn probe_socket_features() -> (bool, bool, bool) {
     let reuseport = false;
 
     #[cfg(target_os = "linux")]
-    let (quickack, tcp_defer_accept) = {
+    let (quickack, tcp_defer_accept, tcp_fastopen) = {
         use std::os::fd::AsRawFd;
         let fd = sock.as_raw_fd();
         let val: libc::c_int = 1;
@@ -133,12 +160,28 @@ fn probe_socket_features() -> (bool, bool, bool) {
             ) == 0
         };
         let da = set_tcp_defer_accept_fd(fd, 5);
-        (qa, da)
+        let tfo = set_tcp_fastopen_fd(fd, 16);
+        (qa, da, tfo)
     };
     #[cfg(not(target_os = "linux"))]
-    let (quickack, tcp_defer_accept) = (false, false);
+    let (quickack, tcp_defer_accept, tcp_fastopen) = (false, false, false);
 
-    (reuseport, quickack, tcp_defer_accept)
+    (reuseport, quickack, tcp_defer_accept, tcp_fastopen)
+}
+
+#[cfg(target_os = "linux")]
+fn set_tcp_fastopen_fd(fd: std::os::fd::RawFd, qlen: u32) -> bool {
+    let val = qlen.min(i32::MAX as u32) as libc::c_int;
+    // SAFETY: `fd` is a valid TCP socket descriptor and `val` is a valid c_int.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_FASTOPEN,
+            (&raw const val).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        ) == 0
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -211,8 +254,7 @@ pub fn bind_tuned_tcp_listener(
         addr,
         TcpListenerTuneOptions {
             enable_reuseport,
-            defer_accept_secs: None,
-            busy_poll_us: None,
+            ..TcpListenerTuneOptions::default()
         },
     )
 }
@@ -244,8 +286,8 @@ pub fn bind_tuned_tcp_listener_with_options(
     };
 
     let _ = sock.set_tcp_nodelay(true);
-    let _ = sock.set_send_buffer_size(SOCKET_BUF_BYTES);
-    let _ = sock.set_recv_buffer_size(SOCKET_BUF_BYTES);
+    let _ = sock.set_send_buffer_size(opts.send_buf_bytes.unwrap_or(SOCKET_BUF_BYTES));
+    let _ = sock.set_recv_buffer_size(opts.recv_buf_bytes.unwrap_or(SOCKET_BUF_BYTES));
 
     #[cfg(target_os = "linux")]
     {
@@ -256,10 +298,17 @@ pub fn bind_tuned_tcp_listener_with_options(
         if let Some(us) = opts.busy_poll_us {
             let _ = set_so_busy_poll_fd(sock.as_raw_fd(), us);
         }
+        if let Some(qlen) = opts.tcp_fastopen_qlen {
+            let _ = set_tcp_fastopen_fd(sock.as_raw_fd(), qlen);
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (opts.defer_accept_secs, opts.busy_poll_us);
+        let _ = (
+            opts.defer_accept_secs,
+            opts.busy_poll_us,
+            opts.tcp_fastopen_qlen,
+        );
     }
 
     sock.set_nonblocking(true)?;
@@ -269,6 +318,30 @@ pub fn bind_tuned_tcp_listener_with_options(
     let std_listener: std::net::TcpListener = sock.into();
     let listener = TcpListener::from_std(std_listener)?;
     Ok((listener, reuseport_active))
+}
+
+/// Binds `count.max(1)` tuned `SO_REUSEPORT` TCP listeners on the same `SocketAddr`.
+/// When `addr.port() == 0`, resolves the ephemeral port on the first listener and binds
+/// the remaining listeners to that exact port. Falls back to a single listener if
+/// `SO_REUSEPORT` is unavailable.
+pub fn bind_multi_reuseport_listeners(
+    addr: SocketAddr,
+    count: usize,
+    mut opts: TcpListenerTuneOptions,
+) -> io::Result<Vec<TcpListener>> {
+    let target = count.max(1);
+    opts.enable_reuseport = target > 1 || opts.enable_reuseport;
+    let (first, reuseport_active) = bind_tuned_tcp_listener_with_options(addr, opts)?;
+    let bound_addr = first.local_addr()?;
+    let mut listeners = Vec::with_capacity(if reuseport_active { target } else { 1 });
+    listeners.push(first);
+    if reuseport_active && target > 1 {
+        for _ in 1..target {
+            let (l, _) = bind_tuned_tcp_listener_with_options(bound_addr, opts)?;
+            listeners.push(l);
+        }
+    }
+    Ok(listeners)
 }
 
 /// Probes whether Linux `memfd_create(2)` is supported on this host.
@@ -737,6 +810,8 @@ mod landlock_tests {
                 enable_reuseport: true,
                 defer_accept_secs: Some(3),
                 busy_poll_us: Some(50),
+                tcp_fastopen_qlen: Some(64),
+                ..TcpListenerTuneOptions::default()
             },
         )
         .expect("bind listener");
@@ -781,5 +856,66 @@ mod landlock_tests {
         let mut buf = Vec::new();
         f.read_to_end(&mut buf).expect("read memfd");
         assert_eq!(buf, b"kernel-phase-2");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tcp_fastopen_and_multi_reuseport_listeners_accept_loopback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(probe_tcp_fastopen_available());
+        let opts = TcpListenerTuneOptions {
+            enable_reuseport: true,
+            defer_accept_secs: None,
+            busy_poll_us: None,
+            tcp_fastopen_qlen: Some(128),
+            send_buf_bytes: Some(256 * 1024),
+            recv_buf_bytes: Some(256 * 1024),
+        };
+        let listeners = bind_multi_reuseport_listeners("127.0.0.1:0".parse().unwrap(), 4, opts)
+            .expect("bind 4 reuseport listeners");
+        assert_eq!(listeners.len(), 4);
+        let addr = listeners[0].local_addr().unwrap();
+        for l in &listeners {
+            assert_eq!(l.local_addr().unwrap(), addr);
+        }
+
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for listener in listeners {
+            let acc = std::sync::Arc::clone(&accepted);
+            handles.push(tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    acc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tokio::spawn(async move {
+                        let mut b = [0u8; 4];
+                        if stream.read_exact(&mut b).await.is_ok() {
+                            let _ = stream.write_all(&b).await;
+                        }
+                    });
+                }
+            }));
+        }
+
+        let mut clients = Vec::new();
+        for _ in 0..32 {
+            clients.push(tokio::spawn(async move {
+                let mut s = TcpStream::connect(addr).await.expect("connect");
+                s.write_all(b"ping").await.expect("write");
+                let mut resp = [0u8; 4];
+                s.read_exact(&mut resp).await.expect("read");
+                assert_eq!(&resp, b"ping");
+            }));
+        }
+        for c in clients {
+            c.await.unwrap();
+        }
+        for h in handles {
+            h.abort();
+        }
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::Relaxed), 32);
     }
 }
