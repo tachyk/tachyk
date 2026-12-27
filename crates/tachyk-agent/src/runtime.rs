@@ -328,7 +328,10 @@ pub fn k8s_cpu_millis_to_oci_shares(millis: u64) -> u64 {
 pub fn build_oci_linux_resources_json(res: &ContainerCgroupResources) -> Option<String> {
     let mut cpu_fields = Vec::new();
     if let Some(req_m) = res.cpu_request_millis.filter(|&v| v > 0) {
-        cpu_fields.push(format!(r#""shares": {}"#, k8s_cpu_millis_to_oci_shares(req_m)));
+        cpu_fields.push(format!(
+            r#""shares": {}"#,
+            k8s_cpu_millis_to_oci_shares(req_m)
+        ));
     }
     if let Some(lim_m) = res.cpu_limit_millis.filter(|&v| v > 0) {
         let quota = lim_m.saturating_mul(100);
@@ -411,11 +414,13 @@ pub async fn apply_oci_cgroup_update(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "oci update timed out"))??;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(io::Error::other(format!("oci update failed: {}", err.trim())));
+        return Err(io::Error::other(format!(
+            "oci update failed: {}",
+            err.trim()
+        )));
     }
     Ok(())
 }
-
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContainerVolumeMount {
@@ -526,8 +531,7 @@ pub fn materialize_pod_volumes_with_fs_group(
                 .unwrap_or_else(|_| f.content_b64.as_bytes().to_vec());
             let unchanged = fs::read(&target).is_ok_and(|cur| cur == bytes);
             if !unchanged {
-                static TMP_SEQ: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
+                static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let tmp_name = format!(
                     ".{}.tmp-{}-{}",

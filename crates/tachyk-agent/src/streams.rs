@@ -452,17 +452,33 @@ pub fn is_oci_container_local(container_id: &str, root: Option<&str>) -> bool {
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
         && !xdg.is_empty()
     {
-        candidates.push(PathBuf::from(&xdg).join("crun").join(container_id).join("status"));
-        candidates.push(PathBuf::from(&xdg).join("runc").join(container_id).join("state.json"));
+        candidates.push(
+            PathBuf::from(&xdg)
+                .join("crun")
+                .join(container_id)
+                .join("status"),
+        );
+        candidates.push(
+            PathBuf::from(&xdg)
+                .join("runc")
+                .join(container_id)
+                .join("state.json"),
+        );
     }
     #[cfg(unix)]
     {
         let euid = unsafe { libc::geteuid() };
-        candidates.push(PathBuf::from(format!("/run/user/{euid}/crun/{container_id}/status")));
-        candidates.push(PathBuf::from(format!("/run/user/{euid}/runc/{container_id}/state.json")));
+        candidates.push(PathBuf::from(format!(
+            "/run/user/{euid}/crun/{container_id}/status"
+        )));
+        candidates.push(PathBuf::from(format!(
+            "/run/user/{euid}/runc/{container_id}/state.json"
+        )));
     }
     candidates.push(PathBuf::from(format!("/run/crun/{container_id}/status")));
-    candidates.push(PathBuf::from(format!("/run/runc/{container_id}/state.json")));
+    candidates.push(PathBuf::from(format!(
+        "/run/runc/{container_id}/state.json"
+    )));
     candidates.iter().any(|p| p.exists())
 }
 

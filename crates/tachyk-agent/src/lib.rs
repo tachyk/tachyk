@@ -587,7 +587,9 @@ impl NodeAgent {
                 let res = spec
                     .env
                     .get("TACHYK_CONTAINER_RESOURCES_JSON")
-                    .and_then(|s| serde_json::from_str::<crate::runtime::ContainerCgroupResources>(s).ok())
+                    .and_then(|s| {
+                        serde_json::from_str::<crate::runtime::ContainerCgroupResources>(s).ok()
+                    })
                     .unwrap_or_default();
                 desired.insert(spec.name, res);
             }
@@ -628,13 +630,9 @@ impl NodeAgent {
                 continue;
             };
             if let Some(res) = desired.get(&st.name) {
-                let _ = crate::runtime::apply_oci_cgroup_update(
-                    bin,
-                    st.oci_root.as_deref(),
-                    cid,
-                    res,
-                )
-                .await;
+                let _ =
+                    crate::runtime::apply_oci_cgroup_update(bin, st.oci_root.as_deref(), cid, res)
+                        .await;
             }
         }
     }
@@ -2336,7 +2334,6 @@ pub(crate) fn image_pull_backoff_delay(attempt: u32) -> Duration {
     Duration::from_secs(secs)
 }
 
-
 async fn run_remote_exec_relay_loop(
     endpoint: Endpoint,
     node_name: String,
@@ -2425,11 +2422,11 @@ async fn execute_remote_exec_request(
     node_name: String,
     req: crate::streams::RemoteExecRequest,
 ) {
-    use base64::Engine as _;
     use crate::streams::{
         ExecOutputChunk, ExecRequest, POD_EXEC_IN_PREFIX, POD_EXEC_OUT_PREFIX, PodExecSession,
         RemoteExecOutputChunk, RemoteExecStdinChunk,
     };
+    use base64::Engine as _;
     use tokio::io::AsyncWriteExt;
 
     let Ok(mut out_cli) = Client::connect(&endpoint).await else {

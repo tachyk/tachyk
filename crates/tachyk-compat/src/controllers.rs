@@ -1360,46 +1360,44 @@ fn reconcile_deployment(
 
         // Proportional scaling: when Deployment spec.replicas changes while multiple RSes are active
         // (e.g. mid-rollout or stalled rollout), distribute the scale delta proportionally.
-        let scaled_proportionally = if prev_desired.is_some_and(|p| p != desired)
-            && active_indices.len() > 1
-            && !is_paused
-        {
-            let target_total = if desired > prev_desired.unwrap_or(desired) {
-                desired + max_surge
+        let scaled_proportionally =
+            if prev_desired.is_some_and(|p| p != desired) && active_indices.len() > 1 && !is_paused
+            {
+                let target_total = if desired > prev_desired.unwrap_or(desired) {
+                    desired + max_surge
+                } else {
+                    desired
+                };
+                apply_proportional_scaling(&mut owned_rs, &active_indices, target_total);
+                for &idx in &active_indices {
+                    let (rs_key, rs) = &mut owned_rs[idx];
+                    let rname = rs
+                        .get("metadata")
+                        .and_then(|m| m.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    put_json(store, rs_key, rs);
+                    reconcile_replicaset_or_rc(
+                        store,
+                        registry,
+                        "apps/v1",
+                        "replicasets",
+                        "ReplicaSet",
+                        ns,
+                        &rname,
+                        ts,
+                    );
+                }
+                true
             } else {
-                desired
+                false
             };
-            apply_proportional_scaling(&mut owned_rs, &active_indices, target_total);
-            for &idx in &active_indices {
-                let (rs_key, rs) = &mut owned_rs[idx];
-                let rname = rs
-                    .get("metadata")
-                    .and_then(|m| m.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                put_json(store, rs_key, rs);
-                reconcile_replicaset_or_rc(
-                    store,
-                    registry,
-                    "apps/v1",
-                    "replicasets",
-                    "ReplicaSet",
-                    ns,
-                    &rname,
-                    ts,
-                );
-            }
-            true
-        } else {
-            false
-        };
 
         if !scaled_proportionally && !is_paused {
             let max_total = desired + max_surge;
             let min_available = (desired - max_unavail).max(0);
-            let mut current_total: i64 =
-                owned_rs.iter().map(|(_, r)| rs_desired_replicas(r)).sum();
+            let mut current_total: i64 = owned_rs.iter().map(|(_, r)| rs_desired_replicas(r)).sum();
 
             // 1. Scale up active (new) RS within maxSurge budget.
             let new_cur = rs_desired_replicas(&owned_rs[active_idx].1);
@@ -1409,7 +1407,7 @@ fn reconcile_deployment(
                 current_total += add;
                 let (rs_key, rs) = &mut owned_rs[active_idx];
                 put_json(store, rs_key, rs);
-            } else if new_cur > desired && owned_rs.len() == 1 {
+            } else if new_cur > desired && active_indices.len() <= 1 {
                 set_rs_replicas(&mut owned_rs[active_idx].1, desired);
                 current_total = desired;
                 let (rs_key, rs) = &mut owned_rs[active_idx];
@@ -1431,8 +1429,7 @@ fn reconcile_deployment(
             }
 
             // 2. Scale down old RSes (oldest revision first) while preserving min_available.
-            let mut total_available: i64 =
-                owned_rs.iter().map(|(_, r)| rs_ready_replicas(r)).sum();
+            let mut total_available: i64 = owned_rs.iter().map(|(_, r)| rs_ready_replicas(r)).sum();
             let mut old_indices: Vec<usize> = (0..owned_rs.len())
                 .filter(|&i| i != active_idx && rs_desired_replicas(&owned_rs[i].1) > 0)
                 .collect();
@@ -1571,7 +1568,7 @@ fn apply_proportional_scaling(
     let assigned: i64 = allocations.iter().map(|(_, _, s)| *s).sum();
     let mut remainder = delta - assigned;
     // Distribute any rounding remainder to largest RS first.
-    allocations.sort_by(|a, b| b.1.cmp(&a.1));
+    allocations.sort_by_key(|a| std::cmp::Reverse(a.1));
     let step = if remainder > 0 { 1 } else { -1 };
     for entry in &mut allocations {
         if remainder == 0 {
@@ -1585,7 +1582,11 @@ fn apply_proportional_scaling(
     }
     for (idx, cur, share) in allocations {
         let next = (cur + share).max(0);
-        if let Some(spec) = owned_rs[idx].1.get_mut("spec").and_then(Value::as_object_mut) {
+        if let Some(spec) = owned_rs[idx]
+            .1
+            .get_mut("spec")
+            .and_then(Value::as_object_mut)
+        {
             spec.insert("replicas".to_string(), json!(next));
         }
     }
@@ -3797,7 +3798,10 @@ mod tests {
         }
         reconcile_statefulset(&store, &reg, ns, "ss", ts);
         let s1 = get_json(&store, &key).unwrap();
-        let rev1 = s1["status"]["currentRevision"].as_str().unwrap().to_string();
+        let rev1 = s1["status"]["currentRevision"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert_eq!(s1["status"]["updateRevision"], rev1);
         assert_eq!(s1["status"]["currentReplicas"], 3);
 
@@ -3819,27 +3823,32 @@ mod tests {
         assert_eq!(s2["status"]["updatedReplicas"], 1);
         assert_eq!(s2["status"]["currentReplicas"], 2);
         assert_eq!(
-            get_json(&store, &store_key("v1", "pods", Some(ns), "ss-2")).unwrap()["spec"]["containers"][0]["image"],
+            get_json(&store, &store_key("v1", "pods", Some(ns), "ss-2")).unwrap()["spec"]["containers"]
+                [0]["image"],
             "img:v2"
         );
         assert_eq!(
-            get_json(&store, &store_key("v1", "pods", Some(ns), "ss-1")).unwrap()["spec"]["containers"][0]["image"],
+            get_json(&store, &store_key("v1", "pods", Some(ns), "ss-1")).unwrap()["spec"]["containers"]
+                [0]["image"],
             "img:v1"
         );
 
         // Mark ss-2 Ready -> next reconcile updates ss-1, leaves ss-0 untouched due to partition=1.
         let pk2 = store_key("v1", "pods", Some(ns), "ss-2");
         let mut p2 = get_json(&store, &pk2).unwrap();
-        p2["status"] = json!({ "phase": "Running", "conditions": [{ "type": "Ready", "status": "True" }] });
+        p2["status"] =
+            json!({ "phase": "Running", "conditions": [{ "type": "Ready", "status": "True" }] });
         put_json(&store, &pk2, &mut p2);
         reconcile_statefulset(&store, &reg, ns, "ss", ts);
 
         assert_eq!(
-            get_json(&store, &store_key("v1", "pods", Some(ns), "ss-1")).unwrap()["spec"]["containers"][0]["image"],
+            get_json(&store, &store_key("v1", "pods", Some(ns), "ss-1")).unwrap()["spec"]["containers"]
+                [0]["image"],
             "img:v2"
         );
         assert_eq!(
-            get_json(&store, &store_key("v1", "pods", Some(ns), "ss-0")).unwrap()["spec"]["containers"][0]["image"],
+            get_json(&store, &store_key("v1", "pods", Some(ns), "ss-0")).unwrap()["spec"]["containers"]
+                [0]["image"],
             "img:v1"
         );
         let _ = std::fs::remove_dir_all(&dir);
