@@ -294,6 +294,7 @@ cargo xtask docs-check  # documentation drift gate
 - [Node Agent and Runtime](docs/node-agent.md)
 - [Autoscaling (Pod HPA and Cluster Node Autoscaler)](docs/autoscaling.md)
 - [Security and Kubernetes Compatibility](docs/security-and-compat.md)
+- [Observability](docs/observability.md) (Prometheus `/metrics` reference, Grafana dashboards in [`dashboards/`](dashboards/README.md), and CI/CD templates)
 - [Defensive Security CI](docs/defensive-security-ci.md) (dependency audit, fuzz smoke, API auth and contract fuzzing, hardening regression tests, Kubescape, and kube-bench on every product change)
 - [Linux Kernel Tuning](docs/kernel-tuning.md)
 - [Binary API Protocol](docs/api-protocol.md)

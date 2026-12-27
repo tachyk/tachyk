@@ -12,7 +12,7 @@ cargo xtask check
 `cargo clippy --workspace --all-targets --locked -- -D warnings`,
 `cargo test --workspace --locked`, the repository hygiene scan
 (`cargo xtask hygiene`), and the documentation drift gate
-(`cargo xtask docs-check`). The individual tasks can also be run on their own.
+(`cargo xtask docs-check`), and the Grafana dashboard check (`cargo xtask dashboards-check`). The individual tasks can also be run on their own.
 
 The documentation drift gate fails when a workspace crate under `crates/` is
 not listed in `README.md`, when a local link or `#anchor` in `README.md`,
