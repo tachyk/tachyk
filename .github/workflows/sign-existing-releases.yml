@@ -1,0 +1,217 @@
+name: sign existing releases
+
+# Retroactively adds Cosign keyless signatures and SLSA provenance to releases
+# that were published before the release pipeline produced them.
+#
+# Safety rules:
+# - Only the allowlisted tags below can be processed.
+# - Existing release assets are never replaced, re-uploaded, or deleted.
+#   Only new signature bundles and provenance files are uploaded, and the
+#   upload never uses --clobber.
+# - Every pre-existing asset is compared by id, size, digest, and timestamp
+#   before and after the upload.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to sign
+        required: true
+        type: choice
+        options:
+          - v0.1.0
+          - v0.2.1
+          - v0.3.0
+
+permissions:
+  contents: read
+
+jobs:
+  sign:
+    name: Sign ${{ inputs.tag }}
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: snapshot existing assets and download the release
+        run: |
+          case "$TAG" in
+            v0.1.0|v0.2.1|v0.3.0) ;;
+            *) echo "::error::tag $TAG is not allowlisted"; exit 1 ;;
+          esac
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > before.json
+          mkdir -p published new
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir published
+          jq -r '.assets[] | [.name, .size, .digest] | @tsv' before.json | sort > before.tsv
+          (cd published && for f in *; do printf '%s\t%s\tsha256:%s\n' "$f" "$(stat -c %s "$f")" "$(sha256sum "$f" | cut -d' ' -f1)"; done) | sort > downloaded.tsv
+          diff -u before.tsv downloaded.tsv
+          tag_commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)"
+          echo "TAG_COMMIT=$tag_commit" >> "$GITHUB_ENV"
+          echo "tag $TAG points to $tag_commit"
+          ls -l published
+
+      - name: verify published checksums
+        working-directory: published
+        run: |
+          sha256sum -c SHA256SUMS
+          if [ -f SHA256SUMS-darwin ]; then
+            sha256sum -c SHA256SUMS-darwin
+          fi
+
+      - name: generate SLSA provenance for the published assets
+        run: |
+          python3 - <<'PY'
+          import datetime, hashlib, json, os
+          tag = os.environ["TAG"]
+          version = tag[1:] if tag.startswith("v") else tag
+          repo = os.environ["GITHUB_REPOSITORY"]
+          published = "published"
+          subjects = []
+          for name in sorted(os.listdir(published)):
+              if name.endswith(".sigstore.json") or name.endswith(".intoto.jsonl"):
+                  continue
+              digest = hashlib.sha256(open(os.path.join(published, name), "rb").read()).hexdigest()
+              subjects.append({"name": name, "digest": {"sha256": digest}})
+          if not subjects:
+              raise SystemExit("no published artifacts found")
+          now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          statement = {
+              "_type": "https://in-toto.io/Statement/v1",
+              "subject": subjects,
+              "predicateType": "https://slsa.dev/provenance/v1",
+              "predicate": {
+                  "buildDefinition": {
+                      "buildType": "https://tachyk.dev/release/retroactive-provenance/v1",
+                      "externalParameters": {
+                          "tag": tag,
+                          "artifacts": [s["name"] for s in subjects],
+                          "note": (
+                              "Generated after publication by the sign-existing-releases workflow. "
+                              "Subjects are the SHA-256 digests of the release assets exactly as "
+                              "published, verified against the published SHA256SUMS. The binaries "
+                              "were not rebuilt by this workflow."
+                          ),
+                      },
+                      "internalParameters": {
+                          "github.runId": os.environ.get("GITHUB_RUN_ID", ""),
+                          "github.runAttempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+                          "github.ref": os.environ.get("GITHUB_REF", ""),
+                      },
+                      "resolvedDependencies": [
+                          {
+                              "uri": "git+https://github.com/%s@refs/tags/%s" % (repo, tag),
+                              "digest": {"gitCommit": os.environ["TAG_COMMIT"]},
+                          }
+                      ],
+                  },
+                  "runDetails": {
+                      "builder": {
+                          "id": "%s/%s/.github/workflows/sign-existing-releases.yml" % (
+                              os.environ.get("GITHUB_SERVER_URL", "https://github.com"), repo)
+                      },
+                      "metadata": {
+                          "invocationId": "https://github.com/%s/actions/runs/%s/attempts/%s" % (
+                              repo, os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_RUN_ATTEMPT", "")),
+                          "finishedOn": now,
+                      },
+                  },
+              },
+          }
+          out = os.path.join("new", "tachyk-%s.intoto.jsonl" % version)
+          if os.path.exists(os.path.join(published, os.path.basename(out))):
+              raise SystemExit("%s already exists on the release; refusing to replace it" % out)
+          with open(out, "w", encoding="utf-8") as fh:
+              fh.write(json.dumps(statement, separators=(",", ":"), sort_keys=True) + "\n")
+          lines = [json.loads(l) for l in open(out, encoding="utf-8") if l.strip()]
+          assert len(lines) == 1
+          st = lines[0]
+          assert st["_type"] == "https://in-toto.io/Statement/v1"
+          assert st["predicateType"] == "https://slsa.dev/provenance/v1"
+          assert st["subject"] and all(len(s["digest"]["sha256"]) == 64 for s in st["subject"])
+          print("provenance subjects:", ", ".join(s["name"] for s in subjects))
+          PY
+          cat new/*.intoto.jsonl
+
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+
+      - name: sign files that have no Cosign bundle yet
+        run: |
+          for f in published/*; do
+            name="$(basename "$f")"
+            case "$name" in
+              *.sigstore.json) continue ;;
+            esac
+            if [ -s "published/$name.sigstore.json" ]; then
+              echo "keeping existing bundle for $name"
+              continue
+            fi
+            cp "$f" "new/$name"
+            cosign sign-blob --yes --bundle "new/$name.sigstore.json" "new/$name"
+            rm "new/$name"
+          done
+          for f in new/*.intoto.jsonl; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+          done
+          ls -l new
+
+      - name: verify the new bundles
+        run: |
+          identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/sign-existing-releases.yml@refs/heads/main"
+          status=0
+          for b in new/*.sigstore.json; do
+            name="$(basename "$b" .sigstore.json)"
+            if [ -f "published/$name" ]; then blob="published/$name"; else blob="new/$name"; fi
+            if cosign verify-blob --bundle "$b" --certificate-identity "$identity" \
+                 --certificate-oidc-issuer='https://token.actions.githubusercontent.com' "$blob"; then
+              echo "verified $name"
+            else
+              echo "::error::verification failed for $name"
+              status=1
+            fi
+          done
+          exit "$status"
+
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: |
+            published/*.tar.gz
+            published/SHA256SUMS*
+
+      - name: upload only new assets
+        run: |
+          uploads=()
+          for f in new/*; do
+            name="$(basename "$f")"
+            if jq -e --arg n "$name" '.assets[] | select(.name == $n)' before.json > /dev/null; then
+              echo "::error::$name already exists on $TAG; refusing to replace it"
+              exit 1
+            fi
+            uploads+=("$f")
+          done
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "${uploads[@]}"
+
+      - name: confirm pre-existing assets are unchanged
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > after.json
+          jq -r '.assets[] | [.name, .id, .size, .digest, .createdAt, .updatedAt] | @tsv' before.json | sort > before-full.tsv
+          jq -r '.assets[] | [.name, .id, .size, .digest, .createdAt, .updatedAt] | @tsv' after.json | sort > after-full.tsv
+          while IFS= read -r line; do
+            if ! grep -Fxq "$line" after-full.tsv; then
+              echo "::error::pre-existing asset changed or disappeared: $line"
+              exit 1
+            fi
+          done < before-full.tsv
+          echo "pre-existing assets unchanged:"
+          cat before-full.tsv
+          echo "assets after upload:"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'
