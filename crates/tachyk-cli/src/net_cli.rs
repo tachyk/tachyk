@@ -250,6 +250,7 @@ pub async fn run_svc_cmd(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_net_daemon(
     addr: String,
     dns_bind: SocketAddr,
@@ -258,6 +259,8 @@ pub async fn run_net_daemon(
     proxy_bind: Option<SocketAddr>,
     proxy_service: Option<String>,
     enable_sockmap: bool,
+    enable_ebpf_lb: bool,
+    enable_ebpf_policy: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tachyk_api::probe_and_apply_process_tuning(false);
     let caps = NetCapabilities::probe();
@@ -299,12 +302,18 @@ pub async fn run_net_daemon(
         )?),
         None => None,
     };
+    let ebpf_policy_enforcer = if enable_ebpf_policy {
+        Some(Arc::new(tachyk_net::EbpfNetworkPolicyEnforcer::new(4096)))
+    } else {
+        None
+    };
     let svc_proxy = ServiceProxyReconciler::new(
         Arc::clone(&registry),
         ServiceProxyConfig {
             cluster_dns_ip: Some(Ipv4Addr::new(10, 96, 0, 10)),
             dns_target: Some(dns_local),
             masquerade_mark: 0x4000,
+            enable_ebpf_lb,
         },
     );
 
@@ -312,8 +321,11 @@ pub async fn run_net_daemon(
         tachyk_net::SockmapMode::EbpfSockhash => "ebpf-sockhash",
         tachyk_net::SockmapMode::UserspaceFallback => "splice-fallback",
     });
+    let ebpf_policy_mode = ebpf_policy_enforcer
+        .as_ref()
+        .map_or("disabled", |p| p.hook().as_str());
     println!(
-        "tachyk net started: api={addr} dns={} (workers={}, tcp={}, upstream={:?}) proxy={} dataplane={} service_dataplane={} sockmap={sockmap_mode} (cap_bpf={} cap_net_admin={} bpf_syscall={} reuseport_udp={} reuseport_tcp={} quickack={} splice={} rtnetlink={} nftables={})",
+        "tachyk net started: api={addr} dns={} (workers={}, tcp={}, upstream={:?}) proxy={} dataplane={} service_dataplane={} sockmap={sockmap_mode} ebpf_lb={enable_ebpf_lb} ebpf_policy={ebpf_policy_mode} (cap_bpf={} cap_net_admin={} bpf_syscall={} reuseport_udp={} reuseport_tcp={} quickack={} splice={} rtnetlink={} nftables={})",
         dns_local,
         dns.worker_count(),
         dns.has_tcp(),

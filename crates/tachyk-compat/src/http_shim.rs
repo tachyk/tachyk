@@ -1332,6 +1332,116 @@ impl ShimMetrics {
             "tachyk_proxy_forward_bytes_total{{mode=\"userspace\"}} {}",
             proxy_m.userspace_bytes_total
         );
+        let (nl_ov_ok, nl_ov_fb) = tachyk_net::netlink_overlay_metrics();
+        out.push_str("# HELP tachyk_netlink_overlay_ops_total Cumulative overlay peer/device mutations by execution path.\n");
+        out.push_str("# TYPE tachyk_netlink_overlay_ops_total counter\n");
+        let _ = writeln!(
+            out,
+            "tachyk_netlink_overlay_ops_total{{mode=\"netlink\"}} {nl_ov_ok}"
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_netlink_overlay_ops_total{{mode=\"fallback\"}} {nl_ov_fb}"
+        );
+        let sp_m = tachyk_net::service_proxy_metrics();
+        out.push_str("# HELP tachyk_service_proxy_commits_total Cumulative service proxy reconciliations by dataplane backend.\n");
+        out.push_str("# TYPE tachyk_service_proxy_commits_total counter\n");
+        let _ = writeln!(
+            out,
+            "tachyk_service_proxy_commits_total{{backend=\"ebpf\"}} {}",
+            sp_m.ebpf_syncs
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_service_proxy_commits_total{{backend=\"netlink_nftables\"}} {}",
+            sp_m.netlink_commits
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_service_proxy_commits_total{{backend=\"iptables_fallback\"}} {}",
+            sp_m.iptables_fallbacks
+        );
+        let lb_m = tachyk_net::ebpf_lb_global_metrics();
+        out.push_str(
+            "# HELP tachyk_ebpf_lb_syncs_total Cumulative eBPF Service LB map syncs by mode.\n",
+        );
+        out.push_str("# TYPE tachyk_ebpf_lb_syncs_total counter\n");
+        let _ = writeln!(
+            out,
+            "tachyk_ebpf_lb_syncs_total{{mode=\"ebpf\"}} {}",
+            lb_m.syncs_ebpf
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_ebpf_lb_syncs_total{{mode=\"fallback\"}} {}",
+            lb_m.syncs_fallback
+        );
+        out.push_str("# HELP tachyk_ebpf_lb_services_active Active ClusterIP/NodePort entries in the eBPF Service LB table.\n");
+        out.push_str("# TYPE tachyk_ebpf_lb_services_active gauge\n");
+        let _ = writeln!(
+            out,
+            "tachyk_ebpf_lb_services_active {}",
+            lb_m.services_active
+        );
+        out.push_str("# HELP tachyk_ebpf_lb_backends_active Active backend endpoints in the eBPF Service LB table.\n");
+        out.push_str("# TYPE tachyk_ebpf_lb_backends_active gauge\n");
+        let _ = writeln!(
+            out,
+            "tachyk_ebpf_lb_backends_active {}",
+            lb_m.backends_active
+        );
+        let pol_m = tachyk_net::ebpf_policy_global_metrics();
+        out.push_str("# HELP tachyk_ebpf_policy_packets_total Cumulative eBPF NetworkPolicy packet verdicts by direction and action.\n");
+        out.push_str("# TYPE tachyk_ebpf_policy_packets_total counter\n");
+        let _ = writeln!(
+            out,
+            "tachyk_ebpf_policy_packets_total{{direction=\"ingress\",verdict=\"allow\"}} {}",
+            pol_m.ingress_allow
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_ebpf_policy_packets_total{{direction=\"ingress\",verdict=\"deny\"}} {}",
+            pol_m.ingress_deny
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_ebpf_policy_packets_total{{direction=\"egress\",verdict=\"allow\"}} {}",
+            pol_m.egress_allow
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_ebpf_policy_packets_total{{direction=\"egress\",verdict=\"deny\"}} {}",
+            pol_m.egress_deny
+        );
+        out.push_str("# HELP tachyk_ebpf_policy_syncs_total Cumulative eBPF NetworkPolicy map compilations by hook.\n");
+        out.push_str("# TYPE tachyk_ebpf_policy_syncs_total counter\n");
+        let _ = writeln!(
+            out,
+            "tachyk_ebpf_policy_syncs_total{{hook=\"tcx\"}} {}",
+            pol_m.syncs_tcx
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_ebpf_policy_syncs_total{{hook=\"tc\"}} {}",
+            pol_m.syncs_tc
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_ebpf_policy_syncs_total{{hook=\"cgroup_skb\"}} {}",
+            pol_m.syncs_cgroup_skb
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_ebpf_policy_syncs_total{{hook=\"fallback\"}} {}",
+            pol_m.syncs_fallback
+        );
+        out.push_str("# HELP tachyk_ebpf_policy_rules_active Active compiled rules in the eBPF NetworkPolicy map.\n");
+        out.push_str("# TYPE tachyk_ebpf_policy_rules_active gauge\n");
+        let _ = writeln!(
+            out,
+            "tachyk_ebpf_policy_rules_active {}",
+            pol_m.rules_active
+        );
         let (sockmap_redirs, sockmap_fallbacks) = tachyk_net::sockmap_global_metrics();
         out.push_str("# HELP tachyk_sockmap_redirects_total Cumulative eBPF sockmap redirected packet estimates.\n");
         out.push_str("# TYPE tachyk_sockmap_redirects_total counter\n");

@@ -189,7 +189,9 @@
         { "flag": "--dns-cache-size", "doc": "Maximum entries in the in-memory upstream DNS TTL cache (0 disables caching)." },
         { "flag": "--proxy-bind", "doc": "Optional TCP bind address for the L4 service proxy (disabled unless set or --proxy-service is provided)." },
         { "flag": "--proxy-service", "doc": "Optional target service (<ns>/<name>) to route proxy traffic to." },
-        { "flag": "--sockmap", "doc": "Enable opt-in eBPF SOCKMAP / SK_MSG socket redirection with splice(2) fallback." }
+        { "flag": "--sockmap", "doc": "Enable opt-in eBPF SOCKMAP / SK_MSG socket redirection with splice(2) fallback." },
+        { "flag": "--ebpf-lb", "doc": "Enable eBPF Service load balancing (cgroup/connect4, connect6, sockops) with automatic netlink nf_tables fallback." },
+        { "flag": "--ebpf-policy", "doc": "Enable eBPF NetworkPolicy enforcement on TCX/TC or cgroup hooks with automatic fallback." }
       ]
     },
     {
