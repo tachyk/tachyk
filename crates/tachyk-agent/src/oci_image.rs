@@ -311,6 +311,32 @@ impl Drop for StagingGuard {
 /// Pulls an OCI/Docker v2 image into `cache_dir` and unpacks its layers into
 /// `<cache_dir>/rootfs/<digest_or_key>`, returning the unpacked rootfs path.
 pub async fn pull_image(image_ref: &str, cache_dir: &Path) -> Result<PathBuf, ImageError> {
+    pull_image_with_mirror(image_ref, cache_dir, None).await
+}
+
+/// Pulls an OCI/Docker v2 image into `cache_dir`, trying `registry_mirror` first when
+/// configured and falling back to the upstream registry if the mirror fails.
+pub async fn pull_image_with_mirror(
+    image_ref: &str,
+    cache_dir: &Path,
+    registry_mirror: Option<&str>,
+) -> Result<PathBuf, ImageError> {
+    if let Some(mirror_url) = registry_mirror.map(str::trim).filter(|s| !s.is_empty()) {
+        match pull_image_from_endpoint(image_ref, cache_dir, Some(mirror_url)).await {
+            Ok(rootfs) => return Ok(rootfs),
+            Err(_) => {
+                // Fall back to direct upstream registry pull if mirror is unreachable or misses.
+            }
+        }
+    }
+    pull_image_from_endpoint(image_ref, cache_dir, None).await
+}
+
+async fn pull_image_from_endpoint(
+    image_ref: &str,
+    cache_dir: &Path,
+    mirror_url: Option<&str>,
+) -> Result<PathBuf, ImageError> {
     let parsed = ImageRef::parse(image_ref)?;
     let blobs_dir = cache_dir.join("blobs").join("sha256");
     let rootfs_base = cache_dir.join("rootfs");
@@ -332,10 +358,35 @@ pub async fn pull_image(image_ref: &str, cache_dir: &Path) -> Result<PathBuf, Im
 
     let client = reqwest::Client::builder().build()?;
     let mut token = None;
-    let manifest_url = format!(
-        "{scheme}://{}/v2/{}/manifests/{}",
-        parsed.registry, parsed.repository, parsed.reference
-    );
+    let build_manifest_url = |reference: &str| -> String {
+        if let Some(mirror) = mirror_url {
+            let base = mirror.trim_end_matches('/');
+            format!(
+                "{base}/v2/{}/manifests/{reference}?ns={}",
+                parsed.repository, parsed.registry
+            )
+        } else {
+            format!(
+                "{scheme}://{}/v2/{}/manifests/{reference}",
+                parsed.registry, parsed.repository
+            )
+        }
+    };
+    let build_blob_url = |digest: &str| -> String {
+        if let Some(mirror) = mirror_url {
+            let base = mirror.trim_end_matches('/');
+            format!(
+                "{base}/v2/{}/blobs/{digest}?ns={}",
+                parsed.repository, parsed.registry
+            )
+        } else {
+            format!(
+                "{scheme}://{}/v2/{}/blobs/{digest}",
+                parsed.registry, parsed.repository
+            )
+        }
+    };
+    let manifest_url = build_manifest_url(&parsed.reference);
     let resp = get_with_auth(&client, &manifest_url, Some(accept_manifest), &mut token).await?;
     let mut manifest_digest = resp
         .headers()
@@ -358,10 +409,7 @@ pub async fn pull_image(image_ref: &str, cache_dir: &Path) -> Result<PathBuf, Im
             .ok_or_else(|| {
                 ImageError::NoMatchingPlatform("linux".to_string(), target_arch.to_string())
             })?;
-        let sub_url = format!(
-            "{scheme}://{}/v2/{}/manifests/{}",
-            parsed.registry, parsed.repository, chosen.digest
-        );
+        let sub_url = build_manifest_url(&chosen.digest);
         let sub_resp = get_with_auth(&client, &sub_url, Some(accept_manifest), &mut token).await?;
         manifest_digest = Some(chosen.digest);
         doc = sub_resp.json().await?;
@@ -381,10 +429,7 @@ pub async fn pull_image(image_ref: &str, cache_dir: &Path) -> Result<PathBuf, Im
     // Fetch optional OCI image config (Entrypoint/Cmd/Env/WorkingDir).
     let mut image_cfg = None;
     if let Some(cfg_desc) = doc.config {
-        let cfg_url = format!(
-            "{scheme}://{}/v2/{}/blobs/{}",
-            parsed.registry, parsed.repository, cfg_desc.digest
-        );
+        let cfg_url = build_blob_url(&cfg_desc.digest);
         if let Ok(cfg_resp) = get_with_auth(&client, &cfg_url, None, &mut token).await
             && let Ok(raw_doc) = cfg_resp.json::<RawOciImageConfigDoc>().await
             && let Some(sec) = raw_doc.config
@@ -411,10 +456,7 @@ pub async fn pull_image(image_ref: &str, cache_dir: &Path) -> Result<PathBuf, Im
             .unwrap_or(&layer.digest);
         let blob_path = blobs_dir.join(hex);
         if !blob_path.exists() {
-            let blob_url = format!(
-                "{scheme}://{}/v2/{}/blobs/{}",
-                parsed.registry, parsed.repository, layer.digest
-            );
+            let blob_url = build_blob_url(&layer.digest);
             let blob_resp = get_with_auth(&client, &blob_url, None, &mut token).await?;
             let bytes = blob_resp.bytes().await?;
             let blob_seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
