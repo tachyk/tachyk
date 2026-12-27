@@ -6,13 +6,15 @@ license.workspace = true
 
 [features]
 default = []
-fips = ["tachyk-wal/fips"]
-fips-module = ["fips", "tachyk-wal/fips-module"]
+fips = ["tachyk-wal/fips", "tachyk-security/fips"]
+fips-module = ["fips", "tachyk-wal/fips-module", "tachyk-security/fips-module"]
 
 [dependencies]
 bytes.workspace = true
 hashbrown.workspace = true
 parking_lot.workspace = true
+serde.workspace = true
+tachyk-security = { path = "../tachyk-security" }
 tachyk-wal = { path = "../tachyk-wal" }
 thiserror.workspace = true
 tokio.workspace = true
