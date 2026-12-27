@@ -45,13 +45,60 @@
 - Supports hostname matching, `PathMatchType` (`Exact`, `PathPrefix`, `RegularExpression`), `HttpHeaderMatch`, and weighted backend selection (`HttpBackendRef` weights -> `ResolvedBackend`).
 - Exposed via `tachyk-compat` discovery and CRUD under `/apis/gateway.networking.k8s.io/v1/` (`gatewayclasses`, `gateways`, `httproutes`).
 
-## 7. CNI & IPAM (`cni.rs`)
+## 7. Built-in `tachyk-net` vs. Bring-Your-Own-CNI (`--cni=external`)
 
-- `IpamAllocator` manages deterministic pod subnet IP allocation and release; `build_bridge_cni_config`, `invoke_cni_plugin`, and `setup_pod_network` interface with standard CNI plugins (`ADD`/`DEL`/`CHECK`).
+`tachyk` ships with `tachyk-net` compiled into the single binary as the default pod networking stack (`--cni=builtin`), and supports any CNI 1.0.0 compliant external plugin via `--cni=external`.
+
+### Capability Matrix
+
+| Capability | Built-in `tachyk-net` (`--cni=builtin`, default) | Bring-Your-Own-CNI (`--cni=external`) |
+| --- | --- | --- |
+| Extra daemon / RAM overhead | None (compiled into `tachyk`) | Managed by chosen CNI DaemonSet |
+| Pod IPAM | Built-in `IpamAllocator` per-node `spec.podCIDR` | Delegated to external CNI IPAM (built-in IPAM disabled) |
+| Multi-node pod overlay | Built-in VXLAN (`--overlay-mode vxlan`) and WireGuard (`--overlay-mode wireguard`) | Delegated to external CNI (built-in overlay reconciler disabled) |
+| Dataplane acceleration | eBPF `SOCKMAP`/`SK_MSG` + `splice(2)` + userspace fallback | Cilium eBPF, Calico eBPF/iptables, Flannel, etc. |
+| Service discovery & DNS | Built-in in-memory RFC 1035 UDP/TCP DNS + L4 proxy | Compatible with built-in DNS/proxy or cluster CoreDNS |
+| `NetworkPolicy` & Gateway API | Built-in `NetworkPolicyEngine` + `GatewayRouter` | Enforced by external CNI (Calico, Cilium, etc.) |
+| BGP peering / top-of-rack routing | Not built in (use `--cni=external`) | Supported via Calico BGP or Cilium BGP Control Plane |
+| Multi-interface pods / SR-IOV | Not built in (use `--cni=external`) | Supported via Multus + SR-IOV / Macvlan / IPVlan CNI |
+| Flow observability (e.g. Hubble) | Built-in Prometheus `/metrics` (`tachyk_cni_operations_total`, proxy/sockmap counters) | Full plugin-native observability (Cilium Hubble, Calico Whisker, etc.) |
+
+### CLI Flags and Environment Variables
+
+Available on `tachyk agent`, `tachyk join`, and `tachyk serve`:
+
+- `--cni <builtin|external>` (`TACHYK_CNI_MODE`, default `builtin`): selects built-in `tachyk-net` or external CNI 1.0.0 delegation.
+- `--cni-conf-dir <path>` (`TACHYK_CNI_CONF_DIR`, default `/etc/cni/net.d`): directory scanned for external CNI network configs.
+- `--cni-bin-dir <path>` (`TACHYK_CNI_BIN_DIR`, default `/opt/cni/bin`): directory containing external CNI plugin binaries (`CNI_PATH`).
+
+When `--cni=external` is set on a node:
+
+1. Built-in `IpamAllocator` and the VXLAN/WireGuard overlay reconciler are completely disabled so there is no IPAM, route, or VTEP conflict with Cilium, Calico, Flannel, or Multus.
+2. The node is labeled `tachyk.io/cni=external` (instead of `tachyk.io/cni=builtin`).
+3. `ExternalCniRunner` discovers the highest-priority valid `.conflist`, `.conf`, or `.json` file in `--cni-conf-dir` in lexicographical filename order (for example `05-cilium.conflist` before `10-calico.conflist` before `99-loopback.conf`), skipping hidden files and non-CNI or malformed JSON files.
+4. For chained `.conflist` configs:
+   - `ADD` executes plugins in forward order, threading each plugin's `CniResult` as `prevResult` into the next plugin and filtering `runtimeConfig` (`portMappings`, `bandwidth`, `ips`) by each plugin's declared `capabilities`.
+   - If a mid-chain plugin fails during `ADD`, `ExternalCniRunner` automatically invokes `DEL` in reverse order for every plugin that already succeeded and propagates structured CNI errors (`code`, `msg`, `details`).
+   - `CHECK` executes plugins in forward order with `prevResult` (honoring `disableCheck: true`).
+   - `DEL` executes plugins in reverse order and is idempotent.
+5. Standard Kubernetes `CNI_ARGS` (`K8S_POD_NAME`, `K8S_POD_NAMESPACE`, `K8S_POD_INFRA_CONTAINER_ID`, `K8S_POD_UID`) and dual-stack IPv4/IPv6 `CniResult` fields (`interfaces`, `ips`, `routes`, `dns`) are supported.
+6. All built-in and external CNI operations are counted in Prometheus metric `tachyk_cni_operations_total{mode,command,result}`.
+
+### Example: Running with External CNI (Cilium / Calico / Multus)
+
+```bash
+# Control plane
+tachyk serve --listen 0.0.0.0:7443 --k8s-http 0.0.0.0:6443 --scheduler --cni=external
+
+# Worker node (uses /etc/cni/net.d and /opt/cni/bin by default)
+tachyk join --url 10.0.0.10:7443 --cni=external \
+  --cni-conf-dir /etc/cni/net.d \
+  --cni-bin-dir /opt/cni/bin
+```
 
 ## 8. CLI Commands & Tests
 
 - `tachyk svc create|get|list|delete|endpoints ...`
 - `tachyk net --addr <uds|tcp> --dns-bind <ip:port> --proxy-bind <ip:port> [--proxy-service <ns/name>]`
 - `tachyk bench-net --addr <uds|tcp> --dns-addr <ip:port> --proxy-addr <ip:port> ...`
-- Verified by unit and E2E tests in `crates/tachyk-net/src/` and `crates/tachyk-net/tests/net_e2e.rs`.
+- Verified by unit, E2E, and CNI 1.0.0 conformance tests in `crates/tachyk-net/src/`, `crates/tachyk-net/tests/net_e2e.rs`, and `crates/tachyk-net/tests/cni_conformance.rs`.

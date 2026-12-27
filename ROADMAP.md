@@ -47,6 +47,7 @@ Larger changes that remove userspace overhead and external command dependencies.
 | 2.1b | Full cutover of `overlay.rs` VXLAN/WireGuard peer mutations and `service_proxy.rs` DNAT rule commits onto the pure-Rust netlink client | Remaining |
 | 2.2 | eBPF Service load balancing for ClusterIP and NodePort through `cgroup/connect4` / `connect6` and `sockops` programs written with `aya`, with fallback to netlink nf_tables | Planned |
 | 2.3 | eBPF NetworkPolicy enforcement on TCX hooks (TC on older kernels) or cgroup hooks, driven by the existing policy verdicts, and passing NetworkPolicy conformance | Planned |
+| 2.4 | Bring-Your-Own-CNI (`--cni=external`, `--cni-conf-dir`, `--cni-bin-dir`) with full CNI 1.0.0 `.conflist` chaining, reverse-order `DEL` rollback, dual-stack result parsing, Prometheus counters, and pure-Rust conformance suite | Shipped |
 | 2.4 | `composefs` / `EROFS` image store with `fs-verity` and shared content-addressed backing files | Planned |
 | 2.5 | idmapped mounts (`open_tree` + `mount_setattr` + `MOUNT_ATTR_IDMAP`) for `fsGroup` volume ownership with automatic `chown` fallback and `tachyk_volume_idmap_total` metrics | Shipped |
 | 2.6 | PSI-triggered eviction (`PsiEvictionMonitor` with sustained-window hysteresis, QoS victim ordering, and Linux `POLLPRI` kernel triggers) plus PSI-aware node filtering and scoring in `tachyk-scheduler` | Shipped |

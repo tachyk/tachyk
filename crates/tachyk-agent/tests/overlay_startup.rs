@@ -218,3 +218,33 @@ async fn overlay_sync_reconciles_peers_tracks_pod_cidr_and_shuts_down() {
         .await
         .expect("overlay task did not shut down");
 }
+
+#[tokio::test]
+async fn external_cni_mode_disables_builtin_overlay_and_ipam() {
+    let tmp = TempDir::new().unwrap();
+    let agent = NodeAgent::new(AgentConfig {
+        endpoint: Endpoint::Unix(tmp.path().join("unused.sock")),
+        node_name: "worker-ext-cni".to_string(),
+        work_dir: tmp.path().join("pods"),
+        overlay: OverlaySettings {
+            mode: OverlayMode::Vxlan,
+            ..Default::default()
+        },
+        cni: tachyk_net::cni::CniSettings {
+            mode: tachyk_net::cni::CniMode::External,
+            conf_dir: tmp.path().join("net.d"),
+            bin_dir: tmp.path().join("bin"),
+        },
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert!(!agent.is_builtin_cni_enabled());
+    assert_eq!(
+        agent.cni_settings().mode,
+        tachyk_net::cni::CniMode::External
+    );
+    // Even though overlay.mode was set to Vxlan, --cni=external cleanly disables built-in overlay.
+    let handle = agent.start_overlay().unwrap();
+    assert!(handle.is_none());
+}
