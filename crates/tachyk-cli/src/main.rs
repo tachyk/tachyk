@@ -307,9 +307,9 @@ enum Commands {
         /// UDP bind address for the in-memory DNS server.
         #[arg(long, default_value = "127.0.0.1:5353")]
         dns_bind: std::net::SocketAddr,
-        /// TCP bind address for the L4 service proxy.
-        #[arg(long, default_value = "127.0.0.1:8080")]
-        proxy_bind: std::net::SocketAddr,
+        /// Optional TCP bind address for the L4 service proxy (disabled unless set or --proxy-service is provided).
+        #[arg(long)]
+        proxy_bind: Option<std::net::SocketAddr>,
         /// Optional target service (<ns>/<name>) to route proxy traffic to.
         #[arg(long)]
         proxy_service: Option<String>,

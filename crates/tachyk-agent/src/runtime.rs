@@ -475,6 +475,7 @@ const INTERNAL_CONTROL_ENV_KEYS: &[&str] = &[
     "TACHYK_DNS_CONFIG_JSON",
     "TACHYK_HOST_NETWORK",
     "TACHYK_LIFECYCLE_JSON",
+    "TACHYK_CONTAINER_STDIN",
 ];
 
 fn is_internal_control_env(k: &str) -> bool {
@@ -853,8 +854,17 @@ pub fn spawn_pod_process_in_workdir_with_isolation(
         }
     };
 
+    let keep_stdin = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_CONTAINER_STDIN")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     cmd.current_dir(workdir)
-        .stdin(Stdio::null())
+        .stdin(if keep_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))
         .env_clear()
@@ -1473,7 +1483,42 @@ pub fn build_oci_config_json(
         ),
     ];
 
-    let oci_hostname = sanitize_oci_hostname(&pod.name);
+    let raw_pod_hostname = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_POD_HOSTNAME")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+        .unwrap_or(&pod.name);
+    let pod_subdomain = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_POD_SUBDOMAIN")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str);
+    let pod_namespace = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_POD_NAMESPACE")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+        .unwrap_or(&pod.namespace);
+    let set_hostname_as_fqdn = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_SET_HOSTNAME_AS_FQDN")
+        .is_some_and(|v| v == "true");
+    let short_hostname = sanitize_oci_hostname(raw_pod_hostname);
+    let pod_fqdn = pod_subdomain
+        .map(|sub| format!("{short_hostname}.{sub}.{pod_namespace}.svc.cluster.local"));
+    let oci_hostname = if set_hostname_as_fqdn
+        && let Some(ref fqdn) = pod_fqdn
+        && fqdn.len() <= 64
+    {
+        fqdn.clone()
+    } else {
+        short_hostname.clone()
+    };
     let is_host_network = pod
         .runtime_spec
         .env
@@ -1494,8 +1539,12 @@ pub fn build_oci_config_json(
             true
         } else {
             let pod_ip = pod.pod_ip.as_deref().unwrap_or("127.0.0.1");
+            let pod_host_entry = match pod_fqdn.as_deref() {
+                Some(fqdn) => format!("{pod_ip}\t{fqdn}\t{short_hostname}\n"),
+                None => format!("{pod_ip}\t{short_hostname}\n"),
+            };
             let mut hosts_content = format!(
-                "# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\nfe00::0\tip6-localnet\nfe00::0\tip6-mcastprefix\nfe00::1\tip6-allnodes\nfe00::2\tip6-allrouters\n{pod_ip}\t{oci_hostname}\n"
+                "# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\nfe00::0\tip6-localnet\nfe00::0\tip6-mcastprefix\nfe00::1\tip6-allnodes\nfe00::2\tip6-allrouters\n{pod_host_entry}"
             );
             if let Some(raw_ha) = pod.runtime_spec.env.get("TACHYK_HOST_ALIASES_JSON")
                 && let Ok(aliases) = serde_json::from_str::<Vec<PodHostAlias>>(raw_ha)
@@ -1824,7 +1873,7 @@ pub fn build_oci_config_json(
         },
         json_escape(root_path),
         root_readonly,
-        json_escape(&sanitize_oci_hostname(&pod.name)),
+        json_escape(&oci_hostname),
         mounts.join(
             ",
 "
@@ -3056,6 +3105,31 @@ mod oci_tests {
             out_none,
             "search custom.local\nnameserver 1.2.3.4\noptions ndots:2\n"
         );
+    }
+
+    #[tokio::test]
+    async fn stdin_true_keeps_pipe_open_so_cat_stays_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pod = sample_pod(BTreeMap::from([(
+            "TACHYK_CONTAINER_STDIN".to_string(),
+            "1".to_string(),
+        )]));
+        pod.name = "stdin-pod".to_string();
+        pod.runtime_spec.command = vec!["cat".to_string()];
+        pod.runtime_spec.args.clear();
+        let mut spawned =
+            spawn_pod_process(&RuntimeBackendKind::Sandbox, dir.path(), "n1", &pod).unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            spawned.child.try_wait().unwrap().is_none(),
+            "cat with stdin=true should remain running while stdin pipe is open"
+        );
+        drop(spawned.child.stdin.take());
+        let st = tokio::time::timeout(Duration::from_secs(2), spawned.child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(st.success(), "cat should exit cleanly after stdin closes");
     }
 }
 

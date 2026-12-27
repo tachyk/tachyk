@@ -1052,6 +1052,7 @@ fn evaluate_scheduling_for_pod(
     let bound_by_node = collect_active_bound_pods_by_node(store, ns, name);
 
     let mut static_candidates: Vec<(String, NodeAllocatable)> = Vec::new();
+    let mut fitting_candidates: Vec<(usize, String)> = Vec::new();
     let mut failure_reasons: Vec<String> = Vec::new();
 
     for (nname, node) in &nodes {
@@ -1074,12 +1075,19 @@ fn evaluate_scheduling_for_pod(
         let alloc = node_allocatable_limits(node);
         let bound = bound_by_node.get(nname).map(Vec::as_slice).unwrap_or(&[]);
         match node_fits_dynamic(alloc, bound, req_cpu, req_mem, &req_ports) {
-            Ok(()) => return ScheduleDecision::Bind(nname.clone()),
+            Ok(()) => fitting_candidates.push((bound.len(), nname.clone())),
             Err(reason) => {
                 failure_reasons.push(reason.to_string());
                 static_candidates.push((nname.clone(), alloc));
             }
         }
+    }
+
+    if let Some((_, best_node)) = fitting_candidates
+        .into_iter()
+        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+    {
+        return ScheduleDecision::Bind(best_node);
     }
 
     let preemption_policy = pod
@@ -2615,6 +2623,9 @@ fn project_k8s_pod_to_native(
             if let Some(lc_json) = serialize_k8s_container_lifecycle(c) {
                 c_env.insert("TACHYK_LIFECYCLE_JSON".to_string(), lc_json);
             }
+            if c.get("stdin").and_then(Value::as_bool) == Some(true) {
+                c_env.insert("TACHYK_CONTAINER_STDIN".to_string(), "1".to_string());
+            }
             if let Some(tp) = c
                 .get("terminationMessagePath")
                 .and_then(Value::as_str)
@@ -2755,6 +2766,9 @@ fn project_k8s_pod_to_native(
                 if let Some(lc_json) = serialize_k8s_container_lifecycle(first_k8s_c) {
                     env.insert("TACHYK_LIFECYCLE_JSON".to_string(), lc_json);
                 }
+                if first_k8s_c.get("stdin").and_then(Value::as_bool) == Some(true) {
+                    env.insert("TACHYK_CONTAINER_STDIN".to_string(), "1".to_string());
+                }
                 if let Some(tp) = first_k8s_c
                     .get("terminationMessagePath")
                     .and_then(Value::as_str)
@@ -2816,6 +2830,34 @@ fn project_k8s_pod_to_native(
     });
     if let Ok(raw) = serde_json::to_string(&payload) {
         env.insert("TACHYK_DNS_CONFIG_JSON".to_string(), raw);
+    }
+    env.insert("TACHYK_POD_NAMESPACE".to_string(), ns.to_string());
+    if let Some(hostname) = pod
+        .get("spec")
+        .and_then(|s| s.get("hostname"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        env.insert("TACHYK_POD_HOSTNAME".to_string(), hostname.to_string());
+    }
+    if let Some(subdomain) = pod
+        .get("spec")
+        .and_then(|s| s.get("subdomain"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        env.insert("TACHYK_POD_SUBDOMAIN".to_string(), subdomain.to_string());
+    }
+    if pod
+        .get("spec")
+        .and_then(|s| s.get("setHostnameAsFQDN"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        env.insert(
+            "TACHYK_SET_HOSTNAME_AS_FQDN".to_string(),
+            "true".to_string(),
+        );
     }
     if !resolved_containers.is_empty()
         && let Ok(cj) = serde_json::to_string(&resolved_containers)
@@ -3976,6 +4018,7 @@ pub(crate) fn enforce_pod_active_deadlines(
         }
 
         crate::networking::on_pod_changed(store, endpoint_registry, &ns, &pod, &ts);
+        crate::policy_resources::reconcile_pdbs_in_namespace(store, &ns);
         crate::controllers::reconcile_on_pod_event(store, endpoint_registry, &ns, &pod, &ts);
         terminated += 1;
     }
@@ -4031,6 +4074,7 @@ pub(crate) fn spawn_native_pod_status_projector(
                             &k8s_pod,
                             &ts,
                         );
+                        crate::policy_resources::reconcile_pdbs_in_namespace(&store, &pod.namespace);
                         crate::controllers::reconcile_on_pod_event(
                             &store,
                             &endpoint_registry,
@@ -4061,6 +4105,7 @@ pub(crate) fn spawn_native_pod_status_projector(
                             &k8s_pod,
                             &ts,
                         );
+                        crate::policy_resources::reconcile_pdbs_in_namespace(&store, &pod.namespace);
                         crate::controllers::reconcile_on_pod_event(
                             &store,
                             &endpoint_registry,
@@ -6386,5 +6431,61 @@ mod tests {
             0
         );
         assert!(store.get(b"k8s/v1/pods/default/pod-2").is_some());
+    }
+
+    #[test]
+    fn scheduler_balances_pods_across_ready_nodes_by_active_pod_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        for name in ["node-a", "node-b"] {
+            let node = json!({
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": { "name": name },
+                "status": {
+                    "allocatable": { "cpu": "4", "memory": "8Gi", "pods": "110" },
+                    "conditions": [{ "type": "Ready", "status": "True" }]
+                }
+            });
+            store
+                .put(
+                    format!("k8s/v1/nodes/_cluster/{name}").into_bytes(),
+                    serde_json::to_vec(&node).unwrap(),
+                )
+                .unwrap();
+        }
+        let pod1 = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "p1", "namespace": "default" },
+            "spec": { "containers": [{ "name": "c", "image": "busybox" }] }
+        });
+        let first = match evaluate_scheduling_for_pod(&store, "default", "p1", &pod1) {
+            ScheduleDecision::Bind(n) => n,
+            _ => panic!("expected Bind"),
+        };
+        assert_eq!(first, "node-a");
+
+        let mut bound_p1 = pod1.clone();
+        bound_p1["spec"]["nodeName"] = json!(first);
+        bound_p1["status"] = json!({ "phase": "Running" });
+        store
+            .put(
+                b"k8s/v1/pods/default/p1".to_vec(),
+                serde_json::to_vec(&bound_p1).unwrap(),
+            )
+            .unwrap();
+
+        let pod2 = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "p2", "namespace": "default" },
+            "spec": { "containers": [{ "name": "c", "image": "busybox" }] }
+        });
+        let second = match evaluate_scheduling_for_pod(&store, "default", "p2", &pod2) {
+            ScheduleDecision::Bind(n) => n,
+            _ => panic!("expected Bind"),
+        };
+        assert_eq!(second, "node-b");
     }
 }

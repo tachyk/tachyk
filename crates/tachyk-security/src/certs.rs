@@ -45,6 +45,8 @@ pub fn generate_root_ca_pem() -> Result<String, SecurityError> {
 pub struct ClusterTlsBundle {
     pub ca_cert_pem: String,
     pub server_config: Arc<ServerConfig>,
+    pub front_proxy_client_cert_pem: String,
+    pub front_proxy_client_key_pem: String,
 }
 
 fn detect_host_ip() -> Option<IpAddr> {
@@ -120,9 +122,20 @@ pub fn generate_cluster_tls_bundle(
         .with_single_cert(cert_chain, key_der)?;
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
+    let mut fp_params = CertificateParams::default();
+    let mut fp_dn = DistinguishedName::new();
+    fp_dn.push(DnType::CommonName, "front-proxy-client");
+    fp_params.distinguished_name = fp_dn;
+    fp_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    fp_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let fp_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let fp_cert = fp_params.signed_by(&fp_key, &Issuer::from_params(&ca_params, &ca_key))?;
+
     Ok(ClusterTlsBundle {
         ca_cert_pem,
         server_config: Arc::new(cfg),
+        front_proxy_client_cert_pem: fp_cert.pem(),
+        front_proxy_client_key_pem: fp_key.serialize_pem(),
     })
 }
 
@@ -143,6 +156,44 @@ pub fn build_ca_client_tls_config(ca_pem: &str) -> Result<Arc<ClientConfig>, Sec
         .with_protocol_versions(crate::fips::active_protocol_versions())?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
+/// Builds a TLS mTLS `ClientConfig` trusting `ca_pem` and presenting the PEM-encoded client
+/// certificate and private key.
+pub fn build_ca_mtls_client_tls_config(
+    ca_pem: &str,
+    client_cert_pem: &str,
+    client_key_pem: &str,
+) -> Result<Arc<ClientConfig>, SecurityError> {
+    let ca_certs = CertificateDer::pem_slice_iter(ca_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(pem_error)?;
+    if ca_certs.is_empty() {
+        return Err(SecurityError::MissingCert);
+    }
+    let mut roots = RootCertStore::empty();
+    for c in ca_certs {
+        roots.add(c)?;
+    }
+
+    let client_certs = CertificateDer::pem_slice_iter(client_cert_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(pem_error)?;
+    if client_certs.is_empty() {
+        return Err(SecurityError::MissingCert);
+    }
+    let client_key = match PrivateKeyDer::from_pem_slice(client_key_pem.as_bytes()) {
+        Ok(key) => key,
+        Err(rustls::pki_types::pem::Error::NoItemsFound) => return Err(SecurityError::MissingKey),
+        Err(e) => return Err(pem_error(e)),
+    };
+
+    let provider = aws_lc_rs_provider();
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(crate::fips::active_protocol_versions())?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(client_certs, client_key)?;
     Ok(Arc::new(cfg))
 }
 

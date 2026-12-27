@@ -1375,6 +1375,7 @@ pub(crate) fn handle_pod_exec_or_attach(
                         &store_owned,
                         node_name,
                         &target,
+                        Some((&ns_owned, &name_owned, container.as_deref())),
                         command,
                         stdin,
                         stdout,
@@ -1444,6 +1445,7 @@ async fn run_remote_exec_session<IO>(
     store: &Store,
     node_name: &str,
     target: &OciExecTarget,
+    pod_ref: Option<(&str, &str, Option<&str>)>,
     command: Vec<String>,
     stdin: bool,
     stdout: bool,
@@ -1484,6 +1486,9 @@ async fn run_remote_exec_session<IO>(
         stdout,
         stderr,
         timeout_secs: 30,
+        namespace: pod_ref.map(|(ns, _, _)| ns.to_string()),
+        pod_name: pod_ref.map(|(_, pod, _)| pod.to_string()),
+        container_name: pod_ref.and_then(|(_, _, c)| c.map(ToString::to_string)),
     };
     let Ok(req_bytes) = serde_json::to_vec(&wire_req) else {
         let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
@@ -1998,6 +2003,98 @@ where
     let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
 }
 
+fn percent_decode_proxy_name(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+async fn read_http_proxy_response<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    is_head: bool,
+    timeout: Duration,
+) -> Result<Vec<u8>, ()> {
+    tokio::time::timeout(timeout, async {
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 8192];
+        let mut header_end: Option<usize> = None;
+        let mut content_length: Option<usize> = None;
+        let mut is_chunked = false;
+        let mut no_body = is_head;
+
+        loop {
+            let n = stream.read(&mut chunk).await.map_err(|_| ())?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = Some(pos + 4);
+                let head_str = String::from_utf8_lossy(&buf[..pos]);
+                let mut lines = head_str.split("\r\n");
+                if let Some(status_line) = lines.next()
+                    && let Some(code) = status_line
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|s| s.parse::<u16>().ok())
+                    && ((100..200).contains(&code) || code == 204 || code == 304)
+                {
+                    no_body = true;
+                }
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let kl = k.trim().to_ascii_lowercase();
+                        let vt = v.trim();
+                        if kl == "content-length" {
+                            if let Ok(len) = vt.parse::<usize>() {
+                                content_length = Some(len);
+                            }
+                        } else if kl == "transfer-encoding"
+                            && vt.to_ascii_lowercase().contains("chunked")
+                        {
+                            is_chunked = true;
+                        }
+                    }
+                }
+            }
+            if let Some(hend) = header_end {
+                if no_body {
+                    break;
+                }
+                if let Some(cl) = content_length {
+                    if buf.len() >= hend + cl {
+                        buf.truncate(hend + cl);
+                        break;
+                    }
+                } else if is_chunked && decode_chunked_body(&buf[hend..]).is_some() {
+                    break;
+                }
+            }
+        }
+        Ok(buf)
+    })
+    .await
+    .map_err(|_| ())?
+}
+
 fn parse_proxy_name(raw_name: &str) -> (&str, &str, Option<&str>) {
     // Supports "name", "name:port", "name:portname", "http:name", "https:name",
     // "http:name:port", "https:name:portname"
@@ -2300,7 +2397,8 @@ pub(crate) async fn handle_resource_proxy(
     body: &[u8],
     version: Version,
 ) -> Response<ShimBody> {
-    let (scheme, name, explicit_port) = parse_proxy_name(raw_name);
+    let decoded_name = percent_decode_proxy_name(raw_name);
+    let (scheme, name, explicit_port) = parse_proxy_name(&decoded_name);
     let target = match plural {
         "services" => resolve_service_proxy_target(store, ns, name, explicit_port),
         "pods" => resolve_pod_proxy_target(store, ns, name, explicit_port),
@@ -2376,19 +2474,23 @@ pub(crate) async fn handle_resource_proxy(
                 version,
             );
         }
-        let mut buf = Vec::new();
-        if tokio::time::timeout(Duration::from_secs(5), tls_stream.read_to_end(&mut buf))
-            .await
-            .is_err()
+        match read_http_proxy_response(
+            &mut tls_stream,
+            *method == Method::HEAD,
+            Duration::from_secs(30),
+        )
+        .await
         {
-            return json_err_response(
-                StatusCode::GATEWAY_TIMEOUT,
-                "Timeout",
-                "proxy target timed out",
-                version,
-            );
+            Ok(buf) => buf,
+            Err(()) => {
+                return json_err_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "Timeout",
+                    "proxy target timed out",
+                    version,
+                );
+            }
         }
-        buf
     } else {
         let mut stream = tcp;
         if stream.write_all(req_head.as_bytes()).await.is_err()
@@ -2401,19 +2503,23 @@ pub(crate) async fn handle_resource_proxy(
                 version,
             );
         }
-        let mut buf = Vec::new();
-        if tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf))
-            .await
-            .is_err()
+        match read_http_proxy_response(
+            &mut stream,
+            *method == Method::HEAD,
+            Duration::from_secs(30),
+        )
+        .await
         {
-            return json_err_response(
-                StatusCode::GATEWAY_TIMEOUT,
-                "Timeout",
-                "proxy target timed out",
-                version,
-            );
+            Ok(buf) => buf,
+            Err(()) => {
+                return json_err_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "Timeout",
+                    "proxy target timed out",
+                    version,
+                );
+            }
         }
-        buf
     };
 
     let Some(split_pos) = raw_resp.windows(4).position(|w| w == b"\r\n\r\n") else {
@@ -2768,6 +2874,7 @@ mod exec_tests {
                 &store_srv,
                 "node-2",
                 &target,
+                None,
                 vec!["cat".to_string()],
                 true,
                 true,
@@ -3078,6 +3185,7 @@ mod exec_tests {
                 &srv_store,
                 "worker-2",
                 &target,
+                None,
                 vec![
                     "/bin/sh".to_string(),
                     "-c".to_string(),
@@ -3210,6 +3318,39 @@ mod exec_tests {
                 PORTFORWARD_SUBPROTOCOLS,
             ),
             Some("SPDY/3.1+portforward.k8s.io")
+        );
+    }
+
+    #[test]
+    fn percent_decode_proxy_name_handles_encoded_colon() {
+        let decoded = percent_decode_proxy_name("update-demo-nautilus-hsm8z%3A80");
+        assert_eq!(
+            parse_proxy_name(&decoded),
+            ("http", "update-demo-nautilus-hsm8z", Some("80"))
+        );
+    }
+
+    #[tokio::test]
+    async fn read_http_proxy_response_stops_at_content_length_without_eof() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let payload =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello";
+        server.write_all(payload).await.unwrap();
+        let resp = read_http_proxy_response(&mut client, false, Duration::from_secs(2))
+            .await
+            .expect("should finish immediately at Content-Length");
+        assert_eq!(resp, payload);
+        drop(server);
+    }
+
+    #[test]
+    fn format_file_log_bytes_filters_by_since_time() {
+        let raw = "2026-12-24T10:00:00.000000000Z line1\n2026-12-24T10:00:05.000000000Z line2\n2026-12-24T10:00:10.000000000Z line3\n";
+        let cutoff = parse_rfc3339_to_epoch_ns("2026-12-24T10:00:05Z").unwrap();
+        let out = format_file_log_bytes(raw, None, Some(cutoff), None, false);
+        assert_eq!(
+            out,
+            "2026-12-24T10:00:05.000000000Z line2\n2026-12-24T10:00:10.000000000Z line3\n"
         );
     }
 }
