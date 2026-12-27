@@ -11,11 +11,15 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tachyk_agent::streams::{
-    ExecOutputChunk, ExecRequest, LogQuery, LogStreamKind, PodExecSession, PodLogRegistry,
+    ExecOutputChunk, ExecRequest, LogQuery, LogStreamKind, POD_EXEC_IN_PREFIX, POD_EXEC_OUT_PREFIX,
+    POD_EXEC_REQ_PREFIX, PodExecSession, PodLogRegistry, RemoteExecOutputChunk, RemoteExecRequest,
+    RemoteExecStdinChunk, is_oci_container_local,
 };
 use tachyk_store::Store;
+use tachyk_store::WatchEventKind;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -839,7 +843,7 @@ pub(crate) async fn handle_pod_log(
 }
 pub(crate) fn handle_pod_exec_or_attach(
     mut req: Request<Incoming>,
-    store: &Store,
+    store: &Arc<Store>,
     log_registry: &Arc<PodLogRegistry>,
     ns: &str,
     name: &str,
@@ -847,14 +851,23 @@ pub(crate) fn handle_pod_exec_or_attach(
     version: Version,
 ) -> Response<ShimBody> {
     let pod_key = format!("k8s/v1/pods/{ns}/{name}");
-    if store.get(pod_key.as_bytes()).is_none() {
+    let Some(pod_entry) = store.get(pod_key.as_bytes()) else {
         return json_err_response(
             StatusCode::NOT_FOUND,
             "NotFound",
             &format!("pods \"{name}\" not found"),
             version,
         );
-    }
+    };
+    let pod_node_name: Option<String> = serde_json::from_slice::<Value>(&pod_entry.value)
+        .ok()
+        .and_then(|v| {
+            v.get("spec")
+                .and_then(|s| s.get("nodeName"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        });
 
     if !is_websocket_upgrade(&req) {
         return json_err_response(
@@ -904,6 +917,7 @@ pub(crate) fn handle_pod_exec_or_attach(
 
     let on_upgrade = hyper::upgrade::on(&mut req);
     let logs = Arc::clone(log_registry);
+    let store_owned = Arc::clone(store);
     let ns_owned = ns.to_string();
     let name_owned = name.to_string();
 
@@ -917,16 +931,34 @@ pub(crate) fn handle_pod_exec_or_attach(
         } else {
             let send_v4_status =
                 matches!(negotiated, Some("v4.channel.k8s.io" | "v5.channel.k8s.io"));
-            run_exec_session(
-                &mut ws,
-                command,
-                exec_target,
-                stdin,
-                stdout,
-                stderr,
-                send_v4_status,
-            )
-            .await;
+            if let Some(ref target) = exec_target
+                && !is_oci_container_local(&target.container_id, target.root.as_deref())
+                && let Some(ref node_name) = pod_node_name
+            {
+                run_remote_exec_session(
+                    &mut ws,
+                    &store_owned,
+                    node_name,
+                    target,
+                    command,
+                    stdin,
+                    stdout,
+                    stderr,
+                    send_v4_status,
+                )
+                .await;
+            } else {
+                run_exec_session(
+                    &mut ws,
+                    command,
+                    exec_target,
+                    stdin,
+                    stdout,
+                    stderr,
+                    send_v4_status,
+                )
+                .await;
+            }
         }
     });
 
@@ -954,6 +986,202 @@ fn normalize_k8s_exit_code(code: i32) -> i32 {
         124
     } else {
         code.unsigned_abs().clamp(1, 255) as i32
+    }
+}
+
+static REMOTE_EXEC_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[allow(clippy::too_many_arguments)]
+async fn run_remote_exec_session<IO>(
+    ws: &mut IO,
+    store: &Store,
+    node_name: &str,
+    target: &OciExecTarget,
+    command: Vec<String>,
+    stdin: bool,
+    stdout: bool,
+    stderr: bool,
+    send_v4_status: bool,
+) where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    if command.is_empty() {
+        let status = json!({
+            "metadata": {},
+            "status": "Failure",
+            "message": "command is required for exec",
+            "reason": "BadRequest",
+            "code": 400
+        });
+        let _ = write_ws_channel_frame(ws, CHANNEL_ERROR, status.to_string().as_bytes()).await;
+        let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
+        return;
+    }
+
+    let seq = REMOTE_EXEC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let req_id = format!("{}-{seq}", std::process::id());
+    let out_prefix = format!("{POD_EXEC_OUT_PREFIX}{req_id}/");
+    let in_prefix = format!("{POD_EXEC_IN_PREFIX}{node_name}/{req_id}/");
+    let req_key = format!("{POD_EXEC_REQ_PREFIX}{node_name}/{req_id}");
+
+    // Subscribe BEFORE enqueuing so zero output chunks are missed.
+    let mut out_watch = store.watch(out_prefix.as_bytes().to_vec());
+
+    let wire_req = RemoteExecRequest {
+        req_id: req_id.clone(),
+        binary: target.binary.clone(),
+        root: target.root.clone(),
+        container_id: target.container_id.clone(),
+        command,
+        stdin,
+        stdout,
+        stderr,
+        timeout_secs: 30,
+    };
+    let Ok(req_bytes) = serde_json::to_vec(&wire_req) else {
+        let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
+        return;
+    };
+    if store.put(req_key.as_bytes().to_vec(), req_bytes).is_err() {
+        let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
+        return;
+    }
+
+    let mut exit_code = 0i32;
+    let mut in_seq: u64 = 0;
+    let deadline = tokio::time::sleep(Duration::from_secs(35));
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            () = &mut deadline => {
+                exit_code = 124;
+                break;
+            }
+            ev = out_watch.recv() => {
+                match ev {
+                    Ok(event) if event.kind == WatchEventKind::Put => {
+                        if let Some(val) = &event.value
+                            && let Ok(chunk) = serde_json::from_slice::<RemoteExecOutputChunk>(val)
+                        {
+                            match chunk {
+                                RemoteExecOutputChunk::Stdout { data_b64 } => {
+                                    if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&data_b64)
+                                        && write_ws_channel_frame(ws, CHANNEL_STDOUT, &raw).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                RemoteExecOutputChunk::Stderr { data_b64 } => {
+                                    if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&data_b64)
+                                        && write_ws_channel_frame(ws, CHANNEL_STDERR, &raw).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                RemoteExecOutputChunk::Exit { code } => {
+                                    exit_code = code;
+                                    break;
+                                }
+                                RemoteExecOutputChunk::Error { message } => {
+                                    let status = json!({
+                                        "metadata": {},
+                                        "status": "Failure",
+                                        "message": message,
+                                        "reason": "InternalError",
+                                        "code": 500
+                                    });
+                                    let _ = write_ws_channel_frame(ws, CHANNEL_ERROR, status.to_string().as_bytes()).await;
+                                    let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
+                                    cleanup_remote_exec_keys(store, &req_key, &in_prefix, &out_prefix);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            frame = read_ws_frame(ws) => {
+                match frame {
+                    Ok(Some((WS_OP_CLOSE, _))) | Ok(None) | Err(_) => {
+                        if stdin
+                            && let Ok(eof_bytes) = serde_json::to_vec(&RemoteExecStdinChunk::Eof)
+                        {
+                            let k = format!("{in_prefix}{in_seq:08}");
+                            let _ = store.put(k.into_bytes(), eof_bytes);
+                        }
+                        break;
+                    }
+                    Ok(Some((WS_OP_PING, payload))) => {
+                        let _ = write_ws_frame(ws, WS_OP_PONG, &payload).await;
+                    }
+                    Ok(Some((WS_OP_BINARY | WS_OP_TEXT | WS_OP_CONTINUATION, payload))) => {
+                        if stdin && let Some((&ch, data)) = payload.split_first() {
+                            if ch == CHANNEL_STDIN {
+                                let wire = RemoteExecStdinChunk::Data {
+                                    data_b64: base64::engine::general_purpose::STANDARD.encode(data),
+                                };
+                                if let Ok(bytes) = serde_json::to_vec(&wire) {
+                                    let k = format!("{in_prefix}{in_seq:08}");
+                                    in_seq = in_seq.saturating_add(1);
+                                    let _ = store.put(k.into_bytes(), bytes);
+                                }
+                            } else if ch == CHANNEL_CLOSE
+                                && data.first() == Some(&CHANNEL_STDIN)
+                                && let Ok(eof_bytes) = serde_json::to_vec(&RemoteExecStdinChunk::Eof)
+                            {
+                                let k = format!("{in_prefix}{in_seq:08}");
+                                in_seq = in_seq.saturating_add(1);
+                                let _ = store.put(k.into_bytes(), eof_bytes);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    cleanup_remote_exec_keys(store, &req_key, &in_prefix, &out_prefix);
+
+    let normalized_exit = normalize_k8s_exit_code(exit_code);
+    if send_v4_status {
+        let status_json = if normalized_exit == 0 {
+            json!({
+                "metadata": {},
+                "status": "Success"
+            })
+        } else {
+            json!({
+                "metadata": {},
+                "status": "Failure",
+                "message": format!("command terminated with exit code {normalized_exit}"),
+                "reason": "NonZeroExitCode",
+                "details": {
+                    "causes": [{
+                        "reason": "ExitCode",
+                        "message": normalized_exit.to_string()
+                    }]
+                }
+            })
+        };
+        let _ = write_ws_channel_frame(ws, CHANNEL_ERROR, status_json.to_string().as_bytes()).await;
+    } else if normalized_exit != 0 {
+        let msg = format!("command terminated with exit code {normalized_exit}");
+        let _ = write_ws_channel_frame(ws, CHANNEL_ERROR, msg.as_bytes()).await;
+    }
+    let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
+}
+
+fn cleanup_remote_exec_keys(store: &Store, req_key: &str, in_prefix: &str, out_prefix: &str) {
+    let _ = store.delete(req_key.as_bytes());
+    for entry in store.list_prefix(in_prefix.as_bytes()) {
+        let _ = store.delete(&entry.key);
+    }
+    for entry in store.list_prefix(out_prefix.as_bytes()) {
+        let _ = store.delete(&entry.key);
     }
 }
 
@@ -2009,6 +2237,127 @@ mod exec_tests {
 
         // Synthetic pod without pod_containers record returns None (safe fallback).
         assert!(resolve_container_exec_target(&store, "default", "synthetic-pod", None).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remote_exec_relay_streams_stdout_stderr_stdin_and_exit_code() {
+        let dir = std::env::temp_dir().join(format!(
+            "tachyk-remote-exec-test-{}",
+            REMOTE_EXEC_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(Store::open(&dir, tachyk_store::StoreConfig::default()).unwrap());
+
+        // Simulated remote worker agent watching pod_exec_req/node-2/
+        let store_agent = Arc::clone(&store);
+        let mut req_watch = store_agent.watch(b"pod_exec_req/node-2/".to_vec());
+        let agent_task = tokio::spawn(async move {
+            let ev = req_watch.recv().await.unwrap();
+            let req: RemoteExecRequest =
+                serde_json::from_slice(ev.value.as_ref().unwrap()).unwrap();
+            assert_eq!(req.container_id, "remote-cid-42");
+            assert_eq!(req.command, vec!["cat"]);
+            assert!(req.stdin);
+
+            // Wait for stdin data + eof
+            let in_prefix = format!("{POD_EXEC_IN_PREFIX}node-2/{}/", req.req_id);
+            let mut in_watch = store_agent.watch(in_prefix.as_bytes().to_vec());
+            let mut received = Vec::new();
+            loop {
+                for entry in store_agent.list_prefix(in_prefix.as_bytes()) {
+                    if let Ok(RemoteExecStdinChunk::Data { data_b64 }) =
+                        serde_json::from_slice(&entry.value)
+                    {
+                        received = base64::engine::general_purpose::STANDARD
+                            .decode(data_b64)
+                            .unwrap();
+                    }
+                    if matches!(
+                        serde_json::from_slice(&entry.value),
+                        Ok(RemoteExecStdinChunk::Eof)
+                    ) {
+                        let out_prefix = format!("{POD_EXEC_OUT_PREFIX}{}/", req.req_id);
+                        let stdout_wire = serde_json::to_vec(&RemoteExecOutputChunk::Stdout {
+                            data_b64: base64::engine::general_purpose::STANDARD.encode(&received),
+                        })
+                        .unwrap();
+                        store_agent
+                            .put(format!("{out_prefix}00000000").into_bytes(), stdout_wire)
+                            .unwrap();
+                        let exit_wire =
+                            serde_json::to_vec(&RemoteExecOutputChunk::Exit { code: 0 }).unwrap();
+                        store_agent
+                            .put(format!("{out_prefix}00000001").into_bytes(), exit_wire)
+                            .unwrap();
+                        return;
+                    }
+                }
+                let _ = in_watch.recv().await;
+            }
+        });
+
+        let (mut client_ws, mut server_ws) = tokio::io::duplex(4096);
+        let target = OciExecTarget {
+            binary: "/usr/bin/crun".to_string(),
+            container_id: "remote-cid-42".to_string(),
+            root: None,
+        };
+        let store_srv = Arc::clone(&store);
+        let srv_task = tokio::spawn(async move {
+            run_remote_exec_session(
+                &mut server_ws,
+                &store_srv,
+                "node-2",
+                &target,
+                vec!["cat".to_string()],
+                true,
+                true,
+                true,
+                true,
+            )
+            .await;
+        });
+
+        // Client sends stdin + v5 CHANNEL_CLOSE(0)
+        write_ws_channel_frame(
+            &mut client_ws,
+            CHANNEL_STDIN,
+            b"hello-node2
+",
+        )
+        .await
+        .unwrap();
+        write_ws_channel_frame(&mut client_ws, CHANNEL_CLOSE, &[CHANNEL_STDIN])
+            .await
+            .unwrap();
+
+        let mut got_stdout = Vec::new();
+        let mut got_status = String::new();
+        while let Ok(Some((op, payload))) = read_ws_frame(&mut client_ws).await {
+            if op == WS_OP_CLOSE {
+                break;
+            }
+            if let Some((&ch, data)) = payload.split_first() {
+                if ch == CHANNEL_STDOUT {
+                    got_stdout.extend_from_slice(data);
+                } else if ch == CHANNEL_ERROR {
+                    got_status = String::from_utf8_lossy(data).into_owned();
+                }
+            }
+        }
+        srv_task.await.unwrap();
+        agent_task.await.unwrap();
+
+        assert_eq!(
+            got_stdout,
+            b"hello-node2
+"
+        );
+        let parsed: Value = serde_json::from_str(&got_status).unwrap();
+        assert_eq!(parsed["status"], "Success");
+        assert!(store.list_prefix(POD_EXEC_REQ_PREFIX.as_bytes()).is_empty());
+        assert!(store.list_prefix(POD_EXEC_OUT_PREFIX.as_bytes()).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

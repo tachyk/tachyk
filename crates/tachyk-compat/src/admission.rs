@@ -869,8 +869,21 @@ impl AdmissionRegistry {
         };
 
         if !policies.is_empty() {
+            let ns_obj_cel = req
+                .namespace
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .and_then(|ns_name| {
+                    store.and_then(|st| {
+                        st.get(format!("k8s/v1/namespaces/_cluster/{ns_name}").as_bytes())
+                            .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+                    })
+                })
+                .map(|v| CelValue::from_json(&v))
+                .unwrap_or(CelValue::Null);
             for policy in &policies {
                 let mut env = CelEnv::from_request(&req);
+                env.bind("namespaceObject", ns_obj_cel.clone());
                 if !policy.variables.is_empty() {
                     let mut var_map = BTreeMap::new();
                     for v in &policy.variables {
@@ -1934,7 +1947,12 @@ async fn call_webhook(
         }
     })
     .await
-    .map_err(|_| format!("webhook timed out after {}s", timeout.as_secs()))??;
+    .map_err(|_| {
+        format!(
+            "context deadline exceeded (webhook timed out after {}s)",
+            timeout.as_secs()
+        )
+    })??;
 
     let body_start = resp_bytes
         .windows(4)
@@ -1965,8 +1983,16 @@ async fn call_webhook(
     if !allowed {
         let message = response
             .get("status")
-            .and_then(|s| s.get("message"))
-            .and_then(Value::as_str)
+            .and_then(|s| {
+                s.get("message")
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.is_empty())
+                    .or_else(|| {
+                        s.get("reason")
+                            .and_then(Value::as_str)
+                            .filter(|r| !r.is_empty())
+                    })
+            })
             .unwrap_or("request denied by webhook")
             .to_string();
         return Ok(WebhookOutcome::Deny { message });
@@ -1991,6 +2017,149 @@ async fn call_webhook(
     };
 
     Ok(WebhookOutcome::Allow { json_patch })
+}
+
+/// Calls a CRD conversion webhook (`apiextensions.k8s.io/v1` `ConversionReview`) to convert
+/// `objects` to `desired_api_version`.
+pub(crate) async fn call_conversion_webhook(
+    client_config: &WebhookClientConfig,
+    desired_api_version: &str,
+    objects: Vec<Value>,
+    store: Option<&Store>,
+) -> Result<Vec<Value>, String> {
+    if objects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let target = resolve_webhook_target(client_config, store)?;
+    let uid = format!(
+        "conv-{:016x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+    );
+    let review = json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "ConversionReview",
+        "request": {
+            "uid": uid,
+            "desiredAPIVersion": desired_api_version,
+            "objects": objects,
+        }
+    });
+    let body = serde_json::to_vec(&review).map_err(|e| e.to_string())?;
+    let timeout = Duration::from_secs(DEFAULT_WEBHOOK_TIMEOUT_SECS);
+    let header = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        target.path,
+        target.host_header,
+        body.len()
+    );
+    let ca_pem_opt = decode_ca_bundle_pem(client_config.ca_bundle.as_deref())?;
+    let resp_bytes = tokio::time::timeout(timeout, async {
+        let tcp = TcpStream::connect(&target.connect_addr)
+            .await
+            .map_err(|e| format!("connect {}: {e}", target.connect_addr))?;
+        if target.is_https {
+            let pem = ca_pem_opt
+                .as_deref()
+                .unwrap_or_else(|| crate::bootstrap::cluster_root_ca_pem());
+            let client_cfg = tachyk_security::build_ca_client_tls_config(pem)
+                .map_err(|e| format!("build conversion webhook TLS config: {e}"))?;
+            let connector = tokio_rustls::TlsConnector::from(client_cfg);
+            let sni =
+                rustls::pki_types::ServerName::try_from(target.sni_name.clone()).map_err(|e| {
+                    format!(
+                        "invalid conversion webhook TLS SNI '{}': {e}",
+                        target.sni_name
+                    )
+                })?;
+            let mut tls_stream = connector
+                .connect(sni, tcp)
+                .await
+                .map_err(|e| format!("TLS handshake {}: {e}", target.connect_addr))?;
+            tls_stream
+                .write_all(header.as_bytes())
+                .await
+                .map_err(|e| format!("write header: {e}"))?;
+            tls_stream
+                .write_all(&body)
+                .await
+                .map_err(|e| format!("write body: {e}"))?;
+            let mut buf = Vec::new();
+            tls_stream
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| format!("read response: {e}"))?;
+            Ok::<Vec<u8>, String>(buf)
+        } else {
+            let mut stream = tcp;
+            stream
+                .write_all(header.as_bytes())
+                .await
+                .map_err(|e| format!("write header: {e}"))?;
+            stream
+                .write_all(&body)
+                .await
+                .map_err(|e| format!("write body: {e}"))?;
+            let mut buf = Vec::new();
+            stream
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| format!("read response: {e}"))?;
+            Ok::<Vec<u8>, String>(buf)
+        }
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "context deadline exceeded (conversion webhook timed out after {}s)",
+            timeout.as_secs()
+        )
+    })??;
+
+    let body_start = resp_bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .ok_or_else(|| "malformed HTTP response from conversion webhook".to_string())?;
+    let headers_str = std::str::from_utf8(&resp_bytes[..body_start]).unwrap_or("");
+    let status_code: u16 = headers_str
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status_code) {
+        return Err(format!("conversion webhook returned HTTP {status_code}"));
+    }
+    let decoded_body = decode_http_response_body(headers_str, &resp_bytes[body_start..])?;
+    let resp_json: Value = serde_json::from_slice(&decoded_body)
+        .map_err(|e| format!("invalid ConversionReview JSON: {e}"))?;
+    let response = resp_json
+        .get("response")
+        .ok_or_else(|| "ConversionReview missing response field".to_string())?;
+    let result_status = response
+        .get("result")
+        .and_then(|r| r.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("Success");
+    if result_status != "Success" {
+        let msg = response
+            .get("result")
+            .and_then(|r| r.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("conversion failed");
+        return Err(format!("conversion webhook failed: {msg}"));
+    }
+    let converted = response
+        .get("convertedObjects")
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| "ConversionReview missing convertedObjects".to_string())?;
+    Ok(converted)
 }
 
 // ---------------------------------------------------------------------------
@@ -3452,6 +3621,145 @@ mod tests {
         assert_eq!(obj["metadata"]["annotations"]["injected"], "true");
         assert!(obj["metadata"]["labels"].get("env").is_none());
         assert_eq!(obj["spec"]["containers"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn conversion_webhook_converts_v1_hostport_to_v2_host_and_port() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+            let body_pos = req_str.find("\r\n\r\n").unwrap() + 4;
+            let review: Value = serde_json::from_str(&req_str[body_pos..]).unwrap();
+            let uid = review["request"]["uid"].as_str().unwrap_or("");
+            let desired = review["request"]["desiredAPIVersion"]
+                .as_str()
+                .unwrap_or("");
+            let mut converted = Vec::new();
+            for obj in review["request"]["objects"].as_array().unwrap() {
+                let mut out = obj.clone();
+                if let Some(m) = out.as_object_mut() {
+                    m.insert("apiVersion".to_string(), Value::String(desired.to_string()));
+                    if let Some(hp) = m
+                        .remove("hostPort")
+                        .and_then(|v| v.as_str().map(ToString::to_string))
+                        && let Some((h, p)) = hp.split_once(':')
+                    {
+                        m.insert("host".to_string(), Value::String(h.to_string()));
+                        m.insert("port".to_string(), Value::String(p.to_string()));
+                    }
+                }
+                converted.push(out);
+            }
+            let resp_body = serde_json::to_vec(&json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "ConversionReview",
+                "response": {
+                    "uid": uid,
+                    "result": { "status": "Success" },
+                    "convertedObjects": converted
+                }
+            }))
+            .unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                resp_body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.write_all(&resp_body).await.unwrap();
+        });
+
+        let cc = WebhookClientConfig {
+            url: Some(format!("http://{addr}/convert")),
+            service: None,
+            ca_bundle: None,
+        };
+        let v1_obj = json!({
+            "apiVersion": "stable.example.com/v1",
+            "kind": "CronTab",
+            "metadata": { "name": "ct1" },
+            "hostPort": "host1:8080"
+        });
+        let out = call_conversion_webhook(&cc, "stable.example.com/v2", vec![v1_obj], None)
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["apiVersion"], "stable.example.com/v2");
+        assert_eq!(out[0]["host"], "host1");
+        assert_eq!(out[0]["port"], "8080");
+        assert!(out[0].get("hostPort").is_none());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn validating_admission_policy_binds_namespace_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let ns = json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": { "name": "prod-ns", "labels": { "env": "prod" } }
+        });
+        store
+            .put(
+                b"k8s/v1/namespaces/_cluster/prod-ns".to_vec(),
+                serde_json::to_vec(&ns).unwrap(),
+            )
+            .unwrap();
+
+        let reg = AdmissionRegistry::new();
+        let policy = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicy",
+            "metadata": { "name": "check-ns-label" },
+            "spec": {
+                "matchConstraints": {
+                    "resourceRules": [{
+                        "apiGroups": ["apps"],
+                        "apiVersions": ["v1"],
+                        "operations": ["CREATE"],
+                        "resources": ["deployments"]
+                    }]
+                },
+                "validations": [{
+                    "expression": "namespaceObject.metadata.labels['env'] != 'prod' || object.spec.replicas <= 5",
+                    "message": "too many replicas in prod"
+                }]
+            }
+        });
+        let binding = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "metadata": { "name": "check-ns-label-binding" },
+            "spec": {
+                "policyName": "check-ns-label",
+                "validationActions": ["Deny"]
+            }
+        });
+        reg.upsert_from_object("validatingadmissionpolicies", &policy)
+            .unwrap();
+        reg.upsert_from_object("validatingadmissionpolicybindings", &binding)
+            .unwrap();
+
+        let deny_req = AdmissionRequest {
+            uid: "u1".to_string(),
+            operation: AdmissionOperation::Create,
+            group: "apps".to_string(),
+            version: "v1".to_string(),
+            resource: "deployments".to_string(),
+            namespace: Some("prod-ns".to_string()),
+            name: "web".to_string(),
+            object: json!({ "spec": { "replicas": 10 } }),
+            old_object: None,
+        };
+        let dec = reg.admit_with_store(deny_req, Some(&store)).await;
+        assert!(
+            matches!(dec, AdmissionDecision::Deny { message, .. } if message.contains("too many replicas in prod"))
+        );
     }
 
     #[tokio::test]

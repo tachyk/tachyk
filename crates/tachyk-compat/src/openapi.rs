@@ -255,7 +255,7 @@ fn add_resource_definitions(defs: &mut Map<String, Value>, res: &OpenApiResource
         }
         def_obj.insert("properties".to_string(), Value::Object(props));
     }
-    if res.preserve_unknown_fields {
+    if res.preserve_unknown_fields && !res.is_schemaless_crd {
         def_obj.insert(
             "x-kubernetes-preserve-unknown-fields".to_string(),
             Value::Bool(true),
@@ -858,10 +858,17 @@ pub(crate) fn build_openapi_v3_gv(crds: &CrdRegistry, gv_path: &str) -> Option<V
         };
         let item_path = format!("{collection_path}/{{name}}");
 
+        let op_gvk = json!({
+            "group": res.group,
+            "version": res.version,
+            "kind": res.kind,
+        });
         paths.insert(
             collection_path,
             json!({
                 "get": {
+                    "x-kubernetes-action": "list",
+                    "x-kubernetes-group-version-kind": op_gvk,
                     "responses": {
                         "200": {
                             "description": "OK",
@@ -874,6 +881,15 @@ pub(crate) fn build_openapi_v3_gv(crds: &CrdRegistry, gv_path: &str) -> Option<V
                     }
                 },
                 "post": {
+                    "x-kubernetes-action": "post",
+                    "x-kubernetes-group-version-kind": op_gvk,
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": { "$ref": format!("#/components/schemas/{}", res.def_name) }
+                            }
+                        }
+                    },
                     "responses": {
                         "201": {
                             "description": "Created",
@@ -891,6 +907,8 @@ pub(crate) fn build_openapi_v3_gv(crds: &CrdRegistry, gv_path: &str) -> Option<V
             item_path,
             json!({
                 "get": {
+                    "x-kubernetes-action": "get",
+                    "x-kubernetes-group-version-kind": op_gvk,
                     "responses": {
                         "200": {
                             "description": "OK",
@@ -903,6 +921,15 @@ pub(crate) fn build_openapi_v3_gv(crds: &CrdRegistry, gv_path: &str) -> Option<V
                     }
                 },
                 "put": {
+                    "x-kubernetes-action": "put",
+                    "x-kubernetes-group-version-kind": op_gvk,
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": { "$ref": format!("#/components/schemas/{}", res.def_name) }
+                            }
+                        }
+                    },
                     "responses": {
                         "200": {
                             "description": "OK",
@@ -915,6 +942,8 @@ pub(crate) fn build_openapi_v3_gv(crds: &CrdRegistry, gv_path: &str) -> Option<V
                     }
                 },
                 "delete": {
+                    "x-kubernetes-action": "delete",
+                    "x-kubernetes-group-version-kind": op_gvk,
                     "responses": {
                         "200": {
                             "description": "OK",

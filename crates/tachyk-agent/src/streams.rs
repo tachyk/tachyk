@@ -395,6 +395,93 @@ impl PodExecSession {
     }
 }
 
+pub const POD_EXEC_REQ_PREFIX: &str = "pod_exec_req/";
+pub const POD_EXEC_IN_PREFIX: &str = "pod_exec_in/";
+pub const POD_EXEC_OUT_PREFIX: &str = "pod_exec_out/";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteExecRequest {
+    pub req_id: String,
+    pub binary: String,
+    #[serde(default)]
+    pub root: Option<String>,
+    pub container_id: String,
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub stdin: bool,
+    #[serde(default = "default_true")]
+    pub stdout: bool,
+    #[serde(default = "default_true")]
+    pub stderr: bool,
+    #[serde(default = "default_exec_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_exec_timeout_secs() -> u64 {
+    30
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemoteExecStdinChunk {
+    Data { data_b64: String },
+    Eof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemoteExecOutputChunk {
+    Stdout { data_b64: String },
+    Stderr { data_b64: String },
+    Exit { code: i32 },
+    Error { message: String },
+}
+
+/// Returns true when the OCI container state directory exists on the local host.
+pub fn is_oci_container_local(container_id: &str, root: Option<&str>) -> bool {
+    use std::path::{Path, PathBuf};
+    if let Some(r) = root.filter(|s| !s.is_empty()) {
+        let base = Path::new(r).join(container_id);
+        return base.join("status").exists() || base.join("state.json").exists();
+    }
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(6);
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
+        && !xdg.is_empty()
+    {
+        candidates.push(
+            PathBuf::from(&xdg)
+                .join("crun")
+                .join(container_id)
+                .join("status"),
+        );
+        candidates.push(
+            PathBuf::from(&xdg)
+                .join("runc")
+                .join(container_id)
+                .join("state.json"),
+        );
+    }
+    #[cfg(unix)]
+    {
+        let euid = unsafe { libc::geteuid() };
+        candidates.push(PathBuf::from(format!(
+            "/run/user/{euid}/crun/{container_id}/status"
+        )));
+        candidates.push(PathBuf::from(format!(
+            "/run/user/{euid}/runc/{container_id}/state.json"
+        )));
+    }
+    candidates.push(PathBuf::from(format!("/run/crun/{container_id}/status")));
+    candidates.push(PathBuf::from(format!(
+        "/run/runc/{container_id}/state.json"
+    )));
+    candidates.iter().any(|p| p.exists())
+}
+
 fn build_exec_command(req: &ExecRequest) -> Command {
     #[cfg(target_os = "linux")]
     if req.enter_namespaces
