@@ -1854,6 +1854,26 @@ fn resolve_effective_security_context(pod: &Value, container: &Value) -> Option<
     if let Some(v) = allow_privilege_escalation {
         out.insert("allow_privilege_escalation".to_string(), json!(v));
     }
+    if let Some(sysctls) = pod_sc
+        .and_then(|s| s.get("sysctls"))
+        .and_then(Value::as_array)
+    {
+        let mut smap = Map::new();
+        for entry in sysctls {
+            if let (Some(k), Some(v)) = (
+                entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty()),
+                entry.get("value").and_then(Value::as_str),
+            ) {
+                smap.insert(k.to_string(), Value::String(v.to_string()));
+            }
+        }
+        if !smap.is_empty() {
+            out.insert("sysctls".to_string(), Value::Object(smap));
+        }
+    }
     if out.is_empty() {
         None
     } else {
@@ -5459,6 +5479,22 @@ mod tests {
                 .iter()
                 .any(|c| c["type"] == "Initialized" && c["status"] == "False")
         );
+    }
+
+    #[test]
+    fn resolve_effective_security_context_propagates_pod_sysctls() {
+        let pod = json!({
+            "spec": {
+                "securityContext": {
+                    "sysctls": [
+                        { "name": "kernel.shm_rmid_forced", "value": "1" }
+                    ]
+                }
+            }
+        });
+        let container = json!({ "name": "app" });
+        let sc = resolve_effective_security_context(&pod, &container).unwrap();
+        assert_eq!(sc["sysctls"]["kernel.shm_rmid_forced"], "1");
     }
 
     #[test]

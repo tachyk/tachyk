@@ -297,6 +297,8 @@ pub struct ContainerSecurityContext {
     pub privileged: Option<bool>,
     #[serde(default)]
     pub allow_privilege_escalation: Option<bool>,
+    #[serde(default)]
+    pub sysctls: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1540,6 +1542,16 @@ pub fn build_oci_config_json(
     } else {
         String::new()
     };
+    let sysctl_block = if euid == 0 && !sec_ctx.sysctls.is_empty() {
+        let entries: Vec<String> = sec_ctx
+            .sysctls
+            .iter()
+            .map(|(k, v)| format!("      {}: {}", json_escape(k), json_escape(v)))
+            .collect();
+        format!(",\n    \"sysctl\": {{\n{}\n    }}", entries.join(",\n"))
+    } else {
+        String::new()
+    };
     let mappings_block = if euid != 0 {
         namespaces.push(r#"      { "type": "user" }"#.to_string());
         format!(
@@ -1596,7 +1608,7 @@ pub fn build_oci_config_json(
   "linux": {{
     "namespaces": [
 {}
-    ]{}{}
+    ]{}{}{}
   }}
 }}
 "#,
@@ -1627,6 +1639,7 @@ pub fn build_oci_config_json(
 "
         ),
         resources_block,
+        sysctl_block,
         mappings_block
     )
 }
