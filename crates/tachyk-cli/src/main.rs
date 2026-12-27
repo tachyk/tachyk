@@ -4,6 +4,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod agent_cli;
 mod autoscaler_cli;
 mod backup_cli;
+mod dev_cli;
 mod migrate_cli;
 mod net_cli;
 mod raft_cli;
@@ -638,6 +639,36 @@ enum Commands {
         /// Export the reconstructed sandboxed state as a verified binary snapshot to this path.
         #[arg(long)]
         export_snapshot: Option<PathBuf>,
+    },
+    /// Start or manage a zero-config local Kubernetes development cluster.
+    Dev {
+        /// Cluster instance name for running multiple isolated local dev clusters side-by-side.
+        #[arg(long, default_value = "default")]
+        name: String,
+        /// Local port to bind the Kubernetes API server on 127.0.0.1 (defaults to 6443 if free).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Run the local dev cluster in the background as a detached daemon.
+        #[arg(long)]
+        detach: bool,
+        /// Use an ephemeral temporary data directory removed automatically on exit.
+        #[arg(long)]
+        ephemeral: bool,
+        /// Apply one or more Kubernetes YAML/JSON manifest files or directories on boot.
+        #[arg(long = "apply", value_name = "PATH")]
+        apply: Vec<PathBuf>,
+        /// Wait until /readyz returns 200 OK before reporting ready.
+        #[arg(long)]
+        wait_ready: bool,
+        /// Write the standalone kubeconfig to a specific path.
+        #[arg(long)]
+        kubeconfig: Option<PathBuf>,
+        /// Do not merge the tachyk-dev context into ~/.kube/config.
+        #[arg(long)]
+        no_kubeconfig_merge: bool,
+        /// Optional dev lifecycle action (up, down, status, kubeconfig, reset; defaults to up).
+        #[command(subcommand)]
+        action: Option<dev_cli::DevAction>,
     },
     /// Run reproducible latency, throughput, and RSS memory benchmarks (local or remote via --addr).
     Bench {
@@ -1921,6 +1952,43 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "SNAPSHOT rev={} entries={} snapshot_bytes={} wal_bytes_after={}",
                 stats.snapshot_rev, stats.entry_count, stats.snapshot_bytes, stats.wal_bytes_after
             );
+        }
+        Commands::Dev {
+            name,
+            port,
+            detach,
+            ephemeral,
+            apply,
+            wait_ready,
+            kubeconfig,
+            no_kubeconfig_merge,
+            action,
+        } => {
+            let explicit_data_dir = if std::env::args_os().any(|a| {
+                let s = a.to_string_lossy();
+                s == "--data-dir" || s.starts_with("--data-dir=")
+            }) || std::env::var_os("TACHYK_DATA_DIR")
+                .is_some_and(|v| !v.is_empty())
+            {
+                Some(cli.data_dir.clone())
+            } else {
+                None
+            };
+            dev_cli::run_dev_cmd(
+                dev_cli::DevTopFlags {
+                    name,
+                    port,
+                    detach,
+                    ephemeral,
+                    apply,
+                    wait_ready,
+                    kubeconfig,
+                    no_kubeconfig_merge,
+                    explicit_data_dir,
+                },
+                action,
+            )
+            .await?;
         }
         Commands::Bench {
             ops,
