@@ -362,6 +362,12 @@ enum Commands {
         /// Enable opt-in eBPF SOCKMAP / SK_MSG socket redirection with splice(2) fallback.
         #[arg(long)]
         sockmap: bool,
+        /// Enable eBPF Service load balancing (cgroup/connect4, connect6, sockops) with automatic netlink nf_tables fallback.
+        #[arg(long)]
+        ebpf_lb: bool,
+        /// Enable eBPF NetworkPolicy enforcement on TCX/TC or cgroup hooks with automatic fallback.
+        #[arg(long)]
+        ebpf_policy: bool,
     },
     /// Benchmark In-Memory DNS QPS, Endpoint Convergence, and L4 Proxy throughput/latency.
     BenchNet {
@@ -1193,6 +1199,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             proxy_bind,
             proxy_service,
             sockmap,
+            ebpf_lb,
+            ebpf_policy,
         } => {
             let addr = cli
                 .addr
@@ -1205,6 +1213,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 proxy_bind,
                 proxy_service,
                 sockmap,
+                ebpf_lb,
+                ebpf_policy,
             )
             .await?;
         }
