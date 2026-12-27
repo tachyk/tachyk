@@ -15,6 +15,17 @@
   - `tachyk cert init --out <dir>`: generates cluster CA (`ca.crt`, `ca.key`), server cert (`server.crt`, `server.key`), and default client certs (`admin`, `viewer`).
   - `tachyk cert issue --ca-dir <dir> --cn <subject> [--role <role>] --out <dir>`: signs client/node certificates with the cluster CA.
 
+### 2.1 Automatic mTLS Certificate Rotation (`tachyk-security/src/rotation.rs`)
+
+- **Zero-downtime hot reload (`ReloadableServerCertResolver` + `CertRotator`):** `tachyk serve` builds its TLS server configuration through `build_reloadable_server_tls_config` and spawns `CertRotator` on a background poll interval (default 30 s). When the on-disk `--tls-cert` / `--tls-key` PEM files change, `CertRotator` atomically swaps the active `CertifiedKey` in memory so new TLS handshakes immediately present the rotated certificate without restarting `tachyk serve` or dropping active connections.
+- **Graceful audit flushing (`AuditLogger::flush`):** Callers and shutdown paths can invoke `AuditLogger::flush()` to barrier-sync the background `tachyk-audit` writer thread so all queued JSONL records are persisted before exit.
+
+### 2.2 FIPS 140-3 Build Profile (`tachyk-security/src/fips.rs`)
+
+- **Policy-restricted TLS profile (`--features fips`):** Compiles `tachyk` with `FIPS_COMPILED = true`, restricting every `rustls` configuration built by `tachyk-security` to **TLS 1.3 only** with FIPS 140-3 approved AEAD cipher suites (`TLS13_AES_256_GCM_SHA384`, `TLS13_AES_128_GCM_SHA256`) and NIST key-exchange groups. Non-FIPS cipher suites (such as ChaCha20-Poly1305) and TLS 1.2 are disabled.
+- **Validated AWS-LC FIPS C module (`--features fips-module`):** Extends `fips` by enabling `aws-lc-rs/fips` (via `rustls/fips`) so cryptographic primitives execute inside the validated AWS-LC FIPS module (`FipsStatus::module_active == true`).
+- **Startup policy verification (`validate_fips_startup`):** `tachyk serve` validates the active cryptographic provider at startup and fails fast on any FIPS policy violation. Under FIPS builds, TLS remains in userspace inside the validated module (kernel TLS offload is not used).
+
 ## 3. Authentication, RBAC & Audit Logging (`rbac.rs`, `audit.rs`, `http_shim.rs`)
 
 - **HTTP Shim AuthN (`HttpAuthConfig`):** Supports static Bearer tokens (`--k8s-token <token=user>`), mTLS client certificate `CN`, and optional `X-Remote-User` proxy identity. Unauthenticated requests return standard Kubernetes `401 Unauthorized` `Status` payloads.
