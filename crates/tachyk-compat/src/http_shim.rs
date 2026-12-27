@@ -49,7 +49,8 @@ use crate::patch::{
     parse_patch_payload,
 };
 use crate::pod_bridge::{
-    delete_bridged_native_pod, list_pods_for_node_proxy, refresh_namespace_pod_volumes,
+    NoExecuteTaintManager, delete_bridged_native_pod, list_pods_for_node_proxy,
+    reconcile_no_execute_taints, refresh_namespace_pod_volumes,
     schedule_and_bridge_k8s_pod, schedule_pending_pods, spawn_native_pod_status_projector,
 };
 use crate::policy_resources::{
@@ -1393,6 +1394,7 @@ struct ShimState {
     net_allocator: ServiceNetworkAllocator,
     token_signer: Arc<TokenSigner>,
     default_rbac: Arc<RbacEngine>,
+    taint_manager: Arc<NoExecuteTaintManager>,
     metrics: ShimMetrics,
     config: HttpShimConfig,
 }
@@ -1520,23 +1522,35 @@ where
         Arc::clone(&token_signer),
         listen_port,
     );
+    let taint_manager = NoExecuteTaintManager::new();
     let (cron_stop_tx, mut cron_stop_rx) = oneshot::channel::<()>();
     {
         let cron_store = Arc::clone(&store);
         let cron_reg = Arc::clone(&config.endpoint_registry);
         let cron_signer = Arc::clone(&token_signer);
+        let cron_taint_mgr = Arc::clone(&taint_manager);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
+            let mut ticks: u64 = 0;
             loop {
                 tokio::select! {
                     biased;
                     _ = &mut cron_stop_rx => break,
                     _ = interval.tick() => {
+                        ticks = ticks.wrapping_add(1);
                         let ts = rfc3339_now();
-                        tick_cronjobs(&cron_store, &cron_reg, &ts);
-                        schedule_pending_pods(&cron_store, &cron_signer, listen_port);
+                        reconcile_no_execute_taints(
+                            &cron_store,
+                            &cron_taint_mgr,
+                            std::time::Instant::now(),
+                            &ts,
+                        );
+                        if ticks.is_multiple_of(10) {
+                            tick_cronjobs(&cron_store, &cron_reg, &ts);
+                            schedule_pending_pods(&cron_store, &cron_signer, listen_port);
+                        }
                     }
                 }
             }
@@ -1576,6 +1590,7 @@ where
         net_allocator,
         token_signer,
         default_rbac: RbacEngine::with_default_roles(),
+        taint_manager,
         metrics: ShimMetrics::default(),
         config,
     });
@@ -6227,6 +6242,12 @@ fn sync_after_write(
         }
     }
     if group == "v1" && plural == "nodes" {
+        reconcile_no_execute_taints(
+            &state.store,
+            &state.taint_manager,
+            std::time::Instant::now(),
+            &ts,
+        );
         schedule_pending_pods(&state.store, &state.token_signer, state.listen_port);
         reconcile_on_node_event(&state.store, &state.config.endpoint_registry, &ts);
         return;
