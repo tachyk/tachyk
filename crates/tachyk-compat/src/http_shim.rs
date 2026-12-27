@@ -805,7 +805,11 @@ impl WatchHub {
                                     } else {
                                         std::borrow::Cow::Borrowed(trimmed)
                                     };
-                                let raw_obj = Bytes::copy_from_slice(&synced_bytes);
+                                let raw_obj = match synced_bytes {
+                                    std::borrow::Cow::Borrowed(_) => raw_bytes.slice_ref(trimmed),
+                                    std::borrow::Cow::Owned(v) => Bytes::from(v),
+                                };
+                                let synced_bytes: &[u8] = &raw_obj;
                                 let prev_object =
                                     live_objects.insert(key_str.clone(), raw_obj.clone());
                                 let is_new = prev_object.is_none();
@@ -816,7 +820,7 @@ impl WatchHub {
                                 };
                                 let mut buf = Vec::with_capacity(synced_bytes.len() + 32);
                                 buf.extend_from_slice(event_type);
-                                buf.extend_from_slice(&synced_bytes);
+                                buf.extend_from_slice(synced_bytes);
                                 buf.extend_from_slice(b"}\n");
                                 let frame = Arc::new(Bytes::from(buf));
                                 hub.publish(Arc::new(BroadcastWatchEvent {
@@ -1266,7 +1270,30 @@ impl hyper::body::Body for ShimBody {
         match self.get_mut() {
             Self::Full(opt) => Poll::Ready(opt.take().map(|b| Ok(Frame::data(b)))),
             Self::Stream(rx) => match rx.poll_recv(cx) {
-                Poll::Ready(Some(b)) => Poll::Ready(Some(Ok(Frame::data(b)))),
+                Poll::Ready(Some(first)) => {
+                    const COALESCE_TARGET_BYTES: usize = 16 * 1024;
+                    if first.len() >= COALESCE_TARGET_BYTES {
+                        return Poll::Ready(Some(Ok(Frame::data(first))));
+                    }
+                    match rx.try_recv() {
+                        Ok(second) => {
+                            let mut buf = Vec::with_capacity(
+                                (first.len() + second.len() * 4)
+                                    .min(COALESCE_TARGET_BYTES + second.len()),
+                            );
+                            buf.extend_from_slice(&first);
+                            buf.extend_from_slice(&second);
+                            while buf.len() < COALESCE_TARGET_BYTES {
+                                match rx.try_recv() {
+                                    Ok(next) => buf.extend_from_slice(&next),
+                                    Err(_) => break,
+                                }
+                            }
+                            Poll::Ready(Some(Ok(Frame::data(Bytes::from(buf)))))
+                        }
+                        Err(_) => Poll::Ready(Some(Ok(Frame::data(first)))),
+                    }
+                }
                 Poll::Ready(None) => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
             },
@@ -6298,6 +6325,58 @@ fn maybe_rewrite_watch_frame(frame: Bytes, override_api_version: Option<&str>) -
     frame
 }
 
+/// Fixed-size zero-allocation sliding bitset deduplicating out-of-order watch revisions
+/// across a 4096-revision window without per-event HashSet hashing or retain pauses.
+struct RevWindow {
+    max_rev: u64,
+    bits: [u64; 64],
+}
+
+impl RevWindow {
+    const WINDOW: u64 = 4096;
+
+    #[inline]
+    fn new() -> Self {
+        Self {
+            max_rev: 0,
+            bits: [0u64; 64],
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, rev: u64) -> bool {
+        if rev == 0 {
+            return false;
+        }
+        if rev > self.max_rev {
+            let delta = rev - self.max_rev;
+            if delta >= Self::WINDOW {
+                self.bits = [0u64; 64];
+            } else {
+                for r in (self.max_rev + 1)..=rev {
+                    let slot = (r & (Self::WINDOW - 1)) as usize;
+                    self.bits[slot >> 6] &= !(1u64 << (slot & 63));
+                }
+            }
+            self.max_rev = rev;
+            let slot = (rev & (Self::WINDOW - 1)) as usize;
+            self.bits[slot >> 6] |= 1u64 << (slot & 63);
+            return true;
+        }
+        if self.max_rev - rev >= Self::WINDOW {
+            return false;
+        }
+        let slot = (rev & (Self::WINDOW - 1)) as usize;
+        let mask = 1u64 << (slot & 63);
+        let word = &mut self.bits[slot >> 6];
+        if (*word & mask) != 0 {
+            return false;
+        }
+        *word |= mask;
+        true
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_watch_stream(
     state: Arc<ShimState>,
@@ -6333,7 +6412,7 @@ fn start_watch_stream(
             requested_rv.unwrap_or(0)
         };
         let mut last_sent_rev: u64 = initial_cutoff_rev;
-        let mut sent_revs: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut sent_revs = RevWindow::new();
         let has_filters = !selector.is_empty() || !field_selector.is_empty();
         let is_resumed_watch = !send_initial_events && requested_rv.unwrap_or(0) > 0;
         let mut matched_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -6579,10 +6658,7 @@ fn start_watch_stream(
                             {
                                 continue;
                             }
-                            if sent_revs.len() > 8192 {
-                                let floor = last_sent_rev.saturating_sub(4096);
-                                sent_revs.retain(|&r| r > floor);
-                            }
+
                             let converted_ev = if conversion_webhook.is_some() {
                                 maybe_convert_watch_event(
                                     &raw_ev,
