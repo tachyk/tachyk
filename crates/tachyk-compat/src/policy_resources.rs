@@ -551,6 +551,21 @@ pub(crate) fn apply_and_validate_limit_ranges(
                 continue;
             };
 
+            // Kubernetes Pod defaulting: if a container explicitly specifies limits[k] without
+            // requests[k], default requests[k] = limits[k] before applying LimitRange defaults.
+            if let Some(explicit_limits) = res_map.get("limits").and_then(Value::as_object).cloned()
+                && !explicit_limits.is_empty()
+            {
+                let req_map = res_map
+                    .entry("requests".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(rmap) = req_map.as_object_mut() {
+                    for (k, v) in explicit_limits {
+                        rmap.entry(k).or_insert(v);
+                    }
+                }
+            }
+
             for item in &limit_items {
                 // Apply default limits
                 if let Some(defaults) = item.get("default").and_then(Value::as_object) {
@@ -574,6 +589,18 @@ pub(crate) fn apply_and_validate_limit_ranges(
                         }
                     }
                 }
+                // If LimitRange default set limits[k] without a corresponding defaultRequest[k],
+                // Kubernetes defaults requests[k] = limits[k].
+                if let Some(defaults) = item.get("default").and_then(Value::as_object) {
+                    let req_map = res_map
+                        .entry("requests".to_string())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(rmap) = req_map.as_object_mut() {
+                        for (k, v) in defaults {
+                            rmap.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                    }
+                }
 
                 // Validate min / max bounds against both requests and limits
                 for &(bound_kind, is_min) in &[("min", true), ("max", false)] {
@@ -586,7 +613,7 @@ pub(crate) fn apply_and_validate_limit_ranges(
                         };
                         let bound_num = match res_name.as_str() {
                             "cpu" => parse_cpu_millicores(bound_str),
-                            "memory" => parse_memory_bytes(bound_str),
+                            "memory" | "ephemeral-storage" => parse_memory_bytes(bound_str),
                             _ => bound_str.parse::<u64>().ok(),
                         };
                         let Some(b_num) = bound_num else {
@@ -601,7 +628,7 @@ pub(crate) fn apply_and_validate_limit_ranges(
                             {
                                 let actual_num = match res_name.as_str() {
                                     "cpu" => parse_cpu_millicores(val_str),
-                                    "memory" => parse_memory_bytes(val_str),
+                                    "memory" | "ephemeral-storage" => parse_memory_bytes(val_str),
                                     _ => val_str.parse::<u64>().ok(),
                                 };
                                 if let Some(a_num) = actual_num {

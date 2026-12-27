@@ -1324,7 +1324,8 @@ pub fn build_oci_config_json(
                 });
             if is_memory_empty_dir {
                 let access = if vm.read_only { "ro" } else { "rw" };
-                let is_multi_container = pod.runtime_spec.env.contains_key("TACHYK_POD_VOLUMES_DIR");
+                let is_multi_container =
+                    pod.runtime_spec.env.contains_key("TACHYK_POD_VOLUMES_DIR");
                 let shm_root = Path::new("/dev/shm");
                 if is_multi_container && shm_root.is_dir() {
                     let shared_mem_dir = shm_root
@@ -1339,12 +1340,14 @@ pub fn build_oci_config_json(
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(
-                            &shared_mem_dir,
-                            fs::Permissions::from_mode(0o777),
-                        );
+                        let _ =
+                            fs::set_permissions(&shared_mem_dir, fs::Permissions::from_mode(0o777));
                     }
-                    apply_fs_group(&shared_mem_dir, extract_fs_group_from_env(&pod.runtime_spec.env), true);
+                    apply_fs_group(
+                        &shared_mem_dir,
+                        extract_fs_group_from_env(&pod.runtime_spec.env),
+                        true,
+                    );
                     mounts.push(format!(
                         r#"    {{
       "destination": {},
@@ -2200,9 +2203,10 @@ mod oci_tests {
         pod.runtime_spec
             .env
             .insert("TACHYK_ROOTFS".to_string(), "/tmp/fake-rootfs".to_string());
-        pod.runtime_spec
-            .env
-            .insert("TACHYK_POD_VOLUMES_DIR".to_string(), "/tmp/work/volumes".to_string());
+        pod.runtime_spec.env.insert(
+            "TACHYK_POD_VOLUMES_DIR".to_string(),
+            "/tmp/work/volumes".to_string(),
+        );
         pod.runtime_spec.env.insert(
             "TACHYK_VOLUMES_JSON".to_string(),
             serde_json::to_string(&vec![PodVolumeSpec {

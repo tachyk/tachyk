@@ -8,7 +8,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tachyk_scheduler::{
     PODS_PREFIX, Pod, PodPhase, PodRuntimeSpec, RestartPolicy, now_ns, pod_key,
@@ -300,50 +300,619 @@ fn node_matches_selector(node: &Value, pod: &Value) -> bool {
     sel.iter().all(|(k, v)| labels.get(k) == Some(v))
 }
 
-fn select_ready_node_for_pod(store: &Store, pod: &Value) -> Option<String> {
-    for entry in store.list_prefix(b"k8s/v1/nodes/_cluster/") {
-        let Ok(node) = serde_json::from_slice::<Value>(&entry.value) else {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostPortClaim {
+    host_ip: String,
+    host_port: i64,
+    protocol: String,
+}
+
+impl HostPortClaim {
+    fn conflicts_with(&self, other: &Self) -> bool {
+        if self.host_port != other.host_port {
+            return false;
+        }
+        if !self.protocol.eq_ignore_ascii_case(&other.protocol) {
+            return false;
+        }
+        self.host_ip == "0.0.0.0" || other.host_ip == "0.0.0.0" || self.host_ip == other.host_ip
+    }
+}
+
+fn extract_pod_host_ports(pod: &Value) -> Vec<HostPortClaim> {
+    let mut out = Vec::new();
+    let Some(spec) = pod.get("spec") else {
+        return out;
+    };
+    for field in ["containers", "initContainers"] {
+        let Some(containers) = spec.get(field).and_then(Value::as_array) else {
             continue;
         };
-        if !is_node_ready_and_schedulable(&node) {
+        for c in containers {
+            let Some(ports) = c.get("ports").and_then(Value::as_array) else {
+                continue;
+            };
+            for p in ports {
+                let hp = p.get("hostPort").and_then(Value::as_i64).unwrap_or(0);
+                if hp <= 0 {
+                    continue;
+                }
+                let host_ip = p
+                    .get("hostIP")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("0.0.0.0")
+                    .to_string();
+                let protocol = p
+                    .get("protocol")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("TCP")
+                    .to_ascii_uppercase();
+                out.push(HostPortClaim {
+                    host_ip,
+                    host_port: hp,
+                    protocol,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn pod_effective_resource_requests(pod: &Value) -> (u64, u64) {
+    let Some(spec) = pod.get("spec") else {
+        return (0, 0);
+    };
+    let mut sum_cpu = 0u64;
+    let mut sum_mem = 0u64;
+    if let Some(containers) = spec.get("containers").and_then(Value::as_array) {
+        for c in containers {
+            if let Some(req) = c.get("resources").and_then(|r| r.get("requests")) {
+                if let Some(v) = req
+                    .get("cpu")
+                    .and_then(Value::as_str)
+                    .and_then(parse_cpu_millicores)
+                {
+                    sum_cpu = sum_cpu.saturating_add(v);
+                }
+                if let Some(v) = req
+                    .get("memory")
+                    .and_then(Value::as_str)
+                    .and_then(parse_memory_bytes)
+                {
+                    sum_mem = sum_mem.saturating_add(v);
+                }
+            }
+        }
+    }
+    if let Some(inits) = spec.get("initContainers").and_then(Value::as_array) {
+        for c in inits {
+            if let Some(req) = c.get("resources").and_then(|r| r.get("requests")) {
+                if let Some(v) = req
+                    .get("cpu")
+                    .and_then(Value::as_str)
+                    .and_then(parse_cpu_millicores)
+                {
+                    sum_cpu = sum_cpu.max(v);
+                }
+                if let Some(v) = req
+                    .get("memory")
+                    .and_then(Value::as_str)
+                    .and_then(parse_memory_bytes)
+                {
+                    sum_mem = sum_mem.max(v);
+                }
+            }
+        }
+    }
+    (sum_cpu, sum_mem)
+}
+
+type NodeAllocatable = (Option<u64>, Option<u64>, Option<u64>);
+
+fn node_allocatable_limits(node: &Value) -> NodeAllocatable {
+    let alloc = node.get("status").and_then(|s| s.get("allocatable"));
+    let cpu = alloc
+        .and_then(|a| a.get("cpu"))
+        .and_then(Value::as_str)
+        .and_then(parse_cpu_millicores)
+        .filter(|&v| v > 0);
+    let mem = alloc
+        .and_then(|a| a.get("memory"))
+        .and_then(Value::as_str)
+        .and_then(parse_memory_bytes)
+        .filter(|&v| v > 0);
+    let pods = alloc
+        .and_then(|a| a.get("pods"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&v| v > 0);
+    (cpu, mem, pods)
+}
+
+fn node_matches_required_affinity(node: &Value, pod: &Value) -> bool {
+    let Some(terms) = pod
+        .get("spec")
+        .and_then(|s| s.get("affinity"))
+        .and_then(|a| a.get("nodeAffinity"))
+        .and_then(|na| na.get("requiredDuringSchedulingIgnoredDuringExecution"))
+        .and_then(|r| r.get("nodeSelectorTerms"))
+        .and_then(Value::as_array)
+    else {
+        return true;
+    };
+    if terms.is_empty() {
+        return true;
+    }
+    let labels = node
+        .get("metadata")
+        .and_then(|m| m.get("labels"))
+        .and_then(Value::as_object);
+    terms.iter().any(|term| {
+        let exprs = term
+            .get("matchExpressions")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        exprs.iter().all(|expr| {
+            let Some(key) = expr.get("key").and_then(Value::as_str) else {
+                return true;
+            };
+            let op = expr.get("operator").and_then(Value::as_str).unwrap_or("");
+            let vals: Vec<&str> = expr
+                .get("values")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let actual = labels.and_then(|m| m.get(key)).and_then(Value::as_str);
+            match op {
+                "In" => actual.is_some_and(|v| vals.contains(&v)),
+                "NotIn" => actual.is_none_or(|v| !vals.contains(&v)),
+                "Exists" => actual.is_some(),
+                "DoesNotExist" => actual.is_none(),
+                "Gt" => actual
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .zip(vals.first().and_then(|v| v.parse::<i64>().ok()))
+                    .is_some_and(|(a, b)| a > b),
+                "Lt" => actual
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .zip(vals.first().and_then(|v| v.parse::<i64>().ok()))
+                    .is_some_and(|(a, b)| a < b),
+                _ => false,
+            }
+        })
+    })
+}
+
+fn pod_tolerates_node_taints(node: &Value, pod: &Value) -> bool {
+    let Some(taints) = node
+        .get("spec")
+        .and_then(|s| s.get("taints"))
+        .and_then(Value::as_array)
+    else {
+        return true;
+    };
+    let tolerations = pod
+        .get("spec")
+        .and_then(|s| s.get("tolerations"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    for taint in taints {
+        let effect = taint.get("effect").and_then(Value::as_str).unwrap_or("");
+        if effect != "NoSchedule" && effect != "NoExecute" {
             continue;
         }
-        if !node_matches_selector(&node, pod) {
+        let t_key = taint.get("key").and_then(Value::as_str).unwrap_or("");
+        let t_val = taint.get("value").and_then(Value::as_str).unwrap_or("");
+        let tolerated = tolerations.iter().any(|tol| {
+            let tol_effect = tol.get("effect").and_then(Value::as_str).unwrap_or("");
+            if !tol_effect.is_empty() && tol_effect != effect {
+                return false;
+            }
+            let tol_op = tol
+                .get("operator")
+                .and_then(Value::as_str)
+                .unwrap_or("Equal");
+            let tol_key = tol.get("key").and_then(Value::as_str).unwrap_or("");
+            if tol_op == "Exists" && tol_key.is_empty() {
+                return true;
+            }
+            if tol_key != t_key {
+                return false;
+            }
+            if tol_op == "Exists" {
+                return true;
+            }
+            let tol_val = tol.get("value").and_then(Value::as_str).unwrap_or("");
+            tol_val == t_val
+        });
+        if !tolerated {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone)]
+struct BoundPodSummary {
+    store_key: String,
+    namespace: String,
+    name: String,
+    priority: i64,
+    cpu_millis: u64,
+    mem_bytes: u64,
+    host_ports: Vec<HostPortClaim>,
+    pod: Value,
+}
+
+fn collect_active_bound_pods_by_node(
+    store: &Store,
+    exclude_ns: &str,
+    exclude_name: &str,
+) -> HashMap<String, Vec<BoundPodSummary>> {
+    let mut by_node: HashMap<String, Vec<BoundPodSummary>> = HashMap::new();
+    for entry in store.list_prefix(b"k8s/v1/pods/") {
+        let Ok(p) = serde_json::from_slice::<Value>(&entry.value) else {
+            continue;
+        };
+        if p.get("metadata")
+            .and_then(|m| m.get("deletionTimestamp"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
             continue;
         }
-        if let Some(name) = node
+        let phase = p
+            .get("status")
+            .and_then(|s| s.get("phase"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(phase, "Succeeded" | "Failed") {
+            continue;
+        }
+        let Some(node_name) = p
+            .get("spec")
+            .and_then(|s| s.get("nodeName"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let p_ns = p
+            .get("metadata")
+            .and_then(|m| m.get("namespace"))
+            .and_then(Value::as_str)
+            .unwrap_or("default");
+        let p_name = p
             .get("metadata")
             .and_then(|m| m.get("name"))
             .and_then(Value::as_str)
-            && !name.is_empty()
-        {
-            return Some(name.to_string());
+            .unwrap_or("");
+        if p_ns == exclude_ns && p_name == exclude_name {
+            continue;
+        }
+        let (cpu_millis, mem_bytes) = pod_effective_resource_requests(&p);
+        let priority = p
+            .get("spec")
+            .and_then(|s| s.get("priority"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let host_ports = extract_pod_host_ports(&p);
+        let store_key = String::from_utf8_lossy(&entry.key).into_owned();
+        by_node
+            .entry(node_name.to_string())
+            .or_default()
+            .push(BoundPodSummary {
+                store_key,
+                namespace: p_ns.to_string(),
+                name: p_name.to_string(),
+                priority,
+                cpu_millis,
+                mem_bytes,
+                host_ports,
+                pod: p,
+            });
+    }
+    by_node
+}
+
+fn node_fits_dynamic(
+    alloc: NodeAllocatable,
+    bound: &[BoundPodSummary],
+    req_cpu: u64,
+    req_mem: u64,
+    req_ports: &[HostPortClaim],
+) -> Result<(), &'static str> {
+    let used_cpu: u64 = bound.iter().map(|b| b.cpu_millis).sum();
+    let used_mem: u64 = bound.iter().map(|b| b.mem_bytes).sum();
+    let used_pods = bound.len() as u64;
+    if let Some(max_cpu) = alloc.0
+        && used_cpu.saturating_add(req_cpu) > max_cpu
+    {
+        return Err("Insufficient cpu");
+    }
+    if let Some(max_mem) = alloc.1
+        && used_mem.saturating_add(req_mem) > max_mem
+    {
+        return Err("Insufficient memory");
+    }
+    if let Some(max_pods) = alloc.2
+        && used_pods.saturating_add(1) > max_pods
+    {
+        return Err("Too many pods");
+    }
+    for rp in req_ports {
+        for bp in bound {
+            if bp.host_ports.iter().any(|hp| hp.conflicts_with(rp)) {
+                return Err("node(s) didn't have free ports for the requested pod ports");
+            }
         }
     }
-    None
+    Ok(())
+}
+
+enum ScheduleDecision {
+    NoNodes,
+    Bind(String),
+    PreemptAndBind {
+        node: String,
+        victims: Vec<BoundPodSummary>,
+    },
+    Unschedulable(String),
+}
+
+fn evaluate_scheduling_for_pod(
+    store: &Store,
+    ns: &str,
+    name: &str,
+    pod: &Value,
+) -> ScheduleDecision {
+    let nodes: Vec<(String, Value)> = store
+        .list_prefix(b"k8s/v1/nodes/_cluster/")
+        .into_iter()
+        .filter_map(|e| serde_json::from_slice::<Value>(&e.value).ok())
+        .filter_map(|n| {
+            let nname = n
+                .get("metadata")
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            Some((nname, n))
+        })
+        .collect();
+
+    if nodes.is_empty() {
+        return ScheduleDecision::NoNodes;
+    }
+
+    let (req_cpu, req_mem) = pod_effective_resource_requests(pod);
+    let req_ports = extract_pod_host_ports(pod);
+    let bound_by_node = collect_active_bound_pods_by_node(store, ns, name);
+
+    let mut static_candidates: Vec<(String, NodeAllocatable)> = Vec::new();
+    let mut failure_reasons: Vec<String> = Vec::new();
+
+    for (nname, node) in &nodes {
+        if !is_node_ready_and_schedulable(node) {
+            failure_reasons.push("node(s) were unschedulable".to_string());
+            continue;
+        }
+        if !node_matches_selector(node, pod) {
+            failure_reasons.push("node(s) didn't match Pod's node affinity/selector".to_string());
+            continue;
+        }
+        if !node_matches_required_affinity(node, pod) {
+            failure_reasons.push("node(s) didn't match Pod's node affinity/selector".to_string());
+            continue;
+        }
+        if !pod_tolerates_node_taints(node, pod) {
+            failure_reasons.push("node(s) had untolerated taint".to_string());
+            continue;
+        }
+        let alloc = node_allocatable_limits(node);
+        let bound = bound_by_node.get(nname).map(Vec::as_slice).unwrap_or(&[]);
+        match node_fits_dynamic(alloc, bound, req_cpu, req_mem, &req_ports) {
+            Ok(()) => return ScheduleDecision::Bind(nname.clone()),
+            Err(reason) => {
+                failure_reasons.push(reason.to_string());
+                static_candidates.push((nname.clone(), alloc));
+            }
+        }
+    }
+
+    let preemption_policy = pod
+        .get("spec")
+        .and_then(|s| s.get("preemptionPolicy"))
+        .and_then(Value::as_str)
+        .unwrap_or("PreemptLowerPriority");
+    let pod_priority = pod
+        .get("spec")
+        .and_then(|s| s.get("priority"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+
+    if preemption_policy != "Never" && !static_candidates.is_empty() {
+        let mut best: Option<(i64, usize, String, Vec<BoundPodSummary>)> = None;
+        for (nname, alloc) in &static_candidates {
+            if node_fits_dynamic(*alloc, &[], req_cpu, req_mem, &req_ports).is_err() {
+                continue;
+            }
+            let bound = bound_by_node.get(nname).map(Vec::as_slice).unwrap_or(&[]);
+            let mut lower: Vec<BoundPodSummary> = bound
+                .iter()
+                .filter(|b| b.priority < pod_priority)
+                .cloned()
+                .collect();
+            if lower.is_empty() {
+                continue;
+            }
+            let higher_or_equal: Vec<BoundPodSummary> = bound
+                .iter()
+                .filter(|b| b.priority >= pod_priority)
+                .cloned()
+                .collect();
+            if node_fits_dynamic(*alloc, &higher_or_equal, req_cpu, req_mem, &req_ports).is_err() {
+                continue;
+            }
+            lower.sort_by_key(|b| {
+                let port_conflict = b
+                    .host_ports
+                    .iter()
+                    .any(|hp| req_ports.iter().any(|rp| hp.conflicts_with(rp)));
+                (!port_conflict, b.priority)
+            });
+
+            let mut victims = Vec::new();
+            let mut remaining = bound.to_vec();
+            for cand in lower {
+                if node_fits_dynamic(*alloc, &remaining, req_cpu, req_mem, &req_ports).is_ok() {
+                    break;
+                }
+                remaining.retain(|r| r.store_key != cand.store_key);
+                victims.push(cand);
+            }
+            if !victims.is_empty()
+                && node_fits_dynamic(*alloc, &remaining, req_cpu, req_mem, &req_ports).is_ok()
+            {
+                let max_prio = victims.iter().map(|v| v.priority).max().unwrap_or(i64::MIN);
+                let count = victims.len();
+                let replace = match &best {
+                    None => true,
+                    Some((b_prio, b_cnt, _, _)) => (max_prio, count) < (*b_prio, *b_cnt),
+                };
+                if replace {
+                    best = Some((max_prio, count, nname.clone(), victims));
+                }
+            }
+        }
+        if let Some((_, _, node, victims)) = best {
+            return ScheduleDecision::PreemptAndBind { node, victims };
+        }
+    }
+
+    let summary = if failure_reasons.is_empty() {
+        format!("0/{} nodes are available", nodes.len())
+    } else {
+        format!(
+            "0/{} nodes are available: {}",
+            nodes.len(),
+            failure_reasons[0]
+        )
+    };
+    ScheduleDecision::Unschedulable(summary)
+}
+
+fn evict_preempted_victim(store: &Store, victim: &BoundPodSummary, ts: &str) -> bool {
+    let mut updated = victim.pod.clone();
+    let has_finalizers = updated
+        .get("metadata")
+        .and_then(|m| m.get("finalizers"))
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+
+    if let Some(root) = updated.as_object_mut() {
+        let status = root
+            .entry("status".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(stm) = status.as_object_mut() {
+            let mut conds = stm
+                .get("conditions")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            upsert_condition_with_reason(
+                &mut conds,
+                "DisruptionTarget",
+                "True",
+                Some("PreemptionByScheduler"),
+                Some("Preempting in order to accommodate a higher priority pod"),
+                ts,
+            );
+            stm.insert("conditions".to_string(), Value::Array(conds));
+        }
+        if let Some(md) = root.get_mut("metadata").and_then(Value::as_object_mut) {
+            if has_finalizers {
+                md.entry("deletionTimestamp".to_string())
+                    .or_insert_with(|| Value::String(ts.to_string()));
+            }
+            md.insert(
+                "resourceVersion".to_string(),
+                Value::String((store.current_revision() + 1).to_string()),
+            );
+        }
+    }
+    if let Ok(encoded) = serde_json::to_vec(&updated) {
+        let _ = store.put(victim.store_key.as_bytes().to_vec(), encoded);
+    }
+    delete_bridged_native_pod(store, &victim.namespace, &victim.name);
+    if !has_finalizers {
+        let _ = store.delete(victim.store_key.as_bytes());
+        true
+    } else {
+        false
+    }
 }
 
 fn upsert_condition(conditions: &mut Vec<Value>, cond_type: &str, status: &str, ts: &str) {
+    upsert_condition_with_reason(conditions, cond_type, status, None, None, ts);
+}
+
+fn upsert_condition_with_reason(
+    conditions: &mut Vec<Value>,
+    cond_type: &str,
+    status: &str,
+    reason: Option<&str>,
+    message: Option<&str>,
+    ts: &str,
+) {
     for c in conditions.iter_mut() {
         if c.get("type").and_then(Value::as_str) == Some(cond_type) {
-            if let Some(m) = c.as_object_mut()
-                && m.get("status").and_then(Value::as_str) != Some(status)
-            {
-                m.insert("status".to_string(), Value::String(status.to_string()));
-                m.insert(
-                    "lastTransitionTime".to_string(),
-                    Value::String(ts.to_string()),
-                );
+            if let Some(m) = c.as_object_mut() {
+                if m.get("status").and_then(Value::as_str) != Some(status) {
+                    m.insert("status".to_string(), Value::String(status.to_string()));
+                    m.insert(
+                        "lastTransitionTime".to_string(),
+                        Value::String(ts.to_string()),
+                    );
+                }
+                match reason {
+                    Some(r) => {
+                        m.insert("reason".to_string(), Value::String(r.to_string()));
+                    }
+                    None => {
+                        m.remove("reason");
+                    }
+                }
+                match message {
+                    Some(msg) => {
+                        m.insert("message".to_string(), Value::String(msg.to_string()));
+                    }
+                    None => {
+                        m.remove("message");
+                    }
+                }
             }
             return;
         }
     }
-    conditions.push(json!({
-        "type": cond_type,
-        "status": status,
-        "lastProbeTime": Value::Null,
-        "lastTransitionTime": ts,
-    }));
+    let mut entry = Map::new();
+    entry.insert("type".to_string(), Value::String(cond_type.to_string()));
+    entry.insert("status".to_string(), Value::String(status.to_string()));
+    entry.insert("lastProbeTime".to_string(), Value::Null);
+    entry.insert(
+        "lastTransitionTime".to_string(),
+        Value::String(ts.to_string()),
+    );
+    if let Some(r) = reason {
+        entry.insert("reason".to_string(), Value::String(r.to_string()));
+    }
+    if let Some(msg) = message {
+        entry.insert("message".to_string(), Value::String(msg.to_string()));
+    }
+    conditions.push(Value::Object(entry));
 }
 
 fn expand_k8s_vars(input: &str, env: &BTreeMap<String, String>) -> String {
@@ -1870,12 +2439,109 @@ pub(crate) fn schedule_and_bridge_k8s_pod(
         return;
     }
 
-    let Some(chosen_node) = select_ready_node_for_pod(store, pod) else {
-        return;
+    let ts = now_rfc3339();
+    let chosen_node = match evaluate_scheduling_for_pod(store, ns, name, pod) {
+        ScheduleDecision::NoNodes => return,
+        ScheduleDecision::Bind(node) => node,
+        ScheduleDecision::PreemptAndBind { node, victims } => {
+            let mut all_removed = true;
+            for victim in &victims {
+                if !evict_preempted_victim(store, victim, &ts) {
+                    all_removed = false;
+                }
+            }
+            if !all_removed {
+                let mut pending_upd = pod.clone();
+                if let Some(root) = pending_upd.as_object_mut() {
+                    let status = root
+                        .entry("status".to_string())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(stm) = status.as_object_mut() {
+                        stm.insert("phase".to_string(), Value::String("Pending".to_string()));
+                        stm.insert("nominatedNodeName".to_string(), Value::String(node));
+                        let mut conds = stm
+                            .get("conditions")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        upsert_condition_with_reason(
+                            &mut conds,
+                            "PodScheduled",
+                            "False",
+                            Some("Unschedulable"),
+                            Some("waiting for preempted pods to terminate"),
+                            &ts,
+                        );
+                        stm.insert("conditions".to_string(), Value::Array(conds));
+                    }
+                    if let Some(md) = root.get_mut("metadata").and_then(Value::as_object_mut) {
+                        md.insert(
+                            "resourceVersion".to_string(),
+                            Value::String((store.current_revision() + 1).to_string()),
+                        );
+                    }
+                }
+                let k8s_key = format!("k8s/v1/pods/{ns}/{name}");
+                if let Ok(encoded) = serde_json::to_vec(&pending_upd) {
+                    let _ = store.put(k8s_key.into_bytes(), encoded);
+                }
+                return;
+            }
+            node
+        }
+        ScheduleDecision::Unschedulable(msg) => {
+            let already_marked = pod
+                .get("status")
+                .and_then(|s| s.get("conditions"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter().any(|c| {
+                        c.get("type").and_then(Value::as_str) == Some("PodScheduled")
+                            && c.get("status").and_then(Value::as_str) == Some("False")
+                            && c.get("reason").and_then(Value::as_str) == Some("Unschedulable")
+                    })
+                });
+            if !already_marked {
+                let mut updated = pod.clone();
+                if let Some(root) = updated.as_object_mut() {
+                    let status = root
+                        .entry("status".to_string())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(stm) = status.as_object_mut() {
+                        stm.entry("phase".to_string())
+                            .or_insert_with(|| Value::String("Pending".to_string()));
+                        let mut conds = stm
+                            .get("conditions")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        upsert_condition_with_reason(
+                            &mut conds,
+                            "PodScheduled",
+                            "False",
+                            Some("Unschedulable"),
+                            Some(&msg),
+                            &ts,
+                        );
+                        stm.insert("conditions".to_string(), Value::Array(conds));
+                    }
+                    if let Some(md) = root.get_mut("metadata").and_then(Value::as_object_mut) {
+                        md.insert(
+                            "resourceVersion".to_string(),
+                            Value::String((store.current_revision() + 1).to_string()),
+                        );
+                    }
+                }
+                let k8s_key = format!("k8s/v1/pods/{ns}/{name}");
+                if let Ok(encoded) = serde_json::to_vec(&updated) {
+                    let _ = store.put(k8s_key.into_bytes(), encoded);
+                }
+            }
+            return;
+        }
     };
 
     let mut updated = pod.clone();
-    let ts = now_rfc3339();
     if let Some(root) = updated.as_object_mut() {
         let spec = root
             .entry("spec".to_string())
@@ -1977,8 +2643,9 @@ pub(crate) fn delete_bridged_native_pod(store: &Store, ns: &str, name: &str) {
     let _ = store.delete(pod_containers_key(ns, name).as_bytes());
 }
 
-/// Schedules any pending unscheduled K8s Pods after a new Ready Node joins.
+/// Schedules any pending unscheduled K8s Pods (highest priority first) after a Node joins or Pod frees capacity.
 pub(crate) fn schedule_pending_pods(store: &Store, token_signer: &TokenSigner, api_port: u16) {
+    let mut pending: Vec<(i64, String, String, Value)> = Vec::new();
     for entry in store.list_prefix(b"k8s/v1/pods/") {
         let Ok(pod) = serde_json::from_slice::<Value>(&entry.value) else {
             continue;
@@ -2010,18 +2677,33 @@ pub(crate) fn schedule_pending_pods(store: &Store, token_signer: &TokenSigner, a
             .get("metadata")
             .and_then(|m| m.get("namespace"))
             .and_then(Value::as_str)
-            .unwrap_or("default");
-        if !crate::controllers::namespace_is_active(store, ns) {
+            .unwrap_or("default")
+            .to_string();
+        if !crate::controllers::namespace_is_active(store, &ns) {
             continue;
         }
         let Some(name) = pod
             .get("metadata")
             .and_then(|m| m.get("name"))
             .and_then(Value::as_str)
+            .map(ToString::to_string)
         else {
             continue;
         };
-        schedule_and_bridge_k8s_pod(store, token_signer, api_port, ns, name, &pod);
+        let prio = pod
+            .get("spec")
+            .and_then(|s| s.get("priority"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        pending.push((prio, ns, name, pod));
+    }
+    pending.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    for (_, ns, name, pod) in pending {
+        schedule_and_bridge_k8s_pod(store, token_signer, api_port, &ns, &name, &pod);
     }
 }
 

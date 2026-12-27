@@ -3852,6 +3852,12 @@ async fn dispatch_request(
                     let err = k8s_status_error(403, "Forbidden", &msg);
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
                 }
+                if let Some(ns_name) = ns
+                    && let Err(msg) = apply_and_validate_limit_ranges(store, ns_name, &mut obj)
+                {
+                    let err = k8s_status_error(403, "Forbidden", &msg);
+                    return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+                }
                 let qos = crate::pod_bridge::compute_pod_qos_class(&obj);
                 if let Some(root) = obj.as_object_mut() {
                     let st = root
@@ -3860,12 +3866,6 @@ async fn dispatch_request(
                     if let Some(stm) = st.as_object_mut() {
                         stm.insert("qosClass".to_string(), Value::String(qos.to_string()));
                     }
-                }
-                if let Some(ns_name) = ns
-                    && let Err(msg) = apply_and_validate_limit_ranges(store, ns_name, &mut obj)
-                {
-                    let err = k8s_status_error(403, "Forbidden", &msg);
-                    return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
                 }
             }
             if let Some(ns_name) = ns
@@ -3891,9 +3891,7 @@ async fn dispatch_request(
                     .and_then(|s| s.get("phase"))
                     .and_then(Value::as_str)
                     .is_some_and(|p| !p.is_empty());
-                if !has_phase
-                    && let Some(root) = obj.as_object_mut()
-                {
+                if !has_phase && let Some(root) = obj.as_object_mut() {
                     let st = root
                         .entry("status".to_string())
                         .or_insert_with(|| json!({}));
@@ -3908,9 +3906,7 @@ async fn dispatch_request(
                     .and_then(|s| s.get("phase"))
                     .and_then(Value::as_str)
                     .is_some_and(|p| !p.is_empty());
-                if !has_phase
-                    && let Some(root) = obj.as_object_mut()
-                {
+                if !has_phase && let Some(root) = obj.as_object_mut() {
                     let st = root
                         .entry("status".to_string())
                         .or_insert_with(|| json!({}));
@@ -4993,6 +4989,7 @@ fn sync_after_delete(
         }
         ("v1", "pods") => {
             delete_bridged_native_pod(&state.store, ns_name, name);
+            schedule_pending_pods(&state.store, &state.token_signer, state.listen_port);
             on_pod_deleted(
                 &state.store,
                 &state.config.endpoint_registry,
@@ -8412,7 +8409,6 @@ mod tests {
         )
         .await;
         assert_eq!(st_pol, 201, "policy create failed: {pol_resp}");
-
         // 4. CRUD on MutatingAdmissionPolicyBinding (v1).
         let binding_body = json!({
             "apiVersion": "admissionregistration.k8s.io/v1",
@@ -9843,7 +9839,8 @@ Connection: close
         });
 
         let ev = r#"{"apiVersion":"v1","kind":"Event","metadata":{"name":"ev-1"},"involvedObject":{"kind":"Pod","name":"target-pod","namespace":"default","uid":"uid-1"},"reason":"Started","message":"started","source":{"component":"eventTest"},"type":"Normal"}"#;
-        let (st, body) = http_req(addr, "POST", "/api/v1/namespaces/default/events", Some(ev)).await;
+        let (st, body) =
+            http_req(addr, "POST", "/api/v1/namespaces/default/events", Some(ev)).await;
         assert_eq!(st, 201, "{body}");
 
         let (st_list, body_list) = http_req(
@@ -9859,7 +9856,8 @@ Connection: close
 
         // Pod log with limitBytes=1 must truncate to 1 byte.
         let pod = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"log-limit-pod"},"spec":{"containers":[{"name":"app","image":"busybox:1.36"}]}}"#;
-        let (st_p, body_p) = http_req(addr, "POST", "/api/v1/namespaces/default/pods", Some(pod)).await;
+        let (st_p, body_p) =
+            http_req(addr, "POST", "/api/v1/namespaces/default/pods", Some(pod)).await;
         assert_eq!(st_p, 201, "{body_p}");
         let _ = store.put(
             b"pod_logs/default/log-limit-pod/app".to_vec(),
@@ -9885,4 +9883,223 @@ Connection: close
         assert_eq!(st_l2, 200, "{body_l2}");
         assert_eq!(body_l2, "line-1\nl");
 
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn limit_range_defaults_requests_from_explicit_limits_and_scheduler_enforces_predicates_and_preemption()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // 1. Register a single Ready node with 1000m CPU, 1Gi memory, label zone=a
+        let node = r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"sched-node-1","labels":{"zone":"a"}},"status":{"conditions":[{"type":"Ready","status":"True"}],"allocatable":{"cpu":"1000m","memory":"1Gi","pods":"10"}}}"#;
+        let (st_n, body_n) = http_req(addr, "POST", "/api/v1/nodes", Some(node)).await;
+        assert_eq!(st_n, 201, "{body_n}");
+
+        // 2. LimitRange with default=500m and defaultRequest=100m
+        let lr = r#"{"apiVersion":"v1","kind":"LimitRange","metadata":{"name":"lr-defaults"},"spec":{"limits":[{"type":"Container","default":{"cpu":"500m","memory":"500Mi","ephemeral-storage":"500Gi"},"defaultRequest":{"cpu":"100m","memory":"200Mi","ephemeral-storage":"200Gi"}}]}}"#;
+        let (st_lr, body_lr) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/limitranges",
+            Some(lr),
+        )
+        .await;
+        assert_eq!(st_lr, 201, "{body_lr}");
+
+        // Pod with explicit limits (300m) and no requests must inherit requests=300m (not 100m)
+        let partial_pod = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-partial"},"spec":{"containers":[{"name":"pause","image":"busybox:1.36","resources":{"limits":{"cpu":"300m","memory":"150Mi","ephemeral-storage":"150Gi"}}}]}}"#;
+        let (st_pp, body_pp) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(partial_pod),
+        )
+        .await;
+        assert_eq!(st_pp, 201, "{body_pp}");
+        let pp: Value = serde_json::from_str(&body_pp).unwrap();
+        assert_eq!(
+            pp["spec"]["containers"][0]["resources"]["requests"]["cpu"],
+            "300m"
+        );
+        assert_eq!(
+            pp["spec"]["containers"][0]["resources"]["requests"]["memory"],
+            "150Mi"
+        );
+        assert_eq!(
+            pp["spec"]["containers"][0]["resources"]["requests"]["ephemeral-storage"],
+            "150Gi"
+        );
+
+        // 3. NodeSelector non-matching pod must stay Pending with PodScheduled=False / Unschedulable
+        let unsel_pod = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-bad-sel"},"spec":{"nodeSelector":{"zone":"nope"},"containers":[{"name":"c","image":"busybox:1.36"}]}}"#;
+        let (st_u, body_u) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(unsel_pod),
+        )
+        .await;
+        assert_eq!(st_u, 201, "{body_u}");
+        let (_, get_u) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/pod-bad-sel",
+            None,
+        )
+        .await;
+        let u_val: Value = serde_json::from_str(&get_u).unwrap();
+        assert!(u_val["spec"]["nodeName"].is_null());
+        assert!(
+            u_val["status"]["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| {
+                    c["type"] == "PodScheduled"
+                        && c["status"] == "False"
+                        && c["reason"] == "Unschedulable"
+                })
+        );
+
+        // 4. HostPort conflict: 127.0.0.1:8080 TCP conflicts with 0.0.0.0:8080 TCP
+        let hp1 = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-hp-1"},"spec":{"containers":[{"name":"c","image":"busybox:1.36","ports":[{"containerPort":8080,"hostPort":8080,"hostIP":"127.0.0.1","protocol":"TCP"}]}]}}"#;
+        let (st_hp1, _) =
+            http_req(addr, "POST", "/api/v1/namespaces/default/pods", Some(hp1)).await;
+        assert_eq!(st_hp1, 201);
+        let (_, get_hp1) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/pod-hp-1",
+            None,
+        )
+        .await;
+        let hp1_val: Value = serde_json::from_str(&get_hp1).unwrap();
+        assert_eq!(hp1_val["spec"]["nodeName"], "sched-node-1");
+
+        let hp2 = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-hp-2"},"spec":{"containers":[{"name":"c","image":"busybox:1.36","ports":[{"containerPort":8080,"hostPort":8080,"hostIP":"0.0.0.0","protocol":"TCP"}]}]}}"#;
+        let (st_hp2, _) =
+            http_req(addr, "POST", "/api/v1/namespaces/default/pods", Some(hp2)).await;
+        assert_eq!(st_hp2, 201);
+        let (_, get_hp2) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/pod-hp-2",
+            None,
+        )
+        .await;
+        let hp2_val: Value = serde_json::from_str(&get_hp2).unwrap();
+        assert!(hp2_val["spec"]["nodeName"].is_null());
+
+        // 5. PriorityClass + Preemption with DisruptionTarget condition (finalizer keeps victim visible)
+        let pc_low = r#"{"apiVersion":"scheduling.k8s.io/v1","kind":"PriorityClass","metadata":{"name":"low-prio"},"value":100}"#;
+        let pc_high = r#"{"apiVersion":"scheduling.k8s.io/v1","kind":"PriorityClass","metadata":{"name":"high-prio"},"value":1000}"#;
+        let (st_pl, _) = http_req(
+            addr,
+            "POST",
+            "/apis/scheduling.k8s.io/v1/priorityclasses",
+            Some(pc_low),
+        )
+        .await;
+        let (st_ph, _) = http_req(
+            addr,
+            "POST",
+            "/apis/scheduling.k8s.io/v1/priorityclasses",
+            Some(pc_high),
+        )
+        .await;
+        assert_eq!(st_pl, 201);
+        assert_eq!(st_ph, 201);
+
+        // Clean up earlier bound pods so node has full 1000m CPU free
+        let _ = http_req(
+            addr,
+            "DELETE",
+            "/api/v1/namespaces/default/pods/pod-partial",
+            None,
+        )
+        .await;
+        let _ = http_req(
+            addr,
+            "DELETE",
+            "/api/v1/namespaces/default/pods/pod-hp-1",
+            None,
+        )
+        .await;
+        let _ = http_req(
+            addr,
+            "DELETE",
+            "/api/v1/namespaces/default/pods/pod-hp-2",
+            None,
+        )
+        .await;
+
+        let victim = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"victim-pod","finalizers":["example.com/hold"]},"spec":{"priorityClassName":"low-prio","containers":[{"name":"c","image":"busybox:1.36","resources":{"requests":{"cpu":"700m","memory":"100Mi"},"limits":{"cpu":"700m","memory":"100Mi"}}}]}}"#;
+        let (st_v, body_v) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(victim),
+        )
+        .await;
+        assert_eq!(st_v, 201, "{body_v}");
+        let (_, get_v1) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/victim-pod",
+            None,
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&get_v1).unwrap()["spec"]["nodeName"],
+            "sched-node-1"
+        );
+
+        // High-priority pod needs 700m -> preempts victim-pod and sets DisruptionTarget condition
+        let preemptor = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"preemptor-pod"},"spec":{"priorityClassName":"high-prio","containers":[{"name":"c","image":"busybox:1.36","resources":{"requests":{"cpu":"700m","memory":"100Mi"},"limits":{"cpu":"700m","memory":"100Mi"}}}]}}"#;
+        let (st_pr, body_pr) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(preemptor),
+        )
+        .await;
+        assert_eq!(st_pr, 201, "{body_pr}");
+
+        let (_, get_v2) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/victim-pod",
+            None,
+        )
+        .await;
+        let v2: Value = serde_json::from_str(&get_v2).unwrap();
+        assert!(
+            v2["status"]["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| {
+                    c["type"] == "DisruptionTarget"
+                        && c["status"] == "True"
+                        && c["reason"] == "PreemptionByScheduler"
+                }),
+            "expected DisruptionTarget condition on victim: {v2}"
+        );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
 }
