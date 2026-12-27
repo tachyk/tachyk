@@ -7,6 +7,7 @@ All notable changes are documented here. Format follows
 ## [Unreleased]
 
 ### Added
+- README: feature list entries for Horizontal Pod Autoscaling, WAL encryption at rest, VXLAN/WireGuard overlay peer sync and node pod CIDR allocation, and storage and log limits; bare-metal Kubernetes distribution benchmark tables (Scaleway Elastic Metal, Batch 1 and Batch 2); links to the Terraform/OpenTofu modules; CLI walkthrough version note; and release signature scope for `v0.3.0` and `v0.4.0`.
 - ClusterFuzzLite continuous fuzzing (`.clusterfuzzlite/`, `.github/workflows/cflite.yml`) with three `cargo-fuzz` targets in `fuzz/`: Kubernetes YAML manifest parsing, WAL frame and snapshot decoding, and CPU/memory quantity parsing.
 - Container image for `ghcr.io/tachyk/tachyk` (`Dockerfile`), built on pull requests and published from `main` and release tags by `.github/workflows/container.yml`, signed with Cosign keyless OIDC and carrying a GitHub SLSA build provenance attestation.
 - `.github/CODEOWNERS` assigning `@jhelbling` as the default code owner.
