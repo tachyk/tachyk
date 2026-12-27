@@ -255,6 +255,7 @@ pub async fn run_net_daemon(
     dns_bind: SocketAddr,
     proxy_bind: SocketAddr,
     proxy_service: Option<String>,
+    enable_sockmap: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tachyk_api::probe_and_apply_process_tuning(false);
     let caps = NetCapabilities::probe();
@@ -268,7 +269,17 @@ pub async fn run_net_daemon(
     let upstream_dns = discover_upstream_dns();
     let dns = DnsServer::bind_with_upstream(dns_bind, Arc::clone(&registry), upstream_dns)?;
     let dns_local = dns.local_addr();
-    let proxy = L4ProxyServer::bind(proxy_bind, Arc::clone(&registry), target_svc)?;
+    let sockmap_dp = if enable_sockmap {
+        Some(Arc::new(tachyk_net::SockmapDataplane::new(1024)))
+    } else {
+        None
+    };
+    let proxy = L4ProxyServer::bind_with_sockmap(
+        proxy_bind,
+        Arc::clone(&registry),
+        target_svc,
+        sockmap_dp.clone(),
+    )?;
     let svc_proxy = ServiceProxyReconciler::new(
         Arc::clone(&registry),
         ServiceProxyConfig {
@@ -278,14 +289,19 @@ pub async fn run_net_daemon(
         },
     );
 
+    let sockmap_mode = sockmap_dp.as_ref().map_or("disabled", |s| match s.mode() {
+        tachyk_net::SockmapMode::EbpfSockhash => "ebpf-sockhash",
+        tachyk_net::SockmapMode::UserspaceFallback => "splice-fallback",
+    });
     println!(
-        "tachyk net started: api={addr} dns={} (workers={}, tcp={}, upstream={:?}) proxy={} dataplane={} (cap_bpf={} cap_net_admin={} bpf_syscall={} reuseport_udp={} reuseport_tcp={} quickack={} splice={})",
+        "tachyk net started: api={addr} dns={} (workers={}, tcp={}, upstream={:?}) proxy={} dataplane={} service_dataplane={} sockmap={sockmap_mode} (cap_bpf={} cap_net_admin={} bpf_syscall={} reuseport_udp={} reuseport_tcp={} quickack={} splice={} rtnetlink={} nftables={})",
         dns_local,
         dns.worker_count(),
         dns.has_tcp(),
         upstream_dns,
         proxy.local_addr(),
         caps.active_dataplane,
+        caps.service_dataplane,
         caps.cap_bpf,
         caps.cap_net_admin,
         caps.bpf_syscall_ok,
@@ -293,6 +309,8 @@ pub async fn run_net_daemon(
         caps.reuseport_tcp,
         caps.quickack,
         caps.splice_available,
+        caps.rtnetlink_available,
+        caps.nftables_netlink_available,
     );
 
     let (stop_tx, _) = tokio::sync::broadcast::channel::<()>(1);

@@ -82,6 +82,9 @@ enum Commands {
         /// Best-effort mlockall() to lock process memory in RAM (non-fatal fallback if unprivileged).
         #[arg(long)]
         mlock: bool,
+        /// Enable Linux Landlock LSM self-sandboxing + PR_SET_NO_NEW_PRIVS after startup.
+        #[arg(long)]
+        landlock: bool,
         /// Disable Linux io_uring WAL backend (forces pwrite+fdatasync for A/B testing).
         #[arg(long)]
         disable_io_uring: bool,
@@ -279,6 +282,9 @@ enum Commands {
         /// Optional target service (<ns>/<name>) to route proxy traffic to.
         #[arg(long)]
         proxy_service: Option<String>,
+        /// Enable opt-in eBPF SOCKMAP / SK_MSG socket redirection with splice(2) fallback.
+        #[arg(long)]
+        sockmap: bool,
     },
     /// Benchmark In-Memory DNS QPS, Endpoint Convergence, and L4 Proxy throughput/latency.
     BenchNet {
@@ -470,6 +476,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             no_history,
             pin_cores,
             mlock,
+            landlock,
             disable_io_uring,
             node_id,
             raft_addr,
@@ -487,6 +494,28 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 tachyk_compat::node_cidr::NodeCidrConfig::new(&cluster_cidr, node_cidr_mask_size)?;
             tachyk_compat::node_cidr::configure_node_cidrs(node_cidr_cfg);
             let caps = tachyk_api::probe_and_apply_process_tuning(mlock);
+            if landlock {
+                let mut extra_ro = Vec::new();
+                if let Some(p) = &cli.tls_cert {
+                    extra_ro.push(p.clone());
+                }
+                if let Some(p) = &cli.tls_key {
+                    extra_ro.push(p.clone());
+                }
+                if let Some(p) = &tls_client_ca {
+                    extra_ro.push(p.clone());
+                }
+                let mut extra_rw = Vec::new();
+                if let Some(p) = &audit_log
+                    && let Some(parent) = p.parent()
+                {
+                    extra_rw.push(parent.to_path_buf());
+                }
+                let policy =
+                    tachyk_api::LandlockPolicy::for_serve(cli.data_dir.clone(), extra_ro, extra_rw);
+                let report = tachyk_api::apply_landlock_sandbox(&policy);
+                tachyk_api::record_landlock_enforced("serve", report.enforced);
+            }
             let endpoint = Endpoint::parse(&listen)?;
             let kms = tachyk_wal::kms_from_env()?;
             let wal_cfg = tachyk_wal::WalConfig {
@@ -796,11 +825,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             dns_bind,
             proxy_bind,
             proxy_service,
+            sockmap,
         } => {
             let addr = cli
                 .addr
                 .ok_or("--addr <uds|tcp> is required for tachyk net")?;
-            net_cli::run_net_daemon(addr, dns_bind, proxy_bind, proxy_service).await?;
+            net_cli::run_net_daemon(addr, dns_bind, proxy_bind, proxy_service, sockmap).await?;
         }
         Commands::BenchNet {
             dns_addr,

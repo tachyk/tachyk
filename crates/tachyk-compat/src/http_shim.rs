@@ -1170,6 +1170,9 @@ impl ShimMetrics {
             ("landlock", probes.landlock_abi > 0),
             ("psi", probes.psi),
             ("cgroups_v2", probes.cgroups_v2),
+            ("rtnetlink", probes.rtnetlink),
+            ("nftables", probes.nftables),
+            ("idmap", probes.idmap),
         ] {
             let v = u8::from(enabled);
             let _ = writeln!(
@@ -1181,6 +1184,13 @@ impl ShimMetrics {
         out.push_str("# HELP tachyk_landlock_abi_version Linux Landlock LSM ABI version (0 when unavailable).\n");
         out.push_str("# TYPE tachyk_landlock_abi_version gauge\n");
         let _ = writeln!(out, "tachyk_landlock_abi_version {}", probes.landlock_abi);
+        out.push_str("# HELP tachyk_landlock_enforced Whether Linux Landlock self-sandboxing is actively enforced (1=enforced, 0=disabled).\n");
+        out.push_str("# TYPE tachyk_landlock_enforced gauge\n");
+        let _ = writeln!(
+            out,
+            "tachyk_landlock_enforced{{component=\"serve\"}} {}",
+            u8::from(tachyk_agent::metrics::is_serve_landlock_enforced())
+        );
 
         let self_m = tachyk_agent::metrics::sample_process_self_metrics();
         out.push_str(
@@ -1209,6 +1219,33 @@ impl ShimMetrics {
             "tachyk_proxy_forward_bytes_total{{mode=\"userspace\"}} {}",
             proxy_m.userspace_bytes_total
         );
+        let (sockmap_redirs, sockmap_fallbacks) = tachyk_net::sockmap_global_metrics();
+        out.push_str("# HELP tachyk_sockmap_redirects_total Cumulative eBPF sockmap redirected packet estimates.\n");
+        out.push_str("# TYPE tachyk_sockmap_redirects_total counter\n");
+        let _ = writeln!(out, "tachyk_sockmap_redirects_total {sockmap_redirs}");
+        out.push_str(
+            "# HELP tachyk_sockmap_fallback_total Cumulative sockmap fallback packet estimates.\n",
+        );
+        out.push_str("# TYPE tachyk_sockmap_fallback_total counter\n");
+        let _ = writeln!(out, "tachyk_sockmap_fallback_total {sockmap_fallbacks}");
+        out.push_str("# HELP tachyk_service_dataplane_info Active service dataplane mode (value is always 1).\n");
+        out.push_str("# TYPE tachyk_service_dataplane_info gauge\n");
+        let _ = writeln!(
+            out,
+            "tachyk_service_dataplane_info{{mode=\"{}\"}} 1",
+            probes.service_dataplane
+        );
+        let (idmap_ok, idmap_chown) = tachyk_agent::idmap::volume_idmap_metrics();
+        out.push_str("# HELP tachyk_volume_idmap_total Cumulative volume fsGroup ownership operations by method.\n");
+        out.push_str("# TYPE tachyk_volume_idmap_total counter\n");
+        let _ = writeln!(
+            out,
+            "tachyk_volume_idmap_total{{result=\"idmap\"}} {idmap_ok}"
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_volume_idmap_total{{result=\"chown\"}} {idmap_chown}"
+        );
         out
     }
 }
@@ -1221,6 +1258,10 @@ struct ServeKernelProbeCache {
     landlock_abi: u32,
     psi: bool,
     cgroups_v2: bool,
+    rtnetlink: bool,
+    nftables: bool,
+    idmap: bool,
+    service_dataplane: &'static str,
 }
 
 static SERVE_KERNEL_PROBES: std::sync::OnceLock<ServeKernelProbeCache> = std::sync::OnceLock::new();
@@ -1237,6 +1278,10 @@ fn cached_serve_kernel_probes(wal_backend_name: &str) -> ServeKernelProbeCache {
             landlock_abi: tachyk_agent::metrics::probe_landlock_abi_version(),
             psi: tachyk_agent::metrics::probe_psi_available(),
             cgroups_v2: rt.cgroups_v2_mounted,
+            rtnetlink: net.rtnetlink_available,
+            nftables: net.nftables_netlink_available,
+            idmap: tachyk_agent::idmap::probe_idmapped_mounts_available(),
+            service_dataplane: net.service_dataplane,
         }
     })
 }

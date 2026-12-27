@@ -2,6 +2,7 @@ pub mod cni;
 pub mod dns;
 pub mod gateway;
 pub mod model;
+pub mod netlink;
 pub mod overlay;
 pub mod policy;
 pub mod probe;
@@ -23,6 +24,10 @@ pub use gateway::{
 pub use model::{
     AlignedAtomicUsize, EndpointTarget, LbPolicy, NetModelError, SERVICES_PREFIX, Service,
     service_key,
+};
+pub use netlink::{
+    NFPROTO_INET, NFPROTO_IPV4, NetlinkLink, NetlinkRouteV4, NftBatchBuilder, RtNetlinkClient,
+    probe_nf_tables_available, probe_rtnetlink_available,
 };
 pub use overlay::{
     DEFAULT_VXLAN_VNI, DEFAULT_WG_LISTEN_PORT, K8S_NODES_PREFIX, LinuxExecutor, OverlayBackend,
@@ -48,5 +53,5 @@ pub use registry::{
 pub use service_proxy::{ServiceProxyConfig, ServiceProxyReconciler, render_iptables_restore};
 pub use sockmap::{
     BpfInsn, SockKey, SockPolicy, SockmapDataplane, SockmapDescriptor, SockmapMetricsSnapshot,
-    SockmapMode, build_sk_msg_redirect_program, build_sockmap_descriptor,
+    SockmapMode, build_sk_msg_redirect_program, build_sockmap_descriptor, sockmap_global_metrics,
 };
