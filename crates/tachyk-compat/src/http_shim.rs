@@ -30,6 +30,7 @@ use crate::hpa::{HpaControllerState, spawn_hpa_controller};
 use crate::lifecycle::{
     FOREGROUND_DELETION_FINALIZER, PropagationPolicy, add_finalizer, cascade_delete_dependents,
     extract_owner_uids, extract_uid, has_deletion_timestamp, has_finalizers,
+    has_namespace_finalizers, remove_namespace_spec_finalizer,
     is_protected_namespace, orphan_dependents, purge_namespace_resources, set_deletion_timestamp,
     set_namespace_deletion_conditions, set_namespace_phase, try_finalize_foreground_owners,
     try_finalize_terminating_namespace,
@@ -527,6 +528,16 @@ fn parse_resource_route(path: &str) -> Option<ParsedRoute<'_>> {
 
 fn parse_group_tail<'a>(group: String, tail: &[&'a str]) -> Option<ParsedRoute<'a>> {
     match tail {
+        ["namespaces", name, sub @ ("status" | "finalize")] if group == "v1" => {
+            Some(ParsedRoute {
+                group,
+                plural: "namespaces",
+                namespace: None,
+                name: Some(name),
+                subresource: Some(sub),
+                subpath: None,
+            })
+        }
         ["namespaces", ns, plural] => Some(ParsedRoute {
             group,
             plural,
@@ -2246,9 +2257,7 @@ async fn dispatch_request(
                 if let Ok(hv) = HeaderValue::from_str(&etag) {
                     resp.headers_mut().insert("etag", hv);
                 }
-                return resp;
-            }
-            "/openapi/v3" => {
+                return resp;            }            "/openapi/v3" => {
                 let v = build_openapi_v3_index(&state.crds);
                 let bytes = serde_json::to_vec(&v).unwrap_or_default();
                 let etag = compute_openapi_etag(&bytes);
@@ -2257,8 +2266,7 @@ async fn dispatch_request(
                 if let Ok(hv) = HeaderValue::from_str(&etag) {
                     resp.headers_mut().insert("etag", hv);
                 }
-                return resp;
-            }
+                return resp;            }
             _ => {
                 if let Some(gv_path) = path.strip_prefix("/openapi/v3/") {
                     if let Some(v) = build_openapi_v3_gv(&state.crds, gv_path) {
@@ -2639,6 +2647,90 @@ async fn dispatch_request(
 
     let store = &state.store;
     if let Some(sub) = route.subresource {
+        if route.group == "v1" && route.plural == "namespaces" && sub == "finalize" {
+            let Some(name) = route.name else {
+                let err = k8s_status_error(400, "BadRequest", "namespace name is required");
+                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            };
+            if method != Method::PUT {
+                let err = k8s_status_error(405, "MethodNotAllowed", "method not allowed");
+                return json_value_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    &err,
+                    version,
+                    keep_alive,
+                );
+            }
+            let incoming: Value = match decode_request_body(
+                content_type.as_deref(),
+                &body_bytes,
+                "v1",
+                "Namespace",
+            ) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let err = k8s_status_error(400, "BadRequest", &msg);
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            };
+            let key = storage_key("v1", "namespaces", None, name);
+            let Some(existing_entry) = store.get(key.as_bytes()) else {
+                let err = k8s_status_error(
+                    404,
+                    "NotFound",
+                    &format!("namespaces \"{name}\" not found"),
+                );
+                return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+            };
+            let mut ns_obj: Value =
+                serde_json::from_slice(&existing_entry.value).unwrap_or_else(|_| json!({}));
+            if let Err(msg) =
+                check_resource_version_conflict(existing_entry.mod_revision, &ns_obj, &incoming)
+            {
+                let err = k8s_status_error(409, "Conflict", &msg);
+                return json_value_response(StatusCode::CONFLICT, &err, version, keep_alive);
+            }
+            let new_spec_fins = incoming
+                .get("spec")
+                .and_then(|s| s.get("finalizers"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(root) = ns_obj.as_object_mut() {
+                let spec = root
+                    .entry("spec".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(spec_map) = spec.as_object_mut() {
+                    if new_spec_fins.is_empty() {
+                        spec_map.remove("finalizers");
+                    } else {
+                        spec_map.insert("finalizers".to_string(), Value::Array(new_spec_fins));
+                    }
+                }
+            }
+            if has_deletion_timestamp(&ns_obj) && !has_namespace_finalizers(&ns_obj) {
+                let ts = rfc3339_now();
+                let finalized = finalize_object_deletion(
+                    &state,
+                    "v1",
+                    "namespaces",
+                    None,
+                    name,
+                    &key,
+                    &mut ns_obj,
+                    &ts,
+                );
+                if finalized {
+                    return json_value_response(StatusCode::OK, &ns_obj, version, keep_alive);
+                }
+            }
+            set_resource_version(&mut ns_obj, store.status().revision + 1);
+            let encoded = serde_json::to_vec(&ns_obj).unwrap_or_default();
+            if let Ok(rec) = store.put(key.into_bytes(), encoded) {
+                set_resource_version(&mut ns_obj, rec.revision);
+            }
+            return json_value_response(StatusCode::OK, &ns_obj, version, keep_alive);
+        }
         if sub == "proxy"
             && route.group == "v1"
             && route.plural == "nodes"
@@ -4175,10 +4267,8 @@ async fn dispatch_request(
                                         version,
                                         keep_alive,
                                     );
-                                }
-                                Err(msg) => {
-                                    let err = k8s_status_error(
-                                        500,
+                                }                                Err(msg) => {
+                                    let err = k8s_status_error(                                        500,
                                         "InternalError",
                                         &format!("conversion webhook failed: {msg}"),
                                     );
@@ -4269,8 +4359,7 @@ async fn dispatch_request(
             if is_review_endpoint && accepts_only_table(accept_header.as_deref()) {
                 let err = k8s_status_error(
                     406,
-                    "NotAcceptable",
-                    "only the following media types are accepted: application/json, application/vnd.kubernetes.protobuf",
+                    "NotAcceptable",                    "only the following media types are accepted: application/json, application/vnd.kubernetes.protobuf",
                 );
                 return json_value_response(StatusCode::NOT_ACCEPTABLE, &err, version, keep_alive);
             }
@@ -4609,6 +4698,20 @@ async fn dispatch_request(
                     .is_some_and(|p| !p.is_empty());
                 if !has_phase {
                     set_namespace_phase(&mut obj, "Active");
+                }
+                let has_spec_fins = obj
+                    .get("spec")
+                    .and_then(|s| s.get("finalizers"))
+                    .is_some();
+                if !has_spec_fins
+                    && let Some(root) = obj.as_object_mut()
+                {
+                    let spec = root
+                        .entry("spec".to_string())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(sm) = spec.as_object_mut() {
+                        sm.insert("finalizers".to_string(), json!(["kubernetes"]));
+                    }
                 }
             }
             if route.group == "v1" && route.plural == "persistentvolumeclaims" {
@@ -5081,7 +5184,12 @@ async fn dispatch_request(
                 let ts = rfc3339_now();
                 populate_crd_status(&mut obj, &ts);
             }
-            if has_deletion_timestamp(&obj) && !has_finalizers(&obj) {
+            let has_active_fins = if route.group == "v1" && route.plural == "namespaces" {
+                has_namespace_finalizers(&obj)
+            } else {
+                has_finalizers(&obj)
+            };
+            if has_deletion_timestamp(&obj) && !has_active_fins {
                 let ts = rfc3339_now();
                 let finalized = finalize_object_deletion(
                     &state,
@@ -5432,7 +5540,12 @@ async fn dispatch_request(
                 let ts = rfc3339_now();
                 populate_crd_status(&mut obj, &ts);
             }
-            if !created && has_deletion_timestamp(&obj) && !has_finalizers(&obj) {
+            let has_active_fins = if route.group == "v1" && route.plural == "namespaces" {
+                has_namespace_finalizers(&obj)
+            } else {
+                has_finalizers(&obj)
+            };
+            if !created && has_deletion_timestamp(&obj) && !has_active_fins {
                 let ts = rfc3339_now();
                 let finalized = finalize_object_deletion(
                     &state,
@@ -5621,7 +5734,10 @@ async fn dispatch_request(
                 set_namespace_phase(&mut obj, "Terminating");
                 let remaining =
                     purge_namespace_resources(store, &state.crds, &state.admission, name, &ts);
-                if has_finalizers(&obj) || remaining > 0 {
+                if remaining == 0 {
+                    remove_namespace_spec_finalizer(&mut obj, "kubernetes");
+                }
+                if has_namespace_finalizers(&obj) || remaining > 0 {
                     set_namespace_deletion_conditions(&mut obj, &ts, remaining);
                     let encoded = serde_json::to_vec(&obj).unwrap_or_default();
                     let rec = match store.put(key.into_bytes(), encoded) {
@@ -5806,7 +5922,10 @@ async fn dispatch_request(
                         &obj_name,
                         &ts,
                     );
-                    if has_finalizers(&obj) || remaining > 0 {
+                    if remaining == 0 {
+                        remove_namespace_spec_finalizer(&mut obj, "kubernetes");
+                    }
+                    if has_namespace_finalizers(&obj) || remaining > 0 {
                         let encoded = serde_json::to_vec(&obj).unwrap_or_default();
                         let rec = match store.put(entry.key.clone(), encoded) {
                             Ok(rec) => rec,
@@ -6167,11 +6286,9 @@ fn sync_after_delete(
     ts: &str,
 ) {
     if let Some(ns_name) = ns {
-        reconcile_resource_quotas(&state.store, ns_name);
-        if group == "v1" && plural == "pods" {
+        reconcile_resource_quotas(&state.store, ns_name);        if group == "v1" && plural == "pods" {
             reconcile_pdbs_in_namespace(&state.store, ns_name);
-        }
-    }
+        }    }
     if group == "v1" && plural == "nodes" {
         reconcile_on_node_event(&state.store, &state.config.endpoint_registry, ts);
         return;
@@ -6290,8 +6407,7 @@ fn finalize_object_deletion(
     if group == ADMISSION_GROUP_VERSION || group == ADMISSION_BETA_GROUP_VERSION {
         state.admission.remove_by_name(plural, name);
     }
-    if group == CRD_GROUP_VERSION && plural == CRD_PLURAL {
-        state.crds.remove_by_crd_name(name);
+    if group == CRD_GROUP_VERSION && plural == CRD_PLURAL {        state.crds.remove_by_crd_name(name);
     }
     sync_after_delete(state, group, plural, ns, name, obj, ts);
     if let Some(uid) = deleted_uid {
@@ -8277,12 +8393,10 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout(Duration::from_millis(200), watch.read(&mut tmp)).await {
-                Ok(Ok(n)) if n > 0 => {
-                    buf.extend_from_slice(&tmp[..n]);
+                Ok(Ok(n)) if n > 0 => {                    buf.extend_from_slice(&tmp[..n]);
                     let text = String::from_utf8_lossy(&buf);
                     if !live_posted && text.contains("k8s.io/initial-events-end") {
-                        live_posted = true;
-                        let (st, _) = http_req(
+                        live_posted = true;                        let (st, _) = http_req(
                             addr,
                             "POST",
                             "/api/v1/namespaces/default/configmaps",
@@ -8399,8 +8513,7 @@ mod tests {
         // 3. JSON CRUD for ClusterRole, ClusterRoleBinding, Role, RoleBinding
         let (st, cr_body) = http_req(
             addr,
-            "POST",
-            "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+            "POST",            "/apis/rbac.authorization.k8s.io/v1/clusterroles",
             Some(r#"{"metadata":{"name":"conformance-role"},"rules":[{"apiGroups":["*"],"resources":["*"],"verbs":["*"]}]}"#),
         )
         .await;
@@ -10278,13 +10391,11 @@ mod tests {
         }
 
         let (st, cert_list) = http_req(addr, "GET", "/apis/certificates.k8s.io/v1", None).await;
-        assert_eq!(st, 200);
-        assert!(cert_list.contains("clustertrustbundles"));
+        assert_eq!(st, 200);        assert!(cert_list.contains("clustertrustbundles"));
         assert!(cert_list.contains("podcertificaterequests"));
 
         let (st, res_list) = http_req(addr, "GET", "/apis/resource.k8s.io/v1", None).await;
-        assert_eq!(st, 200);
-        assert!(res_list.contains("deviceclasses"));
+        assert_eq!(st, 200);        assert!(res_list.contains("deviceclasses"));
         assert!(res_list.contains("devicetaintrules"));
 
         let (st, storage_list) = http_req(addr, "GET", "/apis/storage.k8s.io/v1", None).await;
@@ -10399,8 +10510,7 @@ mod tests {
         let (st, body) = http_req(
             addr,
             "POST",
-            "/api/v1/namespaces/default/pods",
-            Some(pod_default),
+            "/api/v1/namespaces/default/pods",            Some(pod_default),
         )
         .await;
         assert_eq!(st, 201, "{body}");
@@ -12279,14 +12389,12 @@ Connection: close
             })
             .await;
         });
-
         for i in 0..5 {
             let name = format!("item-{i:02}");
             let body = serde_json::json!({
                 "apiVersion": "v1",
                 "kind": "ConfigMap",
-                "metadata": { "name": name, "namespace": "default" },
-                "data": { "k": i.to_string() }
+                "metadata": { "name": name, "namespace": "default" },                "data": { "k": i.to_string() }
             })
             .to_string();
             let (code, _) = http_req(
@@ -12452,6 +12560,69 @@ Connection: close
             updated["metadata"]["generation"], 1,
             "empty Pod PUT must keep generation at 1"
         );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn namespace_finalize_subresource_manages_spec_finalizers_and_deletion() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces",
+            Some(r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"fin-ns"}}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "create ns: {body}");
+
+        let (code, body) = http_req(
+            addr,
+            "PUT",
+            "/api/v1/namespaces/fin-ns/finalize",
+            Some(r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"fin-ns"},"spec":{"finalizers":["kubernetes","e2e.example.com/fakeFinalizer"]}}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "add spec finalizer: {body}");
+        let ns: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            ns["spec"]["finalizers"],
+            json!(["kubernetes", "e2e.example.com/fakeFinalizer"])
+        );
+
+        let (code, body) = http_req(addr, "DELETE", "/api/v1/namespaces/fin-ns", None).await;
+        assert_eq!(code, 200, "delete ns with spec finalizer: {body}");
+        let ns: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(ns["status"]["phase"], "Terminating");
+        assert!(ns["metadata"]["deletionTimestamp"].is_string());
+        assert_eq!(ns["spec"]["finalizers"], json!(["e2e.example.com/fakeFinalizer"]));
+
+        let (code, _) = http_req(addr, "GET", "/api/v1/namespaces/fin-ns", None).await;
+        assert_eq!(code, 200, "terminating ns must remain while spec finalizer exists");
+
+        let (code, body) = http_req(
+            addr,
+            "PUT",
+            "/api/v1/namespaces/fin-ns/finalize",
+            Some(r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"fin-ns"},"spec":{"finalizers":[]}}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "clear spec finalizer: {body}");
+
+        let (code, _) = http_req(addr, "GET", "/api/v1/namespaces/fin-ns", None).await;
+        assert_eq!(code, 404, "ns must be removed once spec finalizers clear");
 
         let _ = tx.send(());
         let _ = srv.await;
