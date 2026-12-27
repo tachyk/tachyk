@@ -1516,6 +1516,7 @@ dependencies = [
  "bytes",
  "flate2",
  "libc",
+ "parking_lot",
  "reqwest",
  "rustls",
  "serde",

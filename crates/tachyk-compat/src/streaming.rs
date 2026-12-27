@@ -392,23 +392,42 @@ fn resolve_container_log_info(
     Some((path, terminated))
 }
 
-fn format_file_log_bytes(raw: &str, tail_lines: Option<usize>) -> String {
+fn truncate_log_bytes(s: String, limit_bytes: Option<usize>) -> String {
+    let Some(limit) = limit_bytes else {
+        return s;
+    };
+    if s.len() <= limit {
+        return s;
+    }
+    let mut end = limit;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn format_file_log_bytes(
+    raw: &str,
+    tail_lines: Option<usize>,
+    limit_bytes: Option<usize>,
+) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    let Some(n) = tail_lines else {
-        return raw.to_string();
+    let out = match tail_lines {
+        None => raw.to_string(),
+        Some(0) => String::new(),
+        Some(n) => {
+            let lines: Vec<&str> = raw.lines().collect();
+            let start = lines.len().saturating_sub(n);
+            let mut joined = lines[start..].join("\n");
+            if !joined.is_empty() {
+                joined.push('\n');
+            }
+            joined
+        }
     };
-    if n == 0 {
-        return String::new();
-    }
-    let lines: Vec<&str> = raw.lines().collect();
-    let start = lines.len().saturating_sub(n);
-    let mut out = lines[start..].join("\n");
-    if !out.is_empty() {
-        out.push('\n');
-    }
-    out
+    truncate_log_bytes(out, limit_bytes)
 }
 
 pub(crate) async fn handle_pod_log(
@@ -431,6 +450,9 @@ pub(crate) async fn handle_pod_log(
     }
 
     let container = query.get("container").map(String::as_str);
+    let limit_bytes = query
+        .get("limitBytes")
+        .and_then(|v| v.parse::<usize>().ok());
     let log_query = LogQuery {
         tail_lines: query.get("tailLines").and_then(|v| v.parse::<usize>().ok()),
         since_seconds: query
@@ -557,7 +579,7 @@ pub(crate) async fn handle_pod_log(
                     )
                     .unwrap_or_default()
                 };
-                let body_text = format_file_log_bytes(&raw, tail_lines);
+                let body_text = format_file_log_bytes(&raw, tail_lines, limit_bytes);
                 if !body_text.is_empty() {
                     let payload = send_chunk(body_text.as_bytes());
                     let _ = write_ws_frame(&mut ws, opcode, &payload).await;
@@ -608,7 +630,7 @@ pub(crate) async fn handle_pod_log(
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .or_else(|| read_synced_pod_log(store, ns, name, container))
                 .unwrap_or_default();
-            let body_text = format_file_log_bytes(&raw, log_query.tail_lines);
+            let body_text = format_file_log_bytes(&raw, log_query.tail_lines, limit_bytes);
             let len = body_text.len();
             let mut resp = Response::new(ShimBody::Full(Some(Bytes::from(body_text))));
             *resp.status_mut() = StatusCode::OK;
@@ -643,6 +665,7 @@ pub(crate) async fn handle_pod_log(
                         .map(String::into_bytes)
                         .unwrap_or_default()
                 };
+            let mut remaining = limit_bytes;
             let mut offset = 0usize;
             let initial = read_current(
                 &store_clone,
@@ -654,8 +677,14 @@ pub(crate) async fn handle_pod_log(
             if !initial.is_empty() {
                 offset = initial.len();
                 let text = String::from_utf8_lossy(&initial);
-                let out = format_file_log_bytes(&text, tail_lines);
+                let out = format_file_log_bytes(&text, tail_lines, remaining);
+                if let Some(ref mut rem) = remaining {
+                    *rem = rem.saturating_sub(out.len());
+                }
                 if !out.is_empty() && tx.send(Bytes::from(out)).await.is_err() {
+                    return;
+                }
+                if remaining == Some(0) {
                     return;
                 }
             }
@@ -669,9 +698,22 @@ pub(crate) async fn handle_pod_log(
                     cname_owned.as_deref(),
                 );
                 if bytes.len() > offset {
-                    let chunk = Bytes::copy_from_slice(&bytes[offset..]);
+                    let mut slice = &bytes[offset..];
                     offset = bytes.len();
+                    if let Some(ref mut rem) = remaining {
+                        if *rem == 0 {
+                            return;
+                        }
+                        if slice.len() > *rem {
+                            slice = &slice[..*rem];
+                        }
+                        *rem = rem.saturating_sub(slice.len());
+                    }
+                    let chunk = Bytes::copy_from_slice(slice);
                     if tx.send(chunk).await.is_err() {
+                        return;
+                    }
+                    if remaining == Some(0) {
                         return;
                     }
                 }
@@ -720,7 +762,7 @@ pub(crate) async fn handle_pod_log(
         && let Some(raw) = read_synced_pod_log(store, ns, name, container)
         && !raw.is_empty()
     {
-        let body_text = format_file_log_bytes(&raw, log_query.tail_lines);
+        let body_text = format_file_log_bytes(&raw, log_query.tail_lines, limit_bytes);
         let len = body_text.len();
         let mut resp = Response::new(ShimBody::Full(Some(Bytes::from(body_text))));
         *resp.status_mut() = StatusCode::OK;
@@ -769,19 +811,22 @@ pub(crate) async fn handle_pod_log(
         return resp;
     }
 
-    let body_text = match buf {
-        Some(b) => {
-            let lines = b.query(&log_query);
-            if lines.is_empty() {
-                String::new()
-            } else {
-                let mut s = lines.join("\n");
-                s.push('\n');
-                s
+    let body_text = truncate_log_bytes(
+        match buf {
+            Some(b) => {
+                let lines = b.query(&log_query);
+                if lines.is_empty() {
+                    String::new()
+                } else {
+                    let mut s = lines.join("\n");
+                    s.push('\n');
+                    s
+                }
             }
-        }
-        None => String::new(),
-    };
+            None => String::new(),
+        },
+        limit_bytes,
+    );
 
     let mut resp = Response::new(ShimBody::Full(Some(Bytes::from(body_text))));
     *resp.status_mut() = StatusCode::OK;
