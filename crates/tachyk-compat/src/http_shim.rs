@@ -1168,6 +1168,8 @@ impl ShimMetrics {
             ("splice", probes.splice),
             ("sockmap", probes.sockmap),
             ("landlock", probes.landlock_abi > 0),
+            ("seccomp", probes.seccomp),
+            ("tcp_fastopen", probes.tcp_fastopen),
             ("psi", probes.psi),
             ("cgroups_v2", probes.cgroups_v2),
             ("rtnetlink", probes.rtnetlink),
@@ -1190,6 +1192,13 @@ impl ShimMetrics {
             out,
             "tachyk_landlock_enforced{{component=\"serve\"}} {}",
             u8::from(tachyk_agent::metrics::is_serve_landlock_enforced())
+        );
+        out.push_str("# HELP tachyk_seccomp_enforced Whether Linux Seccomp-BPF syscall filtering is actively enforced (1=enforced, 0=disabled).\n");
+        out.push_str("# TYPE tachyk_seccomp_enforced gauge\n");
+        let _ = writeln!(
+            out,
+            "tachyk_seccomp_enforced{{component=\"serve\"}} {}",
+            u8::from(tachyk_agent::metrics::is_serve_seccomp_enforced())
         );
 
         let self_m = tachyk_agent::metrics::sample_process_self_metrics();
@@ -1246,6 +1255,17 @@ impl ShimMetrics {
             out,
             "tachyk_volume_idmap_total{{result=\"chown\"}} {idmap_chown}"
         );
+        let (cg_ok, cg_fb) = tachyk_agent::cgroup::cgroup_enforcement_totals();
+        out.push_str("# HELP tachyk_cgroup_enforcements_total Cumulative cgroup v2 resource limit enforcement operations by outcome.\n");
+        out.push_str("# TYPE tachyk_cgroup_enforcements_total counter\n");
+        let _ = writeln!(
+            out,
+            "tachyk_cgroup_enforcements_total{{result=\"enforced\"}} {cg_ok}"
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_cgroup_enforcements_total{{result=\"fallback\"}} {cg_fb}"
+        );
         out
     }
 }
@@ -1256,6 +1276,8 @@ struct ServeKernelProbeCache {
     splice: bool,
     sockmap: bool,
     landlock_abi: u32,
+    seccomp: bool,
+    tcp_fastopen: bool,
     psi: bool,
     cgroups_v2: bool,
     rtnetlink: bool,
@@ -1276,6 +1298,8 @@ fn cached_serve_kernel_probes(wal_backend_name: &str) -> ServeKernelProbeCache {
             splice: net.splice_available,
             sockmap: net.cap_bpf && net.cap_net_admin && net.bpf_syscall_ok,
             landlock_abi: tachyk_agent::metrics::probe_landlock_abi_version(),
+            seccomp: tachyk_agent::metrics::probe_seccomp_available(),
+            tcp_fastopen: tachyk_agent::metrics::probe_tcp_fastopen_available(),
             psi: tachyk_agent::metrics::probe_psi_available(),
             cgroups_v2: rt.cgroups_v2_mounted,
             rtnetlink: net.rtnetlink_available,
