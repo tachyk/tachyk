@@ -414,7 +414,7 @@ pub(crate) enum ApplyError {
 
 pub(crate) fn parse_patch_payload(kind: PatchKind, body: &[u8]) -> Result<Value, String> {
     match kind {
-        PatchKind::ApplyYaml => serde_yaml::from_slice(body).map_err(|e| e.to_string()),
+        PatchKind::ApplyYaml => serde_saphyr::from_slice(body).map_err(|e| e.to_string()),
         PatchKind::JsonPatch
         | PatchKind::MergePatch
         | PatchKind::StrategicMergePatch

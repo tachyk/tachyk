@@ -152,9 +152,33 @@ tachyk license verify /etc/tachyk/license.json
 tachyk serve --dashboard 127.0.0.1:8080
 ```
 
+## Container Image
+
+Each push to `main` and each release tag publishes a container image to the GitHub Container Registry:
+
+```sh
+docker pull ghcr.io/tachyk/tachyk:main
+docker run --rm ghcr.io/tachyk/tachyk:main --help
+```
+
+Images are signed with Cosign keyless OIDC and carry a GitHub SLSA build provenance attestation:
+
+```sh
+cosign verify ghcr.io/tachyk/tachyk:main --certificate-identity-regexp='https://github.com/tachyk/tachyk/.github/workflows/container.yml@refs/(heads/main|tags/.*)' --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
+gh attestation verify oci://ghcr.io/tachyk/tachyk:main --repo tachyk/tachyk
+```
+
+## Fuzzing
+
+`fuzz/` contains `cargo-fuzz` targets for Kubernetes YAML parsing, WAL and snapshot decoding, and quantity parsing. ClusterFuzzLite builds and runs them on every pull request and on a daily schedule. To run a target locally:
+
+```sh
+cargo +nightly fuzz run parse_k8s_yaml
+```
+
 ## Verifying Release Signatures
 
-Every release tarball, `SHA256SUMS`, `SHA256SUMS-darwin`, and the SPDX SBOM (`tachyk-<tag>-sbom.spdx.json`) is signed with Sigstore Cosign using keyless GitHub Actions OIDC. Each file ships with a `<file>.sigstore.json` bundle. Tarballs and checksum files also carry GitHub SLSA build provenance attestations.
+Every release tarball, `SHA256SUMS`, `SHA256SUMS-darwin`, the SPDX SBOM (`tachyk-<tag>-sbom.spdx.json`), the CycloneDX SBOM, and the SLSA provenance file (`tachyk-<version>.intoto.jsonl`) is signed with Sigstore Cosign using keyless GitHub Actions OIDC. Each file ships with a `<file>.sigstore.json` bundle. Tarballs and checksum files also carry GitHub SLSA build provenance attestations.
 
 Verify the Cosign signature (replace `<tag>`, for example `v0.3.0`):
 

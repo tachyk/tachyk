@@ -1,0 +1,36 @@
+[package]
+name = "tachyk-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tachyk-compat = { path = "../crates/tachyk-compat" }
+tachyk-wal = { path = "../crates/tachyk-wal" }
+
+[[bin]]
+name = "parse_k8s_yaml"
+path = "fuzz_targets/parse_k8s_yaml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_wal_frames"
+path = "fuzz_targets/decode_wal_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_quantities"
+path = "fuzz_targets/parse_quantities.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
