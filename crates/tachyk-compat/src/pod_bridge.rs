@@ -1052,6 +1052,7 @@ fn evaluate_scheduling_for_pod(
     let bound_by_node = collect_active_bound_pods_by_node(store, ns, name);
 
     let mut static_candidates: Vec<(String, NodeAllocatable)> = Vec::new();
+    let mut fitting_candidates: Vec<(usize, String)> = Vec::new();
     let mut failure_reasons: Vec<String> = Vec::new();
 
     for (nname, node) in &nodes {
@@ -1074,12 +1075,19 @@ fn evaluate_scheduling_for_pod(
         let alloc = node_allocatable_limits(node);
         let bound = bound_by_node.get(nname).map(Vec::as_slice).unwrap_or(&[]);
         match node_fits_dynamic(alloc, bound, req_cpu, req_mem, &req_ports) {
-            Ok(()) => return ScheduleDecision::Bind(nname.clone()),
+            Ok(()) => fitting_candidates.push((bound.len(), nname.clone())),
             Err(reason) => {
                 failure_reasons.push(reason.to_string());
                 static_candidates.push((nname.clone(), alloc));
             }
         }
+    }
+
+    if let Some((_, best_node)) = fitting_candidates
+        .into_iter()
+        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+    {
+        return ScheduleDecision::Bind(best_node);
     }
 
     let preemption_policy = pod
@@ -6417,5 +6425,61 @@ mod tests {
             0
         );
         assert!(store.get(b"k8s/v1/pods/default/pod-2").is_some());
+    }
+
+    #[test]
+    fn scheduler_balances_pods_across_ready_nodes_by_active_pod_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        for name in ["node-a", "node-b"] {
+            let node = json!({
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": { "name": name },
+                "status": {
+                    "allocatable": { "cpu": "4", "memory": "8Gi", "pods": "110" },
+                    "conditions": [{ "type": "Ready", "status": "True" }]
+                }
+            });
+            store
+                .put(
+                    format!("k8s/v1/nodes/_cluster/{name}").into_bytes(),
+                    serde_json::to_vec(&node).unwrap(),
+                )
+                .unwrap();
+        }
+        let pod1 = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "p1", "namespace": "default" },
+            "spec": { "containers": [{ "name": "c", "image": "busybox" }] }
+        });
+        let first = match evaluate_scheduling_for_pod(&store, "default", "p1", &pod1) {
+            ScheduleDecision::Bind(n) => n,
+            _ => panic!("expected Bind"),
+        };
+        assert_eq!(first, "node-a");
+
+        let mut bound_p1 = pod1.clone();
+        bound_p1["spec"]["nodeName"] = json!(first);
+        bound_p1["status"] = json!({ "phase": "Running" });
+        store
+            .put(
+                b"k8s/v1/pods/default/p1".to_vec(),
+                serde_json::to_vec(&bound_p1).unwrap(),
+            )
+            .unwrap();
+
+        let pod2 = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "p2", "namespace": "default" },
+            "spec": { "containers": [{ "name": "c", "image": "busybox" }] }
+        });
+        let second = match evaluate_scheduling_for_pod(&store, "default", "p2", &pod2) {
+            ScheduleDecision::Bind(n) => n,
+            _ => panic!("expected Bind"),
+        };
+        assert_eq!(second, "node-b");
     }
 }
