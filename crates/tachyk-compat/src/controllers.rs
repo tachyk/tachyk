@@ -4208,7 +4208,12 @@ mod tests {
         // Deleting the object prevents put_existing_json from resurrecting it.
         let _ = store.delete(rc_key.as_bytes());
         let mut stale = updated;
-        assert!(!put_existing_json(&store, &rc_key, "uid-rc-100", &mut stale));
+        assert!(!put_existing_json(
+            &store,
+            &rc_key,
+            "uid-rc-100",
+            &mut stale
+        ));
         assert!(get_json(&store, &rc_key).is_none());
     }
 }

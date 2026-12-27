@@ -2222,8 +2222,12 @@ pub(crate) async fn proxy_apiservice_request(
         let client_cfg = tachyk_security::build_ca_client_tls_config(pem)
             .map_err(|e| (500u16, format!("build APIService TLS config: {e}")))?;
         let connector = tokio_rustls::TlsConnector::from(client_cfg);
-        let sni = rustls::pki_types::ServerName::try_from(sni_name.clone())
-            .map_err(|e| (500u16, format!("invalid APIService TLS SNI '{sni_name}': {e}")))?;
+        let sni = rustls::pki_types::ServerName::try_from(sni_name.clone()).map_err(|e| {
+            (
+                500u16,
+                format!("invalid APIService TLS SNI '{sni_name}': {e}"),
+            )
+        })?;
         let mut tls_stream = connector
             .connect(sni, tcp)
             .await
@@ -2252,7 +2256,12 @@ pub(crate) async fn proxy_apiservice_request(
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|i| i + 4)
-        .ok_or_else(|| (502u16, "malformed HTTP response from APIService".to_string()))?;
+        .ok_or_else(|| {
+            (
+                502u16,
+                "malformed HTTP response from APIService".to_string(),
+            )
+        })?;
     let headers_str = std::str::from_utf8(&resp_bytes[..body_start]).unwrap_or("");
     let status_code: u16 = headers_str
         .lines()

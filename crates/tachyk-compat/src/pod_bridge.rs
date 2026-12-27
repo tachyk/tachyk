@@ -652,7 +652,8 @@ fn pod_tolerates_node_taints(node: &Value, pod: &Value) -> bool {
 /// (evaluated as the minimum across all matching NoExecute taints on the node) have elapsed.
 #[derive(Default)]
 pub(crate) struct NoExecuteTaintManager {
-    taint_first_seen: parking_lot::Mutex<std::collections::HashMap<(String, String, String), std::time::Instant>>,
+    taint_first_seen:
+        parking_lot::Mutex<std::collections::HashMap<(String, String, String), std::time::Instant>>,
 }
 
 impl NoExecuteTaintManager {
@@ -869,7 +870,10 @@ pub(crate) fn reconcile_no_execute_taints(
                 .is_some_and(|a| !a.is_empty());
             if has_fins {
                 if let Some(md) = pod.get_mut("metadata").and_then(Value::as_object_mut) {
-                    md.insert("deletionTimestamp".to_string(), Value::String(ts.to_string()));
+                    md.insert(
+                        "deletionTimestamp".to_string(),
+                        Value::String(ts.to_string()),
+                    );
                     md.insert(
                         "resourceVersion".to_string(),
                         Value::String((store.status().revision + 1).to_string()),

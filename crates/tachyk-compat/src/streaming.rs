@@ -317,6 +317,7 @@ impl WsFrameReader {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn read_ws_frame<R>(io: &mut R) -> std::io::Result<Option<(u8, Vec<u8>)>>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -1938,14 +1939,11 @@ where
     let mut tcp = match primary_connect {
         Ok(Ok(s)) => s,
         primary_err => {
-            let localhost_addr =
-                SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port);
+            let localhost_addr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port);
             if target_addr != localhost_addr
-                && let Ok(Ok(s)) = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    TcpStream::connect(localhost_addr),
-                )
-                .await
+                && let Ok(Ok(s)) =
+                    tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(localhost_addr))
+                        .await
             {
                 s
             } else {
@@ -3192,8 +3190,14 @@ mod exec_tests {
         srv_task.await.unwrap();
 
         let stdout_str = String::from_utf8_lossy(&got_stdout);
-        assert!(stdout_str.contains("abcd1234"), "stdout missing stdin: {stdout_str}");
-        assert!(stdout_str.contains("stdin closed"), "stdout missing close echo: {stdout_str}");
+        assert!(
+            stdout_str.contains("abcd1234"),
+            "stdout missing stdin: {stdout_str}"
+        );
+        assert!(
+            stdout_str.contains("stdin closed"),
+            "stdout missing close echo: {stdout_str}"
+        );
         let st: Value = serde_json::from_str(&got_status).unwrap();
         assert_eq!(st["status"], "Failure");
         assert_eq!(st["reason"], "NonZeroExitCode");
