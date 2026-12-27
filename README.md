@@ -19,13 +19,17 @@ State lives in memory and is made durable by an async group-commit WAL on
 - Kubernetes 1.38 HTTP/1.1 + HTTP/2 shim: core/`apps/v1`/`batch/v1` resources, dynamic CRDs (`apiextensions.k8s.io/v1`), Server-Side Apply, `/status`, `/openapi/v2`, admission webhooks + in-process Rust CEL, and 58/58 live API conformance checks passing
 - OCI runtime support (`crun`, `runc`) with standard volumes, CSI lifecycle, `initContainers`, probes, `logs`/`exec`/`port-forward`, `NetworkPolicy`, Gateway API, and eBPF `SOCKMAP` dataplane
 - Advanced scheduler constraints: node/pod affinities, `PreferNoSchedule` taints, topology spread, and GPU resource accounting (`nvidia.com/gpu`, `amd.com/gpu`)
+- Horizontal Pod Autoscaling: active `HorizontalPodAutoscaler` reconciler for `autoscaling/v1` and `autoscaling/v2`, driven by the `metrics.k8s.io/v1beta1` resource metrics API
+- Encryption at rest: KMS envelope encryption (AES-256-GCM) for WAL segments and snapshots, with a pluggable `KmsProvider` (Vault Transit, cloud KMS, PKCS#11 HSM) and KEK rotation
+- Multi-node pod networking: VXLAN or WireGuard overlay peer sync (`--overlay-mode vxlan|wireguard`) and per-node `spec.podCIDR` allocation from the cluster pod CIDR for pod IPAM
+- Storage and log limits (`/log` `limitBytes`, PV/PVC status, `fsGroup`, shared `emptyDir`), scheduling predicates, `LimitRange` defaulting and preemption, and `metrics.k8s.io/v1beta1` node and pod resource metrics
 - mTLS (TLS 1.3 via `aws-lc-rs`) + K8s RBAC, Prometheus `/metrics`, Cosign/SLSA signed releases, and a read-only `tachyk OS` UKI + `composefs` appliance (`appliance/`)
 
 > Status: v0.3.0. APIs and on-disk formats may change before 1.0.
 
 ## CLI walkthrough
 
-Real 23-second terminal recording of `tachyk 0.2.0` (`6.3 MB` release binary, Linux x86_64, 8 vCPU, `io_uring` SQPOLL):
+Real 23-second terminal recording, captured on `tachyk 0.2.0` (`6.3 MB` release binary, Linux x86_64, 8 vCPU, `io_uring` SQPOLL). The current release is `v0.3.0` (`6.7 MiB` release binary). The recording shows:
 binary check, control-plane start (29 ms, 18.4 MiB RSS), durable Kubernetes YAML apply (6.6 ms),
 8-thread UDS benchmark (335k reads/s, 81.9k durable writes/s), and `SIGTERM` WAL recovery (215,006 frames in 204 ms).
 
@@ -111,6 +115,68 @@ Other: scheduler places 10,000 pods on 100 nodes in 79 ms; RBAC check
 Numbers depend heavily on storage sync latency. Run `tachyk bench` on your
 own hardware before drawing conclusions.
 
+### Bare-Metal Kubernetes Distribution Benchmarks (Scaleway Elastic Metal)
+
+Two sequential runs on Scaleway Elastic Metal `EM-B212X-SSD` servers
+(`fr-par-2`), one single-node cluster per stack, fresh Ubuntu 24.04.5 LTS
+before each stack, 3 iterations per stack, medians reported. The load
+generator is the same `loadbench` binary in both runs. The tachyk binary
+under test is the `v0.4.0-prep` build at `f0f46ab` (reports `tachyk 0.3.0`).
+The two batches ran on different physical servers with different CPU models
+and different load generator placement, so compare stacks within one batch
+only.
+
+#### Batch 2: local load generator (2026-12-26 to 2026-12-27)
+
+2x Intel Xeon E5-2640 v3 (16 cores / 32 threads), 251 GiB RAM. `loadbench`
+ran on the server against `https://127.0.0.1:6443`, so no network round trip
+is included. kube-burner 2.9.0 and ClusterLoader2 ran on the same server.
+
+| Stack | Bootstrap to node Ready (s) | 80-pod burst to Ready (s) | Write CRUD c=64 (ops/s) | Read c=64 (ops/s) | Watch fan-out (events/s, p50 ms) | Control plane idle RSS (MB) | kube-burner api-density wall (s) | ClusterLoader2 pod startup P50 (ms) | ClusterLoader2 SLO failures |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| tachyk | 3.537 | 1.309 | 6,763.58 | 11,250.08 | 61,141.52 (126.79) | 69.43 | 0.31 | 905.7 | 0/3 |
+| k3s v1.37.4 | 15.886 | 9.38 | 474.47 | 962.03 | 8,915.54 (5.897) | 700.6 | 17.93 | 5,866.07 | 3/3 |
+| Canonical Kubernetes v1.36.8 | 77.898 | 12.301 | 2,663.58 | 10,874.99 | 6,138.53 (6.886) | 934.48 | 10.53 | 5,190.91 | 3/3 |
+| Kubespray v2.32.0 (Kubernetes v1.36.4) | 425.067 | 9.501 | 2,886.03 | 10,490.35 | 6,509.59 (6.759) | 664.97 | 10.91 | 5,122.41 | 3/3 |
+| KubeKey (Kubernetes v1.37.0) | 166.47 | 9.562 | 3,039.31 | 11,512.15 | 6,103.05 (7.073) | 907.2 | 10.76 | 5,158.08 | 3/3 |
+| KubeEdge v1.23.1 on kubeadm | 44.662 | 124.664 | 2,954.39 | 8,746.36 | 6,758.66 (6.694) | 726.14 | 10.89 | 13,497.88 | 3/3 |
+| kind v0.33.0 (Kubernetes v1.37.0) | 57.796 | 9.414 | 2,613.43 | 10,560.36 | 6,084.32 (7.58) | 525.87 | 11.14 | 6,567.05 | 3/3 |
+| Minikube v1.39.0 (Kubernetes v1.37.0) | 106.917 | 9.347 | 2,791.27 | 11,283.74 | 6,209.99 (7.257) | 525.37 | 11.08 | 6,293.92 | 3/3 |
+| k3d v5.9.0 (k3s v1.35.5) | 32.178 | 10.703 | 370.25 | 1,000.85 | 3,238.03 (16.757) | n/a | 126.02 | 5,913.34 | 3/3 |
+
+Notes on Batch 2:
+
+- Watch fan-out uses 50 watchers and 500 updates (25,000 events). tachyk delivered the highest watch throughput, 61,141.52 events/s, but also the highest watch p50 latency, 126.79 ms, while the other stacks measured 5.897 to 16.757 ms. The API negotiated HTTP/2 (ALPN `h2`), and `loadbench` enables HTTP/2. Treat the tachyk watch result as high throughput with high per-event latency in this setup.
+- Read c=64: KubeKey (11,512.15 ops/s) and Minikube (11,283.74 ops/s) measured slightly above tachyk (11,250.08 ops/s).
+- ClusterLoader2 SLO failures count iterations that exited with code 1 against the 5 s pod startup latency threshold.
+- kube-burner recorded no pod latency samples for tachyk in the node-density job, so node-density latency is not compared here.
+- k3d control plane idle RSS is `n/a`: the sampler recorded 0.0 MB in every k3d sample, with an empty process list, because k3d runs k3s inside a Docker container and the host sampler looks for a process named `k3s-server`.
+- KubeEdge failed its first bootstrap attempt and was measured in a dedicated rerun on the same server class with the same local load generator setup. In that rerun, the edge copies of `kube-flannel` and `edge-eclipse-mosquitto` stayed in `CrashLoopBackOff`. All 80 benchmark pods still reached Ready in all 3 iterations, with 0 loadbench errors.
+- Every comparison stack ran with its default datastore and CNI. Bootstrap timers start at each stack's own start command and include different work, for example the full Ansible playbook for Kubespray.
+
+#### Batch 1: WAN load generator (2026-12-26)
+
+2x Intel Xeon E5-2650 v2 (16 cores / 32 threads), 251 GiB RAM. `loadbench`
+ran on a separate machine and reached the API through the server's public
+IP, so the network round trip is included and is the same for every stack.
+
+| Stack | Bootstrap to node Ready (s) | 80-pod burst to Ready (s) | Control plane idle RSS (MB) |
+| --- | ---: | ---: | ---: |
+| tachyk | 3.035 | 1.398 | 69.13 |
+| k3s v1.37.4 | 16.953 | 23.202 | 686.6 |
+| k0s v1.37.4 | 42.0 | 22.382 | 545.12 |
+| MicroK8s v1.37.4 | 17.957 | 29.848 | 434.62 |
+| RKE2 v1.37.4 | 140.606 | 25.296 | 926.51 |
+| Talos Linux v1.15.0 | 76.403 | 7.175 | 487.33 |
+| kubeadm (Kubernetes v1.38.0) | 35.689 | 24.871 | 483.23 |
+| KubeOne 1.15.2 (Kubernetes v1.37.4) | 217.538 | 25.067 | 655.92 |
+
+Notes on Batch 1:
+
+- k3s recorded 14,093 errors, all in iteration 2. The median of 3 iterations is not set by that iteration. kubeadm recorded 1 watch error in iteration 3.
+- The k0s bootstrap times were reconstructed from server logs. The Talos timer excludes writing the Talos image to disk. KubeOne bootstrap includes package installation, kubeadm init and Canal.
+- All results are single-node and do not describe multi-node scheduling or control plane high availability.
+
 ## Quickstart
 
 ```sh
@@ -145,6 +211,10 @@ tachyk serve --node-id 2 --raft-addr 10.0.0.2:7400 --peers 1=10.0.0.1:7400,2=10.
 tachyk serve --node-id 3 --raft-addr 10.0.0.3:7400 --peers 1=10.0.0.1:7400,2=10.0.0.2:7400,3=10.0.0.3:7400
 ```
 
+Deploy with Terraform or OpenTofu:
+
+[tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk) provides modules for 18 targets across public clouds, private clouds, and bare metal.
+
 Dashboard (enterprise):
 
 ```sh
@@ -178,7 +248,9 @@ cargo +nightly fuzz run parse_k8s_yaml
 
 ## Verifying Release Signatures
 
-Every release tarball, `SHA256SUMS`, `SHA256SUMS-darwin`, the SPDX SBOM (`tachyk-<tag>-sbom.spdx.json`), the CycloneDX SBOM, and the SLSA provenance file (`tachyk-<version>.intoto.jsonl`) is signed with Sigstore Cosign using keyless GitHub Actions OIDC. Each file ships with a `<file>.sigstore.json` bundle. Tarballs and checksum files also carry GitHub SLSA build provenance attestations.
+Starting with `v0.4.0`, the release pipeline signs every release file with Sigstore Cosign using keyless GitHub Actions OIDC and fails if any file has no signature: each release tarball, `SHA256SUMS`, `SHA256SUMS-darwin`, the SPDX SBOM (`tachyk-<tag>-sbom.spdx.json`), the CycloneDX SBOM, and the SLSA provenance file (`tachyk-<version>.intoto.jsonl`). Each signed file ships with a `<file>.sigstore.json` bundle, and release files also carry GitHub SLSA build provenance attestations.
+
+The current release, `v0.3.0`, ships Cosign-signed checksum files (`SHA256SUMS` and `SHA256SUMS-darwin`), signed tarballs, and a signed SPDX SBOM. It does not include a CycloneDX SBOM or an `.intoto.jsonl` provenance file. `v0.1.0` and `v0.2.1` ship unsigned checksum files.
 
 Verify the Cosign signature (replace `<tag>`, for example `v0.3.0`):
 
@@ -223,6 +295,7 @@ older kernels fall back to `pwrite` + `fdatasync`.
 - [Linux Kernel Tuning](docs/kernel-tuning.md)
 - [Binary API Protocol](docs/api-protocol.md)
 - [tachyk OS Read-Only UKI Appliance](appliance/README.md)
+- [Terraform and OpenTofu modules](https://github.com/tachyk/terraform-null-tachyk) for 18 public cloud, private cloud, and bare-metal targets
 
 ## Community
 
