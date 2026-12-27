@@ -63,13 +63,16 @@ pub async fn run_agent_command_with_ip(
     work_dir: Option<PathBuf>,
     heartbeat_ms: u64,
     durable: bool,
+    seccomp: bool,
+    landlock: bool,
+    extra_labels: BTreeMap<String, String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let endpoint = Endpoint::parse(&addr)?;
     let runtime_mode: RuntimeMode = runtime.parse()?;
     let effective_ip = node_ip
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(tachyk_agent::detect_node_ip);
-    let mut labels = BTreeMap::new();
+    let mut labels = extra_labels;
     labels.insert("tachyk.io/node-ip".to_string(), effective_ip.clone());
     let cfg = AgentConfig {
         endpoint,
@@ -83,8 +86,8 @@ pub async fn run_agent_command_with_ip(
         grace_period: Duration::from_secs(2),
         durable_status_updates: durable,
         overlay: overlay_settings(),
-        enable_seccomp: false,
-        enable_landlock: false,
+        enable_seccomp: seccomp,
+        enable_landlock: landlock,
         harden_workloads: false,
         cgroup_root: None,
     };
