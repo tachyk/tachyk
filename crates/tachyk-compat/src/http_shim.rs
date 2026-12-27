@@ -4,8 +4,10 @@ use crate::admission::{
 };
 use crate::api_machinery::{
     accepts_only_table, accepts_table, build_aggregated_discovery_apis,
-    build_aggregated_discovery_core, build_table_response, decode_continue_token,
-    encode_continue_token, negotiate_aggregated_discovery, parse_dry_run, validate_strict_fields,
+    build_aggregated_discovery_core, build_table_response, continue_token_ttl_secs,
+    current_unix_secs, decode_continue_token_full, encode_continue_token_with_key,
+    is_continue_token_expired, negotiate_aggregated_discovery, parse_dry_run,
+    validate_strict_fields,
 };
 use crate::auth_review::{
     TokenSigner, build_token_request_response, evaluate_k8s_rbac_from_store,
@@ -2507,6 +2509,22 @@ async fn dispatch_request(
             && (route.plural == "services" || route.plural == "pods")
             && let (Some(ns), Some(name)) = (route.namespace, route.name)
         {
+            if (method == Method::GET || method == Method::HEAD)
+                && route.subpath.is_none()
+                && !path.ends_with('/')
+            {
+                let location = match raw_query.as_deref().filter(|q| !q.is_empty()) {
+                    Some(q) => format!("{path}/?{q}"),
+                    None => format!("{path}/"),
+                };
+                let mut resp = Response::new(ShimBody::Full(None));
+                *resp.status_mut() = StatusCode::MOVED_PERMANENTLY;
+                *resp.version_mut() = version;
+                if let Ok(hv) = HeaderValue::from_str(&location) {
+                    resp.headers_mut().insert(http::header::LOCATION, hv);
+                }
+                return resp;
+            }
             return handle_resource_proxy(
                 store,
                 route.plural,
@@ -3720,18 +3738,50 @@ async fn dispatch_request(
                 },
                 _ => None,
             };
-            let (continue_rv, start_offset): (Option<u64>, usize) = match query.get("continue") {
-                Some(tok) if !tok.is_empty() => match decode_continue_token(tok) {
-                    Ok((rv, off)) => (Some(rv), off),
+            let now_secs = current_unix_secs();
+            let rev = store.status().revision;
+            let (continue_rv, start_offset, continue_last_key): (
+                Option<u64>,
+                usize,
+                Option<String>,
+            ) = match query.get("continue") {
+                Some(tok) if !tok.is_empty() => match decode_continue_token_full(tok) {
+                    Ok(ct) => {
+                        if is_continue_token_expired(&ct, now_secs, continue_token_ttl_secs()) {
+                            let resume_tok = encode_continue_token_with_key(
+                                rev,
+                                ct.offset,
+                                ct.last_key,
+                                now_secs,
+                            );
+                            let err = json!({
+                                "kind": "Status",
+                                "apiVersion": "v1",
+                                "metadata": {
+                                    "continue": resume_tok,
+                                },
+                                "status": "Failure",
+                                "message": "The provided continue parameter is too old to display a consistent list result. You can start a new list without the continue parameter, or use the continue token in this response to retrieve the remainder of the results. Continuing with the provided token results in an inconsistent list - objects that were created, modified, or deleted between the time the first chunk was returned and now may show up in the list.",
+                                "reason": "Expired",
+                                "code": 410,
+                            });
+                            return json_value_response(
+                                StatusCode::GONE,
+                                &err,
+                                version,
+                                keep_alive,
+                            );
+                        }
+                        (Some(ct.rv), ct.offset, ct.last_key)
+                    }
                     Err(msg) => {
                         let err = k8s_status_error(410, "Expired", &msg);
                         return json_value_response(StatusCode::GONE, &err, version, keep_alive);
                     }
                 },
-                _ => (None, 0),
+                _ => (None, 0, None),
             };
             let entries = store.list_prefix(prefix.as_bytes());
-            let rev = store.status().revision;
             let wants_table = accepts_table(accept_header.as_deref());
             let crd_read_entry = state.crds.lookup_entry(&route.group, route.plural);
             let crd_read_schema = crd_read_entry.as_ref().and_then(|e| e.schema.clone());
@@ -3742,6 +3792,7 @@ async fn dispatch_request(
             // Fast path: no pagination, no table rendering, no selectors, no CRD defaulting/conversion.
             if limit.is_none()
                 && start_offset == 0
+                && continue_last_key.is_none()
                 && !wants_table
                 && selector.is_empty()
                 && field_selector.is_empty()
@@ -3857,25 +3908,52 @@ async fn dispatch_request(
                 }
             }
 
-            if start_offset > matched.len() {
-                let err = k8s_status_error(
-                    410,
-                    "Expired",
-                    "the continue parameter passed is beyond the end of the collection",
-                );
-                return json_value_response(StatusCode::GONE, &err, version, keep_alive);
-            }
+            let item_sort_key = |obj: &Value| -> String {
+                let m = obj.get("metadata");
+                let ns = m
+                    .and_then(|v| v.get("namespace"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let name = m
+                    .and_then(|v| v.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if ns.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{ns}/{name}")
+                }
+            };
+            let effective_start = if let Some(ref last_key) = continue_last_key {
+                matched
+                    .iter()
+                    .position(|obj| item_sort_key(obj).as_str() > last_key.as_str())
+                    .unwrap_or(matched.len())
+            } else {
+                if start_offset > matched.len() {
+                    let err = k8s_status_error(
+                        410,
+                        "Expired",
+                        "the continue parameter passed is beyond the end of the collection",
+                    );
+                    return json_value_response(StatusCode::GONE, &err, version, keep_alive);
+                }
+                start_offset
+            };
 
             let total = matched.len();
             let list_rv = continue_rv.unwrap_or(rev);
             let end_offset = match limit {
-                Some(n) if n > 0 => (start_offset + n).min(total),
+                Some(n) if n > 0 => (effective_start + n).min(total),
                 _ => total,
             };
-            let page = &matched[start_offset..end_offset];
+            let page = &matched[effective_start..end_offset];
             let (next_continue, remaining_count) = if end_offset < total {
+                let last_key = page.last().map(item_sort_key);
                 (
-                    Some(encode_continue_token(list_rv, end_offset)),
+                    Some(encode_continue_token_with_key(
+                        list_rv, end_offset, last_key, now_secs,
+                    )),
                     Some(total - end_offset),
                 )
             } else {
@@ -4279,6 +4357,9 @@ async fn dispatch_request(
                     &format!("{} \"{name}\" already exists", route.plural),
                 );
                 return json_value_response(StatusCode::CONFLICT, &err, version, keep_alive);
+            }
+            if let Some(m) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
+                m.insert("generation".to_string(), json!(1));
             }
             enrich_object(&mut obj, &meta, ns, &name, store.status().revision + 1);
             let (adm_group, adm_ver) = split_group_version(&route.group);
@@ -4712,13 +4793,31 @@ async fn dispatch_request(
                     .get("spec")
                     .and_then(|s| s.get("containers"))
                     .and_then(Value::as_array);
+                let canonical_resources = |v: Option<&Value>| -> Value {
+                    let Some(map) = v.and_then(Value::as_object) else {
+                        return Value::Object(serde_json::Map::new());
+                    };
+                    let mut out = serde_json::Map::new();
+                    for (k, val) in map {
+                        match val {
+                            Value::Null => {}
+                            Value::Object(m) if m.is_empty() => {}
+                            Value::Array(a) if a.is_empty() => {}
+                            other => {
+                                out.insert(k.clone(), other.clone());
+                            }
+                        }
+                    }
+                    Value::Object(out)
+                };
                 if let (Some(old_cs), Some(new_cs)) = (old_containers, new_containers) {
                     for new_c in new_cs {
                         let cname = new_c.get("name").and_then(Value::as_str).unwrap_or("");
                         if let Some(old_c) = old_cs
                             .iter()
                             .find(|c| c.get("name").and_then(Value::as_str) == Some(cname))
-                            && old_c.get("resources") != new_c.get("resources")
+                            && canonical_resources(old_c.get("resources"))
+                                != canonical_resources(new_c.get("resources"))
                         {
                             let err = k8s_status_error(
                                 422,
@@ -4793,9 +4892,10 @@ async fn dispatch_request(
             {
                 prune_unknown_fields(&mut obj, &schema);
             }
-            let should_bump_gen = old_spec_for_gen.as_ref() != obj.get("spec")
-                || old_del_for_gen.as_ref()
-                    != obj.get("metadata").and_then(|m| m.get("deletionTimestamp"));
+            let should_bump_gen =
+                !optional_values_semantically_eq(old_spec_for_gen.as_ref(), obj.get("spec"))
+                    || old_del_for_gen.as_ref()
+                        != obj.get("metadata").and_then(|m| m.get("deletionTimestamp"));
             if dry_run {
                 if should_bump_gen {
                     bump_generation(&mut obj);
@@ -5139,7 +5239,7 @@ async fn dispatch_request(
                 }
             }
             let should_bump_gen = !created
-                && (old_spec_for_gen.as_ref() != obj.get("spec")
+                && (!optional_values_semantically_eq(old_spec_for_gen.as_ref(), obj.get("spec"))
                     || old_del_for_gen.as_ref()
                         != obj.get("metadata").and_then(|m| m.get("deletionTimestamp")));
             if dry_run {
@@ -5412,7 +5512,14 @@ async fn dispatch_request(
             }
 
             if has_finalizers(&obj) {
+                let was_deleting = has_deletion_timestamp(&obj);
                 set_deletion_timestamp(&mut obj, &ts);
+                if route.group == "v1" && route.plural == "pods" {
+                    set_pod_deletion_grace_period(&mut obj, &query, &body_bytes);
+                }
+                if !was_deleting {
+                    bump_generation(&mut obj);
+                }
                 let encoded = serde_json::to_vec(&obj).unwrap_or_default();
                 let rec = match store.put(key.into_bytes(), encoded) {
                     Ok(rec) => rec,
@@ -5420,6 +5527,20 @@ async fn dispatch_request(
                 };
                 set_resource_version(&mut obj, rec.revision);
                 return json_value_response(StatusCode::OK, &obj, version, keep_alive);
+            }
+
+            if route.group == "v1" && route.plural == "pods" {
+                let was_deleting = has_deletion_timestamp(&obj);
+                set_deletion_timestamp(&mut obj, &ts);
+                set_pod_deletion_grace_period(&mut obj, &query, &body_bytes);
+                if !was_deleting {
+                    bump_generation(&mut obj);
+                }
+                set_resource_version(&mut obj, store.status().revision + 1);
+                let encoded = serde_json::to_vec(&obj).unwrap_or_default();
+                if let Ok(rec) = store.put(key.as_bytes().to_vec(), encoded) {
+                    set_resource_version(&mut obj, rec.revision);
+                }
             }
 
             let owner_uids = extract_owner_uids(&obj);
@@ -5701,6 +5822,9 @@ fn sync_after_write(
         ("v1", "endpoints") => {
             mirror_custom_endpoints(&state.store, ns_name, name, obj, &ts);
         }
+        ("v1" | "events.k8s.io/v1", "events") => {
+            mirror_event_between_apis(&state.store, group, ns_name, name, obj);
+        }
         ("v1", "resourcequotas") => {
             reconcile_rc_and_rs_in_namespace(
                 &state.store,
@@ -5750,6 +5874,142 @@ fn sync_after_write(
         }
         _ => {}
     }
+}
+
+/// Mirrors writes between `core/v1` Events and `events.k8s.io/v1` Events because
+/// Kubernetes serves both APIs from the same underlying Event storage.
+fn mirror_event_between_apis(store: &Store, source_group: &str, ns: &str, name: &str, obj: &Value) {
+    let Some(src) = obj.as_object() else {
+        return;
+    };
+    let (target_group, converted) = if source_group == "events.k8s.io/v1" {
+        let mut out = Map::new();
+        out.insert("apiVersion".to_string(), Value::String("v1".to_string()));
+        out.insert("kind".to_string(), Value::String("Event".to_string()));
+        if let Some(md) = src.get("metadata") {
+            out.insert("metadata".to_string(), md.clone());
+        }
+        if let Some(v) = src.get("regarding") {
+            out.insert("involvedObject".to_string(), v.clone());
+        }
+        if let Some(v) = src.get("note") {
+            out.insert("message".to_string(), v.clone());
+        }
+        for k in ["reason", "type", "action", "related", "eventTime", "series"] {
+            if let Some(v) = src.get(k) {
+                out.insert(k.to_string(), v.clone());
+            }
+        }
+        if let Some(v) = src.get("reportingController") {
+            out.insert("reportingComponent".to_string(), v.clone());
+        }
+        if let Some(v) = src.get("reportingInstance") {
+            out.insert("reportingInstance".to_string(), v.clone());
+        }
+        if let Some(dep_src) = src.get("deprecatedSource") {
+            out.insert("source".to_string(), dep_src.clone());
+        } else {
+            let mut s = Map::new();
+            if let Some(rc) = src.get("reportingController").and_then(Value::as_str)
+                && !rc.is_empty()
+            {
+                s.insert("component".to_string(), Value::String(rc.to_string()));
+            }
+            if let Some(ri) = src.get("reportingInstance").and_then(Value::as_str)
+                && !ri.is_empty()
+            {
+                s.insert("host".to_string(), Value::String(ri.to_string()));
+            }
+            if !s.is_empty() {
+                out.insert("source".to_string(), Value::Object(s));
+            }
+        }
+        if let Some(v) = src.get("deprecatedFirstTimestamp") {
+            out.insert("firstTimestamp".to_string(), v.clone());
+        }
+        if let Some(v) = src.get("deprecatedLastTimestamp") {
+            out.insert("lastTimestamp".to_string(), v.clone());
+        }
+        if let Some(v) = src.get("deprecatedCount") {
+            out.insert("count".to_string(), v.clone());
+        }
+        ("v1", Value::Object(out))
+    } else {
+        let mut out = Map::new();
+        out.insert(
+            "apiVersion".to_string(),
+            Value::String("events.k8s.io/v1".to_string()),
+        );
+        out.insert("kind".to_string(), Value::String("Event".to_string()));
+        if let Some(md) = src.get("metadata") {
+            out.insert("metadata".to_string(), md.clone());
+        }
+        if let Some(v) = src.get("involvedObject") {
+            out.insert("regarding".to_string(), v.clone());
+        }
+        if let Some(v) = src.get("message") {
+            out.insert("note".to_string(), v.clone());
+        }
+        for k in ["reason", "type", "action", "related", "eventTime", "series"] {
+            if let Some(v) = src.get(k) {
+                out.insert(k.to_string(), v.clone());
+            }
+        }
+        if let Some(v) = src.get("reportingComponent") {
+            out.insert("reportingController".to_string(), v.clone());
+        } else if let Some(comp) = src
+            .get("source")
+            .and_then(|s| s.get("component"))
+            .and_then(Value::as_str)
+            && !comp.is_empty()
+        {
+            out.insert(
+                "reportingController".to_string(),
+                Value::String(comp.to_string()),
+            );
+        }
+        if let Some(v) = src.get("reportingInstance") {
+            out.insert("reportingInstance".to_string(), v.clone());
+        } else if let Some(host) = src
+            .get("source")
+            .and_then(|s| s.get("host"))
+            .and_then(Value::as_str)
+            && !host.is_empty()
+        {
+            out.insert(
+                "reportingInstance".to_string(),
+                Value::String(host.to_string()),
+            );
+        }
+        if let Some(v) = src.get("source") {
+            out.insert("deprecatedSource".to_string(), v.clone());
+        }
+        if let Some(v) = src.get("firstTimestamp") {
+            out.insert("deprecatedFirstTimestamp".to_string(), v.clone());
+        }
+        if let Some(v) = src.get("lastTimestamp") {
+            out.insert("deprecatedLastTimestamp".to_string(), v.clone());
+        }
+        if let Some(v) = src.get("count") {
+            out.insert("deprecatedCount".to_string(), v.clone());
+        }
+        ("events.k8s.io/v1", Value::Object(out))
+    };
+
+    let target_key = storage_key(target_group, "events", Some(ns), name);
+    if let Ok(encoded) = serde_json::to_vec(&converted) {
+        let _ = store.put(target_key.into_bytes(), encoded);
+    }
+}
+
+fn delete_mirrored_event(store: &Store, source_group: &str, ns: &str, name: &str) {
+    let target_group = if source_group == "events.k8s.io/v1" {
+        "v1"
+    } else {
+        "events.k8s.io/v1"
+    };
+    let target_key = storage_key(target_group, "events", Some(ns), name);
+    let _ = store.delete(target_key.as_bytes());
 }
 
 fn sync_after_delete(
@@ -5811,6 +6071,9 @@ fn sync_after_delete(
         }
         ("v1", "endpoints") => {
             delete_mirrored_endpoint_slice(&state.store, ns_name, name);
+        }
+        ("v1" | "events.k8s.io/v1", "events") => {
+            delete_mirrored_event(&state.store, group, ns_name, name);
         }
         ("v1", "pods") => {
             delete_bridged_native_pod(&state.store, ns_name, name);
@@ -6515,6 +6778,70 @@ fn bump_generation(obj: &mut Value) {
     if let Some(m) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
         let next = m.get("generation").and_then(Value::as_i64).unwrap_or(1) + 1;
         m.insert("generation".to_string(), json!(next));
+    }
+}
+
+/// Strips `null` values and empty objects/arrays recursively so semantically identical
+/// specs (such as Go struct zero values `"resources": {}` or `"securityContext": {}`)
+/// compare equal when deciding whether to increment `metadata.generation`.
+fn canonicalize_for_spec_eq(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, val) in map {
+                let c = canonicalize_for_spec_eq(val);
+                let is_empty = match &c {
+                    Value::Null => true,
+                    Value::Object(m) => m.is_empty(),
+                    Value::Array(a) => a.is_empty(),
+                    _ => false,
+                };
+                if !is_empty {
+                    out.insert(k.clone(), c);
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_for_spec_eq).collect()),
+        other => other.clone(),
+    }
+}
+
+fn optional_values_semantically_eq(a: Option<&Value>, b: Option<&Value>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(va), Some(vb)) => canonicalize_for_spec_eq(va) == canonicalize_for_spec_eq(vb),
+        (Some(v), None) | (None, Some(v)) => match canonicalize_for_spec_eq(v) {
+            Value::Null => true,
+            Value::Object(m) => m.is_empty(),
+            Value::Array(a) => a.is_empty(),
+            _ => false,
+        },
+    }
+}
+
+fn set_pod_deletion_grace_period(
+    obj: &mut Value,
+    query: &HashMap<String, String>,
+    body_bytes: &[u8],
+) {
+    let from_query = query
+        .get("gracePeriodSeconds")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|g| *g >= 0);
+    let from_body = serde_json::from_slice::<Value>(body_bytes)
+        .ok()
+        .and_then(|v| v.get("gracePeriodSeconds").and_then(Value::as_i64))
+        .filter(|g| *g >= 0);
+    let from_spec = obj
+        .get("spec")
+        .and_then(|s| s.get("terminationGracePeriodSeconds"))
+        .and_then(Value::as_i64)
+        .filter(|g| *g >= 0);
+    let grace = from_query.or(from_body).or(from_spec).unwrap_or(30);
+    if let Some(m) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
+        m.entry("deletionGracePeriodSeconds".to_string())
+            .or_insert_with(|| json!(grace));
     }
 }
 
@@ -10158,6 +10485,89 @@ mod tests {
         let _ = srv.await;
     }
 
+    #[tokio::test]
+    async fn pod_generation_resets_on_create_ignores_empty_update_and_sets_deletion_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // 1. Custom-set generation=100 on create must be reset to 1.
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "gen-pod", "generation": 100 },
+            "spec": {
+                "containers": [{ "name": "app", "image": "busybox:1.36" }]
+            }
+        });
+        let pod_s = pod.to_string();
+        let (st_c, body_c) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(&pod_s),
+        )
+        .await;
+        assert_eq!(st_c, 201, "{body_c}");
+        let mut created: Value = serde_json::from_str(&body_c).unwrap();
+        assert_eq!(created["metadata"]["generation"], 1);
+
+        // 2. Empty update adding Go struct zero-values (empty resources/securityContext) must keep generation=1.
+        created["spec"]["securityContext"] = json!({});
+        created["spec"]["containers"][0]["resources"] = json!({});
+        let upd_s = created.to_string();
+        let (st_u, body_u) = http_req(
+            addr,
+            "PUT",
+            "/api/v1/namespaces/default/pods/gen-pod",
+            Some(&upd_s),
+        )
+        .await;
+        assert_eq!(st_u, 200, "{body_u}");
+        let updated: Value = serde_json::from_str(&body_u).unwrap();
+        assert_eq!(updated["metadata"]["generation"], 1);
+
+        // 3. Finalizer-backed graceful delete sets deletionTimestamp, deletionGracePeriodSeconds, and bumps generation.
+        let mut with_fin = updated.clone();
+        with_fin["metadata"]["finalizers"] = json!(["example.com/hold"]);
+        let fin_s = with_fin.to_string();
+        let (st_f, body_f) = http_req(
+            addr,
+            "PUT",
+            "/api/v1/namespaces/default/pods/gen-pod",
+            Some(&fin_s),
+        )
+        .await;
+        assert_eq!(st_f, 200, "{body_f}");
+        let fin_pod: Value = serde_json::from_str(&body_f).unwrap();
+        assert_eq!(fin_pod["metadata"]["generation"], 1);
+
+        let (st_d, body_d) = http_req(
+            addr,
+            "DELETE",
+            "/api/v1/namespaces/default/pods/gen-pod?gracePeriodSeconds=15",
+            None,
+        )
+        .await;
+        assert_eq!(st_d, 200, "{body_d}");
+        let del_pod: Value = serde_json::from_str(&body_d).unwrap();
+        assert!(del_pod["metadata"]["deletionTimestamp"].is_string());
+        assert_eq!(del_pod["metadata"]["deletionGracePeriodSeconds"], 15);
+        assert_eq!(del_pod["metadata"]["generation"], 2);
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
     #[test]
     fn validate_pod_sysctls_collects_all_invalid_names_and_allows_valid_ones() {
         let pod = json!({
@@ -10794,6 +11204,46 @@ Connection: close
             })
             .await;
         });
+
+        // Creating an Event via events.k8s.io/v1 must also be visible via core/v1 with fieldSelector=source=...
+        let ev_v1 = r#"{"apiVersion":"events.k8s.io/v1","kind":"Event","metadata":{"name":"event-test"},"eventTime":"2026-12-24T12:00:00.000000Z","reportingController":"test-controller","reportingInstance":"test-instance","action":"Action","reason":"Test","note":"hello","type":"Normal","regarding":{"kind":"Pod","name":"p","namespace":"default"}}"#;
+        let (st_e1, body_e1) = http_req(
+            addr,
+            "POST",
+            "/apis/events.k8s.io/v1/namespaces/default/events",
+            Some(ev_v1),
+        )
+        .await;
+        assert_eq!(st_e1, 201, "{body_e1}");
+        let (st_ec, body_ec) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/events?fieldSelector=source%3Dtest-controller",
+            None,
+        )
+        .await;
+        assert_eq!(st_ec, 200, "{body_ec}");
+        let core_ev_list: Value = serde_json::from_str(&body_ec).unwrap();
+        assert_eq!(core_ev_list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(core_ev_list["items"][0]["metadata"]["name"], "event-test");
+        let (st_ed, _) = http_req(
+            addr,
+            "DELETE",
+            "/apis/events.k8s.io/v1/namespaces/default/events/event-test",
+            None,
+        )
+        .await;
+        assert_eq!(st_ed, 200);
+        let (st_ec2, body_ec2) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/events?fieldSelector=source%3Dtest-controller",
+            None,
+        )
+        .await;
+        assert_eq!(st_ec2, 200, "{body_ec2}");
+        let core_ev_list2: Value = serde_json::from_str(&body_ec2).unwrap();
+        assert_eq!(core_ev_list2["items"].as_array().unwrap().len(), 0);
 
         let ev = r#"{"apiVersion":"v1","kind":"Event","metadata":{"name":"ev-1"},"involvedObject":{"kind":"Pod","name":"target-pod","namespace":"default","uid":"uid-1"},"reason":"Started","message":"started","source":{"component":"eventTest"},"type":"Normal"}"#;
         let (st, body) =
@@ -11581,6 +12031,138 @@ Connection: close
         );
 
         let _ = wh_stop.send(());
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+    #[tokio::test]
+    async fn expired_continue_token_returns_410_with_resume_token_from_last_key() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        for i in 0..5 {
+            let name = format!("item-{i:02}");
+            let body = serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": { "name": name, "namespace": "default" },
+                "data": { "k": i.to_string() }
+            })
+            .to_string();
+            let (code, _) = http_req(
+                addr,
+                "POST",
+                "/api/v1/namespaces/default/configmaps",
+                Some(&body),
+            )
+            .await;
+            assert_eq!(code, 201);
+        }
+
+        // First page: limit=2 -> item-00, item-01
+        let (code1, body1) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/configmaps?limit=2",
+            None,
+        )
+        .await;
+        assert_eq!(code1, 200);
+        let j1: Value = serde_json::from_str(&body1).unwrap();
+        assert_eq!(j1["items"].as_array().unwrap().len(), 2);
+        let cont1 = j1["metadata"]["continue"].as_str().unwrap();
+
+        // Simulate compaction by crafting an expired token with the same last_key.
+        let decoded = decode_continue_token_full(cont1).unwrap();
+        assert_eq!(decoded.last_key.as_deref(), Some("default/item-01"));
+        let expired_tok =
+            encode_continue_token_with_key(decoded.rv, decoded.offset, decoded.last_key.clone(), 1);
+
+        // Delete an earlier item (item-00) while waiting for compaction.
+        let (del_code, _) = http_req(
+            addr,
+            "DELETE",
+            "/api/v1/namespaces/default/configmaps/item-00",
+            None,
+        )
+        .await;
+        assert_eq!(del_code, 200);
+
+        // Expired continue token must return 410 Expired with metadata.continue set.
+        let (exp_code, exp_body) = http_req(
+            addr,
+            "GET",
+            &format!("/api/v1/namespaces/default/configmaps?limit=2&continue={expired_tok}"),
+            None,
+        )
+        .await;
+        assert_eq!(exp_code, 410);
+        let j_exp: Value = serde_json::from_str(&exp_body).unwrap();
+        assert_eq!(j_exp["reason"], "Expired");
+        let resume_tok = j_exp["metadata"]["continue"].as_str().unwrap();
+        assert!(!resume_tok.is_empty());
+
+        // Resuming with the inconsistent continue token must yield item-02, item-03.
+        let (code2, body2) = http_req(
+            addr,
+            "GET",
+            &format!("/api/v1/namespaces/default/configmaps?limit=2&continue={resume_tok}"),
+            None,
+        )
+        .await;
+        assert_eq!(code2, 200);
+        let j2: Value = serde_json::from_str(&body2).unwrap();
+        let names2: Vec<&str> = j2["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names2, vec!["item-02", "item-03"]);
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn proxy_subresource_get_without_trailing_slash_returns_301() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let (code, _) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/demo/proxy?method=GET",
+            None,
+        )
+        .await;
+        assert_eq!(code, 301);
+
+        let (svc_code, _) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/services/demo/proxy",
+            None,
+        )
+        .await;
+        assert_eq!(svc_code, 301);
+
         let _ = tx.send(());
         let _ = srv.await;
     }
