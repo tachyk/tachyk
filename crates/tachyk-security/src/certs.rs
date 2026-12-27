@@ -402,9 +402,7 @@ pub fn issue_pod_certificate_pem(
         max_expiration_seconds
     };
     let now = std::time::SystemTime::now();
-    if let Some(nb) = now.checked_sub(std::time::Duration::from_secs(60)) {
-        params.not_before = nb.into();
-    }
+    params.not_before = now.into();
     if let Some(na) = now.checked_add(std::time::Duration::from_secs(duration_secs)) {
         params.not_after = na.into();
     }

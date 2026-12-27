@@ -1642,12 +1642,12 @@ fn validate_pod_certificate_volumes(pod: &Value) -> Result<(), String> {
             {
                 if max_exp < 3600 {
                     return Err(format!(
-                        "Pod is invalid: spec.volumes[{vi}].projected.sources[{si}].podCertificate.maxExpirationSeconds: Invalid value: {max_exp}: must be at least 3600"
+                        "Pod is invalid: spec.volumes[{vi}].projected.sources[{si}].podCertificate.maxExpirationSeconds: Invalid value: {max_exp}: if provided, maxExpirationSeconds must be >= 3600"
                     ));
                 }
                 if max_exp > 7_862_400 {
                     return Err(format!(
-                        "Pod is invalid: spec.volumes[{vi}].projected.sources[{si}].podCertificate.maxExpirationSeconds: Invalid value: {max_exp}: must be no more than 7862400"
+                        "Pod is invalid: spec.volumes[{vi}].projected.sources[{si}].podCertificate.maxExpirationSeconds: Invalid value: {max_exp}: if provided, maxExpirationSeconds must be <= 7862400"
                     ));
                 }
             }
