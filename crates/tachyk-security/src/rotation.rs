@@ -8,8 +8,8 @@
 use crate::certs::{SecurityError, aws_lc_rs_provider, build_ca_params, load_certs};
 use parking_lot::RwLock;
 use rcgen::{
-    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, KeyPair,
-    KeyUsagePurpose, SanType,
+    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair,
+    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType,
 };
 use rustls::client::ResolvesClientCert;
 use rustls::pki_types::pem::PemObject;
@@ -161,7 +161,7 @@ impl ReloadableCertResolver {
     pub fn renew_from_ca(&self, renew: &AutoRenewConfig) -> Result<bool, SecurityError> {
         let ca_key_pem = fs::read_to_string(renew.ca_dir.join("ca.key"))?;
         let ca_key = KeyPair::from_pem(&ca_key_pem)?;
-        let ca_cert = build_ca_params().self_signed(&ca_key)?;
+        let ca_params = build_ca_params();
 
         let mut params = CertificateParams::default();
         let mut dn = DistinguishedName::new();
@@ -201,8 +201,8 @@ impl ReloadableCertResolver {
             params.not_after = na.into();
         }
 
-        let leaf_key = KeyPair::generate()?;
-        let leaf_cert = params.signed_by(&leaf_key, &ca_cert, &ca_key)?;
+        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+        let leaf_cert = params.signed_by(&leaf_key, &Issuer::from_params(&ca_params, &ca_key))?;
 
         atomic_write(&self.cert_path, leaf_cert.pem().as_bytes())?;
         atomic_write(&self.key_path, leaf_key.serialize_pem().as_bytes())?;
