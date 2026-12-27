@@ -648,6 +648,248 @@ fn pod_tolerates_node_taints(node: &Value, pod: &Value) -> bool {
     true
 }
 
+/// Tracks active NoExecute node taints and evicts bound pods whose tolerationSeconds
+/// (evaluated as the minimum across all matching NoExecute taints on the node) have elapsed.
+#[derive(Default)]
+pub(crate) struct NoExecuteTaintManager {
+    taint_first_seen: parking_lot::Mutex<std::collections::HashMap<(String, String, String), std::time::Instant>>,
+}
+
+impl NoExecuteTaintManager {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+}
+
+fn toleration_matches_no_execute_taint(tol: &Value, t_key: &str, t_val: &str) -> bool {
+    let tol_effect = tol.get("effect").and_then(Value::as_str).unwrap_or("");
+    if !tol_effect.is_empty() && tol_effect != "NoExecute" {
+        return false;
+    }
+    let tol_op = tol
+        .get("operator")
+        .and_then(Value::as_str)
+        .unwrap_or("Equal");
+    let tol_key = tol.get("key").and_then(Value::as_str).unwrap_or("");
+    if tol_op == "Exists" && tol_key.is_empty() {
+        return true;
+    }
+    if tol_key != t_key {
+        return false;
+    }
+    if tol_op == "Exists" {
+        return true;
+    }
+    let tol_val = tol.get("value").and_then(Value::as_str).unwrap_or("");
+    tol_val == t_val
+}
+
+/// Reconciles NoExecute taints across all Nodes and evicts pods whose toleration window has
+/// expired (using the minimum tolerationSeconds across all active NoExecute taints on the node).
+/// Removing a taint clears its tracked timestamp and cancels any pending eviction.
+pub(crate) fn reconcile_no_execute_taints(
+    store: &Store,
+    mgr: &NoExecuteTaintManager,
+    now: std::time::Instant,
+    ts: &str,
+) -> usize {
+    let mut active_by_node: std::collections::HashMap<String, Vec<(String, String)>> =
+        std::collections::HashMap::new();
+    let mut active_keys: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
+
+    for entry in store.list_prefix(b"k8s/v1/nodes/_cluster/") {
+        let Ok(node) = serde_json::from_slice::<Value>(&entry.value) else {
+            continue;
+        };
+        let Some(node_name) = node
+            .get("metadata")
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(taints) = node
+            .get("spec")
+            .and_then(|s| s.get("taints"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for taint in taints {
+            if taint.get("effect").and_then(Value::as_str) != Some("NoExecute") {
+                continue;
+            }
+            let t_key = taint
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let t_val = taint
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            active_keys.insert((node_name.to_string(), t_key.clone(), t_val.clone()));
+            active_by_node
+                .entry(node_name.to_string())
+                .or_default()
+                .push((t_key, t_val));
+        }
+    }
+
+    let taint_times: std::collections::HashMap<(String, String, String), std::time::Instant> = {
+        let mut seen = mgr.taint_first_seen.lock();
+        seen.retain(|k, _| active_keys.contains(k));
+        for k in &active_keys {
+            seen.entry(k.clone()).or_insert(now);
+        }
+        if active_by_node.is_empty() {
+            return 0;
+        }
+        seen.clone()
+    };
+
+    let mut evicted = 0usize;
+    for entry in store.list_prefix(b"k8s/v1/pods/") {
+        let Ok(mut pod) = serde_json::from_slice::<Value>(&entry.value) else {
+            continue;
+        };
+        let Some(node_name) = pod
+            .get("spec")
+            .and_then(|s| s.get("nodeName"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(node_taints) = active_by_node.get(node_name) else {
+            continue;
+        };
+        let phase = pod
+            .get("status")
+            .and_then(|s| s.get("phase"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if phase == "Succeeded" || phase == "Failed" {
+            continue;
+        }
+        if pod
+            .get("metadata")
+            .and_then(|m| m.get("deletionTimestamp"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            continue;
+        }
+
+        let tolerations = pod
+            .get("spec")
+            .and_then(|s| s.get("tolerations"))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let mut evict_now = false;
+        let mut min_deadline: Option<std::time::Instant> = None;
+
+        for (t_key, t_val) in node_taints {
+            let matching: Vec<&Value> = tolerations
+                .iter()
+                .filter(|tol| toleration_matches_no_execute_taint(tol, t_key, t_val))
+                .collect();
+            if matching.is_empty() {
+                evict_now = true;
+                break;
+            }
+            if matching.iter().any(|tol| {
+                tol.get("tolerationSeconds").is_none()
+                    || tol.get("tolerationSeconds").is_some_and(Value::is_null)
+            }) {
+                // At least one matching toleration has no expiration -> tolerated indefinitely.
+                continue;
+            }
+            let max_secs = matching
+                .iter()
+                .filter_map(|tol| tol.get("tolerationSeconds").and_then(Value::as_i64))
+                .max()
+                .unwrap_or(0)
+                .max(0) as u64;
+            let first_seen = taint_times
+                .get(&(node_name.to_string(), t_key.clone(), t_val.clone()))
+                .copied()
+                .unwrap_or(now);
+            let deadline = first_seen + std::time::Duration::from_secs(max_secs);
+            min_deadline = Some(match min_deadline {
+                Some(cur) => cur.min(deadline),
+                None => deadline,
+            });
+        }
+
+        if evict_now || min_deadline.is_some_and(|d| now >= d) {
+            let ns = pod
+                .get("metadata")
+                .and_then(|m| m.get("namespace"))
+                .and_then(Value::as_str)
+                .unwrap_or("default")
+                .to_string();
+            let pname = pod
+                .get("metadata")
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if let Some(root) = pod.as_object_mut() {
+                let st = root
+                    .entry("status".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(stm) = st.as_object_mut() {
+                    let conds = stm
+                        .entry("conditions".to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if let Some(arr) = conds.as_array_mut() {
+                        arr.retain(|c| {
+                            c.get("type").and_then(Value::as_str) != Some("DisruptionTarget")
+                        });
+                        arr.push(json!({
+                            "type": "DisruptionTarget",
+                            "status": "True",
+                            "lastTransitionTime": ts,
+                            "reason": "DeletionByTaintManager",
+                            "message": "Taint manager: deleting due to NoExecute taint"
+                        }));
+                    }
+                }
+            }
+            let has_fins = pod
+                .get("metadata")
+                .and_then(|m| m.get("finalizers"))
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            if has_fins {
+                if let Some(md) = pod.get_mut("metadata").and_then(Value::as_object_mut) {
+                    md.insert("deletionTimestamp".to_string(), Value::String(ts.to_string()));
+                    md.insert(
+                        "resourceVersion".to_string(),
+                        Value::String((store.status().revision + 1).to_string()),
+                    );
+                }
+                if let Ok(encoded) = serde_json::to_vec(&pod) {
+                    let _ = store.put(entry.key.to_vec(), encoded);
+                }
+            } else {
+                let _ = store.delete(&entry.key);
+                if !pname.is_empty() {
+                    delete_bridged_native_pod(store, &ns, &pname);
+                }
+            }
+            evicted += 1;
+        }
+    }
+    evicted
+}
+
 #[derive(Debug, Clone)]
 struct BoundPodSummary {
     store_key: String,
@@ -6034,5 +6276,111 @@ mod tests {
             init_cond2["message"],
             "containers with incomplete status: [init1 init2]"
         );
+    }
+
+    #[test]
+    fn no_execute_taint_manager_evicts_with_min_toleration_seconds_and_cancels_on_removal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let mgr = NoExecuteTaintManager::new();
+        let t0 = std::time::Instant::now();
+        let ts = "2026-12-24T00:00:00Z";
+
+        let node = json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": { "name": "node-1" },
+            "spec": {
+                "taints": [
+                    { "key": "t1", "value": "v1", "effect": "NoExecute" },
+                    { "key": "t2", "value": "v2", "effect": "NoExecute" }
+                ]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/nodes/_cluster/node-1".to_vec(),
+                serde_json::to_vec(&node).unwrap(),
+            )
+            .unwrap();
+
+        // Pod1 tolerates t1 for 60s and t2 for 10s -> minTolerationSeconds = 10s.
+        let pod1 = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "pod-1", "namespace": "default" },
+            "spec": {
+                "nodeName": "node-1",
+                "tolerations": [
+                    { "key": "t1", "operator": "Equal", "value": "v1", "effect": "NoExecute", "tolerationSeconds": 60 },
+                    { "key": "t2", "operator": "Equal", "value": "v2", "effect": "NoExecute", "tolerationSeconds": 10 }
+                ]
+            },
+            "status": { "phase": "Running" }
+        });
+        // Pod2 tolerates t1 for 30s and t2 forever -> minTolerationSeconds = 30s.
+        let pod2 = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "pod-2", "namespace": "default" },
+            "spec": {
+                "nodeName": "node-1",
+                "tolerations": [
+                    { "key": "t1", "operator": "Equal", "value": "v1", "effect": "NoExecute", "tolerationSeconds": 30 },
+                    { "key": "t2", "operator": "Equal", "value": "v2", "effect": "NoExecute" }
+                ]
+            },
+            "status": { "phase": "Running" }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/default/pod-1".to_vec(),
+                serde_json::to_vec(&pod1).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/v1/pods/default/pod-2".to_vec(),
+                serde_json::to_vec(&pod2).unwrap(),
+            )
+            .unwrap();
+
+        // At t0 and t0 + 9s, neither pod is evicted.
+        assert_eq!(reconcile_no_execute_taints(&store, &mgr, t0, ts), 0);
+        assert_eq!(
+            reconcile_no_execute_taints(&store, &mgr, t0 + std::time::Duration::from_secs(9), ts),
+            0
+        );
+
+        // At t0 + 10s, pod-1 is evicted (minTolerationSeconds = 10), pod-2 remains.
+        assert_eq!(
+            reconcile_no_execute_taints(&store, &mgr, t0 + std::time::Duration::from_secs(10), ts),
+            1
+        );
+        assert!(store.get(b"k8s/v1/pods/default/pod-1").is_none());
+        assert!(store.get(b"k8s/v1/pods/default/pod-2").is_some());
+
+        // Removing taint t1 cancels pending eviction of pod-2 even after t0 + 60s.
+        let node_untainted = json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": { "name": "node-1" },
+            "spec": {
+                "taints": [
+                    { "key": "t2", "value": "v2", "effect": "NoExecute" }
+                ]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/nodes/_cluster/node-1".to_vec(),
+                serde_json::to_vec(&node_untainted).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            reconcile_no_execute_taints(&store, &mgr, t0 + std::time::Duration::from_secs(60), ts),
+            0
+        );
+        assert!(store.get(b"k8s/v1/pods/default/pod-2").is_some());
     }
 }
