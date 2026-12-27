@@ -32,9 +32,8 @@ impl TokenSigner {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
             .expect("generate ES256 ServiceAccount signing key");
-        let key_pair =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref())
-                .expect("load ES256 ServiceAccount signing key");
+        let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref())
+            .expect("load ES256 ServiceAccount signing key");
         let public_key_bytes = key_pair.public_key().as_ref().to_vec();
         let kid_digest = digest(&SHA256, &public_key_bytes);
         let kid = URL_SAFE_NO_PAD.encode(kid_digest.as_ref());
@@ -60,14 +59,15 @@ impl TokenSigner {
 
     pub(crate) fn jwks_json(&self) -> Value {
         // Uncompressed SEC1 P-256 public key: 0x04 || X (32 bytes) || Y (32 bytes)
-        let (x_b64, y_b64) = if self.public_key_bytes.len() == 65 && self.public_key_bytes[0] == 0x04 {
-            (
-                URL_SAFE_NO_PAD.encode(&self.public_key_bytes[1..33]),
-                URL_SAFE_NO_PAD.encode(&self.public_key_bytes[33..65]),
-            )
-        } else {
-            (String::new(), String::new())
-        };
+        let (x_b64, y_b64) =
+            if self.public_key_bytes.len() == 65 && self.public_key_bytes[0] == 0x04 {
+                (
+                    URL_SAFE_NO_PAD.encode(&self.public_key_bytes[1..33]),
+                    URL_SAFE_NO_PAD.encode(&self.public_key_bytes[33..65]),
+                )
+            } else {
+                (String::new(), String::new())
+            };
         json!({
             "keys": [{
                 "use": "sig",
@@ -919,8 +919,11 @@ mod tests {
         let token = resp["status"]["token"].as_str().expect("token");
         let claims = signer.verify_jwt(token).expect("valid ES256 JWT");
         let hdr: Value = serde_json::from_slice(
-            &URL_SAFE_NO_PAD.decode(token.split('.').next().unwrap()).unwrap(),
-        ).unwrap();
+            &URL_SAFE_NO_PAD
+                .decode(token.split('.').next().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(hdr["alg"], "ES256");
         let oidc = signer.openid_configuration_json();
         assert_eq!(oidc["id_token_signing_alg_values_supported"][0], "ES256");

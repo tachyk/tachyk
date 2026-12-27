@@ -2044,7 +2044,10 @@ fn mark_pod_config_error(
             }));
         }
     }
-    let unready_msg = format!("containers with unready status: [{}]", unready_names.join(" "));
+    let unready_msg = format!(
+        "containers with unready status: [{}]",
+        unready_names.join(" ")
+    );
     if let Some(root) = updated.as_object_mut() {
         let status = root
             .entry("status".to_string())
@@ -4871,10 +4874,9 @@ mod tests {
             "CreateContainerConfigError",
             "missing required ClusterTrustBundle",
         );
-        let stored: Value = serde_json::from_slice(
-            &store.get(b"k8s/v1/pods/default/ctb-missing").unwrap().value,
-        )
-        .unwrap();
+        let stored: Value =
+            serde_json::from_slice(&store.get(b"k8s/v1/pods/default/ctb-missing").unwrap().value)
+                .unwrap();
         let conds = stored["status"]["conditions"].as_array().unwrap();
         let ready = conds.iter().find(|c| c["type"] == "Ready").unwrap();
         assert_eq!(ready["status"], "False");
@@ -4942,7 +4944,14 @@ mod tests {
             }
         });
         let (vols, _) = resolve_pod_volumes(&store, &signer, "default", "p-all", &pod_all).unwrap();
-        let f = vols.iter().find(|v| v.name == "ctb").unwrap().files.iter().find(|f| f.path == "trust-bundle.crt").unwrap();
+        let f = vols
+            .iter()
+            .find(|v| v.name == "ctb")
+            .unwrap()
+            .files
+            .iter()
+            .find(|f| f.path == "trust-bundle.crt")
+            .unwrap();
         let text = String::from_utf8(BASE64_STD.decode(&f.content_b64).unwrap()).unwrap();
         assert_eq!(text.matches("-----BEGIN CERTIFICATE-----").count(), 105);
         assert_eq!(text.matches("CERT-000").count(), 1);
@@ -4967,8 +4976,16 @@ mod tests {
                 }]
             }
         });
-        let (vols_opt, _) = resolve_pod_volumes(&store, &signer, "default", "p-opt", &pod_opt).unwrap();
-        let f_opt = vols_opt.iter().find(|v| v.name == "ctb").unwrap().files.iter().find(|f| f.path == "empty.pem").unwrap();
+        let (vols_opt, _) =
+            resolve_pod_volumes(&store, &signer, "default", "p-opt", &pod_opt).unwrap();
+        let f_opt = vols_opt
+            .iter()
+            .find(|v| v.name == "ctb")
+            .unwrap()
+            .files
+            .iter()
+            .find(|f| f.path == "empty.pem")
+            .unwrap();
         assert_eq!(BASE64_STD.decode(&f_opt.content_b64).unwrap(), b"");
     }
 }

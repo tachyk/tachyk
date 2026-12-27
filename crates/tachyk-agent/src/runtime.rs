@@ -1167,7 +1167,10 @@ pub fn build_oci_config_json(
             .get("dnsPolicy")
             .and_then(|v| v.as_str())
             .unwrap_or("ClusterFirst");
-        let has_dns_cfg = dns_val.get("dnsConfig").and_then(|v| v.as_object()).is_some();
+        let has_dns_cfg = dns_val
+            .get("dnsConfig")
+            .and_then(|v| v.as_object())
+            .is_some();
         if !is_host_network || policy == "ClusterFirstWithHostNet" || has_dns_cfg {
             let host_resolv = fs::read_to_string("/etc/resolv.conf").ok();
             let resolv_content =
@@ -1659,7 +1662,6 @@ pub fn cleanup_pod_workdir(work_root: &Path, namespace: &str, name: &str) {
     let dir = pod_workdir_path(work_root, namespace, name);
     let _ = fs::remove_dir_all(dir);
 }
-
 
 fn render_pod_resolv_conf(
     dns_val: &serde_json::Value,
@@ -2459,7 +2461,9 @@ mod oci_tests {
             "dnsConfig": null
         });
         let out = render_pod_resolv_conf(&cf, false, Some("nameserver 127.0.0.53\n"));
-        assert!(out.contains("search services-123.svc.cluster.local svc.cluster.local cluster.local\n"));
+        assert!(
+            out.contains("search services-123.svc.cluster.local svc.cluster.local cluster.local\n")
+        );
         assert!(out.contains("nameserver 10.96.0.10\n"));
         assert!(!out.contains("127.0.0.53"));
         assert!(out.contains("options ndots:5\n"));
@@ -2475,6 +2479,9 @@ mod oci_tests {
             }
         });
         let out_none = render_pod_resolv_conf(&none, false, Some("nameserver 8.8.8.8\n"));
-        assert_eq!(out_none, "search custom.local\nnameserver 1.2.3.4\noptions ndots:2\n");
+        assert_eq!(
+            out_none,
+            "search custom.local\nnameserver 1.2.3.4\noptions ndots:2\n"
+        );
     }
 }

@@ -8017,7 +8017,7 @@ mod tests {
         let mut ctb = Vec::new();
         write_bytes_field(&mut ctb, 1, b"bundle-a");
         write_bytes_field(&mut ctb, 4, b"trust-anchors.pem");
-        write_varint(&mut ctb, (5 << 3) | 0);
+        write_varint(&mut ctb, 5 << 3);
         write_varint(&mut ctb, 1);
 
         let mut vp = Vec::new();
@@ -8053,7 +8053,8 @@ mod tests {
         body.extend_from_slice(&unk);
 
         let decoded = decode_k8s_protobuf(&body, "v1", "Pod").unwrap();
-        let ctb_val = &decoded["spec"]["volumes"][0]["projected"]["sources"][0]["clusterTrustBundle"];
+        let ctb_val =
+            &decoded["spec"]["volumes"][0]["projected"]["sources"][0]["clusterTrustBundle"];
         assert_eq!(ctb_val["name"], "bundle-a");
         assert_eq!(ctb_val["path"], "trust-anchors.pem");
         assert_eq!(ctb_val["optional"], true);
@@ -8097,7 +8098,9 @@ mod tests {
         let mut body = b"k8s\x00".to_vec();
         body.extend_from_slice(&unk);
 
-        let decoded = decode_k8s_protobuf(&body, "certificates.k8s.io/v1", "CertificateSigningRequest").unwrap();
+        let decoded =
+            decode_k8s_protobuf(&body, "certificates.k8s.io/v1", "CertificateSigningRequest")
+                .unwrap();
         assert_eq!(decoded["spec"]["username"], "system:admin");
         assert_eq!(decoded["spec"]["uid"], "uid-1");
         assert_eq!(decoded["spec"]["groups"][0], "system:masters");
