@@ -1887,9 +1887,17 @@ async fn call_webhook(
             .unwrap_or(DEFAULT_WEBHOOK_TIMEOUT_SECS)
             .clamp(1, 30),
     );
+    let path_with_timeout = if target.path.contains("timeout=") {
+        target.path.clone()
+    } else if target.path.contains('?') {
+        format!("{}&timeout={}s", target.path, timeout.as_secs())
+    } else {
+        format!("{}?timeout={}s", target.path, timeout.as_secs())
+    };
+    let request_scheme = if target.is_https { "https" } else { "http" };
     let header = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        target.path,
+        path_with_timeout,
         target.host_header,
         body.len()
     );
@@ -1949,8 +1957,8 @@ async fn call_webhook(
     .await
     .map_err(|_| {
         format!(
-            "context deadline exceeded (webhook timed out after {}s)",
-            timeout.as_secs()
+            "Post \"{request_scheme}://{}{path_with_timeout}\": context deadline exceeded",
+            target.host_header
         )
     })??;
 
@@ -4393,5 +4401,59 @@ mod tests {
             reg.admit(ok_req).await,
             AdmissionDecision::Allow { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn slow_webhook_timeout_error_includes_path_and_timeout_query() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let wh = WebhookConfig {
+            name: "allow-configmap-with-delay-webhook.k8s.io".to_string(),
+            rules: vec![],
+            failure_policy: Some("Fail".to_string()),
+            match_policy: Some("Equivalent".to_string()),
+            side_effects: Some("None".to_string()),
+            reinvocation_policy: Some("Never".to_string()),
+            namespace_selector: None,
+            object_selector: None,
+            match_conditions: vec![],
+            client_config: WebhookClientConfig {
+                url: Some(format!("http://{addr}/always-allow-delay-5s")),
+                service: None,
+                ca_bundle: None,
+            },
+            admission_review_versions: vec!["v1".to_string()],
+            timeout_seconds: Some(1),
+        };
+        let req = AdmissionRequest {
+            uid: "timeout-uid".to_string(),
+            operation: AdmissionOperation::Create,
+            group: "".to_string(),
+            version: "v1".to_string(),
+            resource: "configmaps".to_string(),
+            namespace: Some("default".to_string()),
+            name: "slow-cm".to_string(),
+            object: json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "slow-cm"}}),
+            old_object: None,
+        };
+        let err = match call_webhook(&wh, &req, None).await {
+            Err(e) => e,
+            Ok(_) => panic!("expected timeout error"),
+        };
+        assert!(
+            err.contains("context deadline exceeded"),
+            "expected context deadline exceeded, got: {err}"
+        );
+        assert!(
+            err.contains("/always-allow-delay-5s?timeout=1s"),
+            "expected webhook path with ?timeout=1s, got: {err}"
+        );
+        server.abort();
     }
 }
