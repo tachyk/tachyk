@@ -4180,8 +4180,10 @@ fn decode_pod_spec(buf: &[u8]) -> Result<Value, String> {
             (8, 2) => insert_non_empty(&mut spec, "serviceAccountName", sr.read_string()?),
             (9, 2) => {
                 let sa = sr.read_string()?;
-                if !sa.is_empty() && !spec.contains_key("serviceAccountName") {
-                    spec.insert("serviceAccountName".to_string(), Value::String(sa));
+                if !sa.is_empty() {
+                    spec.insert("serviceAccount".to_string(), Value::String(sa.clone()));
+                    spec.entry("serviceAccountName".to_string())
+                        .or_insert_with(|| Value::String(sa));
                 }
             }
             (10, 2) => insert_non_empty(&mut spec, "nodeName", sr.read_string()?),
