@@ -699,3 +699,119 @@ async fn ha_3node_concurrent_follower_writes_survive_leader_kill() {
         n.kill().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ha_3node_store_replicator_rejects_minority_split_brain_writes_and_reconciles_on_heal() {
+    let mut nodes = spawn_cluster(3, None);
+    let all_idx = [0usize, 1, 2];
+
+    for node in &nodes {
+        node.raft().attach_store_replicator(false);
+    }
+
+    let (leader_idx, term1) = wait_for_leader_in(&nodes, &all_idx, 1, Duration::from_secs(5)).await;
+    let majority_idx: Vec<usize> = all_idx.into_iter().filter(|&i| i != leader_idx).collect();
+
+    // Seed baseline writes through both leader and follower Stores.
+    let mut expected = BTreeMap::new();
+    for i in 0..4usize {
+        let key = format!("k8s/v1/configmaps/enterprise/baseline-{i:02}");
+        let val = format!("baseline-payload-{i:02}");
+        let writer = if i % 2 == 0 {
+            leader_idx
+        } else {
+            majority_idx[0]
+        };
+        nodes[writer]
+            .store()
+            .put(key.clone().into_bytes(), val.clone().into_bytes())
+            .expect("baseline replicated put must succeed");
+        expected.insert(key, val);
+    }
+
+    // Isolate the current leader (1-node minority vs 2-node majority).
+    nodes[leader_idx].raft().set_isolated(true);
+
+    // Wait for the 2-node majority to elect a new leader in a higher term.
+    let (new_leader_idx, _term2) =
+        wait_for_leader_in(&nodes, &majority_idx, term1 + 1, Duration::from_secs(5)).await;
+    assert_ne!(new_leader_idx, leader_idx);
+
+    // Attempt mutating writes directly on the isolated minority node's Store.
+    // Both put and delete MUST be rejected with StoreError::Replication and never applied locally.
+    let illegal_key = b"k8s/v1/configmaps/enterprise/zdl-split-brain-illegal";
+    let put_err = nodes[leader_idx]
+        .store()
+        .put(illegal_key.to_vec(), b"illegal-minority-write".to_vec());
+    assert!(
+        matches!(put_err, Err(tachyk_store::StoreError::Replication(_))),
+        "isolated minority put must fail with replication error"
+    );
+    assert!(
+        nodes[leader_idx].store().get(illegal_key).is_none(),
+        "rejected minority write must never be applied to local store"
+    );
+
+    let baseline0 = b"k8s/v1/configmaps/enterprise/baseline-00";
+    let del_err = nodes[leader_idx].store().delete(baseline0);
+    assert!(
+        matches!(del_err, Err(tachyk_store::StoreError::Replication(_))),
+        "isolated minority delete must fail with replication error"
+    );
+    assert!(
+        nodes[leader_idx].store().get(baseline0).is_some(),
+        "rejected minority delete must not remove local key"
+    );
+
+    // Majority partition must continue accepting & committing writes cleanly.
+    for i in 0..5usize {
+        let key = format!("k8s/v1/configmaps/enterprise/majority-{i:02}");
+        let val = format!("majority-payload-{i:02}");
+        let target = majority_idx[i % majority_idx.len()];
+        nodes[target]
+            .store()
+            .put(key.clone().into_bytes(), val.clone().into_bytes())
+            .expect("majority partition write must commit cleanly");
+        expected.insert(key, val);
+    }
+
+    // Heal the partition and wait for the formerly isolated node to reconcile.
+    nodes[leader_idx].raft().set_isolated(false);
+    let heal_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let all_synced = nodes.iter().all(|n| {
+            expected.iter().all(|(k, v)| {
+                n.store()
+                    .get(k.as_bytes())
+                    .is_some_and(|e| e.value.as_ref() == v.as_bytes())
+            })
+        });
+        if all_synced {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < heal_deadline,
+            "rejoined minority node did not converge with majority state"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Illegal minority write must not exist on any node after heal.
+    for (idx, n) in nodes.iter().enumerate() {
+        assert!(
+            n.store().get(illegal_key).is_none(),
+            "illegal minority key must not exist on node {idx}"
+        );
+        for (k, v) in &expected {
+            let got = n.store().get(k.as_bytes());
+            assert!(
+                got.is_some_and(|e| e.value.as_ref() == v.as_bytes()),
+                "missing or diverged key on node {idx}"
+            );
+        }
+    }
+
+    for n in &mut nodes {
+        n.kill().await;
+    }
+}

@@ -10,14 +10,15 @@ use parking_lot::RwLock;
 use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+pub use tachyk_wal::DurabilityToken;
 use tachyk_wal::format::{SnapshotEntry, WalOp};
-use tachyk_wal::{DurabilityToken, RecoveryStats, SnapshotStats, Wal, WalError, WalRuntimeInfo};
 pub use tachyk_wal::{
     KmsError, KmsProvider, LocalKekProvider, VaultTransitConfig, VaultTransitKms, WalConfig,
     WrappedDek, ZeroizingKey, kms_from_env, kms_from_lookup,
 };
+use tachyk_wal::{RecoveryStats, SnapshotStats, Wal, WalError, WalRuntimeInfo};
 use thiserror::Error;
 use tokio::sync::broadcast;
 
@@ -86,6 +87,16 @@ pub struct StoreStatus {
 pub enum StoreError {
     #[error("WAL error: {0}")]
     Wal(#[from] WalError),
+    #[error("replication error: {0}")]
+    Replication(String),
+}
+
+/// Optional write-through replicator (e.g. Raft consensus) attached to a `Store`.
+/// When unset (single-node mode), `Store::put` and `Store::delete` take the direct
+/// local in-memory fast path with zero overhead.
+pub trait WriteReplicator: Send + Sync {
+    fn put(&self, key: Bytes, value: Bytes) -> Result<WriteReceipt, StoreError>;
+    fn delete(&self, key: &[u8]) -> Result<Option<WriteReceipt>, StoreError>;
 }
 
 #[derive(Debug, Error)]
@@ -381,6 +392,7 @@ pub struct Store {
     wal: Wal,
     watches: WatchRegistry,
     keep_history: bool,
+    replicator: OnceLock<Arc<dyn WriteReplicator>>,
 }
 
 impl Store {
@@ -402,6 +414,7 @@ impl Store {
             wal,
             watches: WatchRegistry::new(config.watch_capacity),
             keep_history: config.keep_history,
+            replicator: OnceLock::new(),
         };
 
         let mut max_rev = 0u64;
@@ -504,9 +517,33 @@ impl Store {
         Ok(store)
     }
 
+    /// Attaches a cluster write replicator (such as `RaftNode`) to this store.
+    /// Can only be called once; subsequent calls return `Err`.
+    pub fn set_replicator(
+        &self,
+        replicator: Arc<dyn WriteReplicator>,
+    ) -> Result<(), Arc<dyn WriteReplicator>> {
+        self.replicator.set(replicator)
+    }
+
     /// Hot-path in-memory Put + non-blocking async WAL enqueue.
-    /// Never blocks on disk I/O.
+    /// Routes through the attached `WriteReplicator` when running in replicated HA mode.
     pub fn put(
+        &self,
+        key: impl Into<Bytes>,
+        value: impl Into<Bytes>,
+    ) -> Result<WriteReceipt, StoreError> {
+        let key = key.into();
+        let value = value.into();
+        if let Some(rep) = self.replicator.get() {
+            return rep.put(key, value);
+        }
+        self.put_local(key, value)
+    }
+
+    /// Direct local in-memory Put + async WAL enqueue, bypassing any attached replicator.
+    /// Used by Raft state-machine apply and static startup seeding.
+    pub fn put_local(
         &self,
         key: impl Into<Bytes>,
         value: impl Into<Bytes>,
@@ -619,8 +656,18 @@ impl Store {
     }
 
     /// Hot-path in-memory Delete + non-blocking async WAL enqueue.
+    /// Routes through the attached `WriteReplicator` when running in replicated HA mode.
     /// Returns `Ok(None)` if the key does not currently exist.
     pub fn delete(&self, key: &[u8]) -> Result<Option<WriteReceipt>, StoreError> {
+        if let Some(rep) = self.replicator.get() {
+            return rep.delete(key);
+        }
+        self.delete_local(key)
+    }
+
+    /// Direct local in-memory Delete + async WAL enqueue, bypassing any attached replicator.
+    /// Used by Raft state-machine apply.
+    pub fn delete_local(&self, key: &[u8]) -> Result<Option<WriteReceipt>, StoreError> {
         let idx = shard_index(key);
         let key_bytes = Bytes::copy_from_slice(key);
 

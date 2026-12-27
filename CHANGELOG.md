@@ -52,6 +52,9 @@ All notable changes are documented here. Format follows
 - ES256-signed ServiceAccount JWTs and OIDC discovery in `tachyk-compat`: `/.well-known/openid-configuration` and `/openid/v1/jwks` publish the issuer metadata and public signing keys for ServiceAccount token verification.
 
 ### Fixed
+- **Split-brain minority write rejection in HA Raft mode**:
+  - Added `WriteReplicator` on `tachyk-store::Store` and attached `RaftNode::attach_store_replicator` in `tachyk serve` so all Kubernetes HTTP shim mutations replicate through Raft quorum consensus instead of committing locally.
+  - Propagated `StoreError::Replication` across all mutating Kubernetes HTTP handlers (`POST`, `PUT`, `PATCH`, `DELETE`, collection `DELETE`, and subresources) as HTTP `503 Service Unavailable` (`ServiceUnavailable`) instead of swallowing errors and returning `200`/`201`.
 - **3-node HA failover and pod readiness after node loss**:
   - Split `PeerTransport` (`tachyk-raft/src/rpc.rs`) into a dedicated consensus channel plus a bounded concurrent forwarded-write pool with strict deadlines, and added bounded leader-election retry in `RaftNode::propose` so follower writes ride through leader `SIGKILL` failovers.
   - Skip nodes whose agent heartbeat is older than 15 seconds during Pod scheduling, and evict controller-owned Pods stuck on those stale nodes when at least one healthy node remains, so ReplicaSets recreate them on surviving nodes (`pod_bridge.rs`).
