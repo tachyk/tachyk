@@ -12,8 +12,8 @@ pub use kernel_tune::{
 pub use rustls;
 pub use seccomp::{
     SeccompAction, SeccompEnforcementReport, SeccompProfile, SockFilter, apply_seccomp_profile,
-    compile_bpf_program, is_agent_seccomp_enforced, is_serve_seccomp_enforced,
-    probe_seccomp_available, record_seccomp_enforced,
+    compile_bpf_program, install_precompiled_seccomp_bpf, is_agent_seccomp_enforced,
+    is_serve_seccomp_enforced, probe_seccomp_available, record_seccomp_enforced,
 };
 
 use bytes::{Buf, BytesMut};

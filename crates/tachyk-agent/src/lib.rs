@@ -19,9 +19,10 @@ use crate::probes::{
 };
 use crate::runtime::{
     ContainerVolumeMount, HostResources, RuntimeBackendKind, RuntimeCapabilities, RuntimeMode,
-    detect_host_resources, materialize_volumes_from_env, pod_workdir_path, sanitize_path_component,
-    spawn_pod_process, spawn_pod_process_in_workdir, terminate_process_group,
-    unmount_overlay_rootfs, wait_for_oci_state_ready,
+    WorkloadIsolationOptions, cleanup_pod_cgroup, detect_host_resources,
+    materialize_volumes_from_env, pod_workdir_path, sanitize_path_component,
+    spawn_pod_process_in_workdir_with_isolation, spawn_pod_process_with_isolation,
+    terminate_process_group, unmount_overlay_rootfs, wait_for_oci_state_ready,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -81,6 +82,10 @@ pub struct AgentConfig {
     pub durable_status_updates: bool,
     /// Multi-node overlay settings (disabled by default).
     pub overlay: overlay_sync::OverlaySettings,
+    /// Enable Linux Seccomp-BPF syscall filtering for spawned workloads (`--seccomp`).
+    pub enable_seccomp: bool,
+    /// Optional cgroup v2 root directory override (defaults to `/sys/fs/cgroup/tachyk`).
+    pub cgroup_root: Option<PathBuf>,
 }
 
 impl Default for AgentConfig {
@@ -97,6 +102,8 @@ impl Default for AgentConfig {
             grace_period: Duration::from_secs(2),
             durable_status_updates: false,
             overlay: overlay_sync::OverlaySettings::default(),
+            enable_seccomp: false,
+            cgroup_root: None,
         }
     }
 }
@@ -194,6 +201,10 @@ impl NodeAgent {
             cpu_millis: cfg.cpu_millis.unwrap_or(detected.cpu_millis),
             mem_mib: cfg.mem_mib.unwrap_or(detected.mem_mib),
         };
+        if cfg.enable_seccomp {
+            let enforced = tachyk_api::probe_seccomp_available();
+            tachyk_api::record_seccomp_enforced("agent", enforced);
+        }
         let overlay_mode = cfg.overlay.mode;
         Ok(Arc::new(Self {
             cfg,
@@ -223,6 +234,13 @@ impl NodeAgent {
 
     pub fn node_name(&self) -> &str {
         &self.cfg.node_name
+    }
+
+    fn isolation_options(&self) -> WorkloadIsolationOptions {
+        WorkloadIsolationOptions {
+            enable_seccomp: self.cfg.enable_seccomp,
+            cgroup_root: self.cfg.cgroup_root.clone(),
+        }
     }
 
     /// Pod IPAM bound to this node's assigned \`spec.podCIDR\` (local default until known).
@@ -1137,13 +1155,15 @@ impl NodeAgent {
                 c_pod.runtime_spec.args = ic.args.clone();
                 c_pod.runtime_spec.env = c_env;
 
-                let spawned = match spawn_pod_process_in_workdir(
+                let isolation = self.isolation_options();
+                let spawned = match spawn_pod_process_in_workdir_with_isolation(
                     &self.backend,
                     &self.cfg.work_dir,
                     &c_dir,
                     volumes_dir,
                     &self.cfg.node_name,
                     &c_pod,
+                    &isolation,
                 ) {
                     Ok(s) => s,
                     Err(err) => {
@@ -1164,6 +1184,7 @@ impl NodeAgent {
                 let pgid = spawned.pgid;
                 let oci_cleanup = spawned.oci_cleanup;
                 let overlay_merged = spawned.overlay_merged;
+                let cgroup_dir = spawned.cgroup_dir;
                 let log_file = spawned.stderr_log;
                 let _ = wait_for_oci_state_ready(
                     &mut child,
@@ -1245,35 +1266,36 @@ impl NodeAgent {
                                 break;
                             }
                             tokio::select! {
-                                biased;
-                                _ = cancel_rx.changed() => {
-                                    let _ = probe_cancel_tx.send(true);
-                                    let _ = probe_handle.await;
-                                    terminate_process_group(
-                                        &mut child,
-                                        pgid,
-                                        self.cfg.grace_period,
-                                        oci_cleanup.as_ref(),
-                                    ).await;
-                                    if let Some(ref merged) = overlay_merged {
-                                        unmount_overlay_rootfs(merged);
-                                    }
-                                    return Err("cancelled".to_string());
-                                }
-                                res = child.wait() => {
-                                    let code = match res {
-                                        Ok(st) => st.code().unwrap_or(-1),
-                                        Err(_) => -1,
-                                    };
-                                    early_exit = Some(code);
-                                    break;
-                                }
-                                ch = probe_sub.changed() => {
-                                    if ch.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
+                                            biased;
+                                            _ = cancel_rx.changed() => {
+                                                let _ = probe_cancel_tx.send(true);
+                                                let _ = probe_handle.await;
+                                                terminate_process_group(
+                                                    &mut child,
+                                                    pgid,
+                                                    self.cfg.grace_period,
+                                                    oci_cleanup.as_ref(),
+                                                ).await;
+                                                if let Some(ref merged) = overlay_merged {
+                                                    unmount_overlay_rootfs(merged);
+                                                }
+                            cleanup_pod_cgroup(cgroup_dir.as_deref());
+                                                return Err("cancelled".to_string());
+                                            }
+                                            res = child.wait() => {
+                                                let code = match res {
+                                                    Ok(st) => st.code().unwrap_or(-1),
+                                                    Err(_) => -1,
+                                                };
+                                                early_exit = Some(code);
+                                                break;
+                                            }
+                                            ch = probe_sub.changed() => {
+                                                if ch.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }
                         }
                         let _ = probe_cancel_tx.send(true);
                         let _ = probe_handle.await;
@@ -1317,6 +1339,7 @@ impl NodeAgent {
                             if let Some(ref merged) = overlay_merged {
                                 unmount_overlay_rootfs(merged);
                             }
+                            cleanup_pod_cgroup(cgroup_dir.as_deref());
                         });
                         sidecar_handles.push(h);
                         break;
@@ -1342,6 +1365,7 @@ impl NodeAgent {
                     if let Some(ref merged) = overlay_merged {
                         unmount_overlay_rootfs(merged);
                     }
+                    cleanup_pod_cgroup(cgroup_dir.as_deref());
                     let exit_code = early_exit.unwrap_or(-1);
                     let finished_at_ms = now_ms();
                     restarts = restarts.saturating_add(1);
@@ -1390,6 +1414,7 @@ impl NodeAgent {
                         if let Some(ref merged) = overlay_merged {
                             unmount_overlay_rootfs(merged);
                         }
+                cleanup_pod_cgroup(cgroup_dir.as_deref());
                         return Err("cancelled".to_string());
                     }
                     res = child.wait() => res,
@@ -1407,6 +1432,7 @@ impl NodeAgent {
                 if let Some(ref merged) = overlay_merged {
                     unmount_overlay_rootfs(merged);
                 }
+                cleanup_pod_cgroup(cgroup_dir.as_deref());
 
                 self.sync_container_log_to_store(&pod.namespace, &pod.name, &ic.name, &log_file)
                     .await;
@@ -1711,13 +1737,15 @@ impl NodeAgent {
                     c_pod.runtime_spec.args = c_spec.args.clone();
                     c_pod.runtime_spec.env = c_env;
 
-                    let spawned = match spawn_pod_process_in_workdir(
+                    let isolation = agent.isolation_options();
+                    let spawned = match spawn_pod_process_in_workdir_with_isolation(
                         &agent.backend,
                         &agent.cfg.work_dir,
                         &c_workdir,
                         &vol_dir_c,
                         &agent.cfg.node_name,
                         &c_pod,
+                        &isolation,
                     ) {
                         Ok(s) => s,
                         Err(err) => {
@@ -1754,6 +1782,7 @@ impl NodeAgent {
                     let c_spawn_workdir = spawned.workdir;
                     let oci_cleanup = spawned.oci_cleanup;
                     let overlay_merged = spawned.overlay_merged;
+                    let cgroup_dir = spawned.cgroup_dir;
                     let log_file = spawned.stderr_log;
                     let _ = wait_for_oci_state_ready(
                         &mut child,
@@ -1847,80 +1876,81 @@ impl NodeAgent {
                     let mut liveness_killed = false;
                     let exit_status = loop {
                         tokio::select! {
-                            biased;
-                            _ = cancel_c.changed() => {
-                                let _ = probe_cancel_tx.send(true);
-                                if let Some(h) = probe_handle {
-                                    let _ = h.await;
-                                }
-                                if let Some(ref pre_stop) = lifecycle_cfg.pre_stop {
-                                    let hook_timeout = agent.cfg.grace_period.max(Duration::from_secs(5));
-                                    let _ = execute_lifecycle_hook(pre_stop, hook_timeout).await;
-                                }
-                                agent.readiness.remove(&probe_key).await;
-                                terminate_process_group(
-                                    &mut child,
-                                    pgid,
-                                    agent.cfg.grace_period,
-                                    oci_cleanup.as_ref(),
-                                ).await;
-                                if let Some(ref merged) = overlay_merged {
-                                    unmount_overlay_rootfs(merged);
-                                }
-                                return;
-                            }
-                            changed = probe_sub.changed(), if has_probes => {
-                                if changed.is_err() {
-                                    continue;
-                                }
-                                let st_now = probe_sub.borrow().clone();
-                                if !st_now.alive {
-                                    liveness_killed = true;
-                                    if let Some(ref pre_stop) = lifecycle_cfg.pre_stop {
-                                        let hook_timeout = agent.cfg.grace_period.max(Duration::from_secs(5));
-                                        let _ = execute_lifecycle_hook(pre_stop, hook_timeout).await;
+                                    biased;
+                                    _ = cancel_c.changed() => {
+                                        let _ = probe_cancel_tx.send(true);
+                                        if let Some(h) = probe_handle {
+                                            let _ = h.await;
+                                        }
+                                        if let Some(ref pre_stop) = lifecycle_cfg.pre_stop {
+                                            let hook_timeout = agent.cfg.grace_period.max(Duration::from_secs(5));
+                                            let _ = execute_lifecycle_hook(pre_stop, hook_timeout).await;
+                                        }
+                                        agent.readiness.remove(&probe_key).await;
+                                        terminate_process_group(
+                                            &mut child,
+                                            pgid,
+                                            agent.cfg.grace_period,
+                                            oci_cleanup.as_ref(),
+                                        ).await;
+                                        if let Some(ref merged) = overlay_merged {
+                                            unmount_overlay_rootfs(merged);
+                                        }
+                        cleanup_pod_cgroup(cgroup_dir.as_deref());
+                                        return;
                                     }
-                                    terminate_process_group(
-                                        &mut child,
-                                        pgid,
-                                        agent.cfg.grace_period,
-                                        oci_cleanup.as_ref(),
-                                    ).await;
-                                    break Err(std::io::Error::other("liveness probe failed"));
-                                }
-                                if st_now.ready != last_ready || st_now.started != last_started {
-                                    last_ready = st_now.ready;
-                                    last_started = st_now.started;
-                                    {
-                                        let mut guard = statuses_c.lock().await;
-                                        if let Some(st) = guard.get_mut(idx) {
-                                            st.ready = last_ready;
-                                            st.started = last_started;
+                                    changed = probe_sub.changed(), if has_probes => {
+                                        if changed.is_err() {
+                                            continue;
+                                        }
+                                        let st_now = probe_sub.borrow().clone();
+                                        if !st_now.alive {
+                                            liveness_killed = true;
+                                            if let Some(ref pre_stop) = lifecycle_cfg.pre_stop {
+                                                let hook_timeout = agent.cfg.grace_period.max(Duration::from_secs(5));
+                                                let _ = execute_lifecycle_hook(pre_stop, hook_timeout).await;
+                                            }
+                                            terminate_process_group(
+                                                &mut child,
+                                                pgid,
+                                                agent.cfg.grace_period,
+                                                oci_cleanup.as_ref(),
+                                            ).await;
+                                            break Err(std::io::Error::other("liveness probe failed"));
+                                        }
+                                        if st_now.ready != last_ready || st_now.started != last_started {
+                                            last_ready = st_now.ready;
+                                            last_started = st_now.started;
+                                            {
+                                                let mut guard = statuses_c.lock().await;
+                                                if let Some(st) = guard.get_mut(idx) {
+                                                    st.ready = last_ready;
+                                                    st.started = last_started;
+                                                }
+                                            }
+                                            agent
+                                                .publish_container_statuses(&key_c, &pod_state_c, &statuses_c)
+                                                .await;
                                         }
                                     }
-                                    agent
-                                        .publish_container_statuses(&key_c, &pod_state_c, &statuses_c)
-                                        .await;
+                                    res = child.wait() => break res,
+                                    _ = log_tick.tick() => {
+                                        if let Ok(md) = std::fs::metadata(&log_file)
+                                            && md.len() != last_synced_log_len
+                                            && md.len() > 0
+                                        {
+                                            last_synced_log_len = md.len();
+                                            agent
+                                                .sync_container_log_to_store(
+                                                    &p_ns_live,
+                                                    &p_name_live,
+                                                    &c_spec.name,
+                                                    &log_file,
+                                                )
+                                                .await;
+                                        }
+                                    }
                                 }
-                            }
-                            res = child.wait() => break res,
-                            _ = log_tick.tick() => {
-                                if let Ok(md) = std::fs::metadata(&log_file)
-                                    && md.len() != last_synced_log_len
-                                    && md.len() > 0
-                                {
-                                    last_synced_log_len = md.len();
-                                    agent
-                                        .sync_container_log_to_store(
-                                            &p_ns_live,
-                                            &p_name_live,
-                                            &c_spec.name,
-                                            &log_file,
-                                        )
-                                        .await;
-                                }
-                            }
-                        }
                     };
 
                     let _ = probe_cancel_tx.send(true);
@@ -1968,6 +1998,7 @@ impl NodeAgent {
                     if let Some(ref merged) = overlay_merged {
                         unmount_overlay_rootfs(merged);
                     }
+                    cleanup_pod_cgroup(cgroup_dir.as_deref());
 
                     let (reason, message) = if exit_code == 0 {
                         ("Completed".to_string(), term_message)
@@ -2103,249 +2134,254 @@ impl NodeAgent {
                 poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tokio::select! {
-                        biased;
-                        _ = cancel_e.changed() => break,
-                        _ = eph_stop_rx.changed() => break,
-                        _ = poll.tick() => {
-                            let Some(raw) = agent.get_raw_kv(&specs_key).await else {
-                                continue;
-                            };
-                            let Ok(specs) = serde_json::from_slice::<Vec<ContainerSpecInput>>(&raw) else {
-                                continue;
-                            };
-                            for ec in specs {
-                                if !launched.insert(ec.name.clone()) {
-                                    continue;
-                                }
-                                let e_dir = pod_workdir_e
-                                    .join("ephemeral")
-                                    .join(sanitize_path_component(&ec.name));
-                                let log_path =
-                                    e_dir.join("output.log").to_string_lossy().into_owned();
-                                let e_idx = {
-                                    let mut guard = eph_statuses.lock().await;
-                                    let idx = guard.len();
-                                    guard.push(ContainerRuntimeStatus {
-                                        name: ec.name.clone(),
-                                        image: ec.image.clone(),
-                                        state: "waiting".to_string(),
-                                        ready: false,
-                                        started: false,
-                                        restart_count: 0,
-                                        exit_code: None,
-                                        reason: Some("ContainerCreating".to_string()),
-                                        message: None,
-                                        started_at_ms: 0,
-                                        finished_at_ms: 0,
-                                        log_path: Some(log_path),
-                                        oci_binary: None,
-                                        oci_container_id: None,
-                                        oci_root: None,
-                                        last_terminated: None,
-                                    });
-                                    idx
-                                };
-                                let agent_t = Arc::clone(&agent);
-                                let pod_state_t = Arc::clone(&pod_state_e);
-                                let eph_statuses_t = Arc::clone(&eph_statuses);
-                                let statuses_key_t = statuses_key.clone();
-                                let mut cancel_t = cancel_e.clone();
-                                let vol_dir_t = vol_dir_e.clone();
-                                let p_ns_t = p_ns.clone();
-                                let p_name_t = p_name.clone();
-                                eph_tasks.push(tokio::spawn(async move {
-                                    let mut e_env = ec.env.clone();
-                                    e_env.insert("TACHYK_COMBINED_LOG".to_string(), "1".to_string());
-                                    e_env.insert(
-                                        "TACHYK_POD_VOLUMES_DIR".to_string(),
-                                        vol_dir_t.to_string_lossy().into_owned(),
-                                    );
-                                    if let Some(ref wd) = ec.working_dir {
-                                        e_env.insert("TACHYK_WORKDIR".to_string(), wd.clone());
-                                    }
-                                    if !ec.volume_mounts.is_empty()
-                                        && let Ok(mj) = serde_json::to_string(&ec.volume_mounts)
-                                    {
-                                        e_env.insert("TACHYK_MOUNTS_JSON".to_string(), mj);
-                                    }
-                                    if !e_env.contains_key("TACHYK_ROOTFS") && !ec.image.is_empty()
-                                    {
-                                        let cache_dir = agent_t.cfg.work_dir.join("oci-cache");
-                                        if let Ok(rootfs) =
-                                            crate::oci_image::pull_image(&ec.image, &cache_dir).await
-                                        {
+                                biased;
+                                _ = cancel_e.changed() => break,
+                                _ = eph_stop_rx.changed() => break,
+                                _ = poll.tick() => {
+                                    let Some(raw) = agent.get_raw_kv(&specs_key).await else {
+                                        continue;
+                                    };
+                                    let Ok(specs) = serde_json::from_slice::<Vec<ContainerSpecInput>>(&raw) else {
+                                        continue;
+                                    };
+                                    for ec in specs {
+                                        if !launched.insert(ec.name.clone()) {
+                                            continue;
+                                        }
+                                        let e_dir = pod_workdir_e
+                                            .join("ephemeral")
+                                            .join(sanitize_path_component(&ec.name));
+                                        let log_path =
+                                            e_dir.join("output.log").to_string_lossy().into_owned();
+                                        let e_idx = {
+                                            let mut guard = eph_statuses.lock().await;
+                                            let idx = guard.len();
+                                            guard.push(ContainerRuntimeStatus {
+                                                name: ec.name.clone(),
+                                                image: ec.image.clone(),
+                                                state: "waiting".to_string(),
+                                                ready: false,
+                                                started: false,
+                                                restart_count: 0,
+                                                exit_code: None,
+                                                reason: Some("ContainerCreating".to_string()),
+                                                message: None,
+                                                started_at_ms: 0,
+                                                finished_at_ms: 0,
+                                                log_path: Some(log_path),
+                                                oci_binary: None,
+                                                oci_container_id: None,
+                                                oci_root: None,
+                                                last_terminated: None,
+                                            });
+                                            idx
+                                        };
+                                        let agent_t = Arc::clone(&agent);
+                                        let pod_state_t = Arc::clone(&pod_state_e);
+                                        let eph_statuses_t = Arc::clone(&eph_statuses);
+                                        let statuses_key_t = statuses_key.clone();
+                                        let mut cancel_t = cancel_e.clone();
+                                        let vol_dir_t = vol_dir_e.clone();
+                                        let p_ns_t = p_ns.clone();
+                                        let p_name_t = p_name.clone();
+                                        eph_tasks.push(tokio::spawn(async move {
+                                            let mut e_env = ec.env.clone();
+                                            e_env.insert("TACHYK_COMBINED_LOG".to_string(), "1".to_string());
                                             e_env.insert(
-                                                "TACHYK_ROOTFS".to_string(),
-                                                rootfs.display().to_string(),
+                                                "TACHYK_POD_VOLUMES_DIR".to_string(),
+                                                vol_dir_t.to_string_lossy().into_owned(),
                                             );
-                                        }
-                                    }
-                                    let mut e_pod = pod_state_t.lock().await.clone();
-                                    for pod_key_env in [
-                                        "TACHYK_VOLUMES_JSON",
-                                        "TACHYK_HOST_ALIASES_JSON",
-                                        "TACHYK_HOST_NETWORK",
-                                        "TACHYK_DNS_CONFIG_JSON",
-                                    ] {
-                                        if let Some(val) = e_pod.runtime_spec.env.get(pod_key_env) {
-                                            e_env
-                                                .entry(pod_key_env.to_string())
-                                                .or_insert_with(|| val.clone());
-                                        }
-                                    }
-                                    e_pod.runtime_spec.command = ec.command.clone();
-                                    e_pod.runtime_spec.args = ec.args.clone();
-                                    e_pod.runtime_spec.env = e_env;
-                                    let spawned = match spawn_pod_process_in_workdir(
-                                        &agent_t.backend,
-                                        &agent_t.cfg.work_dir,
-                                        &e_dir,
-                                        &vol_dir_t,
-                                        &agent_t.cfg.node_name,
-                                        &e_pod,
-                                    ) {
-                                        Ok(s) => s,
-                                        Err(err) => {
+                                            if let Some(ref wd) = ec.working_dir {
+                                                e_env.insert("TACHYK_WORKDIR".to_string(), wd.clone());
+                                            }
+                                            if !ec.volume_mounts.is_empty()
+                                                && let Ok(mj) = serde_json::to_string(&ec.volume_mounts)
+                                            {
+                                                e_env.insert("TACHYK_MOUNTS_JSON".to_string(), mj);
+                                            }
+                                            if !e_env.contains_key("TACHYK_ROOTFS") && !ec.image.is_empty()
+                                            {
+                                                let cache_dir = agent_t.cfg.work_dir.join("oci-cache");
+                                                if let Ok(rootfs) =
+                                                    crate::oci_image::pull_image(&ec.image, &cache_dir).await
+                                                {
+                                                    e_env.insert(
+                                                        "TACHYK_ROOTFS".to_string(),
+                                                        rootfs.display().to_string(),
+                                                    );
+                                                }
+                                            }
+                                            let mut e_pod = pod_state_t.lock().await.clone();
+                                            for pod_key_env in [
+                                                "TACHYK_VOLUMES_JSON",
+                                                "TACHYK_HOST_ALIASES_JSON",
+                                                "TACHYK_HOST_NETWORK",
+                                                "TACHYK_DNS_CONFIG_JSON",
+                                            ] {
+                                                if let Some(val) = e_pod.runtime_spec.env.get(pod_key_env) {
+                                                    e_env
+                                                        .entry(pod_key_env.to_string())
+                                                        .or_insert_with(|| val.clone());
+                                                }
+                                            }
+                                            e_pod.runtime_spec.command = ec.command.clone();
+                                            e_pod.runtime_spec.args = ec.args.clone();
+                                            e_pod.runtime_spec.env = e_env;
+                                            let isolation = agent_t.isolation_options();
+                                            let spawned = match spawn_pod_process_in_workdir_with_isolation(
+                                                &agent_t.backend,
+                                                &agent_t.cfg.work_dir,
+                                                &e_dir,
+                                                &vol_dir_t,
+                                                &agent_t.cfg.node_name,
+                                                &e_pod,
+                                                &isolation,
+                                            ) {
+                                                Ok(s) => s,
+                                                Err(err) => {
+                                                    {
+                                                        let mut g = eph_statuses_t.lock().await;
+                                                        if let Some(st) = g.get_mut(e_idx) {
+                                                            st.state = "terminated".to_string();
+                                                            st.exit_code = Some(-1);
+                                                            st.reason =
+                                                                Some("CreateContainerError".to_string());
+                                                            st.message = Some(err.to_string());
+                                                            st.finished_at_ms = now_ms();
+                                                        }
+                                                        if let Ok(raw) = serde_json::to_vec(&*g) {
+                                                            agent_t
+                                                                .report_raw_kv(&statuses_key_t, &raw)
+                                                                .await;
+                                                        }
+                                                    }
+                                                    return;
+                                                }
+                                            };
+                                            let mut child = spawned.child;
+                                            let pgid = spawned.pgid;
+                                            let oci_cleanup = spawned.oci_cleanup;
+                                            let overlay_merged = spawned.overlay_merged;
+                    let cgroup_dir = spawned.cgroup_dir;
+                                            let log_file = spawned.stderr_log;
+                                            let _ = wait_for_oci_state_ready(
+                                                &mut child,
+                                                oci_cleanup.as_ref(),
+                                                Duration::from_millis(500),
+                                            )
+                                            .await;
+                                            {
+                                                let mut g = eph_statuses_t.lock().await;
+                                                if let Some(st) = g.get_mut(e_idx) {
+                                                    st.state = "running".to_string();
+                                                    st.ready = true;
+                                                    st.started = true;
+                                                    st.started_at_ms = now_ms();
+                                                    st.log_path =
+                                                        Some(log_file.to_string_lossy().into_owned());
+                                                    if let Some((ref bin, ref cid, ref oci_root)) = oci_cleanup {
+                                                        st.oci_binary =
+                                                            Some(bin.to_string_lossy().into_owned());
+                                                        st.oci_container_id = Some(cid.clone());
+                                                        st.oci_root =
+                                                            Some(oci_root.to_string_lossy().into_owned());
+                                                    }
+                                                }
+                                                if let Ok(raw) = serde_json::to_vec(&*g) {
+                                                    agent_t.report_raw_kv(&statuses_key_t, &raw).await;
+                                                }
+                                            }
+                                            let mut log_tick =
+                                                tokio::time::interval(Duration::from_millis(250));
+                                            log_tick.set_missed_tick_behavior(
+                                                tokio::time::MissedTickBehavior::Delay,
+                                            );
+                                            log_tick.tick().await;
+                                            let mut last_len = 0u64;
+                                            let exit_status = loop {
+                                                tokio::select! {
+                                                    biased;
+                                                    _ = cancel_t.changed() => {
+                                                        terminate_process_group(
+                                                            &mut child,
+                                                            pgid,
+                                                            agent_t.cfg.grace_period,
+                                                            oci_cleanup.as_ref(),
+                                                        ).await;
+                                                        if let Some(ref merged) = overlay_merged {
+                                                            unmount_overlay_rootfs(merged);
+                                                        }
+                        cleanup_pod_cgroup(cgroup_dir.as_deref());
+                                                        return;
+                                                    }
+                                                    res = child.wait() => break res,
+                                                    _ = log_tick.tick() => {
+                                                        if let Ok(md) = std::fs::metadata(&log_file)
+                                                            && md.len() != last_len
+                                                            && md.len() > 0
+                                                        {
+                                                            last_len = md.len();
+                                                            agent_t
+                                                                .sync_container_log_to_store(
+                                                                    &p_ns_t,
+                                                                    &p_name_t,
+                                                                    &ec.name,
+                                                                    &log_file,
+                                                                )
+                                                                .await;
+                                                        }
+                                                    }
+                                                }
+                                            };
+                                            let exit_code = match exit_status {
+                                                Ok(st) => st.code().unwrap_or(-1),
+                                                Err(_) => -1,
+                                            };
+                                            if let Some((bin, cid, oci_root)) = &oci_cleanup {
+                                                let _ = std::process::Command::new(bin)
+                                                    .arg("--root")
+                                                    .arg(oci_root)
+                                                    .args(["delete", "-f", cid])
+                                                    .stdout(std::process::Stdio::null())
+                                                    .stderr(std::process::Stdio::null())
+                                                    .status();
+                                            }
+                                            if let Some(ref merged) = overlay_merged {
+                                                unmount_overlay_rootfs(merged);
+                                            }
+                        cleanup_pod_cgroup(cgroup_dir.as_deref());
+                                            agent_t
+                                                .sync_container_log_to_store(
+                                                    &p_ns_t,
+                                                    &p_name_t,
+                                                    &ec.name,
+                                                    &log_file,
+                                                )
+                                                .await;
                                             {
                                                 let mut g = eph_statuses_t.lock().await;
                                                 if let Some(st) = g.get_mut(e_idx) {
                                                     st.state = "terminated".to_string();
-                                                    st.exit_code = Some(-1);
-                                                    st.reason =
-                                                        Some("CreateContainerError".to_string());
-                                                    st.message = Some(err.to_string());
+                                                    st.ready = false;
+                                                    st.started = false;
+                                                    st.exit_code = Some(exit_code);
+                                                    st.reason = Some(if exit_code == 0 {
+                                                        "Completed".to_string()
+                                                    } else {
+                                                        "Error".to_string()
+                                                    });
                                                     st.finished_at_ms = now_ms();
+                                                    st.oci_binary = None;
+                                                    st.oci_container_id = None;
                                                 }
                                                 if let Ok(raw) = serde_json::to_vec(&*g) {
-                                                    agent_t
-                                                        .report_raw_kv(&statuses_key_t, &raw)
-                                                        .await;
+                                                    agent_t.report_raw_kv(&statuses_key_t, &raw).await;
                                                 }
                                             }
-                                            return;
-                                        }
-                                    };
-                                    let mut child = spawned.child;
-                                    let pgid = spawned.pgid;
-                                    let oci_cleanup = spawned.oci_cleanup;
-                                    let overlay_merged = spawned.overlay_merged;
-                                    let log_file = spawned.stderr_log;
-                                    let _ = wait_for_oci_state_ready(
-                                        &mut child,
-                                        oci_cleanup.as_ref(),
-                                        Duration::from_millis(500),
-                                    )
-                                    .await;
-                                    {
-                                        let mut g = eph_statuses_t.lock().await;
-                                        if let Some(st) = g.get_mut(e_idx) {
-                                            st.state = "running".to_string();
-                                            st.ready = true;
-                                            st.started = true;
-                                            st.started_at_ms = now_ms();
-                                            st.log_path =
-                                                Some(log_file.to_string_lossy().into_owned());
-                                            if let Some((ref bin, ref cid, ref oci_root)) = oci_cleanup {
-                                                st.oci_binary =
-                                                    Some(bin.to_string_lossy().into_owned());
-                                                st.oci_container_id = Some(cid.clone());
-                                                st.oci_root =
-                                                    Some(oci_root.to_string_lossy().into_owned());
-                                            }
-                                        }
-                                        if let Ok(raw) = serde_json::to_vec(&*g) {
-                                            agent_t.report_raw_kv(&statuses_key_t, &raw).await;
-                                        }
+                                        }));
                                     }
-                                    let mut log_tick =
-                                        tokio::time::interval(Duration::from_millis(250));
-                                    log_tick.set_missed_tick_behavior(
-                                        tokio::time::MissedTickBehavior::Delay,
-                                    );
-                                    log_tick.tick().await;
-                                    let mut last_len = 0u64;
-                                    let exit_status = loop {
-                                        tokio::select! {
-                                            biased;
-                                            _ = cancel_t.changed() => {
-                                                terminate_process_group(
-                                                    &mut child,
-                                                    pgid,
-                                                    agent_t.cfg.grace_period,
-                                                    oci_cleanup.as_ref(),
-                                                ).await;
-                                                if let Some(ref merged) = overlay_merged {
-                                                    unmount_overlay_rootfs(merged);
-                                                }
-                                                return;
-                                            }
-                                            res = child.wait() => break res,
-                                            _ = log_tick.tick() => {
-                                                if let Ok(md) = std::fs::metadata(&log_file)
-                                                    && md.len() != last_len
-                                                    && md.len() > 0
-                                                {
-                                                    last_len = md.len();
-                                                    agent_t
-                                                        .sync_container_log_to_store(
-                                                            &p_ns_t,
-                                                            &p_name_t,
-                                                            &ec.name,
-                                                            &log_file,
-                                                        )
-                                                        .await;
-                                                }
-                                            }
-                                        }
-                                    };
-                                    let exit_code = match exit_status {
-                                        Ok(st) => st.code().unwrap_or(-1),
-                                        Err(_) => -1,
-                                    };
-                                    if let Some((bin, cid, oci_root)) = &oci_cleanup {
-                                        let _ = std::process::Command::new(bin)
-                                            .arg("--root")
-                                            .arg(oci_root)
-                                            .args(["delete", "-f", cid])
-                                            .stdout(std::process::Stdio::null())
-                                            .stderr(std::process::Stdio::null())
-                                            .status();
-                                    }
-                                    if let Some(ref merged) = overlay_merged {
-                                        unmount_overlay_rootfs(merged);
-                                    }
-                                    agent_t
-                                        .sync_container_log_to_store(
-                                            &p_ns_t,
-                                            &p_name_t,
-                                            &ec.name,
-                                            &log_file,
-                                        )
-                                        .await;
-                                    {
-                                        let mut g = eph_statuses_t.lock().await;
-                                        if let Some(st) = g.get_mut(e_idx) {
-                                            st.state = "terminated".to_string();
-                                            st.ready = false;
-                                            st.started = false;
-                                            st.exit_code = Some(exit_code);
-                                            st.reason = Some(if exit_code == 0 {
-                                                "Completed".to_string()
-                                            } else {
-                                                "Error".to_string()
-                                            });
-                                            st.finished_at_ms = now_ms();
-                                            st.oci_binary = None;
-                                            st.oci_container_id = None;
-                                        }
-                                        if let Ok(raw) = serde_json::to_vec(&*g) {
-                                            agent_t.report_raw_kv(&statuses_key_t, &raw).await;
-                                        }
-                                    }
-                                }));
+                                }
                             }
-                        }
-                    }
                 }
                 for t in eph_tasks {
                     let _ = t.await;
@@ -2500,11 +2536,13 @@ impl NodeAgent {
             }
 
             // Spawn isolated process
-            let spawned = match spawn_pod_process(
+            let isolation = self.isolation_options();
+            let spawned = match spawn_pod_process_with_isolation(
                 &self.backend,
                 &self.cfg.work_dir,
                 &self.cfg.node_name,
                 &pod,
+                &isolation,
             ) {
                 Ok(s) => s,
                 Err(err) => {
@@ -2531,6 +2569,7 @@ impl NodeAgent {
             let pod_workdir = spawned.workdir;
             let oci_cleanup = spawned.oci_cleanup;
             let overlay_merged = spawned.overlay_merged;
+            let cgroup_dir = spawned.cgroup_dir;
             let stderr_log = spawned.stderr_log;
             let _ = wait_for_oci_state_ready(
                 &mut child,
@@ -2656,6 +2695,7 @@ impl NodeAgent {
                         if let Some(ref merged) = overlay_merged {
                             unmount_overlay_rootfs(merged);
                         }
+                cleanup_pod_cgroup(cgroup_dir.as_deref());
                         return;
                     }
                     changed = probe_sub.changed(), if has_probes => {
@@ -2790,6 +2830,7 @@ impl NodeAgent {
             if let Some(ref merged) = overlay_merged {
                 unmount_overlay_rootfs(merged);
             }
+            cleanup_pod_cgroup(cgroup_dir.as_deref());
 
             let should_restart = match pod.runtime_spec.restart_policy {
                 RestartPolicy::Never => false,

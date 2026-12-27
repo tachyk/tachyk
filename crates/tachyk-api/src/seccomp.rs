@@ -303,6 +303,59 @@ pub fn compile_bpf_program(profile: &SeccompProfile) -> Vec<SockFilter> {
     prog
 }
 
+/// Installs a pre-compiled Seccomp-BPF program using only async-signal-safe
+/// `prctl(2)` syscalls (zero heap allocations). Safe to call inside `Command::pre_exec`.
+///
+/// # Safety
+/// Caller must ensure `insns` is a valid classic BPF filter program for the
+/// current architecture (e.g. produced by `compile_bpf_program`).
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub unsafe fn install_precompiled_seccomp_bpf(insns: &[SockFilter]) -> Result<(), i32> {
+    let Ok(len) = u16::try_from(insns.len()) else {
+        return Err(libc::EINVAL);
+    };
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EPERM));
+    }
+    let fprog = SockFprog {
+        len,
+        filter: insns.as_ptr(),
+    };
+    let rc = unsafe {
+        libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER,
+            &raw const fprog,
+            0,
+            0,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EPERM))
+    }
+}
+
+/// Non-Linux / unsupported-architecture stub for `install_precompiled_seccomp_bpf`.
+///
+/// # Safety
+/// Mirrors the Linux signature for cross-platform callers.
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+pub unsafe fn install_precompiled_seccomp_bpf(_insns: &[SockFilter]) -> Result<(), i32> {
+    Err(libc::ENOSYS)
+}
+
 /// Applies the given Seccomp-BPF profile to the calling thread/process.
 ///
 /// Sets `PR_SET_NO_NEW_PRIVS` first so unprivileged processes can install

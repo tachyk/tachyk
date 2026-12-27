@@ -182,6 +182,17 @@ impl CgroupV2Manager {
         Self::apply_limits(&dir, limits)
     }
 
+    /// Default root directory under cgroupfs for tachyk pod cgroups.
+    pub fn default_cgroup_root() -> PathBuf {
+        PathBuf::from("/sys/fs/cgroup/tachyk")
+    }
+
+    /// Best-effort removes an empty pod cgroup directory after its workload exits.
+    /// Uses `remove_dir` (safe on cgroupfs; ignores missing/busy/permission errors).
+    pub fn remove_pod_cgroup(cgroup_dir: &Path) {
+        let _ = std::fs::remove_dir(cgroup_dir);
+    }
+
     /// Moves a running process `pid` into `cgroup_dir` by writing to `cgroup.procs`.
     pub fn attach_pid(cgroup_dir: &Path, pid: u32) -> io::Result<()> {
         std::fs::write(cgroup_dir.join("cgroup.procs"), format!("{pid}\n"))
