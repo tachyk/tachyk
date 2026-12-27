@@ -487,6 +487,7 @@ const INTERNAL_CONTROL_ENV_KEYS: &[&str] = &[
     "TACHYK_HOST_NETWORK",
     "TACHYK_LIFECYCLE_JSON",
     "TACHYK_CONTAINER_STDIN",
+    "TACHYK_CDI_INJECTION_JSON",
 ];
 
 fn is_internal_control_env(k: &str) -> bool {
@@ -924,6 +925,21 @@ pub fn spawn_pod_process_in_workdir_with_isolation(
         .env("TACHYK_POD_NAME", &pod.name)
         .env("TACHYK_POD_NAMESPACE", &pod.namespace)
         .env("TACHYK_NODE_NAME", node_name);
+
+    if let Some(raw_cdi) = pod
+        .runtime_spec
+        .env
+        .get(crate::gpu::TACHYK_CDI_INJECTION_ENV)
+        && let Ok(cdi) = serde_json::from_str::<crate::gpu::ResolvedCdiInjection>(raw_cdi)
+    {
+        for kv in &cdi.env {
+            if let Some((k, v)) = kv.split_once('=')
+                && !pod.runtime_spec.env.contains_key(k)
+            {
+                cmd.env(k, v);
+            }
+        }
+    }
 
     for (k, v) in &pod.runtime_spec.env {
         if !is_internal_control_env(k) {
@@ -1515,6 +1531,19 @@ pub fn build_oci_config_json(
             }
         }
     }
+    let cdi_injection: Option<crate::gpu::ResolvedCdiInjection> = pod
+        .runtime_spec
+        .env
+        .get(crate::gpu::TACHYK_CDI_INJECTION_ENV)
+        .and_then(|raw| serde_json::from_str(raw).ok());
+    if let Some(ref cdi) = cdi_injection {
+        for kv in &cdi.env {
+            let key = kv.split_once('=').map_or(kv.as_str(), |(k, _)| k);
+            if !pod.runtime_spec.env.contains_key(key) {
+                envs.push(json_escape(kv));
+            }
+        }
+    }
     for (k, v) in &pod.runtime_spec.env {
         if !is_internal_control_env(k) {
             envs.push(json_escape(&format!("{k}={v}")));
@@ -1868,14 +1897,166 @@ pub fn build_oci_config_json(
             .to_string(),
         );
     }
-    let resources_block = if euid == 0
-        && let Some(raw_res) = pod.runtime_spec.env.get("TACHYK_CONTAINER_RESOURCES_JSON")
-        && let Ok(parsed_res) = serde_json::from_str::<ContainerCgroupResources>(raw_res)
-        && let Some(res_json) = build_oci_linux_resources_json(&parsed_res)
+    if let Some(ref cdi) = cdi_injection {
+        for m in &cdi.mounts {
+            let mtype = m.mount_type.as_deref().unwrap_or("bind");
+            let opts: Vec<String> = if m.options.is_empty() {
+                vec![json_escape("rbind"), json_escape("ro")]
+            } else {
+                m.options.iter().map(|o| json_escape(o)).collect()
+            };
+            mounts.push(format!(
+                r#"    {{
+      "destination": {},
+      "type": {},
+      "source": {},
+      "options": [{}]
+    }}"#,
+                json_escape(&m.container_path),
+                json_escape(mtype),
+                json_escape(&m.host_path),
+                opts.join(", "),
+            ));
+        }
+    }
+
+    let cdi_devices_block = if let Some(ref cdi) = cdi_injection
+        && !cdi.device_nodes.is_empty()
     {
-        format!(",\n    \"resources\": {res_json}")
+        let dev_entries: Vec<String> = cdi
+            .device_nodes
+            .iter()
+            .map(|d| {
+                let mut fields = vec![
+                    format!(r#""path": {}"#, json_escape(&d.path)),
+                    format!(
+                        r#""type": {}"#,
+                        json_escape(d.device_type.as_deref().unwrap_or("c"))
+                    ),
+                ];
+                if let Some(maj) = d.major {
+                    fields.push(format!(r#""major": {maj}"#));
+                }
+                if let Some(min) = d.minor {
+                    fields.push(format!(r#""minor": {min}"#));
+                }
+                if let Some(mode) = d.file_mode {
+                    fields.push(format!(r#""fileMode": {mode}"#));
+                }
+                if let Some(uid) = d.uid {
+                    fields.push(format!(r#""uid": {uid}"#));
+                }
+                if let Some(gid) = d.gid {
+                    fields.push(format!(r#""gid": {gid}"#));
+                }
+                format!("      {{ {} }}", fields.join(", "))
+            })
+            .collect();
+        format!(",\n    \"devices\": [\n{}\n    ]", dev_entries.join(",\n"))
     } else {
         String::new()
+    };
+
+    let cdi_hooks_block = if let Some(ref cdi) = cdi_injection
+        && !cdi.hooks.is_empty()
+    {
+        let mut by_stage: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for h in &cdi.hooks {
+            let mut fields = vec![format!(r#""path": {}"#, json_escape(&h.path))];
+            if !h.args.is_empty() {
+                let args_json: Vec<String> = h.args.iter().map(|a| json_escape(a)).collect();
+                fields.push(format!(r#""args": [{}]"#, args_json.join(", ")));
+            }
+            if !h.env.is_empty() {
+                let env_json: Vec<String> = h.env.iter().map(|e| json_escape(e)).collect();
+                fields.push(format!(r#""env": [{}]"#, env_json.join(", ")));
+            }
+            if let Some(timeout) = h.timeout {
+                fields.push(format!(r#""timeout": {timeout}"#));
+            }
+            by_stage
+                .entry(h.hook_name.clone())
+                .or_default()
+                .push(format!("      {{ {} }}", fields.join(", ")));
+        }
+        let stages: Vec<String> = by_stage
+            .into_iter()
+            .map(|(stage, list)| {
+                format!(
+                    "    {}: [\n{}\n    ]",
+                    json_escape(&stage),
+                    list.join(",\n")
+                )
+            })
+            .collect();
+        format!(",\n  \"hooks\": {{\n{}\n  }}", stages.join(",\n"))
+    } else {
+        String::new()
+    };
+
+    let cdi_device_cgroup_rules: Vec<serde_json::Value> = cdi_injection
+        .as_ref()
+        .map(|cdi| {
+            cdi.device_nodes
+                .iter()
+                .map(|d| {
+                    let mut rule = serde_json::Map::new();
+                    rule.insert("allow".to_string(), serde_json::Value::Bool(true));
+                    rule.insert(
+                        "type".to_string(),
+                        serde_json::Value::String(
+                            d.device_type.clone().unwrap_or_else(|| "c".to_string()),
+                        ),
+                    );
+                    if let Some(maj) = d.major {
+                        rule.insert("major".to_string(), serde_json::Value::Number(maj.into()));
+                    }
+                    if let Some(min) = d.minor {
+                        rule.insert("minor".to_string(), serde_json::Value::Number(min.into()));
+                    }
+                    rule.insert(
+                        "access".to_string(),
+                        serde_json::Value::String(
+                            d.permissions.clone().unwrap_or_else(|| "rwm".to_string()),
+                        ),
+                    );
+                    serde_json::Value::Object(rule)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let resources_block = {
+        let base_res = if euid == 0
+            && let Some(raw_res) = pod.runtime_spec.env.get("TACHYK_CONTAINER_RESOURCES_JSON")
+            && let Ok(parsed_res) = serde_json::from_str::<ContainerCgroupResources>(raw_res)
+            && let Some(res_json) = build_oci_linux_resources_json(&parsed_res)
+        {
+            serde_json::from_str::<serde_json::Value>(&res_json).ok()
+        } else {
+            None
+        };
+        match (base_res, cdi_device_cgroup_rules.is_empty()) {
+            (Some(mut val), false) => {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "devices".to_string(),
+                        serde_json::Value::Array(cdi_device_cgroup_rules),
+                    );
+                }
+                format!(",\n    \"resources\": {val}")
+            }
+            (Some(val), true) => format!(",\n    \"resources\": {val}"),
+            (None, false) => {
+                let mut obj = serde_json::Map::new();
+                obj.insert(
+                    "devices".to_string(),
+                    serde_json::Value::Array(cdi_device_cgroup_rules),
+                );
+                format!(",\n    \"resources\": {}", serde_json::Value::Object(obj))
+            }
+            (None, true) => String::new(),
+        }
     };
     let sysctl_block = if euid == 0 && !sec_ctx.sysctls.is_empty() {
         let entries: Vec<String> = sec_ctx
@@ -1943,8 +2124,8 @@ pub fn build_oci_config_json(
   "linux": {{
     "namespaces": [
 {}
-    ]{}{}{}
-  }}
+    ]{}{}{}{}
+  }}{}
 }}
 "#,
         oci_user_json,
@@ -1973,9 +2154,11 @@ pub fn build_oci_config_json(
             ",
 "
         ),
+        cdi_devices_block,
         resources_block,
         sysctl_block,
-        mappings_block
+        mappings_block,
+        cdi_hooks_block
     )
 }
 

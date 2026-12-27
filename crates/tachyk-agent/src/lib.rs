@@ -2,6 +2,7 @@ pub mod cgroup;
 pub mod composefs;
 pub mod csi;
 pub mod env;
+pub mod gpu;
 pub mod idmap;
 pub mod metrics;
 pub mod oci_image;
@@ -98,6 +99,8 @@ pub struct AgentConfig {
     pub image_store: composefs::ImageStoreMode,
     /// Optional OCI registry mirror URL tried before upstream registries (`--registry-mirror`).
     pub registry_mirror: Option<String>,
+    /// Zero-config NVIDIA CDI / GPU auto-detection and time-slicing settings.
+    pub gpu: gpu::GpuConfig,
 }
 
 impl Default for AgentConfig {
@@ -121,6 +124,7 @@ impl Default for AgentConfig {
             cgroup_root: None,
             image_store: composefs::ImageStoreMode::Auto,
             registry_mirror: None,
+            gpu: gpu::GpuConfig::default(),
         }
     }
 }
@@ -209,6 +213,7 @@ pub struct NodeAgent {
     external_cni: Option<Arc<tachyk_net::cni::ExternalCniRunner>>,
     external_cni_results:
         Mutex<HashMap<String, (tachyk_net::cni::CniInvocation, tachyk_net::cni::CniResult)>>,
+    gpu_manager: Arc<gpu::GpuDeviceManager>,
 }
 
 impl NodeAgent {
@@ -245,6 +250,7 @@ impl NodeAgent {
         } else {
             cfg.overlay.mode
         };
+        let gpu_manager = gpu::GpuDeviceManager::discover(&cfg.gpu);
         Ok(Arc::new(Self {
             cfg,
             caps,
@@ -258,6 +264,7 @@ impl NodeAgent {
             pod_ipam: Arc::new(overlay_sync::NodePodIpam::new()),
             external_cni,
             external_cni_results: Mutex::new(HashMap::new()),
+            gpu_manager,
         }))
     }
 
@@ -329,6 +336,10 @@ impl NodeAgent {
         Arc::clone(&self.logs)
     }
 
+    pub fn gpu_manager(&self) -> Arc<gpu::GpuDeviceManager> {
+        Arc::clone(&self.gpu_manager)
+    }
+
     fn build_node_object(&self) -> Node {
         let mut labels = self.cfg.labels.clone();
         labels.insert("tachyk.io/runtime".to_string(), self.backend.as_str());
@@ -353,6 +364,9 @@ impl NodeAgent {
             std::env::consts::ARCH.to_string(),
         );
         labels.insert("tachyk.io/heartbeat-ms".to_string(), now_ms().to_string());
+        for (k, v) in self.gpu_manager.node_labels() {
+            labels.entry(k).or_insert(v);
+        }
 
         Node {
             name: self.cfg.node_name.clone(),
@@ -363,7 +377,7 @@ impl NodeAgent {
             labels,
             taints: Vec::new(),
             ready: true,
-            extended_allocatable: Default::default(),
+            extended_allocatable: self.gpu_manager.allocatable_resources(),
         }
     }
 
@@ -1763,6 +1777,11 @@ impl NodeAgent {
             })
             .collect();
 
+        let pod_cdi_injection = pod
+            .runtime_spec
+            .env
+            .get(gpu::TACHYK_CDI_INJECTION_ENV)
+            .cloned();
         let pod_state = Arc::new(Mutex::new(pod));
         let statuses = Arc::new(Mutex::new(initial_statuses));
         self.publish_container_statuses(&key, &pod_state, &statuses)
@@ -1780,6 +1799,7 @@ impl NodeAgent {
                 .join(sanitize_path_component(&c_spec.name));
             let vol_dir_c = volumes_dir.clone();
 
+            let cdi_injection_c = pod_cdi_injection.clone();
             let h = tokio::spawn(async move {
                 let mut restarts: u32 = 0;
                 loop {
@@ -1879,6 +1899,9 @@ impl NodeAgent {
                     }
                     c_pod.runtime_spec.command = c_spec.command.clone();
                     c_pod.runtime_spec.args = c_spec.args.clone();
+                    if let Some(ref cdi_json) = cdi_injection_c {
+                        c_env.insert(gpu::TACHYK_CDI_INJECTION_ENV.to_string(), cdi_json.clone());
+                    }
                     c_pod.runtime_spec.env = c_env;
 
                     let isolation = agent.isolation_options();
@@ -2568,6 +2591,30 @@ impl NodeAgent {
         mut pod: Pod,
         mut cancel_rx: watch::Receiver<bool>,
     ) {
+        let _gpu_guard = match self
+            .gpu_manager
+            .allocate_for_pod(&key, &pod.extended_resources)
+        {
+            Ok(Some((injection, guard))) => {
+                if let Ok(raw) = serde_json::to_string(&injection) {
+                    pod.runtime_spec
+                        .env
+                        .insert(gpu::TACHYK_CDI_INJECTION_ENV.to_string(), raw);
+                }
+                Some(guard)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                eprintln!("tachyk-agent [ERROR] pod={key} stage=gpu_allocate error={err}");
+                pod.phase = PodPhase::Failed;
+                pod.runtime_status.exit_code = Some(-1);
+                pod.runtime_status.reason = Some("CreateContainerError".to_string());
+                pod.runtime_status.message = Some(err);
+                pod.runtime_status.finished_at_ms = now_ms();
+                self.report_pod_status(&key, &pod).await;
+                return;
+            }
+        };
         if let Some(raw_containers) = pod.runtime_spec.env.get("TACHYK_CONTAINERS_JSON")
             && let Ok(containers) = serde_json::from_str::<Vec<ContainerSpecInput>>(raw_containers)
             && !containers.is_empty()

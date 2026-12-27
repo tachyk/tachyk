@@ -1721,6 +1721,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "sha2",
  "tachyk-api",
