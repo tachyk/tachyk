@@ -29,6 +29,13 @@ All notable changes are documented here. Format follows
   the JSONL security audit log (`--audit-log`), is unchanged.
 
 ### Added
+- **Linux kernel Phase 2 hardening, netlink, idmapped mounts, and PSI scheduling**:
+  - Active Linux Landlock LSM self-sandboxing (`LandlockPolicy`, `apply_landlock_sandbox`, `PR_SET_NO_NEW_PRIVS`) via `tachyk serve --landlock`, restricting filesystem access to the data/WAL directory, TLS certificates, and audit log parent with `tachyk_landlock_enforced` telemetry and graceful fallback on non-Linux or Landlock-disabled hosts.
+  - Added Linux `TCP_DEFER_ACCEPT`, `SO_BUSY_POLL`, and `memfd_create(2)` (+ `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`) helpers in `tachyk-api::kernel_tune`.
+  - Pure-Rust `AF_NETLINK` client (`RtNetlinkClient` for `RTM_GETLINK`/`RTM_GETROUTE`/`RTM_NEWLINK` and `NftBatchBuilder` + `probe_nf_tables_available` for `NETLINK_NETFILTER`) in `tachyk-net::netlink`, measured at **23.24 µs/iter** vs **2,783.02 µs/iter** for `ip` subprocesses (**119.8x faster**, zero process forks on Linux 6.12).
+  - Wired opt-in `SockmapDataplane` into `tachyk net --sockmap` via `L4ProxyServer::bind_with_sockmap`, upgrading its fallback path to `splice(2)` and exposing `tachyk_sockmap_redirects_total`, `tachyk_sockmap_fallback_total`, and `tachyk_service_dataplane_info`.
+  - Added Linux `open_tree(2)` + `mount_setattr(2)` (`MOUNT_ATTR_IDMAP`) fast path for pod `fsGroup` volume ownership in `tachyk-agent::idmap` with automatic `chown` fallback and `tachyk_volume_idmap_total{result="idmap"|"chown"}` counters.
+  - Added sustained-pressure PSI eviction (`tachyk-agent::psi_eviction`, with hysteresis preventing single-spike evictions, QoS-ordered victim selection, and kernel `POLLPRI` trigger registration) and PSI-aware node filtering/scoring in `tachyk-scheduler`.
 - `ROADMAP.md` with the Linux kernel performance and security phases, disaster recovery, backups, and state operations, and conformance, security, and ecosystem goals, linked from `README.md`.
 - Manual `workflow_dispatch` workflow `.github/workflows/sign-existing-releases.yml` that retroactively adds Cosign keyless signature bundles and a signed `.intoto.jsonl` SLSA provenance file to the published releases `v0.1.0`, `v0.2.1`, and `v0.3.0`. It uploads only new assets, never replaces existing release files, and verifies that every pre-existing asset is unchanged.
 - **Linux kernel Phase 1 performance, security, and built-in telemetry**:

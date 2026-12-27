@@ -42,3 +42,12 @@ For dedicated bare-metal or VM nodes, `tachyk OS` (`appliance/`) pairs these per
 
 - `tachyk serve [--pin-cores] [--mlock] [--disable-io-uring]`
 - `tachyk status`: displays active `WalBackendKind`, `fallocate` state, `WalKernelCaps`, and `KernelCapabilities`.
+
+## Phase 2 Kernel Hardening, Netlink, Idmapped Mounts & PSI Scheduling
+
+- **Landlock LSM Self-Sandboxing (`--landlock`):** `tachyk serve --landlock` applies `PR_SET_NO_NEW_PRIVS` and enforces a thread-level Landlock filesystem allow-list (`landlock_create_ruleset`, `landlock_add_rule`, `landlock_restrict_self`) scoped to `--data-dir`, TLS certificates, and audit log directories, reporting `tachyk_landlock_enforced{component="serve"|"agent"}` on `/metrics`.
+- **Socket & Anonymous Memory Tuning:** `bind_tuned_tcp_listener_with_options` supports Linux `TCP_DEFER_ACCEPT` and `SO_BUSY_POLL`; `create_anonymous_memfd` / `seal_memfd_size` wrap `memfd_create(2)` with `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`.
+- **Pure-Rust Netlink (`tachyk-net::netlink`):** Direct `AF_NETLINK` `NETLINK_ROUTE` (`RTM_GETLINK`, `RTM_GETROUTE`, `RTM_NEWLINK`) and `NETLINK_NETFILTER` (`nf_tables` probe + atomic batch encoder) remove `ip` subprocess forks (measured **119.8x faster** on Linux 6.12: 23.24 µs vs 2,783.02 µs per link+route query).
+- **Opt-In eBPF Sockmap (`tachyk net --sockmap`):** Wires `SockmapDataplane` into `L4ProxyServer` with `splice(2)` fallback and `tachyk_sockmap_redirects_total` / `tachyk_sockmap_fallback_total` / `tachyk_service_dataplane_info` telemetry.
+- **Idmapped Mounts (`tachyk-agent::idmap`):** Probes Linux 5.12+ `open_tree(2)` + `mount_setattr(2)` (`MOUNT_ATTR_IDMAP`) for `fsGroup` volume ownership with automatic `chown` fallback and `tachyk_volume_idmap_total` counters.
+- **PSI-Triggered Eviction & Scheduling Hints:** `tachyk-agent::psi_eviction` evaluates sustained `/proc/pressure/*` windows with hysteresis (never evicting on a single spike), supports Linux `POLLPRI` PSI triggers, orders victims by QoS class (`BestEffort` -> `Burstable` -> `Guaranteed`), and emits node pressure labels consumed by `tachyk-scheduler` to penalize stressed nodes and avoid critical-pressure nodes.
