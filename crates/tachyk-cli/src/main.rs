@@ -175,6 +175,11 @@ enum Commands {
         #[command(subcommand)]
         cmd: ImageCmd,
     },
+    /// Run the built-in OCI Distribution v2 pull-through cache / registry mirror server.
+    Registry {
+        #[command(subcommand)]
+        cmd: RegistryCmd,
+    },
     /// Generate and issue zero-dependency cluster CA, server, and client mTLS certificates.
     Cert {
         #[command(subcommand)]
@@ -332,6 +337,9 @@ enum Commands {
         /// Container image rootfs storage driver: auto | composefs | overlayfs.
         #[arg(long, env = "TACHYK_IMAGE_STORE", default_value = "auto")]
         image_store: String,
+        /// Optional OCI registry mirror URL (e.g. http://10.0.0.1:5000) tried before upstream registries.
+        #[arg(long, env = "TACHYK_REGISTRY_MIRROR")]
+        registry_mirror: Option<String>,
     },
     /// Benchmark end-to-end Pod cold-start (Put -> Scheduled -> Agent Spawn -> Running -> Succeeded).
     BenchAgent {
@@ -467,6 +475,9 @@ enum Commands {
         /// Container image rootfs storage driver: auto | composefs | overlayfs.
         #[arg(long, env = "TACHYK_IMAGE_STORE", default_value = "auto")]
         image_store: String,
+        /// Optional OCI registry mirror URL (e.g. http://10.0.0.1:5000) tried before upstream registries.
+        #[arg(long, env = "TACHYK_REGISTRY_MIRROR")]
+        registry_mirror: Option<String>,
         /// Existing Raft cluster peer address (host:port) to send the join RPC to.
         #[arg(long)]
         peer: Option<std::net::SocketAddr>,
@@ -1084,10 +1095,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 reference,
                 cache_dir,
                 image_store,
+                registry_mirror,
             } => {
                 let store_mode = tachyk_agent::composefs::ImageStoreMode::parse(&image_store)?;
                 let dir = cache_dir.unwrap_or_else(|| cli.data_dir.join("oci-cache"));
-                let rootfs = tachyk_agent::oci_image::pull_image(&reference, &dir).await?;
+                let rootfs = tachyk_agent::oci_image::pull_image_with_mirror(
+                    &reference,
+                    &dir,
+                    registry_mirror.as_deref(),
+                )
+                .await?;
                 if store_mode != tachyk_agent::composefs::ImageStoreMode::Overlayfs
                     && let Some((_, cfs_img)) =
                         tachyk_agent::composefs::ensure_composefs_image_for_rootfs(&rootfs)
@@ -1103,6 +1120,62 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     println!("Pulled {reference} -> rootfs: {}", rootfs.display());
                 }
+            }
+            ImageCmd::Export {
+                references,
+                output,
+                cache_dir,
+                registry_mirror,
+            } => {
+                let dir = cache_dir.unwrap_or_else(|| cli.data_dir.join("registry-cache"));
+                let summary = tachyk_agent::registry_mirror::export_images_bundle(
+                    &references,
+                    &output,
+                    &dir,
+                    registry_mirror.as_deref(),
+                )
+                .await?;
+                println!(
+                    "Exported {} image(s) ({} verified blobs, {} bytes) -> {}",
+                    summary.images_exported,
+                    summary.blobs_exported,
+                    summary.total_bytes,
+                    summary.output_path.display(),
+                );
+            }
+            ImageCmd::Import { bundle, cache_dir } => {
+                let dir = cache_dir.unwrap_or_else(|| cli.data_dir.join("registry-cache"));
+                let summary = tachyk_agent::registry_mirror::import_images_bundle(&bundle, &dir)?;
+                println!(
+                    "Imported {} image(s) ({} SHA-256 verified blobs, {} bytes) into {} [repos: {}]",
+                    summary.images_imported,
+                    summary.blobs_imported,
+                    summary.total_bytes,
+                    dir.display(),
+                    summary.repositories.join(", "),
+                );
+            }
+        },
+        Commands::Registry { cmd } => match cmd {
+            RegistryCmd::Serve {
+                bind,
+                cache_dir,
+                max_cache_bytes,
+                mirrors,
+                offline,
+            } => {
+                let mut cfg = tachyk_agent::registry_mirror::RegistryMirrorConfig {
+                    bind,
+                    cache_dir: cache_dir.unwrap_or_else(|| cli.data_dir.join("registry-cache")),
+                    max_cache_bytes,
+                    offline,
+                    ..Default::default()
+                };
+                for spec in mirrors {
+                    let (host, upstream) = tachyk_agent::registry_mirror::parse_mirror_spec(&spec)?;
+                    cfg.mirrors.insert(host, upstream);
+                }
+                tachyk_agent::registry_mirror::run_registry_mirror_until_ctrl_c(cfg).await?;
             }
         },
         Commands::Cert { cmd } => {
@@ -1174,10 +1247,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             cni_conf_dir,
             cni_bin_dir,
             image_store,
+            registry_mirror,
         } => {
             agent_cli::set_image_store_cli(tachyk_agent::composefs::ImageStoreMode::parse(
                 &image_store,
             )?);
+            agent_cli::set_registry_mirror_cli(registry_mirror);
             agent_cli::set_cni_cli(cni_settings_from_cli(cni, cni_conf_dir, cni_bin_dir)?);
             agent_cli::set_overlay_cli(overlay_settings_from_cli(
                 overlay_mode,
@@ -1291,6 +1366,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             cni_conf_dir,
             cni_bin_dir,
             image_store,
+            registry_mirror,
             peer,
             node_id,
             raft_addr,
@@ -1298,6 +1374,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             agent_cli::set_image_store_cli(tachyk_agent::composefs::ImageStoreMode::parse(
                 &image_store,
             )?);
+            agent_cli::set_registry_mirror_cli(registry_mirror);
             agent_cli::set_cni_cli(cni_settings_from_cli(cni, cni_conf_dir, cni_bin_dir)?);
             agent_cli::set_overlay_cli(overlay_settings_from_cli(
                 overlay_mode,
@@ -2402,5 +2479,61 @@ enum ImageCmd {
         /// Container image rootfs storage driver: auto | composefs | overlayfs.
         #[arg(long, env = "TACHYK_IMAGE_STORE", default_value = "auto")]
         image_store: String,
+        /// Optional OCI registry mirror URL (e.g. http://10.0.0.1:5000) tried before upstream registries.
+        #[arg(long, env = "TACHYK_REGISTRY_MIRROR")]
+        registry_mirror: Option<String>,
+    },
+    /// Export one or more OCI images into a standard OCI Image Layout tar bundle for air-gapped clusters.
+    Export {
+        /// One or more OCI image references (e.g. alpine:3.20 ghcr.io/org/app:v1).
+        #[arg(required = true)]
+        references: Vec<String>,
+        /// Output tar bundle path.
+        #[arg(short = 'o', long = "output")]
+        output: PathBuf,
+        /// Optional registry cache directory (defaults to <data-dir>/registry-cache).
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        /// Optional OCI registry mirror URL to pull from before upstream registries.
+        #[arg(long, env = "TACHYK_REGISTRY_MIRROR")]
+        registry_mirror: Option<String>,
+    },
+    /// Import an OCI Image Layout tar bundle into the local registry cache with SHA-256 verification.
+    Import {
+        /// Path to the OCI Image Layout tar bundle created by `tachyk image export`.
+        bundle: PathBuf,
+        /// Optional registry cache directory (defaults to <data-dir>/registry-cache).
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum RegistryCmd {
+    /// Start the built-in OCI Distribution v2 pull-through cache / mirror HTTP server.
+    Serve {
+        /// TCP listen address for the OCI Distribution v2 HTTP server.
+        #[arg(long, env = "TACHYK_REGISTRY_BIND", default_value = "127.0.0.1:5000")]
+        bind: std::net::SocketAddr,
+        /// Directory storing content-addressed SHA-256 blobs and manifest metadata (defaults to <data-dir>/registry-cache).
+        #[arg(long, env = "TACHYK_REGISTRY_CACHE_DIR")]
+        cache_dir: Option<PathBuf>,
+        /// Maximum disk cache size in bytes before LRU eviction (0 disables eviction).
+        #[arg(
+            long,
+            env = "TACHYK_REGISTRY_MAX_CACHE_BYTES",
+            default_value_t = tachyk_agent::registry_mirror::DEFAULT_MAX_CACHE_BYTES
+        )]
+        max_cache_bytes: u64,
+        /// Registry mirror rewrite rule in <host>=<upstream> form (repeatable, e.g. docker.io=https://registry-1.docker.io).
+        #[arg(
+            long = "mirror",
+            alias = "registry-mirror",
+            value_name = "HOST=UPSTREAM"
+        )]
+        mirrors: Vec<String>,
+        /// Air-gap offline mode: serve strictly from local cache with zero outbound network calls.
+        #[arg(long, alias = "registry-offline", env = "TACHYK_REGISTRY_OFFLINE")]
+        offline: bool,
     },
 }
