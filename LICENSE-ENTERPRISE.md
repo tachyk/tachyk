@@ -6,7 +6,7 @@ your rights under that license for the core.
 
 ## Scope
 
-This addendum applies only to the separately distributed `tachyk-enterprise`
+This addendum applies only to the separately distributed enterprise
 modules, which are not part of this repository:
 
 - Multi-cluster federation

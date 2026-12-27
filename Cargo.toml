@@ -10,7 +10,6 @@ members = [
     "crates/tachyk-raft",
     "crates/tachyk-security",
     "crates/tachyk-compat",
-    "crates/tachyk-enterprise",
     "crates/tachyk-cli",
     "xtask",
 ]
@@ -27,7 +26,6 @@ bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 crc32fast = "1"
 crossbeam-channel = "0.5"
-ed25519-dalek = { version = "3", features = ["rand_core"] }
 flate2 = "1"
 hashbrown = "0.17"
 http = "1"
