@@ -500,6 +500,17 @@ pub(crate) fn project_native_node(
 
     let mut spec = Map::new();
     spec.insert("unschedulable".to_string(), Value::Bool(unschedulable));
+    // Keep pod CIDRs assigned by the node CIDR allocator or set manually.
+    for field in ["podCIDR", "podCIDRs"] {
+        if let Some(v) = existing
+            .as_ref()
+            .and_then(|e| e.get("spec"))
+            .and_then(|s| s.get(field))
+            .filter(|v| !v.is_null())
+        {
+            spec.insert(field.to_string(), v.clone());
+        }
+    }
     if !node.taints.is_empty() {
         let taints: Vec<Value> = node
             .taints
@@ -593,6 +604,9 @@ pub(crate) fn project_native_node(
     if let Ok(encoded) = serde_json::to_vec(&obj) {
         let _ = store.put(key.into_bytes(), encoded);
     }
+    if obj.pointer("/spec/podCIDR").is_none() {
+        crate::node_cidr::allocate_node_pod_cidrs(store, crate::node_cidr::active_config());
+    }
     if node.ready {
         crate::pod_bridge::schedule_pending_pods(store, token_signer, api_port);
     }
@@ -611,6 +625,8 @@ pub(crate) fn spawn_native_node_projector(
             project_native_node(&store, &node, &token_signer, api_port);
         }
     }
+
+    let cidr_stop = crate::node_cidr::spawn_node_cidr_allocator(Arc::clone(&store));
 
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
     let mut watch = store.watch(NODES_PREFIX.to_vec());
@@ -642,6 +658,7 @@ pub(crate) fn spawn_native_node_projector(
                 }
             }
         }
+        drop(cidr_stop);
     });
     stop_tx
 }
@@ -766,6 +783,101 @@ mod tests {
         let entry_after = store.get(b"k8s/v1/nodes/_cluster/tachyk-node-1").unwrap();
         assert_eq!(entry_after.mod_revision, mod_rev_before);
 
+        let _ = stop.send(());
+    }
+
+    #[tokio::test]
+    async fn projected_nodes_get_pod_cidrs_and_keep_them_across_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let signer = Arc::new(TokenSigner::new_random());
+        let stop = spawn_native_node_projector(Arc::clone(&store), Arc::clone(&signer), 6443);
+
+        let make = |name: &str, ready: bool| Node {
+            name: name.to_string(),
+            cpu_capacity_millis: 1000,
+            mem_capacity_mib: 1024,
+            cpu_allocatable_millis: 1000,
+            mem_allocatable_mib: 1024,
+            labels: BTreeMap::new(),
+            taints: Vec::new(),
+            ready,
+            extended_allocatable: BTreeMap::new(),
+        };
+        for name in ["node-b", "node-a"] {
+            let n = make(name, true);
+            store
+                .put(node_key(&n.name).into_bytes(), n.encode().to_vec())
+                .unwrap();
+        }
+        // A node created through the Kubernetes API with a manual podCIDR.
+        let manual = json!({
+            "apiVersion": "v1", "kind": "Node",
+            "metadata": {"name": "node-manual"},
+            "spec": {"podCIDR": "10.244.0.0/24"},
+        });
+        store
+            .put(
+                b"k8s/v1/nodes/_cluster/node-manual".to_vec(),
+                serde_json::to_vec(&manual).unwrap(),
+            )
+            .unwrap();
+
+        let cidr_of = |name: &str| -> Option<String> {
+            store
+                .get(format!("k8s/v1/nodes/_cluster/{name}").as_bytes())
+                .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+                .and_then(|n| n["spec"]["podCIDR"].as_str().map(str::to_string))
+        };
+        let mut ok = false;
+        for _ in 0..100 {
+            if cidr_of("node-a").is_some() && cidr_of("node-b").is_some() {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(ok, "projected nodes did not receive pod CIDRs");
+        assert_eq!(cidr_of("node-manual").as_deref(), Some("10.244.0.0/24"));
+        // Registration order decides which free subnet each node gets; both must
+        // be distinct and must not overlap the manual 10.244.0.0/24.
+        let a = cidr_of("node-a").unwrap();
+        let b = cidr_of("node-b").unwrap();
+        assert_ne!(a, b);
+        for c in [&a, &b] {
+            assert!(
+                ["10.244.1.0/24", "10.244.2.0/24"].contains(&c.as_str()),
+                "unexpected podCIDR {c}"
+            );
+        }
+        let assigned_a = a.clone();
+
+        // A readiness change rewrites the projected node but keeps its podCIDR.
+        let n = make("node-a", false);
+        store
+            .put(node_key(&n.name).into_bytes(), n.encode().to_vec())
+            .unwrap();
+        let mut rewritten = false;
+        for _ in 0..100 {
+            let v: Value =
+                serde_json::from_slice(&store.get(b"k8s/v1/nodes/_cluster/node-a").unwrap().value)
+                    .unwrap();
+            let ready = v["status"]["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["type"] == "Ready")
+                .unwrap()["status"]
+                .clone();
+            if ready == "False" {
+                rewritten = true;
+                assert_eq!(v["spec"]["podCIDR"], assigned_a.as_str());
+                assert_eq!(v["spec"]["podCIDRs"], json!([assigned_a]));
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(rewritten, "node status change was not projected");
         let _ = stop.send(());
     }
 }

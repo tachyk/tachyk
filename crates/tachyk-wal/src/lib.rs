@@ -1,13 +1,17 @@
 pub mod backend;
 pub mod format;
+pub mod kms;
 pub mod pitr;
+
+pub use kms::{KmsError, KmsProvider, LocalKekProvider, WrappedDek, ZeroizingKey};
 
 pub use backend::{WalBackendKind, WalKernelCaps};
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use format::{
-    FormatError, SnapshotData, SnapshotEntry, WAL_HEADER_LEN, WalOp, WalRecord, decode_snapshot,
-    decode_wal_frames, encode_snapshot, encode_wal_frame, encode_wal_header,
+    FormatError, SnapshotData, SnapshotEntry, WalOp, WalRecord, WalSegmentCrypto,
+    decode_snapshot_with_kms, decode_wal_frames_with_kms, encode_encrypted_snapshot,
+    encode_encrypted_wal_frame, encode_snapshot, encode_wal_frame, encode_wal_header,
 };
 use parking_lot::{Condvar, Mutex};
 use std::collections::BTreeSet;
@@ -52,6 +56,9 @@ pub struct WalConfig {
     pub enable_rwf_dontcache: bool,
     /// Auto-probe Linux 6.11+ `STATX_WRITE_ATOMIC` and use `RWF_ATOMIC` on eligible direct writes.
     pub enable_rwf_atomic: bool,
+    /// Optional KMS provider enabling AES-256-GCM envelope encryption for WAL frames and snapshots.
+    /// In-memory reads remain unencrypted; encryption runs strictly on the background WAL writer thread.
+    pub kms: Option<Arc<dyn KmsProvider>>,
 }
 
 impl Default for WalConfig {
@@ -69,6 +76,7 @@ impl Default for WalConfig {
             enable_defer_taskrun: true,
             enable_rwf_dontcache: true,
             enable_rwf_atomic: true,
+            kms: None,
         }
     }
 }
@@ -82,6 +90,7 @@ pub struct WalRuntimeInfo {
     pub direct_io: bool,
     pub rwf_dsync: bool,
     pub kernel_caps: WalKernelCaps,
+    pub encrypted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,10 +229,11 @@ impl Wal {
             }
         }
 
+        let kms_ref = config.kms.as_deref();
         let snapshot_path = dir.join(SNAPSHOT_FILENAME);
         let snapshot = if snapshot_path.exists() {
             let file = File::open(&snapshot_path)?;
-            Some(decode_snapshot(file)?)
+            Some(decode_snapshot_with_kms(file, kms_ref)?)
         } else {
             None
         };
@@ -232,44 +242,48 @@ impl Wal {
         let snapshot_entries = snapshot.as_ref().map_or(0, |s| s.entries.len());
 
         let wal_path = dir.join(WAL_FILENAME);
-        let (wal_records, valid_offset, truncated_tail_bytes, file) = if wal_path.exists() {
-            let bytes = fs::read(&wal_path)?;
-            let (records, valid_offset, truncated) = decode_wal_frames(&bytes)?;
+        let (wal_records, valid_offset, truncated_tail_bytes, file, segment_crypto) =
+            if wal_path.exists() {
+                let bytes = fs::read(&wal_path)?;
+                let (records, valid_offset, truncated, seg_crypto) =
+                    decode_wal_frames_with_kms(&bytes, kms_ref)?;
 
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&wal_path)?;
+                let mut file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&wal_path)?;
 
-            if valid_offset == 0 {
-                // Empty or corrupt header-only file: initialize fresh header
-                file.set_len(0)?;
-                file.seek(SeekFrom::Start(0))?;
-                file.write_all(&encode_wal_header())?;
-                file.sync_all()?;
-                (records, WAL_HEADER_LEN as u64, truncated, file)
-            } else {
-                if truncated > 0 {
-                    file.set_len(valid_offset)?;
+                if valid_offset == 0 {
+                    // Empty or corrupt header-only file: initialize fresh header
+                    file.set_len(0)?;
+                    file.seek(SeekFrom::Start(0))?;
+                    let (hdr, new_crypto) = init_wal_header(kms_ref)?;
+                    file.write_all(&hdr)?;
                     file.sync_all()?;
+                    (records, hdr.len() as u64, truncated, file, new_crypto)
+                } else {
+                    if truncated > 0 {
+                        file.set_len(valid_offset)?;
+                        file.sync_all()?;
+                    }
+                    file.seek(SeekFrom::Start(valid_offset))?;
+                    (records, valid_offset, truncated, file, seg_crypto)
                 }
-                file.seek(SeekFrom::Start(valid_offset))?;
-                (records, valid_offset, truncated, file)
-            }
-        } else {
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&wal_path)?;
-            file.write_all(&encode_wal_header())?;
-            file.sync_all()?;
-            sync_dir(&dir)?;
-            (Vec::new(), WAL_HEADER_LEN as u64, 0, file)
-        };
+            } else {
+                let mut file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&wal_path)?;
+                let (hdr, new_crypto) = init_wal_header(kms_ref)?;
+                file.write_all(&hdr)?;
+                file.sync_all()?;
+                sync_dir(&dir)?;
+                (Vec::new(), hdr.len() as u64, 0, file, new_crypto)
+            };
 
         let mut recovered_max_rev = snapshot_rev;
         for rec in &wal_records {
@@ -316,6 +330,7 @@ impl Wal {
             WalKernelCaps,
         );
         let (info_tx, info_rx) = crossbeam_channel::bounded::<WriterInitInfo>(1);
+        let encrypted = config.kms.is_some() || segment_crypto.is_some();
         let writer_shared = Arc::clone(&shared);
         let writer_dir = dir.clone();
         let writer_wal_path = wal_path.clone();
@@ -352,6 +367,7 @@ impl Wal {
                     allocated_len,
                     recovered_max_rev,
                     config,
+                    segment_crypto,
                     io_backend,
                     rx,
                     writer_shared,
@@ -375,6 +391,7 @@ impl Wal {
             direct_io,
             rwf_dsync,
             kernel_caps,
+            encrypted,
         };
 
         let wal = Self {
@@ -560,6 +577,19 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn init_wal_header(
+    kms: Option<&dyn KmsProvider>,
+) -> Result<(Vec<u8>, Option<WalSegmentCrypto>), WalError> {
+    if let Some(kms) = kms {
+        let crypto = WalSegmentCrypto::new_segment(kms)?;
+        let hdr = crypto.encode_header()?;
+        Ok((hdr, Some(crypto)))
+    } else {
+        Ok((encode_wal_header().to_vec(), None))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_writer_loop(
     dir: PathBuf,
     mut file: File,
@@ -567,6 +597,7 @@ fn run_writer_loop(
     mut allocated_len: u64,
     mut durable_rev: u64,
     config: WalConfig,
+    mut segment_crypto: Option<WalSegmentCrypto>,
     mut io_backend: backend::WalIoBackend,
     rx: Receiver<WriterCommand>,
     shared: Arc<SharedState>,
@@ -596,12 +627,17 @@ fn run_writer_loop(
                           revs: &mut Vec<u64>,
                           flushes: &mut Vec<Sender<Result<u64, String>>>,
                           snap: &mut Option<PendingSnapshot>,
-                          shutdown: &mut bool|
+                          shutdown: &mut bool,
+                          seg_crypto: &mut Option<WalSegmentCrypto>|
          -> bool {
             match cmd {
                 WriterCommand::Append(rec) => {
                     revs.push(rec.revision);
-                    let _ = encode_wal_frame(&rec, buf);
+                    if let Some(crypto) = seg_crypto.as_mut() {
+                        let _ = encode_encrypted_wal_frame(&rec, crypto, buf);
+                    } else {
+                        let _ = encode_wal_frame(&rec, buf);
+                    }
                     buf.len() < config.max_batch_bytes
                 }
                 WriterCommand::Flush(reply) => {
@@ -634,6 +670,7 @@ fn run_writer_loop(
             &mut pending_flushes,
             &mut pending_snapshot,
             &mut shutting_down,
+            &mut segment_crypto,
         );
 
         // Adaptive group commit: drain all immediately queued commands into one batch.
@@ -647,6 +684,7 @@ fn run_writer_loop(
                         &mut pending_flushes,
                         &mut pending_snapshot,
                         &mut shutting_down,
+                        &mut segment_crypto,
                     );
                 }
                 Err(TryRecvError::Empty) => break,
@@ -714,10 +752,12 @@ fn run_writer_loop(
             reply,
         }) = pending_snapshot.take()
         {
-            let snap_res = perform_snapshot_and_compact(&dir, snapshot_rev, &entries);
+            let snap_res =
+                perform_snapshot_and_compact(&dir, snapshot_rev, &entries, config.kms.as_deref());
             match snap_res {
-                Ok((new_file, stats)) => {
+                Ok((new_file, new_crypto, stats)) => {
                     file = new_file;
+                    segment_crypto = new_crypto;
                     wal_bytes = stats.wal_bytes_after;
                     allocated_len = wal_bytes;
                     if config.prealloc_chunk_bytes > 0
@@ -761,8 +801,13 @@ fn perform_snapshot_and_compact(
     dir: &Path,
     snapshot_rev: u64,
     entries: &[SnapshotEntry],
-) -> Result<(File, SnapshotStats), WalError> {
-    let encoded = encode_snapshot(snapshot_rev, entries)?;
+    kms: Option<&dyn KmsProvider>,
+) -> Result<(File, Option<WalSegmentCrypto>, SnapshotStats), WalError> {
+    let encoded = if let Some(kms) = kms {
+        encode_encrypted_snapshot(snapshot_rev, entries, kms)?
+    } else {
+        encode_snapshot(snapshot_rev, entries)?
+    };
     let snap_tmp = dir.join("snapshot.tmp");
     let snap_final = dir.join(SNAPSHOT_FILENAME);
 
@@ -778,7 +823,8 @@ fn perform_snapshot_and_compact(
     fs::rename(&snap_tmp, &snap_final)?;
     sync_dir(dir)?;
 
-    // Compact WAL: atomically replace wal.log with a fresh header-only file.
+    // Compact WAL: atomically replace wal.log with a fresh header-only file (and fresh DEK when encrypted).
+    let (wal_hdr, new_crypto) = init_wal_header(kms)?;
     let wal_tmp = dir.join("wal.tmp");
     let wal_final = dir.join(WAL_FILENAME);
     {
@@ -787,7 +833,7 @@ fn perform_snapshot_and_compact(
             .create(true)
             .truncate(true)
             .open(&wal_tmp)?;
-        f.write_all(&encode_wal_header())?;
+        f.write_all(&wal_hdr)?;
         f.sync_all()?;
     }
     fs::rename(&wal_tmp, &wal_final)?;
@@ -800,14 +846,15 @@ fn perform_snapshot_and_compact(
         snapshot_rev,
         entry_count: entries.len(),
         snapshot_bytes: encoded.len() as u64,
-        wal_bytes_after: WAL_HEADER_LEN as u64,
+        wal_bytes_after: wal_hdr.len() as u64,
     };
-    Ok((new_file, stats))
+    Ok((new_file, new_crypto, stats))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::WAL_HEADER_LEN;
     use bytes::Bytes;
     use tempfile::TempDir;
 
@@ -1116,5 +1163,204 @@ mod tests {
             recovered.wal_records[0].key,
             bytes::Bytes::from_static(b"direct/after-snap")
         );
+    }
+
+    #[test]
+    fn encrypted_wal_and_snapshot_recovery_and_no_plaintext_on_disk() {
+        let dir = TempDir::new().unwrap();
+        let kms = Arc::new(LocalKekProvider::new("kek-v1", [0x42; 32]).unwrap());
+        let cfg = WalConfig {
+            kms: Some(kms.clone()),
+            ..WalConfig::default()
+        };
+
+        let secret_key = b"secret/banking/account-99421";
+        let secret_val = b"CONFIDENTIAL-LEDGER-BALANCE-99887766";
+
+        {
+            let (wal, _) = Wal::open(dir.path(), cfg.clone()).unwrap();
+            assert!(wal.runtime_info().encrypted);
+            wal.append_put(
+                1,
+                Bytes::from_static(secret_key),
+                Bytes::from_static(secret_val),
+            )
+            .unwrap();
+            wal.append_put(2, Bytes::from_static(b"k/2"), Bytes::from_static(b"v/2"))
+                .unwrap();
+            wal.flush().unwrap();
+        }
+
+        // Verify raw WAL on disk contains no plaintext secret.
+        let raw_wal = fs::read(dir.path().join(WAL_FILENAME)).unwrap();
+        assert!(!raw_wal.windows(secret_val.len()).any(|w| w == secret_val));
+        assert!(!raw_wal.windows(secret_key.len()).any(|w| w == secret_key));
+
+        // Reopen with KMS: full recovery succeeds and new appends continue cleanly.
+        {
+            let (wal, recovered) = Wal::open(dir.path(), cfg.clone()).unwrap();
+            assert_eq!(recovered.wal_records.len(), 2);
+            assert_eq!(recovered.wal_records[0].key.as_ref(), secret_key);
+            assert_eq!(recovered.wal_records[0].value.as_ref(), secret_val);
+            assert_eq!(recovered.stats.recovered_max_rev, 2);
+
+            // Snapshot & compact under KMS.
+            let snap_entries = vec![
+                SnapshotEntry {
+                    key: Bytes::from_static(secret_key),
+                    value: Bytes::from_static(secret_val),
+                    create_revision: 1,
+                    mod_revision: 1,
+                    version: 1,
+                },
+                SnapshotEntry {
+                    key: Bytes::from_static(b"k/2"),
+                    value: Bytes::from_static(b"v/2"),
+                    create_revision: 2,
+                    mod_revision: 2,
+                    version: 1,
+                },
+            ];
+            wal.write_snapshot(2, snap_entries).unwrap();
+            wal.append_put(3, Bytes::from_static(b"k/3"), Bytes::from_static(b"v/3"))
+                .unwrap();
+            wal.flush().unwrap();
+        }
+
+        // Verify raw snapshot on disk contains no plaintext secret.
+        let raw_snap = fs::read(dir.path().join(SNAPSHOT_FILENAME)).unwrap();
+        assert!(!raw_snap.windows(secret_val.len()).any(|w| w == secret_val));
+        assert!(!raw_snap.windows(secret_key.len()).any(|w| w == secret_key));
+
+        // Opening without KMS must fail cleanly.
+        assert!(matches!(
+            Wal::open(dir.path(), WalConfig::default()),
+            Err(WalError::Format(FormatError::EncryptionKeyRequired))
+        ));
+
+        // Reopen with KMS recovers snapshot + post-snapshot WAL record.
+        let (_wal, recovered) = Wal::open(dir.path(), cfg).unwrap();
+        let snap = recovered.snapshot.unwrap();
+        assert_eq!(snap.snapshot_rev, 2);
+        assert_eq!(snap.entries.len(), 2);
+        assert_eq!(snap.entries[0].value.as_ref(), secret_val);
+        assert_eq!(recovered.wal_records.len(), 1);
+        assert_eq!(recovered.wal_records[0].revision, 3);
+    }
+
+    #[test]
+    fn encrypted_wal_key_rotation_and_rekey_on_snapshot() {
+        let dir = TempDir::new().unwrap();
+        let kms = Arc::new(LocalKekProvider::new("kek-v1", [0x11; 32]).unwrap());
+        let cfg = WalConfig {
+            kms: Some(kms.clone()),
+            ..WalConfig::default()
+        };
+
+        // Write initial records under kek-v1.
+        {
+            let (wal, _) = Wal::open(dir.path(), cfg.clone()).unwrap();
+            wal.append_put(1, Bytes::from_static(b"k1"), Bytes::from_static(b"v1"))
+                .unwrap();
+            wal.flush().unwrap();
+        }
+
+        // Rotate active KEK to kek-v2 (kek-v1 remains in keyring for decryption).
+        kms.rotate_key("kek-v2", [0x22; 32]).unwrap();
+
+        // Reopen decrypts kek-v1 WAL seamlessly, then snapshot re-keys both snapshot + WAL to kek-v2.
+        {
+            let (wal, recovered) = Wal::open(dir.path(), cfg.clone()).unwrap();
+            assert_eq!(recovered.wal_records.len(), 1);
+            assert_eq!(recovered.wal_records[0].value, Bytes::from_static(b"v1"));
+
+            wal.write_snapshot(
+                1,
+                vec![SnapshotEntry {
+                    key: Bytes::from_static(b"k1"),
+                    value: Bytes::from_static(b"v1"),
+                    create_revision: 1,
+                    mod_revision: 1,
+                    version: 1,
+                }],
+            )
+            .unwrap();
+            wal.append_put(2, Bytes::from_static(b"k2"), Bytes::from_static(b"v2"))
+                .unwrap();
+            wal.flush().unwrap();
+        }
+
+        // Retire kek-v1 completely: recovery must still succeed using ONLY kek-v2!
+        kms.retire_key("kek-v1").unwrap();
+        let (_wal, recovered) = Wal::open(dir.path(), cfg).unwrap();
+        assert_eq!(recovered.snapshot.unwrap().entries.len(), 1);
+        assert_eq!(recovered.wal_records.len(), 1);
+        assert_eq!(recovered.wal_records[0].key, Bytes::from_static(b"k2"));
+    }
+
+    #[test]
+    fn encrypted_wal_and_snapshot_tamper_detection() {
+        let dir = TempDir::new().unwrap();
+        let kms = Arc::new(LocalKekProvider::new("kek-tamper", [0x77; 32]).unwrap());
+        let cfg = WalConfig {
+            kms: Some(kms.clone()),
+            ..WalConfig::default()
+        };
+
+        {
+            let (wal, _) = Wal::open(dir.path(), cfg.clone()).unwrap();
+            wal.write_snapshot(
+                1,
+                vec![SnapshotEntry {
+                    key: Bytes::from_static(b"snap-k"),
+                    value: Bytes::from_static(b"snap-v"),
+                    create_revision: 1,
+                    mod_revision: 1,
+                    version: 1,
+                }],
+            )
+            .unwrap();
+            wal.append_put(
+                2,
+                Bytes::from_static(b"wal-k"),
+                Bytes::from_static(b"wal-v"),
+            )
+            .unwrap();
+            wal.flush().unwrap();
+        }
+
+        // 1. Tamper with encrypted WAL frame ciphertext -> AuthenticationFailed.
+        let wal_path = dir.path().join(WAL_FILENAME);
+        let orig_wal = fs::read(&wal_path).unwrap();
+        let mut tampered_wal = orig_wal.clone();
+        let last_idx = tampered_wal.len() - 1;
+        tampered_wal[last_idx] ^= 0xFF;
+        fs::write(&wal_path, &tampered_wal).unwrap();
+        assert!(matches!(
+            Wal::open(dir.path(), cfg.clone()),
+            Err(WalError::Format(FormatError::AuthenticationFailed { .. }))
+        ));
+        fs::write(&wal_path, &orig_wal).unwrap();
+
+        // 2. Tamper with encrypted snapshot ciphertext -> AuthenticationFailed.
+        let snap_path = dir.path().join(SNAPSHOT_FILENAME);
+        let orig_snap = fs::read(&snap_path).unwrap();
+        let mut tampered_snap = orig_snap.clone();
+        let s_last = tampered_snap.len() - 1;
+        tampered_snap[s_last] ^= 0x01;
+        fs::write(&snap_path, &tampered_snap).unwrap();
+        assert!(matches!(
+            Wal::open(dir.path(), cfg.clone()),
+            Err(WalError::Format(FormatError::AuthenticationFailed { .. }))
+        ));
+
+        // 3. Tamper with encrypted snapshot header metadata (snapshot_rev) -> AAD mismatch!
+        let mut tampered_hdr = orig_snap.clone();
+        tampered_hdr[8] ^= 0x01;
+        fs::write(&snap_path, &tampered_hdr).unwrap();
+        assert!(matches!(
+            Wal::open(dir.path(), cfg),
+            Err(WalError::Format(FormatError::AuthenticationFailed { .. }))
+        ));
     }
 }
