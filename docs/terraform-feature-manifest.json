@@ -45,7 +45,9 @@
         { "flag": "--acme-domains", "doc": "Comma-separated domain names for automatic ACME TLS provisioning (in addition to Gateway HTTPS hostnames)." },
         { "flag": "--wg-auto-mesh", "doc": "Enable optional node-to-node WireGuard auto-mesh peer registry and key exchange (off by default)." },
         { "flag": "--wg-relay", "doc": "Enable optional control-plane UDP relay fallback for NAT-traversed WireGuard mesh peers (requires --wg-auto-mesh)." },
-        { "flag": "--wg-relay-addr", "doc": "UDP bind address for the optional control-plane WireGuard mesh relay fallback." }
+        { "flag": "--wg-relay-addr", "doc": "UDP bind address for the optional control-plane WireGuard mesh relay fallback." },
+        { "flag": "--encryption-provider-config", "doc": "Path to Kubernetes EncryptionConfiguration YAML/JSON for Secrets encryption at rest." },
+        { "flag": "--secrets-encryption-key-file", "doc": "Path to a 256-bit local KEK file for envelope encryption of Kubernetes Secrets at rest." }
       ]
     },
     {
@@ -61,6 +63,11 @@
     {
       "name": "rbac",
       "doc": "Inspect and evaluate built-in in-memory RBAC policies.",
+      "flags": []
+    },
+    {
+      "name": "secrets",
+      "doc": "Manage Kubernetes Secrets encryption-at-rest keys, rotation, and status.",
       "flags": []
     },
     {
