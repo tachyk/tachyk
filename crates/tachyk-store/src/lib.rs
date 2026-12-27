@@ -7,11 +7,13 @@ pub use hugepage::{
     advise_hugepage_vec_capacity,
 };
 use parking_lot::RwLock;
-use std::collections::BTreeSet;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use tachyk_security::{DEFAULT_SECRETS_PREFIX, EncryptionError, SecretsEncryptor};
 pub use tachyk_wal::DurabilityToken;
 use tachyk_wal::format::{SnapshotEntry, WalOp};
 pub use tachyk_wal::{
@@ -31,6 +33,8 @@ pub struct StoreConfig {
     pub watch_capacity: usize,
     /// Whether to retain per-key MVCC revision history for `get_at_revision`.
     pub keep_history: bool,
+    /// Optional envelope encryption engine for Kubernetes `Secret` (and configured resource) values.
+    pub secrets_encryptor: Option<Arc<SecretsEncryptor>>,
 }
 
 impl Default for StoreConfig {
@@ -39,6 +43,7 @@ impl Default for StoreConfig {
             wal: WalConfig::default(),
             watch_capacity: 8192,
             keep_history: true,
+            secrets_encryptor: None,
         }
     }
 }
@@ -83,12 +88,40 @@ pub struct StoreStatus {
     pub recovery: RecoveryStats,
 }
 
+/// Summary of Secrets encryption-at-rest state in the store.
+#[derive(Debug, Clone, Serialize)]
+pub struct SecretsEncryptionStatus {
+    pub enabled: bool,
+    pub provider: Option<String>,
+    pub primary_key_id: Option<String>,
+    pub configured_key_ids: Vec<String>,
+    pub cipher: Option<String>,
+    pub resource_prefixes: Vec<String>,
+    pub total_count: usize,
+    pub encrypted_count: usize,
+    pub plaintext_count: usize,
+    pub by_key_id: BTreeMap<String, usize>,
+}
+
+/// Summary returned by `Store::rotate_encrypted_count`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RotationReport {
+    pub primary_provider: String,
+    pub primary_key_id: String,
+    pub total_scanned: usize,
+    pub rotated_count: usize,
+    pub already_current_count: usize,
+    pub remaining_plaintext: usize,
+}
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("WAL error: {0}")]
     Wal(#[from] WalError),
     #[error("replication error: {0}")]
     Replication(String),
+    #[error("secrets encryption error: {0}")]
+    Encryption(#[from] EncryptionError),
 }
 
 /// Optional write-through replicator (e.g. Raft consensus) attached to a `Store`.
@@ -393,6 +426,7 @@ pub struct Store {
     watches: WatchRegistry,
     keep_history: bool,
     replicator: OnceLock<Arc<dyn WriteReplicator>>,
+    secrets_encryptor: Option<Arc<SecretsEncryptor>>,
 }
 
 impl Store {
@@ -415,6 +449,7 @@ impl Store {
             watches: WatchRegistry::new(config.watch_capacity),
             keep_history: config.keep_history,
             replicator: OnceLock::new(),
+            secrets_encryptor: config.secrets_encryptor,
         };
 
         let mut max_rev = 0u64;
@@ -528,6 +563,42 @@ impl Store {
 
     /// Hot-path in-memory Put + non-blocking async WAL enqueue.
     /// Routes through the attached `WriteReplicator` when running in replicated HA mode.
+    fn prepare_value_for_storage(
+        &self,
+        key: &[u8],
+        value: Bytes,
+    ) -> Result<(Bytes, Bytes), StoreError> {
+        let Some(enc) = &self.secrets_encryptor else {
+            return Ok((value.clone(), value));
+        };
+        if !enc.matches_key(key) {
+            return Ok((value.clone(), value));
+        }
+        let key_str = std::str::from_utf8(key).unwrap_or("");
+        if SecretsEncryptor::is_encrypted(&value) {
+            let watch_val = enc
+                .decrypt(key_str, &value)
+                .map(Bytes::from)
+                .unwrap_or_else(|_| value.clone());
+            return Ok((value, watch_val));
+        }
+        let ciphertext = enc.encrypt(key_str, &value)?;
+        Ok((Bytes::from(ciphertext), value))
+    }
+
+    fn decrypt_entry(&self, mut entry: Entry) -> Result<Entry, StoreError> {
+        let Some(enc) = &self.secrets_encryptor else {
+            return Ok(entry);
+        };
+        if !enc.matches_key(&entry.key) {
+            return Ok(entry);
+        }
+        let key_str = std::str::from_utf8(&entry.key).unwrap_or("");
+        let plain = enc.decrypt(key_str, &entry.value)?;
+        entry.value = Bytes::from(plain);
+        Ok(entry)
+    }
+
     pub fn put(
         &self,
         key: impl Into<Bytes>,
@@ -536,7 +607,8 @@ impl Store {
         let key = key.into();
         let value = value.into();
         if let Some(rep) = self.replicator.get() {
-            return rep.put(key, value);
+            let (stored_value, _) = self.prepare_value_for_storage(&key, value)?;
+            return rep.put(key, stored_value);
         }
         self.put_local(key, value)
     }
@@ -549,7 +621,8 @@ impl Store {
         value: impl Into<Bytes>,
     ) -> Result<WriteReceipt, StoreError> {
         let key = key.into();
-        let value = value.into();
+        let raw_input = value.into();
+        let (value, watch_value) = self.prepare_value_for_storage(&key, raw_input)?;
         let idx = shard_index(&key);
 
         let (rev, token, became_live) = {
@@ -617,7 +690,7 @@ impl Store {
 
         if self.watches.has_watchers() {
             self.watches
-                .emit(WatchEventKind::Put, key, Some(value), rev);
+                .emit(WatchEventKind::Put, key, Some(watch_value), rev);
         }
 
         Ok(WriteReceipt {
@@ -626,12 +699,27 @@ impl Store {
         })
     }
 
-    /// Hot-path 100% in-memory Get. Zero disk I/O, zero payload copies (`Bytes` refcount clone).
+    /// Raw in-memory Get returning the exact persisted value bytes (ciphertext if encrypted).
     #[inline]
-    pub fn get(&self, key: &[u8]) -> Option<Entry> {
+    pub fn get_raw(&self, key: &[u8]) -> Option<Entry> {
         let idx = shard_index(key);
         let shard = self.shards[idx].0.read();
         shard.get(key).and_then(|slot| slot.current.clone())
+    }
+
+    /// Hot-path 100% in-memory Get with transparent Secrets decryption.
+    #[inline]
+    pub fn get(&self, key: &[u8]) -> Option<Entry> {
+        let entry = self.get_raw(key)?;
+        self.decrypt_entry(entry).ok()
+    }
+
+    /// Checked Get that surfaces decryption or AEAD authentication errors explicitly.
+    pub fn get_checked(&self, key: &[u8]) -> Result<Option<Entry>, StoreError> {
+        let Some(entry) = self.get_raw(key) else {
+            return Ok(None);
+        };
+        self.decrypt_entry(entry).map(Some)
     }
 
     /// Hot-path MVCC point-in-time Get at `target_revision`. Zero disk I/O.
@@ -639,20 +727,22 @@ impl Store {
         let idx = shard_index(key);
         let shard = self.shards[idx].0.read();
         let slot = shard.get(key)?;
-        if !self.keep_history {
-            return slot
-                .current
+        let entry = if !self.keep_history {
+            slot.current
                 .as_ref()
                 .filter(|e| e.mod_revision <= target_revision)
-                .cloned();
-        }
-        let pos = slot
-            .history
-            .partition_point(|v| v.revision <= target_revision);
-        if pos == 0 {
-            return None;
-        }
-        slot.history[pos - 1].entry.clone()
+                .cloned()?
+        } else {
+            let pos = slot
+                .history
+                .partition_point(|v| v.revision <= target_revision);
+            if pos == 0 {
+                return None;
+            }
+            slot.history[pos - 1].entry.clone()?
+        };
+        drop(shard);
+        self.decrypt_entry(entry).ok()
     }
 
     /// Hot-path in-memory Delete + non-blocking async WAL enqueue.
@@ -706,8 +796,8 @@ impl Store {
         Ok(Some(receipt))
     }
 
-    /// Hot-path 100% in-memory prefix scan using the bucketed prefix index, returned sorted by key.
-    pub fn list_prefix(&self, prefix: &[u8]) -> Vec<Entry> {
+    /// Raw in-memory prefix scan returning persisted value bytes without decryption.
+    pub fn list_prefix_raw(&self, prefix: &[u8]) -> Vec<Entry> {
         let (keys, already_sorted) = self.prefix_index.keys_with_prefix(prefix);
         let mut results = Vec::with_capacity(keys.len());
         let _ = advise_hugepage_vec_capacity(&results);
@@ -722,6 +812,114 @@ impl Store {
             results.sort_by(|a, b| a.key.cmp(&b.key));
         }
         results
+    }
+
+    /// Hot-path 100% in-memory prefix scan using the bucketed prefix index, returned sorted by key.
+    pub fn list_prefix(&self, prefix: &[u8]) -> Vec<Entry> {
+        let raw = self.list_prefix_raw(prefix);
+        if self.secrets_encryptor.is_none() {
+            return raw;
+        }
+        raw.into_iter()
+            .filter_map(|entry| self.decrypt_entry(entry).ok())
+            .collect()
+    }
+
+    /// Returns a reference to the attached `SecretsEncryptor`, if enabled.
+    pub fn secrets_encryptor(&self) -> Option<&Arc<SecretsEncryptor>> {
+        self.secrets_encryptor.as_ref()
+    }
+
+    /// Inspects encryption status across all configured Secret resource prefixes.
+    pub fn secrets_encryption_status(&self) -> SecretsEncryptionStatus {
+        let prefixes: Vec<String> = self
+            .secrets_encryptor
+            .as_ref()
+            .map(|e| e.resource_prefixes().to_vec())
+            .unwrap_or_else(|| vec![DEFAULT_SECRETS_PREFIX.to_string()]);
+
+        let mut total_count = 0usize;
+        let mut encrypted_count = 0usize;
+        let mut plaintext_count = 0usize;
+        let mut by_key_id: BTreeMap<String, usize> = BTreeMap::new();
+
+        for p in &prefixes {
+            for entry in self.list_prefix_raw(p.as_bytes()) {
+                total_count += 1;
+                if let Some(hdr) = SecretsEncryptor::parse_header(&entry.value) {
+                    encrypted_count += 1;
+                    *by_key_id.entry(hdr.key_id).or_insert(0) += 1;
+                } else {
+                    plaintext_count += 1;
+                }
+            }
+        }
+
+        SecretsEncryptionStatus {
+            enabled: self.secrets_encryptor.is_some(),
+            provider: self
+                .secrets_encryptor
+                .as_ref()
+                .map(|e| e.primary_provider_name().to_string()),
+            primary_key_id: self.secrets_encryptor.as_ref().map(|e| e.primary_key_id()),
+            configured_key_ids: self
+                .secrets_encryptor
+                .as_ref()
+                .map(|e| e.all_key_ids())
+                .unwrap_or_default(),
+            cipher: self
+                .secrets_encryptor
+                .as_ref()
+                .map(|e| e.cipher().as_str().to_string()),
+            resource_prefixes: prefixes,
+            total_count,
+            encrypted_count,
+            plaintext_count,
+            by_key_id,
+        }
+    }
+
+    /// Zero-downtime re-encryption of all stored Secret objects to the active primary key,
+    /// followed by WAL compaction via `snapshot()` so zero plaintext or retired-key secret
+    /// bytes remain on disk.
+    pub fn rotate_encrypted_count(&self) -> Result<RotationReport, StoreError> {
+        let Some(enc) = &self.secrets_encryptor else {
+            return Err(StoreError::Encryption(
+                EncryptionError::NoProvidersConfigured,
+            ));
+        };
+        let prefixes = enc.resource_prefixes().to_vec();
+        let mut total_scanned = 0usize;
+        let mut rotated_count = 0usize;
+        let mut already_current_count = 0usize;
+
+        for p in &prefixes {
+            for entry in self.list_prefix_raw(p.as_bytes()) {
+                total_scanned += 1;
+                if !enc.needs_rotation(&entry.value) {
+                    already_current_count += 1;
+                    continue;
+                }
+                let key_str = std::str::from_utf8(&entry.key).unwrap_or("");
+                let plain = enc.decrypt(key_str, &entry.value)?;
+                self.put(entry.key, Bytes::from(plain))?;
+                rotated_count += 1;
+            }
+        }
+
+        // Flush and compact WAL so old plaintext/retired-key WAL frames are purged from disk.
+        self.snapshot()?;
+
+        // Verify zero plaintext secrets remain.
+        let status = self.secrets_encryption_status();
+        Ok(RotationReport {
+            primary_provider: enc.primary_provider_name().to_string(),
+            primary_key_id: enc.primary_key_id(),
+            total_scanned,
+            rotated_count,
+            already_current_count,
+            remaining_plaintext: status.plaintext_count,
+        })
     }
 
     /// Subscribes to real-time Put/Delete events matching `prefix`.
