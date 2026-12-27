@@ -2219,8 +2219,10 @@ pub(crate) async fn proxy_apiservice_request(
         let pem = ca_pem_opt
             .as_deref()
             .unwrap_or_else(|| crate::bootstrap::cluster_root_ca_pem());
-        let client_cfg = tachyk_security::build_ca_client_tls_config(pem)
-            .map_err(|e| (500u16, format!("build APIService TLS config: {e}")))?;
+        let (fp_cert_pem, fp_key_pem) = crate::bootstrap::front_proxy_client_credentials();
+        let client_cfg =
+            tachyk_security::build_ca_mtls_client_tls_config(pem, fp_cert_pem, fp_key_pem)
+                .map_err(|e| (500u16, format!("build APIService mTLS config: {e}")))?;
         let connector = tokio_rustls::TlsConnector::from(client_cfg);
         let sni = rustls::pki_types::ServerName::try_from(sni_name.clone()).map_err(|e| {
             (
