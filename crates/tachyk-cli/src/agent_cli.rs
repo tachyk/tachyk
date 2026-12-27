@@ -45,6 +45,25 @@ fn image_store_mode() -> tachyk_agent::composefs::ImageStoreMode {
         .unwrap_or(tachyk_agent::composefs::ImageStoreMode::Auto)
 }
 
+/// Optional OCI registry mirror URL set from CLI flags; falls back to TACHYK_REGISTRY_MIRROR.
+static REGISTRY_MIRROR_CLI: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Records the `--registry-mirror` flag parsed by the CLI before the agent starts.
+pub fn set_registry_mirror_cli(url: Option<String>) {
+    let cleaned = url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let _ = REGISTRY_MIRROR_CLI.set(cleaned);
+}
+
+fn registry_mirror_url() -> Option<String> {
+    if let Some(v) = REGISTRY_MIRROR_CLI.get() {
+        return v.clone();
+    }
+    std::env::var("TACHYK_REGISTRY_MIRROR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn cni_settings() -> tachyk_net::cni::CniSettings {
     match CNI_CLI.get() {
         Some(s) => s.clone(),
@@ -129,6 +148,7 @@ pub async fn run_agent_command_with_ip(
         harden_workloads: false,
         cgroup_root: None,
         image_store: image_store_mode(),
+        registry_mirror: registry_mirror_url(),
     };
 
     let agent = NodeAgent::new(cfg)?;
@@ -181,6 +201,7 @@ pub async fn run_agent_command(
         harden_workloads: landlock || seccomp,
         cgroup_root: None,
         image_store: image_store_mode(),
+        registry_mirror: registry_mirror_url(),
     };
 
     {
