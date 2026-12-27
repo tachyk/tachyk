@@ -6077,8 +6077,7 @@ async fn dispatch_request(
                             let deadline = start + max_wait;
                             loop {
                                 let elapsed = start.elapsed();
-                                let agent_done =
-                                    state_bg.store.get(term_key.as_bytes()).is_some();
+                                let agent_done = state_bg.store.get(term_key.as_bytes()).is_some();
                                 if elapsed >= min_visible && (agent_done || !had_native) {
                                     break;
                                 }
@@ -11350,7 +11349,10 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(st_g2, 200, "gracefully deleted pod should remain queryable: {body_g2}");
+        assert_eq!(
+            st_g2, 200,
+            "gracefully deleted pod should remain queryable: {body_g2}"
+        );
         let got_grace: Value = serde_json::from_str(&body_g2).unwrap();
         assert!(got_grace["metadata"]["deletionTimestamp"].is_string());
         assert_eq!(got_grace["metadata"]["generation"], 2);
@@ -11374,7 +11376,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(gone, "gracefully deleted pod should be finalized once agent finishes");
+        assert!(
+            gone,
+            "gracefully deleted pod should be finalized once agent finishes"
+        );
 
         let _ = tx.send(());
         let _ = srv.await;
