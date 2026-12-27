@@ -2,13 +2,15 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::net::{TcpListener, TcpStream};
 
 pub const SOCKET_BUF_BYTES: usize = 512 * 1024;
 
 static LANDLOCK_ENFORCED_SERVE: AtomicBool = AtomicBool::new(false);
 static LANDLOCK_ENFORCED_AGENT: AtomicBool = AtomicBool::new(false);
+static LANDLOCK_WORKLOAD_ENFORCED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static LANDLOCK_WORKLOAD_FALLBACK_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// Returns whether Landlock self-sandboxing is currently enforced for `tachyk serve`.
 pub fn is_serve_landlock_enforced() -> bool {
@@ -27,6 +29,23 @@ pub fn record_landlock_enforced(component: &str, enforced: bool) {
         "agent" => LANDLOCK_ENFORCED_AGENT.store(enforced, Ordering::Relaxed),
         _ => {}
     }
+}
+
+/// Records the outcome of a per-workload Landlock confinement attempt.
+pub fn record_landlock_workload_enforcement(enforced: bool) {
+    if enforced {
+        LANDLOCK_WORKLOAD_ENFORCED_TOTAL.fetch_add(1, Ordering::Relaxed);
+    } else {
+        LANDLOCK_WORKLOAD_FALLBACK_TOTAL.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Returns `(enforced_total, fallback_total)` for per-workload Landlock confinement.
+pub fn landlock_workload_enforcement_totals() -> (u64, u64) {
+    (
+        LANDLOCK_WORKLOAD_ENFORCED_TOTAL.load(Ordering::Relaxed),
+        LANDLOCK_WORKLOAD_FALLBACK_TOTAL.load(Ordering::Relaxed),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -497,6 +516,58 @@ impl LandlockPolicy {
         rw_paths.extend(extra_rw);
         Self { ro_paths, rw_paths }
     }
+
+    /// Builds a strict per-workload Landlock policy for spawned pod processes.
+    ///
+    /// Grants read-write access only to the pod's own `workdir` (including its per-pod
+    /// `TMPDIR`), optional `volumes_dir`, and standard pseudo-devices (`/dev/null`,
+    /// `/dev/zero`, `/dev/urandom`, `/dev/random`), and read-only access to standard system
+    /// binaries, shared libraries,
+    /// dynamic linker cache, DNS/TLS configuration, and `/proc/self`.
+    /// Sibling pod workdirs, `/etc/shadow`, `/home`, and unrelated host directories are denied.
+    pub fn for_workload(
+        workdir: PathBuf,
+        volumes_dir: Option<PathBuf>,
+        extra_ro: Vec<PathBuf>,
+        extra_rw: Vec<PathBuf>,
+    ) -> Self {
+        let mut ro_paths = vec![
+            PathBuf::from("/usr"),
+            PathBuf::from("/lib"),
+            PathBuf::from("/lib64"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/sbin"),
+            PathBuf::from("/etc/ld.so.cache"),
+            PathBuf::from("/etc/ld.so.conf"),
+            PathBuf::from("/etc/ld.so.conf.d"),
+            PathBuf::from("/etc/resolv.conf"),
+            PathBuf::from("/etc/hosts"),
+            PathBuf::from("/etc/nsswitch.conf"),
+            PathBuf::from("/etc/ssl"),
+            PathBuf::from("/etc/ca-certificates"),
+            PathBuf::from("/usr/share/ca-certificates"),
+            // Child processes have a different PID than the parent that builds the ruleset,
+            // so opening /proc/self before fork() would resolve to the agent's PID instead
+            // of the child's. Grant read-only /proc so runtimes can read /proc/self/* and
+            // /proc/cpuinfo while /proc/self/mem remains protected by PR_SET_DUMPABLE(0).
+            PathBuf::from("/proc"),
+        ];
+        ro_paths.extend(extra_ro);
+
+        let mut rw_paths = vec![workdir];
+        if let Some(vol) = volumes_dir
+            && !rw_paths.contains(&vol)
+        {
+            rw_paths.push(vol);
+        }
+        rw_paths.push(PathBuf::from("/dev/null"));
+        rw_paths.push(PathBuf::from("/dev/zero"));
+        rw_paths.push(PathBuf::from("/dev/urandom"));
+        rw_paths.push(PathBuf::from("/dev/random"));
+        rw_paths.extend(extra_rw);
+
+        Self { ro_paths, rw_paths }
+    }
 }
 
 /// Outcome of applying Linux Landlock self-sandboxing and `PR_SET_NO_NEW_PRIVS`.
@@ -534,8 +605,191 @@ pub fn apply_landlock_sandbox(policy: &LandlockPolicy) -> LandlockEnforcementRep
     }
 }
 
+/// Pre-built Linux Landlock ruleset descriptor ready for async-signal-safe enforcement
+/// inside a `Command::pre_exec` closure between `fork()` and `execve()`.
+///
+/// Constructing the ruleset in the parent process avoids all heap allocation, path
+/// resolution, and `open(2)` calls after `fork()`. Dropping the handle closes the
+/// parent's copy of the ruleset file descriptor.
+#[derive(Debug)]
+pub struct PreparedLandlockRuleset {
+    #[cfg(target_os = "linux")]
+    fd: libc::c_int,
+    abi_version: u32,
+    rules_added: usize,
+    skipped_paths: usize,
+}
+
+impl PreparedLandlockRuleset {
+    /// Linux Landlock ABI version detected when this ruleset was built.
+    pub fn abi_version(&self) -> u32 {
+        self.abi_version
+    }
+
+    /// Number of `LANDLOCK_RULE_PATH_BENEATH` rules added to this ruleset.
+    pub fn rules_added(&self) -> usize {
+        self.rules_added
+    }
+
+    /// Number of policy paths skipped (e.g. non-existent optional paths).
+    pub fn skipped_paths(&self) -> usize {
+        self.skipped_paths
+    }
+
+    /// Returns the raw Landlock ruleset file descriptor for use in `pre_exec`.
+    #[cfg(target_os = "linux")]
+    pub fn raw_fd(&self) -> i32 {
+        self.fd
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn apply_landlock_sandbox_linux(policy: &LandlockPolicy) -> LandlockEnforcementReport {
+impl Drop for PreparedLandlockRuleset {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            // SAFETY: `self.fd` is owned by this struct and closed exactly once on drop.
+            unsafe {
+                libc::close(self.fd);
+            }
+            self.fd = -1;
+        }
+    }
+}
+
+/// Prepares a Landlock ruleset file descriptor in the parent process before `fork()`.
+///
+/// Returns `None` on non-Linux platforms, kernels without Landlock LSM enabled, or if
+/// ruleset creation fails.
+pub fn prepare_landlock_ruleset(policy: &LandlockPolicy) -> Option<PreparedLandlockRuleset> {
+    #[cfg(target_os = "linux")]
+    {
+        create_and_populate_landlock_ruleset(policy).ok().map(
+            |(fd, abi_version, rules_added, skipped_paths)| PreparedLandlockRuleset {
+                fd,
+                abi_version,
+                rules_added,
+                skipped_paths,
+            },
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = policy;
+        None
+    }
+}
+
+/// Enforces a pre-built Landlock ruleset on the current thread inside `pre_exec`.
+///
+/// Async-signal-safe: performs zero heap allocations and only invokes `prctl(2)`,
+/// `landlock_restrict_self(2)`, and `close(2)`.
+///
+/// # Safety
+/// `ruleset_fd` must be a valid open Landlock ruleset file descriptor inherited from
+/// the parent process (from `PreparedLandlockRuleset::raw_fd`). This function closes
+/// `ruleset_fd` in the child process before returning.
+#[cfg(target_os = "linux")]
+pub unsafe fn enforce_prepared_landlock_ruleset(ruleset_fd: i32) -> Result<(), i32> {
+    // SAFETY: Setting PR_SET_NO_NEW_PRIVS is async-signal-safe and required for unprivileged Landlock.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        let errno = io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM);
+        unsafe {
+            libc::close(ruleset_fd);
+        }
+        return Err(errno);
+    }
+    // SAFETY: `ruleset_fd` is a valid open Landlock ruleset fd and flags == 0.
+    let rc = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32) };
+    let errno = if rc != 0 {
+        io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM)
+    } else {
+        0
+    };
+    // SAFETY: Close the child's copy of the ruleset fd immediately after enforcement.
+    unsafe {
+        libc::close(ruleset_fd);
+    }
+    if rc == 0 { Ok(()) } else { Err(errno) }
+}
+
+/// Marks the calling process as non-dumpable (`PR_SET_DUMPABLE(0)`), blocking
+/// unprivileged `ptrace(PTRACE_ATTACH)` and core dumps of sensitive key material.
+///
+/// Returns `true` on Linux when the `prctl(2)` call succeeds, `false` otherwise.
+pub fn apply_process_non_dumpable() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: PR_SET_DUMPABLE with 0 is a standard Linux process hardening prctl.
+        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) == 0 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Probes the current process dumpable flag via `PR_GET_DUMPABLE` on Linux.
+pub fn probe_process_dumpable() -> Option<i32> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: PR_GET_DUMPABLE takes no pointer arguments and returns >= 0 on success.
+        let rc = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
+        if rc >= 0 { Some(rc) } else { None }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Dangerous Linux capability numbers dropped from the bounding set of hardened workloads
+/// when running with `CAP_SETPCAP` (best-effort; silently ignored when unprivileged).
+#[cfg(target_os = "linux")]
+const WORKLOAD_DROPPED_CAPS: &[libc::c_ulong] = &[
+    2,  // CAP_DAC_READ_SEARCH
+    12, // CAP_NET_ADMIN
+    16, // CAP_SYS_MODULE
+    17, // CAP_SYS_RAWIO
+    19, // CAP_SYS_PTRACE
+    21, // CAP_SYS_ADMIN
+    22, // CAP_SYS_BOOT
+    27, // CAP_MKNOD
+    38, // CAP_PERFMON
+    39, // CAP_BPF
+];
+
+/// Applies best-effort, async-signal-safe process hardening inside a `pre_exec` closure:
+/// - `disable_dumpable`: sets `PR_SET_DUMPABLE(0)` to block ptrace and core dumps.
+/// - `drop_bounding_caps`: drops high-privilege capabilities from the bounding set via
+///   `PR_CAPBSET_DROP` (best-effort; no-op when unprivileged).
+///
+/// # Safety
+/// Must be called from a forked child process (or thread) where calling `prctl(2)` is valid.
+#[cfg(target_os = "linux")]
+pub unsafe fn apply_workload_process_hardening_pre_exec(
+    disable_dumpable: bool,
+    drop_bounding_caps: bool,
+) {
+    if disable_dumpable {
+        // SAFETY: Async-signal-safe prctl.
+        unsafe {
+            let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        }
+    }
+    if drop_bounding_caps {
+        for &cap in WORKLOAD_DROPPED_CAPS {
+            // SAFETY: Async-signal-safe prctl; EPERM is expected and harmless when unprivileged.
+            unsafe {
+                let _ = libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn create_and_populate_landlock_ruleset(
+    policy: &LandlockPolicy,
+) -> Result<(libc::c_int, u32, usize, usize), (u32, &'static str)> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -575,14 +829,7 @@ fn apply_landlock_sandbox_linux(policy: &LandlockPolicy) -> LandlockEnforcementR
 
     let abi_version = probe_landlock_abi_version();
     if abi_version == 0 {
-        return LandlockEnforcementReport {
-            abi_version: 0,
-            no_new_privs: false,
-            enforced: false,
-            rules_added: 0,
-            skipped_paths: 0,
-            fallback_reason: Some("landlock_unsupported"),
-        };
+        return Err((0, "landlock_unsupported"));
     }
 
     let mut handled_fs: u64 = FS_EXECUTE
@@ -611,7 +858,8 @@ fn apply_landlock_sandbox_linux(policy: &LandlockPolicy) -> LandlockEnforcementR
     let ro_dir_access = (FS_EXECUTE | FS_READ_FILE | FS_READ_DIR) & handled_fs;
     let ro_file_access = (FS_EXECUTE | FS_READ_FILE) & handled_fs;
     let rw_dir_access = handled_fs;
-    let rw_file_access = (FS_EXECUTE | FS_READ_FILE | FS_WRITE_FILE | FS_TRUNCATE) & handled_fs;
+    let rw_file_access =
+        (FS_EXECUTE | FS_READ_FILE | FS_WRITE_FILE | FS_TRUNCATE | FS_IOCTL_DEV) & handled_fs;
 
     let attr = LandlockRulesetAttr {
         handled_access_fs: handled_fs,
@@ -626,14 +874,7 @@ fn apply_landlock_sandbox_linux(policy: &LandlockPolicy) -> LandlockEnforcementR
         )
     };
     if ruleset_fd < 0 {
-        return LandlockEnforcementReport {
-            abi_version,
-            no_new_privs: false,
-            enforced: false,
-            rules_added: 0,
-            skipped_paths: 0,
-            fallback_reason: Some("create_ruleset_failed"),
-        };
+        return Err((abi_version, "create_ruleset_failed"));
     }
     let ruleset_fd = ruleset_fd as libc::c_int;
 
@@ -693,6 +934,26 @@ fn apply_landlock_sandbox_linux(policy: &LandlockPolicy) -> LandlockEnforcementR
         add_path_rule(p, true);
     }
 
+    Ok((ruleset_fd, abi_version, rules_added, skipped_paths))
+}
+
+#[cfg(target_os = "linux")]
+fn apply_landlock_sandbox_linux(policy: &LandlockPolicy) -> LandlockEnforcementReport {
+    let (ruleset_fd, abi_version, rules_added, skipped_paths) =
+        match create_and_populate_landlock_ruleset(policy) {
+            Ok(v) => v,
+            Err((abi_version, reason)) => {
+                return LandlockEnforcementReport {
+                    abi_version,
+                    no_new_privs: false,
+                    enforced: false,
+                    rules_added: 0,
+                    skipped_paths: 0,
+                    fallback_reason: Some(reason),
+                };
+            }
+        };
+
     // Required before landlock_restrict_self(2) for unprivileged processes.
     // SAFETY: Setting PR_SET_NO_NEW_PRIVS is a standard, irrevocable hardening prctl.
     let no_new_privs = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 };
@@ -742,6 +1003,62 @@ fn apply_landlock_sandbox_linux(policy: &LandlockPolicy) -> LandlockEnforcementR
 #[cfg(test)]
 mod landlock_tests {
     use super::*;
+
+    #[test]
+    fn landlock_workload_policy_scopes_rw_to_pod_and_excludes_sensitive_host_paths() {
+        let workdir = PathBuf::from("/var/lib/tachyk/pods/default-web");
+        let vols = PathBuf::from("/var/lib/tachyk/pods/default-web/volumes");
+        let policy = LandlockPolicy::for_workload(
+            workdir.clone(),
+            Some(vols.clone()),
+            vec![],
+            vec![],
+        );
+        assert!(policy.rw_paths.contains(&workdir));
+        assert!(policy.rw_paths.contains(&vols));
+        assert!(!policy.rw_paths.contains(&PathBuf::from("/tmp")));
+        assert!(policy.rw_paths.contains(&PathBuf::from("/dev/null")));
+        assert!(policy.ro_paths.contains(&PathBuf::from("/usr")));
+        assert!(policy.ro_paths.contains(&PathBuf::from("/lib")));
+        assert!(!policy.ro_paths.contains(&PathBuf::from("/etc")));
+        assert!(!policy.ro_paths.contains(&PathBuf::from("/etc/shadow")));
+        assert!(!policy.rw_paths.contains(&PathBuf::from("/etc/shadow")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prepared_landlock_ruleset_enforces_isolation_without_heap_alloc() {
+        if probe_landlock_abi_version() == 0 {
+            return;
+        }
+        let allowed_rw = tempfile::tempdir().expect("allowed_rw");
+        let forbidden = tempfile::tempdir().expect("forbidden");
+        let secret = forbidden.path().join("host-secret.txt");
+        std::fs::write(&secret, b"top-secret").expect("seed secret");
+
+        let policy = LandlockPolicy {
+            ro_paths: vec![],
+            rw_paths: vec![allowed_rw.path().to_path_buf()],
+        };
+        let prepared = prepare_landlock_ruleset(&policy).expect("prepare ruleset");
+        assert!(prepared.abi_version() >= 1);
+        assert_eq!(prepared.rules_added(), 1);
+        // Duplicate the fd for the child thread so Drop on `prepared` stays valid.
+        let child_fd = unsafe { libc::dup(prepared.raw_fd()) };
+        assert!(child_fd >= 0);
+
+        let rw_file = allowed_rw.path().join("pod-output.txt");
+        let handle = std::thread::spawn(move || {
+            // SAFETY: `child_fd` is a valid duplicated Landlock ruleset fd owned by this thread.
+            unsafe { enforce_prepared_landlock_ruleset(child_fd) }.expect("enforce prepared ruleset");
+            std::fs::write(&rw_file, b"ok").expect("write in allowed workdir");
+            assert_eq!(std::fs::read(&rw_file).expect("read allowed"), b"ok");
+            let err = std::fs::read(&secret).expect_err("read outside allow-list must fail");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        });
+        handle.join().expect("thread should not panic");
+        drop(prepared);
+    }
 
     #[test]
     fn landlock_abi_probe_is_non_fatal() {
