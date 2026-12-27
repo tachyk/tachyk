@@ -6,6 +6,9 @@ All notable changes are documented here. Format follows
 
 ## [Unreleased]
 
+### Changed
+- CodeQL now runs on every pull request targeting `main`, including pull requests that only change Markdown files or files under `docs/`. The `paths-ignore` filter on the `pull_request` trigger was removed so that every merged change has a CodeQL result, which the OpenSSF Scorecard SAST check measures. Pushes to `main` and the weekly scan are unchanged.
+
 ### Removed
 - The proprietary enterprise crate (offline license verification, tamper-evident
   audit chain, multi-cluster federation registry, and embedded dashboard) is no
