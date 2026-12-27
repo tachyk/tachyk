@@ -316,6 +316,13 @@ impl NodeAgent {
             }
         });
 
+        let exec_stop_rx = hb_stop_tx.subscribe();
+        let exec_endpoint = self.cfg.endpoint.clone();
+        let exec_node_name = self.cfg.node_name.clone();
+        let exec_relay_handle = tokio::spawn(async move {
+            run_remote_exec_relay_loop(exec_endpoint, exec_node_name, exec_stop_rx).await;
+        });
+
         tokio::pin!(shutdown);
 
         'reconnect: loop {
@@ -394,6 +401,7 @@ impl NodeAgent {
 
         let _ = hb_stop_tx.send(true);
         let _ = hb_handle.await;
+        let _ = exec_relay_handle.await;
         self.stop_all_pods().await;
         Ok(())
     }
@@ -2260,6 +2268,246 @@ pub(crate) fn image_pull_backoff_delay(attempt: u32) -> Duration {
     let exp = attempt.saturating_sub(1).min(5);
     let secs = (1u64 << exp).min(MAX_BACKOFF_SECS);
     Duration::from_secs(secs)
+}
+
+
+async fn run_remote_exec_relay_loop(
+    endpoint: Endpoint,
+    node_name: String,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let req_prefix = format!("{}{}/", crate::streams::POD_EXEC_REQ_PREFIX, node_name);
+    'outer: loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+        let watch_client = match Client::connect(&endpoint).await {
+            Ok(c) => c,
+            Err(_) => {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break 'outer,
+                    () = tokio::time::sleep(Duration::from_millis(200)) => continue 'outer,
+                }
+            }
+        };
+        let mut stream = match watch_client.watch(req_prefix.as_bytes()).await {
+            Ok(s) => s,
+            Err(_) => {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break 'outer,
+                    () = tokio::time::sleep(Duration::from_millis(200)) => continue 'outer,
+                }
+            }
+        };
+        // Process any queued requests that arrived before the watch was established.
+        if let Ok(mut cli) = Client::connect(&endpoint).await
+            && let Ok(existing) = cli.list_prefix(req_prefix.as_bytes()).await
+        {
+            for entry in existing {
+                if let Ok(req) =
+                    serde_json::from_slice::<crate::streams::RemoteExecRequest>(&entry.value)
+                {
+                    let _ = cli.delete(&entry.key, false).await;
+                    let ep = endpoint.clone();
+                    let nn = node_name.clone();
+                    tokio::spawn(async move {
+                        execute_remote_exec_request(ep, nn, req).await;
+                    });
+                }
+            }
+        }
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop_rx.changed() => break 'outer,
+                ev = stream.recv() => {
+                    match ev {
+                        Ok(event) if event.kind == WatchEventKind::Put => {
+                            if let Some(val) = &event.value
+                                && let Ok(req) = serde_json::from_slice::<crate::streams::RemoteExecRequest>(val)
+                            {
+                                let ep = endpoint.clone();
+                                let nn = node_name.clone();
+                                let req_key = event.key.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(mut cli) = Client::connect(&ep).await {
+                                        let _ = cli.delete(&req_key, false).await;
+                                    }
+                                    execute_remote_exec_request(ep, nn, req).await;
+                                });
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            tokio::select! {
+                                biased;
+                                _ = stop_rx.changed() => break 'outer,
+                                () = tokio::time::sleep(Duration::from_millis(50)) => continue 'outer,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn execute_remote_exec_request(
+    endpoint: Endpoint,
+    node_name: String,
+    req: crate::streams::RemoteExecRequest,
+) {
+    use base64::Engine as _;
+    use crate::streams::{
+        ExecOutputChunk, ExecRequest, POD_EXEC_IN_PREFIX, POD_EXEC_OUT_PREFIX, PodExecSession,
+        RemoteExecOutputChunk, RemoteExecStdinChunk,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    let Ok(mut out_cli) = Client::connect(&endpoint).await else {
+        return;
+    };
+    let mut seq: u64 = 0;
+    let out_prefix = format!("{POD_EXEC_OUT_PREFIX}{}/", req.req_id);
+
+    let mut argv = Vec::with_capacity(req.command.len() + 5);
+    argv.push(req.binary);
+    if let Some(ref root) = req.root
+        && !root.is_empty()
+    {
+        argv.push("--root".to_string());
+        argv.push(root.clone());
+    }
+    argv.push("exec".to_string());
+    argv.push(req.container_id);
+    argv.extend(req.command);
+
+    let mut exec_req = ExecRequest::new(argv);
+    exec_req.stdin = req.stdin;
+    exec_req.stdout = req.stdout;
+    exec_req.stderr = req.stderr;
+    exec_req.timeout = Some(Duration::from_secs(req.timeout_secs.clamp(1, 300)));
+
+    let mut session = match PodExecSession::spawn(exec_req) {
+        Ok(s) => s,
+        Err(e) => {
+            let chunk = RemoteExecOutputChunk::Error {
+                message: e.to_string(),
+            };
+            if let Ok(bytes) = serde_json::to_vec(&chunk) {
+                let key = format!("{out_prefix}{seq:08}");
+                let _ = out_cli.put(key.as_bytes(), &bytes, false).await;
+            }
+            return;
+        }
+    };
+
+    let mut stdin_task: Option<JoinHandle<()>> = None;
+    if req.stdin
+        && let Some(mut child_stdin) = session.take_stdin()
+    {
+        let in_ep = endpoint.clone();
+        let in_prefix = format!("{POD_EXEC_IN_PREFIX}{node_name}/{}/", req.req_id);
+        stdin_task = Some(tokio::spawn(async move {
+            let Ok(watch_cli) = Client::connect(&in_ep).await else {
+                return;
+            };
+            let Ok(mut in_stream) = watch_cli.watch(in_prefix.as_bytes()).await else {
+                return;
+            };
+            let mut seen = std::collections::BTreeSet::<String>::new();
+            if let Ok(mut list_cli) = Client::connect(&in_ep).await
+                && let Ok(mut existing) = list_cli.list_prefix(in_prefix.as_bytes()).await
+            {
+                existing.sort_by(|a, b| a.key.cmp(&b.key));
+                for entry in existing {
+                    let k = String::from_utf8_lossy(&entry.key).into_owned();
+                    if seen.insert(k)
+                        && let Ok(chunk) =
+                            serde_json::from_slice::<RemoteExecStdinChunk>(&entry.value)
+                    {
+                        match chunk {
+                            RemoteExecStdinChunk::Data { data_b64 } => {
+                                if let Ok(raw) =
+                                    base64::engine::general_purpose::STANDARD.decode(&data_b64)
+                                {
+                                    let _ = child_stdin.write_all(&raw).await;
+                                    let _ = child_stdin.flush().await;
+                                }
+                            }
+                            RemoteExecStdinChunk::Eof => {
+                                drop(child_stdin);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            while let Ok(ev) = in_stream.recv().await {
+                if ev.kind != WatchEventKind::Put {
+                    continue;
+                }
+                let k = String::from_utf8_lossy(&ev.key).into_owned();
+                if !seen.insert(k) {
+                    continue;
+                }
+                if let Some(val) = &ev.value
+                    && let Ok(chunk) = serde_json::from_slice::<RemoteExecStdinChunk>(val)
+                {
+                    match chunk {
+                        RemoteExecStdinChunk::Data { data_b64 } => {
+                            if let Ok(raw) =
+                                base64::engine::general_purpose::STANDARD.decode(&data_b64)
+                            {
+                                let _ = child_stdin.write_all(&raw).await;
+                                let _ = child_stdin.flush().await;
+                            }
+                        }
+                        RemoteExecStdinChunk::Eof => {
+                            drop(child_stdin);
+                            return;
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    let mut sent_exit = false;
+    while let Some(chunk) = session.next_chunk().await {
+        let wire = match chunk {
+            ExecOutputChunk::Stdout(b) => RemoteExecOutputChunk::Stdout {
+                data_b64: base64::engine::general_purpose::STANDARD.encode(&b),
+            },
+            ExecOutputChunk::Stderr(b) => RemoteExecOutputChunk::Stderr {
+                data_b64: base64::engine::general_purpose::STANDARD.encode(&b),
+            },
+            ExecOutputChunk::Exit(code) => {
+                sent_exit = true;
+                RemoteExecOutputChunk::Exit { code }
+            }
+        };
+        if let Ok(bytes) = serde_json::to_vec(&wire) {
+            let key = format!("{out_prefix}{seq:08}");
+            seq = seq.saturating_add(1);
+            let _ = out_cli.put(key.as_bytes(), &bytes, false).await;
+        }
+        if sent_exit {
+            break;
+        }
+    }
+    if !sent_exit {
+        let wire = RemoteExecOutputChunk::Exit { code: 0 };
+        if let Ok(bytes) = serde_json::to_vec(&wire) {
+            let key = format!("{out_prefix}{seq:08}");
+            let _ = out_cli.put(key.as_bytes(), &bytes, false).await;
+        }
+    }
+    if let Some(h) = stdin_task {
+        h.abort();
+    }
 }
 
 #[cfg(test)]
