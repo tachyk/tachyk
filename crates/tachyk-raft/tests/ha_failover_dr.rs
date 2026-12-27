@@ -647,3 +647,55 @@ async fn dr_encrypted_snapshot_and_wal_cold_restore_key_rotation_and_tamper_dete
         "wrong KEK must fail authentication"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ha_3node_concurrent_follower_writes_survive_leader_kill() {
+    let mut nodes = spawn_cluster(3, None);
+    let all_idx = [0usize, 1, 2];
+    let (leader_idx, _term1) =
+        wait_for_leader_in(&nodes, &all_idx, 1, Duration::from_secs(5)).await;
+    let followers: Vec<usize> = all_idx.into_iter().filter(|&i| i != leader_idx).collect();
+
+    let ok_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let err_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for worker in 0..6usize {
+        let target = Arc::clone(nodes[followers[worker % followers.len()]].raft());
+        let ok = Arc::clone(&ok_count);
+        let err = Arc::clone(&err_count);
+        handles.push(tokio::spawn(async move {
+            for seq in 0..10usize {
+                let cmd = RaftCommand::Put {
+                    key: Bytes::from(format!("ha/concurrent/{worker}/{seq}")),
+                    value: Bytes::from(format!("v-{worker}-{seq}")),
+                };
+                match target.propose(cmd, false).await {
+                    Ok(_) => {
+                        ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(_) => {
+                        err.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }));
+    }
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    nodes[leader_idx].kill().await;
+
+    for h in handles {
+        h.await.unwrap();
+    }
+    let ok = ok_count.load(std::sync::atomic::Ordering::Relaxed);
+    let err = err_count.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        ok >= 55 && err <= 5,
+        "concurrent follower writes must ride through leader kill with near-zero errors: ok={ok}, err={err}"
+    );
+
+    for n in &mut nodes {
+        n.kill().await;
+    }
+}

@@ -443,19 +443,40 @@ pub async fn send_one_shot_rpc(
     .map_err(|_| RaftError::NoQuorum)?
 }
 
-/// Persistent per-peer TCP connection pool with fast timeouts, automatic reconnect,
-/// and dynamic membership updates.
-type PeerConnMap = HashMap<NodeId, (SocketAddr, Arc<Mutex<Option<TcpStream>>>)>;
+const FORWARD_POOL_SIZE: usize = 8;
 
+#[derive(Clone)]
+struct PeerChannel {
+    addr: SocketAddr,
+    consensus: Arc<Mutex<Option<TcpStream>>>,
+    forward_sem: Arc<tokio::sync::Semaphore>,
+    forward_idle: Arc<parking_lot::Mutex<Vec<TcpStream>>>,
+}
+
+impl PeerChannel {
+    fn new(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            consensus: Arc::new(Mutex::new(None)),
+            forward_sem: Arc::new(tokio::sync::Semaphore::new(FORWARD_POOL_SIZE)),
+            forward_idle: Arc::new(parking_lot::Mutex::new(Vec::with_capacity(
+                FORWARD_POOL_SIZE,
+            ))),
+        }
+    }
+}
+
+/// Persistent per-peer TCP connection pool with fast timeouts, automatic reconnect,
+/// separate consensus and forwarded-write channels, and dynamic membership updates.
 pub struct PeerTransport {
-    conns: RwLock<PeerConnMap>,
+    conns: RwLock<HashMap<NodeId, PeerChannel>>,
 }
 
 impl PeerTransport {
     pub fn new(peers: &[(NodeId, SocketAddr)]) -> Self {
         let mut conns = HashMap::with_capacity(peers.len());
         for (id, addr) in peers {
-            conns.insert(*id, (*addr, Arc::new(Mutex::new(None))));
+            conns.insert(*id, PeerChannel::new(*addr));
         }
         Self {
             conns: RwLock::new(conns),
@@ -464,7 +485,7 @@ impl PeerTransport {
 
     pub fn upsert_peer(&self, id: NodeId, addr: SocketAddr) {
         let mut guard = self.conns.write();
-        guard.insert(id, (addr, Arc::new(Mutex::new(None))));
+        guard.insert(id, PeerChannel::new(addr));
     }
 
     pub fn remove_peer(&self, id: NodeId) {
@@ -477,17 +498,29 @@ impl PeerTransport {
         msg: &RaftRpc,
         timeout: Duration,
     ) -> Result<RaftRpc, RaftError> {
-        let Some((addr, lock)) = self
-            .conns
-            .read()
-            .get(&peer_id)
-            .map(|(a, m)| (*a, Arc::clone(m)))
-        else {
+        let Some(chan) = self.conns.read().get(&peer_id).cloned() else {
             return Err(RaftError::NoQuorum);
         };
-        let mut guard = lock.lock().await;
+        if matches!(
+            msg,
+            RaftRpc::ForwardWriteReq { .. } | RaftRpc::MembershipChangeReq { .. }
+        ) {
+            return Self::send_forward_rpc(&chan, msg, timeout).await;
+        }
+        Self::send_consensus_rpc(&chan, msg, timeout).await
+    }
+
+    async fn send_consensus_rpc(
+        chan: &PeerChannel,
+        msg: &RaftRpc,
+        timeout: Duration,
+    ) -> Result<RaftRpc, RaftError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut guard = tokio::time::timeout_at(deadline, chan.consensus.lock())
+            .await
+            .map_err(|_| RaftError::NoQuorum)?;
         if let Some(stream) = guard.as_mut() {
-            match tokio::time::timeout(timeout, async {
+            match tokio::time::timeout_at(deadline, async {
                 write_rpc_frame(stream, msg).await?;
                 read_rpc_frame(stream).await
             })
@@ -500,18 +533,61 @@ impl PeerTransport {
             }
         }
 
-        // Reconnect once
-        let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
+        // Reconnect once within the same overall deadline.
+        let mut stream = tokio::time::timeout_at(deadline, TcpStream::connect(chan.addr))
             .await
             .map_err(|_| RaftError::NoQuorum)??;
         kernel_tune::tune_tcp_stream(&stream);
-        let resp = tokio::time::timeout(timeout, async {
+        let resp = tokio::time::timeout_at(deadline, async {
             write_rpc_frame(&mut stream, msg).await?;
             read_rpc_frame(&mut stream).await
         })
         .await
         .map_err(|_| RaftError::NoQuorum)??;
         *guard = Some(stream);
+        Ok(resp)
+    }
+
+    async fn send_forward_rpc(
+        chan: &PeerChannel,
+        msg: &RaftRpc,
+        timeout: Duration,
+    ) -> Result<RaftRpc, RaftError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let _permit = tokio::time::timeout_at(deadline, chan.forward_sem.acquire())
+            .await
+            .map_err(|_| RaftError::NoQuorum)?
+            .map_err(|_| RaftError::ShuttingDown)?;
+
+        let idle_stream = chan.forward_idle.lock().pop();
+        if let Some(mut stream) = idle_stream
+            && let Ok(Ok(resp)) = tokio::time::timeout_at(deadline, async {
+                write_rpc_frame(&mut stream, msg).await?;
+                read_rpc_frame(&mut stream).await
+            })
+            .await
+        {
+            let mut idle = chan.forward_idle.lock();
+            if idle.len() < FORWARD_POOL_SIZE {
+                idle.push(stream);
+            }
+            return Ok(resp);
+        }
+
+        let mut stream = tokio::time::timeout_at(deadline, TcpStream::connect(chan.addr))
+            .await
+            .map_err(|_| RaftError::NoQuorum)??;
+        kernel_tune::tune_tcp_stream(&stream);
+        let resp = tokio::time::timeout_at(deadline, async {
+            write_rpc_frame(&mut stream, msg).await?;
+            read_rpc_frame(&mut stream).await
+        })
+        .await
+        .map_err(|_| RaftError::NoQuorum)??;
+        let mut idle = chan.forward_idle.lock();
+        if idle.len() < FORWARD_POOL_SIZE {
+            idle.push(stream);
+        }
         Ok(resp)
     }
 }

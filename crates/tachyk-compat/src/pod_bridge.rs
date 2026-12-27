@@ -259,6 +259,112 @@ pub(crate) fn sync_ephemeral_container_specs(
     }
 }
 
+const NODE_HEARTBEAT_STALE_MS: u64 = 15_000;
+
+fn is_node_heartbeat_fresh(store: &Store, node_name: &str) -> bool {
+    let key = format!("nodes/{node_name}");
+    let Some(entry) = store.get(key.as_bytes()) else {
+        return true;
+    };
+    let Ok(native) = tachyk_scheduler::Node::decode(&entry.value) else {
+        return true;
+    };
+    if !native.ready {
+        return false;
+    }
+    let Some(hb_ms) = native
+        .labels
+        .get("tachyk.io/heartbeat-ms")
+        .and_then(|v| v.parse::<u64>().ok())
+    else {
+        return true;
+    };
+    let now_ms = (now_ns() / 1_000_000) as u64;
+    now_ms.saturating_sub(hb_ms) <= NODE_HEARTBEAT_STALE_MS
+}
+
+/// Evicts controller-owned pods stuck on nodes whose agent heartbeat has expired
+/// (> `NODE_HEARTBEAT_STALE_MS`) whenever at least one healthy node remains, allowing
+/// owning controllers (ReplicaSet/Deployment/StatefulSet) to recreate them on live nodes.
+fn evict_pods_on_stale_nodes(
+    store: &Store,
+    endpoint_registry: &tachyk_net::EndpointRegistry,
+    token_signer: &TokenSigner,
+    api_port: u16,
+) {
+    let now_ms = (now_ns() / 1_000_000) as u64;
+    let mut stale_nodes = std::collections::HashSet::new();
+    let mut live_nodes = 0usize;
+    for entry in store.list_prefix(b"nodes/") {
+        let Ok(native) = tachyk_scheduler::Node::decode(&entry.value) else {
+            continue;
+        };
+        let Some(hb_ms) = native
+            .labels
+            .get("tachyk.io/heartbeat-ms")
+            .and_then(|v| v.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if native.ready && now_ms.saturating_sub(hb_ms) <= NODE_HEARTBEAT_STALE_MS {
+            live_nodes += 1;
+        } else if now_ms.saturating_sub(hb_ms) > NODE_HEARTBEAT_STALE_MS {
+            stale_nodes.insert(native.name);
+        }
+    }
+    if stale_nodes.is_empty() || live_nodes == 0 {
+        return;
+    }
+
+    let ts = now_rfc3339();
+    let mut evicted_any = false;
+    for entry in store.list_prefix(b"k8s/v1/pods/") {
+        let Ok(pod) = serde_json::from_slice::<Value>(&entry.value) else {
+            continue;
+        };
+        if pod.pointer("/metadata/deletionTimestamp").is_some() {
+            continue;
+        }
+        let phase = pod
+            .pointer("/status/phase")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(phase, "Succeeded" | "Failed") {
+            continue;
+        }
+        let Some(node_name) = pod.pointer("/spec/nodeName").and_then(Value::as_str) else {
+            continue;
+        };
+        if !stale_nodes.contains(node_name) {
+            continue;
+        }
+        let has_controller = pod
+            .pointer("/metadata/ownerReferences")
+            .and_then(Value::as_array)
+            .is_some_and(|refs| {
+                refs.iter()
+                    .any(|r| r.get("controller").and_then(Value::as_bool) == Some(true))
+            });
+        if !has_controller {
+            continue;
+        }
+        let Some(ns) = pod.pointer("/metadata/namespace").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(name) = pod.pointer("/metadata/name").and_then(Value::as_str) else {
+            continue;
+        };
+        let _ = store.delete(&entry.key);
+        delete_bridged_native_pod(store, ns, name);
+        crate::networking::on_pod_deleted(store, endpoint_registry, ns, name, &ts);
+        crate::controllers::reconcile_on_pod_deleted(store, endpoint_registry, ns, &pod, &ts);
+        evicted_any = true;
+    }
+    if evicted_any {
+        schedule_pending_pods(store, token_signer, api_port);
+    }
+}
+
 fn is_node_ready_and_schedulable(node: &Value) -> bool {
     if node
         .get("spec")
@@ -696,7 +802,7 @@ fn evaluate_scheduling_for_pod(
     let mut failure_reasons: Vec<String> = Vec::new();
 
     for (nname, node) in &nodes {
-        if !is_node_ready_and_schedulable(node) {
+        if !is_node_ready_and_schedulable(node) || !is_node_heartbeat_fresh(store, nname) {
             failure_reasons.push("node(s) were unschedulable".to_string());
             continue;
         }
@@ -3422,6 +3528,7 @@ pub(crate) fn spawn_native_pod_status_projector(
     tokio::spawn(async move {
         let mut deadline_tick = tokio::time::interval(std::time::Duration::from_millis(500));
         deadline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut stale_tick_count: u64 = 0;
         loop {
             tokio::select! {
                 biased;
@@ -3432,6 +3539,10 @@ pub(crate) fn spawn_native_pod_status_projector(
                         .unwrap_or_default()
                         .as_secs() as i64;
                     enforce_pod_active_deadlines(&store, &endpoint_registry, now_secs);
+                    stale_tick_count = stale_tick_count.wrapping_add(1);
+                    if stale_tick_count.is_multiple_of(4) {
+                        evict_pods_on_stale_nodes(&store, &endpoint_registry, &token_signer, api_port);
+                    }
                 }
                 res = watch_pods.recv() => {
                     let Ok(ev) = res else {
@@ -5252,5 +5363,123 @@ mod tests {
             .find(|f| f.path == "empty.pem")
             .unwrap();
         assert_eq!(BASE64_STD.decode(&f_opt.content_b64).unwrap(), b"");
+    }
+
+    #[test]
+    fn stale_heartbeat_node_is_unschedulable_and_evicts_controller_pods_to_live_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let reg = tachyk_net::EndpointRegistry::new();
+        let signer = TokenSigner::new_random();
+
+        seed_ready_node(&store, "node-dead");
+        seed_ready_node(&store, "node-live");
+        let now_ms = (now_ns() / 1_000_000) as u64;
+
+        let mut dead_native = tachyk_scheduler::Node {
+            name: "node-dead".to_string(),
+            ready: true,
+            ..Default::default()
+        };
+        dead_native.labels.insert(
+            "tachyk.io/heartbeat-ms".to_string(),
+            now_ms.saturating_sub(30_000).to_string(),
+        );
+        store
+            .put(b"nodes/node-dead".to_vec(), dead_native.encode().to_vec())
+            .unwrap();
+
+        let mut live_native = tachyk_scheduler::Node {
+            name: "node-live".to_string(),
+            ready: true,
+            ..Default::default()
+        };
+        live_native
+            .labels
+            .insert("tachyk.io/heartbeat-ms".to_string(), now_ms.to_string());
+        store
+            .put(b"nodes/node-live".to_vec(), live_native.encode().to_vec())
+            .unwrap();
+
+        assert!(!is_node_heartbeat_fresh(&store, "node-dead"));
+        assert!(is_node_heartbeat_fresh(&store, "node-live"));
+
+        // Seed namespace, ReplicaSet, and a pod stuck on node-dead.
+        store
+            .put(
+                b"k8s/v1/namespaces/_cluster/default".to_vec(),
+                serde_json::to_vec(&json!({
+                    "apiVersion": "v1",
+                    "kind": "Namespace",
+                    "metadata": { "name": "default" },
+                    "status": { "phase": "Active" }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/apps/v1/replicasets/default/web-rs".to_vec(),
+                serde_json::to_vec(&json!({
+                    "apiVersion": "apps/v1",
+                    "kind": "ReplicaSet",
+                    "metadata": { "name": "web-rs", "namespace": "default", "uid": "rs-uid-1" },
+                    "spec": {
+                        "replicas": 1,
+                        "selector": { "matchLabels": { "app": "web" } },
+                        "template": {
+                            "metadata": { "labels": { "app": "web" } },
+                            "spec": { "containers": [{ "name": "web", "image": "busybox:1.36" }] }
+                        }
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                b"k8s/v1/pods/default/web-rs-old".to_vec(),
+                serde_json::to_vec(&json!({
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {
+                        "name": "web-rs-old",
+                        "namespace": "default",
+                        "labels": { "app": "web" },
+                        "ownerReferences": [{
+                            "apiVersion": "apps/v1",
+                            "kind": "ReplicaSet",
+                            "name": "web-rs",
+                            "uid": "rs-uid-1",
+                            "controller": true
+                        }]
+                    },
+                    "spec": {
+                        "nodeName": "node-dead",
+                        "containers": [{ "name": "web", "image": "busybox:1.36" }]
+                    },
+                    "status": { "phase": "Running" }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+        evict_pods_on_stale_nodes(&store, &reg, &signer, 6443);
+
+        assert!(
+            store.get(b"k8s/v1/pods/default/web-rs-old").is_none(),
+            "stale-node pod must be evicted"
+        );
+        let pods: Vec<Value> = store
+            .list_prefix(b"k8s/v1/pods/default/")
+            .into_iter()
+            .filter_map(|e| serde_json::from_slice(&e.value).ok())
+            .collect();
+        assert_eq!(pods.len(), 1, "ReplicaSet must create a replacement pod");
+        assert_eq!(
+            pods[0].pointer("/spec/nodeName").and_then(Value::as_str),
+            Some("node-live"),
+            "replacement pod must schedule onto the live node"
+        );
     }
 }
