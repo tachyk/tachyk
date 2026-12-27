@@ -170,9 +170,11 @@
     },
     {
       "name": "net",
-      "doc": "Run the lean networking daemon (Watch EndpointRegistry + In-Memory UDP DNS + L4 TCP Proxy).",
+      "doc": "Run the lean networking daemon (Watch EndpointRegistry + In-Memory UDP/TCP DNS + L4 TCP Proxy).",
       "flags": [
-        { "flag": "--dns-bind", "doc": "UDP bind address for the in-memory DNS server." },
+        { "flag": "--dns-bind", "doc": "UDP/TCP bind address for the in-memory DNS server." },
+        { "flag": "--dns-upstream", "doc": "Optional upstream DNS resolver(s) (repeatable, e.g. --dns-upstream 1.1.1.1:53). Defaults to all nameservers in host /etc/resolv.conf." },
+        { "flag": "--dns-cache-size", "doc": "Maximum entries in the in-memory upstream DNS TTL cache (0 disables caching)." },
         { "flag": "--proxy-bind", "doc": "Optional TCP bind address for the L4 service proxy (disabled unless set or --proxy-service is provided)." },
         { "flag": "--proxy-service", "doc": "Optional target service (<ns>/<name>) to route proxy traffic to." },
         { "flag": "--sockmap", "doc": "Enable opt-in eBPF SOCKMAP / SK_MSG socket redirection with splice(2) fallback." }
