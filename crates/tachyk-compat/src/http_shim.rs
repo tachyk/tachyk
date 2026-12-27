@@ -1538,6 +1538,9 @@ impl ShimMetrics {
         out.push_str("# HELP tachyk_dns_truncated_total Cumulative UDP DNS responses truncated with TC=1 for TCP fallback.\n");
         out.push_str("# TYPE tachyk_dns_truncated_total counter\n");
         let _ = writeln!(out, "tachyk_dns_truncated_total {}", dns_m.truncated_total);
+        out.push_str(&tachyk_agent::registry_mirror::render_prometheus_metrics(
+            tachyk_agent::registry_mirror::registry_mirror_metrics(),
+        ));
         out
     }
 }

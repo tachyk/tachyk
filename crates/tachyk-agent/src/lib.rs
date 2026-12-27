@@ -8,6 +8,7 @@ pub mod oci_image;
 pub mod overlay_sync;
 pub mod probes;
 pub mod psi_eviction;
+pub mod registry_mirror;
 pub mod runtime;
 pub mod streams;
 pub mod volumes;
@@ -95,6 +96,8 @@ pub struct AgentConfig {
     pub cgroup_root: Option<PathBuf>,
     /// Container image rootfs storage driver (`auto`, `composefs`, or `overlayfs`).
     pub image_store: composefs::ImageStoreMode,
+    /// Optional OCI registry mirror URL tried before upstream registries (`--registry-mirror`).
+    pub registry_mirror: Option<String>,
 }
 
 impl Default for AgentConfig {
@@ -117,6 +120,7 @@ impl Default for AgentConfig {
             harden_workloads: false,
             cgroup_root: None,
             image_store: composefs::ImageStoreMode::Auto,
+            registry_mirror: None,
         }
     }
 }
@@ -1228,7 +1232,7 @@ impl NodeAgent {
                     let pull_res = tokio::select! {
                         biased;
                         _ = cancel_rx.changed() => return Err("cancelled".to_string()),
-                        res = crate::oci_image::pull_image(&ic.image, &cache_dir) => res,
+                        res = crate::oci_image::pull_image_with_mirror(&ic.image, &cache_dir, self.cfg.registry_mirror.as_deref()) => res,
                     };
                     match pull_res {
                         Ok(path) => Some(path),
@@ -1809,7 +1813,7 @@ impl NodeAgent {
                             let pull_res = tokio::select! {
                                 biased;
                                 _ = cancel_c.changed() => return,
-                                res = crate::oci_image::pull_image(&c_spec.image, &cache_dir) => res,
+                                res = crate::oci_image::pull_image_with_mirror(&c_spec.image, &cache_dir, agent.cfg.registry_mirror.as_deref()) => res,
                             };
                             match pull_res {
                                 Ok(rootfs) => break rootfs,
@@ -2361,7 +2365,7 @@ impl NodeAgent {
                                             {
                                                 let cache_dir = agent_t.cfg.work_dir.join("oci-cache");
                                                 if let Ok(rootfs) =
-                                                    crate::oci_image::pull_image(&ec.image, &cache_dir).await
+                                                    crate::oci_image::pull_image_with_mirror(&ec.image, &cache_dir, agent_t.cfg.registry_mirror.as_deref()).await
                                                 {
                                                     e_env.insert(
                                                         "TACHYK_ROOTFS".to_string(),
@@ -2598,7 +2602,7 @@ impl NodeAgent {
                     let pull_res = tokio::select! {
                         biased;
                         _ = cancel_rx.changed() => return,
-                        res = crate::oci_image::pull_image(&image_ref, &cache_dir) => res,
+                        res = crate::oci_image::pull_image_with_mirror(&image_ref, &cache_dir, self.cfg.registry_mirror.as_deref()) => res,
                     };
                     match pull_res {
                         Ok(rootfs) => break rootfs,
