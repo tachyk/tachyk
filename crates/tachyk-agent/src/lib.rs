@@ -84,6 +84,10 @@ pub struct AgentConfig {
     pub overlay: overlay_sync::OverlaySettings,
     /// Enable Linux Seccomp-BPF syscall filtering for spawned workloads (`--seccomp`).
     pub enable_seccomp: bool,
+    /// Enable Linux Landlock LSM filesystem confinement for spawned workloads (`--landlock`).
+    pub enable_landlock: bool,
+    /// Enable process hardening (`PR_SET_DUMPABLE(0)` + bounding capability drops) for workloads.
+    pub harden_workloads: bool,
     /// Optional cgroup v2 root directory override (defaults to `/sys/fs/cgroup/tachyk`).
     pub cgroup_root: Option<PathBuf>,
 }
@@ -103,6 +107,8 @@ impl Default for AgentConfig {
             durable_status_updates: false,
             overlay: overlay_sync::OverlaySettings::default(),
             enable_seccomp: false,
+            enable_landlock: false,
+            harden_workloads: false,
             cgroup_root: None,
         }
     }
@@ -205,6 +211,10 @@ impl NodeAgent {
             let enforced = tachyk_api::probe_seccomp_available();
             tachyk_api::record_seccomp_enforced("agent", enforced);
         }
+        if cfg.enable_landlock {
+            let enforced = tachyk_api::probe_landlock_abi_version() > 0;
+            tachyk_api::record_landlock_enforced("agent", enforced);
+        }
         let overlay_mode = cfg.overlay.mode;
         Ok(Arc::new(Self {
             cfg,
@@ -239,6 +249,9 @@ impl NodeAgent {
     fn isolation_options(&self) -> WorkloadIsolationOptions {
         WorkloadIsolationOptions {
             enable_seccomp: self.cfg.enable_seccomp,
+            enable_landlock: self.cfg.enable_landlock,
+            disable_dumpable: self.cfg.harden_workloads,
+            drop_bounding_caps: self.cfg.harden_workloads,
             cgroup_root: self.cfg.cgroup_root.clone(),
         }
     }
