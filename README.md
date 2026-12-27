@@ -184,6 +184,14 @@ Notes on Batch 1:
 curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/install.sh | sh
 ```
 
+Zero-config local development & CI cluster (auto-generates TLS certs and kubeconfig on `127.0.0.1`):
+
+```sh
+tachyk dev up --detach --wait-ready
+kubectl get namespaces
+tachyk dev down
+```
+
 Single node:
 
 ```sh
@@ -288,6 +296,7 @@ cargo xtask docs-check  # documentation drift gate
 ## Documentation
 
 - [Roadmap](ROADMAP.md) (Linux kernel performance phases, disaster recovery and backups, conformance, security, ecosystem, and networking)
+- [Local Development and CI (`tachyk dev`)](docs/local-dev.md) (zero-config local cluster lifecycle, `--apply`, `--detach`, `--ephemeral`, and GitHub Actions usage)
 - [Kubernetes 1.38 API Conformance](docs/conformance.md) (58/58 live HTTP/1.1 + HTTP/2 API checks, `hydrophone` runner instructions)
 - [Store and WAL](docs/store-and-wal.md)
 - [Raft High Availability](docs/raft-ha.md)
