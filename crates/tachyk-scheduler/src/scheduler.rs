@@ -6,6 +6,39 @@ use std::future::Future;
 use std::sync::Arc;
 use tachyk_store::{Store, WatchError, WatchEvent, WatchEventKind};
 
+const LABEL_PSI_PRESSURE_LEVEL: &str = "tachyk.dev/psi-pressure-level";
+const LABEL_PSI_CPU_SOME_AVG10: &str = "tachyk.dev/psi-cpu-some-avg10";
+const LABEL_PSI_MEM_SOME_AVG10: &str = "tachyk.dev/psi-mem-some-avg10";
+const LABEL_PSI_IO_SOME_AVG10: &str = "tachyk.dev/psi-io-some-avg10";
+
+/// Computes a deterministic scheduling penalty (0..=4000) from node PSI pressure hint labels.
+fn psi_pressure_penalty(labels: &std::collections::BTreeMap<String, String>) -> i64 {
+    let level_penalty = match labels.get(LABEL_PSI_PRESSURE_LEVEL).map(String::as_str) {
+        Some("critical") => 3_500,
+        Some("elevated") => 1_500,
+        _ => 0,
+    };
+    let parse_x100 = |k: &str| -> i64 {
+        labels
+            .get(k)
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0)
+            .clamp(0, 10_000)
+    };
+    // Convert hundredths of percent (0..10_000) into a weighted penalty up to 1_500.
+    let mem = parse_x100(LABEL_PSI_MEM_SOME_AVG10);
+    let cpu = parse_x100(LABEL_PSI_CPU_SOME_AVG10);
+    let io = parse_x100(LABEL_PSI_IO_SOME_AVG10);
+    let weighted = (mem * 2 + cpu + io) / 4; // 0..10_000
+    (level_penalty + (weighted * 1_500) / 10_000).min(4_000)
+}
+
+fn pod_tolerates_critical_psi(pod: &Pod) -> bool {
+    pod.tolerations.iter().any(|t| {
+        t.key == "node.kubernetes.io/memory-pressure" || t.key == "tachyk.dev/psi-critical"
+    })
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SchedulerConfig {
     /// When true, awaits `store.wait_durable(last_rev).await` after each scheduling batch.
@@ -52,6 +85,15 @@ impl NodeState {
 
     fn fits_node_local(&self, pod: &Pod) -> bool {
         if !self.spec.ready {
+            return false;
+        }
+        if self
+            .spec
+            .labels
+            .get(LABEL_PSI_PRESSURE_LEVEL)
+            .is_some_and(|v| v == "critical")
+            && !pod_tolerates_critical_psi(pod)
+        {
             return false;
         }
         if self.used_cpu_millis.saturating_add(pod.cpu_millis) > self.spec.cpu_allocatable_millis {
@@ -380,6 +422,8 @@ impl ClusterCache {
         let mut sc = candidate.score(pod) as i64;
         // Soft penalty for untolerated PreferNoSchedule taints.
         sc -= candidate.untolerated_prefer_no_schedule_count(pod) * 2_000;
+        // Soft penalty for sustained Linux PSI pressure hints.
+        sc -= psi_pressure_penalty(&candidate.spec.labels);
         // Preferred node affinity bonus.
         if let Some(ref na) = pod.node_affinity {
             sc += na.preferred_score(&candidate.spec.labels) * 25;
@@ -590,4 +634,83 @@ pub fn verify_no_overcommit(store: &Store) -> Result<ClusterUsageSummary, String
     }
 
     Ok(summary)
+}
+
+#[cfg(test)]
+mod psi_scheduling_tests {
+    use super::*;
+    use crate::model::{Node, Pod, Toleration};
+    use std::collections::BTreeMap;
+
+    fn mk_node(name: &str, labels: BTreeMap<String, String>) -> Node {
+        Node {
+            name: name.to_string(),
+            cpu_capacity_millis: 4000,
+            mem_capacity_mib: 8192,
+            cpu_allocatable_millis: 4000,
+            mem_allocatable_mib: 8192,
+            labels,
+            ready: true,
+            ..Default::default()
+        }
+    }
+
+    fn mk_pod(name: &str) -> Pod {
+        Pod {
+            namespace: "default".into(),
+            name: name.into(),
+            cpu_millis: 500,
+            mem_mib: 512,
+            phase: PodPhase::Pending,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scheduler_prefers_low_psi_node_and_avoids_critical_psi_node() {
+        let mut cache = ClusterCache::new();
+        let mut stressed_labels = BTreeMap::new();
+        stressed_labels.insert(LABEL_PSI_PRESSURE_LEVEL.into(), "elevated".into());
+        stressed_labels.insert(LABEL_PSI_MEM_SOME_AVG10.into(), "3000".into());
+
+        let mut crit_labels = BTreeMap::new();
+        crit_labels.insert(LABEL_PSI_PRESSURE_LEVEL.into(), "critical".into());
+        crit_labels.insert(LABEL_PSI_MEM_SOME_AVG10.into(), "6000".into());
+
+        cache.nodes.insert(
+            "node-a-stressed".into(),
+            NodeState::new(mk_node("node-a-stressed", stressed_labels)),
+        );
+        cache.nodes.insert(
+            "node-b-healthy".into(),
+            NodeState::new(mk_node("node-b-healthy", BTreeMap::new())),
+        );
+        cache.nodes.insert(
+            "node-c-critical".into(),
+            NodeState::new(mk_node("node-c-critical", crit_labels)),
+        );
+
+        let pod = mk_pod("web");
+        // Must pick healthy node over elevated-PSI node, and never pick critical node.
+        assert_eq!(
+            cache.select_best_node(&pod).as_deref(),
+            Some("node-b-healthy")
+        );
+
+        // If only critical node remains, untolerated pod cannot schedule; tolerated pod can.
+        cache.nodes.remove("node-a-stressed");
+        cache.nodes.remove("node-b-healthy");
+        assert_eq!(cache.select_best_node(&pod), None);
+
+        let mut tolerated_pod = mk_pod("critical-daemon");
+        tolerated_pod.tolerations.push(Toleration {
+            key: "tachyk.dev/psi-critical".into(),
+            value: None,
+            effect: None,
+        });
+        assert_eq!(
+            cache.select_best_node(&tolerated_pod).as_deref(),
+            Some("node-c-critical")
+        );
+    }
 }

@@ -9,7 +9,10 @@ pub struct NetCapabilities {
     pub reuseport_udp: bool,
     pub quickack: bool,
     pub splice_available: bool,
+    pub rtnetlink_available: bool,
+    pub nftables_netlink_available: bool,
     pub active_dataplane: &'static str,
+    pub service_dataplane: &'static str,
 }
 
 impl NetCapabilities {
@@ -22,11 +25,20 @@ impl NetCapabilities {
         let reuseport_udp = probe_reuseport(Type::DGRAM, Protocol::UDP);
         let quickack = probe_tcp_quickack();
         let splice_available = probe_splice_available();
+        let rtnetlink_available = crate::netlink::probe_rtnetlink_available();
+        let nftables_netlink_available = crate::netlink::probe_nf_tables_available();
 
         let active_dataplane = if cap_bpf && cap_net_admin && bpf_syscall_ok {
             "ebpf-capable(userspace-l4)"
         } else {
             "userspace-l4"
+        };
+        let service_dataplane = if cap_bpf && cap_net_admin && bpf_syscall_ok {
+            "ebpf"
+        } else if nftables_netlink_available {
+            "nftables"
+        } else {
+            "iptables"
         };
 
         Self {
@@ -37,7 +49,10 @@ impl NetCapabilities {
             reuseport_udp,
             quickack,
             splice_available,
+            rtnetlink_available,
+            nftables_netlink_available,
             active_dataplane,
+            service_dataplane,
         }
     }
 }
