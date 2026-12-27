@@ -60,6 +60,8 @@ pub(crate) struct MaterializedVolume {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub medium: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_path: Option<String>,
     #[serde(default)]
     pub files: Vec<MaterializedFile>,
 }
@@ -1744,8 +1746,76 @@ pub(crate) fn resolve_pod_volumes(
                     name: vname.to_string(),
                     kind: "emptyDir".to_string(),
                     medium,
+                    host_path: None,
                     files: Vec::new(),
                 });
+            } else if let Some(pvc_src) =
+                vol.get("persistentVolumeClaim").and_then(Value::as_object)
+            {
+                if let Some(claim_name) = pvc_src
+                    .get("claimName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let pvc_key = format!("k8s/v1/persistentvolumeclaims/{ns}/{claim_name}");
+                    if let Some(pvc_entry) = store.get(pvc_key.as_bytes())
+                        && let Ok(pvc_val) = serde_json::from_slice::<Value>(&pvc_entry.value)
+                        && let Some(pv_name) = pvc_val
+                            .get("spec")
+                            .and_then(|s| s.get("volumeName"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    {
+                        let pv_key = format!("k8s/v1/persistentvolumes/_cluster/{pv_name}");
+                        if let Some(pv_entry) = store.get(pv_key.as_bytes())
+                            && let Ok(pv_val) = serde_json::from_slice::<Value>(&pv_entry.value)
+                        {
+                            let backing = pv_val
+                                .get("spec")
+                                .and_then(|s| {
+                                    s.get("local")
+                                        .and_then(|l| l.get("path"))
+                                        .and_then(Value::as_str)
+                                        .or_else(|| {
+                                            s.get("hostPath")
+                                                .and_then(|h| h.get("path"))
+                                                .and_then(Value::as_str)
+                                        })
+                                        .or_else(|| {
+                                            s.get("csi")
+                                                .and_then(|c| c.get("volumeAttributes"))
+                                                .and_then(|a| a.get("path"))
+                                                .and_then(Value::as_str)
+                                        })
+                                })
+                                .filter(|p| !p.is_empty())
+                                .map(ToString::to_string);
+                            if let Some(host_path) = backing {
+                                volumes.push(MaterializedVolume {
+                                    name: vname.to_string(),
+                                    kind: "persistentVolumeClaim".to_string(),
+                                    medium: None,
+                                    host_path: Some(host_path),
+                                    files: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                }
+            } else if let Some(hp) = vol.get("hostPath").and_then(Value::as_object) {
+                if let Some(path) = hp
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    volumes.push(MaterializedVolume {
+                        name: vname.to_string(),
+                        kind: "hostPath".to_string(),
+                        medium: None,
+                        host_path: Some(path.to_string()),
+                        files: Vec::new(),
+                    });
+                }
             } else if let Some(cm) = vol.get("configMap").and_then(Value::as_object) {
                 let cm_name = cm.get("name").and_then(Value::as_str).unwrap_or("");
                 let items = cm.get("items").and_then(Value::as_array).map(Vec::as_slice);
@@ -1760,6 +1830,7 @@ pub(crate) fn resolve_pod_volumes(
                     name: vname.to_string(),
                     kind: "files".to_string(),
                     medium: None,
+                    host_path: None,
                     files,
                 });
             } else if let Some(sec) = vol.get("secret").and_then(Value::as_object) {
@@ -1782,6 +1853,7 @@ pub(crate) fn resolve_pod_volumes(
                     name: vname.to_string(),
                     kind: "files".to_string(),
                     medium: None,
+                    host_path: None,
                     files,
                 });
             } else if let Some(dapi) = vol.get("downwardAPI").and_then(Value::as_object) {
@@ -1799,6 +1871,7 @@ pub(crate) fn resolve_pod_volumes(
                     name: vname.to_string(),
                     kind: "files".to_string(),
                     medium: None,
+                    host_path: None,
                     files,
                 });
             } else if let Some(proj) = vol.get("projected").and_then(Value::as_object) {
@@ -1913,6 +1986,7 @@ pub(crate) fn resolve_pod_volumes(
                     name: vname.to_string(),
                     kind: "files".to_string(),
                     medium: None,
+                    host_path: None,
                     files: merged.into_values().collect(),
                 });
             }
@@ -1931,6 +2005,7 @@ pub(crate) fn resolve_pod_volumes(
             name: AUTO_SA_VOLUME_NAME.to_string(),
             kind: "files".to_string(),
             medium: None,
+            host_path: None,
             files: vec![
                 MaterializedFile {
                     path: "token".to_string(),

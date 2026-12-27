@@ -62,6 +62,7 @@ use crate::protobuf::decode_request_body;
 use crate::resources::{
     ResourceMeta, builtin_api_groups, builtin_resource_list, lookup_builtin_resource,
 };
+use crate::storage::{LocalStorageConfig, LocalStorageController, SNAPSHOT_API_VERSION};
 use crate::streaming::{
     handle_pod_exec_or_attach, handle_pod_log, handle_pod_portforward, handle_resource_proxy,
 };
@@ -148,9 +149,14 @@ pub struct HttpShimConfig {
     pub hpa_state: Arc<HpaControllerState>,
     /// Optional WireGuard auto-mesh peer registry and metrics (`None` when disabled).
     pub wg_mesh: Option<Arc<tachyk_net::wg_mesh::WgMeshRegistry>>,
+<<<<<<< HEAD
     /// Enable cluster-wide strict multi-tenancy namespace isolation (default-deny cross-namespace
     /// DNS/traffic + baseline Pod Security Standards enforcement on tenant namespaces).
     pub multi_tenancy_isolation: bool,
+=======
+    /// Built-in local-path CSI provisioner and VolumeSnapshot controller configuration.
+    pub local_storage: LocalStorageConfig,
+>>>>>>> 412a476 (feat(storage): add built-in local-path CSI provisioner and VolumeSnapshot controller)
 }
 
 impl Default for HttpShimConfig {
@@ -167,7 +173,11 @@ impl Default for HttpShimConfig {
             hpa_sync_interval: Duration::from_secs(15),
             hpa_state: HpaControllerState::new(),
             wg_mesh: None,
+<<<<<<< HEAD
             multi_tenancy_isolation: false,
+=======
+            local_storage: LocalStorageConfig::default(),
+>>>>>>> 412a476 (feat(storage): add built-in local-path CSI provisioner and VolumeSnapshot controller)
         }
     }
 }
@@ -1174,6 +1184,10 @@ impl ShimMetrics {
             "serviceaccounts" => "serviceaccounts",
             "persistentvolumes" => "persistentvolumes",
             "persistentvolumeclaims" => "persistentvolumeclaims",
+            "storageclasses" => "storageclasses",
+            "volumesnapshotclasses" => "volumesnapshotclasses",
+            "volumesnapshots" => "volumesnapshots",
+            "volumesnapshotcontents" => "volumesnapshotcontents",
             "deployments" => "deployments",
             "replicasets" => "replicasets",
             "statefulsets" => "statefulsets",
@@ -1204,6 +1218,7 @@ impl ShimMetrics {
         store: &Store,
         hub: &WatchHub,
         wg_mesh: Option<&Arc<tachyk_net::wg_mesh::WgMeshRegistry>>,
+        storage: &LocalStorageController,
     ) -> String {
         let mut out = String::with_capacity(1024);
         out.push_str("# HELP tachyk_http_requests_total Total HTTP requests handled by the Kubernetes API shim.\n");
@@ -1470,6 +1485,8 @@ impl ShimMetrics {
             "tachyk_service_dataplane_info{{mode=\"{}\"}} 1",
             probes.service_dataplane
         );
+        storage.refresh_metrics(store);
+        storage.metrics().render_prometheus(&mut out);
         let (idmap_ok, idmap_chown) = tachyk_agent::idmap::volume_idmap_metrics();
         out.push_str("# HELP tachyk_volume_idmap_total Cumulative volume fsGroup ownership operations by method.\n");
         out.push_str("# TYPE tachyk_volume_idmap_total counter\n");
@@ -1603,6 +1620,7 @@ struct ShimState {
     token_signer: Arc<TokenSigner>,
     default_rbac: Arc<RbacEngine>,
     taint_manager: Arc<NoExecuteTaintManager>,
+    storage: Arc<LocalStorageController>,
     metrics: ShimMetrics,
     config: HttpShimConfig,
 }
@@ -1720,6 +1738,8 @@ where
     let admission = AdmissionRegistry::new();
     admission.load_from_store(&store);
     bootstrap_cluster_resources(&store);
+    let storage = LocalStorageController::new(config.local_storage.clone());
+    storage.bootstrap(&store);
     let local_addr = listener.local_addr().ok();
     let listen_port = local_addr.map(|a| a.port()).unwrap_or(6443);
     let issuer_host = match local_addr.map(|a| a.ip()) {
@@ -1812,6 +1832,7 @@ where
         token_signer,
         default_rbac: RbacEngine::with_default_roles(),
         taint_manager,
+        storage,
         metrics: ShimMetrics::default(),
         config,
     });
@@ -2659,6 +2680,7 @@ async fn dispatch_request(
                     &state.store,
                     &state.watch_hub,
                     state.config.wg_mesh.as_ref(),
+                    &state.storage,
                 );
                 return text_response(
                     StatusCode::OK,
@@ -7019,6 +7041,22 @@ fn sync_after_write(
             );
             schedule_pending_pods(&state.store, &state.token_signer, state.listen_port);
         }
+        ("v1", "persistentvolumeclaims") => {
+            state
+                .storage
+                .reconcile_pvc(&state.store, ns_name, name, &ts);
+            refresh_namespace_pod_volumes(
+                &state.store,
+                &state.token_signer,
+                state.listen_port,
+                ns_name,
+            );
+        }
+        (SNAPSHOT_API_VERSION, "volumesnapshots") => {
+            state
+                .storage
+                .reconcile_volume_snapshot(&state.store, ns_name, name, &ts);
+        }
         ("v1", "pods") => {
             schedule_and_bridge_k8s_pod(
                 &state.store,
@@ -7028,6 +7066,24 @@ fn sync_after_write(
                 name,
                 obj,
             );
+            let pod_key = format!("k8s/v1/pods/{ns_name}/{name}");
+            let latest_pod = state
+                .store
+                .get(pod_key.as_bytes())
+                .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok());
+            if state.storage.on_pod_changed(
+                &state.store,
+                ns_name,
+                latest_pod.as_ref().unwrap_or(obj),
+                &ts,
+            ) {
+                refresh_namespace_pod_volumes(
+                    &state.store,
+                    &state.token_signer,
+                    state.listen_port,
+                    ns_name,
+                );
+            }
             on_pod_changed(
                 &state.store,
                 &state.config.endpoint_registry,
@@ -7307,6 +7363,19 @@ fn sync_after_delete(
                 obj,
                 ts,
             );
+        }
+        ("v1", "persistentvolumeclaims") => {
+            state.storage.on_pvc_deleted(&state.store, ns_name, obj, ts);
+        }
+        (SNAPSHOT_API_VERSION, "volumesnapshots") => {
+            state
+                .storage
+                .on_volume_snapshot_deleted(&state.store, ns_name, obj);
+        }
+        (SNAPSHOT_API_VERSION, "volumesnapshotcontents") => {
+            state
+                .storage
+                .on_volume_snapshot_content_deleted(&state.store, obj);
         }
         ("batch/v1", "jobs") => {
             reconcile_on_job_deleted(&state.store, ns_name, obj);
@@ -8892,8 +8961,10 @@ mod tests {
             body.contains("tachyk_watch_events_broadcast_total 0"),
             "{body}"
         );
-        assert!(body.contains("tachyk_store_live_keys 1"), "{body}");
-        assert!(body.contains("tachyk_store_revision 1"), "{body}");
+        assert!(body.contains("tachyk_store_live_keys "), "{body}");
+        assert!(body.contains("tachyk_store_revision "), "{body}");
+        assert!(body.contains("tachyk_csi_volumes_total 0"), "{body}");
+        assert!(body.contains("tachyk_csi_snapshots_total 0"), "{body}");
         assert!(body.contains("tachyk_store_durable_revision "), "{body}");
         assert!(body.contains("tachyk_wal_bytes_total "), "{body}");
         assert!(

@@ -17,6 +17,7 @@ mod pod_bridge;
 mod policy_resources;
 mod protobuf;
 mod resources;
+pub mod storage;
 mod streaming;
 use serde::Deserialize;
 use std::collections::BTreeMap;
