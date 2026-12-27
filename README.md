@@ -19,7 +19,7 @@ State lives in memory and is made durable by an async group-commit WAL on
 - Kubernetes 1.38 HTTP/1.1 + HTTP/2 shim: core/`apps/v1`/`batch/v1` resources, dynamic CRDs (`apiextensions.k8s.io/v1`), Server-Side Apply, `/status`, `/openapi/v2`, admission webhooks + in-process Rust CEL, and 58/58 live API conformance checks passing
 - OCI runtime support (`crun`, `runc`) with standard volumes, CSI lifecycle, `initContainers`, probes, `logs`/`exec`/`port-forward`, `NetworkPolicy`, Gateway API, and eBPF `SOCKMAP` dataplane
 - Advanced scheduler constraints: node/pod affinities, `PreferNoSchedule` taints, topology spread, and GPU resource accounting (`nvidia.com/gpu`, `amd.com/gpu`)
-- Horizontal Pod Autoscaling: active `HorizontalPodAutoscaler` reconciler for `autoscaling/v1` and `autoscaling/v2`, driven by the `metrics.k8s.io/v1beta1` resource metrics API
+- Horizontal Pod Autoscaling & Cluster Node Autoscaler: active `HorizontalPodAutoscaler` reconciler (`autoscaling/v1`/`v2`, `metrics.k8s.io/v1beta1`) plus a pure-Rust cloud Node Autoscaler (`tachyk autoscaler`) with blank-OS Cloud-Init bootstrapping, Hetzner Cloud provisioning, and cooldown-based cordon/drain/scale-down
 - Encryption at rest: KMS envelope encryption (AES-256-GCM) for WAL segments and snapshots, with a pluggable `KmsProvider` (Vault Transit, cloud KMS, PKCS#11 HSM) and KEK rotation
 - Multi-node pod networking: VXLAN or WireGuard overlay peer sync (`--overlay-mode vxlan|wireguard`) and per-node `spec.podCIDR` allocation from the cluster pod CIDR for pod IPAM
 - Storage and log limits (`/log` `limitBytes`, PV/PVC status, `fsGroup`, shared `emptyDir`), scheduling predicates, `LimitRange` defaulting and preemption, and `metrics.k8s.io/v1beta1` node and pod resource metrics
@@ -292,6 +292,7 @@ cargo xtask docs-check  # documentation drift gate
 - [Scheduler](docs/scheduler.md)
 - [Networking](docs/networking.md)
 - [Node Agent and Runtime](docs/node-agent.md)
+- [Autoscaling (Pod HPA and Cluster Node Autoscaler)](docs/autoscaling.md)
 - [Security and Kubernetes Compatibility](docs/security-and-compat.md)
 - [Linux Kernel Tuning](docs/kernel-tuning.md)
 - [Binary API Protocol](docs/api-protocol.md)

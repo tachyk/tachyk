@@ -103,6 +103,7 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 | Cosign and SLSA release signing | Keyless Cosign signatures and SLSA provenance for release files. Releases `v0.1.0`, `v0.2.1`, and `v0.3.0` are signed retroactively by the `sign-existing-releases.yml` workflow. See [Verifying Release Signatures](README.md#verifying-release-signatures). | Shipped |
 | CI/CD templates | Issue and pull request templates for the repository, and reusable workflow templates for projects that deploy `tachyk`. | Planned |
 | Built-in Prometheus `/metrics` | Prometheus metrics served directly by `tachyk serve` and `tachyk agent`, including kernel, cgroup v2, and PSI series. | Shipped |
+| Cluster Node Autoscaler | Pure-Rust `NodePool` autoscaler (`tachyk autoscaler`) with blank-OS `#cloud-config` bootstrap, Hetzner Cloud API v1 provider, and cooldown-based cordon/drain/delete scale-down. See [Autoscaling](docs/autoscaling.md). | Shipped |
 | Grafana dashboards | Published Grafana dashboards built on the built-in `/metrics` series. | Planned |
 
 ## 4. Networking and node connectivity
