@@ -3260,10 +3260,28 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
         .get(init_key.as_bytes())
         .and_then(|e| serde_json::from_slice::<Vec<AgentContainerStatus>>(&e.value).ok())
         .filter(|v| !v.is_empty());
-    let init_all_completed = agent_init_statuses.as_ref().is_some_and(|list| {
-        list.iter()
-            .all(|s| s.state == "terminated" && s.exit_code == Some(0))
-    });
+    let sidecar_init_names: std::collections::HashSet<&str> = k8s_pod
+        .get("spec")
+        .and_then(|s| s.get("initContainers"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|c| c.get("restartPolicy").and_then(Value::as_str) == Some("Always"))
+                .filter_map(|c| c.get("name").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_init_done = |s: &AgentContainerStatus| -> bool {
+        if sidecar_init_names.contains(s.name.as_str()) {
+            (s.state == "running" && s.started)
+                || (s.state == "terminated" && s.exit_code == Some(0))
+        } else {
+            s.state == "terminated" && s.exit_code == Some(0)
+        }
+    };
+    let init_all_completed = agent_init_statuses
+        .as_ref()
+        .is_some_and(|list| list.iter().all(&is_init_done));
     let init_incomplete = has_init_containers
         && (native.runtime_status.reason.as_deref() == Some("InitContainerError")
             || (agent_init_statuses.is_some() && !init_all_completed)
@@ -3271,6 +3289,28 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
                 native.phase,
                 PodPhase::Pending | PodPhase::Scheduled | PodPhase::Starting
             ));
+    let incomplete_init_names: Vec<String> = if init_incomplete {
+        if let Some(ref list) = agent_init_statuses {
+            list.iter()
+                .filter(|s| !is_init_done(s))
+                .map(|s| s.name.clone())
+                .collect()
+        } else {
+            k8s_pod
+                .get("spec")
+                .and_then(|s| s.get("initContainers"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| c.get("name").and_then(Value::as_str))
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+    } else {
+        Vec::new()
+    };
     let mut c_statuses: Vec<Value> = if let Some(ref pcs) = per_container {
         pcs.iter()
             .map(|st| {
@@ -3450,12 +3490,20 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
     );
     upsert_condition(&mut conds, "PodScheduled", "True", &ts);
     if init_incomplete {
+        let init_msg = if incomplete_init_names.is_empty() {
+            "containers with incomplete status".to_string()
+        } else {
+            format!(
+                "containers with incomplete status: [{}]",
+                incomplete_init_names.join(" ")
+            )
+        };
         upsert_condition_with_reason(
             &mut conds,
             "Initialized",
             "False",
             Some("ContainersNotInitialized"),
-            Some("containers with incomplete status"),
+            Some(&init_msg),
             &ts,
         );
     } else {
@@ -5798,6 +5846,171 @@ mod tests {
             pods[0].pointer("/spec/nodeName").and_then(Value::as_str),
             Some("node-live"),
             "replacement pod must schedule onto the live node"
+        );
+    }
+
+    #[test]
+    fn sync_pod_status_reports_exact_incomplete_init_container_names_and_sidecar_ready() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let k8s_key = "k8s/v1/pods/default/init-msg-pod";
+        let k8s_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "init-msg-pod", "namespace": "default" },
+            "spec": {
+                "initContainers": [
+                    { "name": "init1", "image": "busybox" },
+                    { "name": "init2", "image": "busybox" }
+                ],
+                "containers": [
+                    { "name": "app", "image": "busybox" }
+                ]
+            }
+        });
+        store
+            .put(k8s_key.as_bytes().to_vec(), serde_json::to_vec(&k8s_pod).unwrap())
+            .unwrap();
+
+        // Case 1: init1 completed, init2 failed -> [init2]
+        let st_one_done = vec![
+            AgentContainerStatus {
+                name: "init1".to_string(),
+                image: "busybox".to_string(),
+                state: "terminated".to_string(),
+                ready: true,
+                started: false,
+                restart_count: 0,
+                exit_code: Some(0),
+                reason: Some("Completed".to_string()),
+                message: None,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                log_path: None,
+                oci_binary: None,
+                oci_container_id: None,
+                oci_root: None,
+                last_terminated: None,
+            },
+            AgentContainerStatus {
+                name: "init2".to_string(),
+                image: "busybox".to_string(),
+                state: "terminated".to_string(),
+                ready: false,
+                started: false,
+                restart_count: 0,
+                exit_code: Some(1),
+                reason: Some("Error".to_string()),
+                message: None,
+                started_at_ms: 3,
+                finished_at_ms: 4,
+                log_path: None,
+                oci_binary: None,
+                oci_container_id: None,
+                oci_root: None,
+                last_terminated: None,
+            },
+        ];
+        store
+            .put(
+                pod_init_statuses_key("default", "init-msg-pod").into_bytes(),
+                serde_json::to_vec(&st_one_done).unwrap(),
+            )
+            .unwrap();
+        let mut native = tachyk_scheduler::Pod {
+            namespace: "default".to_string(),
+            name: "init-msg-pod".to_string(),
+            cpu_millis: 100,
+            mem_mib: 64,
+            node_selector: Default::default(),
+            phase: PodPhase::Failed,
+            node_name: Some("node-1".to_string()),
+            created_at_ns: 1,
+            scheduled_at_ns: 2,
+            runtime_spec: Default::default(),
+            runtime_status: Default::default(),
+            pod_ip: None,
+            priority: 0,
+            owner_deployment: None,
+            labels: Default::default(),
+            pod_port: None,
+            tolerations: Vec::new(),
+            node_affinity: None,
+            pod_affinity: None,
+            pod_anti_affinity: None,
+            topology_spread_constraints: Vec::new(),
+            extended_resources: Default::default(),
+        };
+        native.phase = PodPhase::Failed;
+        native.runtime_status.reason = Some("InitContainerError".to_string());
+        let stored = project_native_pod_status_to_k8s(&store, &native).unwrap();
+        let init_cond = stored["status"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == "Initialized")
+            .unwrap();
+        assert_eq!(init_cond["status"], "False");
+        assert_eq!(init_cond["message"], "containers with incomplete status: [init2]");
+
+        // Case 2: init1 waiting/restarting, init2 waiting -> [init1 init2]
+        let st_both_incomplete = vec![
+            AgentContainerStatus {
+                name: "init1".to_string(),
+                image: "busybox".to_string(),
+                state: "waiting".to_string(),
+                ready: false,
+                started: false,
+                restart_count: 1,
+                exit_code: Some(1),
+                reason: Some("CrashLoopBackOff".to_string()),
+                message: None,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                log_path: None,
+                oci_binary: None,
+                oci_container_id: None,
+                oci_root: None,
+                last_terminated: None,
+            },
+            AgentContainerStatus {
+                name: "init2".to_string(),
+                image: "busybox".to_string(),
+                state: "waiting".to_string(),
+                ready: false,
+                started: false,
+                restart_count: 0,
+                exit_code: None,
+                reason: Some("PodInitializing".to_string()),
+                message: None,
+                started_at_ms: 0,
+                finished_at_ms: 0,
+                log_path: None,
+                oci_binary: None,
+                oci_container_id: None,
+                oci_root: None,
+                last_terminated: None,
+            },
+        ];
+        store
+            .put(
+                pod_init_statuses_key("default", "init-msg-pod").into_bytes(),
+                serde_json::to_vec(&st_both_incomplete).unwrap(),
+            )
+            .unwrap();
+        native.phase = PodPhase::Starting;
+        native.runtime_status.reason = None;
+        let stored2 = project_native_pod_status_to_k8s(&store, &native).unwrap();
+        let init_cond2 = stored2["status"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == "Initialized")
+            .unwrap();
+        assert_eq!(init_cond2["status"], "False");
+        assert_eq!(
+            init_cond2["message"],
+            "containers with incomplete status: [init1 init2]"
         );
     }
 }
