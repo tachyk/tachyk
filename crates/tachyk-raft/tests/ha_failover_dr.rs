@@ -168,12 +168,26 @@ async fn wait_for_leader_in(
         if leaders.len() == 1 {
             return leaders[0];
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for single leader in {:?} (min_term={min_term}, saw {:?})",
-            indices,
-            leaders
-        );
+        if tokio::time::Instant::now() >= deadline {
+            let states: Vec<_> = indices
+                .iter()
+                .map(|&i| {
+                    if nodes[i].is_running() {
+                        let st = nodes[i].raft().status();
+                        format!(
+                            "n{i}(role={:?},term={},commit={},last={},leader={:?})",
+                            st.role, st.term, st.commit_index, st.last_log_index, st.leader_id
+                        )
+                    } else {
+                        format!("n{i}(stopped)")
+                    }
+                })
+                .collect();
+            panic!(
+                "timed out waiting for single leader in {:?} (min_term={min_term}, saw {:?}, states={:?})",
+                indices, leaders, states
+            );
+        }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
@@ -214,11 +228,32 @@ async fn wait_for_kv_convergence(
         if all_match {
             return;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for KV convergence across nodes {:?}",
-            indices
-        );
+        if tokio::time::Instant::now() >= deadline {
+            let states: Vec<_> = indices
+                .iter()
+                .map(|&i| {
+                    if nodes[i].is_running() {
+                        let st = nodes[i].raft().status();
+                        let kv_len = nodes[i].store().list_prefix(b"").len();
+                        format!(
+                            "n{i}(role={:?},term={},commit={},last={},kv={}/{})",
+                            st.role,
+                            st.term,
+                            st.commit_index,
+                            st.last_log_index,
+                            kv_len,
+                            expected.len()
+                        )
+                    } else {
+                        format!("n{i}(stopped)")
+                    }
+                })
+                .collect();
+            panic!(
+                "timed out waiting for KV convergence across nodes {:?}: {:?}",
+                indices, states
+            );
+        }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
