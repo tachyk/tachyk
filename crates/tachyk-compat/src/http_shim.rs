@@ -3664,13 +3664,50 @@ async fn dispatch_request(
                         to_convert_objs.push(obj.clone());
                     }
                 }
-                if !to_convert_objs.is_empty()
-                    && let Ok(converted) =
-                        call_conversion_webhook(conv_wh, &route.group, to_convert_objs, Some(store))
-                            .await
-                {
-                    for (idx, conv_obj) in to_convert_idx.into_iter().zip(converted) {
-                        raw_objs[idx] = conv_obj;
+                if !to_convert_objs.is_empty() {
+                    match call_conversion_webhook(
+                        conv_wh,
+                        &route.group,
+                        to_convert_objs,
+                        Some(store),
+                    )
+                    .await
+                    {
+                        Ok(converted) if converted.len() == to_convert_idx.len() => {
+                            for (idx, conv_obj) in to_convert_idx.into_iter().zip(converted) {
+                                raw_objs[idx] = conv_obj;
+                            }
+                        }
+                        Ok(converted) => {
+                            let err = k8s_status_error(
+                                500,
+                                "InternalError",
+                                &format!(
+                                    "conversion webhook returned {} objects, expected {}",
+                                    converted.len(),
+                                    to_convert_idx.len()
+                                ),
+                            );
+                            return json_value_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                &err,
+                                version,
+                                keep_alive,
+                            );
+                        }
+                        Err(msg) => {
+                            let err = k8s_status_error(
+                                500,
+                                "InternalError",
+                                &format!("conversion webhook failed: {msg}"),
+                            );
+                            return json_value_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                &err,
+                                version,
+                                keep_alive,
+                            );
+                        }
                     }
                 }
             }
@@ -3763,17 +3800,45 @@ async fn dispatch_request(
                         && let Ok(mut obj) = serde_json::from_slice::<Value>(raw)
                     {
                         let cur_av = obj.get("apiVersion").and_then(Value::as_str).unwrap_or("");
-                        if cur_av != route.group.as_str()
-                            && let Ok(mut converted) = call_conversion_webhook(
+                        if cur_av != route.group.as_str() {
+                            match call_conversion_webhook(
                                 conv_wh,
                                 &route.group,
                                 vec![obj.clone()],
                                 Some(store),
                             )
                             .await
-                            && let Some(first) = converted.pop()
-                        {
-                            obj = first;
+                            {
+                                Ok(mut converted) if !converted.is_empty() => {
+                                    obj = converted.remove(0);
+                                }
+                                Ok(_) => {
+                                    let err = k8s_status_error(
+                                        500,
+                                        "InternalError",
+                                        "conversion webhook returned no objects",
+                                    );
+                                    return json_value_response(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        &err,
+                                        version,
+                                        keep_alive,
+                                    );
+                                }
+                                Err(msg) => {
+                                    let err = k8s_status_error(
+                                        500,
+                                        "InternalError",
+                                        &format!("conversion webhook failed: {msg}"),
+                                    );
+                                    return json_value_response(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        &err,
+                                        version,
+                                        keep_alive,
+                                    );
+                                }
+                            }
                         }
                         if let Some(ref schema) = crd_read_schema {
                             apply_schema_defaults(&mut obj, schema);
@@ -4262,20 +4327,68 @@ async fn dispatch_request(
             if route.group == "v1" && route.plural == "services" {
                 state.net_allocator.allocate_for_service(&mut obj);
             }
-            if crd_version_override.is_some()
-                && let Some(m) = obj.as_object_mut()
-            {
-                m.insert(
-                    "apiVersion".to_string(),
-                    Value::String(storage_group.as_ref().to_string()),
-                );
-            }
-            let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-            if let Some(av) = crd_version_override
-                && let Some(m) = obj.as_object_mut()
-            {
-                m.insert("apiVersion".to_string(), Value::String(av.to_string()));
-            }
+            let encoded = if crd_version_override.is_some() {
+                let conv_wh = state
+                    .crds
+                    .lookup_entry(&route.group, route.plural)
+                    .and_then(|e| e.conversion_webhook);
+                if let Some(ref wh) = conv_wh {
+                    let cur_av = obj.get("apiVersion").and_then(Value::as_str).unwrap_or("");
+                    if cur_av != storage_group.as_ref() {
+                        match call_conversion_webhook(
+                            wh,
+                            storage_group.as_ref(),
+                            vec![obj.clone()],
+                            Some(store),
+                        )
+                        .await
+                        {
+                            Ok(mut converted) if !converted.is_empty() => {
+                                serde_json::to_vec(&converted.remove(0)).unwrap_or_default()
+                            }
+                            Ok(_) => {
+                                let err = k8s_status_error(
+                                    500,
+                                    "InternalError",
+                                    "conversion webhook returned no objects",
+                                );
+                                return json_value_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    &err,
+                                    version,
+                                    keep_alive,
+                                );
+                            }
+                            Err(msg) => {
+                                let err = k8s_status_error(
+                                    500,
+                                    "InternalError",
+                                    &format!("conversion webhook failed: {msg}"),
+                                );
+                                return json_value_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    &err,
+                                    version,
+                                    keep_alive,
+                                );
+                            }
+                        }
+                    } else {
+                        serde_json::to_vec(&obj).unwrap_or_default()
+                    }
+                } else {
+                    let mut storage_obj = obj.clone();
+                    if let Some(m) = storage_obj.as_object_mut() {
+                        m.insert(
+                            "apiVersion".to_string(),
+                            Value::String(storage_group.as_ref().to_string()),
+                        );
+                    }
+                    serde_json::to_vec(&storage_obj).unwrap_or_default()
+                }
+            } else {
+                serde_json::to_vec(&obj).unwrap_or_default()
+            };
             let is_crd = route.group == CRD_GROUP_VERSION && route.plural == CRD_PLURAL;
             let mut post_rev = 0u64;
             if let Ok(rec) = store.put(key.clone().into_bytes(), encoded.clone()) {
@@ -4581,20 +4694,68 @@ async fn dispatch_request(
             if should_bump_gen {
                 bump_generation(&mut obj);
             }
-            if crd_version_override.is_some()
-                && let Some(m) = obj.as_object_mut()
-            {
-                m.insert(
-                    "apiVersion".to_string(),
-                    Value::String(storage_group.as_ref().to_string()),
-                );
-            }
-            let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-            if let Some(av) = crd_version_override
-                && let Some(m) = obj.as_object_mut()
-            {
-                m.insert("apiVersion".to_string(), Value::String(av.to_string()));
-            }
+            let encoded = if crd_version_override.is_some() {
+                let conv_wh = state
+                    .crds
+                    .lookup_entry(&route.group, route.plural)
+                    .and_then(|e| e.conversion_webhook);
+                if let Some(ref wh) = conv_wh {
+                    let cur_av = obj.get("apiVersion").and_then(Value::as_str).unwrap_or("");
+                    if cur_av != storage_group.as_ref() {
+                        match call_conversion_webhook(
+                            wh,
+                            storage_group.as_ref(),
+                            vec![obj.clone()],
+                            Some(store),
+                        )
+                        .await
+                        {
+                            Ok(mut converted) if !converted.is_empty() => {
+                                serde_json::to_vec(&converted.remove(0)).unwrap_or_default()
+                            }
+                            Ok(_) => {
+                                let err = k8s_status_error(
+                                    500,
+                                    "InternalError",
+                                    "conversion webhook returned no objects",
+                                );
+                                return json_value_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    &err,
+                                    version,
+                                    keep_alive,
+                                );
+                            }
+                            Err(msg) => {
+                                let err = k8s_status_error(
+                                    500,
+                                    "InternalError",
+                                    &format!("conversion webhook failed: {msg}"),
+                                );
+                                return json_value_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    &err,
+                                    version,
+                                    keep_alive,
+                                );
+                            }
+                        }
+                    } else {
+                        serde_json::to_vec(&obj).unwrap_or_default()
+                    }
+                } else {
+                    let mut storage_obj = obj.clone();
+                    if let Some(m) = storage_obj.as_object_mut() {
+                        m.insert(
+                            "apiVersion".to_string(),
+                            Value::String(storage_group.as_ref().to_string()),
+                        );
+                    }
+                    serde_json::to_vec(&storage_obj).unwrap_or_default()
+                }
+            } else {
+                serde_json::to_vec(&obj).unwrap_or_default()
+            };
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
             }
@@ -4886,20 +5047,68 @@ async fn dispatch_request(
             if should_bump_gen {
                 bump_generation(&mut obj);
             }
-            if crd_version_override.is_some()
-                && let Some(m) = obj.as_object_mut()
-            {
-                m.insert(
-                    "apiVersion".to_string(),
-                    Value::String(storage_group.as_ref().to_string()),
-                );
-            }
-            let encoded = serde_json::to_vec(&obj).unwrap_or_default();
-            if let Some(av) = crd_version_override
-                && let Some(m) = obj.as_object_mut()
-            {
-                m.insert("apiVersion".to_string(), Value::String(av.to_string()));
-            }
+            let encoded = if crd_version_override.is_some() {
+                let conv_wh = state
+                    .crds
+                    .lookup_entry(&route.group, route.plural)
+                    .and_then(|e| e.conversion_webhook);
+                if let Some(ref wh) = conv_wh {
+                    let cur_av = obj.get("apiVersion").and_then(Value::as_str).unwrap_or("");
+                    if cur_av != storage_group.as_ref() {
+                        match call_conversion_webhook(
+                            wh,
+                            storage_group.as_ref(),
+                            vec![obj.clone()],
+                            Some(store),
+                        )
+                        .await
+                        {
+                            Ok(mut converted) if !converted.is_empty() => {
+                                serde_json::to_vec(&converted.remove(0)).unwrap_or_default()
+                            }
+                            Ok(_) => {
+                                let err = k8s_status_error(
+                                    500,
+                                    "InternalError",
+                                    "conversion webhook returned no objects",
+                                );
+                                return json_value_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    &err,
+                                    version,
+                                    keep_alive,
+                                );
+                            }
+                            Err(msg) => {
+                                let err = k8s_status_error(
+                                    500,
+                                    "InternalError",
+                                    &format!("conversion webhook failed: {msg}"),
+                                );
+                                return json_value_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    &err,
+                                    version,
+                                    keep_alive,
+                                );
+                            }
+                        }
+                    } else {
+                        serde_json::to_vec(&obj).unwrap_or_default()
+                    }
+                } else {
+                    let mut storage_obj = obj.clone();
+                    if let Some(m) = storage_obj.as_object_mut() {
+                        m.insert(
+                            "apiVersion".to_string(),
+                            Value::String(storage_group.as_ref().to_string()),
+                        );
+                    }
+                    serde_json::to_vec(&storage_obj).unwrap_or_default()
+                }
+            } else {
+                serde_json::to_vec(&obj).unwrap_or_default()
+            };
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut obj, rec.revision);
             }
