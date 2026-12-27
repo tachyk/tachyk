@@ -440,6 +440,7 @@ pub(crate) fn populate_crd_status(crd: &mut Value, timestamp: &str) {
 /// Returns true when the given OpenAPI v3 CRD schema allows arbitrary unknown fields
 /// at its root (either no schema, `x-kubernetes-preserve-unknown-fields: true`, or
 /// `additionalProperties: true` / object schema).
+#[allow(dead_code)]
 pub(crate) fn schema_preserves_unknown_fields(schema: Option<&Value>) -> bool {
     let Some(s) = schema.and_then(Value::as_object) else {
         return true;
