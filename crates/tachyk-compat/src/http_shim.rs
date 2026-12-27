@@ -2582,6 +2582,7 @@ async fn dispatch_request(
             if let Ok(rec) = store.put(key.into_bytes(), encoded) {
                 set_resource_version(&mut pod_obj, rec.revision);
             }
+            sync_after_write(&state, "v1", "pods", Some(ns), name, &pod_obj);
             return json_value_response(StatusCode::OK, &pod_obj, version, keep_alive);
         }
         if route.group == "v1" && route.plural == "pods" && sub == "eviction" {

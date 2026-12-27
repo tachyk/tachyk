@@ -550,6 +550,11 @@ impl NodeAgent {
                     &volumes_dir,
                     &pod.runtime_spec.env,
                 );
+                let resize_agent = Arc::clone(self);
+                let resize_pod = pod.clone();
+                tokio::spawn(async move {
+                    resize_agent.apply_live_container_resizes(&resize_pod).await;
+                });
                 return;
             }
             guard.remove(&key);
@@ -571,6 +576,67 @@ impl NodeAgent {
             agent.run_pod_lifecycle(key_clone, pod, cancel_rx).await;
         });
         guard.insert(key, RunningPodEntry { cancel_tx, handle });
+    }
+
+    async fn apply_live_container_resizes(&self, pod: &Pod) {
+        let mut desired: HashMap<String, crate::runtime::ContainerCgroupResources> = HashMap::new();
+        if let Some(raw_list) = pod.runtime_spec.env.get("TACHYK_CONTAINERS_JSON")
+            && let Ok(specs) = serde_json::from_str::<Vec<ContainerSpecInput>>(raw_list)
+        {
+            for spec in specs {
+                let res = spec
+                    .env
+                    .get("TACHYK_CONTAINER_RESOURCES_JSON")
+                    .and_then(|s| serde_json::from_str::<crate::runtime::ContainerCgroupResources>(s).ok())
+                    .unwrap_or_default();
+                desired.insert(spec.name, res);
+            }
+        } else if let Some(raw_res) = pod.runtime_spec.env.get("TACHYK_CONTAINER_RESOURCES_JSON")
+            && let Ok(res) =
+                serde_json::from_str::<crate::runtime::ContainerCgroupResources>(raw_res)
+        {
+            let cname = pod
+                .runtime_spec
+                .env
+                .get("TACHYK_CONTAINER_NAME")
+                .cloned()
+                .unwrap_or_else(|| "main".to_string());
+            desired.insert(cname, res);
+        }
+        if desired.is_empty() {
+            return;
+        }
+        let Ok(mut cli) = Client::connect(&self.cfg.endpoint).await else {
+            return;
+        };
+        let status_key = format!("pod_containers/{}/{}", pod.namespace, pod.name);
+        let Ok(Some(entry)) = cli.get(status_key.as_bytes()).await else {
+            return;
+        };
+        let Ok(statuses) = serde_json::from_slice::<Vec<ContainerRuntimeStatus>>(&entry.value)
+        else {
+            return;
+        };
+        for st in statuses {
+            if st.state != "running" {
+                continue;
+            }
+            let (Some(bin), Some(cid)) = (
+                st.oci_binary.as_deref().filter(|s| !s.is_empty()),
+                st.oci_container_id.as_deref().filter(|s| !s.is_empty()),
+            ) else {
+                continue;
+            };
+            if let Some(res) = desired.get(&st.name) {
+                let _ = crate::runtime::apply_oci_cgroup_update(
+                    bin,
+                    st.oci_root.as_deref(),
+                    cid,
+                    res,
+                )
+                .await;
+            }
+        }
     }
 
     async fn stop_pod(&self, key: &str) {

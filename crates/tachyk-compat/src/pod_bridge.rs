@@ -2293,6 +2293,44 @@ fn project_k8s_pod_to_native(
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
 
+            if let Some(res_obj) = c.get("resources").and_then(Value::as_object) {
+                let cpu_req = res_obj
+                    .get("requests")
+                    .and_then(|r| r.get("cpu"))
+                    .and_then(Value::as_str)
+                    .and_then(crate::policy_resources::parse_cpu_millicores);
+                let cpu_lim = res_obj
+                    .get("limits")
+                    .and_then(|r| r.get("cpu"))
+                    .and_then(Value::as_str)
+                    .and_then(crate::policy_resources::parse_cpu_millicores);
+                let mem_req = res_obj
+                    .get("requests")
+                    .and_then(|r| r.get("memory"))
+                    .and_then(Value::as_str)
+                    .and_then(crate::policy_resources::parse_memory_bytes);
+                let mem_lim = res_obj
+                    .get("limits")
+                    .and_then(|r| r.get("memory"))
+                    .and_then(Value::as_str)
+                    .and_then(crate::policy_resources::parse_memory_bytes);
+                if cpu_req.is_some()
+                    || cpu_lim.is_some()
+                    || mem_req.is_some()
+                    || mem_lim.is_some()
+                {
+                    let cgroup_res = json!({
+                        "cpu_request_millis": cpu_req,
+                        "cpu_limit_millis": cpu_lim,
+                        "memory_request_bytes": mem_req,
+                        "memory_limit_bytes": mem_lim,
+                    });
+                    if let Ok(raw) = serde_json::to_string(&cgroup_res) {
+                        c_env.insert("TACHYK_CONTAINER_RESOURCES_JSON".to_string(), raw);
+                    }
+                }
+            }
+
             resolved_containers.push(ResolvedContainerSpec {
                 name: c_name,
                 image: c_image,
