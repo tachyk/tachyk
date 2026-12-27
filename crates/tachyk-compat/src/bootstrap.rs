@@ -60,7 +60,7 @@ fn synthetic_uid(seed: &str) -> String {
     )
 }
 
-fn put_if_missing(store: &Store, key: &str, mut obj: Value) {
+fn put_if_missing_with(store: &Store, key: &str, mut obj: Value, local_only: bool) {
     if store.get(key.as_bytes()).is_some() {
         return;
     }
@@ -72,12 +72,23 @@ fn put_if_missing(store: &Store, key: &str, mut obj: Value) {
         );
     }
     if let Ok(encoded) = serde_json::to_vec(&obj) {
-        let _ = store.put(key.as_bytes().to_vec(), encoded);
+        let _ = if local_only {
+            store.put_local(key.as_bytes().to_vec(), encoded)
+        } else {
+            store.put(key.as_bytes().to_vec(), encoded)
+        };
     }
 }
 
-/// Ensures the `default` `v1/ServiceAccount` exists in `namespace`. Idempotent.
-pub(crate) fn ensure_default_service_account(store: &Store, namespace: &str) {
+fn put_if_missing(store: &Store, key: &str, obj: Value) {
+    put_if_missing_with(store, key, obj, false);
+}
+
+fn put_if_missing_local(store: &Store, key: &str, obj: Value) {
+    put_if_missing_with(store, key, obj, true);
+}
+
+fn ensure_default_service_account_with(store: &Store, namespace: &str, local_only: bool) {
     let key = format!("k8s/v1/serviceaccounts/{namespace}/default");
     if store.get(key.as_bytes()).is_some() {
         return;
@@ -93,7 +104,12 @@ pub(crate) fn ensure_default_service_account(store: &Store, namespace: &str) {
             "creationTimestamp": ts,
         }
     });
-    put_if_missing(store, &key, obj);
+    put_if_missing_with(store, &key, obj, local_only);
+}
+
+/// Ensures the `default` `v1/ServiceAccount` exists in `namespace`. Idempotent.
+pub(crate) fn ensure_default_service_account(store: &Store, namespace: &str) {
+    ensure_default_service_account_with(store, namespace, false);
 }
 
 pub(crate) fn cluster_tls_bundle() -> &'static tachyk_security::ClusterTlsBundle {
@@ -189,8 +205,8 @@ pub(crate) fn bootstrap_cluster_resources(store: &Store) {
                 "phase": "Active"
             }
         });
-        put_if_missing(store, &ns_key, ns_obj);
-        ensure_default_service_account(store, ns);
+        put_if_missing_local(store, &ns_key, ns_obj);
+        ensure_default_service_account_with(store, ns, true);
         ensure_kube_root_ca_configmap(store, ns);
     }
 
@@ -228,7 +244,7 @@ pub(crate) fn bootstrap_cluster_resources(store: &Store) {
             "loadBalancer": {}
         }
     });
-    put_if_missing(store, svc_key, svc_obj);
+    put_if_missing_local(store, svc_key, svc_obj);
 
     let ep_key = "k8s/v1/endpoints/default/kubernetes";
     let ep_obj = json!({
@@ -249,7 +265,7 @@ pub(crate) fn bootstrap_cluster_resources(store: &Store) {
             }]
         }]
     });
-    put_if_missing(store, ep_key, ep_obj);
+    put_if_missing_local(store, ep_key, ep_obj);
 
     let eps_key = "k8s/discovery.k8s.io/v1/endpointslices/default/kubernetes";
     let eps_obj = json!({
@@ -275,7 +291,7 @@ pub(crate) fn bootstrap_cluster_resources(store: &Store) {
             "protocol": "TCP"
         }]
     });
-    put_if_missing(store, eps_key, eps_obj);
+    put_if_missing_local(store, eps_key, eps_obj);
 
     // Bootstrap default networking.k8s.io/v1 ServiceCIDR ("kubernetes") and IPAddress for default/kubernetes
     let cidr_key = "k8s/networking.k8s.io/v1/servicecidrs/_cluster/kubernetes";
@@ -300,7 +316,7 @@ pub(crate) fn bootstrap_cluster_resources(store: &Store) {
             }]
         }
     });
-    put_if_missing(store, cidr_key, cidr_obj);
+    put_if_missing_local(store, cidr_key, cidr_obj);
 
     let ip_key =
         format!("k8s/networking.k8s.io/v1/ipaddresses/_cluster/{KUBERNETES_SERVICE_CLUSTER_IP}");
@@ -325,7 +341,7 @@ pub(crate) fn bootstrap_cluster_resources(store: &Store) {
             }
         }
     });
-    put_if_missing(store, &ip_key, ip_obj);
+    put_if_missing_local(store, &ip_key, ip_obj);
 }
 
 fn format_cpu_quantity(millis: u64) -> String {
