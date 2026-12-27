@@ -1160,7 +1160,6 @@ pub fn build_oci_config_json(
         }
     }
     if work_mount_src.is_dir()
-        && !is_host_network
         && let Some(raw_dns) = pod.runtime_spec.env.get("TACHYK_DNS_CONFIG_JSON")
         && let Ok(dns_val) = serde_json::from_str::<serde_json::Value>(raw_dns)
     {
@@ -1168,82 +1167,23 @@ pub fn build_oci_config_json(
             .get("dnsPolicy")
             .and_then(|v| v.as_str())
             .unwrap_or("ClusterFirst");
-        let ns = dns_val
-            .get("namespace")
-            .and_then(|v| v.as_str())
-            .unwrap_or("default");
-        let cfg = dns_val.get("dnsConfig").and_then(|v| v.as_object());
-        let mut nameservers: Vec<String> = Vec::new();
-        let mut searches: Vec<String> = Vec::new();
-        let mut options: Vec<String> = Vec::new();
-        if policy != "None" {
-            searches.push(format!("{ns}.svc.cluster.local"));
-            searches.push("svc.cluster.local".to_string());
-            searches.push("cluster.local".to_string());
-            options.push("ndots:5".to_string());
-        }
-        if let Some(c) = cfg {
-            if let Some(arr) = c.get("nameservers").and_then(|v| v.as_array()) {
-                for n in arr.iter().filter_map(|v| v.as_str()) {
-                    if !nameservers.iter().any(|x| x == n) {
-                        nameservers.push(n.to_string());
-                    }
-                }
-            }
-            if let Some(arr) = c.get("searches").and_then(|v| v.as_array()) {
-                for s in arr.iter().filter_map(|v| v.as_str()) {
-                    if !searches.iter().any(|x| x == s) {
-                        searches.push(s.to_string());
-                    }
-                }
-            }
-            if let Some(arr) = c.get("options").and_then(|v| v.as_array()) {
-                for o in arr.iter().filter_map(|v| v.as_object()) {
-                    if let Some(oname) = o.get("name").and_then(|v| v.as_str()) {
-                        let entry = match o.get("value").and_then(|v| v.as_str()) {
-                            Some(val) if !val.is_empty() => format!("{oname}:{val}"),
-                            _ => oname.to_string(),
-                        };
-                        options.retain(|x| !x.starts_with(&format!("{oname}:")) && x != oname);
-                        options.push(entry);
-                    }
-                }
-            }
-        }
-        if nameservers.is_empty()
-            && policy != "None"
-            && let Ok(host_resolv) = fs::read_to_string("/etc/resolv.conf")
-        {
-            for line in host_resolv.lines() {
-                if let Some(ns_ip) = line.trim().strip_prefix("nameserver ") {
-                    let ip = ns_ip.trim();
-                    if !ip.is_empty() {
-                        nameservers.push(ip.to_string());
-                    }
-                }
-            }
-        }
-        let mut resolv_content = String::new();
-        if !searches.is_empty() {
-            resolv_content.push_str(&format!("search {}\n", searches.join(" ")));
-        }
-        for n in &nameservers {
-            resolv_content.push_str(&format!("nameserver {n}\n"));
-        }
-        if !options.is_empty() {
-            resolv_content.push_str(&format!("options {}\n", options.join(" ")));
-        }
-        let resolv_path = work_mount_src.join("resolv.conf");
-        if fs::write(&resolv_path, resolv_content.as_bytes()).is_ok() {
-            mounts.push(format!(
-                r#"    {{
+        let has_dns_cfg = dns_val.get("dnsConfig").and_then(|v| v.as_object()).is_some();
+        if !is_host_network || policy == "ClusterFirstWithHostNet" || has_dns_cfg {
+            let host_resolv = fs::read_to_string("/etc/resolv.conf").ok();
+            let resolv_content =
+                render_pod_resolv_conf(&dns_val, is_host_network, host_resolv.as_deref());
+            let resolv_path = work_mount_src.join("resolv.conf");
+            if fs::write(&resolv_path, resolv_content.as_bytes()).is_ok() {
+                mounts.push(format!(
+                    r#"    {{
       "destination": "/etc/resolv.conf",
       "type": "bind",
       "source": {},
       "options": ["rbind", "rw"]
     }}"#,
-                json_escape(&resolv_path.to_string_lossy()),
-            ));
+                    json_escape(&resolv_path.to_string_lossy()),
+                ));
+            }
         }
     }
 
@@ -1720,6 +1660,113 @@ pub fn cleanup_pod_workdir(work_root: &Path, namespace: &str, name: &str) {
     let _ = fs::remove_dir_all(dir);
 }
 
+
+fn render_pod_resolv_conf(
+    dns_val: &serde_json::Value,
+    is_host_network: bool,
+    host_resolv: Option<&str>,
+) -> String {
+    let raw_policy = dns_val
+        .get("dnsPolicy")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ClusterFirst");
+    let effective_policy = if is_host_network && raw_policy == "ClusterFirst" {
+        "Default"
+    } else {
+        raw_policy
+    };
+    let ns = dns_val
+        .get("namespace")
+        .and_then(|v| v.as_str())
+        .unwrap_or("default");
+    let cluster_dns = dns_val
+        .get("clusterDns")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("10.96.0.10");
+    let cfg = dns_val.get("dnsConfig").and_then(|v| v.as_object());
+
+    let mut nameservers: Vec<String> = Vec::new();
+    let mut searches: Vec<String> = Vec::new();
+    let mut options: Vec<String> = Vec::new();
+
+    match effective_policy {
+        "ClusterFirst" | "ClusterFirstWithHostNet" => {
+            nameservers.push(cluster_dns.to_string());
+            searches.push(format!("{ns}.svc.cluster.local"));
+            searches.push("svc.cluster.local".to_string());
+            searches.push("cluster.local".to_string());
+            options.push("ndots:5".to_string());
+        }
+        "Default" => {
+            if let Some(host_text) = host_resolv {
+                for line in host_text.lines() {
+                    let trimmed = line.trim();
+                    if let Some(ns_ip) = trimmed.strip_prefix("nameserver ") {
+                        let ip = ns_ip.trim();
+                        if !ip.is_empty()
+                            && (is_host_network || !ip.starts_with("127."))
+                            && !nameservers.iter().any(|x| x == ip)
+                        {
+                            nameservers.push(ip.to_string());
+                        }
+                    } else if let Some(rest) = trimmed.strip_prefix("search ") {
+                        for dom in rest.split_whitespace() {
+                            if !searches.iter().any(|x| x == dom) {
+                                searches.push(dom.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if nameservers.is_empty() && !is_host_network {
+                nameservers.push(cluster_dns.to_string());
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(c) = cfg {
+        if let Some(arr) = c.get("nameservers").and_then(|v| v.as_array()) {
+            for n in arr.iter().filter_map(|v| v.as_str()) {
+                if !nameservers.iter().any(|x| x == n) {
+                    nameservers.push(n.to_string());
+                }
+            }
+        }
+        if let Some(arr) = c.get("searches").and_then(|v| v.as_array()) {
+            for s in arr.iter().filter_map(|v| v.as_str()) {
+                if !searches.iter().any(|x| x == s) {
+                    searches.push(s.to_string());
+                }
+            }
+        }
+        if let Some(arr) = c.get("options").and_then(|v| v.as_array()) {
+            for o in arr.iter().filter_map(|v| v.as_object()) {
+                if let Some(oname) = o.get("name").and_then(|v| v.as_str()) {
+                    let entry = match o.get("value").and_then(|v| v.as_str()) {
+                        Some(val) if !val.is_empty() => format!("{oname}:{val}"),
+                        _ => oname.to_string(),
+                    };
+                    options.retain(|x| !x.starts_with(&format!("{oname}:")) && x != oname);
+                    options.push(entry);
+                }
+            }
+        }
+    }
+
+    let mut resolv_content = String::new();
+    if !searches.is_empty() {
+        resolv_content.push_str(&format!("search {}\n", searches.join(" ")));
+    }
+    for n in &nameservers {
+        resolv_content.push_str(&format!("nameserver {n}\n"));
+    }
+    if !options.is_empty() {
+        resolv_content.push_str(&format!("options {}\n", options.join(" ")));
+    }
+    resolv_content
+}
 #[cfg(test)]
 mod oci_tests {
     use super::*;
@@ -2401,5 +2448,33 @@ mod oci_tests {
             let mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o777);
         }
+    }
+
+    #[test]
+    fn render_pod_resolv_conf_injects_cluster_dns_for_cluster_first_and_respects_none() {
+        let cf = serde_json::json!({
+            "dnsPolicy": "ClusterFirst",
+            "namespace": "services-123",
+            "clusterDns": "10.96.0.10",
+            "dnsConfig": null
+        });
+        let out = render_pod_resolv_conf(&cf, false, Some("nameserver 127.0.0.53\n"));
+        assert!(out.contains("search services-123.svc.cluster.local svc.cluster.local cluster.local\n"));
+        assert!(out.contains("nameserver 10.96.0.10\n"));
+        assert!(!out.contains("127.0.0.53"));
+        assert!(out.contains("options ndots:5\n"));
+
+        let none = serde_json::json!({
+            "dnsPolicy": "None",
+            "namespace": "dns-9",
+            "clusterDns": "10.96.0.10",
+            "dnsConfig": {
+                "nameservers": ["1.2.3.4"],
+                "searches": ["custom.local"],
+                "options": [{"name": "ndots", "value": "2"}]
+            }
+        });
+        let out_none = render_pod_resolv_conf(&none, false, Some("nameserver 8.8.8.8\n"));
+        assert_eq!(out_none, "search custom.local\nnameserver 1.2.3.4\noptions ndots:2\n");
     }
 }

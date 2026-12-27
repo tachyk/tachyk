@@ -2373,20 +2373,24 @@ fn project_k8s_pod_to_native(
     let dns_policy = pod
         .get("spec")
         .and_then(|s| s.get("dnsPolicy"))
-        .and_then(Value::as_str);
+        .and_then(Value::as_str)
+        .unwrap_or("ClusterFirst");
     let dns_config = pod
         .get("spec")
         .and_then(|s| s.get("dnsConfig"))
         .and_then(Value::as_object);
-    if dns_config.is_some() || dns_policy == Some("None") {
-        let payload = json!({
-            "dnsPolicy": dns_policy.unwrap_or("ClusterFirst"),
-            "dnsConfig": dns_config.cloned().map(Value::Object).unwrap_or(Value::Null),
-            "namespace": ns,
-        });
-        if let Ok(raw) = serde_json::to_string(&payload) {
-            env.insert("TACHYK_DNS_CONFIG_JSON".to_string(), raw);
-        }
+    let cluster_dns = std::env::var("TACHYK_CLUSTER_DNS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "10.96.0.10".to_string());
+    let payload = json!({
+        "dnsPolicy": dns_policy,
+        "dnsConfig": dns_config.cloned().map(Value::Object).unwrap_or(Value::Null),
+        "namespace": ns,
+        "clusterDns": cluster_dns,
+    });
+    if let Ok(raw) = serde_json::to_string(&payload) {
+        env.insert("TACHYK_DNS_CONFIG_JSON".to_string(), raw);
     }
     if !resolved_containers.is_empty()
         && let Ok(cj) = serde_json::to_string(&resolved_containers)
