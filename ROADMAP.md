@@ -5,6 +5,7 @@ This roadmap lists what the open-source `tachyk` project has shipped and what co
 1. [Linux kernel performance and security](#1-linux-kernel-performance-and-security)
 2. [Disaster recovery, backups, and state operations](#2-disaster-recovery-backups-and-state-operations)
 3. [Conformance, security, and ecosystem](#3-conformance-security-and-ecosystem)
+4. [Networking and node connectivity](#4-networking-and-node-connectivity)
 
 Status labels:
 
@@ -101,6 +102,14 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 | CI/CD templates | Issue and pull request templates for the repository, and reusable workflow templates for projects that deploy `tachyk`. | Planned |
 | Built-in Prometheus `/metrics` | Prometheus metrics served directly by `tachyk serve` and `tachyk agent`, including kernel, cgroup v2, and PSI series. | Shipped |
 | Grafana dashboards | Published Grafana dashboards built on the built-in `/metrics` series. | Planned |
+
+## 4. Networking and node connectivity
+
+`tachyk` already supports a WireGuard overlay for pod networking (`tachyk join --overlay-mode wireguard`), where peers and endpoints are configured per node. The planned item below builds on that overlay. It is optional and off by default.
+
+| Area | Details | Status |
+| --- | --- | --- |
+| Optional node-to-node WireGuard auto-mesh | Automatic WireGuard key exchange during `tachyk join`: a joining node generates its key pair locally, sends only its public key to the control plane, and receives the current peer set. The control plane handles peer discovery and distributes endpoint updates when a node's address changes, so nodes in hybrid-cloud, on-premises, and edge environments reach each other over encrypted tunnels without manual peer configuration. An optional relay fallback forwards traffic through a control-plane node for nodes behind NAT that cannot reach each other directly. Scope limit: this is node-to-node connectivity only. It is not a full client VPN and does not include global relay networks, laptop clients, or exit nodes. Existing Tailscale or Headscale deployments stay compatible and can run alongside it. | Planned (optional) |
 
 ## Contributing
 
