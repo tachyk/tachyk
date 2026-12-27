@@ -577,9 +577,15 @@ async fn oidc_sso_rbac_group_enforcement_and_live_key_rotation() {
             "exp": now + 600,
         }),
     );
-    let mut tampered_jwt = alice_jwt.clone();
-    let last_ch = tampered_jwt.pop().unwrap();
-    tampered_jwt.push(if last_ch == 'A' { 'B' } else { 'A' });
+    let jwt_parts: Vec<&str> = alice_jwt.split('.').collect();
+    let mut sig_bytes = URL_SAFE_NO_PAD.decode(jwt_parts[2]).unwrap();
+    sig_bytes[0] ^= 0xff;
+    let tampered_jwt = format!(
+        "{}.{}.{}",
+        jwt_parts[0],
+        jwt_parts[1],
+        URL_SAFE_NO_PAD.encode(&sig_bytes)
+    );
 
     for bad_tok in [
         expired_jwt,

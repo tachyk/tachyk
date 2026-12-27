@@ -1124,10 +1124,16 @@ mod tests {
             Err(OidcError::MissingClaim(_))
         ));
 
-        // 8. Reject tampered signature
-        let mut tampered = tok_rsa.clone();
-        let last = tampered.pop().unwrap();
-        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        // 8. Reject tampered signature (flip first byte of decoded signature so base64url stays valid)
+        let parts: Vec<&str> = tok_rsa.split('.').collect();
+        let mut sig_bytes = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        sig_bytes[0] ^= 0xff;
+        let tampered = format!(
+            "{}.{}.{}",
+            parts[0],
+            parts[1],
+            URL_SAFE_NO_PAD.encode(&sig_bytes)
+        );
         assert!(matches!(
             auth.verify_token_at(&tampered, now).await,
             Err(OidcError::InvalidSignature)
