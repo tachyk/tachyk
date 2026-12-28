@@ -787,39 +787,6 @@
     "    targetPort: 80"
   ].join("\n");
 
-  var DEMO_NS_YAML = [
-    "apiVersion: v1",
-    "kind: ConfigMap",
-    "metadata:",
-    "  name: app-config",
-    "  namespace: staging",
-    "data:",
-    "  LOG_LEVEL: info",
-    "  REGION: eu-central",
-    "---",
-    "apiVersion: apps/v1",
-    "kind: Deployment",
-    "metadata:",
-    "  name: api",
-    "  namespace: staging",
-    "  labels:",
-    "    tier: backend",
-    "spec:",
-    "  replicas: 2",
-    "  selector:",
-    "    matchLabels:",
-    "      app: api",
-    "  template:",
-    "    metadata:",
-    "      labels:",
-    "        app: api",
-    "        tier: backend",
-    "    spec:",
-    "      containers:",
-    "      - name: api",
-    "        image: nginx:1.27"
-  ].join("\n");
-
   var CONFIGMAP_YAML = [
     "apiVersion: v1",
     "kind: ConfigMap",
@@ -830,140 +797,508 @@
     "  MODE: production"
   ].join("\n");
 
+  var TENANT_A_YAML = [
+    "apiVersion: v1",
+    "kind: Secret",
+    "metadata:",
+    "  name: tenant-a-db",
+    "type: Opaque",
+    "stringData:",
+    "  DATABASE_URL: postgres://tenant-a@db.internal/billing",
+    "---",
+    "apiVersion: apps/v1",
+    "kind: Deployment",
+    "metadata:",
+    "  name: billing-api",
+    "spec:",
+    "  replicas: 2",
+    "  selector:",
+    "    matchLabels:",
+    "      app: billing-api",
+    "  template:",
+    "    metadata:",
+    "      labels:",
+    "        app: billing-api",
+    "        tenant: acme",
+    "    spec:",
+    "      containers:",
+    "      - name: billing-api",
+    "        image: nginx:1.27",
+    "---",
+    "apiVersion: v1",
+    "kind: Service",
+    "metadata:",
+    "  name: billing-api",
+    "spec:",
+    "  selector:",
+    "    app: billing-api",
+    "  ports:",
+    "  - port: 8080",
+    "    targetPort: 8080"
+  ].join("\n");
+
+  var PR_142_YAML = [
+    "apiVersion: apps/v1",
+    "kind: Deployment",
+    "metadata:",
+    "  name: frontend-pr142",
+    "spec:",
+    "  replicas: 1",
+    "  selector:",
+    "    matchLabels:",
+    "      app: frontend-pr142",
+    "  template:",
+    "    metadata:",
+    "      labels:",
+    "        app: frontend-pr142",
+    "        pr: \"142\"",
+    "    spec:",
+    "      containers:",
+    "      - name: web",
+    "        image: nginx:1.27",
+    "---",
+    "apiVersion: v1",
+    "kind: Service",
+    "metadata:",
+    "  name: frontend-pr142",
+    "spec:",
+    "  selector:",
+    "    app: frontend-pr142",
+    "  ports:",
+    "  - port: 80",
+    "    targetPort: 80"
+  ].join("\n");
+
+  var PROD_STACK_YAML = [
+    "apiVersion: v1",
+    "kind: ConfigMap",
+    "metadata:",
+    "  name: checkout-config",
+    "  namespace: prod",
+    "data:",
+    "  CURRENCY: EUR",
+    "  TIMEOUT_MS: \"2500\"",
+    "---",
+    "apiVersion: v1",
+    "kind: Secret",
+    "metadata:",
+    "  name: stripe-keys",
+    "  namespace: prod",
+    "type: Opaque",
+    "stringData:",
+    "  WEBHOOK_SECRET: whsec_live_demo_key",
+    "---",
+    "apiVersion: apps/v1",
+    "kind: Deployment",
+    "metadata:",
+    "  name: checkout-api",
+    "  namespace: prod",
+    "spec:",
+    "  replicas: 2",
+    "  selector:",
+    "    matchLabels:",
+    "      app: checkout-api",
+    "  template:",
+    "    metadata:",
+    "      labels:",
+    "        app: checkout-api",
+    "        env: prod",
+    "    spec:",
+    "      containers:",
+    "      - name: checkout-api",
+    "        image: nginx:1.27",
+    "        ports:",
+    "        - containerPort: 8080",
+    "---",
+    "apiVersion: v1",
+    "kind: Service",
+    "metadata:",
+    "  name: checkout-api",
+    "  namespace: prod",
+    "spec:",
+    "  selector:",
+    "    app: checkout-api",
+    "  ports:",
+    "  - port: 80",
+    "    targetPort: 8080"
+  ].join("\n");
+
+  var SECURE_POLICY_YAML = [
+    "apiVersion: v1",
+    "kind: ResourceQuota",
+    "metadata:",
+    "  name: secure-app-quota",
+    "  namespace: secure-app",
+    "spec:",
+    "  hard:",
+    "    pods: \"4\"",
+    "---",
+    "apiVersion: rbac.authorization.k8s.io/v1",
+    "kind: Role",
+    "metadata:",
+    "  name: pod-reader",
+    "  namespace: secure-app",
+    "rules:",
+    "- apiGroups: [\"\"]",
+    "  resources: [\"pods\", \"services\"]",
+    "  verbs: [\"get\", \"list\", \"watch\"]",
+    "---",
+    "apiVersion: rbac.authorization.k8s.io/v1",
+    "kind: RoleBinding",
+    "metadata:",
+    "  name: read-pods-binding",
+    "  namespace: secure-app",
+    "subjects:",
+    "- kind: User",
+    "  name: app-auditor",
+    "  apiGroup: rbac.authorization.k8s.io",
+    "roleRef:",
+    "  kind: Role",
+    "  name: pod-reader",
+    "  apiGroup: rbac.authorization.k8s.io"
+  ].join("\n");
+
+  var INSECURE_POD_YAML = [
+    "apiVersion: v1",
+    "kind: Pod",
+    "metadata:",
+    "  name: insecure-debug",
+    "  namespace: secure-app",
+    "spec:",
+    "  containers:",
+    "  - name: root-shell",
+    "    image: nginx:1.27",
+    "    securityContext:",
+    "      privileged: true",
+    "      runAsUser: 0"
+  ].join("\n");
+
+  var HARDENED_POD_YAML = [
+    "apiVersion: v1",
+    "kind: Pod",
+    "metadata:",
+    "  name: hardened-api",
+    "  namespace: secure-app",
+    "  labels:",
+    "    app: hardened-api",
+    "spec:",
+    "  securityContext:",
+    "    runAsNonRoot: true",
+    "    runAsUser: 1000",
+    "    seccompProfile:",
+    "      type: RuntimeDefault",
+    "  containers:",
+    "  - name: api",
+    "    image: nginx:1.27",
+    "    securityContext:",
+    "      allowPrivilegeEscalation: false",
+    "      capabilities:",
+    "        drop:",
+    "        - ALL"
+  ].join("\n");
+
+  var BROKEN_SRE_YAML = [
+    "apiVersion: v1",
+    "kind: ResourceQuota",
+    "metadata:",
+    "  name: incident-quota",
+    "  namespace: incident",
+    "spec:",
+    "  hard:",
+    "    pods: \"2\"",
+    "---",
+    "apiVersion: apps/v1",
+    "kind: Deployment",
+    "metadata:",
+    "  name: payments-api",
+    "  namespace: incident",
+    "spec:",
+    "  replicas: 4",
+    "  selector:",
+    "    matchLabels:",
+    "      app: payments-api",
+    "  template:",
+    "    metadata:",
+    "      labels:",
+    "        app: payments-api",
+    "    spec:",
+    "      containers:",
+    "      - name: payments-api",
+    "        image: nginx:1.27",
+    "        envFrom:",
+    "        - secretRef:",
+    "            name: payments-db-secret",
+    "---",
+    "apiVersion: v1",
+    "kind: Service",
+    "metadata:",
+    "  name: payments-api",
+    "  namespace: incident",
+    "spec:",
+    "  selector:",
+    "    app: payment-api",
+    "  ports:",
+    "  - port: 80",
+    "    targetPort: 8080"
+  ].join("\n");
+
+  var FIXED_SRE_YAML = [
+    "apiVersion: v1",
+    "kind: Secret",
+    "metadata:",
+    "  name: payments-db-secret",
+    "  namespace: incident",
+    "type: Opaque",
+    "stringData:",
+    "  DB_URL: postgres://payments@db.internal/ledger",
+    "---",
+    "apiVersion: v1",
+    "kind: ResourceQuota",
+    "metadata:",
+    "  name: incident-quota",
+    "  namespace: incident",
+    "spec:",
+    "  hard:",
+    "    pods: \"2\"",
+    "---",
+    "apiVersion: apps/v1",
+    "kind: Deployment",
+    "metadata:",
+    "  name: payments-api",
+    "  namespace: incident",
+    "spec:",
+    "  replicas: 2",
+    "  selector:",
+    "    matchLabels:",
+    "      app: payments-api",
+    "  template:",
+    "    metadata:",
+    "      labels:",
+    "        app: payments-api",
+    "    spec:",
+    "      containers:",
+    "      - name: payments-api",
+    "        image: nginx:1.27",
+    "        envFrom:",
+    "        - secretRef:",
+    "            name: payments-db-secret",
+    "---",
+    "apiVersion: v1",
+    "kind: Service",
+    "metadata:",
+    "  name: payments-api",
+    "  namespace: incident",
+    "spec:",
+    "  selector:",
+    "    app: payments-api",
+    "  ports:",
+    "  - port: 80",
+    "    targetPort: 8080"
+  ].join("\n");
+
   var SCENARIOS = [
     {
-      id: "k8s-basics",
-      title: "Kubernetes Basics on tachyk",
+      id: "multi-tenant-cells",
+      title: "1. Multi-Tenant SaaS & PR Previews (tachyk cell)",
       steps: [
         {
-          title: "Inspect the Cluster",
+          title: "Provision Isolated Tenant & Preview Cells",
           blocks: [
-            { type: "p", text: "This lab provisions an isolated tachyk Cell with its own SQLite/WAL store and Kubernetes API server. Every command runs against your live session Cell." },
-            { type: "p", text: "Start by checking the cluster version and control-plane info. Click any command block below to execute it directly in the terminal." },
-            { type: "cmd", command: "kubectl version" },
-            { type: "cmd", command: "kubectl cluster-info" },
-            { type: "cmd", command: "kubectl get namespaces" },
-            { type: "note", text: "You can also type commands directly in Terminal 1. Press Tab for completion or Up/Down arrows for command history." }
-          ]
-        },
-        {
-          title: "Deploy an NGINX Workload",
-          blocks: [
-            { type: "p", text: "Apply a multi-document YAML manifest containing a Deployment and a ClusterIP Service using <code>kubectl apply -f -</code>." },
-            { type: "cmd", command: "kubectl apply -f -", manifest: NGINX_YAML, display: "kubectl apply -f -\n" + NGINX_YAML },
-            { type: "p", text: "Verify that the Deployment, ReplicaSet, Pod, and Service were created in the default namespace:" },
-            { type: "cmd", command: "kubectl get all" }
-          ]
-        },
-        {
-          title: "Scale the Deployment",
-          blocks: [
-            { type: "p", text: "Scale the <code>nginx</code> Deployment from 1 replica to 3 replicas and inspect the resulting Pods." },
-            { type: "cmd", command: "kubectl scale deployment/nginx --replicas=3" },
-            { type: "cmd", command: "kubectl get pods -o wide" },
-            { type: "p", text: "You can also open the <code>Cluster</code> tab on the right at any time to inspect live Pods, Deployments, Services, and Events." }
-          ]
-        },
-        {
-          title: "Inspect Events and Describe Resources",
-          blocks: [
-            { type: "p", text: "Inspect the detailed state of the <code>nginx</code> Deployment and review the recent cluster events." },
-            { type: "cmd", command: "kubectl describe deployment nginx" },
-            { type: "cmd", command: "kubectl get events" },
-            { type: "cmd", command: "kubectl get pods -l app=nginx -o name" }
-          ]
-        },
-        {
-          title: "Clean Up Resources",
-          blocks: [
-            { type: "p", text: "Remove the Deployment and Service to return the default namespace to a clean state." },
-            { type: "cmd", command: "kubectl delete deployment nginx" },
-            { type: "cmd", command: "kubectl delete service nginx" },
-            { type: "cmd", command: "kubectl get all" },
-            { type: "note", text: "Completed this scenario. Use Continue to move to the next scenario on tachyk Cells, snapshots, and cloning." }
-          ]
-        }
-      ]
-    },
-    {
-      id: "tachyk-cells",
-      title: "tachyk Cells: Snapshots & Clones",
-      steps: [
-        {
-          title: "Inspect Your tachyk Cell",
-          blocks: [
-            { type: "p", text: "A tachyk Cell is a lightweight virtual sub-cluster with isolated storage and an independent Kubernetes API endpoint. Cells start in milliseconds and support instant snapshots, cloning, and auto-sleep." },
-            { type: "cmd", command: "tachyk cell status" },
+            { type: "p", text: "Each <code>tachyk cell</code> is a complete virtual Kubernetes control plane with its own SQLite/WAL store and dedicated API endpoint. Provision two customer tenants and an ephemeral pull-request preview cluster in milliseconds:" },
+            { type: "cmd", command: "tachyk cell create tenant-a" },
+            { type: "cmd", command: "tachyk cell create tenant-b" },
+            { type: "cmd", command: "tachyk cell create pr-142" },
             { type: "cmd", command: "tachyk cell ls" }
           ]
         },
         {
-          title: "Seed Workload State",
+          title: "Deploy Workloads into Separate Cells",
           blocks: [
-            { type: "p", text: "Deploy a workload inside your active Cell so there is real state to snapshot and clone." },
-            { type: "cmd", command: "kubectl apply -f -", manifest: NGINX_YAML, display: "kubectl apply -f -\n" + NGINX_YAML },
-            { type: "cmd", command: "kubectl scale deployment/nginx --replicas=2" },
-            { type: "cmd", command: "kubectl get deployments,pods" }
+            { type: "p", text: "Use <code>kubectl --cell &lt;name&gt;</code> to target each isolated control plane directly. Deploy a billing service and database secret into <code>tenant-a</code>, and a preview deployment into <code>pr-142</code>:" },
+            { type: "cmd", command: "kubectl --cell tenant-a apply -f -", manifest: TENANT_A_YAML, display: "kubectl --cell tenant-a apply -f -\n" + TENANT_A_YAML },
+            { type: "cmd", command: "kubectl --cell pr-142 apply -f -", manifest: PR_142_YAML, display: "kubectl --cell pr-142 apply -f -\n" + PR_142_YAML }
           ]
         },
         {
-          title: "Snapshot and Clone the Cell",
+          title: "Verify Strict Tenant Isolation",
           blocks: [
-            { type: "p", text: "Create a point-in-time snapshot of your Cell state and clone it into a second isolated Cell." },
-            { type: "cmd", command: "tachyk cell snapshot baseline" },
-            { type: "cmd", command: "tachyk cell clone staging-clone" },
+            { type: "p", text: "Query each Cell independently. Notice that <code>tenant-b</code> sees zero resources or secrets from <code>tenant-a</code>, and <code>pr-142</code> runs in complete isolation:" },
+            { type: "cmd", command: "kubectl --cell tenant-a get deployments,pods,secrets" },
+            { type: "cmd", command: "kubectl --cell tenant-b get deployments,pods,secrets" },
+            { type: "cmd", command: "kubectl --cell pr-142 get deployments,pods" },
+            { type: "cmd", command: "tachyk cell status tenant-a" }
+          ]
+        },
+        {
+          title: "Tear Down Ephemeral Cells",
+          blocks: [
+            { type: "p", text: "When a PR merges or a tenant environment finishes, delete its Cell cleanly in one command:" },
+            { type: "cmd", command: "tachyk cell rm pr-142" },
+            { type: "cmd", command: "tachyk cell rm tenant-a" },
+            { type: "cmd", command: "tachyk cell rm tenant-b" },
             { type: "cmd", command: "tachyk cell ls" },
-            { type: "note", text: "Cloned Cells inherit the full Kubernetes API state without disturbing the original Cell." }
-          ]
-        },
-        {
-          title: "Sleep and Wake a Cell",
-          blocks: [
-            { type: "p", text: "Idle Cells can sleep to release memory and wake automatically on the next API request. Trigger sleep and wake explicitly:" },
-            { type: "cmd", command: "tachyk cell sleep" },
-            { type: "cmd", command: "tachyk cell status" },
-            { type: "cmd", command: "tachyk cell wake" },
-            { type: "cmd", command: "kubectl get pods" }
+            { type: "note", text: "All three sub-cells and their stores were removed cleanly without disturbing your primary session Cell." }
           ]
         }
       ]
     },
     {
-      id: "namespaces-kubeconfig",
-      title: "Namespaces, YAML & Kubeconfig",
+      id: "time-travel-recovery",
+      title: "2. Production Incident & Instant Time-Travel Recovery",
       steps: [
         {
-          title: "Create an Isolated Namespace",
+          title: "Deploy a Production Application Stack",
           blocks: [
-            { type: "p", text: "Create a dedicated <code>staging</code> namespace and verify all namespaces in the cluster." },
-            { type: "cmd", command: "kubectl create namespace staging" },
-            { type: "cmd", command: "kubectl get namespaces" }
+            { type: "p", text: "Create a <code>prod</code> namespace and deploy a realistic application stack with a ConfigMap, Secret, 2-replica Deployment, and Service:" },
+            { type: "cmd", command: "kubectl create namespace prod" },
+            { type: "cmd", command: "kubectl apply -f -", manifest: PROD_STACK_YAML, display: "kubectl apply -f -\n" + PROD_STACK_YAML },
+            { type: "cmd", command: "kubectl get all,configmaps,secrets -n prod" }
           ]
         },
         {
-          title: "Apply Multi-Resource YAML",
+          title: "Capture a Point-in-Time Snapshot",
           blocks: [
-            { type: "p", text: "Apply a ConfigMap and Deployment into the <code>staging</code> namespace. You can also edit and apply custom manifests from the <code>YAML Editor</code> tab." },
-            { type: "cmd", command: "kubectl apply -f -", manifest: DEMO_NS_YAML, display: "kubectl apply -f -\n" + DEMO_NS_YAML },
-            { type: "cmd", command: "kubectl get all,configmaps -n staging" }
+            { type: "p", text: "Take a hardlinked point-in-time snapshot of the live Cell store before a risky maintenance window:" },
+            { type: "cmd", command: "tachyk cell snapshot pre-incident" },
+            { type: "cmd", command: "tachyk cell snapshots" }
           ]
         },
         {
-          title: "Query with Selectors and Output Formats",
+          title: "Simulate an Accidental Production Deletion",
           blocks: [
-            { type: "p", text: "Filter resources by label selector and inspect machine-readable YAML or JSON output." },
-            { type: "cmd", command: "kubectl get pods -n staging -l tier=backend" },
-            { type: "cmd", command: "kubectl get configmap app-config -n staging -o yaml" },
-            { type: "cmd", command: "kubectl api-resources" }
+            { type: "p", text: "Accidentally delete the production Deployment and its payment Secret, then inspect the resulting outage:" },
+            { type: "cmd", command: "kubectl delete deployment checkout-api -n prod" },
+            { type: "cmd", command: "kubectl delete secret stripe-keys -n prod" },
+            { type: "cmd", command: "kubectl get all,secrets -n prod" }
           ]
         },
         {
-          title: "Use Your Local kubectl",
+          title: "Forensic Clone & Instant Snapshot Restore",
           blocks: [
-            { type: "p", text: "Every playground session exposes an authenticated Kubernetes API proxy. Click the <code>Kubeconfig</code> button in the top bar to download a temporary kubeconfig file." },
-            { type: "p", text: "From your own terminal, run <code>kubectl --kubeconfig=&lt;file&gt; get pods -A</code> until the session timer expires." },
-            { type: "cmd", command: "kubectl get all -A" },
-            { type: "note", text: "When the session expires or you click Reset, the Cell and its kubeconfig token are permanently deleted." }
+            { type: "p", text: "First clone the snapshot into an isolated <code>forensics</code> Cell to inspect pre-incident state without touching production, then restore the primary Cell directly from <code>pre-incident</code> in milliseconds:" },
+            { type: "cmd", command: "tachyk cell clone forensics --from-snapshot=pre-incident" },
+            { type: "cmd", command: "kubectl --cell forensics get deployments,secrets,configmaps -n prod" },
+            { type: "cmd", command: "tachyk cell restore pre-incident" },
+            { type: "cmd", command: "kubectl get all,configmaps,secrets -n prod" },
+            { type: "cmd", command: "tachyk cell rm forensics" },
+            { type: "note", text: "Every production resource (Deployment, Pods, Secret, ConfigMap, Service) was restored directly from the hardlinked snapshot store." }
+          ]
+        }
+      ]
+    },
+    {
+      id: "live-benchmark",
+      title: "3. Live Control-Plane Speed & OpenMetrics Inspection",
+      steps: [
+        {
+          title: "Inspect Baseline Control Plane",
+          blocks: [
+            { type: "p", text: "Instead of static benchmark claims, run real HTTP API load directly inside your own isolated tachyk Cell and measure actual wall-clock latency." },
+            { type: "cmd", command: "kubectl version" },
+            { type: "cmd", command: "tachyk cell status" }
+          ]
+        },
+        {
+          title: "Run a 200-Call Live CRUD Benchmark",
+          blocks: [
+            { type: "p", text: "<code>tachyk bench 50</code> executes 50 full cycles of real <code>POST</code>, <code>GET</code>, <code>PATCH</code>, and <code>DELETE</code> calls (200 live HTTP requests against your Cell API server) and computes real min/p50/p95/p99/max latencies:" },
+            { type: "cmd", command: "tachyk bench 50" }
+          ]
+        },
+        {
+          title: "Run a 400-Call Burst",
+          blocks: [
+            { type: "p", text: "Double the burst to 100 full CRUD cycles (400 live API calls) to observe tail latency and sustained throughput:" },
+            { type: "cmd", command: "tachyk bench 100" }
+          ]
+        },
+        {
+          title: "Inspect Live OpenMetrics / Prometheus Telemetry",
+          blocks: [
+            { type: "p", text: "tachyk exposes native OpenMetrics/Prometheus counters directly from the control plane with no external exporter daemon. Open the live Metrics view in the Cluster tab to inspect the counters incremented by your benchmark:" },
+            { type: "cluster", res: "metrics", label: "Open Cluster -> Metrics (live /metrics exposition)" },
+            { type: "note", text: "Click Refresh in the Cluster tab after running additional commands to see the live counters update." }
+          ]
+        }
+      ]
+    },
+    {
+      id: "security-hardening",
+      title: "4. Live Security Hardening (PodSecurity: restricted + RBAC)",
+      steps: [
+        {
+          title: "Enforce PodSecurity restricted:latest",
+          blocks: [
+            { type: "p", text: "Create a dedicated <code>secure-app</code> namespace and enforce the Kubernetes <code>restricted:latest</code> Pod Security Standard via namespace labels:" },
+            { type: "cmd", command: "kubectl create namespace secure-app" },
+            { type: "cmd", command: "kubectl label namespace secure-app pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/enforce-version=latest" },
+            { type: "cmd", command: "kubectl get namespace secure-app -o yaml" }
+          ]
+        },
+        {
+          title: "Attach ResourceQuota and Least-Privilege RBAC",
+          blocks: [
+            { type: "p", text: "Apply a Pod <code>ResourceQuota</code> alongside a read-only <code>Role</code> and <code>RoleBinding</code> inside <code>secure-app</code>:" },
+            { type: "cmd", command: "kubectl apply -f -", manifest: SECURE_POLICY_YAML, display: "kubectl apply -f -\n" + SECURE_POLICY_YAML },
+            { type: "cmd", command: "kubectl get resourcequotas,roles,rolebindings -n secure-app" }
+          ]
+        },
+        {
+          title: "Test Admission Against an Insecure Pod",
+          blocks: [
+            { type: "p", text: "Submit an intentionally insecure Pod with <code>privileged: true</code> and <code>runAsUser: 0</code>. Watch PodSecurity Admission reject it live with real policy violation details:" },
+            { type: "cmd", command: "kubectl apply -f -", manifest: INSECURE_POD_YAML, display: "kubectl apply -f -\n" + INSECURE_POD_YAML },
+            { type: "note", text: "The 403 Forbidden error is returned directly by tachyk's Kubernetes PodSecurity Admission controller." }
+          ]
+        },
+        {
+          title: "Harden the Pod in YAML Editor & Verify",
+          blocks: [
+            { type: "p", text: "Open a hardened Pod manifest in the <code>YAML Editor</code> tab (<code>runAsNonRoot: true</code>, <code>allowPrivilegeEscalation: false</code>, <code>capabilities.drop: [ALL]</code>, <code>seccompProfile.type: RuntimeDefault</code>), inspect or modify it, and click <strong>Apply to Cell</strong>:" },
+            { type: "editor", yaml: HARDENED_POD_YAML, label: "Load Hardened Pod Manifest into YAML Editor" },
+            { type: "p", text: "After applying from the YAML Editor, verify the hardened Pod is accepted and running alongside the quota and RBAC rules:" },
+            { type: "cmd", command: "kubectl get pods,resourcequotas,roles,rolebindings -n secure-app" }
+          ]
+        }
+      ]
+    },
+    {
+      id: "sre-breakfix",
+      title: "5. SRE Break-Fix Challenge (with Live Verify)",
+      steps: [
+        {
+          title: "Deploy the Broken Incident Stack",
+          blocks: [
+            { type: "p", text: "Create namespace <code>incident</code> and deploy a broken multi-resource workload with three planted defects: a quota overflow, a Service selector typo, and a missing Secret." },
+            { type: "cmd", command: "kubectl create namespace incident" },
+            { type: "cmd", command: "kubectl apply -f -", manifest: BROKEN_SRE_YAML, display: "kubectl apply -f -\n" + BROKEN_SRE_YAML }
+          ]
+        },
+        {
+          title: "Diagnose the Failures",
+          blocks: [
+            { type: "p", text: "Inspect the live state and run the automated verifier to see exactly which checks are currently failing:" },
+            { type: "cmd", command: "kubectl get all,secrets,resourcequotas -n incident" },
+            { type: "cmd", command: "kubectl describe service payments-api -n incident" },
+            { type: "cmd", command: "kubectl describe deployment payments-api -n incident" },
+            { type: "cmd", command: "tachyk verify sre-breakfix" }
+          ]
+        },
+        {
+          title: "Repair the Manifest in YAML Editor",
+          blocks: [
+            { type: "p", text: "Load the broken manifest into the <code>YAML Editor</code> tab and fix all three defects: (1) add <code>Secret/payments-db-secret</code> with a key in <code>stringData</code>, (2) fix <code>Service/payments-api</code> selector to <code>app: payments-api</code>, and (3) reduce <code>Deployment/payments-api</code> to <code>replicas: 2</code> to fit <code>incident-quota</code>. Then click <strong>Apply to Cell</strong>." },
+            { type: "editor", yaml: BROKEN_SRE_YAML, label: "Load Broken Manifest into YAML Editor (Fix It Yourself)" },
+            { type: "editor", yaml: FIXED_SRE_YAML, label: "Load Complete Fixed Manifest into YAML Editor (Solution)" }
+          ]
+        },
+        {
+          title: "Verify the Live Fix",
+          blocks: [
+            { type: "p", text: "Run <code>tachyk verify sre-breakfix</code> to validate the live API state in namespace <code>incident</code>. All four checks must pass:" },
+            { type: "cmd", command: "tachyk verify sre-breakfix" },
+            { type: "cmd", command: "kubectl get all,secrets,resourcequotas -n incident" },
+            { type: "note", text: "You can also download a temporary kubeconfig from the top bar to connect your local kubectl directly to this Cell." }
           ]
         }
       ]
@@ -979,23 +1314,36 @@
     "kubectl get namespaces",
     "kubectl get events",
     "kubectl get nodes",
+    "kubectl get resourcequotas",
+    "kubectl get roles",
+    "kubectl get rolebindings",
     "kubectl get all",
     "kubectl get all -A",
+    "kubectl --cell ",
     "kubectl describe deployment ",
+    "kubectl describe service ",
     "kubectl describe pod ",
     "kubectl scale deployment/nginx --replicas=3",
+    "kubectl label namespace ",
     "kubectl delete deployment ",
     "kubectl delete service ",
     "kubectl create namespace ",
     "kubectl version",
     "kubectl cluster-info",
     "kubectl api-resources",
+    "tachyk cell create ",
+    "tachyk cell rm ",
     "tachyk cell status",
     "tachyk cell ls",
     "tachyk cell snapshot ",
+    "tachyk cell snapshots",
     "tachyk cell clone ",
+    "tachyk cell restore ",
     "tachyk cell sleep",
     "tachyk cell wake",
+    "tachyk bench 50",
+    "tachyk bench 100",
+    "tachyk verify sre-breakfix",
     "help",
     "clear"
   ];
@@ -1287,6 +1635,84 @@
         n.className = "note-box";
         n.textContent = blk.text;
         body.appendChild(n);
+      } else if (blk.type === "editor") {
+        var ebox = document.createElement("div");
+        ebox.className = "exec-block";
+        ebox.setAttribute("role", "button");
+        ebox.setAttribute("tabindex", "0");
+        ebox.title = "Click to load into YAML Editor";
+
+        var ehead = document.createElement("div");
+        ehead.className = "exec-head";
+        var ehint = document.createElement("span");
+        ehint.className = "exec-hint";
+        ehint.textContent = "Click to open in YAML Editor";
+        ehead.appendChild(ehint);
+
+        var epre = document.createElement("pre");
+        epre.className = "exec-code";
+        epre.textContent = blk.label || "Open manifest in YAML Editor";
+
+        ebox.appendChild(ehead);
+        ebox.appendChild(epre);
+
+        var openEd = function () {
+          ebox.classList.add("ran");
+          ehint.textContent = "Loaded in YAML Editor";
+          $("yaml-editor").value = blk.yaml || "";
+          switchPane("editor");
+          $("yaml-editor").focus();
+          setTimeout(function () { ehint.textContent = "Click to open in YAML Editor"; }, 1400);
+        };
+        ebox.addEventListener("click", openEd);
+        ebox.addEventListener("keydown", function (ev) {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            openEd();
+          }
+        });
+        body.appendChild(ebox);
+      } else if (blk.type === "cluster") {
+        var cbox = document.createElement("div");
+        cbox.className = "exec-block";
+        cbox.setAttribute("role", "button");
+        cbox.setAttribute("tabindex", "0");
+        cbox.title = "Click to open Cluster tab";
+
+        var chead = document.createElement("div");
+        chead.className = "exec-head";
+        var chint = document.createElement("span");
+        chint.className = "exec-hint";
+        chint.textContent = "Click to inspect";
+        chead.appendChild(chint);
+
+        var cpre = document.createElement("pre");
+        cpre.className = "exec-code";
+        cpre.textContent = blk.label || "Open Cluster tab";
+
+        cbox.appendChild(chead);
+        cbox.appendChild(cpre);
+
+        var openCl = function () {
+          cbox.classList.add("ran");
+          chint.textContent = "Opened";
+          if (blk.res) {
+            activeRes = blk.res;
+            Array.prototype.forEach.call(document.querySelectorAll("#res-tabs .res-btn"), function (x) {
+              x.classList.toggle("active", x.getAttribute("data-res") === activeRes);
+            });
+          }
+          switchPane("cluster");
+          setTimeout(function () { chint.textContent = "Click to inspect"; }, 1400);
+        };
+        cbox.addEventListener("click", openCl);
+        cbox.addEventListener("keydown", function (ev) {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            openCl();
+          }
+        });
+        body.appendChild(cbox);
       } else if (blk.type === "cmd") {
         var box = document.createElement("div");
         box.className = "exec-block";
