@@ -1,6 +1,6 @@
 # Browser Playground (`tachyk playground serve`)
 
-`tachyk playground serve` runs a small HTTP server that gives each visitor an ephemeral, isolated Kubernetes sandbox backed by a real [`tachyk cell`](cells.md). The server embeds a dark, dependency-free web UI and exposes a JSON API used by that UI. The public deployment is available at [play.tachyk.dev](https://play.tachyk.dev).
+`tachyk playground serve` runs a small HTTP server that gives each visitor an ephemeral, isolated Kubernetes sandbox backed by a real [`tachyk cell`](cells.md). The server embeds a dependency-free split-pane interactive web UI (guided scenario pane on the left, live terminal / YAML editor / cluster resource tabs on the right) and exposes a JSON API used by that UI. The public deployment is available at [play.tachyk.dev](https://play.tachyk.dev).
 
 ## Quick Start
 
@@ -12,7 +12,7 @@ tachyk playground serve
 xdg-open http://127.0.0.1:8787/
 ```
 
-Click **Launch Sandbox**. The server creates a dedicated Cell for the session in well under a second and returns a `session_id`, the `cell_name`, and `expires_at`.
+Opening the page automatically provisions a dedicated Cell for the session in well under a second and connects **Terminal 1** to it. Click any command block in the left guide to execute it directly in the terminal, or type commands interactively.
 
 ## How It Works
 
@@ -40,7 +40,7 @@ Click **Launch Sandbox**. The server creates a dedicated Cell for the session in
 | `tachyk cell sleep`, `tachyk cell wake` | Suspend or resume the session Cell. |
 | `help`, `clear` | Show supported commands or clear the terminal. |
 
-The UI also offers one-click presets: **Deploy nginx**, **Scale to 3 replicas**, **Snapshot & Clone Cell**, and **Inspect OpenMetrics**.
+The UI also includes three interactive multi-step scenarios (**Kubernetes Basics on tachyk**, **tachyk Cells: Snapshots & Clones**, and **Namespaces, YAML & Kubeconfig**) with click-to-execute command blocks, a **YAML Editor** tab, and a **Cluster** resource/metrics tab.
 
 ## HTTP API
 
