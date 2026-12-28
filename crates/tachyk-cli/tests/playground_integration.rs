@@ -123,7 +123,11 @@ async fn playground_sessions_isolation_commands_and_proxy() {
         "UI must be served with a Content-Security-Policy"
     );
     let html = root.text().await.expect("html");
-    assert!(html.contains("Launch Sandbox"));
+    assert!(html.contains("Terminal 1"));
+    assert!(html.contains("Click to execute"));
+    assert!(html.contains("scenario-select"));
+    assert!(html.contains("YAML Editor"));
+    assert!(html.contains("Continue"));
     assert!(!html.to_lowercase().contains("console"));
 
     // 1. Two concurrent sessions, each backed by its own real Cell.

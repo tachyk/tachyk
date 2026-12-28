@@ -3,198 +3,762 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>tachyk playground - instant Kubernetes sandbox</title>
-<meta name="description" content="Launch an isolated tachyk Cell in your browser and try kubectl-compatible commands against a real Kubernetes API.">
+<title>tachyk playground - interactive Kubernetes lab</title>
+<meta name="description" content="Interactive Kubernetes playground backed by an isolated tachyk Cell.">
 <style>
   :root {
-    --bg: #0f0f0e;
-    --panel: #161614;
-    --panel-2: #1c1b19;
-    --ink: #eceae4;
-    --muted: #9b968c;
-    --rule: #2c2a26;
-    --accent: #e0703f;
-    --accent-ink: #1a0d07;
-    --ok: #7fbf7f;
-    --warn: #e0b15a;
-    --bad: #e07070;
+    --hdr-bg: #1e242b;
+    --hdr-border: #111519;
+    --hdr-ink: #e6edf3;
+    --hdr-muted: #9aa4b0;
+    --hdr-ctrl: #2b333c;
+    --hdr-ctrl-border: #3c4652;
+
+    --left-bg: #ffffff;
+    --left-sub: #f8f9fa;
+    --left-ink: #212529;
+    --left-muted: #57606a;
+    --left-border: #dee2e6;
+
+    --cmd-bg: #f1f3f5;
+    --cmd-hover: #e9ecef;
+    --cmd-border: #d0d7de;
+
+    --green: #2e8540;
+    --green-hover: #256e34;
+    --blue: #0969da;
+
+    --tab-strip: #252a30;
+    --tab-inactive: #1d2227;
+    --tab-border: #15191e;
+    --term-bg: #0d1117;
+    --term-ink: #e6edf3;
+    --term-muted: #8b949e;
+    --term-green: #3fb950;
+    --term-blue: #58a6ff;
+    --term-amber: #d29922;
+    --term-red: #f85149;
+
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --hdr-h: 42px;
   }
+
   * { box-sizing: border-box; }
-  html, body { margin: 0; background: var(--bg); color: var(--ink); }
-  body { font-family: var(--sans); font-size: 14px; line-height: 1.55; min-height: 100vh; display: flex; flex-direction: column; }
-  a { color: var(--accent); text-decoration: none; }
-  a:hover { text-decoration: underline; }
-  code, pre, .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
-  header {
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px;
-    padding: 14px 22px; border-bottom: 1px solid var(--rule);
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+    font-family: var(--sans);
+    font-size: 14px;
+    background: var(--term-bg);
+    color: var(--left-ink);
   }
-  .brand { display: inline-flex; align-items: baseline; gap: 10px; color: var(--ink); }
-  .brand:hover { text-decoration: none; }
-  .brand-name { font-family: var(--mono); font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
-  .brand-sub { font-family: var(--mono); font-size: 12px; color: var(--muted); }
-  nav { display: flex; flex-wrap: wrap; gap: 16px; font-size: 13px; }
-  nav a { color: var(--muted); }
-  nav a:hover { color: var(--accent); }
-  main { flex: 1; padding: 18px 22px 28px; max-width: 1440px; width: 100%; margin: 0 auto; }
-  button {
-    font: inherit; border: 1px solid var(--rule); background: var(--panel-2); color: var(--ink);
-    padding: 6px 12px; border-radius: 4px;
+
+  /* Top header bar */
+  .topbar {
+    height: var(--hdr-h);
+    background: var(--hdr-bg);
+    border-bottom: 1px solid var(--hdr-border);
+    color: var(--hdr-ink);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 14px;
+    gap: 12px;
+    user-select: none;
   }
-  button:hover:not(:disabled) { border-color: var(--muted); }
-  button:disabled { opacity: 0.45; }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-  button.primary:hover:not(:disabled) { filter: brightness(1.08); }
-  .hero { max-width: 760px; margin: 8vh auto 0; text-align: left; }
-  .hero h1 { font-size: 28px; line-height: 1.25; margin: 0 0 12px; font-weight: 600; letter-spacing: -0.015em; }
-  .hero p { color: var(--muted); margin: 0 0 14px; }
-  .hero ul { color: var(--muted); padding-left: 18px; margin: 0 0 22px; }
-  .hero .primary { font-size: 16px; padding: 11px 20px; }
-  .msg { color: var(--bad); min-height: 1.4em; margin-top: 12px; font-size: 13px; }
-  .toolbar {
-    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 14px;
-    border: 1px solid var(--rule); background: var(--panel); border-radius: 6px; margin-bottom: 14px;
+  .topbar-left, .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
   }
-  .toolbar .kv { display: inline-flex; gap: 6px; align-items: baseline; font-size: 13px; }
-  .toolbar .k { color: var(--muted); }
-  .toolbar .spacer { flex: 1; }
-  .pill { font-family: var(--mono); font-size: 12px; padding: 1px 7px; border: 1px solid var(--rule); border-radius: 999px; }
-  .pill.running { color: var(--ok); border-color: #2f4a2f; }
-  .pill.sleeping { color: var(--warn); border-color: #4d4026; }
-  .grid { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: 14px; }
-  @media (max-width: 960px) { .grid { grid-template-columns: minmax(0, 1fr); } }
-  .card { border: 1px solid var(--rule); background: var(--panel); border-radius: 6px; display: flex; flex-direction: column; min-width: 0; }
-  .card h2 { font-size: 13px; font-weight: 600; margin: 0; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
-  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--rule); }
-  .presets { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px 14px; border-bottom: 1px solid var(--rule); }
-  .presets button { font-size: 13px; }
-  #term { flex: 1; min-height: 380px; max-height: 62vh; overflow: auto; padding: 12px 14px; font-family: var(--mono); font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
-  .line-cmd { color: var(--ink); }
-  .line-cmd::before { content: "$ "; color: var(--accent); }
-  .line-out { color: #cfccc4; margin: 2px 0 10px; }
-  .line-err { color: var(--bad); margin: 2px 0 10px; }
-  .line-sys { color: var(--muted); margin: 2px 0 10px; font-style: italic; }
-  form.input { display: flex; border-top: 1px solid var(--rule); align-items: stretch; }
-  form.input .prompt { padding: 10px 0 10px 14px; color: var(--accent); font-family: var(--mono); }
-  #cmd {
-    flex: 1; resize: vertical; min-height: 42px; max-height: 240px; border: 0; outline: none; background: transparent; color: var(--ink);
-    font-family: var(--mono); font-size: 13px; padding: 10px 10px;
+  .brand {
+    font-family: var(--mono);
+    font-weight: 700;
+    font-size: 15px;
+    letter-spacing: -0.02em;
+    color: #ffffff;
+    text-decoration: none;
+    white-space: nowrap;
   }
-  form.input button { border: 0; border-left: 1px solid var(--rule); border-radius: 0; padding: 0 16px; }
-  .hint { padding: 6px 14px 10px; color: var(--muted); font-size: 12px; border-top: 1px solid var(--rule); }
-  .tabs { display: flex; flex-wrap: wrap; gap: 4px; }
-  .tabs button { padding: 3px 9px; font-size: 12px; background: transparent; }
-  .tabs button.active { background: var(--panel-2); border-color: var(--muted); }
-  .table-wrap { overflow: auto; padding: 4px 0 8px; }
-  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12.5px; }
-  th, td { text-align: left; padding: 6px 14px; border-bottom: 1px solid var(--rule); white-space: nowrap; }
-  th { color: var(--muted); font-weight: 500; font-size: 11.5px; letter-spacing: 0.04em; }
-  td.msg-cell { white-space: normal; }
-  .empty { color: var(--muted); padding: 14px; font-size: 13px; }
-  .status-running { color: var(--ok); }
-  .status-pending { color: var(--warn); }
-  .status-bad { color: var(--bad); }
-  pre.metrics { margin: 0; padding: 12px 14px; max-height: 62vh; overflow: auto; font-size: 12px; white-space: pre; }
-  footer { padding: 12px 22px; border-top: 1px solid var(--rule); color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; gap: 6px 18px; }
-  .hidden { display: none !important; }
+  .brand:hover { color: #ffffff; text-decoration: none; }
+  .sep {
+    width: 1px;
+    height: 18px;
+    background: var(--hdr-ctrl-border);
+    flex-shrink: 0;
+  }
+  .scenario-select {
+    background: var(--hdr-ctrl);
+    color: var(--hdr-ink);
+    border: 1px solid var(--hdr-ctrl-border);
+    border-radius: 3px;
+    padding: 4px 8px;
+    font-family: var(--sans);
+    font-size: 13px;
+    font-weight: 500;
+    max-width: 300px;
+  }
+  .scenario-select:focus { outline: 1px solid var(--blue); }
+
+  .timer-box {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--hdr-ink);
+    background: #161b21;
+    border: 1px solid var(--hdr-ctrl-border);
+    border-radius: 3px;
+    padding: 3px 8px;
+    white-space: nowrap;
+  }
+  .timer-label { color: var(--hdr-muted); font-family: var(--sans); font-size: 11.5px; }
+  .hdr-btn {
+    background: var(--hdr-ctrl);
+    color: var(--hdr-ink);
+    border: 1px solid var(--hdr-ctrl-border);
+    border-radius: 3px;
+    padding: 4px 10px;
+    font-family: var(--sans);
+    font-size: 12.5px;
+    white-space: nowrap;
+  }
+  .hdr-btn:hover:not(:disabled) { background: #36404b; border-color: #53606e; }
+  .hdr-link {
+    color: var(--hdr-muted);
+    text-decoration: none;
+    font-size: 12.5px;
+    white-space: nowrap;
+  }
+  .hdr-link:hover { color: #ffffff; text-decoration: underline; }
+
+  /* 2-pane Katacoda workspace */
+  .workspace {
+    display: flex;
+    height: calc(100vh - var(--hdr-h));
+    width: 100%;
+    overflow: hidden;
+  }
+
+  /* Left instruction pane */
+  .left-pane {
+    width: 36%;
+    min-width: 280px;
+    max-width: 62%;
+    height: 100%;
+    background: var(--left-bg);
+    color: var(--left-ink);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+  .progress-track {
+    height: 4px;
+    width: 100%;
+    background: #e9ecef;
+    flex-shrink: 0;
+  }
+  .progress-fill {
+    height: 100%;
+    background: var(--green);
+    width: 20%;
+    transition: width 160ms ease;
+  }
+  .step-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 20px;
+    background: var(--left-sub);
+    border-bottom: 1px solid var(--left-border);
+    flex-shrink: 0;
+  }
+  .step-counter {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--left-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .step-dots {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .step-dot {
+    width: 20px;
+    height: 20px;
+    border-radius: 3px;
+    border: 1px solid var(--left-border);
+    background: #ffffff;
+    color: var(--left-muted);
+    font-family: var(--mono);
+    font-size: 11px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+  }
+  .step-dot:hover { border-color: #adb5bd; color: var(--left-ink); }
+  .step-dot.done { background: #e6f4ea; border-color: #a3d5b1; color: var(--green); }
+  .step-dot.active { background: var(--green); border-color: var(--green); color: #ffffff; font-weight: 700; }
+
+  .step-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 20px 22px 28px;
+  }
+  .step-body h2 {
+    margin: 0 0 12px;
+    font-size: 20px;
+    font-weight: 600;
+    line-height: 1.3;
+    color: #1b1f23;
+  }
+  .step-body p {
+    margin: 0 0 12px;
+    line-height: 1.6;
+    color: #24292e;
+  }
+  .step-body ul {
+    margin: 0 0 14px;
+    padding-left: 20px;
+    line-height: 1.6;
+    color: #24292e;
+  }
+  .step-body li { margin-bottom: 4px; }
+  .step-body code {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    background: #f1f3f5;
+    padding: 1px 4px;
+    border-radius: 2px;
+    color: #1b1f23;
+  }
+
+  /* Katacoda click-to-execute command block */
+  .exec-block {
+    position: relative;
+    margin: 10px 0 14px;
+    background: var(--cmd-bg);
+    border: 1px solid var(--cmd-border);
+    border-left: 3px solid var(--green);
+    border-radius: 3px;
+    transition: background-color 100ms ease, border-color 100ms ease;
+  }
+  .exec-block:hover {
+    background: var(--cmd-hover);
+    border-color: #adb5bd;
+    border-left-color: var(--green);
+  }
+  .exec-block.ran {
+    border-left-color: var(--blue);
+  }
+  .exec-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 10px;
+    border-bottom: 1px solid #e1e4e8;
+    font-size: 11px;
+    color: var(--left-muted);
+    background: #ebedf0;
+  }
+  .exec-hint {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-weight: 500;
+  }
+  .exec-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .copy-btn {
+    background: #ffffff;
+    border: 1px solid #ced4da;
+    border-radius: 2px;
+    color: #495057;
+    font-size: 11px;
+    padding: 1px 6px;
+    font-family: var(--sans);
+  }
+  .copy-btn:hover { background: #f8f9fa; color: #212529; }
+  .exec-code {
+    margin: 0;
+    padding: 9px 11px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: #1b1f23;
+    white-space: pre-wrap;
+    word-break: break-word;
+    overflow-x: auto;
+  }
+
+  .note-box {
+    margin: 14px 0;
+    padding: 10px 12px;
+    background: #f8f9fa;
+    border: 1px solid #dee2e6;
+    border-left: 3px solid var(--blue);
+    border-radius: 2px;
+    font-size: 13px;
+    line-height: 1.5;
+    color: #343a40;
+  }
+
+  /* Left sticky footer */
+  .step-footer {
+    height: 52px;
+    background: var(--left-sub);
+    border-top: 1px solid var(--left-border);
+    padding: 0 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+  }
+  .btn-prev {
+    background: #ffffff;
+    color: var(--left-ink);
+    border: 1px solid #ced4da;
+    border-radius: 3px;
+    padding: 7px 14px;
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .btn-prev:hover:not(:disabled) { background: #e9ecef; }
+  .btn-next {
+    background: var(--green);
+    color: #ffffff;
+    border: 1px solid var(--green);
+    border-radius: 3px;
+    padding: 7px 18px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .btn-next:hover:not(:disabled) { background: var(--green-hover); border-color: var(--green-hover); }
+
+  /* Resizable vertical splitter */
+  .splitter {
+    width: 5px;
+    background: #2b3137;
+    border-left: 1px solid #ced4da;
+    border-right: 1px solid #161a1f;
+    flex-shrink: 0;
+  }
+  .splitter:hover, .splitter.dragging {
+    background: var(--blue);
+  }
+
+  /* Right pane: Terminal + Tabs */
+  .right-pane {
+    flex: 1;
+    min-width: 320px;
+    height: 100%;
+    background: var(--term-bg);
+    color: var(--term-ink);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .tab-bar {
+    height: 35px;
+    background: var(--tab-strip);
+    border-bottom: 1px solid var(--tab-border);
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    padding: 0 8px 0 0;
+    flex-shrink: 0;
+    user-select: none;
+  }
+  .tabs-left {
+    display: flex;
+    align-items: flex-end;
+    height: 100%;
+  }
+  .tab-btn {
+    height: 34px;
+    padding: 0 14px;
+    background: var(--tab-inactive);
+    color: var(--term-muted);
+    border: none;
+    border-right: 1px solid var(--tab-border);
+    border-top: 2px solid transparent;
+    font-family: var(--sans);
+    font-size: 12.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .tab-btn:hover { color: var(--term-ink); background: #21262d; }
+  .tab-btn.active {
+    background: var(--term-bg);
+    color: #ffffff;
+    border-top-color: var(--green);
+    height: 35px;
+  }
+  .tabs-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 100%;
+  }
+  .conn-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--term-muted);
+    margin-right: 4px;
+  }
+  .conn-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--term-amber);
+    display: inline-block;
+  }
+  .conn-dot.ok { background: var(--term-green); }
+  .conn-dot.err { background: var(--term-red); }
+  .cell-id {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: #6e7681;
+  }
+  .tab-ctrl {
+    background: #1d2227;
+    color: var(--term-muted);
+    border: 1px solid #30363d;
+    border-radius: 2px;
+    padding: 2px 7px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+  .tab-ctrl:hover { color: #ffffff; border-color: #6e7681; }
+
+  .pane-view {
+    flex: 1;
+    display: none;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .pane-view.active {
+    display: flex;
+  }
+
+  /* Terminal body */
+  .terminal {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 16px 18px;
+    font-family: var(--mono);
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: var(--term-ink);
+    background: var(--term-bg);
+  }
+  .term-line {
+    white-space: pre-wrap;
+    word-break: break-word;
+    margin: 0;
+  }
+  .term-cmd { color: #ffffff; margin-top: 6px; }
+  .term-out { color: #d0d7de; }
+  .term-err { color: var(--term-red); }
+  .term-sys { color: var(--term-muted); }
+
+  .prompt-user { color: var(--term-green); font-weight: 600; }
+  .prompt-colon { color: var(--term-ink); }
+  .prompt-path { color: var(--term-blue); font-weight: 600; }
+  .prompt-hash { color: var(--term-ink); }
+
+  .term-input-row {
+    display: flex;
+    align-items: flex-start;
+    margin-top: 6px;
+    gap: 0;
+  }
+  .term-prompt {
+    white-space: nowrap;
+    flex-shrink: 0;
+    user-select: none;
+  }
+  .term-input {
+    flex: 1;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: #ffffff;
+    font-family: var(--mono);
+    font-size: inherit;
+    line-height: 1.5;
+    padding: 0;
+    margin: 0;
+    resize: none;
+    overflow: hidden;
+    min-height: 1.5em;
+  }
+
+  .session-banner {
+    display: none;
+    padding: 8px 16px;
+    background: #2b1d1d;
+    border-bottom: 1px solid #5c2b2b;
+    color: #f8d7da;
+    font-size: 13px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .session-banner.show { display: flex; }
+
+  /* YAML Editor tab */
+  .editor-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 14px;
+    background: #161b22;
+    border-bottom: 1px solid #21262d;
+    gap: 10px;
+  }
+  .editor-file {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: var(--term-ink);
+  }
+  .editor-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .editor-btn {
+    background: var(--green);
+    color: #ffffff;
+    border: 1px solid var(--green);
+    border-radius: 3px;
+    padding: 4px 12px;
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .editor-btn:hover { background: var(--green-hover); }
+  .editor-btn.sec {
+    background: #21262d;
+    border-color: #30363d;
+    color: var(--term-ink);
+    font-weight: 500;
+  }
+  .editor-btn.sec:hover { background: #30363d; }
+  .yaml-area {
+    flex: 1;
+    width: 100%;
+    background: var(--term-bg);
+    color: var(--term-ink);
+    border: none;
+    outline: none;
+    padding: 14px 16px;
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.5;
+    resize: none;
+    tab-size: 2;
+  }
+
+  /* Cluster resource tab */
+  .cluster-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 14px;
+    background: #161b22;
+    border-bottom: 1px solid #21262d;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .res-tabs {
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .res-btn {
+    background: #21262d;
+    color: var(--term-muted);
+    border: 1px solid #30363d;
+    border-radius: 2px;
+    padding: 3px 9px;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .res-btn:hover { color: #ffffff; }
+  .res-btn.active { background: #30363d; color: #ffffff; border-color: #58a6ff; }
+  .cluster-body {
+    flex: 1;
+    overflow: auto;
+    padding: 12px 16px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+  }
+  .cluster-table {
+    width: 100%;
+    border-collapse: collapse;
+    text-align: left;
+  }
+  .cluster-table th {
+    color: var(--term-muted);
+    font-weight: 600;
+    padding: 6px 10px 6px 0;
+    border-bottom: 1px solid #21262d;
+    white-space: nowrap;
+  }
+  .cluster-table td {
+    padding: 6px 10px 6px 0;
+    border-bottom: 1px solid #161b22;
+    color: var(--term-ink);
+    vertical-align: top;
+  }
+  .st-ok { color: var(--term-green); }
+  .st-warn { color: var(--term-amber); }
+  .st-bad { color: var(--term-red); }
+  .cluster-empty { color: var(--term-muted); padding: 12px 0; }
+  .metrics-pre {
+    margin: 0;
+    white-space: pre;
+    color: #d0d7de;
+    font-size: 12px;
+    line-height: 1.45;
+  }
+
+  @media (max-width: 820px) {
+    html, body { overflow: auto; }
+    .workspace { flex-direction: column; height: auto; min-height: calc(100vh - var(--hdr-h)); }
+    .left-pane { width: 100% !important; max-width: none; height: 48vh; }
+    .splitter { display: none; }
+    .right-pane { min-width: 0; height: 52vh; }
+    .hdr-link, .cell-id { display: none; }
+  }
 </style>
 </head>
 <body>
-<header>
-  <a class="brand" href="/"><span class="brand-name">tachyk</span><span class="brand-sub">playground</span></a>
-  <nav>
-    <a href="https://tachyk.dev/">tachyk.dev</a>
-    <a href="https://github.com/tachyk/tachyk/blob/main/docs/playground.md">Docs</a>
-    <a href="https://github.com/tachyk/tachyk">GitHub</a>
-  </nav>
-</header>
-<main>
-  <section id="hero" class="hero">
-    <h1>Instant Kubernetes sandbox, powered by tachyk Cells.</h1>
-    <p>Launch a private, isolated <code>tachyk cell</code> with its own store, write-ahead log, and Kubernetes API server. Run <code>kubectl</code>-compatible commands from the terminal, watch Pods, Deployments, Services, and Events update live, and try Cell snapshots and clones.</p>
-    <ul>
-      <li>Each session gets a real, isolated Cell that starts in well under a second.</li>
-      <li>Sessions expire automatically after <span id="ttl-label">15 minutes</span> and are deleted completely.</li>
-      <li>Commands run only against your session's Cell API. There is no host shell.</li>
-    </ul>
-    <button id="launch" class="primary">Launch Sandbox</button>
-    <div id="hero-msg" class="msg"></div>
-  </section>
 
-  <section id="app" class="hidden">
-    <div class="toolbar">
-      <span class="kv"><span class="k">Cell</span><span class="mono" id="cell-name">-</span></span>
-      <span class="kv"><span class="k">State</span><span class="pill" id="cell-state">-</span></span>
-      <span class="kv"><span class="k">Expires in</span><span class="mono" id="countdown">-</span></span>
-      <span class="kv"><span class="k">Pods</span><span class="mono" id="pod-count">0</span></span>
-      <span class="spacer"></span>
-      <button id="download-kubeconfig">Download kubeconfig</button>
-      <button id="end-session">End session</button>
+<header class="topbar">
+  <div class="topbar-left">
+    <a class="brand" href="https://tachyk.dev" target="_blank" rel="noopener">tachyk</a>
+    <span class="sep"></span>
+    <select id="scenario-select" class="scenario-select" aria-label="Select scenario"></select>
+  </div>
+  <div class="topbar-right">
+    <div class="timer-box" title="Session remaining time">
+      <span class="timer-label">Time left</span>
+      <span id="countdown">--:--</span>
     </div>
-    <div class="grid">
-      <div class="card">
-        <div class="card-head"><h2>Terminal</h2><button id="clear-term">Clear</button></div>
-        <div class="presets">
-          <button data-preset="nginx">Deploy nginx</button>
-          <button data-preset="scale">Scale to 3 replicas</button>
-          <button data-preset="clone">Snapshot &amp; Clone Cell</button>
-          <button data-preset="metrics">Inspect OpenMetrics</button>
-          <button data-preset="getall">kubectl get all</button>
-        </div>
-        <div id="term" aria-live="polite"></div>
-        <form class="input" id="cmd-form">
-          <span class="prompt">$</span>
-          <textarea id="cmd" rows="1" spellcheck="false" placeholder="kubectl get pods -A   (Shift+Enter for multi-line YAML)"></textarea>
-          <button type="submit" id="run">Run</button>
-        </form>
-        <div class="hint">Type <code>help</code> for supported commands. To apply YAML, write <code>kubectl apply -f -</code> on the first line and paste the manifest below it.</div>
+    <button id="download-kubeconfig" class="hdr-btn" type="button" disabled>Kubeconfig</button>
+    <button id="reset-btn" class="hdr-btn" type="button">Reset</button>
+    <span class="sep"></span>
+    <a class="hdr-link" href="https://tachyk.dev/docs" target="_blank" rel="noopener">Docs</a>
+    <a class="hdr-link" href="https://tachyk.dev" target="_blank" rel="noopener">tachyk.dev</a>
+  </div>
+</header>
+
+<div class="workspace" id="workspace">
+  <aside class="left-pane" id="left-pane">
+    <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+    <div class="step-meta">
+      <span class="step-counter" id="step-counter">Step 1 of 5</span>
+      <div class="step-dots" id="step-dots"></div>
+    </div>
+    <div class="step-body" id="step-body"></div>
+    <div class="step-footer">
+      <button id="btn-prev" class="btn-prev" type="button">Previous</button>
+      <button id="btn-next" class="btn-next" type="button">Continue</button>
+    </div>
+  </aside>
+
+  <div class="splitter" id="splitter" role="separator" aria-orientation="vertical" aria-label="Resize panes"></div>
+
+  <section class="right-pane" id="right-pane">
+    <div class="tab-bar">
+      <div class="tabs-left" role="tablist">
+        <button class="tab-btn active" data-pane="terminal" role="tab" aria-selected="true" type="button">Terminal 1</button>
+        <button class="tab-btn" data-pane="editor" role="tab" aria-selected="false" type="button">YAML Editor</button>
+        <button class="tab-btn" data-pane="cluster" role="tab" aria-selected="false" type="button">Cluster</button>
       </div>
-      <div class="card">
-        <div class="card-head">
-          <h2>Cluster explorer</h2>
-          <div class="tabs" id="tabs">
-            <button data-tab="pods" class="active">Pods</button>
-            <button data-tab="deployments">Deployments</button>
-            <button data-tab="services">Services</button>
-            <button data-tab="events">Events</button>
-            <button data-tab="namespaces">Namespaces</button>
-            <button data-tab="cell">Cell</button>
-          </div>
-        </div>
-        <div id="explorer" class="table-wrap"></div>
-        <pre id="metrics" class="metrics hidden"></pre>
+      <div class="tabs-right">
+        <span class="conn-status">
+          <span class="conn-dot" id="conn-dot"></span>
+          <span id="conn-text">Starting...</span>
+          <span class="cell-id" id="cell-id"></span>
+        </span>
+        <button id="font-dec" class="tab-ctrl" type="button" title="Decrease font size">A-</button>
+        <button id="font-inc" class="tab-ctrl" type="button" title="Increase font size">A+</button>
+        <button id="clear-term" class="tab-ctrl" type="button" title="Clear terminal">Clear</button>
       </div>
+    </div>
+
+    <div class="session-banner" id="session-banner">
+      <span id="banner-msg">Session ended.</span>
+      <button id="banner-start" class="hdr-btn" type="button">Start New Session</button>
+    </div>
+
+    <div class="pane-view active" id="view-terminal">
+      <div class="terminal" id="terminal">
+        <div id="term-output"></div>
+        <div class="term-input-row" id="term-input-row">
+          <span class="term-prompt"><span class="prompt-user">root@tachyk-play</span><span class="prompt-colon">:</span><span class="prompt-path">~</span><span class="prompt-hash">#&nbsp;</span></span>
+          <textarea id="term-input" class="term-input" rows="1" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Terminal command input"></textarea>
+        </div>
+      </div>
+    </div>
+
+    <div class="pane-view" id="view-editor">
+      <div class="editor-toolbar">
+        <span class="editor-file">manifest.yaml</span>
+        <div class="editor-actions">
+          <button id="editor-load-nginx" class="editor-btn sec" type="button">Load NGINX</button>
+          <button id="editor-load-cm" class="editor-btn sec" type="button">Load ConfigMap</button>
+          <button id="editor-apply" class="editor-btn" type="button">Apply to Cell</button>
+        </div>
+      </div>
+      <textarea id="yaml-editor" class="yaml-area" spellcheck="false"></textarea>
+    </div>
+
+    <div class="pane-view" id="view-cluster">
+      <div class="cluster-bar">
+        <div class="res-tabs" id="res-tabs">
+          <button class="res-btn active" data-res="pods" type="button">Pods</button>
+          <button class="res-btn" data-res="deployments" type="button">Deployments</button>
+          <button class="res-btn" data-res="services" type="button">Services</button>
+          <button class="res-btn" data-res="namespaces" type="button">Namespaces</button>
+          <button class="res-btn" data-res="events" type="button">Events</button>
+          <button class="res-btn" data-res="cell" type="button">Cell Info</button>
+          <button class="res-btn" data-res="metrics" type="button">Metrics</button>
+        </div>
+        <button id="cluster-refresh" class="tab-ctrl" type="button">Refresh</button>
+      </div>
+      <div class="cluster-body" id="cluster-body"></div>
     </div>
   </section>
-</main>
-<footer>
-  <span>tachyk playground</span>
-  <span>Ephemeral sessions backed by isolated tachyk Cells</span>
-  <span><a href="https://github.com/tachyk/tachyk/blob/main/docs/cells.md">About Cells</a></span>
-</footer>
+</div>
+
 <script>
 (function () {
-  "use strict";
-  var $ = function (id) { return document.getElementById(id); };
-  var session = null;
-  var state = null;
-  var tab = "pods";
-  var pollTimer = null;
-  var tickTimer = null;
-  var history = [];
-  var histIdx = 0;
-  var busy = false;
-  var showingMetrics = false;
-
-  var NGINX = [
+  var NGINX_YAML = [
     "apiVersion: apps/v1",
     "kind: Deployment",
     "metadata:",
     "  name: nginx",
-    "  labels:",
-    "    app: nginx",
     "spec:",
     "  replicas: 1",
     "  selector:",
@@ -223,92 +787,380 @@
     "    targetPort: 80"
   ].join("\n");
 
-  function store(key, value) {
+  var DEMO_NS_YAML = [
+    "apiVersion: v1",
+    "kind: ConfigMap",
+    "metadata:",
+    "  name: app-config",
+    "  namespace: staging",
+    "data:",
+    "  LOG_LEVEL: info",
+    "  REGION: eu-central",
+    "---",
+    "apiVersion: apps/v1",
+    "kind: Deployment",
+    "metadata:",
+    "  name: api",
+    "  namespace: staging",
+    "  labels:",
+    "    tier: backend",
+    "spec:",
+    "  replicas: 2",
+    "  selector:",
+    "    matchLabels:",
+    "      app: api",
+    "  template:",
+    "    metadata:",
+    "      labels:",
+    "        app: api",
+    "        tier: backend",
+    "    spec:",
+    "      containers:",
+    "      - name: api",
+    "        image: nginx:1.27"
+  ].join("\n");
+
+  var CONFIGMAP_YAML = [
+    "apiVersion: v1",
+    "kind: ConfigMap",
+    "metadata:",
+    "  name: runtime-settings",
+    "data:",
+    "  MAX_CONNECTIONS: \"256\"",
+    "  MODE: production"
+  ].join("\n");
+
+  var SCENARIOS = [
+    {
+      id: "k8s-basics",
+      title: "Kubernetes Basics on tachyk",
+      steps: [
+        {
+          title: "Inspect the Cluster",
+          blocks: [
+            { type: "p", text: "This lab provisions an isolated tachyk Cell with its own SQLite/WAL store and Kubernetes API server. Every command runs against your live session Cell." },
+            { type: "p", text: "Start by checking the cluster version and control-plane info. Click any command block below to execute it directly in the terminal." },
+            { type: "cmd", command: "kubectl version" },
+            { type: "cmd", command: "kubectl cluster-info" },
+            { type: "cmd", command: "kubectl get namespaces" },
+            { type: "note", text: "You can also type commands directly in Terminal 1. Press Tab for completion or Up/Down arrows for command history." }
+          ]
+        },
+        {
+          title: "Deploy an NGINX Workload",
+          blocks: [
+            { type: "p", text: "Apply a multi-document YAML manifest containing a Deployment and a ClusterIP Service using <code>kubectl apply -f -</code>." },
+            { type: "cmd", command: "kubectl apply -f -", manifest: NGINX_YAML, display: "kubectl apply -f -\n" + NGINX_YAML },
+            { type: "p", text: "Verify that the Deployment, ReplicaSet, Pod, and Service were created in the default namespace:" },
+            { type: "cmd", command: "kubectl get all" }
+          ]
+        },
+        {
+          title: "Scale the Deployment",
+          blocks: [
+            { type: "p", text: "Scale the <code>nginx</code> Deployment from 1 replica to 3 replicas and inspect the resulting Pods." },
+            { type: "cmd", command: "kubectl scale deployment/nginx --replicas=3" },
+            { type: "cmd", command: "kubectl get pods -o wide" },
+            { type: "p", text: "You can also open the <code>Cluster</code> tab on the right at any time to inspect live Pods, Deployments, Services, and Events." }
+          ]
+        },
+        {
+          title: "Inspect Events and Describe Resources",
+          blocks: [
+            { type: "p", text: "Inspect the detailed state of the <code>nginx</code> Deployment and review the recent cluster events." },
+            { type: "cmd", command: "kubectl describe deployment nginx" },
+            { type: "cmd", command: "kubectl get events" },
+            { type: "cmd", command: "kubectl get pods -l app=nginx -o name" }
+          ]
+        },
+        {
+          title: "Clean Up Resources",
+          blocks: [
+            { type: "p", text: "Remove the Deployment and Service to return the default namespace to a clean state." },
+            { type: "cmd", command: "kubectl delete deployment nginx" },
+            { type: "cmd", command: "kubectl delete service nginx" },
+            { type: "cmd", command: "kubectl get all" },
+            { type: "note", text: "Completed this scenario. Use Continue to move to the next scenario on tachyk Cells, snapshots, and cloning." }
+          ]
+        }
+      ]
+    },
+    {
+      id: "tachyk-cells",
+      title: "tachyk Cells: Snapshots & Clones",
+      steps: [
+        {
+          title: "Inspect Your tachyk Cell",
+          blocks: [
+            { type: "p", text: "A tachyk Cell is a lightweight virtual sub-cluster with isolated storage and an independent Kubernetes API endpoint. Cells start in milliseconds and support instant snapshots, cloning, and auto-sleep." },
+            { type: "cmd", command: "tachyk cell status" },
+            { type: "cmd", command: "tachyk cell ls" }
+          ]
+        },
+        {
+          title: "Seed Workload State",
+          blocks: [
+            { type: "p", text: "Deploy a workload inside your active Cell so there is real state to snapshot and clone." },
+            { type: "cmd", command: "kubectl apply -f -", manifest: NGINX_YAML, display: "kubectl apply -f -\n" + NGINX_YAML },
+            { type: "cmd", command: "kubectl scale deployment/nginx --replicas=2" },
+            { type: "cmd", command: "kubectl get deployments,pods" }
+          ]
+        },
+        {
+          title: "Snapshot and Clone the Cell",
+          blocks: [
+            { type: "p", text: "Create a point-in-time snapshot of your Cell state and clone it into a second isolated Cell." },
+            { type: "cmd", command: "tachyk cell snapshot baseline" },
+            { type: "cmd", command: "tachyk cell clone staging-clone" },
+            { type: "cmd", command: "tachyk cell ls" },
+            { type: "note", text: "Cloned Cells inherit the full Kubernetes API state without disturbing the original Cell." }
+          ]
+        },
+        {
+          title: "Sleep and Wake a Cell",
+          blocks: [
+            { type: "p", text: "Idle Cells can sleep to release memory and wake automatically on the next API request. Trigger sleep and wake explicitly:" },
+            { type: "cmd", command: "tachyk cell sleep" },
+            { type: "cmd", command: "tachyk cell status" },
+            { type: "cmd", command: "tachyk cell wake" },
+            { type: "cmd", command: "kubectl get pods" }
+          ]
+        }
+      ]
+    },
+    {
+      id: "namespaces-kubeconfig",
+      title: "Namespaces, YAML & Kubeconfig",
+      steps: [
+        {
+          title: "Create an Isolated Namespace",
+          blocks: [
+            { type: "p", text: "Create a dedicated <code>staging</code> namespace and verify all namespaces in the cluster." },
+            { type: "cmd", command: "kubectl create namespace staging" },
+            { type: "cmd", command: "kubectl get namespaces" }
+          ]
+        },
+        {
+          title: "Apply Multi-Resource YAML",
+          blocks: [
+            { type: "p", text: "Apply a ConfigMap and Deployment into the <code>staging</code> namespace. You can also edit and apply custom manifests from the <code>YAML Editor</code> tab." },
+            { type: "cmd", command: "kubectl apply -f -", manifest: DEMO_NS_YAML, display: "kubectl apply -f -\n" + DEMO_NS_YAML },
+            { type: "cmd", command: "kubectl get all,configmaps -n staging" }
+          ]
+        },
+        {
+          title: "Query with Selectors and Output Formats",
+          blocks: [
+            { type: "p", text: "Filter resources by label selector and inspect machine-readable YAML or JSON output." },
+            { type: "cmd", command: "kubectl get pods -n staging -l tier=backend" },
+            { type: "cmd", command: "kubectl get configmap app-config -n staging -o yaml" },
+            { type: "cmd", command: "kubectl api-resources" }
+          ]
+        },
+        {
+          title: "Use Your Local kubectl",
+          blocks: [
+            { type: "p", text: "Every playground session exposes an authenticated Kubernetes API proxy. Click the <code>Kubeconfig</code> button in the top bar to download a temporary kubeconfig file." },
+            { type: "p", text: "From your own terminal, run <code>kubectl --kubeconfig=&lt;file&gt; get pods -A</code> until the session timer expires." },
+            { type: "cmd", command: "kubectl get all -A" },
+            { type: "note", text: "When the session expires or you click Reset, the Cell and its kubeconfig token are permanently deleted." }
+          ]
+        }
+      ]
+    }
+  ];
+
+  var COMPLETIONS = [
+    "kubectl get pods",
+    "kubectl get pods -A",
+    "kubectl get pods -o wide",
+    "kubectl get deployments",
+    "kubectl get services",
+    "kubectl get namespaces",
+    "kubectl get events",
+    "kubectl get nodes",
+    "kubectl get all",
+    "kubectl get all -A",
+    "kubectl describe deployment ",
+    "kubectl describe pod ",
+    "kubectl scale deployment/nginx --replicas=3",
+    "kubectl delete deployment ",
+    "kubectl delete service ",
+    "kubectl create namespace ",
+    "kubectl version",
+    "kubectl cluster-info",
+    "kubectl api-resources",
+    "tachyk cell status",
+    "tachyk cell ls",
+    "tachyk cell snapshot ",
+    "tachyk cell clone ",
+    "tachyk cell sleep",
+    "tachyk cell wake",
+    "help",
+    "clear"
+  ];
+
+  var $ = function (id) { return document.getElementById(id); };
+  var session = null;
+  var state = null;
+  var scenarioIdx = 0;
+  var stepIdx = 0;
+  var activePane = "terminal";
+  var activeResTab = "pods";
+  var metricsCache = "";
+  var busy = false;
+  var fontSize = 13.5;
+  var history = [];
+  var histIdx = 0;
+  var pollTimer = null;
+  var tickTimer = null;
+
+  function store(k, v) {
     try {
-      if (value === null) { sessionStorage.removeItem(key); } else { sessionStorage.setItem(key, value); }
-    } catch (e) { /* storage unavailable */ }
+      if (v === null) { sessionStorage.removeItem(k); }
+      else { sessionStorage.setItem(k, v); }
+    } catch (_) {}
   }
-  function load(key) {
-    try { return sessionStorage.getItem(key); } catch (e) { return null; }
+  function load(k) {
+    try { return sessionStorage.getItem(k); } catch (_) { return null; }
   }
 
   function api(path, opts) {
     return fetch(path, opts).then(function (r) {
       return r.text().then(function (t) {
         var body = null;
-        try { body = t ? JSON.parse(t) : null; } catch (e) { body = t; }
-        return { status: r.status, body: body, text: t, headers: r.headers };
+        try { body = t ? JSON.parse(t) : null; } catch (_) { body = { raw: t }; }
+        return { status: r.status, body: body };
       });
     });
   }
 
-  function addLine(text, cls) {
+  function setConn(status, text, cellName) {
+    var dot = $("conn-dot");
+    dot.className = "conn-dot" + (status ? " " + status : "");
+    $("conn-text").textContent = text;
+    if (cellName !== undefined) {
+      $("cell-id").textContent = cellName ? "(" + cellName + ")" : "";
+    }
+    $("download-kubeconfig").disabled = !session;
+  }
+
+  function showBanner(msg) {
+    $("banner-msg").textContent = msg;
+    $("session-banner").classList.add("show");
+  }
+  function hideBanner() {
+    $("session-banner").classList.remove("show");
+  }
+
+  function appendPromptCommand(cmdText) {
+    var out = $("term-output");
+    var lines = String(cmdText).split("\n");
+    lines.forEach(function (line, i) {
+      var div = document.createElement("div");
+      div.className = "term-line term-cmd";
+      if (i === 0) {
+        var p = document.createElement("span");
+        p.className = "term-prompt";
+        var u = document.createElement("span"); u.className = "prompt-user"; u.textContent = "root@tachyk-play";
+        var c = document.createElement("span"); c.className = "prompt-colon"; c.textContent = ":";
+        var path = document.createElement("span"); path.className = "prompt-path"; path.textContent = "~";
+        var h = document.createElement("span"); h.className = "prompt-hash"; h.textContent = "# ";
+        p.appendChild(u); p.appendChild(c); p.appendChild(path); p.appendChild(h);
+        div.appendChild(p);
+        div.appendChild(document.createTextNode(line));
+      } else {
+        div.textContent = "> " + line;
+      }
+      out.appendChild(div);
+    });
+    scrollTerm();
+  }
+
+  function appendLine(text, cls) {
     var div = document.createElement("div");
-    div.className = cls;
+    div.className = "term-line " + (cls || "term-out");
     div.textContent = text;
-    $("term").appendChild(div);
-    $("term").scrollTop = $("term").scrollHeight;
+    $("term-output").appendChild(div);
+    scrollTerm();
   }
 
-  function showHero(msg) {
-    $("app").classList.add("hidden");
-    $("hero").classList.remove("hidden");
-    $("hero-msg").textContent = msg || "";
-    stopTimers();
+  function scrollTerm() {
+    var t = $("terminal");
+    t.scrollTop = t.scrollHeight;
   }
 
-  function showApp() {
-    $("hero").classList.add("hidden");
-    $("app").classList.remove("hidden");
-  }
-
-  function stopTimers() {
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-    if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
-  }
-
-  function startTimers() {
-    stopTimers();
-    pollTimer = setInterval(refreshState, 2500);
-    tickTimer = setInterval(updateCountdown, 1000);
-  }
-
-  function fmtRemaining(sec) {
-    sec = Math.max(0, Math.floor(sec));
-    var m = Math.floor(sec / 60), s = sec % 60;
-    return m + ":" + (s < 10 ? "0" : "") + s;
+  function autoResizeInput() {
+    var el = $("term-input");
+    el.style.height = "auto";
+    el.style.height = Math.max(20, el.scrollHeight) + "px";
   }
 
   function updateCountdown() {
-    if (!state) { return; }
-    var exp = Date.parse(state.expires_at);
-    var rem = (exp - Date.now()) / 1000;
-    $("countdown").textContent = fmtRemaining(rem);
+    var exp = (state && state.expires_at) || (session && session.expires_at);
+    if (!exp) { $("countdown").textContent = "--:--"; return; }
+    var left = Math.max(0, Math.floor((Date.parse(exp) - Date.now()) / 1000));
+    var m = Math.floor(left / 60);
+    var s = left % 60;
+    $("countdown").textContent = (m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s;
+    if (left === 0 && session) {
+      refreshState();
+    }
   }
 
-  function launch() {
-    var btn = $("launch");
-    btn.disabled = true;
-    $("hero-msg").textContent = "";
-    api("/api/sessions", { method: "POST" }).then(function (r) {
-      btn.disabled = false;
+  function startTimers() {
+    if (tickTimer) { clearInterval(tickTimer); }
+    if (pollTimer) { clearInterval(pollTimer); }
+    updateCountdown();
+    tickTimer = setInterval(updateCountdown, 1000);
+    pollTimer = setInterval(function () {
+      if (session && !busy) { refreshState(); }
+    }, 5000);
+  }
+
+  function stopTimers() {
+    if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  }
+
+  function sessionEnded(msg) {
+    session = null;
+    state = null;
+    stopTimers();
+    store("tachyk-playground-session", null);
+    setConn("err", "Disconnected", "");
+    $("countdown").textContent = "00:00";
+    showBanner(msg);
+    appendLine(msg, "term-err");
+  }
+
+  function startSession(resetMsg) {
+    hideBanner();
+    setConn("", "Starting...", "");
+    $("reset-btn").disabled = true;
+    return api("/api/sessions", { method: "POST" }).then(function (r) {
+      $("reset-btn").disabled = false;
       if (r.status !== 201 && r.status !== 200) {
-        $("hero-msg").textContent = (r.body && r.body.error) || ("Could not start a session (HTTP " + r.status + ").");
+        var err = (r.body && r.body.error) || ("Could not start session (HTTP " + r.status + ").");
+        setConn("err", "Error", "");
+        showBanner(err);
+        appendLine(err, "term-err");
         return;
       }
       session = r.body;
       store("tachyk-playground-session", session.session_id);
-      $("term").textContent = "";
-      addLine("Session ready: Cell " + session.cell_name + " started in " + session.startup_ms + " ms. Session expires at " + session.expires_at + ".", "line-sys");
-      addLine("Try a preset above, or type help.", "line-sys");
-      $("cell-name").textContent = session.cell_name;
-      showApp();
+      $("term-output").textContent = "";
+      if (resetMsg) { appendLine(resetMsg, "term-sys"); }
+      appendLine("Connected to isolated tachyk Cell " + session.cell_name + " (started in " + session.startup_ms + " ms).", "term-sys");
+      appendLine("Click any command in the left guide or type below. Type 'help' for available commands.", "term-sys");
+      setConn("ok", "Connected", session.cell_name);
       startTimers();
       refreshState();
-      $("cmd").focus();
+      $("term-input").focus();
     }).catch(function (e) {
-      btn.disabled = false;
-      $("hero-msg").textContent = "Network error: " + e;
+      $("reset-btn").disabled = false;
+      setConn("err", "Offline", "");
+      showBanner("Network error starting session: " + e);
     });
   }
 
@@ -316,75 +1168,284 @@
     if (!session) { return Promise.resolve(); }
     return api("/api/sessions/" + session.session_id + "/state").then(function (r) {
       if (r.status === 404) {
-        sessionEnded("Your session expired and its Cell was deleted. Launch a new sandbox to continue.");
+        sessionEnded("Session expired and its Cell was deleted.");
         return;
       }
       if (r.status === 200 && r.body) {
         state = r.body;
-        renderState();
+        setConn("ok", "Connected", state.cell_name);
+        updateCountdown();
+        if (activePane === "cluster" && activeResTab !== "metrics") {
+          renderCluster();
+        }
       }
-    }).catch(function () { /* transient */ });
+    }).catch(function () {});
   }
 
-  function sessionEnded(msg) {
-    session = null;
-    state = null;
-    store("tachyk-playground-session", null);
-    showHero(msg);
+  function runCommand(command, manifest, display) {
+    if (!session) {
+      showBanner("No active session. Click Start New Session to continue.");
+      return Promise.resolve();
+    }
+    if (busy) { return Promise.resolve(); }
+    switchPane("terminal");
+    busy = true;
+    var trimmed = command.trim();
+    if (trimmed === "clear") {
+      $("term-output").textContent = "";
+      busy = false;
+      $("term-input").focus();
+      return Promise.resolve();
+    }
+    appendPromptCommand(display || command);
+    var payload = { command: command };
+    if (manifest) { payload.manifest = manifest; }
+    return api("/api/sessions/" + session.session_id + "/exec", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload)
+    }).then(function (r) {
+      busy = false;
+      if (r.status === 404) {
+        sessionEnded("Session expired and its Cell was deleted.");
+        return;
+      }
+      if (r.status !== 200) {
+        appendLine((r.body && r.body.error) || ("HTTP " + r.status), "term-err");
+        return;
+      }
+      var out = r.body.output || "";
+      if (out) { appendLine(out, r.body.ok ? "term-out" : "term-err"); }
+      if (r.body.state) {
+        state = r.body.state;
+        updateCountdown();
+        if (activePane === "cluster" && activeResTab !== "metrics") {
+          renderCluster();
+        }
+      }
+      $("term-input").focus();
+    }).catch(function (e) {
+      busy = false;
+      appendLine("Network error: " + e, "term-err");
+      $("term-input").focus();
+    });
   }
 
-  function cell(text, cls) {
-    var td = document.createElement("td");
-    td.textContent = text === undefined || text === null ? "-" : String(text);
-    if (cls) { td.className = cls; }
-    return td;
+  /* Scenario rendering */
+  function initScenarioSelector() {
+    var sel = $("scenario-select");
+    sel.textContent = "";
+    SCENARIOS.forEach(function (sc, idx) {
+      var opt = document.createElement("option");
+      opt.value = String(idx);
+      opt.textContent = sc.title;
+      sel.appendChild(opt);
+    });
+    sel.value = String(scenarioIdx);
   }
 
-  function statusClass(st) {
-    if (st === "Running" || st === "Active" || st === "Succeeded") { return "status-running"; }
-    if (st === "Pending" || st === "ContainerCreating") { return "status-pending"; }
-    return "status-bad";
+  function renderStep() {
+    var sc = SCENARIOS[scenarioIdx];
+    var step = sc.steps[stepIdx];
+    var total = sc.steps.length;
+
+    $("step-counter").textContent = "Step " + (stepIdx + 1) + " of " + total;
+    $("progress-fill").style.width = (((stepIdx + 1) / total) * 100) + "%";
+
+    var dots = $("step-dots");
+    dots.textContent = "";
+    for (var i = 0; i < total; i++) {
+      (function (n) {
+        var b = document.createElement("button");
+        b.type = "button";
+        b.className = "step-dot" + (n === stepIdx ? " active" : (n < stepIdx ? " done" : ""));
+        b.textContent = String(n + 1);
+        b.title = "Go to step " + (n + 1);
+        b.addEventListener("click", function () {
+          stepIdx = n;
+          renderStep();
+        });
+        dots.appendChild(b);
+      })(i);
+    }
+
+    var body = $("step-body");
+    body.textContent = "";
+    body.scrollTop = 0;
+
+    var h2 = document.createElement("h2");
+    h2.textContent = step.title;
+    body.appendChild(h2);
+
+    step.blocks.forEach(function (blk) {
+      if (blk.type === "p") {
+        var p = document.createElement("p");
+        p.innerHTML = blk.text;
+        body.appendChild(p);
+      } else if (blk.type === "note") {
+        var n = document.createElement("div");
+        n.className = "note-box";
+        n.textContent = blk.text;
+        body.appendChild(n);
+      } else if (blk.type === "cmd") {
+        var box = document.createElement("div");
+        box.className = "exec-block";
+        box.setAttribute("role", "button");
+        box.setAttribute("tabindex", "0");
+        box.title = "Click to execute in Terminal 1";
+
+        var head = document.createElement("div");
+        head.className = "exec-head";
+        var hint = document.createElement("span");
+        hint.className = "exec-hint";
+        hint.textContent = "Click to execute";
+
+        var actions = document.createElement("span");
+        actions.className = "exec-actions";
+        var copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "copy-btn";
+        copyBtn.textContent = "Copy";
+        copyBtn.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          var toCopy = blk.display || blk.command;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(toCopy).then(function () {
+              copyBtn.textContent = "Copied";
+              setTimeout(function () { copyBtn.textContent = "Copy"; }, 1200);
+            }).catch(function () {});
+          }
+        });
+        actions.appendChild(copyBtn);
+        head.appendChild(hint);
+        head.appendChild(actions);
+
+        var pre = document.createElement("pre");
+        pre.className = "exec-code";
+        pre.textContent = blk.display || blk.command;
+
+        box.appendChild(head);
+        box.appendChild(pre);
+
+        var trigger = function () {
+          box.classList.add("ran");
+          hint.textContent = "Executed";
+          runCommand(blk.command, blk.manifest, blk.display).then(function () {
+            setTimeout(function () { hint.textContent = "Click to execute"; }, 1400);
+          });
+        };
+        box.addEventListener("click", trigger);
+        box.addEventListener("keydown", function (ev) {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            trigger();
+          }
+        });
+        body.appendChild(box);
+      }
+    });
+
+    $("btn-prev").disabled = stepIdx === 0;
+    if (stepIdx < total - 1) {
+      $("btn-next").textContent = "Continue";
+    } else if (scenarioIdx < SCENARIOS.length - 1) {
+      $("btn-next").textContent = "Next Scenario";
+    } else {
+      $("btn-next").textContent = "Restart Lab";
+    }
+  }
+
+  /* Right pane tabs */
+  function switchPane(name) {
+    activePane = name;
+    Array.prototype.forEach.call(document.querySelectorAll(".tab-btn"), function (b) {
+      var on = b.getAttribute("data-pane") === name;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    $("view-terminal").classList.toggle("active", name === "terminal");
+    $("view-editor").classList.toggle("active", name === "editor");
+    $("view-cluster").classList.toggle("active", name === "cluster");
+    if (name === "terminal") {
+      $("term-input").focus();
+    } else if (name === "cluster") {
+      if (activeResTab === "metrics") { loadMetrics(); }
+      else { refreshState().then(renderCluster); }
+    }
+  }
+
+  function td(text, cls) {
+    var el = document.createElement("td");
+    el.textContent = text === undefined || text === null ? "-" : String(text);
+    if (cls) { el.className = cls; }
+    return el;
+  }
+
+  function stClass(s) {
+    if (s === "Running" || s === "Active" || s === "Succeeded") { return "st-ok"; }
+    if (s === "Pending" || s === "ContainerCreating" || s === "Sleeping") { return "st-warn"; }
+    return "st-bad";
   }
 
   function renderTable(headers, rows) {
-    var wrap = $("explorer");
+    var wrap = $("cluster-body");
     wrap.textContent = "";
     if (!rows.length) {
-      var e = document.createElement("div");
-      e.className = "empty";
-      e.textContent = "No resources found.";
-      wrap.appendChild(e);
+      var empty = document.createElement("div");
+      empty.className = "cluster-empty";
+      empty.textContent = "No resources found.";
+      wrap.appendChild(empty);
       return;
     }
     var table = document.createElement("table");
+    table.className = "cluster-table";
     var thead = document.createElement("thead");
-    var tr = document.createElement("tr");
-    headers.forEach(function (h) { var th = document.createElement("th"); th.textContent = h; tr.appendChild(th); });
-    thead.appendChild(tr);
+    var hr = document.createElement("tr");
+    headers.forEach(function (h) {
+      var th = document.createElement("th");
+      th.textContent = h;
+      hr.appendChild(th);
+    });
+    thead.appendChild(hr);
     table.appendChild(thead);
     var tbody = document.createElement("tbody");
     rows.forEach(function (r) {
-      var row = document.createElement("tr");
-      r.forEach(function (c) { row.appendChild(c instanceof Node ? c : cell(c)); });
-      tbody.appendChild(row);
+      var tr = document.createElement("tr");
+      r.forEach(function (c) { tr.appendChild(c instanceof Node ? c : td(c)); });
+      tbody.appendChild(tr);
     });
     table.appendChild(tbody);
     wrap.appendChild(table);
   }
 
-  function renderState() {
-    if (!state) { return; }
-    $("cell-name").textContent = state.cell_name;
-    var cs = state.cell && state.cell.state ? state.cell.state : "-";
-    $("cell-state").textContent = cs;
-    $("cell-state").className = "pill " + String(cs).toLowerCase();
-    $("pod-count").textContent = String((state.pods || []).length);
-    updateCountdown();
-    if (showingMetrics && tab !== "cell") { /* keep metrics view until tab changes */ }
-    switch (tab) {
+  function loadMetrics() {
+    if (!session) { return; }
+    var wrap = $("cluster-body");
+    wrap.textContent = "Loading OpenMetrics...";
+    fetch("/api/sessions/" + session.session_id + "/k8s/metrics", {
+      headers: { "authorization": "Bearer " + session.session_id }
+    }).then(function (r) { return r.text(); }).then(function (t) {
+      metricsCache = t;
+      wrap.textContent = "";
+      var pre = document.createElement("pre");
+      pre.className = "metrics-pre";
+      pre.textContent = t;
+      wrap.appendChild(pre);
+    }).catch(function (e) {
+      wrap.textContent = "Failed to load metrics: " + e;
+    });
+  }
+
+  function renderCluster() {
+    if (activeResTab === "metrics") { loadMetrics(); return; }
+    if (!state) {
+      $("cluster-body").textContent = "Waiting for session state...";
+      return;
+    }
+    switch (activeResTab) {
       case "pods":
         renderTable(["NAMESPACE", "NAME", "READY", "STATUS", "RESTARTS", "NODE", "AGE"], (state.pods || []).map(function (p) {
-          return [p.namespace, p.name, p.ready, cell(p.status, statusClass(p.status)), p.restarts, p.node, p.age];
+          return [p.namespace, p.name, p.ready, td(p.status, stClass(p.status)), p.restarts, p.node, p.age];
         }));
         break;
       case "deployments":
@@ -397,21 +1458,21 @@
           return [s.namespace, s.name, s.type, s.cluster_ip, s.ports, s.age];
         }));
         break;
-      case "events":
-        renderTable(["AGE", "TYPE", "REASON", "OBJECT", "MESSAGE"], (state.events || []).slice().reverse().map(function (e) {
-          return [e.age, e.type, e.reason, e.object, cell(e.message, "msg-cell")];
-        }));
-        break;
       case "namespaces":
         renderTable(["NAME", "STATUS", "AGE"], (state.namespaces || []).map(function (n) {
-          return [n.name, cell(n.status, statusClass(n.status)), n.age];
+          return [n.name, td(n.status, stClass(n.status)), n.age];
+        }));
+        break;
+      case "events":
+        renderTable(["AGE", "TYPE", "REASON", "OBJECT", "MESSAGE"], (state.events || []).slice().reverse().map(function (e) {
+          return [e.age, e.type, e.reason, e.object, e.message];
         }));
         break;
       case "cell":
         var c = state.cell || {};
         renderTable(["FIELD", "VALUE"], [
-          ["Cell", c.name],
-          ["State", c.state],
+          ["Cell name", c.name],
+          ["State", td(c.state, stClass(c.state))],
           ["Uptime", (c.uptime_secs || 0) + "s"],
           ["Pods", c.pod_count],
           ["Sleep count", c.sleep_count],
@@ -427,116 +1488,161 @@
     }
   }
 
-  function exec(command, manifest, display) {
-    if (!session || busy) { return Promise.resolve(); }
-    busy = true;
-    $("run").disabled = true;
-    var shown = display || command;
-    shown.split("\n").forEach(function (l, i) { addLine(i === 0 ? l : "  " + l, "line-cmd"); });
-    var payload = { command: command };
-    if (manifest) { payload.manifest = manifest; }
-    return api("/api/sessions/" + session.session_id + "/exec", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(payload)
-    }).then(function (r) {
-      busy = false;
-      $("run").disabled = false;
-      if (r.status === 404) {
-        sessionEnded("Your session expired and its Cell was deleted. Launch a new sandbox to continue.");
-        return;
-      }
-      if (r.status !== 200) {
-        addLine((r.body && r.body.error) || ("HTTP " + r.status), "line-err");
-        return;
-      }
-      var out = r.body.output || "";
-      if (command.trim() === "clear") { $("term").textContent = ""; }
-      else if (out) { addLine(out, r.body.ok ? "line-out" : "line-err"); }
-      if (r.body.state) { state = r.body.state; renderState(); }
-    }).catch(function (e) {
-      busy = false;
-      $("run").disabled = false;
-      addLine("Network error: " + e, "line-err");
+  /* Resizable splitter */
+  (function initSplitter() {
+    var splitter = $("splitter");
+    var left = $("left-pane");
+    var ws = $("workspace");
+    var dragging = false;
+
+    splitter.addEventListener("mousedown", function (ev) {
+      ev.preventDefault();
+      dragging = true;
+      splitter.classList.add("dragging");
     });
-  }
+    window.addEventListener("mousemove", function (ev) {
+      if (!dragging) { return; }
+      var rect = ws.getBoundingClientRect();
+      var pct = ((ev.clientX - rect.left) / rect.width) * 100;
+      if (pct < 22) { pct = 22; }
+      if (pct > 62) { pct = 62; }
+      left.style.width = pct.toFixed(2) + "%";
+    });
+    window.addEventListener("mouseup", function () {
+      if (!dragging) { return; }
+      dragging = false;
+      splitter.classList.remove("dragging");
+    });
+  })();
 
-  function showMetrics() {
-    if (!session) { return; }
-    addLine("GET /metrics (OpenMetrics from your session Cell)", "line-cmd");
-    fetch("/api/sessions/" + session.session_id + "/k8s/metrics", {
-      headers: { "authorization": "Bearer " + session.session_id }
-    }).then(function (r) {
-      return r.text().then(function (t) {
-        if (r.status === 404 && !session) { return; }
-        var lines = t.split("\n");
-        var help = lines.filter(function (l) { return l.indexOf("# HELP") === 0; }).length;
-        addLine("HTTP " + r.status + ": " + lines.filter(function (l) { return l && l[0] !== "#"; }).length + " samples, " + help + " metric families. Full output is shown in the explorer panel.", r.status === 200 ? "line-out" : "line-err");
-        showingMetrics = true;
-        $("explorer").classList.add("hidden");
-        $("metrics").classList.remove("hidden");
-        $("metrics").textContent = t;
-      });
-    }).catch(function (e) { addLine("Network error: " + e, "line-err"); });
-  }
+  /* Event bindings */
+  $("scenario-select").addEventListener("change", function (ev) {
+    scenarioIdx = parseInt(ev.target.value, 10) || 0;
+    stepIdx = 0;
+    renderStep();
+  });
 
-  function preset(name) {
-    if (name === "nginx") {
-      exec("kubectl apply -f -", NGINX, "kubectl apply -f -\n" + NGINX);
-    } else if (name === "scale") {
-      exec("kubectl scale deployment/nginx --replicas=3");
-    } else if (name === "clone") {
-      var snap = "demo-" + Math.floor(Date.now() / 1000);
-      exec("tachyk cell snapshot " + snap).then(function () {
-        return exec("tachyk cell clone");
-      }).then(function () {
-        return exec("tachyk cell ls");
-      });
-    } else if (name === "metrics") {
-      showMetrics();
-    } else if (name === "getall") {
-      exec("kubectl get all -A");
+  $("btn-prev").addEventListener("click", function () {
+    if (stepIdx > 0) {
+      stepIdx -= 1;
+      renderStep();
     }
-  }
-
-  $("launch").addEventListener("click", launch);
-  $("clear-term").addEventListener("click", function () { $("term").textContent = ""; });
-  Array.prototype.forEach.call(document.querySelectorAll("[data-preset]"), function (b) {
-    b.addEventListener("click", function () { preset(b.getAttribute("data-preset")); });
   });
-  Array.prototype.forEach.call(document.querySelectorAll("#tabs button"), function (b) {
+
+  $("btn-next").addEventListener("click", function () {
+    var total = SCENARIOS[scenarioIdx].steps.length;
+    if (stepIdx < total - 1) {
+      stepIdx += 1;
+      renderStep();
+    } else if (scenarioIdx < SCENARIOS.length - 1) {
+      scenarioIdx += 1;
+      stepIdx = 0;
+      $("scenario-select").value = String(scenarioIdx);
+      renderStep();
+    } else {
+      scenarioIdx = 0;
+      stepIdx = 0;
+      $("scenario-select").value = "0";
+      renderStep();
+    }
+  });
+
+  Array.prototype.forEach.call(document.querySelectorAll(".tab-btn"), function (b) {
     b.addEventListener("click", function () {
-      tab = b.getAttribute("data-tab");
-      showingMetrics = false;
-      $("metrics").classList.add("hidden");
-      $("explorer").classList.remove("hidden");
-      Array.prototype.forEach.call(document.querySelectorAll("#tabs button"), function (x) { x.classList.toggle("active", x === b); });
-      renderState();
+      switchPane(b.getAttribute("data-pane"));
     });
   });
-  $("cmd-form").addEventListener("submit", function (ev) {
-    ev.preventDefault();
-    var v = $("cmd").value;
-    if (!v.trim()) { return; }
-    history.push(v);
-    histIdx = history.length;
-    $("cmd").value = "";
-    exec(v.trim());
+
+  Array.prototype.forEach.call(document.querySelectorAll("#res-tabs .res-btn"), function (b) {
+    b.addEventListener("click", function () {
+      activeResTab = b.getAttribute("data-res");
+      Array.prototype.forEach.call(document.querySelectorAll("#res-tabs .res-btn"), function (x) {
+        x.classList.toggle("active", x === b);
+      });
+      renderCluster();
+    });
   });
-  $("cmd").addEventListener("keydown", function (ev) {
+
+  $("cluster-refresh").addEventListener("click", function () {
+    if (activeResTab === "metrics") { loadMetrics(); }
+    else { refreshState().then(renderCluster); }
+  });
+
+  $("terminal").addEventListener("click", function () {
+    var sel = window.getSelection ? window.getSelection().toString() : "";
+    if (!sel) { $("term-input").focus(); }
+  });
+
+  $("term-input").addEventListener("input", autoResizeInput);
+  $("term-input").addEventListener("keydown", function (ev) {
+    var el = $("term-input");
     if (ev.key === "Enter" && !ev.shiftKey) {
       ev.preventDefault();
-      $("cmd-form").requestSubmit();
-    } else if (ev.key === "ArrowUp" && $("cmd").value.indexOf("\n") < 0 && histIdx > 0) {
-      histIdx -= 1;
-      $("cmd").value = history[histIdx];
+      var val = el.value;
+      el.value = "";
+      autoResizeInput();
+      if (!val.trim()) {
+        appendPromptCommand("");
+        return;
+      }
+      history.push(val);
+      histIdx = history.length;
+      runCommand(val.trim());
+    } else if (ev.key === "ArrowUp" && el.value.indexOf("\n") < 0) {
+      if (histIdx > 0) {
+        histIdx -= 1;
+        el.value = history[histIdx];
+        autoResizeInput();
+        ev.preventDefault();
+      }
+    } else if (ev.key === "ArrowDown" && el.value.indexOf("\n") < 0) {
+      if (histIdx < history.length) {
+        histIdx += 1;
+        el.value = histIdx < history.length ? history[histIdx] : "";
+        autoResizeInput();
+        ev.preventDefault();
+      }
+    } else if (ev.key === "Tab") {
       ev.preventDefault();
-    } else if (ev.key === "ArrowDown" && $("cmd").value.indexOf("\n") < 0 && histIdx < history.length) {
-      histIdx += 1;
-      $("cmd").value = histIdx < history.length ? history[histIdx] : "";
+      var cur = el.value;
+      if (!cur) { return; }
+      var matches = COMPLETIONS.filter(function (c) { return c.indexOf(cur) === 0; });
+      if (matches.length === 1) {
+        el.value = matches[0];
+        autoResizeInput();
+      } else if (matches.length > 1) {
+        appendPromptCommand(cur);
+        appendLine(matches.join("   "), "term-sys");
+      }
+    } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "l") {
       ev.preventDefault();
+      $("term-output").textContent = "";
     }
   });
+
+  $("clear-term").addEventListener("click", function () {
+    $("term-output").textContent = "";
+    $("term-input").focus();
+  });
+
+  $("font-dec").addEventListener("click", function () {
+    fontSize = Math.max(11, fontSize - 1);
+    $("terminal").style.fontSize = fontSize + "px";
+  });
+  $("font-inc").addEventListener("click", function () {
+    fontSize = Math.min(20, fontSize + 1);
+    $("terminal").style.fontSize = fontSize + "px";
+  });
+
+  $("yaml-editor").value = NGINX_YAML;
+  $("editor-load-nginx").addEventListener("click", function () { $("yaml-editor").value = NGINX_YAML; });
+  $("editor-load-cm").addEventListener("click", function () { $("yaml-editor").value = CONFIGMAP_YAML; });
+  $("editor-apply").addEventListener("click", function () {
+    var yaml = $("yaml-editor").value.trim();
+    if (!yaml) { return; }
+    runCommand("kubectl apply -f -", yaml, "kubectl apply -f -\n" + yaml);
+  });
+
   $("download-kubeconfig").addEventListener("click", function () {
     if (!session) { return; }
     fetch("/api/sessions/" + session.session_id + "/kubeconfig").then(function (r) {
@@ -550,38 +1656,52 @@
       a.click();
       a.remove();
       setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
-      addLine("Downloaded ephemeral kubeconfig. Use it with kubectl until the session expires.", "line-sys");
-    }).catch(function (e) { addLine("Could not download kubeconfig: " + e, "line-err"); });
-  });
-  $("end-session").addEventListener("click", function () {
-    if (!session) { return; }
-    var id = session.session_id;
-    api("/api/sessions/" + id, { method: "DELETE" }).then(function () {
-      sessionEnded("Session ended and its Cell was deleted.");
+      appendLine("Downloaded ephemeral kubeconfig for " + (state ? state.cell_name : session.cell_name) + ".", "term-sys");
+    }).catch(function (e) {
+      appendLine("Could not download kubeconfig: " + e, "term-err");
     });
   });
 
-  api("/healthz").then(function (r) {
-    if (r.body && r.body.ttl_seconds) {
-      var t = r.body.ttl_seconds;
-      $("ttl-label").textContent = t % 60 === 0 ? (t / 60) + " minutes" : t + " seconds";
+  function resetSession() {
+    if (session) {
+      var oldId = session.session_id;
+      session = null;
+      state = null;
+      stopTimers();
+      store("tachyk-playground-session", null);
+      api("/api/sessions/" + oldId, { method: "DELETE" }).finally(function () {
+        startSession("Previous Cell deleted. Provisioned a fresh session.");
+      });
+    } else {
+      startSession();
     }
-  }).catch(function () {});
+  }
+
+  $("reset-btn").addEventListener("click", resetSession);
+  $("banner-start").addEventListener("click", function () { startSession(); });
+
+  /* Boot */
+  initScenarioSelector();
+  renderStep();
 
   var saved = load("tachyk-playground-session");
   if (saved && /^[0-9a-f]{32}$/.test(saved)) {
     api("/api/sessions/" + saved + "/state").then(function (r) {
       if (r.status === 200 && r.body) {
-        session = { session_id: saved, cell_name: r.body.cell_name };
+        session = { session_id: saved, cell_name: r.body.cell_name, expires_at: r.body.expires_at };
         state = r.body;
-        showApp();
+        setConn("ok", "Connected", r.body.cell_name);
         startTimers();
-        renderState();
-        addLine("Reconnected to Cell " + r.body.cell_name + ".", "line-sys");
+        appendLine("Reconnected to tachyk Cell " + r.body.cell_name + ".", "term-sys");
+        appendLine("Click any command in the left guide or type below. Type 'help' for available commands.", "term-sys");
+        $("term-input").focus();
       } else {
         store("tachyk-playground-session", null);
+        startSession();
       }
-    }).catch(function () {});
+    }).catch(function () { startSession(); });
+  } else {
+    startSession();
   }
 })();
 </script>
