@@ -6,6 +6,9 @@ All notable changes are documented here. Format follows
 
 ## [Unreleased]
 
+### Changed
+- **Defensive security CI**: the Schemathesis API contract fuzzing job now installs Schemathesis 4.36.5 and its transitive dependencies from the hash-locked file `.github/workflows/schemathesis-requirements.txt` with `pip install --require-hashes`, so every downloaded distribution is verified against a pinned SHA-256 hash.
+
 ### Fixed
 - **macOS release CycloneDX SBOM**: the `publish-macos` job uploaded its CycloneDX SBOM as `tachyk-<version>.cdx.json` with `--clobber`, which replaced the Linux CycloneDX SBOM already published by the `publish` job and left the Linux SLSA provenance pointing at a digest that was no longer on the release. The macOS SBOM is now renamed to `tachyk-<version>-darwin.cdx.json` before signing, matching the existing `tachyk-<version>-darwin.intoto.jsonl` naming, so both SBOMs are published side by side.
 - **Cell kubeconfig YAML**: `tachyk cell kubeconfig <name>` and the on-disk `cells/<name>/kubeconfig.yaml` now emit valid YAML. The previous renderer kept the source indentation of its multi-line string literal on every line after the first and wrote `client-key-data` at a lower indentation than its siblings, so `kubectl` rejected the file with `yaml: line 2: mapping values are not allowed in this context`. The kubeconfig is now produced by a YAML serializer with consistent indentation and correctly quoted scalars.
