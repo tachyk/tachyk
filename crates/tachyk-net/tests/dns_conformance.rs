@@ -832,9 +832,26 @@ async fn conformance_external_name_chases_external_upstream_target() {
 #[tokio::test]
 async fn conformance_upstream_udp_tc1_retries_over_tcp() {
     // Mock upstream: UDP returns TC=1 with 0 answers, TCP returns full A record
-    let udp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // UDP and TCP port spaces are independent, so an ephemeral UDP port can
+    // already be taken by an unrelated TCP listener (AddrInUse). Retry with a
+    // fresh ephemeral port until both sockets bind on the same port.
+    let (udp_sock, tcp_listener) = {
+        let mut bound = None;
+        for _ in 0..64 {
+            let udp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let candidate = udp_sock.local_addr().unwrap();
+            match TcpListener::bind(candidate).await {
+                Ok(tcp_listener) => {
+                    bound = Some((udp_sock, tcp_listener));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(err) => panic!("failed to bind mock upstream TCP listener: {err}"),
+            }
+        }
+        bound.expect("could not bind mock upstream UDP and TCP sockets on the same port")
+    };
     let up_addr = udp_sock.local_addr().unwrap();
-    let tcp_listener = TcpListener::bind(up_addr).await.unwrap();
     let (stop_up_tx, mut stop_up_rx) = tokio::sync::oneshot::channel::<()>();
 
     tokio::spawn(async move {
