@@ -7,6 +7,11 @@ All notable changes are documented here. Format follows
 ## [Unreleased]
 
 ### Added
+- **Strict Multi-Tenancy Enforcement (`ResourceQuota`, `LimitRange`, Pod Security Standards, and Hard Namespace Isolation)**:
+  - Completed admission-time `ResourceQuota` enforcement for creates and updates (`PUT`/`PATCH`) across Pods (including `initContainers` effective totals), PVCs (`requests.storage` and per-StorageClass limits), Services, Secrets, and ConfigMaps with standard `403 Forbidden` responses and live `status.used` accounting on creation, deletion, and Pod termination.
+  - Extended `LimitRange` admission to cover `Container`, `Pod`, and `PersistentVolumeClaim` scopes with `default`/`defaultRequest` mutation prior to quota evaluation and `min`, `max`, and `maxLimitRequestRatio` bounds enforcement.
+  - Added `--multi-tenancy-isolation` (`TACHYK_MULTI_TENANCY_ISOLATION`) and per-namespace `tachyk.dev/tenant-isolation=strict` support blocking cross-namespace Service/DNS discovery and traffic by default unless permitted by a `NetworkPolicy`, plus admission-time Pod Security Standards (`baseline` and `restricted`).
+  - Added `tachyk tenant create <name> --cpu <q> --memory <q> --pods <n>` to atomically scaffold an isolated Namespace, ResourceQuota, LimitRange, default-deny cross-namespace NetworkPolicy, and tenant RBAC Role + RoleBinding, along with [Strict Multi-Tenancy Enforcement](docs/multi-tenancy.md).
 - **Encrypted Scheduled S3 Disaster Recovery (`tachyk-store::backup`, `tachyk backup`, `tachyk restore`)**:
   - Added a pure-Rust S3-compatible AWS Signature Version 4 (SigV4) client supporting AWS S3, Cloudflare R2, Hetzner Object Storage, Scaleway Object Storage, and MinIO (`PUT`, `GET`, `ListObjectsV2`, `DELETE`, path-style and virtual-hosted-style addressing) with credentials loaded from environment variables or `--s3-credentials-file` and zeroized in memory.
   - Added client-side AEAD backup encryption (`AES-256-GCM` and `ChaCha20-Poly1305`, `TKBK0001` authenticated header container) with per-file SHA-256 `manifest.json` integrity verification and atomic staging restore.
