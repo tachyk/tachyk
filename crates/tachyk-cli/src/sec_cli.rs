@@ -788,7 +788,9 @@ pub fn run_spiffe_cmd(data_dir: &Path, cmd: SpiffeCmd) -> Result<(), Box<dyn std
                     );
                 }
                 "pem" => {
-                    print!("{}", bundle.bundle_pem);
+                    use std::io::Write as _;
+                    let mut out = std::io::stdout().lock();
+                    out.write_all(bundle.bundle_pem.as_bytes())?;
                 }
                 other => {
                     return Err(format!(
