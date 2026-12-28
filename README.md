@@ -322,6 +322,7 @@ cargo xtask docs-check  # documentation drift gate
 - [Strict Multi-Tenancy Enforcement](docs/multi-tenancy.md) (`ResourceQuota`, `LimitRange`, Pod Security Standards, `--multi-tenancy-isolation`, and `tachyk tenant create`)
 - [Secrets Encryption at Rest](docs/secrets-encryption.md) (per-secret envelope encryption, `EncryptionConfiguration`, KMS v2 UDS provider, and zero-downtime key rotation)
 - [Encrypted S3 Backup and Disaster Recovery](docs/backup-restore.md) (pure-Rust SigV4 S3 client, client-side AEAD encryption, scheduled backups, retention pruning, and verified restore)
+- [Named Snapshots, Diff, and Atomic Rollback (`tachyk rollback`)](docs/rollback.md) (point-in-time named snapshots with CRC32 + SHA-256 integrity verification, `--prefix`/`--namespace` scoping, live diff, monotonic-revision atomic restore with watch events, automatic safety backups, and Prometheus metrics)
 - [SIEM Audit Log Streaming](docs/audit-streaming.md) (Kubernetes `audit.k8s.io/v1` policy engine, automatic Secret/token redaction, and pure-Rust Webhook, OpenTelemetry OTLP/HTTP, and S3 SigV4 JSONL sinks)
 - [OIDC / SSO Authentication and RBAC Mapping](docs/oidc-sso.md) (`kubelogin`, Entra ID, Okta, Keycloak, GitHub OIDC, JWKS key rotation, and RBAC group bindings)
 - [Diagnostics (`tachyk doctor`, `tachyk support-bundle`)](docs/diagnostics.md) (host and cluster preflight checks with remediation hints, anonymized deterministic support bundles with secret redaction)

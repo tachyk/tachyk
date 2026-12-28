@@ -7,6 +7,10 @@ All notable changes are documented here. Format follows
 ## [Unreleased]
 
 ### Added
+- **Named Snapshots, Diff, and Atomic Rollback (`tachyk rollback`)**:
+  - Added point-in-time named cluster state snapshots in `tachyk-store::rollback` with binary `TKSN` framing and CRC32 + SHA-256 integrity trailer verification, optional `--prefix` or Kubernetes `--namespace` scoping, live-vs-snapshot diffing, and atomic rollback that keeps MVCC revisions strictly monotonic, emits watch events (`Put`/`Delete`) in revision order, and automatically captures a `pre-rollback-<ts>` safety snapshot before mutating state.
+  - Added binary API opcodes `RollbackSave` (10), `RollbackList` (11), `RollbackDiff` (12), `RollbackApply` (13), `RollbackDelete` (14), and `RollbackInspect` (15) in `tachyk-api` with RBAC authorization on `cluster/rollback`.
+  - Added `tachyk rollback save|list|inspect|diff|apply|restore|delete` CLI subcommands (supporting both `--addr` remote and `--data-dir` local modes, `--dry-run`, `--no-backup`, and `--json`), wired Prometheus rollback metrics into `/metrics`, and added unit + live-server E2E tests and [docs/rollback.md](docs/rollback.md).
 - **Browser Playground v2 (`tachyk playground serve`)**:
   - Added an interactive **AI Agent Sandbox & Tenant CRD Isolation** scenario with real CRD and Custom Resource support in playground `kubectl` (`get crds`, dynamic custom resource `apply`/`get`), a hardened `PodSecurity: restricted` + `ResourceQuota` + least-privilege RBAC sandbox baseline, conflicting per-tenant CRD versions (`v1alpha1` vs `v1beta1`), and live verification via `tachyk verify ai-agent-sandbox`.
   - Added a 1-click **Free Sandbox (Kubernetes 1.38)** mode with a collapsible guide pane and URL hash deep-linking (`/#free-sandbox`, `/#ai-agent-sandbox`, `/#live-benchmark`, and all guided scenarios).

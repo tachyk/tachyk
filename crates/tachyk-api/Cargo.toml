@@ -13,6 +13,8 @@ fips-module = ["fips", "tachyk-security/fips-module", "tachyk-store/fips-module"
 bytes.workspace = true
 libc.workspace = true
 rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 socket2.workspace = true
 tachyk-security = { path = "../tachyk-security" }
 tachyk-store = { path = "../tachyk-store" }
