@@ -552,8 +552,8 @@ pub fn parse_k8s_network_policy(val: &serde_json::Value) -> Option<NetworkPolicy
         items
             .iter()
             .map(|p| {
-                let pod_selector = p.get("podSelector").map(&parse_selector);
-                let namespace_selector = p.get("namespaceSelector").map(&parse_selector);
+                let pod_selector = p.get("podSelector").map(parse_selector);
+                let namespace_selector = p.get("namespaceSelector").map(parse_selector);
                 let ip_block = p.get("ipBlock").and_then(|ib| {
                     let cidr = ib.get("cidr")?.as_str()?.to_string();
                     let except = ib
@@ -613,7 +613,7 @@ pub fn parse_k8s_network_policy(val: &serde_json::Value) -> Option<NetworkPolicy
 
     let pod_selector = spec
         .get("podSelector")
-        .map(&parse_selector)
+        .map(parse_selector)
         .unwrap_or_default();
     let policy_types = spec
         .get("policyTypes")
