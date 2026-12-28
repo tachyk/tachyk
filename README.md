@@ -314,6 +314,7 @@ cargo xtask docs-check  # documentation drift gate
 - [OCI Registry Mirror and Air-Gap Image Bundles](docs/registry-mirror.md)
 - [Autoscaling (Pod HPA and Cluster Node Autoscaler)](docs/autoscaling.md)
 - [Security and Kubernetes Compatibility](docs/security-and-compat.md)
+- [Virtual Sub-Clusters (`tachyk cell` / Cells)](docs/cells.md) (sub-second isolated virtual Kubernetes control planes, auto-sleep with transparent wake-on-request proxy, instant hardlink snapshot/clone, and host-namespace workload syncing)
 - [Strict Multi-Tenancy Enforcement](docs/multi-tenancy.md) (`ResourceQuota`, `LimitRange`, Pod Security Standards, `--multi-tenancy-isolation`, and `tachyk tenant create`)
 - [Secrets Encryption at Rest](docs/secrets-encryption.md) (per-secret envelope encryption, `EncryptionConfiguration`, KMS v2 UDS provider, and zero-downtime key rotation)
 - [Encrypted S3 Backup and Disaster Recovery](docs/backup-restore.md) (pure-Rust SigV4 S3 client, client-side AEAD encryption, scheduled backups, retention pruning, and verified restore)
