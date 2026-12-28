@@ -50,12 +50,12 @@ fn parse_k8s_yaml_extracts_nvidia_gpu_extended_resources() {
 apiVersion: v1
 kind: Pod
 metadata:
-  name: llm-infer
+  name: cuda-worker
   namespace: ai
 spec:
   containers:
-    - name: vllm
-      image: vllm/vllm-openai:latest
+    - name: cuda
+      image: nvcr.io/nvidia/cuda:12.4.1-base-ubuntu22.04
       resources:
         limits:
           cpu: "2"
@@ -66,7 +66,7 @@ spec:
     assert_eq!(resources.len(), 1);
     match &resources[0] {
         K8sResource::Pod(pod) => {
-            assert_eq!(pod.name, "llm-infer");
+            assert_eq!(pod.name, "cuda-worker");
             assert_eq!(pod.namespace, "ai");
             assert_eq!(pod.extended_resources.get("nvidia.com/gpu"), Some(&2));
         }
