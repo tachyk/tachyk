@@ -323,7 +323,40 @@ pub struct PodLifecycleConfig {
     pub pre_stop: Option<LifecycleHookHandler>,
 }
 
+impl ProbeAction {
+    /// Replaces empty or loopback (`127.0.0.1` / `localhost`) probe target hosts with `pod_ip`
+    /// so host-side HTTP/TCP/gRPC probes reach pods running inside isolated Linux network namespaces.
+    pub fn rewrite_loopback_host(&mut self, pod_ip: &str) {
+        if pod_ip.is_empty() || pod_ip == "127.0.0.1" {
+            return;
+        }
+        let target = match self {
+            Self::HttpGet { host, .. } | Self::TcpSocket { host, .. } | Self::Grpc { host, .. } => {
+                host
+            }
+            Self::Exec { .. } => return,
+        };
+        if target.is_empty() || target == "127.0.0.1" || target == "localhost" {
+            *target = pod_ip.to_string();
+        }
+    }
+}
+
 impl PodLifecycleConfig {
+    /// Rewrites loopback HTTP/TCP/gRPC lifecycle hook hosts to `pod_ip` for isolated pod netns.
+    pub fn rewrite_loopback_host(&mut self, pod_ip: &str) {
+        if let Some(h) = self.post_start.as_mut()
+            && let Some(a) = h.action.as_mut()
+        {
+            a.rewrite_loopback_host(pod_ip);
+        }
+        if let Some(h) = self.pre_stop.as_mut()
+            && let Some(a) = h.action.as_mut()
+        {
+            a.rewrite_loopback_host(pod_ip);
+        }
+    }
+
     pub fn rewrite_exec_for_oci(
         &mut self,
         oci_bin: &std::path::Path,
@@ -422,6 +455,19 @@ pub async fn execute_post_start_hook(
 }
 
 impl PodProbeConfig {
+    /// Rewrites loopback HTTP/TCP/gRPC probe hosts to `pod_ip` for isolated pod netns.
+    pub fn rewrite_loopback_host(&mut self, pod_ip: &str) {
+        if let Some(s) = self.startup.as_mut() {
+            s.action.rewrite_loopback_host(pod_ip);
+        }
+        if let Some(s) = self.liveness.as_mut() {
+            s.action.rewrite_loopback_host(pod_ip);
+        }
+        if let Some(s) = self.readiness.as_mut() {
+            s.action.rewrite_loopback_host(pod_ip);
+        }
+    }
+
     /// Rewrites any `Exec` probe action to run inside the OCI container via `<oci_bin> exec <cid> -- <cmd...>`.
     pub fn rewrite_exec_for_oci(
         &mut self,
