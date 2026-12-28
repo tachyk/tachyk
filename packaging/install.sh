@@ -159,9 +159,37 @@ if [ "$VERIFY_COSIGN" -eq 1 ]; then
 	echo "Cosign signature verified for ${SUMS}"
 fi
 
-EXPECTED=$(awk -v file="${NAME}.tar.gz" '
-	$2 == file || $2 == "./" file || $2 == "*" file || $2 == "*\./" file { print $1; exit }
-' "$TMP/${SUMS}")
+lookup_expected() {
+	awk -v file="${NAME}.tar.gz" '
+		NF >= 2 && ($2 == file || $2 == "./" file || $2 == "*" file || $2 == "*./" file) { print $1; exit }
+	' "$1"
+}
+
+EXPECTED=$(lookup_expected "$TMP/${SUMS}")
+# Fall back to the other checksum file when this one has no entry for the tarball.
+if [ -z "$EXPECTED" ]; then
+	if [ "$SUMS" = "SHA256SUMS" ]; then
+		OTHER_SUMS="SHA256SUMS-darwin"
+	else
+		OTHER_SUMS="SHA256SUMS"
+	fi
+	if curl -fsSL --proto '=https' --tlsv1.2 -o "$TMP/${OTHER_SUMS}" "${BASE}/${OTHER_SUMS}" 2>/dev/null; then
+		EXPECTED=$(lookup_expected "$TMP/${OTHER_SUMS}")
+		if [ -n "$EXPECTED" ]; then
+			SUMS="$OTHER_SUMS"
+			if [ "$VERIFY_COSIGN" -eq 1 ]; then
+				download "${BASE}/${SUMS}.sigstore.json" "$TMP/${SUMS}.sigstore.json"
+				cosign verify-blob \
+					--bundle "$TMP/${SUMS}.sigstore.json" \
+					--certificate-identity-regexp "$IDENTITY_REGEXP" \
+					--certificate-oidc-issuer "$OIDC_ISSUER" \
+					"$TMP/${SUMS}" >/dev/null \
+					|| err "Cosign verification failed for ${SUMS}"
+				echo "Cosign signature verified for ${SUMS}"
+			fi
+		fi
+	fi
+fi
 [ -n "$EXPECTED" ] || err "${SUMS} has no entry for ${NAME}.tar.gz"
 
 ACTUAL=$(sha256_file "$TMP/${NAME}.tar.gz")
