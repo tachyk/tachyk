@@ -6,6 +6,9 @@ All notable changes are documented here. Format follows
 
 ## [Unreleased]
 
+### Fixed
+- **Cell kubeconfig YAML**: `tachyk cell kubeconfig <name>` and the on-disk `cells/<name>/kubeconfig.yaml` now emit valid YAML. The previous renderer kept the source indentation of its multi-line string literal on every line after the first and wrote `client-key-data` at a lower indentation than its siblings, so `kubectl` rejected the file with `yaml: line 2: mapping values are not allowed in this context`. The kubeconfig is now produced by a YAML serializer with consistent indentation and correctly quoted scalars.
+
 ## [0.5.0] - 2026-12-28
 
 ### Added
