@@ -27,6 +27,7 @@ All notable changes are documented here. Format follows
 - **Defensive security CI**: the Schemathesis API contract fuzzing job now installs Schemathesis 4.36.5 and its transitive dependencies from the hash-locked file `.github/workflows/schemathesis-requirements.txt` with `pip install --require-hashes`, so every downloaded distribution is verified against a pinned SHA-256 hash.
 
 ### Fixed
+- **Installer checksum lookup**: `install.sh` (and the identical `packaging/install.sh`) now also matches the binary-mode `*./` checksum entry form, and falls back to the other release checksum file (`SHA256SUMS` or `SHA256SUMS-darwin`) when the primary file has no entry for the downloaded tarball; with `--verify-cosign`, the fallback checksum file is verified against its own Cosign bundle. The release workflow now writes plain basenames (no `./` prefix) into `SHA256SUMS` and `SHA256SUMS-darwin`.
 - **Kubernetes 1.38 conformance (Container Lifecycle Hooks & Probes)**:
   - Omitted proto2 wire-zero unset probe fields in `tachyk-compat::protobuf::decode_probe` and filtered zero values in `pod_bridge::convert_k8s_probe` and `tachyk-agent::probes::ProbeSpec` so unset `failureThreshold` (3) and `periodSeconds` (10s) are never clamped to 1, fixing sidecar `startupProbe` crash loops and 10x probe over-polling on TCP and gRPC liveness probes.
   - Added the `--` separator to `PodLifecycleConfig::rewrite_exec_for_oci` and `PodProbeConfig::rewrite_exec_for_oci` so `crun exec <cid> -- sh -c ...` does not parse `-c` as `crun exec --cap`.
