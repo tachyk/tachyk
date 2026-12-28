@@ -78,6 +78,7 @@ These kernel features were evaluated and are not planned, because they bring no 
 
 | Capability | Details |
 | --- | --- |
+| Strict multi-tenancy enforcement | Admission-time `ResourceQuota` (create/update + live `status.used`), `LimitRange` (`Container`/`Pod`/`PersistentVolumeClaim` + `maxLimitRequestRatio`), Pod Security Standards (`baseline`/`restricted`), `--multi-tenancy-isolation` cross-namespace DNS/NetworkPolicy isolation, and atomic `tachyk tenant create` scaffolding (see [Strict Multi-Tenancy Enforcement](docs/multi-tenancy.md)). |
 | Encrypted scheduled S3 backups & DR | `tachyk backup create\|list\|prune\|keygen`, `tachyk restore`, and scheduled `tachyk serve` S3 backups with pure-Rust SigV4, client-side AEAD encryption (`AES-256-GCM`/`ChaCha20-Poly1305`), SHA-256 manifest verification, retention pruning, and Prometheus metrics (see [Encrypted S3 Backup and Disaster Recovery](docs/backup-restore.md)). |
 | WAL snapshots | Atomic binary snapshots with CRC32, followed by WAL compaction; recovery replays valid WAL frames and truncates torn tails. |
 | Full cluster restore | `tachyk restore --src <uri> [--target-rev <N> \| --target-time <RFC3339>]` restores to the latest state, an exact revision, or a point in time. |
