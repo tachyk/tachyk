@@ -22,6 +22,12 @@ All notable changes are documented here. Format follows
 - **Defensive security CI**: the Schemathesis API contract fuzzing job now installs Schemathesis 4.36.5 and its transitive dependencies from the hash-locked file `.github/workflows/schemathesis-requirements.txt` with `pip install --require-hashes`, so every downloaded distribution is verified against a pinned SHA-256 hash.
 
 ### Fixed
+- **Kubernetes 1.38 conformance (StatefulSet, Job PodFailurePolicy, SchedulerPredicates, and EndpointSlice)**:
+  - Pre-bound pods with conflicting `hostPort` claims on a node are now rejected during admission with `status.phase = "Failed"` and `reason = "HostPortConflict"`, and a background reconciler promptly deletes and recreates terminated StatefulSet pods (`Should recreate evicted statefulset`).
+  - Fixed `StatefulSetStatus` Protobuf wire tags in `tachyk-compat::protobuf` (`collisionCount = 9`, `conditions = 10`, `availableReplicas = 11` per `apps/v1/generated.proto`), preventing `PUT /status` from dropping `status.conditions` (`should validate Statefulset Status endpoints`).
+  - Indexed and non-indexed Job pod name generation now uses a monotonically increasing sequence counter so evicted or deleted Job pods are never immediately recreated with the same name, and `/eviction` sets the `DisruptionTarget` condition when finalizers keep a pod terminating (`pod failure policy to ignore failure matching on DisruptionTarget condition`).
+  - Pod scheduling now emits `v1/Event` and `events.k8s.io/v1/Event` records (`Normal`/`Scheduled` and `Warning`/`FailedScheduling` with pod-prefixed event names), fixing `SchedulerPredicates` resource-limit and `NodeSelector` event-observation tests.
+  - Deleting an `EndpointSlice` now triggers service endpoint reconciliation in `sync_after_delete` so Service-owned EndpointSlices are immediately recreated.
 - **Kubernetes 1.38 Conformance (Auth, Node & API Aggregation)**:
   - Embedded `kubernetes.io.node` (`name`/`uid`) claims in ServiceAccount JWTs (projected, auto-mounted, and `TokenRequest` pod-bound tokens) and exposed `authentication.kubernetes.io/node-name` and `authentication.kubernetes.io/node-uid` in `TokenReview` user extra info.
   - Emitted idempotent Kubernetes `Normal` `Started` and `Warning` `Failed` pod lifecycle `Event` objects (mirrored between `v1` and `events.k8s.io/v1`) so event-watching specs such as `Sysctls` observe container start immediately.
