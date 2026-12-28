@@ -13,6 +13,7 @@ mod lifecycle;
 pub mod metrics_api;
 mod networking;
 pub mod node_cidr;
+pub mod node_remediation;
 mod openapi;
 mod patch;
 mod pod_bridge;
