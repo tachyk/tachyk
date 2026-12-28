@@ -82,6 +82,7 @@ All notable changes are documented here. Format follows
   the JSONL security audit log (`--audit-log`), is unchanged.
 
 ### Fixed
+- `ReloadableCertResolver::renew_from_ca` now reports `true` whenever the active certificate changed, even when a concurrent `CertRotator` poll loads the freshly written certificate before the renewal call reloads it. Previously the call could return `false` after a successful rotation, which made the zero-downtime mTLS rotation test fail intermittently.
 - `tachyk-api::kernel_tune`: Included `FS_IOCTL_DEV` in Landlock ABI v5+ `rw_file_access` so `ioctl` on allowed device nodes such as `/dev/null` is not rejected on Linux 6.12+ kernels.
 - `tachyk-net::dns`: `DnsServer::bind_with_upstream` now retries ephemeral port (`:0`) UDP+TCP binding up to 16 times when the companion TCP port is occupied in Linux/BSD's independent TCP ephemeral port pool, eliminating intermittent `has_tcp()` failures in parallel runs.
 - `tachyk-raft`: Prevented an active Leader from granting `PreVoteReq` to stale/joining peers (`leader_alive` now checks `g.role == Role::Leader`), short-circuited `run_election` immediately upon reaching quorum, and scaled election/replication RPC timeouts with `election_timeout_max_ms` (minimum 500 ms) so parallel WAL `fsync` contention does not cause spurious election or quorum timeouts.
