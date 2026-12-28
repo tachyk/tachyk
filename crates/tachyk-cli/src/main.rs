@@ -68,6 +68,34 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(clap::Args, Debug)]
+struct OidcServeArgs {
+    /// OpenID Connect issuer URL for kubectl/API SSO JWT authentication (e.g. Entra ID, Okta, Keycloak, GitHub).
+    #[arg(long, env = "TACHYK_OIDC_ISSUER_URL")]
+    oidc_issuer_url: Option<String>,
+    /// Expected OpenID Connect client ID validated against the JWT aud claim.
+    #[arg(long, env = "TACHYK_OIDC_CLIENT_ID")]
+    oidc_client_id: Option<String>,
+    /// JWT claim mapped to the Kubernetes username (default: sub; commonly email).
+    #[arg(long, env = "TACHYK_OIDC_USERNAME_CLAIM", default_value = "sub")]
+    oidc_username_claim: String,
+    /// Optional prefix prepended to OIDC usernames (e.g. oidc:; "-" disables prefixing).
+    #[arg(long, env = "TACHYK_OIDC_USERNAME_PREFIX")]
+    oidc_username_prefix: Option<String>,
+    /// Optional JWT claim mapped to Kubernetes RBAC groups (string array or single string).
+    #[arg(long, env = "TACHYK_OIDC_GROUPS_CLAIM")]
+    oidc_groups_claim: Option<String>,
+    /// Optional prefix prepended to each OIDC group name (e.g. oidc:).
+    #[arg(long, env = "TACHYK_OIDC_GROUPS_PREFIX")]
+    oidc_groups_prefix: Option<String>,
+    /// Repeatable required JWT claim in key=value format that must match for authentication to succeed.
+    #[arg(long = "oidc-required-claim", env = "TACHYK_OIDC_REQUIRED_CLAIM")]
+    oidc_required_claims: Vec<String>,
+    /// Optional PEM CA certificate bundle for TLS verification against the OIDC provider.
+    #[arg(long, env = "TACHYK_OIDC_CA_FILE")]
+    oidc_ca_file: Option<PathBuf>,
+}
+
 #[derive(Subcommand, Debug)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
@@ -128,30 +156,9 @@ enum Commands {
         /// Optional static bearer tokens for the K8s HTTP shim in token=subject format (comma-separated).
         #[arg(long = "k8s-token", value_delimiter = ',')]
         k8s_tokens: Vec<String>,
-        /// OpenID Connect issuer URL for kubectl/API SSO JWT authentication (e.g. Entra ID, Okta, Keycloak, GitHub).
-        #[arg(long, env = "TACHYK_OIDC_ISSUER_URL")]
-        oidc_issuer_url: Option<String>,
-        /// Expected OpenID Connect client ID validated against the JWT aud claim.
-        #[arg(long, env = "TACHYK_OIDC_CLIENT_ID")]
-        oidc_client_id: Option<String>,
-        /// JWT claim mapped to the Kubernetes username (default: sub; commonly email).
-        #[arg(long, env = "TACHYK_OIDC_USERNAME_CLAIM", default_value = "sub")]
-        oidc_username_claim: String,
-        /// Optional prefix prepended to OIDC usernames (e.g. oidc:; "-" disables prefixing).
-        #[arg(long, env = "TACHYK_OIDC_USERNAME_PREFIX")]
-        oidc_username_prefix: Option<String>,
-        /// Optional JWT claim mapped to Kubernetes RBAC groups (string array or single string).
-        #[arg(long, env = "TACHYK_OIDC_GROUPS_CLAIM")]
-        oidc_groups_claim: Option<String>,
-        /// Optional prefix prepended to each OIDC group name (e.g. oidc:).
-        #[arg(long, env = "TACHYK_OIDC_GROUPS_PREFIX")]
-        oidc_groups_prefix: Option<String>,
-        /// Repeatable required JWT claim in key=value format that must match for authentication to succeed.
-        #[arg(long = "oidc-required-claim", env = "TACHYK_OIDC_REQUIRED_CLAIM")]
-        oidc_required_claims: Vec<String>,
-        /// Optional PEM CA certificate bundle for TLS verification against the OIDC provider.
-        #[arg(long, env = "TACHYK_OIDC_CA_FILE")]
-        oidc_ca_file: Option<PathBuf>,
+        /// OpenID Connect / SSO flags, boxed so `serve` stays close in size to the other subcommands.
+        #[command(flatten)]
+        oidc: Box<OidcServeArgs>,
         /// Cluster-wide IPv4 pod CIDR from which per-node pod CIDRs are carved.
         #[arg(long, env = "TACHYK_CLUSTER_CIDR", default_value = "10.244.0.0/16")]
         cluster_cidr: String,
@@ -977,14 +984,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             audit_log,
             k8s_http,
             k8s_tokens,
-            oidc_issuer_url,
-            oidc_client_id,
-            oidc_username_claim,
-            oidc_username_prefix,
-            oidc_groups_claim,
-            oidc_groups_prefix,
-            oidc_required_claims,
-            oidc_ca_file,
+            oidc,
             cluster_cidr,
             node_cidr_mask_size,
             cni,
@@ -1052,6 +1052,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 dry_run: remediation_dry_run,
                 ..Default::default()
             };
+            let OidcServeArgs {
+                oidc_issuer_url,
+                oidc_client_id,
+                oidc_username_claim,
+                oidc_username_prefix,
+                oidc_groups_claim,
+                oidc_groups_prefix,
+                oidc_required_claims,
+                oidc_ca_file,
+            } = *oidc;
             if wg_relay && !wg_auto_mesh {
                 return Err("--wg-relay requires --wg-auto-mesh".into());
             }
