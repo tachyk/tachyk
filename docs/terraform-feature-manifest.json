@@ -350,7 +350,7 @@
     },
     {
       "name": "upgrade",
-      "doc": "Zero-downtime rolling control-plane and worker upgrades (plan, apply, status, rollback).",
+      "doc": "Zero-downtime rolling control-plane and worker upgrades (preflight, plan, apply, status, rollback).",
       "flags": []
     },
     {
