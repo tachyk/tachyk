@@ -32,27 +32,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Report runner environment (temporary diagnosis)
-        run: |
-          set +e
-          id || true
-          cat /etc/os-release || true
-          uname -a || true
-          grep -i -E 'seccomp|cap' /proc/self/status || true
-          ls -l /usr/bin/unshare /bin/true /usr/bin/true || true
-          unshare /bin/true; echo "unshare rc=$?"
-          unshare -Ur /bin/true; echo "unshare -Ur rc=$?"
-          cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || true
-          cat /proc/sys/user/max_user_namespaces 2>/dev/null || true
-          command -v docker || echo no-docker
-          ls -l /var/run/docker.sock || true
-          command -v sudo || echo no-sudo
-          command -v cmake || echo no-cmake
-          command -v clang || echo no-clang
-          command -v python3 || echo no-python3
-          python3 -m pip --version || true
-          cat /proc/1/cgroup || true
-
       - name: Install Helm
         run: |
           curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" -o /tmp/helm.tar.gz
