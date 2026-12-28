@@ -10,6 +10,7 @@ mod net_cli;
 mod raft_cli;
 mod sched_cli;
 mod sec_cli;
+mod tenant_cli;
 mod upgrade;
 
 use bytes::Bytes;
@@ -201,6 +202,9 @@ enum Commands {
         /// Optional path to an S3 credentials file (JSON or INI/env KEY=VALUE format) for scheduled S3 backups.
         #[arg(long, env = "TACHYK_S3_CREDENTIALS_FILE")]
         s3_credentials_file: Option<PathBuf>,
+        /// Enable cluster-wide strict multi-tenancy namespace isolation (blocks cross-namespace Service/DNS discovery and traffic by default and enforces baseline Pod Security Standards on tenant namespaces).
+        #[arg(long, env = "TACHYK_MULTI_TENANCY_ISOLATION")]
+        multi_tenancy_isolation: bool,
     },
     /// Pull and unpack OCI container images into the local content-addressed rootfs cache.
     Image {
@@ -221,6 +225,11 @@ enum Commands {
     Rbac {
         #[command(subcommand)]
         cmd: sec_cli::RbacCmd,
+    },
+    /// Provision and manage isolated multi-tenant namespaces.
+    Tenant {
+        #[command(subcommand)]
+        cmd: tenant_cli::TenantCmd,
     },
     /// Manage Kubernetes Secrets encryption-at-rest keys, rotation, and status.
     Secrets {
@@ -802,6 +811,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             s3_backup_retention,
             s3_backup_encryption_key_file,
             s3_credentials_file,
+            multi_tenancy_isolation,
         } => {
             if wg_relay && !wg_auto_mesh {
                 return Err("--wg-relay requires --wg-auto-mesh".into());
@@ -1057,6 +1067,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         bearer_tokens,
                     }),
                     wg_mesh: wg_mesh_registry.clone(),
+                    multi_tenancy_isolation,
                     ..tachyk_compat::http_shim::HttpShimConfig::default()
                 };
                 let advertised_ip = tachyk_agent::detect_node_ip();
@@ -1338,6 +1349,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Rbac { cmd } => {
             sec_cli::run_rbac_cmd(cmd)?;
+        }
+        Commands::Tenant { cmd } => {
+            tenant_cli::run_tenant_cmd(cmd).await?;
         }
         Commands::Secrets { cmd } => {
             sec_cli::run_secrets_cmd(&cli.data_dir, cmd)?;

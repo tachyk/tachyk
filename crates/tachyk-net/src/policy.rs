@@ -8,8 +8,14 @@
 //! - Integration helper producing `SockPolicy` verdicts for `SockmapDataplane`
 
 use crate::sockmap::{SockKey, SockPolicy};
+
+/// Namespace label or annotation key enabling strict multi-tenancy isolation.
+pub const TENANT_ISOLATION_KEY: &str = "tachyk.dev/tenant-isolation";
+
+/// Value of `TENANT_ISOLATION_KEY` that activates strict cross-namespace isolation.
+pub const TENANT_ISOLATION_STRICT: &str = "strict";
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Traffic direction evaluated by a `NetworkPolicy`.
@@ -189,15 +195,48 @@ pub enum PolicyVerdict {
     Deny,
 }
 
-/// Evaluates Kubernetes `NetworkPolicy` rules across a set of policies.
+/// Evaluates Kubernetes `NetworkPolicy` rules across a set of policies, with optional
+/// cluster-wide or per-namespace strict multi-tenancy cross-namespace isolation.
 #[derive(Debug, Clone, Default)]
 pub struct NetworkPolicyEngine {
     policies: Vec<NetworkPolicy>,
+    default_deny_cross_namespace: bool,
+    strict_namespaces: BTreeSet<String>,
 }
 
 impl NetworkPolicyEngine {
     pub fn new(policies: Vec<NetworkPolicy>) -> Self {
-        Self { policies }
+        Self {
+            policies,
+            default_deny_cross_namespace: false,
+            strict_namespaces: BTreeSet::new(),
+        }
+    }
+
+    pub fn with_multi_tenancy_isolation(mut self, enabled: bool) -> Self {
+        self.default_deny_cross_namespace = enabled;
+        self
+    }
+
+    pub fn set_multi_tenancy_isolation(&mut self, enabled: bool) {
+        self.default_deny_cross_namespace = enabled;
+    }
+
+    pub fn multi_tenancy_isolation(&self) -> bool {
+        self.default_deny_cross_namespace
+    }
+
+    pub fn set_strict_namespace(&mut self, namespace: impl Into<String>, strict: bool) {
+        let ns = namespace.into();
+        if strict {
+            self.strict_namespaces.insert(ns);
+        } else {
+            self.strict_namespaces.remove(&ns);
+        }
+    }
+
+    pub fn is_namespace_isolated(&self, namespace: &str) -> bool {
+        self.default_deny_cross_namespace || self.strict_namespaces.contains(namespace)
     }
 
     pub fn upsert(&mut self, policy: NetworkPolicy) {
@@ -219,6 +258,65 @@ impl NetworkPolicyEngine {
 
     pub fn policies(&self) -> &[NetworkPolicy] {
         &self.policies
+    }
+
+    fn is_cross_namespace_isolated(&self, ns_a: &str, ns_b: &str) -> bool {
+        if ns_a == ns_b {
+            return false;
+        }
+        self.default_deny_cross_namespace
+            || self.strict_namespaces.contains(ns_a)
+            || self.strict_namespaces.contains(ns_b)
+    }
+
+    /// Evaluates whether cross-namespace Service/DNS discovery from a pod in `src_ns`
+    /// to a target in `dst_ns` is permitted under multi-tenancy isolation.
+    pub fn allows_cross_namespace_discovery(
+        &self,
+        src_ns: &str,
+        src_pod_labels: &BTreeMap<String, String>,
+        src_ns_labels: &BTreeMap<String, String>,
+        dst_ns: &str,
+        dst_ns_labels: &BTreeMap<String, String>,
+    ) -> bool {
+        if src_ns == dst_ns || dst_ns == "kube-system" {
+            return true;
+        }
+        if !self.is_cross_namespace_isolated(src_ns, dst_ns) {
+            return true;
+        }
+        let dummy_src = EndpointIdentity {
+            ip: IpAddr::V4(std::net::Ipv4Addr::new(10, 244, 0, 1)),
+            namespace: Some(src_ns.to_string()),
+            pod_labels: src_pod_labels.clone(),
+            namespace_labels: src_ns_labels.clone(),
+        };
+        let dummy_dst = EndpointIdentity {
+            ip: IpAddr::V4(std::net::Ipv4Addr::new(10, 244, 0, 2)),
+            namespace: Some(dst_ns.to_string()),
+            pod_labels: BTreeMap::new(),
+            namespace_labels: dst_ns_labels.clone(),
+        };
+        // Explicit NetworkPolicy egress from src_ns to dst_ns OR ingress in dst_ns from src_ns
+        // must permit cross-namespace communication.
+        let egress_allowed = self.policies.iter().any(|p| {
+            let (_, has_egr) = p.effective_policy_types();
+            p.namespace == src_ns
+                && has_egr
+                && p.pod_selector.matches(src_pod_labels)
+                && p.egress
+                    .iter()
+                    .any(|rule| peers_match(&rule.to, src_ns, &dummy_dst))
+        });
+        let ingress_allowed = self.policies.iter().any(|p| {
+            let (has_ing, _) = p.effective_policy_types();
+            p.namespace == dst_ns
+                && has_ing
+                && p.ingress
+                    .iter()
+                    .any(|rule| peers_match(&rule.from, dst_ns, &dummy_src))
+        });
+        egress_allowed || ingress_allowed
     }
 
     /// Evaluates whether traffic from `src` to `dst` on `(protocol, dst_port)` is allowed
@@ -274,10 +372,18 @@ impl NetworkPolicyEngine {
         }
 
         if selected {
-            PolicyVerdict::Deny
-        } else {
-            PolicyVerdict::Allow
+            return PolicyVerdict::Deny;
         }
+
+        // Strict multi-tenancy isolation: deny cross-namespace traffic by default unless
+        // an explicit NetworkPolicy permitted it above.
+        if let Some(peer_ns) = peer.namespace.as_deref()
+            && self.is_cross_namespace_isolated(subject_ns, peer_ns)
+        {
+            return PolicyVerdict::Deny;
+        }
+
+        PolicyVerdict::Allow
     }
 
     /// Evaluates both Egress (on `src`) and Ingress (on `dst`) and maps the combined verdict
@@ -376,6 +482,186 @@ fn ipv4_to_u32(ip: Ipv4Addr) -> u32 {
 
 fn ipv6_to_u128(ip: Ipv6Addr) -> u128 {
     u128::from_be_bytes(ip.octets())
+}
+
+/// Parses a Kubernetes `networking.k8s.io/v1` `NetworkPolicy` JSON object into a `NetworkPolicy`.
+pub fn parse_k8s_network_policy(val: &serde_json::Value) -> Option<NetworkPolicy> {
+    let md = val.get("metadata")?;
+    let name = md.get("name")?.as_str()?.to_string();
+    let namespace = md
+        .get("namespace")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("default")
+        .to_string();
+    let spec = val.get("spec")?;
+
+    let parse_selector = |v: &serde_json::Value| -> LabelSelector {
+        let mut match_labels = BTreeMap::new();
+        if let Some(ml) = v.get("matchLabels").and_then(serde_json::Value::as_object) {
+            for (k, mv) in ml {
+                if let Some(s) = mv.as_str() {
+                    match_labels.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        let mut match_expressions = Vec::new();
+        if let Some(exprs) = v
+            .get("matchExpressions")
+            .and_then(serde_json::Value::as_array)
+        {
+            for e in exprs {
+                let key = e
+                    .get("key")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let operator = e
+                    .get("operator")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let values = e
+                    .get("values")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !key.is_empty() && !operator.is_empty() {
+                    match_expressions.push(LabelSelectorRequirement {
+                        key,
+                        operator,
+                        values,
+                    });
+                }
+            }
+        }
+        LabelSelector {
+            match_labels,
+            match_expressions,
+        }
+    };
+
+    let parse_peers = |arr: Option<&Vec<serde_json::Value>>| -> Vec<NetworkPolicyPeer> {
+        let Some(items) = arr else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .map(|p| {
+                let pod_selector = p.get("podSelector").map(parse_selector);
+                let namespace_selector = p.get("namespaceSelector").map(parse_selector);
+                let ip_block = p.get("ipBlock").and_then(|ib| {
+                    let cidr = ib.get("cidr")?.as_str()?.to_string();
+                    let except = ib
+                        .get("except")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|ex| {
+                            ex.iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(IpBlock { cidr, except })
+                });
+                NetworkPolicyPeer {
+                    pod_selector,
+                    namespace_selector,
+                    ip_block,
+                }
+            })
+            .collect()
+    };
+
+    let parse_ports = |arr: Option<&Vec<serde_json::Value>>| -> Vec<NetworkPolicyPort> {
+        let Some(items) = arr else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .map(|p| {
+                let protocol = p
+                    .get("protocol")
+                    .and_then(serde_json::Value::as_str)
+                    .map_or(PolicyProtocol::Tcp, |s| {
+                        match s.to_ascii_uppercase().as_str() {
+                            "UDP" => PolicyProtocol::Udp,
+                            "SCTP" => PolicyProtocol::Sctp,
+                            _ => PolicyProtocol::Tcp,
+                        }
+                    });
+                let port = p
+                    .get("port")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok());
+                let end_port = p
+                    .get("endPort")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok());
+                NetworkPolicyPort {
+                    protocol,
+                    port,
+                    end_port,
+                }
+            })
+            .collect()
+    };
+
+    let pod_selector = spec
+        .get("podSelector")
+        .map(parse_selector)
+        .unwrap_or_default();
+    let policy_types = spec
+        .get("policyTypes")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter_map(|s| match s {
+                    "Ingress" => Some(PolicyDirection::Ingress),
+                    "Egress" => Some(PolicyDirection::Egress),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let ingress = spec
+        .get("ingress")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|r| NetworkPolicyIngressRule {
+                    from: parse_peers(r.get("from").and_then(serde_json::Value::as_array)),
+                    ports: parse_ports(r.get("ports").and_then(serde_json::Value::as_array)),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let egress = spec
+        .get("egress")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|r| NetworkPolicyEgressRule {
+                    to: parse_peers(r.get("to").and_then(serde_json::Value::as_array)),
+                    ports: parse_ports(r.get("ports").and_then(serde_json::Value::as_array)),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(NetworkPolicy {
+        namespace,
+        name,
+        pod_selector,
+        policy_types,
+        ingress,
+        egress,
+    })
 }
 
 #[cfg(test)]

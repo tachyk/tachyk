@@ -55,7 +55,8 @@
         { "flag": "--s3-backup-interval", "doc": "Interval between scheduled S3 cluster backups (e.g. 15m, 1h, 6h, 24h)." },
         { "flag": "--s3-backup-retention", "doc": "Number of recent scheduled S3 backups to retain (0 disables automatic pruning)." },
         { "flag": "--s3-backup-encryption-key-file", "doc": "Path to a 256-bit encryption key file for client-side AEAD encryption of scheduled S3 backups." },
-        { "flag": "--s3-credentials-file", "doc": "Optional path to an S3 credentials file (JSON or INI/env KEY=VALUE format) for scheduled S3 backups." }
+        { "flag": "--s3-credentials-file", "doc": "Optional path to an S3 credentials file (JSON or INI/env KEY=VALUE format) for scheduled S3 backups." },
+        { "flag": "--multi-tenancy-isolation", "doc": "Enable cluster-wide strict multi-tenancy namespace isolation (blocks cross-namespace Service/DNS discovery and traffic by default and enforces baseline Pod Security Standards on tenant namespaces)." }
       ]
     },
     {
@@ -76,6 +77,11 @@
     {
       "name": "rbac",
       "doc": "Inspect and evaluate built-in in-memory RBAC policies.",
+      "flags": []
+    },
+    {
+      "name": "tenant",
+      "doc": "Provision and manage isolated multi-tenant namespaces.",
       "flags": []
     },
     {
