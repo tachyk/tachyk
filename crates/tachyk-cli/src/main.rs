@@ -6,12 +6,15 @@ mod autoscaler_cli;
 mod backup_cli;
 mod cell_cli;
 mod dev_cli;
+mod doctor_cli;
 mod migrate_cli;
 mod net_cli;
 mod playground_cli;
 mod raft_cli;
+mod redact;
 mod sched_cli;
 mod sec_cli;
+mod support_bundle;
 mod tenant_cli;
 mod upgrade;
 
@@ -875,6 +878,36 @@ enum Commands {
         /// Optional dev lifecycle action (up, down, status, kubeconfig, reset; defaults to up).
         #[command(subcommand)]
         action: Option<dev_cli::DevAction>,
+    },
+    /// Run host and cluster preflight and health diagnostics with remediation hints.
+    Doctor {
+        /// Output format: text | json.
+        #[arg(long, default_value = "text")]
+        format: String,
+        /// Kubernetes-compatible API base URL for live cluster checks (e.g. https://127.0.0.1:6443).
+        #[arg(long)]
+        api: Option<String>,
+        /// Exit non-zero on warnings as well as failures.
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Generate an anonymized, deterministic diagnostic .tar.gz support bundle.
+    SupportBundle {
+        /// Output archive path (default: ./tachyk-support-bundle.tar.gz).
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
+        /// Kubernetes-compatible API base URL to collect sanitized cluster snapshots from.
+        #[arg(long)]
+        api: Option<String>,
+        /// Only include log files modified within this duration (e.g. 30s, 15m, 2h, 7d).
+        #[arg(long)]
+        since: Option<String>,
+        /// Disable secret redaction (explicit opt-in; private keys are still removed).
+        #[arg(long)]
+        no_redact: bool,
+        /// Mask the last octet of IPv4 addresses as A.B.C.xxx.
+        #[arg(long)]
+        mask_ips: bool,
     },
     /// Run reproducible latency, throughput, and RSS memory benchmarks (local or remote via --addr).
     Bench {
@@ -2234,6 +2267,42 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Commands::Doctor {
+            format,
+            api,
+            strict,
+        } => {
+            doctor_cli::run_doctor(doctor_cli::DoctorOptions {
+                format,
+                data_dir: explicit_data_dir(&cli.data_dir),
+                api,
+                strict,
+                tls_ca: cli.tls_ca.clone(),
+                tls_cert: cli.tls_cert.clone(),
+                tls_key: cli.tls_key.clone(),
+            })
+            .await?;
+        }
+        Commands::SupportBundle {
+            output,
+            api,
+            since,
+            no_redact,
+            mask_ips,
+        } => {
+            support_bundle::run_support_bundle(support_bundle::SupportBundleOptions {
+                output,
+                data_dir: explicit_data_dir(&cli.data_dir),
+                api,
+                since,
+                no_redact,
+                mask_ips,
+                tls_ca: cli.tls_ca.clone(),
+                tls_cert: cli.tls_cert.clone(),
+                tls_key: cli.tls_key.clone(),
+            })
+            .await?;
+        }
         Commands::Status => {
             let (label, st) = if let Some(addr) = &cli.addr {
                 let mut client = Client::connect(&Endpoint::parse(addr)?).await?;
@@ -3230,4 +3299,13 @@ fn build_gpu_config_from_cli(
         cfg.cdi_dirs = cdi_dirs;
     }
     cfg
+}
+
+/// Returns the data directory only when `--data-dir` or `TACHYK_DATA_DIR` was set explicitly.
+fn explicit_data_dir(data_dir: &std::path::Path) -> Option<PathBuf> {
+    let explicit = std::env::args_os().any(|a| {
+        let s = a.to_string_lossy();
+        s == "--data-dir" || s.starts_with("--data-dir=")
+    }) || std::env::var_os("TACHYK_DATA_DIR").is_some_and(|v| !v.is_empty());
+    explicit.then(|| data_dir.to_path_buf())
 }

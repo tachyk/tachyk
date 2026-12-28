@@ -431,6 +431,26 @@
       ]
     },
     {
+      "name": "doctor",
+      "doc": "Run host and cluster preflight and health diagnostics with remediation hints.",
+      "flags": [
+        { "flag": "--format", "doc": "Output format: text | json." },
+        { "flag": "--api", "doc": "Kubernetes-compatible API base URL for live cluster checks (e.g. https://127.0.0.1:6443)." },
+        { "flag": "--strict", "doc": "Exit non-zero on warnings as well as failures." }
+      ]
+    },
+    {
+      "name": "support-bundle",
+      "doc": "Generate an anonymized, deterministic diagnostic .tar.gz support bundle.",
+      "flags": [
+        { "flag": "--output", "doc": "Output archive path (default: ./tachyk-support-bundle.tar.gz)." },
+        { "flag": "--api", "doc": "Kubernetes-compatible API base URL to collect sanitized cluster snapshots from." },
+        { "flag": "--since", "doc": "Only include log files modified within this duration (e.g. 30s, 15m, 2h, 7d)." },
+        { "flag": "--no-redact", "doc": "Disable secret redaction (explicit opt-in; private keys are still removed)." },
+        { "flag": "--mask-ips", "doc": "Mask the last octet of IPv4 addresses as A.B.C.xxx." }
+      ]
+    },
+    {
       "name": "bench",
       "doc": "Run reproducible latency, throughput, and RSS memory benchmarks (local or remote via --addr).",
       "flags": [
