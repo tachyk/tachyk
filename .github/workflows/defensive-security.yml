@@ -69,7 +69,7 @@ env:
 jobs:
   dependency-audit:
     name: Dependency audit (cargo-audit, cargo-deny)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -106,7 +106,7 @@ jobs:
 
   fuzz-smoke:
     name: Fuzz smoke (cargo-fuzz)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -150,7 +150,7 @@ jobs:
 
   hardening-regression:
     name: Hardening regression tests (RBAC, NetworkPolicy, Seccomp, Landlock, mTLS)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     timeout-minutes: 40
     env:
       TACHYK_REQUIRE_SANDBOX: "1"
@@ -182,7 +182,7 @@ jobs:
 
   api-security:
     name: API contract and auth fuzzing (Schemathesis)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -263,7 +263,7 @@ jobs:
 
   cluster-posture:
     name: Cluster posture (Kubescape, kube-bench)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

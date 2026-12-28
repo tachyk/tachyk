@@ -19,6 +19,8 @@ All notable changes are documented here. Format follows
   - Added a visible **Isolated Ephemeral Sandbox** status indicator with live TTL countdown and 1-click Reset, an end-of-scenario local install conversion block, and zero-PII anonymous funnel counters exposed on `/api/stats` and `/metrics`.
 
 ### Changed
+- **CI runners**: Linux jobs in the GitHub Actions workflows now run on the self-hosted Linux X64 runners (`[self-hosted, Linux, X64, hetzner, tachyk]`) instead of GitHub-hosted `ubuntu-latest`. The macOS release build stays on `macos-latest`. The reusable deploy workflow accepts an optional `runs-on` input (JSON array of runner labels) that defaults to the same self-hosted runners.
+
 - **Defensive security CI**: the Schemathesis API contract fuzzing job now installs Schemathesis 4.36.5 and its transitive dependencies from the hash-locked file `.github/workflows/schemathesis-requirements.txt` with `pip install --require-hashes`, so every downloaded distribution is verified against a pinned SHA-256 hash.
 
 ### Fixed

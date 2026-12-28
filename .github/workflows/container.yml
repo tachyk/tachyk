@@ -23,7 +23,7 @@ env:
 jobs:
   image:
     name: Build and publish container image
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     permissions:
       contents: read
       packages: write
