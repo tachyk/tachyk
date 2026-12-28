@@ -231,6 +231,7 @@ jobs:
         run: |
           ./scripts/generate-sbom-provenance.sh --out-dir dist-darwin --version "$GITHUB_REF_NAME" dist-darwin/*.tar.gz dist-darwin/SHA256SUMS-darwin
           mv "dist-darwin/tachyk-${GITHUB_REF_NAME#v}.intoto.jsonl" "dist-darwin/tachyk-${GITHUB_REF_NAME#v}-darwin.intoto.jsonl"
+          mv "dist-darwin/tachyk-${GITHUB_REF_NAME#v}.cdx.json" "dist-darwin/tachyk-${GITHUB_REF_NAME#v}-darwin.cdx.json"
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: sign
         working-directory: dist-darwin
