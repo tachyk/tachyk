@@ -178,6 +178,30 @@ impl RbacEngine {
         };
         rules.iter().any(|r| r.matches(verb, key, namespace))
     }
+
+    /// Evaluates whether `subject` or any of its `groups` is authorized to perform `verb` on
+    /// `key` in `namespace` using a single lock-free RBAC snapshot read.
+    #[inline]
+    pub fn authorize_identity(
+        &self,
+        subject: &str,
+        groups: &[String],
+        verb: Verb,
+        key: &str,
+        namespace: Option<&str>,
+    ) -> bool {
+        let snap = Arc::clone(&self.compiled.read());
+        if let Some(rules) = snap.by_subject.get(subject)
+            && rules.iter().any(|r| r.matches(verb, key, namespace))
+        {
+            return true;
+        }
+        groups.iter().any(|group| {
+            snap.by_subject
+                .get(group.as_str())
+                .is_some_and(|rules| rules.iter().any(|r| r.matches(verb, key, namespace)))
+        })
+    }
 }
 
 /// Extracts namespace from standard tachyk resource keys like `pods/<ns>/<name>`,

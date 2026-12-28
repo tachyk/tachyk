@@ -1882,6 +1882,7 @@ dependencies = [
  "crossbeam-channel",
  "parking_lot",
  "rcgen",
+ "reqwest",
  "rustls",
  "serde",
  "serde-saphyr",
@@ -1889,6 +1890,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

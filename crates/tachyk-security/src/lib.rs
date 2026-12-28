@@ -2,6 +2,7 @@ pub mod audit;
 pub mod certs;
 pub mod encryption;
 pub mod fips;
+pub mod oidc;
 pub mod rbac;
 pub mod rotation;
 pub mod spiffe;
@@ -25,6 +26,10 @@ pub use fips::{
     FIPS_COMPILED, FIPS_MODULE_COMPILED, FipsStatus, active_crypto_provider,
     active_protocol_versions, check_algorithm_allowed, check_algorithm_fips_strict,
     fips_crypto_provider, fips_status, validate_fips_startup,
+};
+pub use oidc::{
+    DEFAULT_CLOCK_SKEW_SECS, DEFAULT_JWKS_CACHE_TTL, DEFAULT_JWKS_MIN_REFRESH_INTERVAL,
+    OidcAuthenticator, OidcConfig, OidcError, OidcIdentity,
 };
 pub use rbac::{PolicyRule, RbacEngine, Role, RoleBinding, Verb};
 pub use rotation::{

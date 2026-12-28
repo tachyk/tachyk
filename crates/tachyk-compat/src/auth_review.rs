@@ -9,6 +9,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tachyk_security::OidcAuthenticator;
 use tachyk_security::rbac::{RbacEngine, Verb};
 use tachyk_security::spiffe::SpiffeCa;
 use tachyk_store::Store;
@@ -523,6 +524,103 @@ pub(crate) fn evaluate_token_review(
     }))
 }
 
+/// Evaluates a `TokenReview` against the local ServiceAccount JWT signer first,
+/// falling back to the configured `OidcAuthenticator` when present.
+pub(crate) async fn evaluate_token_review_with_oidc(
+    signer: &TokenSigner,
+    oidc: Option<&OidcAuthenticator>,
+    req_body: &Value,
+) -> Result<Value, String> {
+    let local_res = evaluate_token_review(signer, req_body)?;
+    if local_res
+        .get("status")
+        .and_then(|s| s.get("authenticated"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Ok(local_res);
+    }
+    let Some(oidc) = oidc else {
+        return Ok(local_res);
+    };
+    let spec = req_body.get("spec").cloned().unwrap_or_else(|| json!({}));
+    let token = spec
+        .get("token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if token.is_empty() {
+        return Ok(local_res);
+    }
+    let requested_audiences: Vec<String> = spec
+        .get("audiences")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let metadata = req_body
+        .get("metadata")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    match oidc.verify_token(token).await {
+        Ok(id) => {
+            if !requested_audiences.is_empty()
+                && !requested_audiences
+                    .iter()
+                    .any(|req_aud| id.audiences.iter().any(|t_aud| t_aud == req_aud))
+            {
+                return Ok(json!({
+                    "apiVersion": "authentication.k8s.io/v1",
+                    "kind": "TokenReview",
+                    "metadata": metadata,
+                    "spec": spec,
+                    "status": {
+                        "authenticated": false,
+                        "user": {},
+                        "error": "token audience mismatch",
+                    }
+                }));
+            }
+            let mut groups = id.groups;
+            if !groups.iter().any(|g| g == "system:authenticated") {
+                groups.push("system:authenticated".to_string());
+            }
+            Ok(json!({
+                "apiVersion": "authentication.k8s.io/v1",
+                "kind": "TokenReview",
+                "metadata": metadata,
+                "spec": spec,
+                "status": {
+                    "authenticated": true,
+                    "user": {
+                        "username": id.username,
+                        "uid": id.subject,
+                        "groups": groups,
+                    },
+                    "audiences": id.audiences,
+                }
+            }))
+        }
+        Err(err) => Ok(json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenReview",
+            "metadata": metadata,
+            "spec": spec,
+            "status": {
+                "authenticated": false,
+                "user": {},
+                "error": err.to_string(),
+            }
+        })),
+    }
+}
+
 fn map_review_verb(verb: &str) -> Option<Verb> {
     match verb.to_ascii_lowercase().as_str() {
         "get" => Some(Verb::Get),
@@ -731,6 +829,7 @@ pub(crate) fn evaluate_subject_access_review(
     rbac: &Arc<RbacEngine>,
     store: Option<&Store>,
     caller_subject: &str,
+    caller_groups: &[String],
     body: &Value,
     kind: &str,
     url_namespace: Option<&str>,
@@ -750,7 +849,7 @@ pub(crate) fn evaluate_subject_access_review(
             .to_string()
     };
 
-    let groups: Vec<String> = spec
+    let spec_groups: Vec<String> = spec
         .get("groups")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -759,6 +858,11 @@ pub(crate) fn evaluate_subject_access_review(
                 .collect()
         })
         .unwrap_or_default();
+    let groups: Vec<String> = if is_self && spec_groups.is_empty() {
+        caller_groups.to_vec()
+    } else {
+        spec_groups
+    };
 
     let mut allowed = false;
     let reason;
@@ -1030,6 +1134,7 @@ mod tests {
             &rbac,
             None,
             "admin",
+            &[],
             &allow_req,
             "SubjectAccessReview",
             None,
@@ -1052,6 +1157,7 @@ mod tests {
             &rbac,
             None,
             "admin",
+            &[],
             &deny_req,
             "SubjectAccessReview",
             None,
@@ -1182,6 +1288,7 @@ mod tests {
             &rbac,
             None,
             "anonymous",
+            &[],
             &req,
             "SubjectAccessReview",
             None,

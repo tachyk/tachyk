@@ -72,6 +72,9 @@ struct RaftInner {
     applied_index: u64,
     last_leader_contact: Instant,
     lease_valid_until: Option<Instant>,
+    /// After a voluntary step-down, do not campaign until this instant so a
+    /// follower can win the next election instead of the former leader.
+    campaign_suppressed_until: Option<Instant>,
     next_index: HashMap<NodeId, u64>,
     match_index: HashMap<NodeId, u64>,
     peer_last_ack: HashMap<NodeId, Instant>,
@@ -125,6 +128,7 @@ impl RaftNode {
             applied_index: snap_idx,
             last_leader_contact: Instant::now(),
             lease_valid_until: None,
+            campaign_suppressed_until: None,
             next_index: HashMap::new(),
             match_index: HashMap::new(),
             peer_last_ack: HashMap::new(),
@@ -279,6 +283,15 @@ impl RaftNode {
         // Refresh our own contact timestamp so healthy peers with shorter
         // remaining election timers win the next election first.
         g.last_leader_contact = Instant::now();
+        // Keep this node from campaigning long enough for a follower to be
+        // elected. Refreshing last_leader_contact alone is not sufficient:
+        // under load the former leader can still win the next election.
+        let suppress_ms = self
+            .cfg
+            .election_timeout_max_ms
+            .saturating_mul(8)
+            .max(2_000);
+        g.campaign_suppressed_until = Some(Instant::now() + Duration::from_millis(suppress_ms));
         true
     }
 
@@ -570,7 +583,12 @@ impl RaftNode {
                                 && g.last_leader_contact.elapsed()
                                     >= Duration::from_millis(self.cfg.election_timeout_min_ms)
                         };
-                        if need_election {
+                        let suppressed = {
+                            let g = self.inner.lock();
+                            g.campaign_suppressed_until
+                                .is_some_and(|until| Instant::now() < until)
+                        };
+                        if need_election && !suppressed {
                             self.run_election().await;
                         }
                         election_deadline = Instant::now() + self.random_election_timeout();
@@ -1234,6 +1252,9 @@ impl RaftNode {
                 }
                 g.leader_id = Some(leader_id);
                 g.last_leader_contact = Instant::now();
+                if leader_id != self.cfg.node_id {
+                    g.campaign_suppressed_until = None;
+                }
                 g.peer_last_ack.insert(leader_id, Instant::now());
 
                 // Check prev_log consistency

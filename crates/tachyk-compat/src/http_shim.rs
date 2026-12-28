@@ -12,7 +12,8 @@ use crate::api_machinery::{
 };
 use crate::auth_review::{
     TokenSigner, build_token_request_response, evaluate_k8s_rbac_from_store,
-    evaluate_self_subject_rules_review, evaluate_subject_access_review, evaluate_token_review,
+    evaluate_self_subject_rules_review, evaluate_subject_access_review,
+    evaluate_token_review_with_oidc,
 };
 use crate::bootstrap::{
     bootstrap_cluster_resources, ensure_default_service_account, ensure_kube_root_ca_configmap,
@@ -111,6 +112,8 @@ pub struct HttpAuthConfig {
     pub bearer_tokens: HashMap<String, String>,
     /// Whether to trust the `X-Remote-User` header for authenticating proxies or local tests.
     pub trust_remote_user: bool,
+    /// Optional OIDC JWT authenticator (`--oidc-issuer-url` / `--oidc-client-id`).
+    pub oidc: Option<Arc<tachyk_security::OidcAuthenticator>>,
 }
 
 impl HttpAuthConfig {
@@ -120,6 +123,17 @@ impl HttpAuthConfig {
             rbac,
             bearer_tokens,
             trust_remote_user: false,
+            oidc: None,
+        }
+    }
+
+    /// Creates an auth configuration using `rbac` and an OIDC JWT authenticator.
+    pub fn with_oidc(rbac: Arc<RbacEngine>, oidc: Arc<tachyk_security::OidcAuthenticator>) -> Self {
+        Self {
+            rbac,
+            bearer_tokens: HashMap::new(),
+            trust_remote_user: false,
+            oidc: Some(oidc),
         }
     }
 }
@@ -2194,12 +2208,18 @@ fn wants_keep_alive(req: &Request<Incoming>) -> bool {
     keep_alive
 }
 
-fn authenticate_request(
+#[derive(Debug, Clone)]
+struct AuthenticatedIdentity {
+    subject: String,
+    groups: Vec<String>,
+}
+
+async fn authenticate_request(
     req: &Request<Incoming>,
     auth: &HttpAuthConfig,
     token_signer: &TokenSigner,
     peer_subject: Option<&str>,
-) -> Option<String> {
+) -> Option<AuthenticatedIdentity> {
     if let Some(raw_auth) = req
         .headers()
         .get("authorization")
@@ -2210,7 +2230,10 @@ fn authenticate_request(
             .or_else(|| raw_auth.strip_prefix("bearer "))
             .map(str::trim)?;
         if let Some(subj) = auth.bearer_tokens.get(token) {
-            return Some(subj.clone());
+            return Some(AuthenticatedIdentity {
+                subject: subj.clone(),
+                groups: vec!["system:authenticated".to_string()],
+            });
         }
         if let Ok(claims) = token_signer.verify_jwt(token)
             && let Some(sub) = claims
@@ -2218,14 +2241,39 @@ fn authenticate_request(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
         {
-            return Some(sub.to_string());
+            let mut groups = vec!["system:authenticated".to_string()];
+            if let Some(rest) = sub.strip_prefix("system:serviceaccount:")
+                && let Some((sa_ns, _)) = rest.split_once(':')
+            {
+                groups.push("system:serviceaccounts".to_string());
+                groups.push(format!("system:serviceaccounts:{sa_ns}"));
+            }
+            return Some(AuthenticatedIdentity {
+                subject: sub.to_string(),
+                groups,
+            });
+        }
+        if let Some(oidc) = auth.oidc.as_ref()
+            && let Ok(id) = oidc.verify_token(token).await
+        {
+            let mut groups = id.groups;
+            if !groups.iter().any(|g| g == "system:authenticated") {
+                groups.push("system:authenticated".to_string());
+            }
+            return Some(AuthenticatedIdentity {
+                subject: id.username,
+                groups,
+            });
         }
         return None;
     }
     if let Some(cn) = peer_subject
         && !cn.is_empty()
     {
-        return Some(cn.to_string());
+        return Some(AuthenticatedIdentity {
+            subject: cn.to_string(),
+            groups: vec!["system:authenticated".to_string()],
+        });
     }
     if auth.trust_remote_user
         && let Some(user) = req
@@ -2235,7 +2283,21 @@ fn authenticate_request(
             .map(str::trim)
         && !user.is_empty()
     {
-        return Some(user.to_string());
+        let mut groups: Vec<String> = req
+            .headers()
+            .get_all("x-remote-group")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !groups.iter().any(|g| g == "system:authenticated") {
+            groups.push("system:authenticated".to_string());
+        }
+        return Some(AuthenticatedIdentity {
+            subject: user.to_string(),
+            groups,
+        });
     }
     None
 }
@@ -2263,6 +2325,18 @@ async fn handle_request(
     let path = normalize_request_path(req.uri().path()).to_string();
     let resource = classify_resource_label(&path);
 
+    // authenticate_request is async because OIDC verification may fetch JWKS.
+    // Resolve the audit identity before the synchronous audit-context closure.
+    let audit_identity = if state.config.audit_stream.is_some() {
+        if let Some(auth) = state.config.auth.as_ref() {
+            authenticate_request(&req, auth, &state.token_signer, peer_subject.as_deref()).await
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let audit_ctx = state.config.audit_stream.as_ref().and_then(|dispatcher| {
         let query_str = req.uri().query().unwrap_or("");
         let is_watch = query_str.contains("watch=true") || query_str.contains("watch=1");
@@ -2284,19 +2358,25 @@ async fn handle_request(
         };
         let verb =
             crate::audit_stream::map_k8s_audit_verb(&method, has_name, is_watch, subresource);
-        let username = if let Some(auth) = state.config.auth.as_ref() {
-            authenticate_request(&req, auth, &state.token_signer, peer_subject.as_deref())
-                .unwrap_or_else(|| "system:anonymous".to_string())
+        let (username, groups) = if state.config.auth.is_some() {
+            match audit_identity.as_ref() {
+                Some(identity) => (identity.subject.clone(), identity.groups.clone()),
+                None => (
+                    "system:anonymous".to_string(),
+                    vec!["system:unauthenticated".to_string()],
+                ),
+            }
         } else {
-            peer_subject
+            let username = peer_subject
                 .as_deref()
                 .unwrap_or("system:anonymous")
-                .to_string()
-        };
-        let groups = if username == "system:anonymous" {
-            vec!["system:unauthenticated".to_string()]
-        } else {
-            vec!["system:authenticated".to_string()]
+                .to_string();
+            let groups = if username == "system:anonymous" {
+                vec!["system:unauthenticated".to_string()]
+            } else {
+                vec!["system:authenticated".to_string()]
+            };
+            (username, groups)
         };
         let level =
             dispatcher
@@ -2948,7 +3028,8 @@ async fn handle_wg_mesh_request(
     keep_alive: bool,
 ) -> Response<ShimBody> {
     if let Some(auth) = state.config.auth.as_ref() {
-        let Some(subject) = authenticate_request(&req, auth, &state.token_signer, peer_subject)
+        let Some(identity) =
+            authenticate_request(&req, auth, &state.token_signer, peer_subject).await
         else {
             let err = k8s_status_error(
                 401,
@@ -2958,13 +3039,20 @@ async fn handle_wg_mesh_request(
             return json_value_response(StatusCode::UNAUTHORIZED, &err, version, keep_alive);
         };
         if let Some(verb) = map_http_verb(method, path != "/tachyk/v1/wg-mesh/peers", false)
-            && !auth.rbac.authorize_resource(&subject, verb, "nodes/", None)
+            && !auth.rbac.authorize_identity(
+                &identity.subject,
+                &identity.groups,
+                verb,
+                "nodes/",
+                None,
+            )
         {
             let err = k8s_status_error(
                 403,
                 "Forbidden",
                 &format!(
-                    "wg-mesh is forbidden: User \"{subject}\" cannot {} resource \"nodes\"",
+                    "wg-mesh is forbidden: User \"{}\" cannot {} resource \"nodes\"",
+                    identity.subject,
                     verb.as_str()
                 ),
             );
@@ -3431,6 +3519,7 @@ async fn dispatch_request(
 
     // Optional AuthN + RBAC enforcement on Kubernetes resource endpoints.
     let mut caller_subject = String::from("admin");
+    let mut caller_groups: Vec<String> = Vec::new();
     if let Some(imp_user) = req
         .headers()
         .get("impersonate-user")
@@ -3447,6 +3536,7 @@ async fn dispatch_request(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
+        caller_groups = imp_groups.clone();
         if let Some(verb) = map_http_verb(&method, route.name.is_some(), is_watch) {
             let rbac_ns = if meta.namespaced {
                 route.namespace
@@ -3505,8 +3595,8 @@ async fn dispatch_request(
             }
         }
     } else if let Some(auth) = state.config.auth.as_ref() {
-        let Some(subject) =
-            authenticate_request(&req, auth, &state.token_signer, peer_subject.as_deref())
+        let Some(identity) =
+            authenticate_request(&req, auth, &state.token_signer, peer_subject.as_deref()).await
         else {
             let err = k8s_status_error(
                 401,
@@ -3515,6 +3605,8 @@ async fn dispatch_request(
             );
             return json_value_response(StatusCode::UNAUTHORIZED, &err, version, keep_alive);
         };
+        caller_subject = identity.subject;
+        caller_groups = identity.groups;
         if let Some(verb) = map_http_verb(&method, route.name.is_some(), is_watch) {
             let rbac_ns = if meta.namespaced {
                 route.namespace
@@ -3527,17 +3619,49 @@ async fn dispatch_request(
                 (None, Some(name)) => format!("{}/{name}", route.plural),
                 (None, None) => format!("{}/", route.plural),
             };
-            caller_subject = subject.clone();
-            if !auth
-                .rbac
-                .authorize_resource(&subject, verb, &rbac_key, rbac_ns)
-            {
+            let k8s_verb = match (method.as_str(), route.name.is_some(), is_watch) {
+                ("GET", _, true) => "watch",
+                ("GET", true, false) => "get",
+                ("GET", false, false) => "list",
+                ("POST", _, _) => "create",
+                ("PUT", _, _) => "update",
+                ("PATCH", _, _) => "patch",
+                ("DELETE", true, _) => "delete",
+                ("DELETE", false, _) => "deletecollection",
+                _ => "get",
+            };
+            let (api_group, _) = split_group_version(&route.group);
+            let is_self_review = method == Method::POST
+                && api_group == "authorization.k8s.io"
+                && matches!(
+                    route.plural,
+                    "selfsubjectaccessreviews" | "selfsubjectrulesreviews"
+                );
+            let allowed = is_self_review
+                || auth.rbac.authorize_identity(
+                    &caller_subject,
+                    &caller_groups,
+                    verb,
+                    &rbac_key,
+                    rbac_ns,
+                )
+                || evaluate_k8s_rbac_from_store(
+                    &state.store,
+                    &caller_subject,
+                    &caller_groups,
+                    &api_group,
+                    route.plural,
+                    k8s_verb,
+                    rbac_ns,
+                    route.name.unwrap_or(""),
+                );
+            if !allowed {
                 let scope = rbac_ns.unwrap_or("cluster");
                 let err = k8s_status_error(
                     403,
                     "Forbidden",
                     &format!(
-                        "{} is forbidden: User \"{subject}\" cannot {} resource \"{}\" in scope \"{scope}\"",
+                        "{} is forbidden: User \"{caller_subject}\" cannot {} resource \"{}\" in scope \"{scope}\"",
                         route.plural,
                         verb.as_str(),
                         route.plural
@@ -5509,7 +5633,14 @@ async fn dispatch_request(
                         );
                     }
                 };
-                return match evaluate_token_review(&state.token_signer, &review_body) {
+                let oidc = state.config.auth.as_ref().and_then(|a| a.oidc.as_deref());
+                return match evaluate_token_review_with_oidc(
+                    &state.token_signer,
+                    oidc,
+                    &review_body,
+                )
+                .await
+                {
                     Ok(resp) => {
                         json_value_response(StatusCode::CREATED, &resp, version, keep_alive)
                     }
@@ -5595,6 +5726,7 @@ async fn dispatch_request(
                     rbac,
                     Some(&state.store),
                     &caller_subject,
+                    &caller_groups,
                     &review_body,
                     &meta.kind,
                     url_ns,
@@ -9249,6 +9381,7 @@ mod tests {
                 rbac,
                 bearer_tokens: tokens,
                 trust_remote_user: true,
+                oidc: None,
             }),
             ..HttpShimConfig::default()
         };
