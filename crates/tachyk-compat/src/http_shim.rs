@@ -2325,6 +2325,18 @@ async fn handle_request(
     let path = normalize_request_path(req.uri().path()).to_string();
     let resource = classify_resource_label(&path);
 
+    // authenticate_request is async because OIDC verification may fetch JWKS.
+    // Resolve the audit identity before the synchronous audit-context closure.
+    let audit_identity = if state.config.audit_stream.is_some() {
+        if let Some(auth) = state.config.auth.as_ref() {
+            authenticate_request(&req, auth, &state.token_signer, peer_subject.as_deref()).await
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let audit_ctx = state.config.audit_stream.as_ref().and_then(|dispatcher| {
         let query_str = req.uri().query().unwrap_or("");
         let is_watch = query_str.contains("watch=true") || query_str.contains("watch=1");
@@ -2346,19 +2358,25 @@ async fn handle_request(
         };
         let verb =
             crate::audit_stream::map_k8s_audit_verb(&method, has_name, is_watch, subresource);
-        let username = if let Some(auth) = state.config.auth.as_ref() {
-            authenticate_request(&req, auth, &state.token_signer, peer_subject.as_deref())
-                .unwrap_or_else(|| "system:anonymous".to_string())
+        let (username, groups) = if state.config.auth.is_some() {
+            match audit_identity.as_ref() {
+                Some(identity) => (identity.subject.clone(), identity.groups.clone()),
+                None => (
+                    "system:anonymous".to_string(),
+                    vec!["system:unauthenticated".to_string()],
+                ),
+            }
         } else {
-            peer_subject
+            let username = peer_subject
                 .as_deref()
                 .unwrap_or("system:anonymous")
-                .to_string()
-        };
-        let groups = if username == "system:anonymous" {
-            vec!["system:unauthenticated".to_string()]
-        } else {
-            vec!["system:authenticated".to_string()]
+                .to_string();
+            let groups = if username == "system:anonymous" {
+                vec!["system:unauthenticated".to_string()]
+            } else {
+                vec!["system:authenticated".to_string()]
+            };
+            (username, groups)
         };
         let level =
             dispatcher

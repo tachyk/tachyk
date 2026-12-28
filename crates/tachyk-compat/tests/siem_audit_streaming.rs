@@ -179,6 +179,7 @@ rules:
             rbac,
             bearer_tokens: tokens,
             trust_remote_user: false,
+            oidc: None,
         }),
         audit_stream: Some(Arc::clone(&dispatcher)),
         ..HttpShimConfig::default()
