@@ -41,12 +41,12 @@ Request GPUs with standard Kubernetes `resources.limits` (or `resources.requests
 apiVersion: v1
 kind: Pod
 metadata:
-  name: vllm-inference
+  name: cuda-inference
   namespace: default
 spec:
   containers:
-    - name: vllm
-      image: vllm/vllm-openai:latest
+    - name: cuda
+      image: nvcr.io/nvidia/cuda:12.4.1-base-ubuntu22.04
       resources:
         limits:
           cpu: "4"
