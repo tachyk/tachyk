@@ -750,3 +750,70 @@ pub async fn run_cell_cmd(data_dir: &Path, cmd: CellCmd) -> Result<(), Box<dyn s
         CellCmd::Daemon { name } => run_daemon(data_dir, &name).await,
     }
 }
+
+/// Returns sorted names of all Cells initialized under `<data_dir>/cells/`.
+pub fn list_cell_names(data_dir: &Path) -> Vec<String> {
+    let root = cells_root(data_dir);
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() && p.join("cell.json").is_file() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Suspends (puts to sleep) the named Cell via its Auto-Sleep control socket.
+///
+/// Returns the resulting `CellStatus`. If the Cell exists on disk but its
+/// daemon is not currently running, returns its offline status without error.
+pub async fn suspend_cell(data_dir: &Path, name: &str) -> Result<CellStatus, String> {
+    validate_cell_name(name).map_err(|e| e.to_string())?;
+    let cell_dir = cells_root(data_dir).join(name);
+    if !cell_dir.is_dir() || !cell_dir.join("cell.json").is_file() {
+        return Err(format!("cell '{name}' not found"));
+    }
+    let meta = read_cell_metadata(&cell_dir).map_err(|e| e.to_string())?;
+    if let Some(ds) = read_daemon_state(&cell_dir)
+        && is_pid_alive(ds.pid)
+    {
+        match send_control(&ds.control_sock, &ControlRequest::Sleep).await {
+            Ok(ControlResponse::Status { status }) => return Ok(status),
+            Ok(ControlResponse::Error { message }) => return Err(message),
+            Ok(_) => {}
+            Err(e) => return Err(format!("failed to suspend cell '{name}': {e}")),
+        }
+    }
+    Ok(query_cell_status(&cell_dir, &meta).await)
+}
+
+/// Resumes (wakes) the named Cell via its control socket, or starts its daemon
+/// if it is currently stopped.
+pub async fn resume_cell(data_dir: &Path, name: &str) -> Result<CellStatus, String> {
+    validate_cell_name(name).map_err(|e| e.to_string())?;
+    let cell_dir = cells_root(data_dir).join(name);
+    if !cell_dir.is_dir() || !cell_dir.join("cell.json").is_file() {
+        return Err(format!("cell '{name}' not found"));
+    }
+    if let Some(ds) = read_daemon_state(&cell_dir)
+        && is_pid_alive(ds.pid)
+    {
+        match send_control(&ds.control_sock, &ControlRequest::Wake).await {
+            Ok(ControlResponse::Status { status }) => return Ok(status),
+            Ok(ControlResponse::Error { message }) => return Err(message),
+            Ok(_) => {
+                let meta = read_cell_metadata(&cell_dir).map_err(|e| e.to_string())?;
+                return Ok(query_cell_status(&cell_dir, &meta).await);
+            }
+            Err(e) => return Err(format!("failed to resume cell '{name}': {e}")),
+        }
+    }
+    spawn_cell_daemon(data_dir, name)
+        .await
+        .map_err(|e| format!("failed to start cell '{name}': {e}"))
+}
