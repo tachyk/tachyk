@@ -121,6 +121,12 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 | CoreDNS / Kubernetes DNS 1.1.0 compatible in-memory DNS | Built-in pure-Rust UDP + TCP DNS server (`tachyk-net`) with EDNS0 (`OPT`/`BADVERS`), UDP `TC=1` truncation and TCP fallback, `dns-version.cluster.local` `TXT`, authoritative `SOA`/`NS`, dual-stack `A`/`AAAA` + `ip6.arpa` `PTR`, hot-reloaded `kube-system/tachyk-dns` and `coredns` ConfigMaps (`stubDomains`, `upstreamNameservers`, `hosts`, `Corefile`), multi-upstream failover, bounded sharded LRU+TTL positive/negative cache, and Prometheus counters. | Shipped |
 | Optional node-to-node WireGuard auto-mesh | Automatic WireGuard key exchange during `tachyk join`: a joining node generates its key pair locally, sends only its public key to the control plane, and receives the current peer set. The control plane handles peer discovery and distributes endpoint updates when a node's address changes, so nodes in hybrid-cloud, on-premises, and edge environments reach each other over encrypted tunnels without manual peer configuration. An optional relay fallback forwards traffic through a control-plane node for nodes behind NAT that cannot reach each other directly. Scope limit: this is node-to-node connectivity only. It is not a full client VPN and does not include global relay networks, laptop clients, or exit nodes. Existing Tailscale or Headscale deployments stay compatible and can run alongside it. | Shipped (optional, off by default) |
 
+## 5. Developer experience and CI
+
+| Area | Details | Status |
+| --- | --- | --- |
+| Local development and CI cluster mode (`tachyk dev`) | Zero-config single-node local Kubernetes cluster (`tachyk dev [up\|down\|status\|kubeconfig\|reset]`) with auto-generated PKI and kubeconfig, optional `~/.kube/config` merge/restore, automatic port selection, `--detach`, `--ephemeral`, `--apply`, `--wait-ready`, and multi-cluster `--name` isolation. See [Local Development and CI](docs/local-dev.md). | Shipped |
+
 ## Contributing
 
 Proposals and bug reports go to [GitHub Issues](https://github.com/tachyk/tachyk/issues). See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.

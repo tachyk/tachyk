@@ -204,9 +204,14 @@ impl ReloadableCertResolver {
         let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
         let leaf_cert = params.signed_by(&leaf_key, &Issuer::from_params(&ca_params, &ca_key))?;
 
+        let before = self.fingerprint();
         atomic_write(&self.cert_path, leaf_cert.pem().as_bytes())?;
         atomic_write(&self.key_path, leaf_key.serialize_pem().as_bytes())?;
-        self.reload_now()
+        self.reload_now()?;
+        // A concurrent `CertRotator` poll may load the freshly written files before
+        // `reload_now` runs here. In that case `reload_now` reports `false` even though
+        // the active certificate changed, so compare against the pre-renewal fingerprint.
+        Ok(self.fingerprint() != before)
     }
 }
 
@@ -641,6 +646,42 @@ mod tests {
         assert!(!resolver.needs_renewal(Duration::from_secs(120)));
         assert!(rotator.reload_count() >= 1);
         assert_eq!(rotator.error_count(), 0);
+        rotator.stop();
+    }
+
+    #[test]
+    fn renew_from_ca_reports_change_while_rotator_polls() {
+        let dir = tempfile::tempdir().unwrap();
+        init_cluster_certs(dir.path()).unwrap();
+
+        let cert = dir.path().join("server.crt");
+        let key = dir.path().join("server.key");
+        let resolver = ReloadableCertResolver::from_files(&cert, &key).unwrap();
+        // Poll aggressively so the background thread races renew_from_ca to load
+        // the newly written certificate files.
+        let rotator = CertRotator::spawn(Arc::clone(&resolver), Duration::from_millis(1), None);
+
+        let renew = AutoRenewConfig {
+            ca_dir: dir.path().to_path_buf(),
+            common_name: "tachyk-server".into(),
+            role: None,
+            dns_sans: vec!["localhost".into()],
+            ip_sans: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            validity: Duration::from_secs(3600),
+            renew_before: Duration::from_secs(600),
+            server_auth: true,
+            client_auth: true,
+        };
+        for _ in 0..40 {
+            let previous = resolver.leaf_cert_der();
+            assert!(
+                resolver.renew_from_ca(&renew).unwrap(),
+                "renew_from_ca must report the certificate change even if the rotator loaded it first"
+            );
+            assert_ne!(resolver.leaf_cert_der(), previous);
+        }
+        // The poller may briefly observe a cert/key pair mid-replacement and keep the
+        // previous certificate; the next poll recovers, so transient errors are allowed.
         rotator.stop();
     }
 }
