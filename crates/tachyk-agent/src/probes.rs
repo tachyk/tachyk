@@ -287,13 +287,41 @@ impl ProbeSpec {
     }
 
     pub fn effective_period(&self) -> Duration {
-        self.period_override
-            .unwrap_or_else(|| Duration::from_secs(u64::from(self.period_seconds.max(1))))
+        self.period_override.unwrap_or_else(|| {
+            let secs = if self.period_seconds == 0 {
+                default_period_seconds()
+            } else {
+                self.period_seconds
+            };
+            Duration::from_secs(u64::from(secs))
+        })
     }
 
     pub fn effective_timeout(&self) -> Duration {
-        self.timeout_override
-            .unwrap_or_else(|| Duration::from_secs(u64::from(self.timeout_seconds.max(1))))
+        self.timeout_override.unwrap_or_else(|| {
+            let secs = if self.timeout_seconds == 0 {
+                default_timeout_seconds()
+            } else {
+                self.timeout_seconds
+            };
+            Duration::from_secs(u64::from(secs))
+        })
+    }
+
+    pub fn effective_success_threshold(&self) -> u32 {
+        if self.success_threshold == 0 {
+            default_success_threshold()
+        } else {
+            self.success_threshold
+        }
+    }
+
+    pub fn effective_failure_threshold(&self) -> u32 {
+        if self.failure_threshold == 0 {
+            default_failure_threshold()
+        } else {
+            self.failure_threshold
+        }
     }
 }
 
@@ -373,7 +401,7 @@ impl PodLifecycleConfig {
             }) = handler.action.as_mut()
                 && !command.is_empty()
             {
-                let mut wrapped = Vec::with_capacity(command.len() + 5);
+                let mut wrapped = Vec::with_capacity(command.len() + 6);
                 wrapped.push(bin.clone());
                 if let Some(ref r) = root_str {
                     wrapped.push("--root".to_string());
@@ -381,6 +409,7 @@ impl PodLifecycleConfig {
                 }
                 wrapped.push("exec".to_string());
                 wrapped.push(cid.to_string());
+                wrapped.push("--".to_string());
                 wrapped.append(command);
                 *command = wrapped;
                 *working_dir = None;
@@ -485,7 +514,7 @@ impl PodProbeConfig {
             } = &mut spec.action
                 && !command.is_empty()
             {
-                let mut wrapped = Vec::with_capacity(command.len() + 5);
+                let mut wrapped = Vec::with_capacity(command.len() + 6);
                 wrapped.push(bin.clone());
                 if let Some(ref r) = root_str {
                     wrapped.push("--root".to_string());
@@ -493,6 +522,7 @@ impl PodProbeConfig {
                 }
                 wrapped.push("exec".to_string());
                 wrapped.push(cid.to_string());
+                wrapped.push("--".to_string());
                 wrapped.append(command);
                 *command = wrapped;
                 *working_dir = None;
@@ -521,8 +551,7 @@ pub async fn execute_probe(action: &ProbeAction, timeout: Duration) -> ProbeChec
     let started = Instant::now();
     let res = match action {
         ProbeAction::TcpSocket { host, port } => {
-            let addr = format!("{host}:{port}");
-            match tokio::time::timeout(timeout, TcpStream::connect(&addr)).await {
+            match tokio::time::timeout(timeout, TcpStream::connect((host.as_str(), *port))).await {
                 Ok(Ok(_stream)) => Ok("tcp connect ok".to_string()),
                 Ok(Err(e)) => Err(format!("tcp connect failed: {e}")),
                 Err(_) => Err("tcp probe timed out".to_string()),
@@ -793,6 +822,7 @@ async fn grpc_health_check(
         let mut stream = TcpStream::connect((host, port))
             .await
             .map_err(|e| format!("grpc connect failed: {e}"))?;
+        let _ = stream.set_nodelay(true);
 
         let mut req_buf = Vec::with_capacity(256);
         req_buf.extend_from_slice(H2_PREFACE);
@@ -818,10 +848,12 @@ async fn grpc_health_check(
         let mut grpc_data = Vec::new();
         let mut hdr = [0u8; 9];
         for _ in 0..64 {
-            stream
-                .read_exact(&mut hdr)
-                .await
-                .map_err(|e| format!("grpc read header failed: {e}"))?;
+            if let Err(e) = stream.read_exact(&mut hdr).await {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof && !grpc_data.is_empty() {
+                    break;
+                }
+                return Err(format!("grpc read header failed: {e}"));
+            }
             let flen = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
             let ftype = hdr[3];
             let flags = hdr[4];
@@ -1104,8 +1136,8 @@ async fn run_startup_probe(
     if !sleep_or_cancel(spec.effective_initial_delay(), cancel_rx).await {
         return false;
     }
-    let success_threshold = spec.success_threshold.max(1);
-    let failure_threshold = spec.failure_threshold.max(1);
+    let success_threshold = spec.effective_success_threshold();
+    let failure_threshold = spec.effective_failure_threshold();
     let mut consecutive_ok = 0u32;
     let mut consecutive_err = 0u32;
 
@@ -1155,8 +1187,8 @@ async fn run_readiness_loop(
     if !sleep_or_cancel(spec.effective_initial_delay(), stop_rx).await {
         return;
     }
-    let success_threshold = spec.success_threshold.max(1);
-    let failure_threshold = spec.failure_threshold.max(1);
+    let success_threshold = spec.effective_success_threshold();
+    let failure_threshold = spec.effective_failure_threshold();
     let mut consecutive_ok = 0u32;
     let mut consecutive_err = 0u32;
 
@@ -1203,7 +1235,7 @@ async fn run_liveness_loop(
     if !sleep_or_cancel(spec.effective_initial_delay(), stop_rx).await {
         return;
     }
-    let failure_threshold = spec.failure_threshold.max(1);
+    let failure_threshold = spec.effective_failure_threshold();
     let mut consecutive_err = 0u32;
 
     loop {
@@ -1507,6 +1539,7 @@ mod tests {
                         "/var/lib/tachyk/.oci-state".to_string(),
                         "exec".to_string(),
                         "ctr-123".to_string(),
+                        "--".to_string(),
                         "cat".to_string(),
                         "/tmp/healthy".to_string()
                     ]
@@ -1675,5 +1708,190 @@ mod tests {
             out
         );
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn lifecycle_rewrite_exec_for_oci_inserts_double_dash_before_sh_c() {
+        let mut cfg = PodLifecycleConfig {
+            post_start: Some(LifecycleHookHandler {
+                action: Some(ProbeAction::Exec {
+                    command: vec![
+                        "sh".to_string(),
+                        "-c".to_string(),
+                        "curl http://10.244.2.3:8080/echo?msg=poststart".to_string(),
+                    ],
+                    env: BTreeMap::new(),
+                    working_dir: Some(PathBuf::from("/")),
+                }),
+                sleep_seconds: None,
+            }),
+            pre_stop: Some(LifecycleHookHandler {
+                action: Some(ProbeAction::Exec {
+                    command: vec![
+                        "sh".to_string(),
+                        "-c".to_string(),
+                        "curl http://10.244.2.3:8080/echo?msg=prestop".to_string(),
+                    ],
+                    env: BTreeMap::new(),
+                    working_dir: None,
+                }),
+                sleep_seconds: None,
+            }),
+        };
+        cfg.rewrite_exec_for_oci(
+            std::path::Path::new("/usr/local/bin/crun"),
+            Some(std::path::Path::new("/var/lib/tachyk/.oci-state")),
+            "ctr-hook-1",
+        );
+        for (name, hook) in [("postStart", &cfg.post_start), ("preStop", &cfg.pre_stop)] {
+            match hook.as_ref().and_then(|h| h.action.as_ref()) {
+                Some(ProbeAction::Exec {
+                    command,
+                    working_dir,
+                    ..
+                }) => {
+                    assert_eq!(
+                        &command[..6],
+                        &[
+                            "/usr/local/bin/crun",
+                            "--root",
+                            "/var/lib/tachyk/.oci-state",
+                            "exec",
+                            "ctr-hook-1",
+                            "--",
+                        ],
+                        "{name} must separate OCI exec flags from container command with --"
+                    );
+                    assert_eq!(command[6], "sh");
+                    assert_eq!(command[7], "-c");
+                    assert!(working_dir.is_none());
+                }
+                other => panic!("expected Exec action for {name}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn probe_spec_zero_defaults_match_kubernetes_spec() {
+        let spec: ProbeSpec = serde_json::from_str(
+            r#"{
+                "action": { "TcpSocket": { "host": "127.0.0.1", "port": 8080 } },
+                "initial_delay_seconds": 0,
+                "period_seconds": 0,
+                "timeout_seconds": 0,
+                "success_threshold": 0,
+                "failure_threshold": 0
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(spec.effective_initial_delay(), Duration::from_secs(0));
+        assert_eq!(spec.effective_period(), Duration::from_secs(10));
+        assert_eq!(spec.effective_timeout(), Duration::from_secs(1));
+        assert_eq!(spec.effective_success_threshold(), 1);
+        assert_eq!(spec.effective_failure_threshold(), 3);
+    }
+
+    #[tokio::test]
+    async fn tcp_liveness_probe_does_not_restart_healthy_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            for _ in 0..8 {
+                if let Ok((_sock, _)) = listener.accept().await {}
+            }
+        });
+
+        let mut liveness = ProbeSpec::new(ProbeAction::TcpSocket {
+            host: "127.0.0.1".to_string(),
+            port,
+        })
+        .with_timings(
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+            Duration::from_secs(1),
+        );
+        liveness.failure_threshold = 1;
+
+        let state = PodReadinessState::new(false, false);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let runner = ProbeRunner::spawn(
+            PodProbeConfig {
+                startup: None,
+                liveness: Some(liveness),
+                readiness: None,
+            },
+            Arc::clone(&state),
+            cancel_rx,
+        );
+
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        let snap = state.snapshot();
+        assert!(
+            snap.alive,
+            "healthy tcp listener must not fail liveness: {snap:?}"
+        );
+        assert_eq!(snap.liveness_failures, 0);
+
+        let _ = cancel_tx.send(true);
+        let _ = runner.await;
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn grpc_liveness_probe_does_not_restart_healthy_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let mut resp = Vec::new();
+                    write_h2_frame(&mut resp, 0x4, 0, 0, &[]); // server SETTINGS
+                    let grpc_frame = [0u8, 0, 0, 0, 2, 0x08, 1]; // SERVING
+                    write_h2_frame(&mut resp, 0x0, 0x0, 1, &grpc_frame); // DATA without END_STREAM, then close
+                    let _ = sock.write_all(&resp).await;
+                });
+            }
+        });
+
+        let mut liveness = ProbeSpec::new(ProbeAction::Grpc {
+            host: "127.0.0.1".to_string(),
+            port,
+            service: String::new(),
+        })
+        .with_timings(
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+            Duration::from_secs(2),
+        );
+        liveness.failure_threshold = 1;
+
+        let state = PodReadinessState::new(false, false);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let runner = ProbeRunner::spawn(
+            PodProbeConfig {
+                startup: None,
+                liveness: Some(liveness),
+                readiness: None,
+            },
+            Arc::clone(&state),
+            cancel_rx,
+        );
+
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        let snap = state.snapshot();
+        assert!(
+            snap.alive,
+            "healthy grpc server must not fail liveness: {snap:?}"
+        );
+        assert_eq!(snap.liveness_failures, 0);
+
+        let _ = cancel_tx.send(true);
+        let _ = runner.await;
+        srv.abort();
     }
 }

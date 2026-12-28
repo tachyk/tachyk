@@ -1267,28 +1267,34 @@ fn decode_probe(buf: &[u8]) -> Result<Value, String> {
                 }
             }
             (2, 0) => {
-                m.insert(
-                    "initialDelaySeconds".to_string(),
-                    json!(r.read_varint()? as i32),
-                );
+                let v = r.read_varint()? as i32;
+                if v > 0 {
+                    m.insert("initialDelaySeconds".to_string(), json!(v));
+                }
             }
             (3, 0) => {
-                m.insert("timeoutSeconds".to_string(), json!(r.read_varint()? as i32));
+                let v = r.read_varint()? as i32;
+                if v > 0 {
+                    m.insert("timeoutSeconds".to_string(), json!(v));
+                }
             }
             (4, 0) => {
-                m.insert("periodSeconds".to_string(), json!(r.read_varint()? as i32));
+                let v = r.read_varint()? as i32;
+                if v > 0 {
+                    m.insert("periodSeconds".to_string(), json!(v));
+                }
             }
             (5, 0) => {
-                m.insert(
-                    "successThreshold".to_string(),
-                    json!(r.read_varint()? as i32),
-                );
+                let v = r.read_varint()? as i32;
+                if v > 0 {
+                    m.insert("successThreshold".to_string(), json!(v));
+                }
             }
             (6, 0) => {
-                m.insert(
-                    "failureThreshold".to_string(),
-                    json!(r.read_varint()? as i32),
-                );
+                let v = r.read_varint()? as i32;
+                if v > 0 {
+                    m.insert("failureThreshold".to_string(), json!(v));
+                }
             }
             (7, 0) => {
                 m.insert(
@@ -9019,6 +9025,35 @@ mod tests {
             pod["spec"]["ephemeralContainers"][0]["targetContainerName"],
             "app"
         );
+    }
+
+    #[test]
+    fn decode_probe_omits_zero_threshold_and_period_fields() {
+        let mut http = Vec::new();
+        write_bytes_field(&mut http, 1, b"/echo?msg=startup");
+        let mut port = Vec::new();
+        write_varint_field(&mut port, 1, 0);
+        write_varint_field(&mut port, 2, 8080);
+        write_bytes_field(&mut http, 2, &port);
+        let mut handler = Vec::new();
+        write_bytes_field(&mut handler, 2, &http);
+        let mut probe = Vec::new();
+        write_bytes_field(&mut probe, 1, &handler);
+        // Proto2 wire-encoded zero defaults for unset int32 fields.
+        write_varint_field(&mut probe, 2, 0); // initialDelaySeconds
+        write_varint_field(&mut probe, 3, 0); // timeoutSeconds
+        write_varint_field(&mut probe, 4, 0); // periodSeconds
+        write_varint_field(&mut probe, 5, 0); // successThreshold
+        write_varint_field(&mut probe, 6, 0); // failureThreshold
+
+        let decoded = decode_probe(&probe).unwrap();
+        assert_eq!(decoded["httpGet"]["path"], "/echo?msg=startup");
+        assert_eq!(decoded["httpGet"]["port"], 8080);
+        assert!(decoded.get("initialDelaySeconds").is_none());
+        assert!(decoded.get("timeoutSeconds").is_none());
+        assert!(decoded.get("periodSeconds").is_none());
+        assert!(decoded.get("successThreshold").is_none());
+        assert!(decoded.get("failureThreshold").is_none());
     }
 
     #[test]
