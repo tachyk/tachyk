@@ -1983,6 +1983,15 @@ where
                             std::time::Instant::now(),
                             &ts,
                         );
+                        if ticks.is_multiple_of(2)
+                            && crate::controllers::reconcile_failed_statefulset_pods(
+                                &cron_store,
+                                &cron_reg,
+                                &ts,
+                            )
+                        {
+                            schedule_pending_pods(&cron_store, &cron_signer, listen_port);
+                        }
                         if ticks.is_multiple_of(10) {
                             tick_cronjobs(&cron_store, &cron_reg, &ts);
                             schedule_pending_pods(&cron_store, &cron_signer, listen_port);
@@ -4295,6 +4304,29 @@ async fn dispatch_request(
                 record_pod_disruption(store, ns, &pod_obj, name, &ts);
                 if has_finalizers(&pod_obj) {
                     set_deletion_timestamp(&mut pod_obj, &ts);
+                    if let Some(root) = pod_obj.as_object_mut() {
+                        let status = root
+                            .entry("status".to_string())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        if let Some(stm) = status.as_object_mut() {
+                            let conds = stm
+                                .entry("conditions".to_string())
+                                .or_insert_with(|| Value::Array(Vec::new()));
+                            if let Some(arr) = conds.as_array_mut() {
+                                arr.retain(|c| {
+                                    c.get("type").and_then(Value::as_str)
+                                        != Some("DisruptionTarget")
+                                });
+                                arr.push(json!({
+                                    "type": "DisruptionTarget",
+                                    "status": "True",
+                                    "reason": "EvictionByEvictionAPI",
+                                    "message": "Eviction API: evicting",
+                                    "lastTransitionTime": ts,
+                                }));
+                            }
+                        }
+                    }
                     let encoded = serde_json::to_vec(&pod_obj).unwrap_or_default();
                     if let Err(err) = store.put(key.into_bytes(), encoded) {
                         return store_write_error_response(&err, version, keep_alive);
@@ -8084,6 +8116,56 @@ fn sync_after_delete(
         }
         ("v1", "endpoints") => {
             delete_mirrored_endpoint_slice(&state.store, ns_name, name);
+        }
+        ("discovery.k8s.io/v1", "endpointslices") => {
+            let svc_name = obj
+                .get("metadata")
+                .and_then(|m| m.get("labels"))
+                .and_then(|l| l.get("kubernetes.io/service-name"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    obj.get("metadata")
+                        .and_then(|m| m.get("ownerReferences"))
+                        .and_then(Value::as_array)
+                        .and_then(|refs| {
+                            refs.iter().find_map(|r| {
+                                if r.get("kind").and_then(Value::as_str) == Some("Service") {
+                                    r.get("name").and_then(Value::as_str)
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                });
+            if let Some(svc_name) = svc_name {
+                let svc_key = storage_key("v1", "services", Some(ns_name), svc_name);
+                if let Some(svc_entry) = state.store.get(svc_key.as_bytes())
+                    && let Ok(svc_obj) = serde_json::from_slice::<Value>(&svc_entry.value)
+                {
+                    let has_selector = svc_obj
+                        .get("spec")
+                        .and_then(|s| s.get("selector"))
+                        .and_then(Value::as_object)
+                        .is_some_and(|m| !m.is_empty());
+                    if has_selector {
+                        reconcile_service(
+                            &state.store,
+                            &state.config.endpoint_registry,
+                            ns_name,
+                            svc_name,
+                            &svc_obj,
+                            ts,
+                        );
+                    } else {
+                        let ep_key = storage_key("v1", "endpoints", Some(ns_name), svc_name);
+                        if let Some(ep_entry) = state.store.get(ep_key.as_bytes())
+                            && let Ok(ep_obj) = serde_json::from_slice::<Value>(&ep_entry.value)
+                        {
+                            mirror_custom_endpoints(&state.store, ns_name, svc_name, &ep_obj, ts);
+                        }
+                    }
+                }
+            }
         }
         ("v1" | "events.k8s.io/v1", "events") => {
             delete_mirrored_event(&state.store, group, ns_name, name);
@@ -15057,6 +15139,475 @@ Connection: close
         assert!(cleaned_node["status"]["allocatable"]["example.com/fakecpu"].is_null());
 
         let _ = shutdown.send(());
+        let _ = srv.await;
+    }
+    #[tokio::test]
+    async fn conformance_statefulset_recreates_prebound_hostport_conflict_pod() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        store
+            .put(b"nodes/hp-node-1".to_vec(), b"native-node".to_vec())
+            .unwrap();
+        let node = json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": { "name": "hp-node-1" },
+            "status": {
+                "conditions": [{ "type": "Ready", "status": "True" }],
+                "allocatable": { "cpu": "4", "memory": "4Gi", "pods": "20" },
+                "addresses": [{ "type": "InternalIP", "address": "10.0.0.11" }]
+            }
+        });
+        let (st, body) = http_req(addr, "POST", "/api/v1/nodes", Some(&node.to_string())).await;
+        assert_eq!(st, 201, "{body}");
+
+        let blocker = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "test-pod" },
+            "spec": {
+                "nodeName": "hp-node-1",
+                "containers": [{
+                    "name": "c",
+                    "image": "busybox:1.36",
+                    "ports": [{ "containerPort": 21017, "hostPort": 21017, "protocol": "TCP" }]
+                }]
+            }
+        });
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(&blocker.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201, "{body}");
+        let (st, body) = http_req(
+            addr,
+            "PATCH",
+            "/api/v1/namespaces/default/pods/test-pod/status",
+            Some(r#"{"status":{"phase":"Running"}}"#),
+        )
+        .await;
+        assert_eq!(st, 200, "{body}");
+
+        let sts = json!({
+            "apiVersion": "apps/v1",
+            "kind": "StatefulSet",
+            "metadata": { "name": "ss" },
+            "spec": {
+                "serviceName": "test",
+                "replicas": 1,
+                "selector": { "matchLabels": { "app": "ss" } },
+                "template": {
+                    "metadata": { "labels": { "app": "ss" } },
+                    "spec": {
+                        "nodeName": "hp-node-1",
+                        "containers": [{
+                            "name": "webserver",
+                            "image": "busybox:1.36",
+                            "ports": [{ "containerPort": 21017, "hostPort": 21017, "protocol": "TCP" }]
+                        }]
+                    }
+                }
+            }
+        });
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/apis/apps/v1/namespaces/default/statefulsets",
+            Some(&sts.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201, "{body}");
+
+        let (st, body) = http_req(addr, "GET", "/api/v1/namespaces/default/pods/ss-0", None).await;
+        assert_eq!(st, 200, "{body}");
+        let p0: Value = serde_json::from_str(&body).unwrap();
+        let uid0 = p0["metadata"]["uid"].as_str().unwrap().to_string();
+        assert_eq!(
+            p0["status"]["phase"], "Failed",
+            "pre-bound conflicting hostPort must fail: {p0}"
+        );
+        assert_eq!(p0["status"]["reason"], "HostPortConflict");
+
+        // Blocker pod must remain Running.
+        let (_, b_body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/test-pod",
+            None,
+        )
+        .await;
+        let b_pod: Value = serde_json::from_str(&b_body).unwrap();
+        assert_eq!(b_pod["status"]["phase"], "Running");
+
+        // Background reconciler recreates ss-0 with a new UID within a few seconds.
+        let mut recreated = false;
+        for _ in 0..30 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let (st, body) =
+                http_req(addr, "GET", "/api/v1/namespaces/default/pods/ss-0", None).await;
+            if st == 200 {
+                let p: Value = serde_json::from_str(&body).unwrap();
+                if p["metadata"]["uid"].as_str() != Some(uid0.as_str()) {
+                    recreated = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            recreated,
+            "expected ss-0 to be deleted and recreated with a new UID"
+        );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn conformance_job_eviction_recreates_distinct_names_and_sets_disruption_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let job = json!({
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": { "name": "evict-job" },
+            "spec": {
+                "completionMode": "Indexed",
+                "completions": 3,
+                "parallelism": 3,
+                "backoffLimit": 2,
+                "podFailurePolicy": {
+                    "rules": [{
+                        "action": "Ignore",
+                        "onPodConditions": [{ "type": "DisruptionTarget", "status": "True" }]
+                    }]
+                },
+                "template": {
+                    "spec": {
+                        "restartPolicy": "Never",
+                        "containers": [{ "name": "c", "image": "busybox:1.36" }]
+                    }
+                }
+            }
+        });
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/apis/batch/v1/namespaces/default/jobs",
+            Some(&job.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201, "{body}");
+
+        let (_, list_body) = http_req(addr, "GET", "/api/v1/namespaces/default/pods", None).await;
+        let pod_list: Value = serde_json::from_str(&list_body).unwrap();
+        let orig_names: Vec<String> = pod_list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["metadata"]["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            orig_names.len(),
+            3,
+            "expected 3 indexed job pods: {orig_names:?}"
+        );
+
+        for pname in &orig_names {
+            let evict = json!({
+                "apiVersion": "policy/v1",
+                "kind": "Eviction",
+                "metadata": { "name": pname, "namespace": "default" }
+            });
+            let (st, body) = http_req(
+                addr,
+                "POST",
+                &format!("/api/v1/namespaces/default/pods/{pname}/eviction"),
+                Some(&evict.to_string()),
+            )
+            .await;
+            assert_eq!(st, 201, "{body}");
+            let (get_st, get_body) = http_req(
+                addr,
+                "GET",
+                &format!("/api/v1/namespaces/default/pods/{pname}"),
+                None,
+            )
+            .await;
+            assert_eq!(
+                get_st, 404,
+                "evicted job pod name {pname} must not be reused: {get_body}"
+            );
+        }
+
+        // Finalized pod eviction must record DisruptionTarget condition.
+        let fin_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "fin-evict", "finalizers": ["example.com/hold"] },
+            "spec": { "containers": [{ "name": "c", "image": "busybox:1.36" }] }
+        });
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(&fin_pod.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201, "{body}");
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods/fin-evict/eviction",
+            Some(r#"{"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"fin-evict"}}"#),
+        )
+        .await;
+        assert_eq!(st, 201, "{body}");
+        let (_, fp_body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/fin-evict",
+            None,
+        )
+        .await;
+        let fp: Value = serde_json::from_str(&fp_body).unwrap();
+        assert!(fp["metadata"]["deletionTimestamp"].as_str().is_some());
+        assert!(
+            fp["status"]["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["type"] == "DisruptionTarget"
+                    && c["status"] == "True"
+                    && c["reason"] == "EvictionByEvictionAPI"),
+            "expected DisruptionTarget condition on evicted pod: {fp}"
+        );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn conformance_scheduler_predicates_emit_events_and_endpointslice_recreates_on_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // 1. SchedulerPredicates events: Scheduled + FailedScheduling (CPU & NodeSelector).
+        let node = json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": { "name": "pred-node-1" },
+            "status": {
+                "conditions": [{ "type": "Ready", "status": "True" }],
+                "allocatable": { "cpu": "4000m", "memory": "4Gi", "pods": "20" },
+                "addresses": [{ "type": "InternalIP", "address": "10.0.0.21" }]
+            }
+        });
+        let (st, body) = http_req(addr, "POST", "/api/v1/nodes", Some(&node.to_string())).await;
+        assert_eq!(st, 201, "{body}");
+
+        let filler = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "filler-pod", "labels": { "app": "web" } },
+            "spec": {
+                "containers": [{
+                    "name": "c",
+                    "image": "busybox:1.36",
+                    "ports": [{ "name": "http", "containerPort": 8080, "protocol": "TCP" }],
+                    "resources": { "requests": { "cpu": "2800m" }, "limits": { "cpu": "2800m" } }
+                }]
+            }
+        });
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(&filler.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201, "{body}");
+
+        let additional = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "additional-pod" },
+            "spec": {
+                "containers": [{
+                    "name": "c",
+                    "image": "busybox:1.36",
+                    "resources": { "requests": { "cpu": "2000m" }, "limits": { "cpu": "2000m" } }
+                }]
+            }
+        });
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(&additional.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201, "{body}");
+
+        let restricted = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "restricted-pod" },
+            "spec": {
+                "nodeSelector": { "label": "nonempty" },
+                "containers": [{ "name": "c", "image": "busybox:1.36" }]
+            }
+        });
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(&restricted.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201, "{body}");
+
+        let (st, ev_body) = http_req(addr, "GET", "/api/v1/namespaces/default/events", None).await;
+        assert_eq!(st, 200, "{ev_body}");
+        let events: Value = serde_json::from_str(&ev_body).unwrap();
+        let items = events["items"].as_array().unwrap();
+        assert!(
+            items.iter().any(|e| {
+                e["metadata"]["name"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("filler-pod"))
+                    && e["type"] == "Normal"
+                    && e["reason"] == "Scheduled"
+                    && e["message"].as_str().is_some_and(|m| {
+                        m.contains("Successfully assigned default/filler-pod to pred-node-1")
+                    })
+            }),
+            "expected Scheduled event for filler-pod: {ev_body}"
+        );
+        assert!(
+            items.iter().any(|e| {
+                e["metadata"]["name"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("additional-pod"))
+                    && e["type"] == "Warning"
+                    && e["reason"] == "FailedScheduling"
+            }),
+            "expected FailedScheduling event for additional-pod: {ev_body}"
+        );
+        assert!(
+            items.iter().any(|e| {
+                e["metadata"]["name"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("restricted-pod"))
+                    && e["type"] == "Warning"
+                    && e["reason"] == "FailedScheduling"
+            }),
+            "expected FailedScheduling event for restricted-pod: {ev_body}"
+        );
+
+        // 2. EndpointSlice recreation after DELETE.
+        let (st, body) = http_req(
+            addr,
+            "PATCH",
+            "/api/v1/namespaces/default/pods/filler-pod/status",
+            Some(r#"{"status":{"phase":"Running","podIP":"10.244.0.10","conditions":[{"type":"Ready","status":"True"}]}}"#),
+        )
+        .await;
+        assert_eq!(st, 200, "{body}");
+
+        let svc = json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "example-named-port" },
+            "spec": {
+                "selector": { "app": "web" },
+                "ports": [{ "name": "http", "port": 80, "targetPort": "http", "protocol": "TCP" }]
+            }
+        });
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/services",
+            Some(&svc.to_string()),
+        )
+        .await;
+        assert_eq!(st, 201, "{body}");
+
+        let (_, eps_body) = http_req(
+            addr,
+            "GET",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices?labelSelector=kubernetes.io%2Fservice-name%3Dexample-named-port",
+            None,
+        )
+        .await;
+        let eps_list: Value = serde_json::from_str(&eps_body).unwrap();
+        let slice_name = eps_list["items"][0]["metadata"]["name"]
+            .as_str()
+            .expect("expected initial EndpointSlice")
+            .to_string();
+
+        let (st, body) = http_req(
+            addr,
+            "DELETE",
+            &format!("/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/{slice_name}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "{body}");
+
+        let (_, eps_after_body) = http_req(
+            addr,
+            "GET",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices?labelSelector=kubernetes.io%2Fservice-name%3Dexample-named-port",
+            None,
+        )
+        .await;
+        let eps_after: Value = serde_json::from_str(&eps_after_body).unwrap();
+        assert!(
+            !eps_after["items"].as_array().unwrap().is_empty(),
+            "EndpointSlice must be recreated after deletion: {eps_after_body}"
+        );
+        assert_eq!(
+            eps_after["items"][0]["endpoints"][0]["addresses"][0],
+            "10.244.0.10"
+        );
+        assert_eq!(eps_after["items"][0]["ports"][0]["port"], 8080);
+
+        let _ = tx.send(());
         let _ = srv.await;
     }
 }
