@@ -1291,6 +1291,27 @@ async fn conformance_07_networkpolicy_gateway_api_and_prometheus_metrics() {
     .await;
     assert_eq!(st, 201);
 
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/gateway.networking.k8s.io/v1/namespaces/default/tlsroutes",
+        None,
+        None,
+        Some(r#"{"metadata":{"name":"tls-route"},"spec":{"hostnames":["tls.tachyk.dev"]}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/apis/gateway.networking.k8s.io/v1/namespaces/default/grpcroutes",
+        None,
+        None,
+        Some(r#"{"metadata":{"name":"grpc-route"},"spec":{"hostnames":["grpc.tachyk.dev"]}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+
     // GatewayRouter path + host matching
     let mut router = GatewayRouter::new();
     router.upsert_route(HttpRoute {
@@ -1304,8 +1325,7 @@ async fn conformance_07_networkpolicy_gateway_api_and_prometheus_metrics() {
                     match_type: PathMatchType::PathPrefix,
                     value: "/v1/".to_string(),
                 }),
-                headers: vec![],
-                method: None,
+                ..Default::default()
             }],
             backend_refs: vec![HttpBackendRef {
                 name: "api-svc".to_string(),
@@ -1313,6 +1333,7 @@ async fn conformance_07_networkpolicy_gateway_api_and_prometheus_metrics() {
                 port: 8080,
                 weight: 100,
             }],
+            ..Default::default()
         }],
     });
     let empty_hdrs = BTreeMap::new();
