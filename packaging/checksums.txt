@@ -1,0 +1,4 @@
+1aba9f0fa75c34bd0545640a8514b5000f4ccb571be733c25736a729cbcd8230  tachyk-v0.3.0-linux-aarch64.tar.gz
+072c76b6669dd05603f89fe700ee3d70016e83372abf14fcdffddf1930cc5035  tachyk-v0.3.0-linux-x86_64.tar.gz
+bf04644ec4891b6401bbc5fe7eae382babd26a0d7e0791ec4e78a728355007ea  tachyk-v0.3.0-darwin-aarch64.tar.gz
+21bb131cfe23b50994988ec7c3e53651e42da9d2200566df0793a3d239ebb00e  tachyk-v0.3.0-darwin-x86_64.tar.gz
