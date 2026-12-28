@@ -54,6 +54,23 @@ pub fn set_registry_mirror_cli(url: Option<String>) {
     let _ = REGISTRY_MIRROR_CLI.set(cleaned);
 }
 
+/// Node Problem Detector config set from CLI flags.
+static NODE_PROBLEM_DETECTOR_CLI: std::sync::OnceLock<
+    tachyk_agent::node_problem_detector::NodeProblemDetectorConfig,
+> = std::sync::OnceLock::new();
+
+/// Records Node Problem Detector CLI settings before the agent starts.
+pub fn set_node_problem_detector_cli(
+    cfg: tachyk_agent::node_problem_detector::NodeProblemDetectorConfig,
+) {
+    let _ = NODE_PROBLEM_DETECTOR_CLI.set(cfg);
+}
+
+fn node_problem_detector_config() -> tachyk_agent::node_problem_detector::NodeProblemDetectorConfig
+{
+    NODE_PROBLEM_DETECTOR_CLI.get().cloned().unwrap_or_default()
+}
+
 fn registry_mirror_url() -> Option<String> {
     if let Some(v) = REGISTRY_MIRROR_CLI.get() {
         return v.clone();
@@ -165,6 +182,7 @@ pub async fn run_agent_command_with_ip(
         image_store: image_store_mode(),
         registry_mirror: registry_mirror_url(),
         gpu: gpu_settings(),
+        node_problem_detector: node_problem_detector_config(),
     };
 
     let agent = NodeAgent::new(cfg)?;
@@ -219,6 +237,7 @@ pub async fn run_agent_command(
         image_store: image_store_mode(),
         registry_mirror: registry_mirror_url(),
         gpu: gpu_settings(),
+        node_problem_detector: node_problem_detector_config(),
     };
 
     {

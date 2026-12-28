@@ -38,6 +38,62 @@ pub enum NodeCmd {
         #[arg(action = clap::ArgAction::Set)]
         ready: bool,
     },
+    /// Inspect built-in Node Problem Detector health reports and active NodeConditions.
+    Health {
+        /// Optional specific node name to inspect (defaults to all nodes).
+        #[arg(long)]
+        node: Option<String>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run or dry-run automatic node remediation (cordon -> drain -> self-heal -> replace).
+    Remediate {
+        /// Target node name (omit with --all to evaluate all unhealthy nodes).
+        name: Option<String>,
+        /// Evaluate all registered nodes.
+        #[arg(long)]
+        all: bool,
+        /// Plan remediation without mutating cluster state or invoking external webhooks.
+        #[arg(long)]
+        dry_run: bool,
+        /// Cap escalation at stage: cordon | drain | self-heal | replace.
+        #[arg(long)]
+        max_stage: Option<String>,
+        /// Cluster-wide max-unavailable ceiling (count or percentage, e.g. 1 or 25%).
+        #[arg(long, default_value = "1")]
+        max_unavailable: String,
+        /// Per-node remediation cooldown duration (e.g. 0s, 10m).
+        #[arg(long, default_value = "0s")]
+        cooldown: String,
+        /// Replacement provider: none | webhook | hetzner | scaleway | fly | bare-metal-ipxe.
+        #[arg(long, default_value = "none")]
+        provider: String,
+        /// Optional webhook URL for node replacement hooks.
+        #[arg(long)]
+        webhook: Option<String>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect automatic node remediation controller status and audit trail.
+    Remediation {
+        #[command(subcommand)]
+        cmd: NodeRemediationCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum NodeRemediationCmd {
+    /// Show per-node remediation states and recent audit trail.
+    Status {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+        /// Maximum number of recent audit entries to display.
+        #[arg(long, default_value_t = 20)]
+        audit_limit: usize,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -301,6 +357,147 @@ pub async fn run_node_cmd(
             let rev = kv_put(data_dir, addr, &k, &node.encode()).await?;
             println!("NODE_READY name={name} ready={ready} rev={rev}");
         }
+        NodeCmd::Health { node, json } => {
+            let store = Store::open(data_dir, StoreConfig::default())?;
+            let mut reports = tachyk_compat::node_remediation::list_node_health_reports(&store);
+            if let Some(ref target) = node {
+                reports.retain(|r| &r.node_name == target);
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&reports)?);
+            } else if reports.is_empty() {
+                println!("No Node Problem Detector health reports recorded yet.");
+            } else {
+                for rep in &reports {
+                    let active: Vec<&str> = rep
+                        .conditions
+                        .iter()
+                        .filter(|c| c.status == "True")
+                        .map(|c| c.condition_type.as_str())
+                        .collect();
+                    let status = if rep.healthy { "Healthy" } else { "Unhealthy" };
+                    let probs = if active.is_empty() {
+                        "none".to_string()
+                    } else {
+                        active.join(",")
+                    };
+                    println!(
+                        "{}\tstatus={status}\tactive_problems={probs}\ttimestamp_ms={}",
+                        rep.node_name, rep.timestamp_ms
+                    );
+                }
+            }
+        }
+        NodeCmd::Remediate {
+            name,
+            all,
+            dry_run,
+            max_stage,
+            max_unavailable,
+            cooldown,
+            provider,
+            webhook,
+            json,
+        } => {
+            let store = Store::open(data_dir, StoreConfig::default())?;
+            let cfg = tachyk_compat::node_remediation::NodeRemediationConfig {
+                enabled: true,
+                max_unavailable: tachyk_compat::node_remediation::MaxUnavailable::parse(
+                    &max_unavailable,
+                )?,
+                cooldown: tachyk_compat::node_remediation::parse_duration_str(&cooldown)?,
+                provider: tachyk_compat::node_remediation::RemediationProviderKind::parse(
+                    &provider,
+                )?,
+                webhook_url: webhook,
+                dry_run,
+                ..Default::default()
+            };
+            let cap = match max_stage {
+                Some(ref s) => Some(tachyk_compat::node_remediation::RemediationStage::parse(s)?),
+                None => None,
+            };
+            let ctrl = tachyk_compat::node_remediation::NodeRemediationController::new(cfg);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            let ts = tachyk_compat::node_remediation::now_rfc3339();
+            let outcomes = if all || name.is_none() {
+                ctrl.reconcile_all_at(&store, now_ms, &ts)
+            } else {
+                let target = name.as_deref().unwrap_or_default();
+                ctrl.reconcile_node_at(&store, target, cap, dry_run, now_ms, &ts)
+                    .into_iter()
+                    .collect()
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&outcomes)?);
+            } else if outcomes.is_empty() {
+                println!("All targeted nodes are healthy; no remediation required.");
+            } else {
+                for o in &outcomes {
+                    let blocked = o.blocked_by.map(|b| b.as_str()).unwrap_or("none");
+                    println!(
+                        "{}\tstage={}->{}\tdry_run={}\tblocked={blocked}\tmsg={}",
+                        o.node_name,
+                        o.previous_stage.as_str(),
+                        o.current_stage.as_str(),
+                        o.dry_run,
+                        o.message
+                    );
+                }
+            }
+        }
+        NodeCmd::Remediation { cmd } => match cmd {
+            NodeRemediationCmd::Status { json, audit_limit } => {
+                let store = Store::open(data_dir, StoreConfig::default())?;
+                let states = tachyk_compat::node_remediation::list_remediation_states(&store);
+                let audit =
+                    tachyk_compat::node_remediation::list_remediation_audit(&store, audit_limit);
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "nodes": states,
+                            "audit": audit,
+                        }))?
+                    );
+                } else {
+                    if states.is_empty() {
+                        println!("No active node remediation states.");
+                    } else {
+                        for st in &states {
+                            println!(
+                                "{}\tstage={}\tattempts={}\tproblems={}\tmsg={}",
+                                st.node_name,
+                                st.stage.as_str(),
+                                st.remediation_attempts,
+                                if st.active_problems.is_empty() {
+                                    "none".to_string()
+                                } else {
+                                    st.active_problems.join(",")
+                                },
+                                st.last_message
+                            );
+                        }
+                    }
+                    if !audit.is_empty() {
+                        println!("--- recent audit ({}) ---", audit.len());
+                        for a in &audit {
+                            println!(
+                                "{}\t{}\tstage={}\tdry_run={}\toutcome={}\t{}",
+                                a.timestamp_ms,
+                                a.node_name,
+                                a.stage.as_str(),
+                                a.dry_run,
+                                a.outcome,
+                                a.message
+                            );
+                        }
+                    }
+                }
+            }
+        },
     }
     Ok(())
 }
