@@ -356,8 +356,8 @@ impl SpiffeMetrics {
 pub struct SpiffeCa {
     trust_domain: String,
     default_ttl: Duration,
-    ca_cert_pem: String,
-    ca_cert_der: Vec<u8>,
+    trust_anchor_pem: String,
+    trust_anchor_der: Vec<u8>,
     ca_key_pem: String,
     jwt_key_pair: EcdsaKeyPair,
     jwt_public_key_bytes: Vec<u8>,
@@ -394,8 +394,8 @@ impl SpiffeCa {
         let ca_params = build_spiffe_ca_params(&trust_domain)?;
         let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
         let ca_cert = ca_params.self_signed(&ca_key)?;
-        let ca_cert_pem = ca_cert.pem();
-        let ca_cert_der = ca_cert.der().to_vec();
+        let trust_anchor_pem = ca_cert.pem();
+        let trust_anchor_der = ca_cert.der().to_vec();
         let ca_key_pem = ca_key.serialize_pem();
 
         let rng = SystemRandom::new();
@@ -404,8 +404,8 @@ impl SpiffeCa {
         Self::from_parts(
             trust_domain,
             default_ttl,
-            ca_cert_pem,
-            ca_cert_der,
+            trust_anchor_pem,
+            trust_anchor_der,
             ca_key_pem,
             jwt_pkcs8.as_ref(),
             rng,
@@ -431,20 +431,20 @@ impl SpiffeCa {
         let jwt_key_path = dir.join("spiffe-jwt.key");
 
         if ca_cert_path.exists() && ca_key_path.exists() && jwt_key_path.exists() {
-            let ca_cert_pem = fs::read_to_string(&ca_cert_path)?;
+            let trust_anchor_pem = fs::read_to_string(&ca_cert_path)?;
             let ca_key_pem = fs::read_to_string(&ca_key_path)?;
             let jwt_key_b64 = fs::read_to_string(&jwt_key_path)?;
             let jwt_pkcs8 = BASE64_STD
                 .decode(jwt_key_b64.trim())
                 .map_err(|e| SpiffeError::Crypto(format!("invalid persisted JWT key: {e}")))?;
-            let ca_cert_der = CertificateDer::from_pem_slice(ca_cert_pem.as_bytes())
+            let trust_anchor_der = CertificateDer::from_pem_slice(trust_anchor_pem.as_bytes())
                 .map_err(|e| SpiffeError::Crypto(format!("invalid persisted CA cert: {e}")))?
                 .to_vec();
             return Self::from_parts(
                 trust_domain,
                 default_ttl,
-                ca_cert_pem,
-                ca_cert_der,
+                trust_anchor_pem,
+                trust_anchor_der,
                 ca_key_pem,
                 &jwt_pkcs8,
                 SystemRandom::new(),
@@ -454,15 +454,15 @@ impl SpiffeCa {
         let ca_params = build_spiffe_ca_params(&trust_domain)?;
         let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
         let ca_cert = ca_params.self_signed(&ca_key)?;
-        let ca_cert_pem = ca_cert.pem();
-        let ca_cert_der = ca_cert.der().to_vec();
+        let trust_anchor_pem = ca_cert.pem();
+        let trust_anchor_der = ca_cert.der().to_vec();
         let ca_key_pem = ca_key.serialize_pem();
 
         let rng = SystemRandom::new();
         let jwt_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
             .map_err(|e| SpiffeError::Crypto(format!("failed to generate JWT-SVID key: {e}")))?;
 
-        write_file_with_mode(&ca_cert_path, ca_cert_pem.as_bytes(), 0o644)?;
+        write_file_with_mode(&ca_cert_path, trust_anchor_pem.as_bytes(), 0o644)?;
         write_file_with_mode(&ca_key_path, ca_key_pem.as_bytes(), 0o600)?;
         write_file_with_mode(
             &jwt_key_path,
@@ -473,8 +473,8 @@ impl SpiffeCa {
         Self::from_parts(
             trust_domain,
             default_ttl,
-            ca_cert_pem,
-            ca_cert_der,
+            trust_anchor_pem,
+            trust_anchor_der,
             ca_key_pem,
             jwt_pkcs8.as_ref(),
             rng,
@@ -484,8 +484,8 @@ impl SpiffeCa {
     fn from_parts(
         trust_domain: String,
         default_ttl: Duration,
-        ca_cert_pem: String,
-        ca_cert_der: Vec<u8>,
+        trust_anchor_pem: String,
+        trust_anchor_der: Vec<u8>,
         ca_key_pem: String,
         jwt_pkcs8: &[u8],
         rng: SystemRandom,
@@ -494,13 +494,13 @@ impl SpiffeCa {
             .map_err(|e| SpiffeError::Crypto(format!("invalid JWT-SVID PKCS#8 key: {e}")))?;
         let jwt_public_key_bytes = jwt_key_pair.public_key().as_ref().to_vec();
         let jwt_kid = URL_SAFE_NO_PAD.encode(digest(&SHA256, &jwt_public_key_bytes).as_ref());
-        let x509_kid = URL_SAFE_NO_PAD.encode(digest(&SHA256, &ca_cert_der).as_ref());
+        let x509_kid = URL_SAFE_NO_PAD.encode(digest(&SHA256, &trust_anchor_der).as_ref());
 
         Ok(Self {
             trust_domain,
             default_ttl,
-            ca_cert_pem,
-            ca_cert_der,
+            trust_anchor_pem,
+            trust_anchor_der,
             ca_key_pem,
             jwt_key_pair,
             jwt_public_key_bytes,
@@ -539,7 +539,7 @@ impl SpiffeCa {
                 (String::new(), String::new())
             };
 
-        let x5c_b64 = BASE64_STD.encode(&self.ca_cert_der);
+        let x5c_b64 = BASE64_STD.encode(&self.trust_anchor_der);
         let refresh_hint = (self.default_ttl.as_secs() / 2).max(60);
 
         let jwks = json!({
@@ -565,7 +565,7 @@ impl SpiffeCa {
 
         SpiffeTrustBundle {
             trust_domain: self.trust_domain.clone(),
-            bundle_pem: self.ca_cert_pem.clone(),
+            bundle_pem: self.trust_anchor_pem.clone(),
             jwks,
             spiffe_refresh_hint: refresh_hint,
         }
