@@ -446,7 +446,11 @@
       "flags": [
         { "flag": "--format", "doc": "Output format: text | json." },
         { "flag": "--api", "doc": "Kubernetes-compatible API base URL for live cluster checks (e.g. https://127.0.0.1:6443)." },
-        { "flag": "--strict", "doc": "Exit non-zero on warnings as well as failures." }
+        { "flag": "--strict", "doc": "Exit non-zero on warnings as well as failures." },
+        { "flag": "--baseline", "doc": "Capture a JSON cluster health baseline snapshot and write it atomically to this path." },
+        { "flag": "--compare", "doc": "Compare the live cluster against a baseline snapshot written by --baseline." },
+        { "flag": "--allowlist", "doc": "With --compare: file with one regular expression per line matching finding IDs of known pre-existing failures." },
+        { "flag": "--output", "doc": "With --compare: output format, text | json (defaults to --format)." }
       ]
     },
     {
