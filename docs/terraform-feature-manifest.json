@@ -65,7 +65,10 @@
         { "flag": "--audit-s3-endpoint", "doc": "Optional custom S3-compatible endpoint URL (Cloudflare R2, MinIO, Hetzner/Scaleway S3)." },
         { "flag": "--audit-s3-region", "doc": "AWS/S3 region used for SigV4 signing of S3 audit uploads." },
         { "flag": "--audit-s3-prefix", "doc": "Key prefix for partitioned S3 JSONL audit objects (prefix/YYYY/MM/DD/HH/...jsonl.gz)." },
-        { "flag": "--audit-policy-file", "doc": "Optional path to a Kubernetes audit.k8s.io/v1 Policy YAML/JSON file." }
+        { "flag": "--audit-policy-file", "doc": "Optional path to a Kubernetes audit.k8s.io/v1 Policy YAML/JSON file." },
+        { "flag": "--spiffe-trust-domain", "doc": "SPIFFE trust domain for the built-in workload identity CA and pod SVIDs." },
+        { "flag": "--spiffe-svid-ttl", "doc": "Default lifetime for issued pod X.509-SVIDs and JWT-SVIDs (e.g. 30m, 1h, 24h)." },
+        { "flag": "--enable-pod-mtls", "doc": "Automatically project SPIFFE X.509-SVID and JWT-SVID bundles into all pods for zero-config pod-to-pod mTLS." }
       ]
     },
     {
@@ -81,6 +84,11 @@
     {
       "name": "cert",
       "doc": "Generate and issue zero-dependency cluster CA, server, and client mTLS certificates.",
+      "flags": []
+    },
+    {
+      "name": "spiffe",
+      "doc": "Inspect SPIFFE workload identities and export the cluster SPIFFE trust bundle.",
       "flags": []
     },
     {
