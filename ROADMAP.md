@@ -114,6 +114,7 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 | Secrets encryption at rest | Per-secret envelope encryption (`AES-256-GCM` / `ChaCha20-Poly1305`) with resource-bound AAD, `EncryptionConfiguration` YAML/JSON, KMS v2 Unix socket provider, and zero-downtime `tachyk secrets rotate` CLI. See [Secrets Encryption at Rest](docs/secrets-encryption.md). | Shipped |
 | Zero-downtime rolling upgrades | Native `tachyk upgrade plan|apply|status|rollback` with Raft leader step-down, SHA-256 artifact verification, atomic staged binary swaps, worker cordon/drain/uncordon, and automatic rollback. See [Zero-Downtime Rolling Upgrades](docs/upgrades.md). | Shipped |
 | GitOps compatibility (Argo CD, Flux, Helm) | Verified CRD registration, dynamic discovery, Server-Side Apply, Watch streams with bookmarks, `/status` subresources, finalizers, and Helm v3 release Secrets. See [GitOps Compatibility](docs/gitops.md). | Shipped |
+| SIEM audit log streaming | Kubernetes `audit.k8s.io/v1` policy engine, automatic Secret/token redaction, non-blocking bounded batch dispatcher, and pure-Rust Webhook, OpenTelemetry OTLP/HTTP JSON, and S3 SigV4 JSONL sinks with Prometheus metrics. See [SIEM Audit Log Streaming](docs/audit-streaming.md). | Shipped |
 
 ## 4. Networking and node connectivity
 
