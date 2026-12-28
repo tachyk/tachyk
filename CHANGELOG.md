@@ -7,6 +7,8 @@ All notable changes are documented here. Format follows
 ## [Unreleased]
 
 ### Added
+
+- **Multi-cluster DR federation (`tachyk dr`)**: Pure-Rust active-passive cross-cluster disaster recovery (`tachyk-store::dr` and `tachyk dr init|replicate|status|failover|failback|fence`) with monotonically increasing split-brain fencing epochs (`primary`, `standby`, `fenced`), incremental and full-snapshot state replication over direct `tachyk-api`/mTLS or AEAD-encrypted S3 SigV4 streams (`AES-256-GCM`/`ChaCha20-Poly1305`), CRC32 + SHA-256 batch integrity verification, RPO and revision lag monitoring, controlled `--dry-run`/`--force` failover, zero-data-loss failback with optional `--switchback`, and built-in Prometheus `/metrics` series (`tachyk_dr_*`). See [Multi-Cluster DR Federation](docs/dr-federation.md).
 - **Browser Playground v2 (`tachyk playground serve`)**:
   - Added an interactive **AI Agent Sandbox & Tenant CRD Isolation** scenario with real CRD and Custom Resource support in playground `kubectl` (`get crds`, dynamic custom resource `apply`/`get`), a hardened `PodSecurity: restricted` + `ResourceQuota` + least-privilege RBAC sandbox baseline, conflicting per-tenant CRD versions (`v1alpha1` vs `v1beta1`), and live verification via `tachyk verify ai-agent-sandbox`.
   - Added a 1-click **Free Sandbox (Kubernetes 1.38)** mode with a collapsible guide pane and URL hash deep-linking (`/#free-sandbox`, `/#ai-agent-sandbox`, `/#live-benchmark`, and all guided scenarios).

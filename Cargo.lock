@@ -1902,6 +1902,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
  "bytes",
+ "crc32fast",
  "flate2",
  "hashbrown",
  "http",

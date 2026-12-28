@@ -87,6 +87,7 @@ These kernel features were evaluated and are not planned, because they bring no 
 | Built-in OCI registry mirror & air-gap bundles | Pure-Rust OCI Distribution v2 pull-through cache (`tachyk registry serve`), SHA-256 digest verification, single-flight dedup, LRU quota eviction, `--offline` mode, `--registry-mirror`, and OCI Image Layout `tachyk image export`/`import` bundles (see [Registry Mirror](docs/registry-mirror.md)). |
 | Raft quorum and split-brain protection | Mutating requests on a minority node that has lost quorum fail with `503 Service Unavailable` instead of being accepted, and the minority reconciles with the majority after the partition heals ([PR #30](https://github.com/tachyk/tachyk/pull/30)). Pre-vote and leader-lease checks prevent stale reads and split-brain writes. |
 | Live node & cluster migration (`tachyk migrate`) | `tachyk migrate node` cordons and drains a node, reschedules workloads onto eligible Ready nodes, verifies readiness, and automatically rolls back pod bindings and cordoning on failure. `tachyk migrate cluster` transfers namespace or full state between clusters or data directories with `--dry-run`, SHA-256 + CRC32 readback verification, and `--atomic-cutover` with rollback on error. |
+| Multi-cluster DR federation (`tachyk dr`) | Active-passive cross-cluster disaster recovery with monotonic split-brain fencing epochs (`primary`/`standby`/`fenced`), continuous incremental and snapshot replication over direct `tachyk-api`/mTLS or AEAD-encrypted S3 SigV4 streams, CRC32 + SHA-256 batch verification, RPO/revision lag monitoring (`tachyk dr status`), controlled failover (`tachyk dr failover --dry-run|--force`), zero-data-loss failback/switchback (`tachyk dr failback`), and built-in Prometheus metrics (see [Multi-Cluster DR Federation](docs/dr-federation.md)). |
 | Read-only WAL & incident replay (`tachyk replay`) | `tachyk replay` inspects live data directories (including KMS-encrypted WALs) and PITR backup archives in strict read-only sandboxed mode with revision/timestamp/prefix filters, `table` or `json` output, and verified binary snapshot export (`--export-snapshot`). |
 
 See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raft-ha.md).
@@ -96,7 +97,6 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 | Capability | Details | Target |
 | --- | --- | --- |
 | Named snapshots, diff, and atomic rollback | Save named point-in-time snapshots of cluster state, compare live state with a snapshot, and atomically restore a snapshot while keeping revisions monotonic, emitting watch events, and creating a safety snapshot before each rollback. Implemented with `tachyk rollback` subcommands; queued for review. | Next |
-| Multi-cluster DR federation | Disaster recovery across clusters, with failover to a standby cluster. | v0.6.0 |
 
 ## 3. Conformance, security, and ecosystem
 
