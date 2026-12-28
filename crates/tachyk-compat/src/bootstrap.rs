@@ -42,7 +42,7 @@ pub(crate) fn epoch_secs_to_rfc3339(secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
-fn synthetic_uid(seed: &str) -> String {
+pub(crate) fn synthetic_uid(seed: &str) -> String {
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
     for b in seed.as_bytes() {
