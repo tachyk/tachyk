@@ -3,6 +3,7 @@ name = "tachyk-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "RAM-first, Kubernetes-compatible container orchestrator"
 
 [[bin]]
 name = "tachyk"
@@ -36,3 +37,27 @@ tachyk-store = { path = "../tachyk-store" }
 tachyk-wal = { path = "../tachyk-wal" }
 tempfile.workspace = true
 tokio.workspace = true
+
+[package.metadata.deb]
+name = "tachyk"
+maintainer = "tachyk Contributors <maintainers@tachyk.dev>"
+section = "admin"
+priority = "optional"
+depends = "$auto"
+extended-description = """tachyk stores cluster state in memory, persists it with an asynchronous write-ahead log, and serves a Kubernetes-compatible HTTP API."""
+assets = [
+    ["target/release/tachyk", "usr/bin/tachyk", "755"],
+    ["../../packaging/systemd/tachyk.service", "usr/lib/systemd/system/tachyk.service", "644"],
+    ["../../LICENSE", "usr/share/doc/tachyk/LICENSE", "644"],
+    ["../../README.md", "usr/share/doc/tachyk/README.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "tachyk"
+summary = "RAM-first, Kubernetes-compatible container orchestrator"
+assets = [
+    { source = "target/release/tachyk", dest = "/usr/bin/tachyk", mode = "755" },
+    { source = "../../packaging/systemd/tachyk.service", dest = "/usr/lib/systemd/system/tachyk.service", mode = "644" },
+    { source = "../../LICENSE", dest = "/usr/share/doc/tachyk/LICENSE", mode = "644", doc = true },
+    { source = "../../README.md", dest = "/usr/share/doc/tachyk/README.md", mode = "644", doc = true },
+]
