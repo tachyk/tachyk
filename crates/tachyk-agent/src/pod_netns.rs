@@ -13,6 +13,24 @@ use std::net::Ipv4Addr;
 /// to all containers (init, main, sidecar, ephemeral) within the same Pod.
 pub const POD_NETNS_ENV: &str = "TACHYK_POD_NETNS_PATH";
 
+/// Internal environment variable carrying JSON-encoded hostPort mappings for a pod.
+pub const HOST_PORTS_ENV: &str = "TACHYK_HOST_PORTS_JSON";
+
+/// A single container `hostPort` mapping to program via host iptables DNAT.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HostPortMapping {
+    #[serde(default)]
+    pub host_ip: String,
+    pub host_port: u16,
+    pub container_port: u16,
+    #[serde(default = "default_tcp_protocol")]
+    pub protocol: String,
+}
+
+fn default_tcp_protocol() -> String {
+    "TCP".to_string()
+}
+
 /// Host bridge device connecting all local built-in CNI pod veth pairs.
 pub const POD_BRIDGE_NAME: &str = "tachyk-br0";
 
@@ -325,12 +343,226 @@ pub fn setup_builtin_pod_netns(
     Ok(None)
 }
 
+/// Computes the deterministic per-pod iptables chain name for hostPort DNAT rules.
+pub fn host_port_chain_name(pod_key: &str) -> String {
+    let names = pod_netns_names(pod_key);
+    let hex = names
+        .ns_name
+        .strip_prefix("tachyk-")
+        .unwrap_or(&names.ns_name);
+    format!("TACHYK-HP-{hex}")
+}
+
+/// Renders the per-pod iptables `nat` chain rules for `mappings`.
+pub fn render_host_port_chain_rules(
+    chain: &str,
+    pod_ip: Ipv4Addr,
+    mappings: &[HostPortMapping],
+) -> Vec<Vec<String>> {
+    let mut rules = Vec::new();
+    for m in mappings {
+        if m.host_port == 0 || m.container_port == 0 {
+            continue;
+        }
+        let proto = match m.protocol.to_ascii_lowercase().as_str() {
+            "udp" => "udp",
+            "sctp" => "sctp",
+            _ => "tcp",
+        };
+        let dst_args: Vec<String> = if m.host_ip.is_empty() || m.host_ip == "0.0.0.0" {
+            vec![
+                "-m".to_string(),
+                "addrtype".to_string(),
+                "--dst-type".to_string(),
+                "LOCAL".to_string(),
+            ]
+        } else if let Ok(v4) = m.host_ip.parse::<Ipv4Addr>() {
+            vec!["-d".to_string(), format!("{v4}/32")]
+        } else {
+            continue;
+        };
+        let hp = m.host_port.to_string();
+        let dest = format!("{pod_ip}:{}", m.container_port);
+
+        let mut mark_rule = vec![
+            "-t".to_string(),
+            "nat".to_string(),
+            "-A".to_string(),
+            chain.to_string(),
+        ];
+        mark_rule.extend(dst_args.iter().cloned());
+        mark_rule.extend([
+            "-p".to_string(),
+            proto.to_string(),
+            "-m".to_string(),
+            proto.to_string(),
+            "--dport".to_string(),
+            hp.clone(),
+            "-j".to_string(),
+            "MARK".to_string(),
+            "--or-mark".to_string(),
+            "0x4000".to_string(),
+        ]);
+        rules.push(mark_rule);
+
+        let mut dnat_rule = vec![
+            "-t".to_string(),
+            "nat".to_string(),
+            "-A".to_string(),
+            chain.to_string(),
+        ];
+        dnat_rule.extend(dst_args);
+        dnat_rule.extend([
+            "-p".to_string(),
+            proto.to_string(),
+            "-m".to_string(),
+            proto.to_string(),
+            "--dport".to_string(),
+            hp,
+            "-j".to_string(),
+            "DNAT".to_string(),
+            "--to-destination".to_string(),
+            dest,
+        ]);
+        rules.push(dnat_rule);
+    }
+    rules
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_iptables_nat_jump(parent: &str, target: &str) {
+    let check = std::process::Command::new("iptables")
+        .args(["-t", "nat", "-C", parent, "-j", target])
+        .output();
+    if !check.is_ok_and(|o| o.status.success()) {
+        let _ = std::process::Command::new("iptables")
+            .args(["-t", "nat", "-I", parent, "1", "-j", target])
+            .output();
+    }
+}
+
+/// Programs host-side iptables DNAT rules for a pod's `hostPort` mappings.
+#[cfg(target_os = "linux")]
+pub fn setup_host_ports(
+    pod_key: &str,
+    pod_ip: Ipv4Addr,
+    mappings: &[HostPortMapping],
+) -> Result<(), String> {
+    if mappings.is_empty() || unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
+    // Enable route_localnet so 127.0.0.1:<hostPort> DNAT to pod IP works cleanly.
+    let _ = std::fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n");
+    let _ = std::fs::write("/proc/sys/net/ipv4/conf/all/route_localnet", b"1\n");
+    let _ = std::fs::write("/proc/sys/net/ipv4/conf/default/route_localnet", b"1\n");
+    if let Ok(entries) = std::fs::read_dir("/proc/sys/net/ipv4/conf") {
+        for entry in entries.flatten() {
+            let _ = std::fs::write(entry.path().join("route_localnet"), b"1\n");
+        }
+    }
+
+    let chain = host_port_chain_name(pod_key);
+    let _ = std::process::Command::new("iptables")
+        .args(["-t", "nat", "-N", "TACHYK-HOSTPORTS"])
+        .output();
+    let _ = std::process::Command::new("iptables")
+        .args(["-t", "nat", "-N", "TACHYK-HP-POSTROUTING"])
+        .output();
+    let check_masq = std::process::Command::new("iptables")
+        .args([
+            "-t",
+            "nat",
+            "-C",
+            "TACHYK-HP-POSTROUTING",
+            "-m",
+            "mark",
+            "--mark",
+            "0x4000/0x4000",
+            "-j",
+            "MASQUERADE",
+        ])
+        .output();
+    if !check_masq.is_ok_and(|o| o.status.success()) {
+        let _ = std::process::Command::new("iptables")
+            .args([
+                "-t",
+                "nat",
+                "-A",
+                "TACHYK-HP-POSTROUTING",
+                "-m",
+                "mark",
+                "--mark",
+                "0x4000/0x4000",
+                "-j",
+                "MASQUERADE",
+            ])
+            .output();
+    }
+    ensure_iptables_nat_jump("PREROUTING", "TACHYK-HOSTPORTS");
+    ensure_iptables_nat_jump("OUTPUT", "TACHYK-HOSTPORTS");
+    ensure_iptables_nat_jump("POSTROUTING", "TACHYK-HP-POSTROUTING");
+
+    let _ = std::process::Command::new("iptables")
+        .args(["-t", "nat", "-N", &chain])
+        .output();
+    let _ = std::process::Command::new("iptables")
+        .args(["-t", "nat", "-F", &chain])
+        .output();
+
+    for rule in render_host_port_chain_rules(&chain, pod_ip, mappings) {
+        let args: Vec<&str> = rule.iter().map(String::as_str).collect();
+        run_cmd("iptables", &args)?;
+    }
+
+    let check_jump = std::process::Command::new("iptables")
+        .args(["-t", "nat", "-C", "TACHYK-HOSTPORTS", "-j", &chain])
+        .output();
+    if !check_jump.is_ok_and(|o| o.status.success()) {
+        run_cmd(
+            "iptables",
+            &["-t", "nat", "-A", "TACHYK-HOSTPORTS", "-j", &chain],
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn setup_host_ports(
+    _pod_key: &str,
+    _pod_ip: Ipv4Addr,
+    _mappings: &[HostPortMapping],
+) -> Result<(), String> {
+    Ok(())
+}
+
+/// Best-effort teardown of a pod's hostPort iptables DNAT chain.
+#[cfg(target_os = "linux")]
+pub fn teardown_host_ports(pod_key: &str) {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let chain = host_port_chain_name(pod_key);
+    let _ = std::process::Command::new("iptables")
+        .args(["-t", "nat", "-D", "TACHYK-HOSTPORTS", "-j", &chain])
+        .output();
+    let _ = std::process::Command::new("iptables")
+        .args(["-t", "nat", "-F", &chain])
+        .output();
+    let _ = std::process::Command::new("iptables")
+        .args(["-t", "nat", "-X", &chain])
+        .output();
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn teardown_host_ports(_pod_key: &str) {}
+
 /// Best-effort teardown of the pod's host veth and Linux network namespace.
 #[cfg(target_os = "linux")]
 pub fn teardown_builtin_pod_netns(pod_key: &str) {
     if unsafe { libc::geteuid() } != 0 {
         return;
     }
+    teardown_host_ports(pod_key);
     let names = pod_netns_names(pod_key);
     let _ = std::process::Command::new("ip")
         .args(["link", "del", &names.veth_host])
@@ -375,5 +607,41 @@ mod tests {
             parse_bridge_ipv4_addrs(sample),
             vec!["10.244.2.1/24".to_string(), "10.244.0.1/16".to_string()]
         );
+    }
+
+    #[test]
+    fn render_host_port_chain_rules_separates_host_ip_and_protocol() {
+        let chain = host_port_chain_name("pods/hostport/pod1");
+        let rules = render_host_port_chain_rules(
+            &chain,
+            Ipv4Addr::new(10, 244, 0, 9),
+            &[
+                HostPortMapping {
+                    host_ip: "127.0.0.1".to_string(),
+                    host_port: 54323,
+                    container_port: 8080,
+                    protocol: "TCP".to_string(),
+                },
+                HostPortMapping {
+                    host_ip: "167.235.198.61".to_string(),
+                    host_port: 54323,
+                    container_port: 8081,
+                    protocol: "UDP".to_string(),
+                },
+                HostPortMapping {
+                    host_ip: String::new(),
+                    host_port: 54324,
+                    container_port: 8082,
+                    protocol: "TCP".to_string(),
+                },
+            ],
+        );
+        assert_eq!(rules.len(), 6);
+        let joined: Vec<String> = rules.into_iter().map(|r| r.join(" ")).collect();
+        assert!(joined[1].contains(
+            "-d 127.0.0.1/32 -p tcp -m tcp --dport 54323 -j DNAT --to-destination 10.244.0.9:8080"
+        ));
+        assert!(joined[3].contains("-d 167.235.198.61/32 -p udp -m udp --dport 54323 -j DNAT --to-destination 10.244.0.9:8081"));
+        assert!(joined[5].contains("-m addrtype --dst-type LOCAL -p tcp -m tcp --dport 54324 -j DNAT --to-destination 10.244.0.9:8082"));
     }
 }

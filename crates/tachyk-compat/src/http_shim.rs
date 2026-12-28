@@ -2586,9 +2586,15 @@ fn validate_priority_class_update(obj: &Value, old_obj: Option<&Value>) -> Resul
                 .to_string(),
         );
     }
-    let old_pp = old.get("preemptionPolicy").and_then(Value::as_str);
-    let new_pp = obj.get("preemptionPolicy").and_then(Value::as_str);
-    if old_pp.is_some() && old_pp != new_pp {
+    let old_pp = old
+        .get("preemptionPolicy")
+        .and_then(Value::as_str)
+        .unwrap_or("PreemptLowerPriority");
+    let new_pp = obj
+        .get("preemptionPolicy")
+        .and_then(Value::as_str)
+        .unwrap_or("PreemptLowerPriority");
+    if old_pp != new_pp {
         return Err(
             "PriorityClass is invalid: preemptionPolicy: Forbidden: may not be changed in an update"
                 .to_string(),
@@ -4924,6 +4930,34 @@ async fn dispatch_request(
                         }
                     }
                 }
+                if route.group == "v1" && route.plural == "nodes" {
+                    let is_std = |k: &str| {
+                        matches!(k, "cpu" | "memory" | "pods" | "ephemeral-storage")
+                            || k.starts_with("hugepages-")
+                    };
+                    if let Some(status_obj) = obj.get_mut("status").and_then(Value::as_object_mut) {
+                        let cap_ext: Vec<(String, Value)> = status_obj
+                            .get("capacity")
+                            .and_then(Value::as_object)
+                            .map(|c| {
+                                c.iter()
+                                    .filter(|(k, _)| !is_std(k))
+                                    .map(|(k, v)| (k.clone(), v.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !cap_ext.is_empty() {
+                            let alloc = status_obj
+                                .entry("allocatable".to_string())
+                                .or_insert_with(|| Value::Object(Map::new()));
+                            if let Some(alloc_map) = alloc.as_object_mut() {
+                                for (k, v) in cap_ext {
+                                    alloc_map.entry(k).or_insert(v);
+                                }
+                            }
+                        }
+                    }
+                }
                 set_resource_version(&mut obj, store.status().revision + 1);
                 if dry_run {
                     return json_value_response(StatusCode::OK, &obj, version, keep_alive);
@@ -4932,6 +4966,13 @@ async fn dispatch_request(
                 match store.put(key.into_bytes(), encoded) {
                     Ok(rec) => set_resource_version(&mut obj, rec.revision),
                     Err(err) => return store_write_error_response(&err, version, keep_alive),
+                }
+                if route.group == "v1" && route.plural == "nodes" {
+                    crate::pod_bridge::schedule_pending_pods(
+                        store,
+                        &state.token_signer,
+                        state.listen_port,
+                    );
                 }
                 if route.group == "v1"
                     && route.plural == "pods"

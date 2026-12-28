@@ -823,6 +823,24 @@ impl NodeAgent {
                         pod.runtime_spec
                             .env
                             .insert(crate::pod_netns::POD_NETNS_ENV.to_string(), netns_path);
+                        if let Some(raw_hp) =
+                            pod.runtime_spec.env.get(crate::pod_netns::HOST_PORTS_ENV)
+                            && let Ok(mappings) = serde_json::from_str::<
+                                Vec<crate::pod_netns::HostPortMapping>,
+                            >(raw_hp)
+                            && !mappings.is_empty()
+                        {
+                            let key_hp = key.clone();
+                            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
+                                crate::pod_netns::setup_host_ports(&key_hp, ip, &mappings)
+                            })
+                            .await
+                            {
+                                eprintln!(
+                                    "tachyk-agent [WARN] pod={key} stage=host-ports error={err}"
+                                );
+                            }
+                        }
                     }
                     Ok(Ok(None)) => {}
                     Ok(Err(err)) => {
@@ -1411,6 +1429,10 @@ impl NodeAgent {
                     "TACHYK_HOST_NETWORK",
                     "TACHYK_POD_NETNS_PATH",
                     "TACHYK_DNS_CONFIG_JSON",
+                    "TACHYK_POD_HOSTNAME",
+                    "TACHYK_POD_SUBDOMAIN",
+                    "TACHYK_SET_HOSTNAME_AS_FQDN",
+                    "TACHYK_POD_NAMESPACE",
                 ] {
                     if let Some(v) = pod.runtime_spec.env.get(passthrough) {
                         c_env.insert(passthrough.to_string(), v.clone());
@@ -2017,6 +2039,10 @@ impl NodeAgent {
                         "TACHYK_HOST_NETWORK",
                         "TACHYK_POD_NETNS_PATH",
                         "TACHYK_DNS_CONFIG_JSON",
+                        "TACHYK_POD_HOSTNAME",
+                        "TACHYK_POD_SUBDOMAIN",
+                        "TACHYK_SET_HOSTNAME_AS_FQDN",
+                        "TACHYK_POD_NAMESPACE",
                     ] {
                         if let Some(val) = c_pod.runtime_spec.env.get(pod_key_env) {
                             c_env
@@ -2546,6 +2572,10 @@ impl NodeAgent {
                                                 "TACHYK_HOST_NETWORK",
                                                 "TACHYK_POD_NETNS_PATH",
                                                 "TACHYK_DNS_CONFIG_JSON",
+                                                "TACHYK_POD_HOSTNAME",
+                                                "TACHYK_POD_SUBDOMAIN",
+                                                "TACHYK_SET_HOSTNAME_AS_FQDN",
+                                                "TACHYK_POD_NAMESPACE",
                                             ] {
                                                 if let Some(val) = e_pod.runtime_spec.env.get(pod_key_env) {
                                                     e_env

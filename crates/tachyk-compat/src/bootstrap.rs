@@ -275,6 +275,36 @@ pub(crate) fn bootstrap_cluster_resources(store: &Store) {
     }
     ensure_extension_apiserver_auth_configmap(store);
 
+    // Bootstrap built-in Kubernetes system PriorityClasses.
+    for (pc_name, pc_value, pc_desc) in [
+        (
+            "system-cluster-critical",
+            2_000_000_000i64,
+            "Used for system critical pods that must run in the cluster, but can be moved to another node if necessary.",
+        ),
+        (
+            "system-node-critical",
+            2_000_001_000i64,
+            "Used for system critical pods that must not be moved from their current node.",
+        ),
+    ] {
+        let pc_key = format!("k8s/scheduling.k8s.io/v1/priorityclasses/_cluster/{pc_name}");
+        let pc_obj = json!({
+            "apiVersion": "scheduling.k8s.io/v1",
+            "kind": "PriorityClass",
+            "metadata": {
+                "name": pc_name,
+                "uid": synthetic_uid(&format!("pc:{pc_name}")),
+                "creationTimestamp": ts,
+            },
+            "value": pc_value,
+            "globalDefault": false,
+            "preemptionPolicy": "PreemptLowerPriority",
+            "description": pc_desc,
+        });
+        put_if_missing_local(store, &pc_key, pc_obj);
+    }
+
     // Bootstrap default/kubernetes Service (10.96.0.1:443 -> 6443)
     let svc_key = "k8s/v1/services/default/kubernetes";
     let svc_obj = json!({
@@ -629,6 +659,36 @@ pub(crate) fn project_native_node(
         capacity.insert(k.clone(), Value::String(v.to_string()));
         allocatable.insert(k.clone(), Value::String(v.to_string()));
     }
+    // Preserve custom/extended resources patched onto status.capacity / status.allocatable
+    // (e.g. scheduler preemption tests adding example.com/* scalar resources).
+    let is_std_node_res = |k: &str| {
+        matches!(k, "cpu" | "memory" | "pods" | "ephemeral-storage") || k.starts_with("hugepages-")
+    };
+    if let Some(prev_cap) = existing
+        .as_ref()
+        .and_then(|e| e.get("status"))
+        .and_then(|s| s.get("capacity"))
+        .and_then(Value::as_object)
+    {
+        for (k, v) in prev_cap {
+            if !is_std_node_res(k) && !node.extended_allocatable.contains_key(k) {
+                capacity.insert(k.clone(), v.clone());
+                allocatable.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+    if let Some(prev_alloc) = existing
+        .as_ref()
+        .and_then(|e| e.get("status"))
+        .and_then(|s| s.get("allocatable"))
+        .and_then(Value::as_object)
+    {
+        for (k, v) in prev_alloc {
+            if !is_std_node_res(k) && !node.extended_allocatable.contains_key(k) {
+                allocatable.insert(k.clone(), v.clone());
+            }
+        }
+    }
 
     let obj = json!({
         "apiVersion": "v1",
@@ -969,5 +1029,67 @@ mod tests {
         }
         assert!(rewritten, "node status change was not projected");
         let _ = stop.send(());
+    }
+
+    #[test]
+    fn bootstrap_seeds_system_priority_classes_and_preserves_custom_node_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        bootstrap_cluster_resources(&store);
+
+        let cluster_crit: Value = serde_json::from_slice(
+            &store
+                .get(b"k8s/scheduling.k8s.io/v1/priorityclasses/_cluster/system-cluster-critical")
+                .expect("system-cluster-critical must be seeded")
+                .value,
+        )
+        .unwrap();
+        assert_eq!(cluster_crit["value"], 2_000_000_000);
+
+        let node_crit: Value = serde_json::from_slice(
+            &store
+                .get(b"k8s/scheduling.k8s.io/v1/priorityclasses/_cluster/system-node-critical")
+                .expect("system-node-critical must be seeded")
+                .value,
+        )
+        .unwrap();
+        assert_eq!(node_crit["value"], 2_000_001_000);
+
+        // Existing K8s Node with a custom extended resource patched onto status.capacity
+        let existing = json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": { "name": "n-ext" },
+            "status": {
+                "capacity": { "cpu": "4", "example.com/foo": "5" },
+                "allocatable": { "cpu": "4" }
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/nodes/_cluster/n-ext".to_vec(),
+                serde_json::to_vec(&existing).unwrap(),
+            )
+            .unwrap();
+
+        let native = Node {
+            name: "n-ext".to_string(),
+            cpu_capacity_millis: 4000,
+            mem_capacity_mib: 8192,
+            cpu_allocatable_millis: 4000,
+            mem_allocatable_mib: 8192,
+            labels: BTreeMap::new(),
+            taints: Vec::new(),
+            ready: true,
+            extended_allocatable: BTreeMap::new(),
+        };
+        let signer = TokenSigner::new_random();
+        project_native_node(&store, &native, &signer, 6443);
+
+        let projected: Value =
+            serde_json::from_slice(&store.get(b"k8s/v1/nodes/_cluster/n-ext").unwrap().value)
+                .unwrap();
+        assert_eq!(projected["status"]["capacity"]["example.com/foo"], "5");
+        assert_eq!(projected["status"]["allocatable"]["example.com/foo"], "5");
     }
 }
