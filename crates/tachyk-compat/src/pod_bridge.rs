@@ -5206,10 +5206,10 @@ fn convert_k8s_probe(container: &Value, probe: &Value) -> Option<Value> {
     Some(json!({
         "action": action,
         "initial_delay_seconds": probe.get("initialDelaySeconds").and_then(Value::as_u64).unwrap_or(0) as u32,
-        "period_seconds": probe.get("periodSeconds").and_then(Value::as_u64).unwrap_or(10).max(1) as u32,
-        "timeout_seconds": probe.get("timeoutSeconds").and_then(Value::as_u64).unwrap_or(1).max(1) as u32,
-        "success_threshold": probe.get("successThreshold").and_then(Value::as_u64).unwrap_or(1).max(1) as u32,
-        "failure_threshold": probe.get("failureThreshold").and_then(Value::as_u64).unwrap_or(3).max(1) as u32,
+        "period_seconds": probe.get("periodSeconds").and_then(Value::as_u64).filter(|&v| v > 0).unwrap_or(10) as u32,
+        "timeout_seconds": probe.get("timeoutSeconds").and_then(Value::as_u64).filter(|&v| v > 0).unwrap_or(1) as u32,
+        "success_threshold": probe.get("successThreshold").and_then(Value::as_u64).filter(|&v| v > 0).unwrap_or(1) as u32,
+        "failure_threshold": probe.get("failureThreshold").and_then(Value::as_u64).filter(|&v| v > 0).unwrap_or(3) as u32,
     }))
 }
 
@@ -7422,6 +7422,38 @@ mod tests {
         assert_eq!(hp[0]["host_port"], 54323);
         assert_eq!(hp[0]["container_port"], 8080);
         assert_eq!(hp[0]["protocol"], "TCP");
+    }
+
+    #[test]
+    fn convert_k8s_probe_applies_defaults_when_fields_are_zero_or_omitted() {
+        let container = json!({ "name": "sidecar", "image": "agnhost:2.68.0" });
+        let zero_probe = json!({
+            "httpGet": { "path": "/echo?msg=startup", "port": 8080, "scheme": "HTTP" },
+            "initialDelaySeconds": 0,
+            "periodSeconds": 0,
+            "timeoutSeconds": 0,
+            "successThreshold": 0,
+            "failureThreshold": 0
+        });
+        let converted = convert_k8s_probe(&container, &zero_probe).unwrap();
+        assert_eq!(converted["initial_delay_seconds"], 0);
+        assert_eq!(converted["period_seconds"], 10);
+        assert_eq!(converted["timeout_seconds"], 1);
+        assert_eq!(converted["success_threshold"], 1);
+        assert_eq!(converted["failure_threshold"], 3);
+
+        let grpc_probe = json!({
+            "grpc": { "port": 5000 },
+            "initialDelaySeconds": 15,
+            "timeoutSeconds": 5,
+            "failureThreshold": 1
+        });
+        let converted_grpc = convert_k8s_probe(&container, &grpc_probe).unwrap();
+        assert_eq!(converted_grpc["initial_delay_seconds"], 15);
+        assert_eq!(converted_grpc["period_seconds"], 10);
+        assert_eq!(converted_grpc["timeout_seconds"], 5);
+        assert_eq!(converted_grpc["success_threshold"], 1);
+        assert_eq!(converted_grpc["failure_threshold"], 1);
     }
 
     #[test]

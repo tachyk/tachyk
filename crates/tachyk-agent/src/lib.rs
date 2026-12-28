@@ -1339,16 +1339,51 @@ impl NodeAgent {
         pod_workdir: &std::path::Path,
         volumes_dir: &std::path::Path,
         cancel_rx: &mut watch::Receiver<bool>,
-    ) -> Result<Vec<JoinHandle<()>>, String> {
+    ) -> Result<(watch::Sender<bool>, Vec<JoinHandle<()>>), String> {
+        let (sidecar_cancel_tx, sidecar_cancel_rx) = watch::channel(false);
+        let mut sidecar_handles: Vec<JoinHandle<()>> = Vec::new();
+        match self
+            .run_oci_init_containers_inner(
+                key,
+                pod,
+                pod_workdir,
+                volumes_dir,
+                cancel_rx,
+                &sidecar_cancel_rx,
+                &mut sidecar_handles,
+            )
+            .await
+        {
+            Ok(()) => Ok((sidecar_cancel_tx, sidecar_handles)),
+            Err(err) => {
+                let _ = sidecar_cancel_tx.send(true);
+                for h in sidecar_handles.into_iter().rev() {
+                    let _ = h.await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_oci_init_containers_inner(
+        self: &Arc<Self>,
+        key: &str,
+        pod: &mut Pod,
+        pod_workdir: &std::path::Path,
+        volumes_dir: &std::path::Path,
+        cancel_rx: &mut watch::Receiver<bool>,
+        sidecar_cancel_rx: &watch::Receiver<bool>,
+        sidecar_handles: &mut Vec<JoinHandle<()>>,
+    ) -> Result<(), String> {
         let Some(raw_json) = pod.runtime_spec.env.get("TACHYK_INIT_LAUNCH_JSON").cloned() else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let init_specs: Vec<ContainerSpecInput> =
             match serde_json::from_str::<Vec<ContainerSpecInput>>(&raw_json) {
                 Ok(v) if !v.is_empty() => v,
-                _ => return Ok(Vec::new()),
+                _ => return Ok(()),
             };
-        let mut sidecar_handles: Vec<JoinHandle<()>> = Vec::new();
 
         let init_status_key = format!("pod_init_statuses/{}/{}", pod.namespace, pod.name);
         let mut init_statuses: Vec<ContainerRuntimeStatus> = init_specs
@@ -1590,7 +1625,7 @@ impl NodeAgent {
                             probe_cancel_rx,
                         );
                         loop {
-                            let snap = probe_sub.borrow().clone();
+                            let snap = probe_sub.borrow_and_update().clone();
                             if snap.started {
                                 sidecar_started = true;
                                 break;
@@ -1640,7 +1675,7 @@ impl NodeAgent {
                             self.report_raw_kv(&init_status_key, &raw).await;
                         }
                         let grace = self.cfg.grace_period;
-                        let mut sc_cancel = cancel_rx.clone();
+                        let mut sc_cancel = sidecar_cancel_rx.clone();
                         let pre_stop = lifecycle_cfg.pre_stop.clone();
                         let h = tokio::spawn(async move {
                             tokio::select! {
@@ -1850,7 +1885,7 @@ impl NodeAgent {
             }
         }
 
-        Ok(sidecar_handles)
+        Ok(())
     }
 
     async fn prepare_image_volumes(
@@ -1954,11 +1989,11 @@ impl NodeAgent {
         }
 
         // Execute OCI initContainers sequentially if specified in pod env.
-        let sidecar_handles = match self
+        let (sidecar_cancel_tx, sidecar_handles) = match self
             .run_oci_init_containers(&key, &mut pod, &pod_workdir, &volumes_dir, &mut cancel_rx)
             .await
         {
-            Ok(handles) => handles,
+            Ok(sc) => sc,
             Err(err) => {
                 if *cancel_rx.borrow() {
                     return;
@@ -2878,7 +2913,8 @@ impl NodeAgent {
         for h in handles {
             let _ = h.await;
         }
-        for h in sidecar_handles {
+        let _ = sidecar_cancel_tx.send(true);
+        for h in sidecar_handles.into_iter().rev() {
             let _ = h.await;
         }
 
@@ -2988,7 +3024,7 @@ impl NodeAgent {
             }
 
             // Execute OCI initContainers sequentially if specified in pod env.
-            {
+            let (sidecar_cancel_tx, sidecar_handles) = {
                 let pod_workdir = pod_workdir_path(&self.cfg.work_dir, &pod.namespace, &pod.name);
                 let volumes_dir = pod_workdir.join("volumes");
                 if let Err(err) = self
@@ -3007,7 +3043,7 @@ impl NodeAgent {
                     return;
                 }
                 let _ = materialize_volumes_from_env(&volumes_dir, &pod.runtime_spec.env);
-                let _sidecar_handles = match self
+                match self
                     .run_oci_init_containers(
                         &key,
                         &mut pod,
@@ -3017,7 +3053,7 @@ impl NodeAgent {
                     )
                     .await
                 {
-                    Ok(handles) => handles,
+                    Ok(sc) => sc,
                     Err(err) => {
                         if *cancel_rx.borrow() {
                             self.readiness.remove(&key).await;
@@ -3036,8 +3072,8 @@ impl NodeAgent {
                         self.readiness.remove(&key).await;
                         return;
                     }
-                };
-            }
+                }
+            };
 
             // Execute initContainers sequentially if specified in pod env.
             if let Some(init_json) = pod.runtime_spec.env.get("TACHYK_INIT_CONTAINERS_JSON")
@@ -3255,7 +3291,11 @@ impl NodeAgent {
                         if let Some(ref merged) = overlay_merged {
                             unmount_overlay_rootfs(merged);
                         }
-                cleanup_pod_cgroup(cgroup_dir.as_deref());
+                        cleanup_pod_cgroup(cgroup_dir.as_deref());
+                        let _ = sidecar_cancel_tx.send(true);
+                        for h in sidecar_handles.into_iter().rev() {
+                            let _ = h.await;
+                        }
                         self.report_raw_kv(
                             &format!("pod_terminated/{}/{}", pod.namespace, pod.name),
                             b"1",
@@ -3501,8 +3541,16 @@ impl NodeAgent {
                         .await;
                     }
                 }
+                let _ = sidecar_cancel_tx.send(true);
+                for h in sidecar_handles.into_iter().rev() {
+                    let _ = h.await;
+                }
                 self.report_pod_status(&key, &pod).await;
                 return;
+            }
+            let _ = sidecar_cancel_tx.send(true);
+            for h in sidecar_handles.into_iter().rev() {
+                let _ = h.await;
             }
 
             // Bounded restart backoff (50ms, 100ms, 200ms, ..., capped at 1000ms)
@@ -4614,7 +4662,7 @@ mod w7_node_tests {
         let volumes_dir = pod_workdir.join("volumes");
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
 
-        let handles = tokio::time::timeout(
+        let (sidecar_cancel_tx, handles) = tokio::time::timeout(
             Duration::from_secs(3),
             agent.run_oci_init_containers(
                 "pods/default/sidecar-test",
@@ -4629,11 +4677,19 @@ mod w7_node_tests {
         .expect("sidecar initContainer should succeed");
         assert_eq!(handles.len(), 1, "expected one background sidecar handle");
 
+        // KEP-753: pod cancel_tx must NOT kill sidecars while app containers run preStop hooks.
         let _ = cancel_tx.send(true);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !handles[0].is_finished(),
+            "sidecar must stay alive after pod cancel until sidecar_cancel_tx fires"
+        );
+
+        let _ = sidecar_cancel_tx.send(true);
         for h in handles {
             tokio::time::timeout(Duration::from_secs(2), h)
                 .await
-                .expect("sidecar handle must stop promptly on cancel")
+                .expect("sidecar handle must stop promptly on sidecar_cancel_tx")
                 .unwrap();
         }
     }

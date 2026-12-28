@@ -22,6 +22,10 @@ All notable changes are documented here. Format follows
 - **Defensive security CI**: the Schemathesis API contract fuzzing job now installs Schemathesis 4.36.5 and its transitive dependencies from the hash-locked file `.github/workflows/schemathesis-requirements.txt` with `pip install --require-hashes`, so every downloaded distribution is verified against a pinned SHA-256 hash.
 
 ### Fixed
+- **Kubernetes 1.38 conformance (Container Lifecycle Hooks & Probes)**:
+  - Omitted proto2 wire-zero unset probe fields in `tachyk-compat::protobuf::decode_probe` and filtered zero values in `pod_bridge::convert_k8s_probe` and `tachyk-agent::probes::ProbeSpec` so unset `failureThreshold` (3) and `periodSeconds` (10s) are never clamped to 1, fixing sidecar `startupProbe` crash loops and 10x probe over-polling on TCP and gRPC liveness probes.
+  - Added the `--` separator to `PodLifecycleConfig::rewrite_exec_for_oci` and `PodProbeConfig::rewrite_exec_for_oci` so `crun exec <cid> -- sh -c ...` does not parse `-c` as `crun exec --cap`.
+  - Decoupled native sidecar `initContainers` (`restartPolicy: Always`) shutdown onto a dedicated cancellation channel signaled only after all app containers finish their `preStop` hooks and exit (KEP-753), and enabled `TCP_NODELAY` plus clean-EOF handling in `grpc_health_check`.
 - **Kubernetes 1.38 conformance (StatefulSet, Job PodFailurePolicy, SchedulerPredicates, and EndpointSlice)**:
   - Pre-bound pods with conflicting `hostPort` claims on a node are now rejected during admission with `status.phase = "Failed"` and `reason = "HostPortConflict"`, and a background reconciler promptly deletes and recreates terminated StatefulSet pods (`Should recreate evicted statefulset`).
   - Fixed `StatefulSetStatus` Protobuf wire tags in `tachyk-compat::protobuf` (`collisionCount = 9`, `conditions = 10`, `availableReplicas = 11` per `apps/v1/generated.proto`), preventing `PUT /status` from dropping `status.conditions` (`should validate Statefulset Status endpoints`).
