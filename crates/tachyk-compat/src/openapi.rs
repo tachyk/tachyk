@@ -1053,10 +1053,57 @@ pub(crate) fn build_openapi_v3_gv(crds: &CrdRegistry, gv_path: &str) -> Option<V
                             }
                         }
                     }
+                },
+                "patch": {
+                    "x-kubernetes-action": "patch",
+                    "x-kubernetes-group-version-kind": op_gvk,
+                    "parameters": [
+                        {
+                            "name": "fieldValidation",
+                            "in": "query",
+                            "description": "fieldValidation instructs the server on how to handle objects in the request (POST/PUT/PATCH) containing unknown or duplicate fields. Valid values are: Ignore, Warn, Strict.",
+                            "schema": { "type": "string", "default": "Warn" }
+                        }
+                    ],
+                    "requestBody": {
+                        "content": {
+                            "application/apply-patch+yaml": {
+                                "schema": { "$ref": "#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.Patch" }
+                            },
+                            "application/json-patch+json": {
+                                "schema": { "$ref": "#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.Patch" }
+                            },
+                            "application/merge-patch+json": {
+                                "schema": { "$ref": "#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.Patch" }
+                            },
+                            "application/strategic-merge-patch+json": {
+                                "schema": { "$ref": "#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.Patch" }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": format!("#/components/schemas/{}", res.def_name) }
+                                }
+                            }
+                        }
+                    }
                 }
             }),
         );
     }
+
+    schemas
+        .entry("io.k8s.apimachinery.pkg.apis.meta.v1.Patch".to_string())
+        .or_insert_with(|| {
+            json!({
+                "description": "Patch is provided to give a concrete name and type to the Kubernetes PATCH request body.",
+                "type": "object"
+            })
+        });
 
     Some(json!({
         "openapi": "3.0.0",
@@ -1155,6 +1202,38 @@ mod tests {
             v3_def["properties"]["spec"]["description"],
             "Specification of Foo"
         );
+    }
+
+    #[test]
+    fn openapi_v3_patch_operations_advertise_field_validation() {
+        // kubectl and Helm look for a PATCH operation carrying the resource GVK
+        // and the `fieldValidation` query parameter in the OpenAPI v3 document.
+        // Without it they fall back to the protobuf OpenAPI v2 endpoint.
+        let crds = CrdRegistry::new();
+        for (gv, path, kind) in [
+            (
+                "api/v1",
+                "/api/v1/namespaces/{namespace}/serviceaccounts/{name}",
+                "ServiceAccount",
+            ),
+            (
+                "apis/apps/v1",
+                "/apis/apps/v1/namespaces/{namespace}/deployments/{name}",
+                "Deployment",
+            ),
+        ] {
+            let doc = build_openapi_v3_gv(&crds, gv).expect("v3 doc");
+            let patch = &doc["paths"][path]["patch"];
+            assert_eq!(patch["x-kubernetes-group-version-kind"]["kind"], kind);
+            assert_eq!(patch["x-kubernetes-action"], "patch");
+            let params = patch["parameters"].as_array().expect("patch parameters");
+            assert!(
+                params
+                    .iter()
+                    .any(|p| p["name"] == "fieldValidation" && p["in"] == "query"),
+                "{kind} PATCH must advertise fieldValidation"
+            );
+        }
     }
 
     #[test]
