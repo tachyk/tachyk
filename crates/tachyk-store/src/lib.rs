@@ -1,8 +1,14 @@
 pub mod backup;
 pub mod dr;
 pub mod hugepage;
+pub mod migrations;
 pub mod rollback;
 
+pub use migrations::{
+    MigrationDescriptor, MigrationOptions, MigrationOutcome, MigrationPlan, MigrationRecord,
+    MigrationRegistry, MigrationReport, MigrationStatus, SCHEMA_HISTORY_PREFIX, SCHEMA_VERSION_KEY,
+    SYSTEM_KEY_PREFIX, StoreMigration,
+};
 pub use rollback::{
     NamedSnapshotMeta, ROLLBACK_SNAPSHOT_PREFIX, RollbackApplyOptions, RollbackApplyResult,
     RollbackDiff, RollbackMetrics, key_matches_k8s_namespace, validate_snapshot_name,
@@ -145,6 +151,20 @@ pub enum StoreError {
     SnapshotNotFound(String),
     #[error("corrupt snapshot payload: {0}")]
     CorruptSnapshot(String),
+    #[error("invalid migration registry: {0}")]
+    InvalidMigrationRegistry(String),
+    #[error("invalid migration target version {target} (latest is {latest})")]
+    InvalidMigrationTarget { target: u64, latest: u64 },
+    #[error("corrupt schema version metadata: {0}")]
+    CorruptSchemaVersion(String),
+    #[error("migration #{id} ('{name}') failed (counter remains at v{current_version}): {reason}")]
+    MigrationFailed {
+        id: u64,
+        name: String,
+        current_version: u64,
+        snapshot_name: Option<String>,
+        reason: String,
+    },
 }
 
 /// Optional write-through replicator (e.g. Raft consensus) attached to a `Store`.
