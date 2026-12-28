@@ -211,6 +211,27 @@ enum Commands {
         /// Enable built-in local-path CSI driver and default StorageClass/VolumeSnapshotClass (enabled by default).
         #[arg(long, env = "TACHYK_ENABLE_LOCAL_CSI", default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
         enable_local_csi: bool,
+        /// Optional Webhook SIEM sink URL for batched Kubernetes audit.k8s.io/v1 EventList POSTs.
+        #[arg(long, env = "TACHYK_AUDIT_WEBHOOK_URL")]
+        audit_webhook_url: Option<String>,
+        /// Optional OpenTelemetry OTLP/HTTP JSON endpoint for audit log streaming (/v1/logs).
+        #[arg(long, env = "TACHYK_AUDIT_OTLP_ENDPOINT")]
+        audit_otlp_endpoint: Option<String>,
+        /// Optional S3 bucket name for partitioned JSONL audit log archival.
+        #[arg(long, env = "TACHYK_AUDIT_S3_BUCKET")]
+        audit_s3_bucket: Option<String>,
+        /// Optional custom S3-compatible endpoint URL (Cloudflare R2, MinIO, Hetzner/Scaleway S3).
+        #[arg(long, env = "TACHYK_AUDIT_S3_ENDPOINT")]
+        audit_s3_endpoint: Option<String>,
+        /// AWS/S3 region used for SigV4 signing of S3 audit uploads.
+        #[arg(long, env = "TACHYK_AUDIT_S3_REGION", default_value = "us-east-1")]
+        audit_s3_region: String,
+        /// Key prefix for partitioned S3 JSONL audit objects (prefix/YYYY/MM/DD/HH/...jsonl.gz).
+        #[arg(long, env = "TACHYK_AUDIT_S3_PREFIX", default_value = "tachyk-audit")]
+        audit_s3_prefix: String,
+        /// Optional path to a Kubernetes audit.k8s.io/v1 Policy YAML/JSON file.
+        #[arg(long, env = "TACHYK_AUDIT_POLICY_FILE")]
+        audit_policy_file: Option<PathBuf>,
     },
     /// Pull and unpack OCI container images into the local content-addressed rootfs cache.
     Image {
@@ -832,6 +853,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             multi_tenancy_isolation,
             local_storage_path,
             enable_local_csi,
+            audit_webhook_url,
+            audit_otlp_endpoint,
+            audit_s3_bucket,
+            audit_s3_endpoint,
+            audit_s3_region,
+            audit_s3_prefix,
+            audit_policy_file,
         } => {
             if wg_relay && !wg_auto_mesh {
                 return Err("--wg-relay requires --wg-auto-mesh".into());
@@ -1024,6 +1052,64 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 ));
             }
 
+            let audit_stream_dispatcher = if audit_webhook_url.is_some()
+                || audit_otlp_endpoint.is_some()
+                || audit_s3_bucket.is_some()
+            {
+                let policy = match &audit_policy_file {
+                    Some(path) => tachyk_compat::audit_stream::AuditPolicy::from_file(path)
+                        .map_err(|e| format!("audit policy error: {e}"))?,
+                    None => tachyk_compat::audit_stream::AuditPolicy::default_policy(),
+                };
+                let webhook = audit_webhook_url.as_ref().map(|endpoint| {
+                    tachyk_compat::audit_stream::WebhookSinkConfig {
+                        endpoint: endpoint.clone(),
+                        hmac_signing_key: tachyk_compat::audit_stream::read_env_or_file(
+                            "TACHYK_AUDIT_WEBHOOK_HMAC_KEY",
+                            "TACHYK_AUDIT_WEBHOOK_HMAC_KEY_FILE",
+                        ),
+                        bearer_credential: tachyk_compat::audit_stream::read_env_or_file(
+                            "TACHYK_AUDIT_WEBHOOK_BEARER_TOKEN",
+                            "TACHYK_AUDIT_WEBHOOK_BEARER_TOKEN_FILE",
+                        ),
+                    }
+                });
+                let otlp = audit_otlp_endpoint.as_ref().map(|endpoint| {
+                    tachyk_compat::audit_stream::OtlpSinkConfig {
+                        endpoint: endpoint.clone(),
+                        bearer_credential: tachyk_compat::audit_stream::read_env_or_file(
+                            "TACHYK_AUDIT_OTLP_BEARER_TOKEN",
+                            "TACHYK_AUDIT_OTLP_BEARER_TOKEN_FILE",
+                        ),
+                    }
+                });
+                let s3 = audit_s3_bucket.as_ref().map(|bucket| {
+                    tachyk_compat::audit_stream::S3SinkConfig {
+                        bucket: bucket.clone(),
+                        endpoint: audit_s3_endpoint.clone(),
+                        region: audit_s3_region.clone(),
+                        prefix: audit_s3_prefix.clone(),
+                        gzip: true,
+                        access_key_id: None,
+                        secret_access_key: None,
+                        session_token: None,
+                    }
+                });
+                let cfg = tachyk_compat::audit_stream::AuditStreamConfig {
+                    policy,
+                    webhook,
+                    otlp,
+                    s3,
+                    ..tachyk_compat::audit_stream::AuditStreamConfig::default()
+                };
+                let disp = tachyk_compat::audit_stream::AuditStreamDispatcher::spawn(cfg)
+                    .map_err(|e| format!("failed to initialize SIEM audit streaming: {e}"))?;
+                println!("tachyk SIEM audit log streaming enabled");
+                Some(disp)
+            } else {
+                None
+            };
+
             let wg_mesh_registry = if wg_auto_mesh {
                 let relay_ep = wg_relay.then_some(wg_relay_addr);
                 let reg = tachyk_net::wg_mesh::WgMeshRegistry::new(relay_ep);
@@ -1093,6 +1179,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         root_dir: local_storage_path.clone(),
                         ..tachyk_compat::storage::LocalStorageConfig::default()
                     },
+                    audit_stream: audit_stream_dispatcher.clone(),
                     ..tachyk_compat::http_shim::HttpShimConfig::default()
                 };
                 let advertised_ip = tachyk_agent::detect_node_ip();
