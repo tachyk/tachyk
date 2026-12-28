@@ -2062,6 +2062,7 @@ pub(crate) fn resolve_pod_volumes(
             name: AUTO_SPIFFE_VOLUME_NAME.to_string(),
             kind: "files".to_string(),
             medium: None,
+            host_path: None,
             files: vec![
                 MaterializedFile {
                     path: "svid.crt".to_string(),
