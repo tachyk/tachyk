@@ -175,10 +175,107 @@ struct Session {
     clones: Vec<String>,
     snapshots: Vec<String>,
     ip: String,
+    scenario: String,
+    first_command_recorded: bool,
     created_unix: u64,
     expires_unix: u64,
     expires_at: Instant,
     commands: u64,
+}
+
+#[derive(Default)]
+struct ScenarioFunnel {
+    sessions_started: u64,
+    first_command_executed: u64,
+    scenarios_completed: u64,
+    install_command_copied: u64,
+}
+
+/// Zero-PII anonymous funnel counters (no IPs, user agents, cookies, or session IDs).
+#[derive(Default)]
+struct FunnelStats {
+    sessions_started: u64,
+    first_command_executed: u64,
+    scenarios_completed: u64,
+    install_command_copied: u64,
+    kubeconfig_exported: u64,
+    by_scenario: BTreeMap<String, ScenarioFunnel>,
+}
+
+const MAX_FUNNEL_SCENARIOS: usize = 32;
+
+fn normalize_scenario_id(raw: Option<&str>) -> String {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "default".to_string();
+    };
+    let clean = s.to_ascii_lowercase();
+    if clean.len() <= 40
+        && clean
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        clean
+    } else {
+        "other".to_string()
+    }
+}
+
+impl FunnelStats {
+    fn scenario_entry(&mut self, scenario: &str) -> &mut ScenarioFunnel {
+        if self.by_scenario.contains_key(scenario) || self.by_scenario.len() < MAX_FUNNEL_SCENARIOS
+        {
+            self.by_scenario.entry(scenario.to_string()).or_default()
+        } else {
+            self.by_scenario.entry("other".to_string()).or_default()
+        }
+    }
+
+    fn record_session_started(&mut self, scenario: &str) {
+        self.sessions_started += 1;
+        self.scenario_entry(scenario).sessions_started += 1;
+    }
+
+    fn record_first_command(&mut self, scenario: &str) {
+        self.first_command_executed += 1;
+        self.scenario_entry(scenario).first_command_executed += 1;
+    }
+
+    fn record_scenario_completed(&mut self, scenario: &str) {
+        self.scenarios_completed += 1;
+        self.scenario_entry(scenario).scenarios_completed += 1;
+    }
+
+    fn record_install_copied(&mut self, scenario: &str) {
+        self.install_command_copied += 1;
+        self.scenario_entry(scenario).install_command_copied += 1;
+    }
+
+    fn record_kubeconfig_exported(&mut self) {
+        self.kubeconfig_exported += 1;
+    }
+
+    fn to_json(&self) -> Value {
+        let mut by_sc = serde_json::Map::new();
+        for (k, v) in &self.by_scenario {
+            by_sc.insert(
+                k.clone(),
+                json!({
+                    "sessions_started": v.sessions_started,
+                    "first_command_executed": v.first_command_executed,
+                    "scenarios_completed": v.scenarios_completed,
+                    "install_command_copied": v.install_command_copied,
+                }),
+            );
+        }
+        json!({
+            "sessions_started": self.sessions_started,
+            "first_command_executed": self.first_command_executed,
+            "scenarios_completed": self.scenarios_completed,
+            "install_command_copied": self.install_command_copied,
+            "kubeconfig_exported": self.kubeconfig_exported,
+            "by_scenario": Value::Object(by_sc),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -192,6 +289,7 @@ pub struct Playground {
     manager: CellManager,
     sessions: Mutex<BTreeMap<String, Session>>,
     rates: Mutex<RateTable>,
+    funnel: Mutex<FunnelStats>,
     client: reqwest::Client,
     sessions_created: AtomicU64,
     sessions_reaped: AtomicU64,
@@ -324,6 +422,7 @@ impl Playground {
             manager,
             sessions: Mutex::new(BTreeMap::new()),
             rates: Mutex::new(RateTable::default()),
+            funnel: Mutex::new(FunnelStats::default()),
             client,
             sessions_created: AtomicU64::new(0),
             sessions_reaped: AtomicU64::new(0),
@@ -536,6 +635,12 @@ async fn handle(app: Arc<Playground>, peer: SocketAddr, req: Request<Incoming>) 
             }),
         );
     }
+    if path == "/metrics" {
+        if method != Method::GET && method != Method::HEAD {
+            return error_resp(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        return render_prometheus_metrics(&app).await;
+    }
     if path == "/favicon.ico" {
         return respond(StatusCode::NO_CONTENT, "image/x-icon", Bytes::new());
     }
@@ -557,9 +662,52 @@ async fn handle(app: Arc<Playground>, peer: SocketAddr, req: Request<Incoming>) 
         }
     }
 
+    if rest == "stats" {
+        return match method {
+            Method::GET => stats_json(&app).await,
+            _ => error_resp(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+        };
+    }
+    if rest == "funnel" {
+        return match method {
+            Method::POST => {
+                let body = match read_body(req).await {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                };
+                record_funnel_event(&app, &body, None).await
+            }
+            _ => error_resp(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+        };
+    }
+    if rest == "events/install-copy" {
+        return match method {
+            Method::POST => {
+                let body = match read_body(req).await {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                };
+                record_funnel_event(&app, &body, Some("install_command_copied")).await
+            }
+            _ => error_resp(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+        };
+    }
+
     if rest == "sessions" {
         return match method {
-            Method::POST => create_session(&app, &ip).await,
+            Method::POST => {
+                let q_scenario = query_param(req.uri().query(), "scenario");
+                let body = match read_body(req).await {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                };
+                let b_scenario = serde_json::from_slice::<Value>(&body)
+                    .ok()
+                    .and_then(|v| v["scenario"].as_str().map(str::to_string));
+                let scenario =
+                    normalize_scenario_id(b_scenario.as_deref().or(q_scenario.as_deref()));
+                create_session(&app, &ip, scenario).await
+            }
             _ => error_resp(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
         };
     }
@@ -577,14 +725,7 @@ async fn handle(app: Arc<Playground>, peer: SocketAddr, req: Request<Incoming>) 
 
     // Kubernetes API proxy used by downloaded kubeconfigs (Bearer token = session id).
     if action == "k8s" || action.starts_with("k8s/") {
-        let bearer = req
-            .headers()
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let bearer = extract_bearer(&req);
         if !constant_time_eq(&bearer, id) {
             return error_resp(StatusCode::UNAUTHORIZED, "missing or invalid bearer token");
         }
@@ -600,9 +741,64 @@ async fn handle(app: Arc<Playground>, peer: SocketAddr, req: Request<Incoming>) 
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/json")
             .to_string();
-        return proxy_k8s(&app, id, method, format!("{sub}{query}"), ct, req).await;
+        let accept = req
+            .headers()
+            .get("accept")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        return proxy_k8s(
+            &app,
+            id,
+            None,
+            method,
+            format!("{sub}{query}"),
+            ct,
+            accept,
+            req,
+        )
+        .await;
     }
 
+    // Sub-cell Kubernetes API proxy: /api/sessions/{id}/cells/{cell}/k8s[...]
+    if let Some(cell_tail) = action.strip_prefix("cells/")
+        && let Some((cell_req, after_cell)) = cell_tail.split_once('/')
+        && (after_cell == "k8s" || after_cell.starts_with("k8s/"))
+    {
+        let bearer = extract_bearer(&req);
+        if !constant_time_eq(&bearer, id) {
+            return error_resp(StatusCode::UNAUTHORIZED, "missing or invalid bearer token");
+        }
+        let sub = after_cell.strip_prefix("k8s").unwrap_or("").to_string();
+        let query = req
+            .uri()
+            .query()
+            .map(|q| format!("?{q}"))
+            .unwrap_or_default();
+        let ct = req
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/json")
+            .to_string();
+        let accept = req
+            .headers()
+            .get("accept")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        return proxy_k8s(
+            &app,
+            id,
+            Some(cell_req.to_string()),
+            method,
+            format!("{sub}{query}"),
+            ct,
+            accept,
+            req,
+        )
+        .await;
+    }
+
+    let public_base = request_public_base(&app, &req);
     match (method.as_str(), action) {
         ("GET", "") | ("GET", "state") => session_state(&app, id).await,
         ("POST", "exec") => {
@@ -610,28 +806,11 @@ async fn handle(app: Arc<Playground>, peer: SocketAddr, req: Request<Incoming>) 
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            session_exec(&app, id, &body).await
+            session_exec(&app, id, &body, public_base).await
         }
         ("GET", "kubeconfig") => {
-            let host = req
-                .headers()
-                .get(HOST)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("localhost")
-                .to_string();
-            let proto = req
-                .headers()
-                .get("x-forwarded-proto")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    if host.starts_with("localhost") || host.starts_with("127.") {
-                        "http".to_string()
-                    } else {
-                        "https".to_string()
-                    }
-                });
-            session_kubeconfig(&app, id, &host, &proto).await
+            let cell_param = query_param(req.uri().query(), "cell");
+            session_kubeconfig(&app, id, &public_base, cell_param.as_deref()).await
         }
         ("DELETE", "") => delete_session(&app, id).await,
         _ => error_resp(StatusCode::NOT_FOUND, "not found"),
@@ -657,7 +836,196 @@ fn session_summary(app: &Playground, s: &Session) -> Value {
     })
 }
 
-async fn create_session(app: &Playground, ip: &str) -> Resp {
+fn extract_bearer(req: &Request<Incoming>) -> String {
+    req.headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn request_public_base(app: &Playground, req: &Request<Incoming>) -> String {
+    if let Some(ref u) = app.cfg.public_url {
+        return u.trim_end_matches('/').to_string();
+    }
+    let host = req
+        .headers()
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost");
+    let proto = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_else(|| {
+            if host.starts_with("localhost") || host.starts_with("127.") {
+                "http"
+            } else {
+                "https"
+            }
+        });
+    format!("{proto}://{host}")
+}
+
+fn query_param(query: Option<&str>, key: &str) -> Option<String> {
+    let q = query?;
+    for pair in q.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == key && !v.is_empty() {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+async fn stats_json(app: &Playground) -> Resp {
+    let active = app.sessions.lock().await.len();
+    let funnel = app.funnel.lock().await.to_json();
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "status": "ok",
+            "active_sessions": active,
+            "ttl_seconds": app.cfg.ttl.as_secs(),
+            "max_sessions": app.cfg.max_sessions,
+            "sessions_created_total": app.sessions_created.load(Ordering::Relaxed),
+            "sessions_reaped_total": app.sessions_reaped.load(Ordering::Relaxed),
+            "rate_limited_total": app.rate_limited.load(Ordering::Relaxed),
+            "funnel": funnel,
+        }),
+    )
+}
+
+async fn render_prometheus_metrics(app: &Playground) -> Resp {
+    let active = app.sessions.lock().await.len();
+    let created = app.sessions_created.load(Ordering::Relaxed);
+    let reaped = app.sessions_reaped.load(Ordering::Relaxed);
+    let limited = app.rate_limited.load(Ordering::Relaxed);
+    let funnel = app.funnel.lock().await;
+    let mut out = String::new();
+    out.push_str("# HELP tachyk_playground_active_sessions Current active playground sessions.\n");
+    out.push_str("# TYPE tachyk_playground_active_sessions gauge\n");
+    out.push_str(&format!("tachyk_playground_active_sessions {active}\n"));
+    out.push_str(
+        "# HELP tachyk_playground_sessions_created_total Total playground sessions created.\n",
+    );
+    out.push_str("# TYPE tachyk_playground_sessions_created_total counter\n");
+    out.push_str(&format!(
+        "tachyk_playground_sessions_created_total {created}\n"
+    ));
+    out.push_str("# HELP tachyk_playground_sessions_reaped_total Total expired playground sessions reaped.\n");
+    out.push_str("# TYPE tachyk_playground_sessions_reaped_total counter\n");
+    out.push_str(&format!(
+        "tachyk_playground_sessions_reaped_total {reaped}\n"
+    ));
+    out.push_str(
+        "# HELP tachyk_playground_rate_limited_total Total rate-limited playground requests.\n",
+    );
+    out.push_str("# TYPE tachyk_playground_rate_limited_total counter\n");
+    out.push_str(&format!("tachyk_playground_rate_limited_total {limited}\n"));
+    out.push_str("# HELP tachyk_playground_funnel_sessions_started_total Anonymous count of sessions started.\n");
+    out.push_str("# TYPE tachyk_playground_funnel_sessions_started_total counter\n");
+    out.push_str(&format!(
+        "tachyk_playground_funnel_sessions_started_total {}\n",
+        funnel.sessions_started
+    ));
+    out.push_str("# HELP tachyk_playground_funnel_first_command_executed_total Anonymous count of sessions that executed at least one command.\n");
+    out.push_str("# TYPE tachyk_playground_funnel_first_command_executed_total counter\n");
+    out.push_str(&format!(
+        "tachyk_playground_funnel_first_command_executed_total {}\n",
+        funnel.first_command_executed
+    ));
+    out.push_str("# HELP tachyk_playground_funnel_scenarios_completed_total Anonymous count of completed scenarios.\n");
+    out.push_str("# TYPE tachyk_playground_funnel_scenarios_completed_total counter\n");
+    out.push_str(&format!(
+        "tachyk_playground_funnel_scenarios_completed_total {}\n",
+        funnel.scenarios_completed
+    ));
+    out.push_str("# HELP tachyk_playground_funnel_install_command_copied_total Anonymous count of local install command copies.\n");
+    out.push_str("# TYPE tachyk_playground_funnel_install_command_copied_total counter\n");
+    out.push_str(&format!(
+        "tachyk_playground_funnel_install_command_copied_total {}\n",
+        funnel.install_command_copied
+    ));
+    out.push_str("# HELP tachyk_playground_funnel_kubeconfig_exported_total Anonymous count of kubeconfig exports.\n");
+    out.push_str("# TYPE tachyk_playground_funnel_kubeconfig_exported_total counter\n");
+    out.push_str(&format!(
+        "tachyk_playground_funnel_kubeconfig_exported_total {}\n",
+        funnel.kubeconfig_exported
+    ));
+    if !funnel.by_scenario.is_empty() {
+        out.push_str("# HELP tachyk_playground_funnel_scenario_events_total Anonymous per-scenario funnel counters.\n");
+        out.push_str("# TYPE tachyk_playground_funnel_scenario_events_total counter\n");
+        for (sc, counts) in &funnel.by_scenario {
+            out.push_str(&format!(
+                "tachyk_playground_funnel_scenario_events_total{{scenario=\"{sc}\",event=\"sessions_started\"}} {}\n",
+                counts.sessions_started
+            ));
+            out.push_str(&format!(
+                "tachyk_playground_funnel_scenario_events_total{{scenario=\"{sc}\",event=\"first_command_executed\"}} {}\n",
+                counts.first_command_executed
+            ));
+            out.push_str(&format!(
+                "tachyk_playground_funnel_scenario_events_total{{scenario=\"{sc}\",event=\"scenarios_completed\"}} {}\n",
+                counts.scenarios_completed
+            ));
+            out.push_str(&format!(
+                "tachyk_playground_funnel_scenario_events_total{{scenario=\"{sc}\",event=\"install_command_copied\"}} {}\n",
+                counts.install_command_copied
+            ));
+        }
+    }
+    respond(
+        StatusCode::OK,
+        "text/plain; version=0.0.4; charset=utf-8",
+        out,
+    )
+}
+
+async fn record_funnel_event(app: &Playground, body: &[u8], forced_event: Option<&str>) -> Resp {
+    let parsed: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => {
+                return error_resp(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}"));
+            }
+        }
+    };
+    let event = forced_event
+        .or_else(|| parsed["event"].as_str())
+        .unwrap_or("")
+        .trim();
+    let scenario = normalize_scenario_id(parsed["scenario"].as_str());
+    let mut funnel = app.funnel.lock().await;
+    match event {
+        "scenario_completed" | "scenarios_completed" => {
+            funnel.record_scenario_completed(&scenario);
+        }
+        "install_command_copied" | "install_copy" => {
+            funnel.record_install_copied(&scenario);
+        }
+        other => {
+            return error_resp(
+                StatusCode::BAD_REQUEST,
+                format!("unsupported funnel event '{other}'"),
+            );
+        }
+    }
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "recorded": true,
+            "event": event,
+            "scenario": scenario,
+        }),
+    )
+}
+
+async fn create_session(app: &Playground, ip: &str, scenario: String) -> Resp {
     app.reap_expired().await;
     let started = Instant::now();
     // Serialize session creation so capacity checks and Cell creation stay consistent.
@@ -706,6 +1074,8 @@ async fn create_session(app: &Playground, ip: &str) -> Resp {
         clones: Vec::new(),
         snapshots: Vec::new(),
         ip: ip.to_string(),
+        scenario: scenario.clone(),
+        first_command_recorded: false,
         created_unix: now,
         expires_unix: now + app.cfg.ttl.as_secs(),
         expires_at: Instant::now() + app.cfg.ttl,
@@ -713,7 +1083,9 @@ async fn create_session(app: &Playground, ip: &str) -> Resp {
     };
     let mut body = session_summary(app, &session);
     sessions.insert(id, session);
+    drop(sessions);
     app.sessions_created.fetch_add(1, Ordering::Relaxed);
+    app.funnel.lock().await.record_session_started(&scenario);
     body["startup_ms"] = json!(started.elapsed().as_millis() as u64);
     json_resp(StatusCode::CREATED, body)
 }
@@ -974,18 +1346,60 @@ async fn session_state(app: &Playground, id: &str) -> Resp {
     }
 }
 
-async fn session_kubeconfig(app: &Playground, id: &str, host: &str, proto: &str) -> Resp {
-    let Some(cell) = live_cell(app, id).await else {
-        return error_resp(StatusCode::NOT_FOUND, "session not found or expired");
+fn format_kubeconfig_yaml(base: &str, id: &str, cell: &str, sub_cell: Option<&str>) -> String {
+    let server = match sub_cell {
+        Some(sc) => format!("{base}/api/sessions/{id}/cells/{sc}/k8s"),
+        None => format!("{base}/api/sessions/{id}/k8s"),
     };
-    let base = app
-        .cfg
-        .public_url
-        .clone()
-        .unwrap_or_else(|| format!("{proto}://{host}"));
-    let kubeconfig = format!(
-        "apiVersion: v1\nkind: Config\nclusters:\n- name: tachyk-playground-{cell}\n  cluster:\n    server: {base}/api/sessions/{id}/k8s\ncontexts:\n- name: tachyk-playground-{cell}\n  context:\n    cluster: tachyk-playground-{cell}\n    user: tachyk-playground-{cell}\n    namespace: default\ncurrent-context: tachyk-playground-{cell}\nusers:\n- name: tachyk-playground-{cell}\n  user:\n    token: {id}\n"
-    );
+    format!(
+        "apiVersion: v1\nkind: Config\nclusters:\n- name: tachyk-playground-{cell}\n  cluster:\n    server: {server}\ncontexts:\n- name: tachyk-playground-{cell}\n  context:\n    cluster: tachyk-playground-{cell}\n    user: tachyk-playground-{cell}\n    namespace: default\ncurrent-context: tachyk-playground-{cell}\nusers:\n- name: tachyk-playground-{cell}\n  user:\n    token: {id}\n"
+    )
+}
+
+async fn resolve_session_cell(
+    app: &Playground,
+    id: &str,
+    requested: Option<&str>,
+) -> Result<(String, Option<String>), (StatusCode, String)> {
+    let sessions = app.sessions.lock().await;
+    let Some(sess) = sessions.get(id).filter(|s| s.expires_at > Instant::now()) else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "session not found or expired".to_string(),
+        ));
+    };
+    let Some(req_name) = requested.filter(|s| !s.is_empty()) else {
+        return Ok((sess.cell.clone(), None));
+    };
+    if req_name == sess.cell {
+        return Ok((sess.cell.clone(), None));
+    }
+    let candidate = format!("{}-{}", sess.cell, req_name.trim_start_matches("play-"));
+    if sess.clones.iter().any(|c| c == req_name) {
+        Ok((req_name.to_string(), Some(req_name.to_string())))
+    } else if sess.clones.contains(&candidate) {
+        Ok((candidate.clone(), Some(candidate)))
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            format!("cell '{req_name}' does not belong to this session"),
+        ))
+    }
+}
+
+async fn session_kubeconfig(
+    app: &Playground,
+    id: &str,
+    public_base: &str,
+    requested_cell: Option<&str>,
+) -> Resp {
+    let (cell, sub_cell) = match resolve_session_cell(app, id, requested_cell).await {
+        Ok(v) => v,
+        Err((StatusCode::UNAUTHORIZED, msg)) => return error_resp(StatusCode::NOT_FOUND, msg),
+        Err((code, msg)) => return error_resp(code, msg),
+    };
+    app.funnel.lock().await.record_kubeconfig_exported();
+    let kubeconfig = format_kubeconfig_yaml(public_base, id, &cell, sub_cell.as_deref());
     let mut resp = respond(
         StatusCode::OK,
         "application/yaml; charset=utf-8",
@@ -997,16 +1411,20 @@ async fn session_kubeconfig(app: &Playground, id: &str, host: &str, proto: &str)
     resp
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy_k8s(
     app: &Playground,
     id: &str,
+    requested_cell: Option<String>,
     method: Method,
     path_and_query: String,
     content_type: String,
+    accept: Option<String>,
     req: Request<Incoming>,
 ) -> Resp {
-    let Some(cell) = live_cell(app, id).await else {
-        return error_resp(StatusCode::NOT_FOUND, "session not found or expired");
+    let (cell, _) = match resolve_session_cell(app, id, requested_cell.as_deref()).await {
+        Ok(v) => v,
+        Err((code, msg)) => return error_resp(code, msg),
     };
     let path_only = path_and_query.split('?').next().unwrap_or("");
     let allowed = path_only.is_empty()
@@ -1045,6 +1463,9 @@ async fn proxy_k8s(
         path_and_query
     };
     let mut rb = app.client.request(method, format!("{endpoint}{target}"));
+    if let Some(acc) = accept {
+        rb = rb.header("accept", acc);
+    }
     if !body.is_empty() {
         rb = rb.header("content-type", content_type).body(body.to_vec());
     }
@@ -1190,6 +1611,7 @@ enum Resource {
     Quotas,
     Roles,
     RoleBindings,
+    CustomResourceDefinitions,
 }
 
 impl Resource {
@@ -1207,6 +1629,9 @@ impl Resource {
             "resourcequota" | "resourcequotas" | "quota" => Self::Quotas,
             "role" | "roles" => Self::Roles,
             "rolebinding" | "rolebindings" => Self::RoleBindings,
+            "crd" | "crds" | "customresourcedefinition" | "customresourcedefinitions" => {
+                Self::CustomResourceDefinitions
+            }
             _ => return None,
         })
     }
@@ -1225,17 +1650,22 @@ impl Resource {
             Self::Quotas => "resourcequotas",
             Self::Roles => "roles",
             Self::RoleBindings => "rolebindings",
+            Self::CustomResourceDefinitions => "customresourcedefinitions",
         }
     }
 
     fn namespaced(self) -> bool {
-        !matches!(self, Self::Namespaces | Self::Nodes)
+        !matches!(
+            self,
+            Self::Namespaces | Self::Nodes | Self::CustomResourceDefinitions
+        )
     }
 
     fn collection_path(self, ns: Option<&str>) -> String {
         let prefix = match self {
             Self::Deployments | Self::ReplicaSets => "/apis/apps/v1",
             Self::Roles | Self::RoleBindings => "/apis/rbac.authorization.k8s.io/v1",
+            Self::CustomResourceDefinitions => "/apis/apiextensions.k8s.io/v1",
             _ => "/api/v1",
         };
         match (self.namespaced(), ns) {
@@ -1258,6 +1688,7 @@ impl Resource {
             Self::Quotas => "ResourceQuota",
             Self::Roles => "Role",
             Self::RoleBindings => "RoleBinding",
+            Self::CustomResourceDefinitions => "CustomResourceDefinition",
         }
     }
 }
@@ -1622,6 +2053,27 @@ fn render_list(resource: Resource, items: &[Value], all_ns: bool, output: Option
                 rows.push(row);
             }
         }
+        Resource::CustomResourceDefinitions => {
+            headers.extend(["NAME", "GROUP", "VERSIONS", "SCOPE", "AGE"]);
+            for crd in items {
+                let versions = crd["spec"]["versions"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v["name"].as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default();
+                rows.push(vec![
+                    s(&crd["metadata"]["name"]),
+                    s(&crd["spec"]["group"]),
+                    versions,
+                    s(&crd["spec"]["scope"]),
+                    age_of(crd),
+                ]);
+            }
+        }
     }
     render_table(&headers, &rows)
 }
@@ -1651,10 +2103,11 @@ struct ExecCtx<'a> {
     session_id: String,
     cell: String,
     endpoint: String,
+    public_base: String,
     manifest: Option<String>,
 }
 
-async fn session_exec(app: &Playground, id: &str, body: &[u8]) -> Resp {
+async fn session_exec(app: &Playground, id: &str, body: &[u8], public_base: String) -> Resp {
     let parsed: Value = if body.is_empty() {
         json!({})
     } else {
@@ -1667,6 +2120,9 @@ async fn session_exec(app: &Playground, id: &str, body: &[u8]) -> Resp {
     };
     let command = parsed["command"].as_str().unwrap_or("").trim().to_string();
     let manifest = parsed["manifest"].as_str().map(str::to_string);
+    let req_scenario = parsed["scenario"]
+        .as_str()
+        .map(|s| normalize_scenario_id(Some(s)));
     if command.is_empty() && manifest.is_none() {
         return error_resp(StatusCode::BAD_REQUEST, "missing 'command'");
     }
@@ -1684,12 +2140,30 @@ async fn session_exec(app: &Playground, id: &str, body: &[u8]) -> Resp {
         session_id: id.to_string(),
         cell,
         endpoint,
+        public_base,
         manifest,
     };
     let started = Instant::now();
     let outcome = execute(&ctx, &command).await;
-    if let Some(s) = app.sessions.lock().await.get_mut(id) {
-        s.commands += 1;
+    let first_cmd_scenario = {
+        let mut sessions = app.sessions.lock().await;
+        if let Some(s) = sessions.get_mut(id) {
+            if let Some(sc) = req_scenario {
+                s.scenario = sc;
+            }
+            s.commands += 1;
+            if !s.first_command_recorded {
+                s.first_command_recorded = true;
+                Some(s.scenario.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(sc) = first_cmd_scenario {
+        app.funnel.lock().await.record_first_command(&sc);
     }
     let mut output = outcome.output;
     if output.len() > MAX_OUTPUT_BYTES {
@@ -1715,7 +2189,7 @@ async fn session_exec(app: &Playground, id: &str, body: &[u8]) -> Resp {
 }
 
 const HELP: &str = "Supported commands (executed against your session's isolated tachyk Cell API):\n\
-  kubectl [--cell NAME] get <pods|deployments|services|namespaces|events|configmaps|secrets|replicasets|nodes|resourcequotas|roles|rolebindings|all> [name] [-n NS|-A] [-o wide|json|yaml|name] [-l SELECTOR]\n\
+  kubectl [--cell NAME] get <pods|deployments|services|namespaces|events|configmaps|secrets|replicasets|nodes|resourcequotas|roles|rolebindings|crds|<custom-resource>|all> [name] [-n NS|-A] [-o wide|json|yaml|name] [-l SELECTOR]\n\
   kubectl [--cell NAME] apply -f -            (paste YAML on the following lines, or use YAML Editor)\n\
   kubectl [--cell NAME] describe <resource> <name> [-n NS]\n\
   kubectl [--cell NAME] delete <resource> <name> [-n NS]\n\
@@ -1724,9 +2198,9 @@ const HELP: &str = "Supported commands (executed against your session's isolated
   kubectl [--cell NAME] logs <pod> [-n NS]\n\
   kubectl [--cell NAME] create namespace <name>\n\
   kubectl [--cell NAME] version | cluster-info | api-resources\n\
-  tachyk cell create <name> | rm <name> | status [name] | ls | snapshot [id] | snapshots | clone [name] [--from-snapshot=ID] | restore <id> | sleep | wake\n\
+  tachyk cell create <name> | rm <name> | status [name] | ls | kubeconfig [name] | snapshot [id] | snapshots | clone [name] [--from-snapshot=ID] | restore <id> | sleep | wake\n\
   tachyk bench [count]                        (live API latency benchmark against your session Cell)\n\
-  tachyk verify sre-breakfix                  (verify live cluster state for the SRE Break-Fix scenario)\n\
+  tachyk verify <sre-breakfix|ai-agent-sandbox> (verify live cluster state for interactive scenarios)\n\
   help | clear";
 
 async fn execute(ctx: &ExecCtx<'_>, command: &str) -> ExecOutcome {
@@ -1804,6 +2278,7 @@ async fn kubectl(
             session_id: ctx.session_id.clone(),
             cell: resolved,
             endpoint: ep,
+            public_base: ctx.public_base.clone(),
             manifest: ctx.manifest.clone(),
         })
     } else {
@@ -1968,6 +2443,9 @@ async fn kubectl_get(ctx: &ExecCtx<'_>, flags: &Flags) -> ExecOutcome {
         });
     }
     let Some(resource) = Resource::parse(&res_tok) else {
+        if let Some(crd) = find_crd_by_token(ctx.app, &ctx.endpoint, &res_tok).await {
+            return kubectl_get_custom(ctx, &crd, flags, name).await;
+        }
         return ExecOutcome::err(format!(
             "error: the server doesn't have a resource type \"{res_tok}\" in the playground"
         ));
@@ -2057,9 +2535,220 @@ fn object_path(kind: &str, obj: &Value) -> Result<(String, String), String> {
         "HorizontalPodAutoscaler" => {
             format!("/apis/autoscaling/v2/namespaces/{ns}/horizontalpodautoscalers")
         }
+        "CustomResourceDefinition" => {
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions".to_string()
+        }
         other => return Err(format!("kind '{other}' is not supported in the playground")),
     };
     Ok((path, name))
+}
+
+#[derive(Clone, Debug)]
+struct CrdInfo {
+    plural: String,
+    group: String,
+    version: String,
+    namespaced: bool,
+}
+
+impl CrdInfo {
+    fn collection_path(&self, ns: Option<&str>) -> String {
+        match (self.namespaced, ns) {
+            (true, Some(ns)) => format!(
+                "/apis/{}/{}/namespaces/{ns}/{}",
+                self.group, self.version, self.plural
+            ),
+            _ => format!("/apis/{}/{}/{}", self.group, self.version, self.plural),
+        }
+    }
+}
+
+async fn find_crd_by_token(app: &Playground, endpoint: &str, token: &str) -> Option<CrdInfo> {
+    let tok = token.to_ascii_lowercase();
+    let crds = list_items(
+        app,
+        endpoint,
+        "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+    )
+    .await;
+    for crd in crds {
+        let group = crd["spec"]["group"].as_str()?;
+        let plural = crd["spec"]["names"]["plural"].as_str()?;
+        let singular = crd["spec"]["names"]["singular"].as_str().unwrap_or("");
+        let kind = crd["spec"]["names"]["kind"].as_str().unwrap_or("");
+        let fq = format!("{plural}.{group}").to_ascii_lowercase();
+        let short_match = crd["spec"]["names"]["shortNames"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&tok)))
+            });
+        let matched = tok == plural.to_ascii_lowercase()
+            || (!singular.is_empty() && tok == singular.to_ascii_lowercase())
+            || (!kind.is_empty() && tok == kind.to_ascii_lowercase())
+            || tok == fq
+            || short_match;
+        if !matched {
+            continue;
+        }
+        let versions = crd["spec"]["versions"].as_array()?;
+        let version = versions
+            .iter()
+            .find(|v| v["storage"].as_bool() == Some(true) && v["served"].as_bool() != Some(false))
+            .or_else(|| {
+                versions
+                    .iter()
+                    .find(|v| v["served"].as_bool() != Some(false))
+            })
+            .or_else(|| versions.first())
+            .and_then(|v| v["name"].as_str())?
+            .to_string();
+        let namespaced = crd["spec"]["scope"].as_str() != Some("Cluster");
+        return Some(CrdInfo {
+            plural: plural.to_string(),
+            group: group.to_string(),
+            version,
+            namespaced,
+        });
+    }
+    None
+}
+
+async fn find_crd_for_object(
+    app: &Playground,
+    endpoint: &str,
+    api_version: &str,
+    kind: &str,
+) -> Option<CrdInfo> {
+    let (group, version) = api_version.split_once('/')?;
+    let crds = list_items(
+        app,
+        endpoint,
+        "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+    )
+    .await;
+    for crd in crds {
+        if crd["spec"]["group"].as_str() != Some(group) {
+            continue;
+        }
+        if crd["spec"]["names"]["kind"].as_str() != Some(kind) {
+            continue;
+        }
+        let has_version = crd["spec"]["versions"].as_array().is_some_and(|arr| {
+            arr.iter().any(|v| {
+                v["name"].as_str() == Some(version) && v["served"].as_bool() != Some(false)
+            })
+        });
+        if !has_version {
+            continue;
+        }
+        let plural = crd["spec"]["names"]["plural"].as_str()?.to_string();
+        let namespaced = crd["spec"]["scope"].as_str() != Some("Cluster");
+        return Some(CrdInfo {
+            plural,
+            group: group.to_string(),
+            version: version.to_string(),
+            namespaced,
+        });
+    }
+    None
+}
+
+async fn kubectl_get_custom(
+    ctx: &ExecCtx<'_>,
+    crd: &CrdInfo,
+    flags: &Flags,
+    name: Option<String>,
+) -> ExecOutcome {
+    let all_ns = flags.all_namespaces || !crd.namespaced;
+    let base = if all_ns {
+        crd.collection_path(None)
+    } else {
+        crd.collection_path(Some(&ns_of(flags)))
+    };
+    if let Some(n) = name {
+        let path = if crd.namespaced {
+            format!("{}/{n}", crd.collection_path(Some(&ns_of(flags))))
+        } else {
+            format!("{base}/{n}")
+        };
+        return match k8s_request(ctx.app, &ctx.endpoint, Method::GET, &path, None).await {
+            Ok((200, v, _)) => match flags.output.as_deref() {
+                Some("json") => {
+                    ExecOutcome::ok(serde_json::to_string_pretty(&v).unwrap_or_default())
+                }
+                Some("yaml") => ExecOutcome::ok(serde_saphyr::to_string(&v).unwrap_or_default()),
+                Some("name") => ExecOutcome::ok(format!("{}/{}", crd.plural, n)),
+                _ => {
+                    let headers = if all_ns && crd.namespaced {
+                        vec!["NAMESPACE", "NAME", "APIVERSION", "AGE"]
+                    } else {
+                        vec!["NAME", "APIVERSION", "AGE"]
+                    };
+                    let mut row = Vec::new();
+                    if all_ns && crd.namespaced {
+                        row.push(s(&v["metadata"]["namespace"]));
+                    }
+                    row.extend([s(&v["metadata"]["name"]), s(&v["apiVersion"]), age_of(&v)]);
+                    ExecOutcome::ok(render_table(&headers, &[row]))
+                }
+            },
+            Ok((code, v, t)) => ExecOutcome::err(api_error(code, &v, &t)),
+            Err(e) => ExecOutcome::err(e),
+        };
+    }
+    let path = match &flags.selector {
+        Some(sel) => format!("{base}?labelSelector={}", urlencode(sel)),
+        None => base,
+    };
+    match k8s_request(ctx.app, &ctx.endpoint, Method::GET, &path, None).await {
+        Ok((200, v, _)) => {
+            let items = v["items"].as_array().cloned().unwrap_or_default();
+            match flags.output.as_deref() {
+                Some("json") => {
+                    ExecOutcome::ok(serde_json::to_string_pretty(&v).unwrap_or_default())
+                }
+                Some("yaml") => ExecOutcome::ok(serde_saphyr::to_string(&v).unwrap_or_default()),
+                Some("name") => ExecOutcome::ok(
+                    items
+                        .iter()
+                        .map(|i| format!("{}/{}", crd.plural, s(&i["metadata"]["name"])))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                _ => {
+                    if items.is_empty() {
+                        let scope = if all_ns {
+                            "all namespaces".to_string()
+                        } else {
+                            format!("{} namespace", ns_of(flags))
+                        };
+                        return ExecOutcome::ok(format!("No resources found in {scope}."));
+                    }
+                    let ns_col = all_ns && crd.namespaced;
+                    let mut headers = Vec::new();
+                    if ns_col {
+                        headers.push("NAMESPACE");
+                    }
+                    headers.extend(["NAME", "APIVERSION", "AGE"]);
+                    let rows: Vec<Vec<String>> = items
+                        .iter()
+                        .map(|i| {
+                            let mut row = Vec::new();
+                            if ns_col {
+                                row.push(s(&i["metadata"]["namespace"]));
+                            }
+                            row.extend([s(&i["metadata"]["name"]), s(&i["apiVersion"]), age_of(i)]);
+                            row
+                        })
+                        .collect();
+                    ExecOutcome::ok(render_table(&headers, &rows))
+                }
+            }
+        }
+        Ok((code, v, t)) => ExecOutcome::err(api_error(code, &v, &t)),
+        Err(e) => ExecOutcome::err(e),
+    }
 }
 
 async fn apply_manifest(ctx: &ExecCtx<'_>, manifest: &str) -> ExecOutcome {
@@ -2132,9 +2821,34 @@ async fn apply_manifest(ctx: &ExecCtx<'_>, manifest: &str) -> ExecOutcome {
         let (collection, name) = match object_path(&kind, &d) {
             Ok(v) => v,
             Err(e) => {
-                all_ok = false;
-                lines.push(format!("error: {e}"));
-                continue;
+                let api_version = d["apiVersion"].as_str().unwrap_or("");
+                let Some(crd) =
+                    find_crd_for_object(ctx.app, &ctx.endpoint, api_version, &kind).await
+                else {
+                    all_ok = false;
+                    lines.push(format!("error: {e}"));
+                    continue;
+                };
+                let Some(obj_name) = d["metadata"]["name"].as_str().map(str::to_string) else {
+                    all_ok = false;
+                    lines.push(format!("error: {kind}: metadata.name is required"));
+                    continue;
+                };
+                if !valid_k8s_name(&obj_name) {
+                    all_ok = false;
+                    lines.push(format!("error: {kind}: invalid metadata.name '{obj_name}'"));
+                    continue;
+                }
+                let ns = d["metadata"]["namespace"].as_str().unwrap_or("default");
+                if !valid_k8s_name(ns) {
+                    all_ok = false;
+                    lines.push(format!("error: {kind}: invalid metadata.namespace '{ns}'"));
+                    continue;
+                }
+                (
+                    crd.collection_path(if crd.namespaced { Some(ns) } else { None }),
+                    obj_name,
+                )
             }
         };
         let item = format!("{collection}/{name}");
@@ -2627,9 +3341,12 @@ async fn tachyk_bench(ctx: &ExecCtx<'_>, args: &[String]) -> ExecOutcome {
 
 async fn tachyk_verify(ctx: &ExecCtx<'_>, args: &[String]) -> ExecOutcome {
     let target = args.first().map(String::as_str).unwrap_or("sre-breakfix");
+    if target == "ai-agent-sandbox" {
+        return tachyk_verify_ai_agent_sandbox(ctx).await;
+    }
     if target != "sre-breakfix" {
         return ExecOutcome::err(format!(
-            "unknown verify target '{target}'; available: 'tachyk verify sre-breakfix'"
+            "unknown verify target '{target}'; available: 'tachyk verify sre-breakfix', 'tachyk verify ai-agent-sandbox'"
         ));
     }
 
@@ -2773,6 +3490,202 @@ RESULT: PASS ({passed}/{total} checks succeeded — incident resolved)"
         out.push_str(&format!(
             "
 RESULT: FAIL ({passed}/{total} checks passed — fix the failing items in YAML Editor and re-run verify)"
+        ));
+        ExecOutcome::err(out)
+    }
+}
+
+async fn tachyk_verify_ai_agent_sandbox(ctx: &ExecCtx<'_>) -> ExecOutcome {
+    let mut checks: Vec<(bool, String)> = Vec::new();
+
+    // 1. Ephemeral hardened AI agent sandbox Cell with restricted PodSecurity, ResourceQuota, and least-privilege Role
+    match session_clone_name(ctx, "ai-agent-sandbox").await {
+        Ok(sandbox_cell) => match cell_endpoint(ctx.app, &sandbox_cell).await {
+            Ok(ep) => {
+                let ns_ok = matches!(
+                    k8s_request(ctx.app, &ep, Method::GET, "/api/v1/namespaces/agent-work", None).await,
+                    Ok((200, v, _)) if v["metadata"]["labels"]["pod-security.kubernetes.io/enforce"].as_str() == Some("restricted")
+                );
+                let quotas = list_items(ctx.app, &ep, "/api/v1/namespaces/agent-work/resourcequotas").await;
+                let roles = list_items(ctx.app, &ep, "/apis/rbac.authorization.k8s.io/v1/namespaces/agent-work/roles").await;
+                let bindings = list_items(ctx.app, &ep, "/apis/rbac.authorization.k8s.io/v1/namespaces/agent-work/rolebindings").await;
+                let pods = list_items(ctx.app, &ep, "/api/v1/namespaces/agent-work/pods").await;
+                if ns_ok && !quotas.is_empty() && !roles.is_empty() && !bindings.is_empty() {
+                    checks.push((
+                        true,
+                        format!(
+                            "Cell ai-agent-sandbox hardened: namespace agent-work enforces PodSecurity restricted, {} ResourceQuota, {} Role, {} RoleBinding, {} Pod(s)",
+                            quotas.len(),
+                            roles.len(),
+                            bindings.len(),
+                            pods.len()
+                        ),
+                    ));
+                } else {
+                    checks.push((
+                        false,
+                        format!(
+                            "Cell ai-agent-sandbox missing hardening objects (restricted_ns={ns_ok}, quotas={}, roles={}, rolebindings={})",
+                            quotas.len(),
+                            roles.len(),
+                            bindings.len()
+                        ),
+                    ));
+                }
+            }
+            Err(e) => checks.push((false, format!("Cell ai-agent-sandbox unavailable: {e}"))),
+        },
+        Err(_) => checks.push((
+            false,
+            "Cell 'ai-agent-sandbox' not found in this session (run: tachyk cell create ai-agent-sandbox)".into(),
+        )),
+    }
+
+    // 2. Tenant A CRD v1alpha1 + Widget CR
+    let mut tenant_a_names: Vec<String> = Vec::new();
+    match session_clone_name(ctx, "tenant-a").await {
+        Ok(ta_cell) => match cell_endpoint(ctx.app, &ta_cell).await {
+            Ok(ep) => {
+                let crd_ok = match k8s_request(
+                    ctx.app,
+                    &ep,
+                    Method::GET,
+                    "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/widgets.demo.tachyk.dev",
+                    None,
+                )
+                .await
+                {
+                    Ok((200, v, _)) => {
+                        let vers: Vec<&str> = v["spec"]["versions"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|x| x["name"].as_str()).collect())
+                            .unwrap_or_default();
+                        vers.contains(&"v1alpha1") && !vers.contains(&"v1beta1")
+                    }
+                    _ => false,
+                };
+                let widgets = list_items(
+                    ctx.app,
+                    &ep,
+                    "/apis/demo.tachyk.dev/v1alpha1/namespaces/default/widgets",
+                )
+                .await;
+                tenant_a_names = widgets
+                    .iter()
+                    .filter_map(|w| w["metadata"]["name"].as_str().map(str::to_string))
+                    .collect();
+                if crd_ok && !tenant_a_names.is_empty() {
+                    checks.push((
+                        true,
+                        format!(
+                            "Cell tenant-a serves widgets.demo.tachyk.dev/v1alpha1 only ({} Widget CR: {})",
+                            tenant_a_names.len(),
+                            tenant_a_names.join(", ")
+                        ),
+                    ));
+                } else {
+                    checks.push((
+                        false,
+                        format!(
+                            "Cell tenant-a needs CRD widgets.demo.tachyk.dev (v1alpha1 only) and >=1 Widget CR (crd_ok={crd_ok}, widgets={})",
+                            tenant_a_names.len()
+                        ),
+                    ));
+                }
+            }
+            Err(e) => checks.push((false, format!("Cell tenant-a unavailable: {e}"))),
+        },
+        Err(_) => checks.push((false, "Cell 'tenant-a' not found in this session".into())),
+    }
+
+    // 3. Tenant B CRD v1beta1 + Widget CR
+    let mut tenant_b_names: Vec<String> = Vec::new();
+    match session_clone_name(ctx, "tenant-b").await {
+        Ok(tb_cell) => match cell_endpoint(ctx.app, &tb_cell).await {
+            Ok(ep) => {
+                let crd_ok = match k8s_request(
+                    ctx.app,
+                    &ep,
+                    Method::GET,
+                    "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/widgets.demo.tachyk.dev",
+                    None,
+                )
+                .await
+                {
+                    Ok((200, v, _)) => {
+                        let vers: Vec<&str> = v["spec"]["versions"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|x| x["name"].as_str()).collect())
+                            .unwrap_or_default();
+                        vers.contains(&"v1beta1") && !vers.contains(&"v1alpha1")
+                    }
+                    _ => false,
+                };
+                let widgets = list_items(
+                    ctx.app,
+                    &ep,
+                    "/apis/demo.tachyk.dev/v1beta1/namespaces/default/widgets",
+                )
+                .await;
+                tenant_b_names = widgets
+                    .iter()
+                    .filter_map(|w| w["metadata"]["name"].as_str().map(str::to_string))
+                    .collect();
+                if crd_ok && !tenant_b_names.is_empty() {
+                    checks.push((
+                        true,
+                        format!(
+                            "Cell tenant-b serves widgets.demo.tachyk.dev/v1beta1 only ({} Widget CR: {})",
+                            tenant_b_names.len(),
+                            tenant_b_names.join(", ")
+                        ),
+                    ));
+                } else {
+                    checks.push((
+                        false,
+                        format!(
+                            "Cell tenant-b needs CRD widgets.demo.tachyk.dev (v1beta1 only) and >=1 Widget CR (crd_ok={crd_ok}, widgets={})",
+                            tenant_b_names.len()
+                        ),
+                    ));
+                }
+            }
+            Err(e) => checks.push((false, format!("Cell tenant-b unavailable: {e}"))),
+        },
+        Err(_) => checks.push((false, "Cell 'tenant-b' not found in this session".into())),
+    }
+
+    // 4. Cross-tenant CRD & CR isolation proof
+    let overlap = tenant_a_names.iter().any(|n| tenant_b_names.contains(n));
+    if !tenant_a_names.is_empty() && !tenant_b_names.is_empty() && !overlap {
+        checks.push((
+            true,
+            "Cross-tenant isolation verified: tenant-a (v1alpha1) and tenant-b (v1beta1) have zero CRD or CR collision".into(),
+        ));
+    } else {
+        checks.push((
+            false,
+            "Cross-tenant isolation could not be verified (both tenant-a and tenant-b need distinct Widget CRs)".into(),
+        ));
+    }
+
+    let passed = checks.iter().filter(|(ok, _)| *ok).count();
+    let total = checks.len();
+    let mut out = String::from("AI Agent Sandbox & Tenant CRD Isolation Verification\n");
+    for (ok, msg) in &checks {
+        out.push_str(&format!(
+            "  [{}] {msg}\n",
+            if *ok { "PASS" } else { "FAIL" }
+        ));
+    }
+    if passed == total {
+        out.push_str(&format!(
+            "\nRESULT: PASS ({passed}/{total} checks succeeded — sandbox hardened and tenant CRDs isolated)"
+        ));
+        ExecOutcome::ok(out)
+    } else {
+        out.push_str(&format!(
+            "\nRESULT: FAIL ({passed}/{total} checks passed — complete the missing steps and re-run verify)"
         ));
         ExecOutcome::err(out)
     }
@@ -2996,6 +3909,22 @@ async fn tachyk_cell_cmd(ctx: &ExecCtx<'_>, args: &[String]) -> ExecOutcome {
                     ))
                 }
                 Err(e) => ExecOutcome::err(e.to_string()),
+            }
+        }
+        "kubeconfig" => {
+            let requested = names.first().map(|s| s.as_str());
+            match resolve_session_cell(ctx.app, &ctx.session_id, requested).await {
+                Ok((cell, sub_cell)) => {
+                    ctx.app.funnel.lock().await.record_kubeconfig_exported();
+                    let yaml = format_kubeconfig_yaml(
+                        &ctx.public_base,
+                        &ctx.session_id,
+                        &cell,
+                        sub_cell.as_deref(),
+                    );
+                    ExecOutcome::ok(yaml.trim_end().to_string())
+                }
+                Err((_, msg)) => ExecOutcome::err(msg),
             }
         }
         "snapshots" => match mgr.list_snapshots(&ctx.cell) {

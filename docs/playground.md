@@ -83,6 +83,13 @@ curl -s -X POST "https://play.tachyk.dev/api/sessions/$ID/exec" \
 curl -s -X DELETE "https://play.tachyk.dev/api/sessions/$ID"
 ```
 
+## Scenarios, Deep-Links, Kubeconfig & Funnel Telemetry
+
+- **Guided Scenarios & Free Sandbox**: The UI includes six guided scenarios (starting with *AI Agent Sandbox & Tenant CRD Isolation*) plus a 1-click *Free Sandbox (Kubernetes 1.38)* mode with a collapsible guide pane.
+- **URL Hash Deep-Links**: Append `#<scenario-id>` (for example `/#free-sandbox`, `/#ai-agent-sandbox`, `/#multi-tenant-cells`, `/#time-travel-recovery`, `/#live-benchmark`, `/#security-hardening`, `/#sre-breakfix`) to open a scenario directly.
+- **Scoped Kubeconfig Export**: Download or copy a session-scoped kubeconfig via `GET /api/sessions/<id>/kubeconfig` (optional `?cell=<name>`) or `tachyk cell kubeconfig [name]`. Requests are authenticated with the session bearer token against `/api/sessions/<id>/k8s` (or `/api/sessions/<id>/cells/<cell>/k8s`) and automatically rejected once the session expires or is deleted.
+- **Anonymous Funnel Telemetry**: Zero-PII server-side counters (`sessions_started`, `first_command_executed`, `scenarios_completed`, `install_command_copied`, `kubeconfig_exported`) are exposed on `GET /api/stats` (JSON) and `GET /metrics` (Prometheus exposition format).
+
 ## Flags
 
 | Flag | Default | Description |
