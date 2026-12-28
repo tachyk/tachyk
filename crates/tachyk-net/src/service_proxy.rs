@@ -239,12 +239,23 @@ pub fn render_iptables_restore(snap: &RegistrySnapshot, cfg: &ServiceProxyConfig
                     let _ = writeln!(rules, "-A {svc_chain} -j {sep_chain}");
                 }
 
-                // Hairpin NAT when pod connects to its own Service VIP
-                let _ = writeln!(
-                    rules,
-                    "-A {sep_chain} -s {}/32 -j TACHYK-MARK-MASQ",
-                    ep_addr.ip()
-                );
+                // Hairpin & same-node bridge NAT: any pod in the endpoint's /24 subnet
+                // on the local bridge would otherwise receive direct L2 replies bypassing
+                // host conntrack, breaking ClusterIP/NodePort return-traffic un-DNAT.
+                if let IpAddr::V4(v4) = ep_addr.ip() {
+                    let o = v4.octets();
+                    let _ = writeln!(
+                        rules,
+                        "-A {sep_chain} -s {}.{}.{}.0/24 -j TACHYK-MARK-MASQ",
+                        o[0], o[1], o[2]
+                    );
+                } else {
+                    let _ = writeln!(
+                        rules,
+                        "-A {sep_chain} -s {}/32 -j TACHYK-MARK-MASQ",
+                        ep_addr.ip()
+                    );
+                }
                 if client_ip_affinity && n > 1 {
                     let _ = writeln!(
                         rules,
@@ -639,6 +650,7 @@ mod tests {
         assert!(rules.contains("-d 10.96.0.17/32 -p udp -m udp --dport 80 -j TACHYK-SVC-"));
         assert!(rules.contains("-p tcp -m tcp -j DNAT --to-destination 10.244.0.9:8080"));
         assert!(rules.contains("-p udp -m udp -j DNAT --to-destination 10.244.0.9:8081"));
+        assert!(rules.contains("-s 10.244.0.0/24 -j TACHYK-MARK-MASQ"));
     }
 
     #[test]

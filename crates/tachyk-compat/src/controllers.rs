@@ -2142,7 +2142,7 @@ fn reconcile_statefulset(
 }
 
 // ---------------------------------------------------------------------------
-// DaemonSet (One Owned Pod per Matching Node)
+// DaemonSet (One Owned Pod per Matching Node, ControllerRevision, RollingUpdate)
 // ---------------------------------------------------------------------------
 
 fn node_matches_selector(node: &Value, selector: Option<&Map<String, Value>>) -> bool {
@@ -2165,6 +2165,289 @@ fn node_matches_selector(node: &Value, selector: Option<&Map<String, Value>>) ->
     true
 }
 
+fn node_matches_required_affinity(node: &Value, template_spec: Option<&Value>) -> bool {
+    let Some(terms) = template_spec
+        .and_then(|s| s.get("affinity"))
+        .and_then(|a| a.get("nodeAffinity"))
+        .and_then(|na| na.get("requiredDuringSchedulingIgnoredDuringExecution"))
+        .and_then(|r| r.get("nodeSelectorTerms"))
+        .and_then(Value::as_array)
+    else {
+        return true;
+    };
+    if terms.is_empty() {
+        return true;
+    }
+    let labels = node
+        .get("metadata")
+        .and_then(|m| m.get("labels"))
+        .and_then(Value::as_object);
+    let node_name = node
+        .get("metadata")
+        .and_then(|m| m.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    terms.iter().any(|term| {
+        let exprs = term
+            .get("matchExpressions")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let fields = term
+            .get("matchFields")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let exprs_ok = exprs.iter().all(|expr| {
+            let Some(key) = expr.get("key").and_then(Value::as_str) else {
+                return true;
+            };
+            let op = expr.get("operator").and_then(Value::as_str).unwrap_or("");
+            let vals: Vec<&str> = expr
+                .get("values")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let actual = labels.and_then(|m| m.get(key)).and_then(Value::as_str);
+            match op {
+                "In" => actual.is_some_and(|v| vals.contains(&v)),
+                "NotIn" => actual.is_none_or(|v| !vals.contains(&v)),
+                "Exists" => actual.is_some(),
+                "DoesNotExist" => actual.is_none(),
+                "Gt" => actual
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .zip(vals.first().and_then(|v| v.parse::<i64>().ok()))
+                    .is_some_and(|(a, b)| a > b),
+                "Lt" => actual
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .zip(vals.first().and_then(|v| v.parse::<i64>().ok()))
+                    .is_some_and(|(a, b)| a < b),
+                _ => true,
+            }
+        });
+        let fields_ok = fields.iter().all(|expr| {
+            let Some(key) = expr.get("key").and_then(Value::as_str) else {
+                return true;
+            };
+            if key != "metadata.name" {
+                return true;
+            }
+            let op = expr.get("operator").and_then(Value::as_str).unwrap_or("");
+            let vals: Vec<&str> = expr
+                .get("values")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            match op {
+                "In" => vals.contains(&node_name),
+                "NotIn" => !vals.contains(&node_name),
+                _ => true,
+            }
+        });
+        exprs_ok && fields_ok
+    })
+}
+
+fn daemonset_tolerates_node_taints(node: &Value, template_spec: Option<&Value>) -> bool {
+    let Some(taints) = node
+        .get("spec")
+        .and_then(|s| s.get("taints"))
+        .and_then(Value::as_array)
+    else {
+        return true;
+    };
+    let tolerations = template_spec
+        .and_then(|s| s.get("tolerations"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    const DEFAULT_DS_TOLERATIONS: &[&str] = &[
+        "node.kubernetes.io/not-ready",
+        "node.kubernetes.io/unreachable",
+        "node.kubernetes.io/disk-pressure",
+        "node.kubernetes.io/memory-pressure",
+        "node.kubernetes.io/pid-pressure",
+        "node.kubernetes.io/unschedulable",
+        "node.kubernetes.io/network-unavailable",
+    ];
+
+    for taint in taints {
+        let effect = taint.get("effect").and_then(Value::as_str).unwrap_or("");
+        if effect != "NoSchedule" && effect != "NoExecute" {
+            continue;
+        }
+        let t_key = taint.get("key").and_then(Value::as_str).unwrap_or("");
+        if DEFAULT_DS_TOLERATIONS.contains(&t_key) {
+            continue;
+        }
+        let t_val = taint.get("value").and_then(Value::as_str).unwrap_or("");
+        let tolerated = tolerations.iter().any(|tol| {
+            let tol_eff = tol.get("effect").and_then(Value::as_str).unwrap_or("");
+            if !tol_eff.is_empty() && tol_eff != effect {
+                return false;
+            }
+            let tol_key = tol.get("key").and_then(Value::as_str).unwrap_or("");
+            let op = tol
+                .get("operator")
+                .and_then(Value::as_str)
+                .unwrap_or("Equal");
+            if op == "Exists" {
+                tol_key.is_empty() || tol_key == t_key
+            } else {
+                let tol_val = tol.get("value").and_then(Value::as_str).unwrap_or("");
+                tol_key == t_key && tol_val == t_val
+            }
+        });
+        if !tolerated {
+            return false;
+        }
+    }
+    true
+}
+
+fn node_matches_daemonset(node: &Value, template: &Value) -> bool {
+    let tspec = template.get("spec");
+    if let Some(pinned) = tspec
+        .and_then(|s| s.get("nodeName"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let nname = node
+            .get("metadata")
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if nname != pinned {
+            return false;
+        }
+    }
+    let node_selector = tspec
+        .and_then(|s| s.get("nodeSelector"))
+        .and_then(Value::as_object);
+    node_matches_selector(node, node_selector)
+        && node_matches_required_affinity(node, tspec)
+        && daemonset_tolerates_node_taints(node, tspec)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_daemonset_controller_revision(
+    store: &Store,
+    ns: &str,
+    name: &str,
+    ds_uid: &str,
+    owner_ref: &Value,
+    template: &Value,
+    revision_history_limit: usize,
+    live_hashes: &BTreeSet<String>,
+    ts: &str,
+) -> (String, i64) {
+    let rev_hash = deterministic_hash(template);
+    let rev_name = format!("{name}-{rev_hash}");
+    let rev_prefix = store_prefix("apps/v1", "controllerrevisions", Some(ns));
+    let mut owned_revs: Vec<(String, Value)> = list_json(store, &rev_prefix)
+        .into_iter()
+        .filter(|(_, r)| is_owned_by(r, ds_uid))
+        .collect();
+    let max_rev_num = owned_revs
+        .iter()
+        .filter_map(|(_, r)| r.get("revision").and_then(Value::as_i64))
+        .max()
+        .unwrap_or(0);
+
+    let rev_key = store_key("apps/v1", "controllerrevisions", Some(ns), &rev_name);
+    let current_rev_num =
+        if let Some((_, existing_cr)) = owned_revs.iter_mut().find(|(k, _)| k == &rev_key) {
+            let existing_num = existing_cr
+                .get("revision")
+                .and_then(Value::as_i64)
+                .unwrap_or(1);
+            if existing_num < max_rev_num {
+                // Rollback to a previous revision: bump revision counter without changing hash so
+                // existing pods running this template are not unnecessarily restarted.
+                let bumped = max_rev_num + 1;
+                if let Some(root) = existing_cr.as_object_mut() {
+                    root.insert("revision".to_string(), json!(bumped));
+                }
+                put_json(store, &rev_key, existing_cr);
+                bumped
+            } else {
+                existing_num
+            }
+        } else {
+            let next_num = max_rev_num + 1;
+            let mut cr_labels = Map::new();
+            if let Some(tl) = template
+                .get("metadata")
+                .and_then(|m| m.get("labels"))
+                .and_then(Value::as_object)
+            {
+                for (k, v) in tl {
+                    cr_labels.insert(k.clone(), v.clone());
+                }
+            }
+            cr_labels.insert(
+                "controller-revision-hash".to_string(),
+                Value::String(rev_hash.clone()),
+            );
+            let mut cr = json!({
+                "apiVersion": "apps/v1",
+                "kind": "ControllerRevision",
+                "metadata": {
+                    "name": rev_name,
+                    "namespace": ns,
+                    "uid": next_ctrl_uid("cr"),
+                    "creationTimestamp": ts,
+                    "labels": Value::Object(cr_labels),
+                    "ownerReferences": [owner_ref.clone()]
+                },
+                "data": {
+                    "spec": {
+                        "template": template
+                    }
+                },
+                "revision": next_num
+            });
+            put_json(store, &rev_key, &mut cr);
+            owned_revs.push((rev_key.clone(), cr));
+            next_num
+        };
+
+    // Prune ControllerRevisions beyond revisionHistoryLimit (preserving current & live-pod hashes).
+    if owned_revs.len() > revision_history_limit {
+        owned_revs.sort_by_key(|(_, r)| r.get("revision").and_then(Value::as_i64).unwrap_or(0));
+        let mut to_remove = owned_revs.len().saturating_sub(revision_history_limit);
+        for (rk, r) in &owned_revs {
+            if to_remove == 0 {
+                break;
+            }
+            if rk == &rev_key {
+                continue;
+            }
+            let h = r
+                .get("metadata")
+                .and_then(|m| m.get("labels"))
+                .and_then(|l| l.get("controller-revision-hash"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !h.is_empty() && live_hashes.contains(h) {
+                continue;
+            }
+            let _ = store.delete(rk.as_bytes());
+            to_remove -= 1;
+        }
+    }
+
+    (rev_hash, current_rev_num)
+}
+
+fn pod_revision_hash(pod: &Value) -> Option<&str> {
+    pod.get("metadata")
+        .and_then(|m| m.get("labels"))
+        .and_then(|l| l.get("controller-revision-hash"))
+        .and_then(Value::as_str)
+}
+
 fn reconcile_daemonset(store: &Store, registry: &EndpointRegistry, ns: &str, name: &str, ts: &str) {
     let key = store_key("apps/v1", "daemonsets", Some(ns), name);
     let Some(mut ds) = get_json(store, &key) else {
@@ -2184,14 +2467,9 @@ fn reconcile_daemonset(store: &Store, registry: &EndpointRegistry, ns: &str, nam
     };
     ensure_daemonset_spec_defaults(&mut ds);
 
-    let node_selector = template
-        .get("spec")
-        .and_then(|s| s.get("nodeSelector"))
-        .and_then(Value::as_object);
-
     let target_nodes: BTreeSet<String> = list_json(store, "k8s/v1/nodes/")
         .into_iter()
-        .filter(|(_, n)| !has_deletion_timestamp(n) && node_matches_selector(n, node_selector))
+        .filter(|(_, n)| !has_deletion_timestamp(n) && node_matches_daemonset(n, &template))
         .filter_map(|(_, n)| {
             n.get("metadata")
                 .and_then(|m| m.get("name"))
@@ -2202,6 +2480,7 @@ fn reconcile_daemonset(store: &Store, registry: &EndpointRegistry, ns: &str, nam
 
     let pod_prefix = store_prefix("v1", "pods", Some(ns));
     let mut existing_by_node: BTreeMap<String, (String, String, Value)> = BTreeMap::new();
+    let mut misscheduled = 0i64;
     for (pkey, pod) in list_json(store, &pod_prefix) {
         if !is_owned_by(&pod, &ds_uid) || has_deletion_timestamp(&pod) {
             continue;
@@ -2218,21 +2497,117 @@ fn reconcile_daemonset(store: &Store, registry: &EndpointRegistry, ns: &str, nam
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if !target_nodes.contains(&node_name) || existing_by_node.contains_key(&node_name) {
+        // Retry failed/succeeded daemon pods and remove pods on non-matching or duplicate nodes.
+        if pod_is_terminated(&pod)
+            || !target_nodes.contains(&node_name)
+            || existing_by_node.contains_key(&node_name)
+        {
+            if !target_nodes.contains(&node_name) && !pod_is_terminated(&pod) {
+                misscheduled += 1;
+            }
             let _ = store.delete(pkey.as_bytes());
             crate::pod_bridge::delete_bridged_native_pod(store, ns, &pname);
             on_pod_deleted(store, registry, ns, &pname, ts);
+            if !target_nodes.contains(&node_name) && !pod_is_terminated(&pod) {
+                misscheduled -= 1;
+            }
         } else {
             existing_by_node.insert(node_name, (pname, pkey, pod));
         }
     }
 
-    let extra = BTreeMap::new();
+    let live_hashes: BTreeSet<String> = existing_by_node
+        .values()
+        .filter_map(|(_, _, p)| pod_revision_hash(p).map(str::to_string))
+        .collect();
+    let history_limit = ds
+        .get("spec")
+        .and_then(|s| s.get("revisionHistoryLimit"))
+        .and_then(Value::as_i64)
+        .unwrap_or(10)
+        .max(0) as usize;
+    let (rev_hash, current_rev_num) = sync_daemonset_controller_revision(
+        store,
+        ns,
+        name,
+        &ds_uid,
+        &owner_ref,
+        &template,
+        history_limit,
+        &live_hashes,
+        ts,
+    );
+
+    let update_strategy_type = ds
+        .get("spec")
+        .and_then(|s| s.get("updateStrategy"))
+        .and_then(|u| u.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("RollingUpdate");
+
+    // RollingUpdate: replace pods running a stale ControllerRevision within maxUnavailable.
+    if update_strategy_type == "RollingUpdate" && !target_nodes.is_empty() {
+        let desired_i64 = target_nodes.len() as i64;
+        let max_unavailable = parse_int_or_percent(
+            ds.pointer("/spec/updateStrategy/rollingUpdate/maxUnavailable"),
+            desired_i64,
+            1,
+            false,
+        )
+        .max(1) as usize;
+        let mut unavailable = target_nodes
+            .iter()
+            .filter(|n| {
+                existing_by_node
+                    .get(*n)
+                    .is_none_or(|(_, _, p)| !pod_is_ready(p))
+            })
+            .count();
+        let stale_nodes: Vec<String> = existing_by_node
+            .iter()
+            .filter(|(_, (_, _, p))| pod_revision_hash(p) != Some(rev_hash.as_str()))
+            .map(|(n, _)| n.clone())
+            .collect();
+        for stale_node in stale_nodes {
+            let was_ready = existing_by_node
+                .get(&stale_node)
+                .is_some_and(|(_, _, p)| pod_is_ready(p));
+            if was_ready && unavailable >= max_unavailable {
+                break;
+            }
+            if let Some((old_pname, old_pkey, _)) = existing_by_node.remove(&stale_node) {
+                let _ = store.delete(old_pkey.as_bytes());
+                crate::pod_bridge::delete_bridged_native_pod(store, ns, &old_pname);
+                on_pod_deleted(store, registry, ns, &old_pname, ts);
+                if was_ready {
+                    unavailable += 1;
+                }
+            }
+        }
+    }
+
+    let mut extra = BTreeMap::new();
+    extra.insert("controller-revision-hash".to_string(), rev_hash.clone());
+    extra.insert(
+        "pod-template-generation".to_string(),
+        current_rev_num.to_string(),
+    );
+
     for node_name in &target_nodes {
         if !existing_by_node.contains_key(node_name) {
-            let suffix = short_suffix(&format!("{ds_uid}:{node_name}"), 0);
-            let pod_name = format!("{name}-{suffix}");
-            let pod_key = store_key("v1", "pods", Some(ns), &pod_name);
+            let mut attempt = 0usize;
+            let (pod_name, pod_key) = loop {
+                let suffix = short_suffix(
+                    &format!("{ds_uid}:{node_name}:{rev_hash}:{current_rev_num}"),
+                    attempt,
+                );
+                let candidate = format!("{name}-{suffix}");
+                let ckey = store_key("v1", "pods", Some(ns), &candidate);
+                if store.get(ckey.as_bytes()).is_none() {
+                    break (candidate, ckey);
+                }
+                attempt += 1;
+            };
             let mut pod = build_pod_from_template(
                 store,
                 ns,
@@ -2257,6 +2632,11 @@ fn reconcile_daemonset(store: &Store, registry: &EndpointRegistry, ns: &str, nam
         .values()
         .filter(|(_, _, p)| pod_is_ready(p))
         .count() as i64;
+    let updated = existing_by_node
+        .values()
+        .filter(|(_, _, p)| pod_revision_hash(p) == Some(rev_hash.as_str()))
+        .count() as i64;
+    let unavailable = (desired - ready).max(0);
     let obs_gen = observed_generation(&ds);
     if let Some(root) = ds.as_object_mut() {
         root.insert(
@@ -2264,10 +2644,11 @@ fn reconcile_daemonset(store: &Store, registry: &EndpointRegistry, ns: &str, nam
             json!({
                 "desiredNumberScheduled": desired,
                 "currentNumberScheduled": current,
-                "numberMisscheduled": 0,
+                "numberMisscheduled": misscheduled,
                 "numberReady": ready,
-                "updatedNumberScheduled": current,
+                "updatedNumberScheduled": updated,
                 "numberAvailable": ready,
+                "numberUnavailable": unavailable,
                 "observedGeneration": obs_gen
             }),
         );
@@ -4539,5 +4920,156 @@ mod tests {
             &mut stale
         ));
         assert!(get_json(&store, &rc_key).is_none());
+    }
+
+    #[test]
+    fn daemonset_creates_controller_revisions_rolls_out_and_rolls_back_without_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let registry = EndpointRegistry::new();
+        let ts = "2026-12-28T12:00:00Z";
+
+        // Two nodes: n1 untainted, n2 tainted with custom NoSchedule taint.
+        for (nname, taints) in [
+            ("n1", json!([])),
+            (
+                "n2",
+                json!([{ "key": "dedicated", "value": "gpu", "effect": "NoSchedule" }]),
+            ),
+        ] {
+            let mut node = json!({
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": { "name": nname, "labels": { "role": "worker" } },
+                "spec": { "taints": taints },
+                "status": { "conditions": [{ "type": "Ready", "status": "True" }] }
+            });
+            put_json(&store, &format!("k8s/v1/nodes/_cluster/{nname}"), &mut node);
+        }
+
+        let ds_key = store_key("apps/v1", "daemonsets", Some("default"), "ds-test");
+        let tpl_v1 = json!({
+            "metadata": { "labels": { "app": "ds-test" } },
+            "spec": { "containers": [{ "name": "c", "image": "app:v1" }] }
+        });
+        let mut ds = json!({
+            "apiVersion": "apps/v1",
+            "kind": "DaemonSet",
+            "metadata": { "name": "ds-test", "namespace": "default", "uid": "ds-uid-1", "generation": 1 },
+            "spec": {
+                "selector": { "matchLabels": { "app": "ds-test" } },
+                "template": tpl_v1
+            }
+        });
+        put_json(&store, &ds_key, &mut ds);
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "daemonsets",
+            "default",
+            "ds-test",
+            ts,
+        );
+
+        // Only n1 matches (n2 has untolerated taint); ControllerRevision rev=1 created.
+        let ds_after = get_json(&store, &ds_key).unwrap();
+        assert_eq!(ds_after["status"]["desiredNumberScheduled"], 1);
+        assert_eq!(ds_after["status"]["updatedNumberScheduled"], 1);
+        let revs1 = list_json(
+            &store,
+            &store_prefix("apps/v1", "controllerrevisions", Some("default")),
+        );
+        assert_eq!(revs1.len(), 1);
+        assert_eq!(revs1[0].1["revision"], 1);
+        let pods1 = list_json(&store, &store_prefix("v1", "pods", Some("default")));
+        assert_eq!(pods1.len(), 1);
+        let pod1_name = pods1[0].1["metadata"]["name"].as_str().unwrap().to_string();
+        let rev1_hash = pods1[0].1["metadata"]["labels"]["controller-revision-hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Simulate pod failure -> reconcile must delete Failed pod and recreate a fresh one.
+        let mut failed_pod = pods1[0].1.clone();
+        failed_pod["status"]["phase"] = json!("Failed");
+        put_json(&store, &pods1[0].0, &mut failed_pod);
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "daemonsets",
+            "default",
+            "ds-test",
+            ts,
+        );
+        let pods_retried = list_json(&store, &store_prefix("v1", "pods", Some("default")));
+        assert_eq!(pods_retried.len(), 1);
+        assert_ne!(pods_retried[0].1["status"]["phase"], "Failed");
+
+        // RollingUpdate to v2 -> creates rev=2 and replaces pod on n1.
+        let mut ds_v2 = get_json(&store, &ds_key).unwrap();
+        ds_v2["metadata"]["generation"] = json!(2);
+        ds_v2["spec"]["template"]["spec"]["containers"][0]["image"] = json!("app:v2");
+        put_json(&store, &ds_key, &mut ds_v2);
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "daemonsets",
+            "default",
+            "ds-test",
+            ts,
+        );
+        let revs2 = list_json(
+            &store,
+            &store_prefix("apps/v1", "controllerrevisions", Some("default")),
+        );
+        assert_eq!(revs2.len(), 2);
+        let pods2 = list_json(&store, &store_prefix("v1", "pods", Some("default")));
+        assert_eq!(pods2.len(), 1);
+        let rev2_hash = pods2[0].1["metadata"]["labels"]["controller-revision-hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(rev2_hash, rev1_hash);
+        let pod2_name = pods2[0].1["metadata"]["name"].as_str().unwrap().to_string();
+        assert_ne!(pod2_name, pod1_name);
+
+        // Rollback to v1 while a pod already has rev1_hash -> bumps rev1 to 3 and does NOT restart that pod.
+        let mut ds_rb = get_json(&store, &ds_key).unwrap();
+        ds_rb["metadata"]["generation"] = json!(3);
+        ds_rb["spec"]["template"]["spec"]["containers"][0]["image"] = json!("app:v1");
+        put_json(&store, &ds_key, &mut ds_rb);
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "daemonsets",
+            "default",
+            "ds-test",
+            ts,
+        );
+        let pods_rb = list_json(&store, &store_prefix("v1", "pods", Some("default")));
+        assert_eq!(
+            pods_rb[0].1["metadata"]["labels"]["controller-revision-hash"],
+            rev1_hash
+        );
+        let rb_pod_name = pods_rb[0].1["metadata"]["name"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // Reconciling again with same v1 template keeps exact same pod (no unnecessary restart).
+        reconcile_workload(
+            &store,
+            &registry,
+            "apps/v1",
+            "daemonsets",
+            "default",
+            "ds-test",
+            ts,
+        );
+        let pods_rb2 = list_json(&store, &store_prefix("v1", "pods", Some("default")));
+        assert_eq!(pods_rb2[0].1["metadata"]["name"], rb_pod_name);
     }
 }
