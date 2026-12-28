@@ -38,7 +38,8 @@ pub use dns::{
     DNS_TYPE_TXT, DnsMetricsSnapshot, DnsOutcome, DnsServer, Edns0Request, K8S_DNS_SPEC_VERSION,
     apply_udp_truncation, build_dns_query, build_dns_query_edns0, discover_upstream_dns,
     discover_upstream_dns_all, dns_metrics, encode_dns_name, extract_a_records,
-    extract_aaaa_records, handle_dns_packet, handle_dns_packet_ex, parse_edns0,
+    extract_aaaa_records, handle_dns_packet, handle_dns_packet_ex, handle_dns_packet_for_client,
+    parse_edns0,
 };
 pub use dns_config::{DnsCache, DnsRuntimeConfig};
 pub use ebpf_lb::{
@@ -87,7 +88,8 @@ pub use overlay::{
 pub use policy::{
     EndpointIdentity, IpBlock, LabelSelector, LabelSelectorRequirement, NetworkPolicy,
     NetworkPolicyEgressRule, NetworkPolicyEngine, NetworkPolicyIngressRule, NetworkPolicyPeer,
-    NetworkPolicyPort, PolicyDirection, PolicyProtocol, PolicyVerdict, cidr_contains,
+    NetworkPolicyPort, PolicyDirection, PolicyProtocol, PolicyVerdict, TENANT_ISOLATION_KEY,
+    TENANT_ISOLATION_STRICT, cidr_contains, parse_k8s_network_policy,
 };
 pub use probe::{NetCapabilities, probe_splice_available};
 pub use proxy::{

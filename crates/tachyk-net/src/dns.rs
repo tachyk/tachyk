@@ -121,6 +121,17 @@ pub fn handle_dns_packet_ex(
     snap: &RegistrySnapshot,
     out: &mut Vec<u8>,
 ) -> DnsOutcome {
+    handle_dns_packet_for_client(query, None, snap, out)
+}
+
+/// Client-aware DNS packet handler that enforces strict multi-tenancy cross-namespace
+/// Service/DNS discovery isolation when `client_ip` belongs to a known Pod.
+pub fn handle_dns_packet_for_client(
+    query: &[u8],
+    client_ip: Option<IpAddr>,
+    snap: &RegistrySnapshot,
+    out: &mut Vec<u8>,
+) -> DnsOutcome {
     out.clear();
     if query.len() < 12 {
         return DnsOutcome::Drop;
@@ -170,6 +181,7 @@ pub fn handle_dns_packet_ex(
         qtype,
         qclass,
         question_slice,
+        client_ip,
         snap,
         out,
     );
@@ -191,6 +203,7 @@ fn resolve_local_query(
     qtype: u16,
     qclass: u16,
     question_slice: &[u8],
+    client_ip: Option<IpAddr>,
     snap: &RegistrySnapshot,
     out: &mut Vec<u8>,
 ) -> DnsOutcome {
@@ -478,6 +491,34 @@ fn resolve_local_query(
             DnsOutcome::NeedsUpstream { cname_target: None }
         };
     };
+
+    // 7b. Enforce strict multi-tenancy cross-namespace DNS discovery isolation.
+    if let Some(cip) = client_ip {
+        let src_pod = match cip {
+            IpAddr::V4(v4) => snap.lookup_pod_ip(v4),
+            IpAddr::V6(v6) => snap.lookup_pod_ip_v6(v6),
+        };
+        if let Some(pod) = src_pod
+            && pod.namespace != parsed.namespace
+        {
+            let empty = std::collections::BTreeMap::new();
+            let src_ns_labels = snap.namespace_labels.get(&pod.namespace).unwrap_or(&empty);
+            let dst_ns_labels = snap
+                .namespace_labels
+                .get(&parsed.namespace)
+                .unwrap_or(&empty);
+            if !snap.policy_engine.allows_cross_namespace_discovery(
+                &pod.namespace,
+                &pod.labels,
+                src_ns_labels,
+                &parsed.namespace,
+                dst_ns_labels,
+            ) {
+                write_negative_response(out, id, base_flags, RCODE_NXDOMAIN, question_slice, zone);
+                return DnsOutcome::Answered;
+            }
+        }
+    }
 
     // 8. ExternalName services -> CNAME (+ internal recursive chase for A/AAAA/ANY)
     if parsed.pod_hostname.is_none()
@@ -1926,6 +1967,7 @@ fn select_upstreams<'a>(
 /// stub/custom/default upstreams with LRU+TTL caching and UDP truncation enforcement.
 async fn resolve_with_upstream(
     query: &[u8],
+    client_ip: Option<IpAddr>,
     snap: &RegistrySnapshot,
     default_upstreams: &[SocketAddr],
     cache: &DnsCache,
@@ -1935,7 +1977,7 @@ async fn resolve_with_upstream(
     let edns = parse_edns0(query);
     let max_udp = edns.map_or(DEFAULT_UDP_MAX_PAYLOAD, Edns0Request::effective_udp_limit);
 
-    let outcome = handle_dns_packet_ex(query, snap, tx_buf);
+    let outcome = handle_dns_packet_for_client(query, client_ip, snap, tx_buf);
     match outcome {
         DnsOutcome::Answered => {}
         DnsOutcome::Drop => return false,
@@ -2173,7 +2215,17 @@ async fn handle_tcp_dns_client(
             _ => break,
         }
         let snap = registry.snapshot();
-        if resolve_with_upstream(&qbuf, &snap, &upstreams, &cache, false, &mut tx_buf).await
+        let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
+        if resolve_with_upstream(
+            &qbuf,
+            peer_ip,
+            &snap,
+            &upstreams,
+            &cache,
+            false,
+            &mut tx_buf,
+        )
+        .await
             && tx_buf.len() <= u16::MAX as usize
         {
             let rlen = (tx_buf.len() as u16).to_be_bytes();
@@ -2329,6 +2381,7 @@ impl DnsServer {
                                 let snap = reg.snapshot();
                                 if resolve_with_upstream(
                                     &rx_buf[..n],
+                                    Some(peer.ip()),
                                     &snap,
                                     &upstreams,
                                     &cache,
