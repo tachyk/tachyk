@@ -403,6 +403,11 @@
       "flags": []
     },
     {
+      "name": "rollback",
+      "doc": "Named point-in-time cluster state snapshots, diff, and atomic rollback.",
+      "flags": []
+    },
+    {
       "name": "migrate",
       "doc": "Live migration of workloads between nodes or cluster state between clusters.",
       "flags": []

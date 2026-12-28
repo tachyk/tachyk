@@ -13,6 +13,7 @@ mod net_cli;
 mod playground_cli;
 mod raft_cli;
 mod redact;
+mod rollback_cli;
 mod sched_cli;
 mod sec_cli;
 mod support_bundle;
@@ -822,6 +823,11 @@ enum Commands {
     Dr {
         #[command(subcommand)]
         cmd: dr_cli::DrCmd,
+    },
+    /// Named point-in-time cluster state snapshots, diff, and atomic rollback.
+    Rollback {
+        #[command(subcommand)]
+        cmd: rollback_cli::RollbackCmd,
     },
     /// Live migration of workloads between nodes or cluster state between clusters.
     Migrate {
@@ -2418,6 +2424,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 server_name: cli.tls_server_name.clone(),
             };
             dr_cli::run_dr_cmd(cmd, &cli.data_dir, &tls).await?;
+        }
+        Commands::Rollback { cmd } => {
+            let tls = sec_cli::ClientTlsOpts {
+                ca: cli.tls_ca.clone(),
+                cert: cli.tls_cert.clone(),
+                key: cli.tls_key.clone(),
+                server_name: cli.tls_server_name.clone(),
+            };
+            rollback_cli::run_rollback_cmd(cmd, cli.addr.as_deref(), &cli.data_dir, &tls).await?;
         }
         Commands::Migrate { cmd } => {
             let tls = sec_cli::ClientTlsOpts {

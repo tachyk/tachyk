@@ -1742,6 +1742,8 @@ dependencies = [
  "bytes",
  "libc",
  "rustls",
+ "serde",
+ "serde_json",
  "socket2",
  "tachyk-compat",
  "tachyk-net",

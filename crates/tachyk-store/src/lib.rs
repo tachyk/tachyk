@@ -1,6 +1,13 @@
 pub mod backup;
 pub mod dr;
 pub mod hugepage;
+pub mod rollback;
+
+pub use rollback::{
+    NamedSnapshotMeta, ROLLBACK_SNAPSHOT_PREFIX, RollbackApplyOptions, RollbackApplyResult,
+    RollbackDiff, RollbackMetrics, key_matches_k8s_namespace, validate_snapshot_name,
+    validate_snapshot_namespace,
+};
 
 use bytes::Bytes;
 use hashbrown::HashMap;
@@ -124,6 +131,20 @@ pub enum StoreError {
     Replication(String),
     #[error("secrets encryption error: {0}")]
     Encryption(#[from] EncryptionError),
+    #[error("invalid snapshot name '{0}'")]
+    InvalidSnapshotName(String),
+    #[error("invalid snapshot prefix '{0}'")]
+    InvalidSnapshotPrefix(String),
+    #[error("invalid snapshot namespace '{0}'")]
+    InvalidSnapshotNamespace(String),
+    #[error("cannot specify both --prefix and --namespace for a snapshot")]
+    ConflictingSnapshotScope,
+    #[error("snapshot '{0}' already exists")]
+    SnapshotAlreadyExists(String),
+    #[error("snapshot '{0}' not found")]
+    SnapshotNotFound(String),
+    #[error("corrupt snapshot payload: {0}")]
+    CorruptSnapshot(String),
 }
 
 /// Optional write-through replicator (e.g. Raft consensus) attached to a `Store`.
@@ -429,6 +450,8 @@ pub struct Store {
     keep_history: bool,
     replicator: OnceLock<Arc<dyn WriteReplicator>>,
     secrets_encryptor: Option<Arc<SecretsEncryptor>>,
+    rollback_lock: OnceLock<parking_lot::Mutex<()>>,
+    rollback_metrics: rollback::RollbackMetrics,
 }
 
 impl Store {
@@ -452,6 +475,8 @@ impl Store {
             keep_history: config.keep_history,
             replicator: OnceLock::new(),
             secrets_encryptor: config.secrets_encryptor,
+            rollback_lock: OnceLock::new(),
+            rollback_metrics: rollback::RollbackMetrics::default(),
         };
 
         let mut max_rev = 0u64;

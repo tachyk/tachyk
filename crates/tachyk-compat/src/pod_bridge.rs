@@ -531,10 +531,57 @@ fn is_standard_k8s_resource(name: &str) -> bool {
         || name.starts_with("hugepages-")
 }
 
+/// Parses a Kubernetes scalar extended resource `Quantity` into whole units.
+/// Supports plain integers (`"200"`), DecimalSI suffixes (`"1k"` -> 1000, `"2M"`, `"1G"`, ...),
+/// BinarySI suffixes (`"1Ki"` -> 1024, `"2Mi"`, ...), and scientific notation (`"1e3"`).
 fn parse_extended_resource_qty(val: &Value) -> Option<u64> {
     match val {
         Value::Number(n) => n.as_u64(),
-        Value::String(s) => s.trim().parse::<u64>().ok(),
+        Value::String(raw) => {
+            let s = raw.trim();
+            if s.is_empty() {
+                return None;
+            }
+            if let Ok(v) = s.parse::<u64>() {
+                return Some(v);
+            }
+            // BinarySI suffixes (Ki, Mi, Gi, Ti, Pi, Ei)
+            let binary_suffixes: [(&str, u64); 6] = [
+                ("Ki", 1u64 << 10),
+                ("Mi", 1u64 << 20),
+                ("Gi", 1u64 << 30),
+                ("Ti", 1u64 << 40),
+                ("Pi", 1u64 << 50),
+                ("Ei", 1u64 << 60),
+            ];
+            for (suf, mult) in binary_suffixes {
+                if let Some(num) = s.strip_suffix(suf) {
+                    return num.trim().parse::<u64>().ok()?.checked_mul(mult);
+                }
+            }
+            // DecimalSI suffixes (k, M, G, T, P, E)
+            let decimal_suffixes: [(&str, u64); 6] = [
+                ("k", 1_000),
+                ("M", 1_000_000),
+                ("G", 1_000_000_000),
+                ("T", 1_000_000_000_000),
+                ("P", 1_000_000_000_000_000),
+                ("E", 1_000_000_000_000_000_000),
+            ];
+            for (suf, mult) in decimal_suffixes {
+                if let Some(num) = s.strip_suffix(suf) {
+                    return num.trim().parse::<u64>().ok()?.checked_mul(mult);
+                }
+            }
+            // Scientific notation (e.g. "1e3", "2E+3")
+            if let Some((base_s, exp_s)) = s.split_once(['e', 'E']) {
+                let base = base_s.trim().parse::<u64>().ok()?;
+                let exp: u32 = exp_s.trim().trim_start_matches('+').parse::<u32>().ok()?;
+                let mult = 10u64.checked_pow(exp)?;
+                return base.checked_mul(mult);
+            }
+            None
+        }
         _ => None,
     }
 }
@@ -6785,6 +6832,55 @@ mod tests {
             0
         );
         assert!(store.get(b"k8s/v1/pods/default/pod-2").is_some());
+    }
+
+    #[test]
+    fn parse_extended_resource_qty_handles_k8s_si_quantities_and_schedules_pod() {
+        assert_eq!(parse_extended_resource_qty(&json!(1000)), Some(1000));
+        assert_eq!(parse_extended_resource_qty(&json!("200")), Some(200));
+        assert_eq!(parse_extended_resource_qty(&json!("1k")), Some(1000));
+        assert_eq!(parse_extended_resource_qty(&json!("2M")), Some(2_000_000));
+        assert_eq!(parse_extended_resource_qty(&json!("1Ki")), Some(1024));
+        assert_eq!(parse_extended_resource_qty(&json!("1e3")), Some(1000));
+        assert_eq!(parse_extended_resource_qty(&json!("invalid")), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let node = json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": { "name": "node-si" },
+            "status": {
+                "capacity": { "cpu": "2", "memory": "4Gi", "pods": "110", "example.com/fakecpu": "1k" },
+                "allocatable": { "cpu": "2", "memory": "4Gi", "pods": "110", "example.com/fakecpu": "1k" },
+                "conditions": [{ "type": "Ready", "status": "True" }]
+            }
+        });
+        store
+            .put(
+                b"k8s/v1/nodes/_cluster/node-si".to_vec(),
+                serde_json::to_vec(&node).unwrap(),
+            )
+            .unwrap();
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "rs-pod1", "namespace": "default" },
+            "spec": {
+                "containers": [{
+                    "name": "c",
+                    "image": "pause",
+                    "resources": {
+                        "requests": { "example.com/fakecpu": "200" },
+                        "limits": { "example.com/fakecpu": "200" }
+                    }
+                }]
+            }
+        });
+        match evaluate_scheduling_for_pod(&store, "default", "rs-pod1", &pod) {
+            ScheduleDecision::Bind(n) => assert_eq!(n, "node-si"),
+            _ => panic!("expected Bind(node-si)"),
+        }
     }
 
     #[test]
