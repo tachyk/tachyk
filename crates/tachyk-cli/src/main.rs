@@ -9,6 +9,7 @@ mod net_cli;
 mod raft_cli;
 mod sched_cli;
 mod sec_cli;
+mod upgrade;
 
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
@@ -535,6 +536,11 @@ enum Commands {
     Cluster {
         #[command(subcommand)]
         cmd: raft_cli::ClusterCmd,
+    },
+    /// Zero-downtime rolling control-plane and worker upgrades (plan, apply, status, rollback).
+    Upgrade {
+        #[command(subcommand)]
+        cmd: upgrade::UpgradeCmd,
     },
     /// Benchmark 3-node Raft HA quorum writes and reads.
     BenchRaft {
@@ -1608,6 +1614,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Cluster { cmd } => {
             raft_cli::run_cluster_cmd(cli.addr.as_deref(), cmd).await?;
+        }
+        Commands::Upgrade { cmd } => {
+            upgrade::run_upgrade_cmd(&cli.data_dir, cli.addr.as_deref(), cmd).await?;
         }
         Commands::BenchRaft {
             addrs,
