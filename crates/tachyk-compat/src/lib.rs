@@ -20,6 +20,7 @@ mod pod_bridge;
 mod policy_resources;
 mod protobuf;
 mod resources;
+mod spdy;
 pub mod storage;
 mod streaming;
 use serde::Deserialize;
