@@ -18,16 +18,25 @@ pub(crate) enum PropagationPolicy {
 
 impl PropagationPolicy {
     pub(crate) fn parse(query: &HashMap<String, String>, body: &[u8]) -> Result<Self, String> {
+        let body_val = if !body.is_empty() {
+            decode_request_body(None, body, "meta.k8s.io/v1", "DeleteOptions").ok()
+        } else {
+            None
+        };
         let raw = if let Some(q) = query.get("propagationPolicy") {
             Some(q.clone())
-        } else if !body.is_empty() {
-            decode_request_body(None, body, "meta.k8s.io/v1", "DeleteOptions")
-                .ok()
-                .and_then(|v| {
-                    v.get("propagationPolicy")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
+        } else if let Some(p) = body_val
+            .as_ref()
+            .and_then(|v| v.get("propagationPolicy").and_then(Value::as_str))
+        {
+            Some(p.to_string())
+        } else if query.get("orphanDependents").map(String::as_str) == Some("true")
+            || body_val
+                .as_ref()
+                .and_then(|v| v.get("orphanDependents").and_then(Value::as_bool))
+                == Some(true)
+        {
+            Some("Orphan".to_string())
         } else {
             None
         };

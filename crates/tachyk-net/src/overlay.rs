@@ -87,6 +87,8 @@ pub struct OverlayConfig {
     pub wg_private_key_file: Option<String>,
     /// Optional underlay parent interface for VXLAN (\`dev <parent>\`).
     pub vxlan_parent: Option<String>,
+    /// Optional local node pod CIDR used to derive deterministic VTEP MAC and gateway IP.
+    pub local_pod_cidr: Option<String>,
 }
 
 impl OverlayConfig {
@@ -101,6 +103,7 @@ impl OverlayConfig {
             wg_listen_port: DEFAULT_WG_LISTEN_PORT,
             wg_private_key_file: None,
             vxlan_parent: None,
+            local_pod_cidr: None,
         }
     }
 
@@ -374,11 +377,37 @@ pub fn render_vxlan_plan(
     if let Some(parent) = cfg.vxlan_parent.as_deref() {
         add.extend(["dev", parent]);
     }
-    let device = vec![
-        OverlayCommand::new("ip", &add).tolerating("File exists"),
-        OverlayCommand::new("ip", &["link", "set", dev, "mtu", &mtu]),
-        OverlayCommand::new("ip", &["link", "set", dev, "up"]),
-    ];
+    let mut device = vec![OverlayCommand::new("ip", &add).tolerating("File exists")];
+    let local_cidr_opt = cfg
+        .local_pod_cidr
+        .as_deref()
+        .or_else(|| {
+            peers
+                .iter()
+                .find(|p| p.node_name == cfg.local_node)
+                .map(|p| p.pod_cidr.as_str())
+        })
+        .and_then(canonical_cidr);
+    if let Some(local_cidr) = local_cidr_opt {
+        if let Some(local_mac) = vtep_mac_for_cidr(&local_cidr) {
+            device.push(OverlayCommand::new(
+                "ip",
+                &["link", "set", dev, "address", &local_mac],
+            ));
+        }
+        if let Some((net, _)) = parse_cidr(&local_cidr) {
+            let local_gw = format!("{}/32", Ipv4Addr::from(u32::from(net) + 1));
+            device.push(OverlayCommand::new(
+                "ip",
+                &["addr", "replace", &local_gw, "dev", dev],
+            ));
+        }
+    }
+    device.push(OverlayCommand::new(
+        "ip",
+        &["link", "set", dev, "mtu", &mtu],
+    ));
+    device.push(OverlayCommand::new("ip", &["link", "set", dev, "up"]));
 
     let mut plan = OverlayPlan {
         device,
@@ -1028,6 +1057,17 @@ impl OverlayReconciler {
         store: &Store,
         exec: &mut dyn OverlayExecutor,
     ) -> Result<OverlayDiff, OverlayError> {
+        let mut local_key = K8S_NODES_PREFIX.to_vec();
+        local_key.extend_from_slice(self.cfg.local_node.as_bytes());
+        if let Some(entry) = store.get(&local_key)
+            && let Ok(node) = serde_json::from_slice::<Value>(&entry.value)
+            && let Some(cidr) = node
+                .pointer("/spec/podCIDR")
+                .and_then(Value::as_str)
+                .and_then(canonical_cidr)
+        {
+            self.cfg.local_pod_cidr = Some(cidr);
+        }
         let peers = peers_from_store(store, &self.cfg.local_node);
         self.reconcile(&peers, exec)
     }
@@ -1168,6 +1208,8 @@ mod tests {
             dev,
             vec![
                 "ip link add tachyk-vxlan0 type vxlan id 1 local 10.0.0.1 dstport 4789 nolearning",
+                "ip link set tachyk-vxlan0 address 6e:74:0a:f4:00:00",
+                "ip addr replace 10.244.0.1/32 dev tachyk-vxlan0",
                 "ip link set tachyk-vxlan0 mtu 1450",
                 "ip link set tachyk-vxlan0 up",
             ]
