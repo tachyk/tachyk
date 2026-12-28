@@ -160,6 +160,8 @@ pub struct HttpShimConfig {
     pub spiffe_ca: Option<Arc<tachyk_security::SpiffeCa>>,
     /// Automatically project SPIFFE X.509-SVID and JWT-SVID bundles into all pods.
     pub enable_pod_mtls: bool,
+    /// Built-in Automatic Node Remediation controller configuration.
+    pub node_remediation: crate::node_remediation::NodeRemediationConfig,
 }
 
 impl Default for HttpShimConfig {
@@ -181,6 +183,7 @@ impl Default for HttpShimConfig {
             audit_stream: None,
             spiffe_ca: None,
             enable_pod_mtls: false,
+            node_remediation: crate::node_remediation::NodeRemediationConfig::default(),
         }
     }
 }
@@ -1693,6 +1696,7 @@ impl ShimMetrics {
         } else {
             out.push_str(&crate::audit_stream::render_empty_prometheus_metrics());
         }
+        out.push_str(&crate::node_remediation::render_prometheus_metrics());
         out
     }
 }
@@ -1946,6 +1950,10 @@ where
         Arc::clone(&config.hpa_state),
         config.hpa_sync_interval,
     );
+    let remediation_stop = crate::node_remediation::spawn_node_remediation_controller(
+        Arc::clone(&store),
+        config.node_remediation.clone(),
+    );
     let watch_hub = WatchHub::new();
     let pump_stop = watch_hub.spawn_pump(Arc::clone(&store), Arc::clone(&crds));
     let explicit_tls_acceptor = config.tls_config.as_ref().map(|cfg| {
@@ -2064,6 +2072,7 @@ where
             }
         }
     }
+    let _ = remediation_stop.send(());
     let _ = hpa_stop.send(());
     let _ = metrics_stop.send(());
     let _ = cron_stop_tx.send(());
@@ -2782,6 +2791,151 @@ fn classify_resource_label(path: &str) -> &'static str {
     }
 }
 
+async fn handle_node_health_and_remediation_request(
+    req: Request<Incoming>,
+    state: &Arc<ShimState>,
+    method: &Method,
+    path: &str,
+    version: Version,
+    keep_alive: bool,
+) -> Response<ShimBody> {
+    if *method == Method::GET && path == "/tachyk/v1/node-health" {
+        let reports = crate::node_remediation::list_node_health_reports(&state.store);
+        let body = json!({
+            "apiVersion": "tachyk.dev/v1",
+            "kind": "NodeHealthList",
+            "items": reports,
+        });
+        return json_value_response(StatusCode::OK, &body, version, keep_alive);
+    }
+    if *method == Method::GET
+        && let Some(node_name) = path.strip_prefix("/tachyk/v1/node-health/")
+        && !node_name.is_empty()
+    {
+        let key = tachyk_agent::node_problem_detector::node_health_key(node_name);
+        if let Some(entry) = state.store.get(key.as_bytes())
+            && let Ok(val) = serde_json::from_slice::<Value>(&entry.value)
+        {
+            return json_value_response(StatusCode::OK, &val, version, keep_alive);
+        }
+        let err = k8s_status_error(
+            404,
+            "NotFound",
+            &format!("no health report for node '{node_name}'"),
+        );
+        return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+    }
+    if *method == Method::POST
+        && let Some(node_name) = path.strip_prefix("/tachyk/v1/node-health/")
+        && !node_name.is_empty()
+    {
+        let body_bytes = match req.into_body().collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(e) => {
+                let err = k8s_status_error(400, "BadRequest", &format!("body read failed: {e}"));
+                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            }
+        };
+        let mut report: tachyk_agent::node_problem_detector::NodeProblemReport =
+            match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    let err = k8s_status_error(
+                        400,
+                        "BadRequest",
+                        &format!("invalid NodeProblemReport JSON: {e}"),
+                    );
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            };
+        report.node_name = node_name.to_string();
+        let ts = rfc3339_now();
+        if let Err(e) =
+            crate::node_remediation::ingest_node_problem_report(&state.store, &report, &ts)
+        {
+            let err = k8s_status_error(500, "InternalError", &e);
+            return json_value_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &err,
+                version,
+                keep_alive,
+            );
+        }
+        let ok = json!({ "status": "ok", "node": node_name, "healthy": report.healthy });
+        return json_value_response(StatusCode::OK, &ok, version, keep_alive);
+    }
+    if *method == Method::GET && path == "/tachyk/v1/remediation/status" {
+        let states = crate::node_remediation::list_remediation_states(&state.store);
+        let audit = crate::node_remediation::list_remediation_audit(&state.store, 50);
+        let body = json!({
+            "apiVersion": "tachyk.dev/v1",
+            "kind": "NodeRemediationStatus",
+            "config": state.config.node_remediation,
+            "nodes": states,
+            "audit": audit,
+        });
+        return json_value_response(StatusCode::OK, &body, version, keep_alive);
+    }
+    if *method == Method::POST && path == "/tachyk/v1/remediation/trigger" {
+        let body_bytes = match req.into_body().collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(e) => {
+                let err = k8s_status_error(400, "BadRequest", &format!("body read failed: {e}"));
+                return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+            }
+        };
+        let payload: Value = if body_bytes.is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    let err =
+                        k8s_status_error(400, "BadRequest", &format!("invalid trigger JSON: {e}"));
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            }
+        };
+        let dry_run = payload
+            .get("dryRun")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let max_stage = match payload.get("maxStage").and_then(Value::as_str) {
+            Some(s) => match crate::node_remediation::RemediationStage::parse(s) {
+                Ok(st) => Some(st),
+                Err(e) => {
+                    let err = k8s_status_error(400, "BadRequest", &e);
+                    return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
+                }
+            },
+            None => None,
+        };
+        let ctrl = crate::node_remediation::NodeRemediationController::new(
+            state.config.node_remediation.clone(),
+        );
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let ts = rfc3339_now();
+        let outcomes = if let Some(node_name) = payload.get("node").and_then(Value::as_str) {
+            ctrl.reconcile_node_at(&state.store, node_name, max_stage, dry_run, now_ms, &ts)
+                .into_iter()
+                .collect::<Vec<_>>()
+        } else {
+            ctrl.reconcile_all_at(&state.store, now_ms, &ts)
+        };
+        let body = json!({
+            "apiVersion": "tachyk.dev/v1",
+            "kind": "NodeRemediationResult",
+            "dryRun": dry_run,
+            "outcomes": outcomes,
+        });
+        return json_value_response(StatusCode::OK, &body, version, keep_alive);
+    }
+    let err = k8s_status_error(404, "NotFound", &format!("unknown endpoint '{path}'"));
+    json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_wg_mesh_request(
     req: Request<Incoming>,
@@ -2952,6 +3106,14 @@ async fn dispatch_request(
         .get(hyper::header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+
+    // Built-in Node Problem Detector & Automatic Node Remediation API
+    if path.starts_with("/tachyk/v1/node-health") || path.starts_with("/tachyk/v1/remediation") {
+        return handle_node_health_and_remediation_request(
+            req, &state, &method, &path, version, keep_alive,
+        )
+        .await;
+    }
 
     // Optional WireGuard auto-mesh control-plane discovery & registration API
     if path.starts_with("/tachyk/v1/wg-mesh") {
