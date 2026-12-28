@@ -493,3 +493,54 @@ async fn leader_lease_read_fast_path_and_pipelined_parallel_appends() {
         n.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn graceful_step_down_hands_leadership_to_a_peer() {
+    let addrs = [free_addr(), free_addr(), free_addr()];
+    let all_peers: Vec<PeerConfig> = (0..3)
+        .map(|i| PeerConfig {
+            id: (i + 1) as u64,
+            raft_addr: addrs[i],
+        })
+        .collect();
+
+    let nodes: Vec<TestNode> = (0..3)
+        .map(|i| {
+            let id = (i + 1) as u64;
+            let peers = all_peers.iter().filter(|p| p.id != id).cloned().collect();
+            TestNode::start(id, addrs[i], peers)
+        })
+        .collect();
+
+    // Repeat the hand-off so a timing-dependent re-election by the former
+    // leader cannot slip through unnoticed.
+    for round in 0..12 {
+        let leader_idx = wait_for_leader(&nodes, Duration::from_secs(3)).await;
+        let leader_id = nodes[leader_idx].raft.node_id();
+        assert!(
+            nodes[leader_idx].raft.step_down(),
+            "round {round}: leader {leader_id} refused to step down"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut new_leader = None;
+        while tokio::time::Instant::now() < deadline {
+            new_leader = nodes
+                .iter()
+                .find(|n| n.raft.node_id() != leader_id && n.raft.status().role == Role::Leader)
+                .map(|n| n.raft.node_id());
+            if new_leader.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            new_leader.is_some(),
+            "round {round}: no peer took over leadership from {leader_id} after step_down"
+        );
+    }
+
+    for n in nodes {
+        n.shutdown().await;
+    }
+}
