@@ -5,6 +5,13 @@
 //! artifact verification, atomic staged binary backup and swap, API/quorum
 //! readiness probing, and automatic rollback on health or quorum degradation.
 
+use crate::cell_cli::{resume_cell, suspend_cell};
+#[allow(unused_imports)]
+pub use crate::upgrade_preflight::{
+    ClusterTopology, FindingSeverity, PreflightFinding, PreflightReport, PreflightSnapshot,
+    PreflightThresholds, detect_cluster_topology, evaluate_disk_space, evaluate_preflight,
+    print_preflight_text, query_disk_space, run_preflight_checks,
+};
 use clap::{Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,6 +38,24 @@ pub enum OutputFormat {
 
 #[derive(Subcommand, Debug)]
 pub enum UpgradeCmd {
+    /// Run operational pre-flight checks against a live cluster before upgrading.
+    Preflight {
+        /// Comma-separated control-plane endpoints (defaults to --addr).
+        #[arg(long)]
+        endpoints: Option<String>,
+        /// Output format (text or json).
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        output: OutputFormat,
+        /// Cells to exclude from upgrade pre-flight reporting (repeatable).
+        #[arg(long = "exclude-cell")]
+        exclude_cells: Vec<String>,
+        /// Cells planned to be suspended during upgrade (repeatable).
+        #[arg(long = "suspend-cell")]
+        suspend_cells: Vec<String>,
+        /// Critical minimum free disk space threshold in MiB on the data directory volume.
+        #[arg(long, default_value_t = 256)]
+        min_free_disk_mib: u64,
+    },
     /// Inspect cluster nodes, Raft quorum health, and emit a deterministic rolling upgrade plan.
     Plan {
         /// Target tachyk version to upgrade to (e.g. 0.4.0).
@@ -48,6 +73,12 @@ pub enum UpgradeCmd {
         /// Plan worker nodes only.
         #[arg(long, conflicts_with = "control_plane_only")]
         workers_only: bool,
+        /// Cells to exclude from rollout reporting and record in upgrade state (repeatable).
+        #[arg(long = "exclude-cell")]
+        exclude_cells: Vec<String>,
+        /// Cells to suspend via Auto-Sleep before rollout and resume after completion (repeatable).
+        #[arg(long = "suspend-cell")]
+        suspend_cells: Vec<String>,
     },
     /// Execute a staged zero-downtime rolling upgrade with automatic rollback on health failure.
     Apply {
@@ -87,6 +118,18 @@ pub enum UpgradeCmd {
         /// Upgrade worker nodes only.
         #[arg(long, conflicts_with = "control_plane_only")]
         workers_only: bool,
+        /// Skip operational pre-flight checks before applying the upgrade.
+        #[arg(long)]
+        skip_preflight: bool,
+        /// Force upgrade to proceed even if operational pre-flight reports critical findings.
+        #[arg(long)]
+        force: bool,
+        /// Cells to exclude from rollout reporting and record in upgrade state (repeatable).
+        #[arg(long = "exclude-cell")]
+        exclude_cells: Vec<String>,
+        /// Cells to suspend via Auto-Sleep before rollout and resume after completion (repeatable).
+        #[arg(long = "suspend-cell")]
+        suspend_cells: Vec<String>,
         /// Output format (text or json).
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         output: OutputFormat,
@@ -147,9 +190,11 @@ pub struct NodeProbe {
 #[serde(rename_all = "snake_case")]
 pub enum StepRole {
     Preflight,
+    CellSuspend,
     ControlPlaneFollower,
     ControlPlaneLeader,
     Worker,
+    CellResume,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,12 +210,19 @@ pub struct UpgradeStep {
 pub struct UpgradePlan {
     pub current_version: String,
     pub target_version: String,
+    pub cluster_topology: ClusterTopology,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_node_notice: Option<String>,
     pub quorum_healthy: bool,
     pub leader_endpoint: Option<String>,
     pub leader_node_id: Option<u64>,
     pub total_control_plane: usize,
     pub healthy_control_plane: usize,
     pub total_workers: usize,
+    #[serde(default)]
+    pub excluded_cells: Vec<String>,
+    #[serde(default)]
+    pub suspended_cells: Vec<String>,
     pub warnings: Vec<String>,
     pub steps: Vec<UpgradeStep>,
 }
@@ -206,6 +258,16 @@ pub struct UpgradeState {
     pub from_version: String,
     pub target_version: String,
     pub install_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_topology: Option<ClusterTopology>,
+    #[serde(default)]
+    pub excluded_cells: Vec<String>,
+    #[serde(default)]
+    pub suspended_cells: Vec<String>,
+    #[serde(default)]
+    pub preflight_skipped: bool,
+    #[serde(default)]
+    pub preflight_findings: Vec<PreflightFinding>,
     pub target_artifact: ArtifactVerification,
     pub backup_path: Option<String>,
     pub backup_sha256: Option<String>,
@@ -529,6 +591,7 @@ pub async fn list_cluster_workers(endpoints: &[String]) -> Vec<String> {
 /// 2. Control-plane followers (sorted by node_id / endpoint)
 /// 3. Control-plane leader (step-down -> elect new leader -> upgrade)
 /// 4. Worker nodes (sorted by name: cordon -> drain -> upgrade -> uncordon)
+#[allow(dead_code)]
 pub fn build_upgrade_plan(
     current_version: &str,
     target_version: &str,
@@ -537,9 +600,33 @@ pub fn build_upgrade_plan(
     control_plane_only: bool,
     workers_only: bool,
 ) -> UpgradePlan {
+    build_upgrade_plan_with_cells(
+        current_version,
+        target_version,
+        probes,
+        workers,
+        control_plane_only,
+        workers_only,
+        &[],
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_upgrade_plan_with_cells(
+    current_version: &str,
+    target_version: &str,
+    probes: &[NodeProbe],
+    workers: &[String],
+    control_plane_only: bool,
+    workers_only: bool,
+    exclude_cells: &[String],
+    suspend_cells: &[String],
+) -> UpgradePlan {
     let total_cp = probes.len();
     let healthy_cp = probes.iter().filter(|p| p.reachable).count();
     let quorum_needed = if total_cp == 0 { 0 } else { (total_cp / 2) + 1 };
+    let topology = detect_cluster_topology(probes, workers);
 
     let mut leader_probe: Option<&NodeProbe> = None;
     let mut followers: Vec<&NodeProbe> = Vec::new();
@@ -587,6 +674,22 @@ pub fn build_upgrade_plan(
         ));
     }
 
+    let single_node_notice = if topology == ClusterTopology::SingleNode {
+        Some(
+            "Single-node cluster detected: no Raft follower failover is possible; expect a brief API server restart window during binary swap. Worker peer-drain and topologySpreadConstraints evacuation are bypassed for in-place upgrade."
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    let mut excluded_sorted = exclude_cells.to_vec();
+    excluded_sorted.sort();
+    excluded_sorted.dedup();
+    let mut suspended_sorted = suspend_cells.to_vec();
+    suspended_sorted.sort();
+    suspended_sorted.dedup();
+
     let mut steps = Vec::new();
     let mut order = 1usize;
 
@@ -597,11 +700,25 @@ pub fn build_upgrade_plan(
         node_id: None,
         actions: vec![
             format!("verify Raft quorum ({healthy_cp}/{total_cp}, need >= {quorum_needed})"),
+            "run operational pre-flight checks (hostPath, hostname pins, disk, headroom, PDBs, leases, kube-system drift)".to_string(),
             "verify target binary artifact SHA-256".to_string(),
             "checkpoint store snapshot and back up current binary".to_string(),
         ],
     });
     order += 1;
+
+    for cell in &suspended_sorted {
+        steps.push(UpgradeStep {
+            order,
+            role: StepRole::CellSuspend,
+            target: cell.clone(),
+            node_id: None,
+            actions: vec![format!(
+                "suspend Cell '{cell}' via Auto-Sleep before node rollout"
+            )],
+        });
+        order += 1;
+    }
 
     if !workers_only {
         for f in &followers {
@@ -622,13 +739,18 @@ pub fn build_upgrade_plan(
         if let Some(l) = leader_probe {
             let nid = l.status.as_ref().and_then(|s| s.node_id);
             let mut actions = Vec::new();
-            if total_cp > 1 {
+            if topology == ClusterTopology::SingleNode {
+                actions.push(
+                    "single-node mode: brief API restart window (no Raft follower failover)"
+                        .to_string(),
+                );
+            } else if total_cp > 1 {
                 actions.push("step down Raft leadership to an upgraded follower".to_string());
                 actions.push("verify new leader elected and quorum intact".to_string());
             }
             actions.push("stage and atomically swap binary".to_string());
-            actions.push("reload/restart former leader daemon".to_string());
-            actions.push("probe API readiness and cluster quorum health".to_string());
+            actions.push("reload/restart control-plane daemon".to_string());
+            actions.push("probe API readiness and cluster health".to_string());
             steps.push(UpgradeStep {
                 order,
                 role: StepRole::ControlPlaneLeader,
@@ -645,31 +767,55 @@ pub fn build_upgrade_plan(
         sorted_workers.sort();
         sorted_workers.dedup();
         for w in sorted_workers {
+            let actions = if topology == ClusterTopology::SingleNode {
+                vec![
+                    "single-node mode: bypass peer drain and topologySpreadConstraints evacuation (in-place binary swap)".to_string(),
+                    "stage and atomically swap binary and reload agent".to_string(),
+                    "probe node readiness".to_string(),
+                ]
+            } else {
+                vec![
+                    format!("cordon node (taint {UPGRADE_TAINT_KEY}=true:NoSchedule)"),
+                    "drain scheduled pods off node".to_string(),
+                    "stage and atomically swap binary and reload agent".to_string(),
+                    "probe node readiness and uncordon".to_string(),
+                ]
+            };
             steps.push(UpgradeStep {
                 order,
                 role: StepRole::Worker,
                 target: w,
                 node_id: None,
-                actions: vec![
-                    format!("cordon node (taint {UPGRADE_TAINT_KEY}=true:NoSchedule)"),
-                    "drain scheduled pods off node".to_string(),
-                    "stage and atomically swap binary and reload agent".to_string(),
-                    "probe node readiness and uncordon".to_string(),
-                ],
+                actions,
             });
             order += 1;
         }
     }
 
+    for cell in &suspended_sorted {
+        steps.push(UpgradeStep {
+            order,
+            role: StepRole::CellResume,
+            target: cell.clone(),
+            node_id: None,
+            actions: vec![format!("resume suspended Cell '{cell}' after node rollout")],
+        });
+        order += 1;
+    }
+
     UpgradePlan {
         current_version: current_version.to_string(),
         target_version: target_version.to_string(),
+        cluster_topology: topology,
+        single_node_notice,
         quorum_healthy,
         leader_endpoint: leader_probe.map(|p| p.endpoint.clone()),
         leader_node_id: leader_probe.and_then(|p| p.status.as_ref().and_then(|s| s.node_id)),
         total_control_plane: total_cp,
         healthy_control_plane: healthy_cp,
         total_workers: workers.len(),
+        excluded_cells: excluded_sorted,
+        suspended_cells: suspended_sorted,
         warnings,
         steps,
     }
@@ -813,11 +959,16 @@ pub struct StagedUpgradeConfig {
     pub endpoints: Vec<String>,
     pub install_path: PathBuf,
     pub state_dir: PathBuf,
+    pub data_dir: Option<PathBuf>,
     pub health_timeout: Duration,
     pub drain_timeout: Duration,
     pub auto_rollback: bool,
     pub control_plane_only: bool,
     pub workers_only: bool,
+    pub skip_preflight: bool,
+    pub force: bool,
+    pub exclude_cells: Vec<String>,
+    pub suspend_cells: Vec<String>,
 }
 
 /// Executes the staged rolling upgrade plan with a caller-supplied async
@@ -840,6 +991,11 @@ where
                 from_version: cfg.current_version.clone(),
                 target_version: cfg.target_version.clone(),
                 install_path: cfg.install_path.display().to_string(),
+                cluster_topology: None,
+                excluded_cells: cfg.exclude_cells.clone(),
+                suspended_cells: cfg.suspend_cells.clone(),
+                preflight_skipped: cfg.skip_preflight || cfg.force,
+                preflight_findings: Vec::new(),
                 target_artifact: ArtifactVerification {
                     path: cfg.binary.display().to_string(),
                     size_bytes: 0,
@@ -860,21 +1016,29 @@ where
 
     let probes = probe_cluster_nodes(&cfg.endpoints).await;
     let workers = list_cluster_workers(&cfg.endpoints).await;
-    let plan = build_upgrade_plan(
+    let plan = build_upgrade_plan_with_cells(
         &cfg.current_version,
         &cfg.target_version,
         &probes,
         &workers,
         cfg.control_plane_only,
         cfg.workers_only,
+        &cfg.exclude_cells,
+        &cfg.suspend_cells,
     );
 
     let now = unix_now_secs();
+    let bypass_preflight = cfg.skip_preflight || cfg.force;
     let mut state = UpgradeState {
         phase: UpgradePhase::InProgress,
         from_version: cfg.current_version.clone(),
         target_version: cfg.target_version.clone(),
         install_path: cfg.install_path.display().to_string(),
+        cluster_topology: Some(plan.cluster_topology),
+        excluded_cells: plan.excluded_cells.clone(),
+        suspended_cells: plan.suspended_cells.clone(),
+        preflight_skipped: bypass_preflight,
+        preflight_findings: Vec::new(),
         target_artifact: artifact,
         backup_path: None,
         backup_sha256: None,
@@ -895,6 +1059,38 @@ where
         state.updated_unix_secs = unix_now_secs();
         let _ = save_upgrade_state(&cfg.state_dir, &state);
         return Err(Box::new((state, reason)));
+    }
+
+    if !bypass_preflight {
+        let report = run_preflight_checks(
+            &cfg.endpoints,
+            &probes,
+            &workers,
+            cfg.data_dir.as_deref(),
+            PreflightThresholds::default(),
+            &plan.excluded_cells,
+            &plan.suspended_cells,
+        )
+        .await;
+        state.preflight_findings = report.findings.clone();
+        if !report.passed {
+            let summaries: Vec<String> = report
+                .findings
+                .iter()
+                .filter(|f| f.severity == FindingSeverity::Critical)
+                .map(|f| format!("[{}] {}: {}", f.id, f.resource, f.message))
+                .collect();
+            let reason = format!(
+                "operational pre-flight failed with {} critical finding(s): {} (re-run with --force or --skip-preflight to override)",
+                report.critical_count,
+                summaries.join("; ")
+            );
+            state.phase = UpgradePhase::Failed;
+            state.failure_reason = Some(reason.clone());
+            state.updated_unix_secs = unix_now_secs();
+            let _ = save_upgrade_state(&cfg.state_dir, &state);
+            return Err(Box::new((state, reason)));
+        }
     }
 
     // Snapshot leader before mutating anything
@@ -937,10 +1133,33 @@ where
 
     let mut swapped_binary = false;
     let mut cordoned_worker: Option<String> = None;
+    let mut active_suspended_cells: Vec<String> = Vec::new();
 
     for step in plan.steps.iter().filter(|s| s.role != StepRole::Preflight) {
         let step_result: Result<String, String> = async {
             match step.role {
+                StepRole::CellSuspend => {
+                    let dd = cfg.data_dir.as_deref().ok_or_else(|| {
+                        format!(
+                            "cannot suspend cell '{}': data_dir is not configured",
+                            step.target
+                        )
+                    })?;
+                    let status = suspend_cell(dd, &step.target).await?;
+                    active_suspended_cells.push(step.target.clone());
+                    Ok(format!("cell '{}' suspended (state={})", status.name, status.state))
+                }
+                StepRole::CellResume => {
+                    let dd = cfg.data_dir.as_deref().ok_or_else(|| {
+                        format!(
+                            "cannot resume cell '{}': data_dir is not configured",
+                            step.target
+                        )
+                    })?;
+                    let status = resume_cell(dd, &step.target).await?;
+                    active_suspended_cells.retain(|c| c != &step.target);
+                    Ok(format!("cell '{}' resumed (state={})", status.name, status.state))
+                }
                 StepRole::ControlPlaneFollower | StepRole::ControlPlaneLeader => {
                     atomic_swap_binary(&cfg.binary, &cfg.install_path)?;
                     swapped_binary = true;
@@ -950,33 +1169,40 @@ where
                     Ok(format!("upgraded and healthy (role={role_str})"))
                 }
                 StepRole::Worker => {
-                    let api_ep = find_current_leader_endpoint(&cfg.endpoints)
-                        .await
-                        .ok_or_else(|| {
-                            "no healthy control-plane endpoint for worker drain".to_string()
-                        })?;
-                    let ep = Endpoint::parse(&api_ep)
-                        .map_err(|e| format!("invalid control-plane endpoint {api_ep}: {e}"))?;
-                    let mut cli = Client::connect(&ep)
-                        .await
-                        .map_err(|e| format!("connect {api_ep}: {e}"))?;
-                    cordon_node(&mut cli, &step.target)
-                        .await
-                        .map_err(|e| format!("cordon {} failed: {e}", step.target))?;
-                    cordoned_worker = Some(step.target.clone());
-                    let evicted = drain_node(&mut cli, &step.target, cfg.drain_timeout)
-                        .await
-                        .map_err(|e| format!("drain {} failed: {e}", step.target))?;
-                    atomic_swap_binary(&cfg.binary, &cfg.install_path)?;
-                    swapped_binary = true;
-                    on_node_reload(step, false).await?;
-                    uncordon_node(&mut cli, &step.target)
-                        .await
-                        .map_err(|e| format!("uncordon {} failed: {e}", step.target))?;
-                    cordoned_worker = None;
-                    Ok(format!(
-                        "cordoned, drained {evicted} pod(s), upgraded, and uncordoned"
-                    ))
+                    if plan.cluster_topology == ClusterTopology::SingleNode {
+                        atomic_swap_binary(&cfg.binary, &cfg.install_path)?;
+                        swapped_binary = true;
+                        on_node_reload(step, false).await?;
+                        Ok("single-node mode: skipped peer drain (in-place binary swap, topologySpreadConstraints bypassed)".to_string())
+                    } else {
+                        let api_ep = find_current_leader_endpoint(&cfg.endpoints)
+                            .await
+                            .ok_or_else(|| {
+                                "no healthy control-plane endpoint for worker drain".to_string()
+                            })?;
+                        let ep = Endpoint::parse(&api_ep)
+                            .map_err(|e| format!("invalid control-plane endpoint {api_ep}: {e}"))?;
+                        let mut cli = Client::connect(&ep)
+                            .await
+                            .map_err(|e| format!("connect {api_ep}: {e}"))?;
+                        cordon_node(&mut cli, &step.target)
+                            .await
+                            .map_err(|e| format!("cordon {} failed: {e}", step.target))?;
+                        cordoned_worker = Some(step.target.clone());
+                        let evicted = drain_node(&mut cli, &step.target, cfg.drain_timeout)
+                            .await
+                            .map_err(|e| format!("drain {} failed: {e}", step.target))?;
+                        atomic_swap_binary(&cfg.binary, &cfg.install_path)?;
+                        swapped_binary = true;
+                        on_node_reload(step, false).await?;
+                        uncordon_node(&mut cli, &step.target)
+                            .await
+                            .map_err(|e| format!("uncordon {} failed: {e}", step.target))?;
+                        cordoned_worker = None;
+                        Ok(format!(
+                            "cordoned, drained {evicted} pod(s), upgraded, and uncordoned"
+                        ))
+                    }
                 }
                 StepRole::Preflight => Ok("ok".to_string()),
             }
@@ -1024,6 +1250,11 @@ where
                         && let Ok(mut cli) = Client::connect(&ep).await
                     {
                         let _ = uncordon_node(&mut cli, worker).await;
+                    }
+                    if let Some(dd) = cfg.data_dir.as_deref() {
+                        for cell_name in &active_suspended_cells {
+                            let _ = resume_cell(dd, cell_name).await;
+                        }
                     }
                     if rb_ok
                         && matches!(
@@ -1074,8 +1305,12 @@ fn resolve_endpoints(
 }
 
 fn print_plan_text(plan: &UpgradePlan) {
+    let topo = match plan.cluster_topology {
+        ClusterTopology::SingleNode => "single_node",
+        ClusterTopology::MultiNodeHa => "multi_node_ha",
+    };
     println!(
-        "tachyk upgrade plan | {} -> {} | quorum_healthy={} ({}/{}) | workers={}",
+        "tachyk upgrade plan | {} -> {} | topology={topo} | quorum_healthy={} ({}/{}) | workers={}",
         plan.current_version,
         plan.target_version,
         plan.quorum_healthy,
@@ -1083,6 +1318,15 @@ fn print_plan_text(plan: &UpgradePlan) {
         plan.total_control_plane,
         plan.total_workers
     );
+    if let Some(ref notice) = plan.single_node_notice {
+        println!("  NOTICE: {notice}");
+    }
+    if !plan.excluded_cells.is_empty() {
+        println!("  excluded_cells:  {}", plan.excluded_cells.join(", "));
+    }
+    if !plan.suspended_cells.is_empty() {
+        println!("  suspended_cells: {}", plan.suspended_cells.join(", "));
+    }
     if let Some(ref le) = plan.leader_endpoint {
         println!(
             "  leader: {} (node_id={})",
@@ -1107,6 +1351,19 @@ fn print_state_text(state: &UpgradeState) {
         "tachyk upgrade status | phase={:?} | {} -> {} | install_path={}",
         state.phase, state.from_version, state.target_version, state.install_path
     );
+    if let Some(topo) = state.cluster_topology {
+        let label = match topo {
+            ClusterTopology::SingleNode => "single_node",
+            ClusterTopology::MultiNodeHa => "multi_node_ha",
+        };
+        println!("  cluster_topology:  {label}");
+    }
+    if !state.excluded_cells.is_empty() {
+        println!("  excluded_cells:    {}", state.excluded_cells.join(", "));
+    }
+    if !state.suspended_cells.is_empty() {
+        println!("  suspended_cells:   {}", state.suspended_cells.join(", "));
+    }
     println!("  target_sha256:     {}", state.target_artifact.sha256);
     if let Some(ref bp) = state.backup_path {
         println!(
@@ -1136,23 +1393,64 @@ pub async fn run_upgrade_cmd(
     let current_version = env!("CARGO_PKG_VERSION");
 
     match cmd {
+        UpgradeCmd::Preflight {
+            endpoints,
+            output,
+            exclude_cells,
+            suspend_cells,
+            min_free_disk_mib,
+        } => {
+            let eps = resolve_endpoints(endpoints, default_addr)?;
+            let probes = probe_cluster_nodes(&eps).await;
+            let workers = list_cluster_workers(&eps).await;
+            let thresholds = PreflightThresholds {
+                min_free_disk_mib_critical: min_free_disk_mib,
+                min_free_disk_mib_warning: min_free_disk_mib.saturating_mul(4).max(1024),
+                ..PreflightThresholds::default()
+            };
+            let report = run_preflight_checks(
+                &eps,
+                &probes,
+                &workers,
+                Some(data_dir),
+                thresholds,
+                &exclude_cells,
+                &suspend_cells,
+            )
+            .await;
+            match output {
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+                OutputFormat::Text => print_preflight_text(&report),
+            }
+            if !report.passed {
+                return Err(format!(
+                    "upgrade pre-flight failed with {} critical finding(s)",
+                    report.critical_count
+                )
+                .into());
+            }
+        }
         UpgradeCmd::Plan {
             target_version,
             endpoints,
             output,
             control_plane_only,
             workers_only,
+            exclude_cells,
+            suspend_cells,
         } => {
             let eps = resolve_endpoints(endpoints, default_addr)?;
             let probes = probe_cluster_nodes(&eps).await;
             let workers = list_cluster_workers(&eps).await;
-            let plan = build_upgrade_plan(
+            let plan = build_upgrade_plan_with_cells(
                 current_version,
                 &target_version,
                 &probes,
                 &workers,
                 control_plane_only,
                 workers_only,
+                &exclude_cells,
+                &suspend_cells,
             );
             match output {
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&plan)?),
@@ -1175,6 +1473,10 @@ pub async fn run_upgrade_cmd(
             auto_rollback,
             control_plane_only,
             workers_only,
+            skip_preflight,
+            force,
+            exclude_cells,
+            suspend_cells,
             output,
         } => {
             let eps = resolve_endpoints(endpoints, default_addr)?;
@@ -1187,11 +1489,16 @@ pub async fn run_upgrade_cmd(
                 endpoints: eps,
                 install_path,
                 state_dir: st_dir,
+                data_dir: Some(data_dir.to_path_buf()),
                 health_timeout: Duration::from_secs(health_timeout_secs),
                 drain_timeout: Duration::from_secs(drain_timeout_secs),
                 auto_rollback,
                 control_plane_only,
                 workers_only,
+                skip_preflight,
+                force,
+                exclude_cells,
+                suspend_cells,
             };
             let res = execute_staged_upgrade(&cfg, |step, _is_rollback| {
                 let hook = reload_cmd.clone();

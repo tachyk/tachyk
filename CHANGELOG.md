@@ -7,6 +7,10 @@ All notable changes are documented here. Format follows
 ## [Unreleased]
 
 ### Added
+- **Upgrade pre-flight, Cell-aware rollout controls, and explicit single-node mode (`tachyk upgrade`)**:
+  - Added `tachyk upgrade preflight` (`--endpoints`, `--output text|json`, `--min-free-disk-mib`, `--exclude-cell`, `--suspend-cell`) returning structured findings (`id`, `severity`, `resource`, `message`, `remediation`) for `hostPath`/`emptyDir`/hostname-pinned pods, low store disk headroom, worker drain capacity headroom, blocking `PodDisruptionBudget`s (`disruptionsAllowed == 0`), non-default scheduler leases and custom `schedulerName`, and `kube-system` manual drift; wired `tachyk upgrade apply` to fail closed on critical findings unless `--force` or `--skip-preflight` is passed.
+  - Added repeatable `--suspend-cell <name>` (Auto-Sleep pause before rollout and automatic resume after completion or rollback) and `--exclude-cell <name>` (recorded in plan and `upgrade-state.json`) across `tachyk upgrade preflight|plan|apply`.
+  - Added explicit single-node mode detection (`cluster_topology: "single_node"`) in `tachyk upgrade plan|apply` with a transparent API restart-window notice and deadlock-free in-place worker swap for single-node clusters and `topologySpreadConstraints`. See [Zero-Downtime Rolling Upgrades](docs/upgrades.md).
 - Numbered, idempotent, resumable Raft store schema migrations (`1..=N`) in `tachyk-store` (`StoreMigration`, `MigrationRegistry`, `system/schema_version` counter, automatic CRC32/SHA-256 verified `pre-migration-*` / `pre-upgrade-*` rollback snapshots) and `tachyk migrate schema <status|plan|apply>` CLI subcommands (see `docs/migrations.md`).
 
 ### Added
