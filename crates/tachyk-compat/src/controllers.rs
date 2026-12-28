@@ -2486,18 +2486,22 @@ fn sync_daemonset_controller_revision(
 }
 
 /// Builds the strategic merge patch stored in a DaemonSet ControllerRevision's `data` field,
-/// matching Kubernetes `pkg/controller/daemon/update.go:getPatch(ds)` byte-for-byte.
+/// matching Kubernetes 1.38 `pkg/controller/daemon/update.go:getPatch(ds)` byte-for-byte.
+/// Note: in Kubernetes 1.38 (Go 1.24+), `metav1.ObjectMeta.CreationTimestamp` carries
+/// `json:"creationTimestamp,omitempty,omitzero"`, so zero/null `creationTimestamp` is omitted
+/// when marshaling `ds.Spec.Template`, whereas `corev1.Container.Resources` is a value struct
+/// without `omitzero` and always marshals as `"resources":{}`.
 fn daemonset_revision_patch(template: &Value) -> Value {
     let mut patched = template.clone();
     if let Some(tmap) = patched.as_object_mut() {
         tmap.insert("$patch".to_string(), Value::String("replace".to_string()));
-        let md = tmap
-            .entry("metadata".to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(md_map) = md.as_object_mut() {
-            md_map
-                .entry("creationTimestamp".to_string())
-                .or_insert(Value::Null);
+        if let Some(md_map) = tmap.get_mut("metadata").and_then(Value::as_object_mut) {
+            let omit_ts = md_map
+                .get("creationTimestamp")
+                .is_some_and(|v| v.is_null() || v.as_str() == Some(""));
+            if omit_ts {
+                md_map.remove("creationTimestamp");
+            }
         }
         if let Some(spec_map) = tmap.get_mut("spec").and_then(Value::as_object_mut) {
             for field in ["containers", "initContainers", "ephemeralContainers"] {
@@ -5070,7 +5074,20 @@ mod tests {
         assert!(
             revs1[0].1["data"]["spec"]["template"]["metadata"]
                 .as_object()
-                .is_some_and(|m| m.get("creationTimestamp") == Some(&Value::Null))
+                .is_some_and(|m| !m.contains_key("creationTimestamp")),
+            "Kubernetes 1.38 omits zero creationTimestamp via omitzero"
+        );
+        // Verify daemonset_revision_patch strips explicit null creationTimestamp too.
+        let with_null_ts = json!({
+            "metadata": { "creationTimestamp": null, "labels": { "daemonset-name": "daemon-set" } },
+            "spec": {
+                "containers": [{ "name": "app", "image": "httpd:2.4", "ports": [{ "containerPort": 9376 }] }]
+            }
+        });
+        let patch_bytes = serde_json::to_string(&daemonset_revision_patch(&with_null_ts)).unwrap();
+        assert_eq!(
+            patch_bytes,
+            r#"{"spec":{"template":{"$patch":"replace","metadata":{"labels":{"daemonset-name":"daemon-set"}},"spec":{"containers":[{"image":"httpd:2.4","name":"app","ports":[{"containerPort":9376}],"resources":{}}]}}}}"#
         );
         assert_eq!(
             revs1[0].1["data"]["spec"]["template"]["spec"]["containers"][0]["resources"],
