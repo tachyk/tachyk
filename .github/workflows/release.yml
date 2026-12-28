@@ -35,10 +35,21 @@ jobs:
           mkdir "$name"
           cp target/${{ matrix.target }}/release/tachyk LICENSE NOTICE README.md "$name"/
           tar -czf "$name.tar.gz" "$name"
+      - name: install packaging tools
+        run: |
+          cargo install cargo-deb --version 3.8.0 --locked
+          cargo install cargo-generate-rpm --version 0.21.1 --locked
+      - name: build deb and rpm packages
+        working-directory: crates/tachyk-cli
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          cargo deb --no-build --locked --target ${{ matrix.target }} --deb-version "$version" --output ../..
+          cargo generate-rpm --target ${{ matrix.target }} --payload-compress gzip --set-metadata "version = \"$version\"" -o ../..
+          ls -l ../../*.deb ../../*.rpm
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: sign
         run: |
-          for f in tachyk-*.tar.gz; do
+          for f in tachyk-*.tar.gz tachyk*.deb tachyk*.rpm; do
             cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -46,6 +57,8 @@ jobs:
           name: linux-${{ matrix.arch }}
           path: |
             *.tar.gz
+            *.deb
+            *.rpm
             *.sigstore.json
 
   publish:
@@ -62,7 +75,7 @@ jobs:
           pattern: linux-*
           merge-multiple: true
           path: dist-release
-      - run: cd dist-release && sha256sum *.tar.gz > SHA256SUMS
+      - run: cd dist-release && sha256sum ./*.tar.gz ./*.deb ./*.rpm > SHA256SUMS
       - name: sbom
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
@@ -99,6 +112,8 @@ jobs:
         with:
           subject-path: |
             dist-release/*.tar.gz
+            dist-release/*.deb
+            dist-release/*.rpm
             dist-release/SHA256SUMS
             dist-release/*.spdx.json
             dist-release/*.cdx.json
@@ -106,7 +121,7 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         working-directory: dist-release
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes ./*.tar.gz ./SHA256SUMS ./*.spdx.json ./*.cdx.json ./*.intoto.jsonl ./*.sigstore.json
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes ./*.tar.gz ./*.deb ./*.rpm ./SHA256SUMS ./*.spdx.json ./*.cdx.json ./*.intoto.jsonl ./*.sigstore.json
 
   build-macos:
     runs-on: macos-latest
@@ -247,3 +262,54 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         working-directory: dist-darwin
         run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber ./*.tar.gz ./SHA256SUMS-darwin ./*.cdx.json ./*-darwin.intoto.jsonl ./*.sigstore.json
+
+  publish-packages:
+    needs: [publish, publish-macos]
+    if: always() && needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: download published checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist-packages
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir dist-packages --pattern SHA256SUMS --pattern SHA256SUMS-darwin || true
+          ls -l dist-packages
+      - name: render package metadata
+        id: render
+        run: |
+          if [ ! -s dist-packages/SHA256SUMS ]; then
+            echo "::error::SHA256SUMS is missing from the release"
+            exit 1
+          fi
+          if [ ! -s dist-packages/SHA256SUMS-darwin ]; then
+            echo "macOS checksums are not published; skipping Homebrew formula upload"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cat dist-packages/SHA256SUMS-darwin >> dist-packages/SHA256SUMS
+          cargo xtask render-packages --version "$GITHUB_REF_NAME" --checksums dist-packages/SHA256SUMS
+          cp packaging/homebrew/tachyk.rb dist-packages/tachyk.rb
+          cp packaging/install.sh dist-packages/install.sh
+          cp flake.nix dist-packages/flake.nix
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: steps.render.outputs.skip != 'true'
+      - name: sign package metadata
+        if: steps.render.outputs.skip != 'true'
+        working-directory: dist-packages
+        run: |
+          for f in tachyk.rb install.sh flake.nix; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+          done
+      - name: upload package metadata
+        if: steps.render.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: dist-packages
+        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber ./tachyk.rb ./install.sh ./flake.nix ./*.sigstore.json

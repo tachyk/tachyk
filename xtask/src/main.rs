@@ -11,12 +11,16 @@
 //!   gate Kubescape and kube-bench JSON reports.
 //! - `cargo xtask dashboards-check`: validate `dashboards/*.json` and verify
 //!   that every referenced `tachyk_*` metric is declared in `crates/`.
+//! - `cargo xtask render-packages --version <v> --checksums <file>`:
+//!   update Homebrew, Nix, Debian, and RPM metadata from `SHA256SUMS`.
+//! - `cargo xtask packages-check`: validate packaging files and the installer.
 
 mod apiauth;
 mod changes;
 mod dashboards;
 mod docs;
 mod hygiene;
+mod packages;
 mod scanreport;
 mod terraform;
 
@@ -26,7 +30,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo xtask <check|hygiene [dir]|docs-check|ci-scope|api-auth-check|terraform-manifest|dashboards-check>";
+const USAGE: &str = "usage: cargo xtask <check|hygiene [dir]|docs-check|ci-scope|api-auth-check|terraform-manifest|dashboards-check|render-packages|packages-check>";
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -88,6 +92,7 @@ fn run_check(root: &Path) -> bool {
     ok &= run_hygiene(root);
     ok &= run_docs_check(root);
     ok &= dashboards::check(root);
+    ok &= packages::check(root);
     println!("check: {}", if ok { "passed" } else { "FAILED" });
     ok
 }
@@ -221,6 +226,8 @@ fn main() -> ExitCode {
         Some("ci-scope") => run_ci_scope(&root),
         Some("terraform-manifest") => run_terraform_manifest(&root, &args[1..]),
         Some("dashboards-check") => dashboards::check(&root),
+        Some("packages-check") => packages::check(&root),
+        Some("render-packages") => packages::render_packages(&root, &args[1..]),
         Some("api-auth-check") => apiauth::check(&args[1..]),
         Some("scan-report") => match (args.get(1).map(String::as_str), args.get(2)) {
             (Some("kubescape"), Some(path)) => scanreport::kubescape(path),

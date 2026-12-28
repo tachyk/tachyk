@@ -7,6 +7,7 @@ All notable changes are documented here. Format follows
 ## [Unreleased]
 
 ### Added
+- **Package-manager distribution**: Homebrew formula (`packaging/homebrew/tachyk.rb`) for macOS and Linux release tarballs, Debian and RPM packages built by the release workflow for amd64/arm64 and x86_64/aarch64, a systemd unit (`packaging/systemd/tachyk.service`), a Nix flake for `x86_64-linux`, `aarch64-linux`, `x86_64-darwin`, and `aarch64-darwin`, and a POSIX install script (`packaging/install.sh`) that verifies SHA-256 checksums and optionally verifies the Cosign keyless bundle of the checksum file. `cargo xtask render-packages --version <v> --checksums <file>` updates the formula, flake version, and package metadata from `SHA256SUMS`. See [Installation](docs/installation.md).
 - **Strict Multi-Tenancy Enforcement (`ResourceQuota`, `LimitRange`, Pod Security Standards, and Hard Namespace Isolation)**:
   - Completed admission-time `ResourceQuota` enforcement for creates and updates (`PUT`/`PATCH`) across Pods (including `initContainers` effective totals), PVCs (`requests.storage` and per-StorageClass limits), Services, Secrets, and ConfigMaps with standard `403 Forbidden` responses and live `status.used` accounting on creation, deletion, and Pod termination.
   - Extended `LimitRange` admission to cover `Container`, `Pod`, and `PersistentVolumeClaim` scopes with `default`/`defaultRequest` mutation prior to quota evaluation and `min`, `max`, and `maxLimitRequestRatio` bounds enforcement.

@@ -1,0 +1,10 @@
+Package: tachyk
+Version: 0.3.0
+Section: admin
+Priority: optional
+Architecture: any
+Maintainer: tachyk Contributors <maintainers@tachyk.dev>
+Homepage: https://tachyk.dev
+Description: RAM-first, Kubernetes-compatible container orchestrator
+ tachyk stores cluster state in memory, persists it with an asynchronous
+ write-ahead log, and serves a Kubernetes-compatible HTTP API.
