@@ -6,6 +6,7 @@ mod autoscaler_cli;
 mod backup_cli;
 mod cell_cli;
 mod dev_cli;
+mod doctor_baseline;
 mod doctor_cli;
 mod dr_cli;
 mod migrate_cli;
@@ -902,6 +903,18 @@ enum Commands {
         /// Exit non-zero on warnings as well as failures.
         #[arg(long)]
         strict: bool,
+        /// Capture a JSON cluster health baseline snapshot and write it atomically to this path.
+        #[arg(long, value_name = "PATH", conflicts_with = "compare")]
+        baseline: Option<PathBuf>,
+        /// Compare the live cluster against a baseline snapshot written by --baseline.
+        #[arg(long, value_name = "BASELINE_PATH")]
+        compare: Option<PathBuf>,
+        /// With --compare: file with one regular expression per line matching finding IDs of known pre-existing failures.
+        #[arg(long, value_name = "PATH", requires = "compare")]
+        allowlist: Option<PathBuf>,
+        /// With --compare: output format, text | json (defaults to --format).
+        #[arg(long, value_name = "FORMAT", requires = "compare")]
+        output: Option<String>,
     },
     /// Generate an anonymized, deterministic diagnostic .tar.gz support bundle.
     SupportBundle {
@@ -2283,8 +2296,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             format,
             api,
             strict,
+            baseline,
+            compare,
+            allowlist,
+            output,
         } => {
-            doctor_cli::run_doctor(doctor_cli::DoctorOptions {
+            let opts = doctor_cli::DoctorOptions {
                 format,
                 data_dir: explicit_data_dir(&cli.data_dir),
                 api,
@@ -2292,8 +2309,29 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 tls_ca: cli.tls_ca.clone(),
                 tls_cert: cli.tls_cert.clone(),
                 tls_key: cli.tls_key.clone(),
-            })
-            .await?;
+            };
+            if baseline.is_some() || compare.is_some() {
+                let code = doctor_baseline::run(
+                    &opts,
+                    &doctor_baseline::BaselineOptions {
+                        baseline,
+                        compare,
+                        allowlist,
+                        output,
+                    },
+                )
+                .await?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            } else {
+                if allowlist.is_some() || output.is_some() {
+                    return Err(
+                        "--allowlist and --output are only valid together with --compare".into(),
+                    );
+                }
+                doctor_cli::run_doctor(opts).await?;
+            }
         }
         Commands::SupportBundle {
             output,
