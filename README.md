@@ -5,6 +5,7 @@
 [![Release](https://img.shields.io/github/v/release/tachyk/tachyk)](https://github.com/tachyk/tachyk/releases)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/18816/badge)](https://www.bestpractices.dev/projects/18816)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/tachyk/tachyk/badge)](https://scorecard.dev/viewer/?uri=github.com/tachyk/tachyk)
+[![Helm compatibility](https://github.com/tachyk/tachyk/actions/workflows/helm-matrix.yml/badge.svg)](https://github.com/tachyk/tachyk/actions/workflows/helm-matrix.yml)
 
 RAM-first, Kubernetes-compatible container orchestrator in Rust.
 
@@ -306,6 +307,7 @@ cargo xtask docs-check  # documentation drift gate
 - [Raft High Availability](docs/raft-ha.md)
 - [Zero-Downtime Rolling Upgrades](docs/upgrades.md) (`tachyk upgrade plan`, `apply`, `status`, and `rollback` with automatic rollback)
 - [GitOps Compatibility (Argo CD, Flux, and Helm)](docs/gitops.md)
+- [Helm Compatibility Matrix](docs/helm-compatibility.md) (Top-20 Helm charts installed, verified, and uninstalled with real Helm against live `tachyk` API servers by `cargo xtask helm-matrix`)
 - [Scheduler](docs/scheduler.md)
 - [Networking](docs/networking.md)
 - [Pod-to-Pod mTLS and SPIFFE Workload Identity](docs/spiffe-mtls.md) (built-in SPIFFE CA, automatic `/var/run/secrets/spiffe.io` X.509-SVID & JWT-SVID projection, atomic pre-half-TTL rotation, and TLS 1.3 mTLS verifiers)
