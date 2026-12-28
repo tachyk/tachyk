@@ -199,6 +199,24 @@ jobs:
         with:
           python-version: "3.12"
 
+      # The actions/setup-python build links the sqlite3 module against the
+      # system libsqlite3.so.0, which is not installed on the self-hosted
+      # runners. Provide the library from the Debian package without root.
+      - name: Provide libsqlite3 for Python
+        env:
+          LIBSQLITE3_DEB: https://deb.debian.org/debian/pool/main/s/sqlite3/libsqlite3-0_3.40.1-2+deb12u2_amd64.deb
+          LIBSQLITE3_SHA256: a8d78b40e9b4e422224aeebfe0e4dfc243f6acf3532490b0c05480d4283d41e2
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/libsqlite3"
+          mkdir -p "$dir"
+          curl -fsSL --retry 5 -o "$dir/libsqlite3.deb" "$LIBSQLITE3_DEB"
+          echo "${LIBSQLITE3_SHA256}  $dir/libsqlite3.deb" | sha256sum -c -
+          (cd "$dir" && ar x libsqlite3.deb && tar -xJf data.tar.xz)
+          libdir="$dir/usr/lib/x86_64-linux-gnu"
+          echo "LD_LIBRARY_PATH=$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          LD_LIBRARY_PATH="$libdir" python3 -c 'import sqlite3; print(sqlite3.sqlite_version)'
+
       - name: Install Schemathesis
         run: python3 -m pip install --disable-pip-version-check --require-hashes -r .github/workflows/schemathesis-requirements.txt
 
