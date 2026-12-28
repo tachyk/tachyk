@@ -13,7 +13,7 @@ permissions:
 jobs:
   fuzz:
     name: ClusterFuzzLite (${{ matrix.sanitizer }})
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     permissions:
       contents: read
     concurrency:

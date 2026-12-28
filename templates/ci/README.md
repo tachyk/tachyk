@@ -22,6 +22,7 @@ issue and pull request templates of this repository.
 | `serve-args` | empty | Extra arguments appended to `tachyk serve`. |
 | `verify-signature` | `true` | Verify the Cosign signature of `SHA256SUMS`. |
 | `keep-running` | `false` | Leave the smoke-tested server running until the job ends. |
+| `runs-on` | `["self-hosted", "Linux", "X64", "hetzner", "tachyk"]` | JSON array of runner labels for the deploy job. |
 
 | Output | Description |
 | --- | --- |
