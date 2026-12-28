@@ -154,6 +154,8 @@ pub struct HttpShimConfig {
     pub multi_tenancy_isolation: bool,
     /// Built-in local-path CSI provisioner and VolumeSnapshot controller configuration.
     pub local_storage: LocalStorageConfig,
+    /// Optional SIEM audit log streaming dispatcher (`None` when disabled).
+    pub audit_stream: Option<Arc<crate::audit_stream::AuditStreamDispatcher>>,
 }
 
 impl Default for HttpShimConfig {
@@ -172,6 +174,7 @@ impl Default for HttpShimConfig {
             wg_mesh: None,
             multi_tenancy_isolation: false,
             local_storage: LocalStorageConfig::default(),
+            audit_stream: None,
         }
     }
 }
@@ -1213,6 +1216,7 @@ impl ShimMetrics {
         hub: &WatchHub,
         wg_mesh: Option<&Arc<tachyk_net::wg_mesh::WgMeshRegistry>>,
         storage: &LocalStorageController,
+        audit_stream: Option<&Arc<crate::audit_stream::AuditStreamDispatcher>>,
     ) -> String {
         let mut out = String::with_capacity(1024);
         out.push_str("# HELP tachyk_http_requests_total Total HTTP requests handled by the Kubernetes API shim.\n");
@@ -1560,6 +1564,11 @@ impl ShimMetrics {
         out.push_str(&tachyk_store::backup::render_prometheus_metrics(
             tachyk_store::backup::backup_metrics_snapshot(),
         ));
+        if let Some(audit) = audit_stream {
+            out.push_str(&audit.metrics().render_prometheus());
+        } else {
+            out.push_str(&crate::audit_stream::render_empty_prometheus_metrics());
+        }
         out
     }
 }
@@ -1837,8 +1846,9 @@ where
             biased;
             () = &mut shutdown => break,
             res = listener.accept() => {
-                if let Ok((stream, _)) = res {
+                if let Ok((stream, peer_addr)) = res {
                     let _ = stream.set_nodelay(true);
+                    let peer_ip: Option<Arc<str>> = Some(Arc::<str>::from(peer_addr.ip().to_string()));
                     let st = Arc::clone(&state);
                     let explicit_acc = explicit_tls_acceptor.clone();
                     let auto_acc = auto_tls_acceptor.clone();
@@ -1860,11 +1870,13 @@ where
                                     .and_then(|certs| certs.first())
                                     .and_then(|der| extract_cn_from_der(der.as_ref()))
                                     .map(Arc::<str>::from);
+                                let peer_ip = peer_ip.clone();
                                 let svc = service_fn(move |req: Request<Incoming>| {
                                     let st = Arc::clone(&st);
                                     let peer = peer_subject.clone();
+                                    let ip = peer_ip.clone();
                                     async move {
-                                        Ok::<_, Infallible>(handle_request(req, st, peer).await)
+                                        Ok::<_, Infallible>(handle_request(req, st, peer, ip).await)
                                     }
                                 });
                                 let _ = builder
@@ -1880,10 +1892,12 @@ where
                             );
                             if is_tls {
                                 if let Ok(tls_stream) = auto_acc.accept(stream).await {
+                                    let peer_ip = peer_ip.clone();
                                     let svc = service_fn(move |req: Request<Incoming>| {
                                         let st = Arc::clone(&st);
+                                        let ip = peer_ip.clone();
                                         async move {
-                                            Ok::<_, Infallible>(handle_request(req, st, None).await)
+                                            Ok::<_, Infallible>(handle_request(req, st, None, ip).await)
                                         }
                                     });
                                     let _ = builder
@@ -1894,10 +1908,12 @@ where
                                         .await;
                                 }
                             } else {
+                                let peer_ip = peer_ip.clone();
                                 let svc = service_fn(move |req: Request<Incoming>| {
                                     let st = Arc::clone(&st);
+                                    let ip = peer_ip.clone();
                                     async move {
-                                        Ok::<_, Infallible>(handle_request(req, st, None).await)
+                                        Ok::<_, Infallible>(handle_request(req, st, None, ip).await)
                                     }
                                 });
                                 let _ = builder
@@ -2093,15 +2109,160 @@ async fn handle_request(
     req: Request<Incoming>,
     state: Arc<ShimState>,
     peer_subject: Option<Arc<str>>,
+    peer_ip: Option<Arc<str>>,
 ) -> Response<ShimBody> {
     let start = Instant::now();
     let method = req.method().clone();
     let path = normalize_request_path(req.uri().path()).to_string();
     let resource = classify_resource_label(&path);
-    let resp = dispatch_request(req, Arc::clone(&state), peer_subject).await;
+
+    let audit_ctx = state.config.audit_stream.as_ref().and_then(|dispatcher| {
+        let query_str = req.uri().query().unwrap_or("");
+        let is_watch = query_str.contains("watch=true") || query_str.contains("watch=1");
+        let parsed = parse_resource_route(&path);
+        let (object_ref, has_name, subresource) = match parsed {
+            Some(r) => {
+                let (api_group, api_version) = split_group_version(&r.group);
+                let obj = crate::audit_stream::AuditObjectReference {
+                    resource: r.plural.to_string(),
+                    namespace: r.namespace.map(str::to_string),
+                    name: r.name.map(str::to_string),
+                    api_group,
+                    api_version,
+                    subresource: r.subresource.map(str::to_string),
+                };
+                (Some(obj), r.name.is_some(), r.subresource)
+            }
+            None => (None, false, None),
+        };
+        let verb =
+            crate::audit_stream::map_k8s_audit_verb(&method, has_name, is_watch, subresource);
+        let username = if let Some(auth) = state.config.auth.as_ref() {
+            authenticate_request(&req, auth, &state.token_signer, peer_subject.as_deref())
+                .unwrap_or_else(|| "system:anonymous".to_string())
+        } else {
+            peer_subject
+                .as_deref()
+                .unwrap_or("system:anonymous")
+                .to_string()
+        };
+        let groups = if username == "system:anonymous" {
+            vec!["system:unauthenticated".to_string()]
+        } else {
+            vec!["system:authenticated".to_string()]
+        };
+        let level =
+            dispatcher
+                .policy()
+                .evaluate(verb, object_ref.as_ref(), &username, &groups, &path);
+        if level == crate::audit_stream::AuditLevel::None {
+            return None;
+        }
+        let raw_uri = req
+            .uri()
+            .path_and_query()
+            .map_or(path.as_str(), |pq| pq.as_str());
+        let request_uri = crate::audit_stream::redact_uri(raw_uri);
+        let user_agent = req
+            .headers()
+            .get(hyper::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let received_ts = crate::audit_stream::rfc3339_micros_now();
+        Some((
+            Arc::clone(dispatcher),
+            level,
+            verb,
+            username,
+            groups,
+            request_uri,
+            user_agent,
+            object_ref,
+            received_ts,
+        ))
+    });
+
+    let mut captured_req_body: Option<Bytes> = None;
+    let capture_slot = if audit_ctx
+        .as_ref()
+        .is_some_and(|(_, lvl, ..)| *lvl >= crate::audit_stream::AuditLevel::Request)
+    {
+        Some(&mut captured_req_body)
+    } else {
+        None
+    };
+
+    let resp = dispatch_request(req, Arc::clone(&state), peer_subject, capture_slot).await;
     state
         .metrics
         .record(&method, resource, resp.status(), start.elapsed());
+
+    if let Some((
+        dispatcher,
+        level,
+        verb,
+        username,
+        groups,
+        request_uri,
+        user_agent,
+        object_ref,
+        request_received_timestamp,
+    )) = audit_ctx
+    {
+        let resource_hint = object_ref.as_ref().map(|r| r.resource.as_str());
+        let request_object = if level >= crate::audit_stream::AuditLevel::Request {
+            captured_req_body
+                .as_deref()
+                .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+                .map(|v| crate::audit_stream::redact_k8s_object(v, resource_hint))
+        } else {
+            None
+        };
+        let response_object = if level == crate::audit_stream::AuditLevel::RequestResponse {
+            if let ShimBody::Full(Some(bytes)) = resp.body() {
+                serde_json::from_slice::<Value>(bytes)
+                    .ok()
+                    .map(|v| crate::audit_stream::redact_k8s_object(v, resource_hint))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let status_code = resp.status().as_u16();
+        let status_str = if status_code < 400 {
+            "Success".to_string()
+        } else {
+            "Failure".to_string()
+        };
+        let reason = resp.status().canonical_reason().map(str::to_string);
+        let source_ips = peer_ip.map(|ip| vec![ip.to_string()]).unwrap_or_default();
+        let event = crate::audit_stream::AuditEvent {
+            kind: "Event".to_string(),
+            api_version: "audit.k8s.io/v1".to_string(),
+            level,
+            audit_id: crate::audit_stream::next_audit_id(),
+            stage: "ResponseComplete".to_string(),
+            request_uri,
+            verb: verb.to_string(),
+            user: crate::audit_stream::AuditUserInfo { username, groups },
+            source_ips,
+            user_agent,
+            object_ref,
+            response_status: Some(crate::audit_stream::AuditResponseStatus {
+                code: status_code,
+                status: status_str,
+                reason,
+            }),
+            request_received_timestamp,
+            stage_timestamp: crate::audit_stream::rfc3339_micros_now(),
+            request_object,
+            response_object,
+            annotations: None,
+        };
+        dispatcher.record(event);
+    }
+
     resp
 }
 
@@ -2634,6 +2795,7 @@ async fn dispatch_request(
     req: Request<Incoming>,
     state: Arc<ShimState>,
     peer_subject: Option<Arc<str>>,
+    audit_req_body: Option<&mut Option<Bytes>>,
 ) -> Response<ShimBody> {
     let version = req.version();
     let keep_alive = wants_keep_alive(&req);
@@ -2675,6 +2837,7 @@ async fn dispatch_request(
                     &state.watch_hub,
                     state.config.wg_mesh.as_ref(),
                     &state.storage,
+                    state.config.audit_stream.as_ref(),
                 );
                 return text_response(
                     StatusCode::OK,
@@ -3243,6 +3406,9 @@ async fn dispatch_request(
                     version,
                     keep_alive,
                 );
+            }
+            if let Some(slot) = audit_req_body {
+                *slot = Some(b.clone());
             }
             b
         }

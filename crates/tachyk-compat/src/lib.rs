@@ -1,5 +1,6 @@
 pub mod admission;
 mod api_machinery;
+pub mod audit_stream;
 mod auth_review;
 pub mod autoscaler;
 mod bootstrap;
