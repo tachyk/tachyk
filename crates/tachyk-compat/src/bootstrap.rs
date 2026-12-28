@@ -275,6 +275,51 @@ pub(crate) fn bootstrap_cluster_resources(store: &Store) {
     }
     ensure_extension_apiserver_auth_configmap(store);
 
+    // Bootstrap built-in RBAC roles required by aggregated API servers (e.g. sample-apiserver).
+    let ext_auth_role_key = "k8s/rbac.authorization.k8s.io/v1/roles/kube-system/extension-apiserver-authentication-reader";
+    let ext_auth_role = json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {
+            "name": "extension-apiserver-authentication-reader",
+            "namespace": "kube-system",
+            "uid": synthetic_uid("role:kube-system:extension-apiserver-authentication-reader"),
+            "creationTimestamp": ts,
+        },
+        "rules": [{
+            "apiGroups": [""],
+            "resources": ["configmaps"],
+            "resourceNames": ["extension-apiserver-authentication"],
+            "verbs": ["get", "list", "watch"]
+        }]
+    });
+    put_if_missing_local(store, ext_auth_role_key, ext_auth_role);
+
+    let auth_delegator_key =
+        "k8s/rbac.authorization.k8s.io/v1/clusterroles/_cluster/system:auth-delegator";
+    let auth_delegator_role = json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "ClusterRole",
+        "metadata": {
+            "name": "system:auth-delegator",
+            "uid": synthetic_uid("clusterrole:system:auth-delegator"),
+            "creationTimestamp": ts,
+        },
+        "rules": [
+            {
+                "apiGroups": ["authentication.k8s.io"],
+                "resources": ["tokenreviews"],
+                "verbs": ["create"]
+            },
+            {
+                "apiGroups": ["authorization.k8s.io"],
+                "resources": ["subjectaccessreviews"],
+                "verbs": ["create"]
+            }
+        ]
+    });
+    put_if_missing_local(store, auth_delegator_key, auth_delegator_role);
+
     // Bootstrap built-in Kubernetes system PriorityClasses.
     for (pc_name, pc_value, pc_desc) in [
         (
@@ -1091,5 +1136,24 @@ mod tests {
                 .unwrap();
         assert_eq!(projected["status"]["capacity"]["example.com/foo"], "5");
         assert_eq!(projected["status"]["allocatable"]["example.com/foo"], "5");
+    }
+
+    #[test]
+    fn bootstrap_creates_aggregator_rbac_roles() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        bootstrap_cluster_resources(&store);
+        let role = store
+            .get(b"k8s/rbac.authorization.k8s.io/v1/roles/kube-system/extension-apiserver-authentication-reader")
+            .expect("extension-apiserver-authentication-reader Role must be bootstrapped");
+        let role_val: Value = serde_json::from_slice(&role.value).unwrap();
+        assert_eq!(role_val["kind"], "Role");
+        assert_eq!(role_val["metadata"]["namespace"], "kube-system");
+
+        let cr = store
+            .get(b"k8s/rbac.authorization.k8s.io/v1/clusterroles/_cluster/system:auth-delegator")
+            .expect("system:auth-delegator ClusterRole must be bootstrapped");
+        let cr_val: Value = serde_json::from_slice(&cr.value).unwrap();
+        assert_eq!(cr_val["kind"], "ClusterRole");
     }
 }
