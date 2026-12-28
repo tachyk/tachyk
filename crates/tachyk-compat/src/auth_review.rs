@@ -151,6 +151,7 @@ impl TokenSigner {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn sign_sa_token(
         &self,
         namespace: &str,
@@ -158,6 +159,32 @@ impl TokenSigner {
         sa_uid: &str,
         pod_name: Option<&str>,
         pod_uid: Option<&str>,
+        audience: Option<&str>,
+        expiration_seconds: Option<i64>,
+    ) -> String {
+        self.sign_sa_token_with_node(
+            namespace,
+            sa_name,
+            sa_uid,
+            pod_name,
+            pod_uid,
+            None,
+            None,
+            audience,
+            expiration_seconds,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sign_sa_token_with_node(
+        &self,
+        namespace: &str,
+        sa_name: &str,
+        sa_uid: &str,
+        pod_name: Option<&str>,
+        pod_uid: Option<&str>,
+        node_name: Option<&str>,
+        node_uid: Option<&str>,
         audience: Option<&str>,
         expiration_seconds: Option<i64>,
     ) -> String {
@@ -189,6 +216,18 @@ impl TokenSigner {
                 json!({
                     "name": pn,
                     "uid": pod_uid.unwrap_or(""),
+                }),
+            );
+        }
+        if let Some(nn) = node_name
+            && !nn.is_empty()
+            && let Some(obj) = k8s_claim.as_object_mut()
+        {
+            obj.insert(
+                "node".to_string(),
+                json!({
+                    "name": nn,
+                    "uid": node_uid.unwrap_or(""),
                 }),
             );
         }
@@ -250,7 +289,19 @@ pub(crate) fn format_rfc3339_unix(secs: i64) -> String {
 }
 
 /// Handles `POST /api/v1/namespaces/{ns}/serviceaccounts/{name}/token` (`authentication.k8s.io/v1` `TokenRequest`).
+#[cfg(test)]
 pub(crate) fn build_token_request_response(
+    signer: &TokenSigner,
+    namespace: &str,
+    sa_name: &str,
+    sa_uid: &str,
+    req_body: &Value,
+) -> Result<Value, String> {
+    build_token_request_response_with_store(None, signer, namespace, sa_name, sa_uid, req_body)
+}
+
+pub(crate) fn build_token_request_response_with_store(
+    store: Option<&Store>,
     signer: &TokenSigner,
     namespace: &str,
     sa_name: &str,
@@ -310,6 +361,29 @@ pub(crate) fn build_token_request_response(
                 "pod".to_string(),
                 json!({ "name": ref_name, "uid": ref_uid }),
             );
+            if let Some(st) = store {
+                let pod_key = format!("k8s/v1/pods/{namespace}/{ref_name}");
+                if let Some(pe) = st.get(pod_key.as_bytes())
+                    && let Ok(pod_val) = serde_json::from_slice::<Value>(&pe.value)
+                    && let Some(nn) = pod_val
+                        .get("spec")
+                        .and_then(|s| s.get("nodeName"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                {
+                    let nuid = st
+                        .get(format!("k8s/v1/nodes/_cluster/{nn}").as_bytes())
+                        .and_then(|ne| serde_json::from_slice::<Value>(&ne.value).ok())
+                        .and_then(|nv| {
+                            nv.get("metadata")
+                                .and_then(|m| m.get("uid"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_default();
+                    obj.insert("node".to_string(), json!({ "name": nn, "uid": nuid }));
+                }
+            }
         }
     }
 
@@ -492,6 +566,24 @@ pub(crate) fn evaluate_token_review(
             extra.insert(
                 "authentication.kubernetes.io/pod-uid".to_string(),
                 json!([puid]),
+            );
+        }
+    }
+    if let Some(node) = k8s_claim.and_then(|k| k.get("node")) {
+        if let Some(nname) = node.get("name").and_then(Value::as_str)
+            && !nname.is_empty()
+        {
+            extra.insert(
+                "authentication.kubernetes.io/node-name".to_string(),
+                json!([nname]),
+            );
+        }
+        if let Some(nuid) = node.get("uid").and_then(Value::as_str)
+            && !nuid.is_empty()
+        {
+            extra.insert(
+                "authentication.kubernetes.io/node-uid".to_string(),
+                json!([nuid]),
             );
         }
     }
@@ -1295,5 +1387,37 @@ mod tests {
         )
         .expect("evaluate SAR");
         assert_eq!(res["status"]["allowed"], true);
+    }
+
+    #[test]
+    fn token_review_includes_node_name_and_node_uid_extra_info() {
+        let signer = TokenSigner::new_with_issuer(
+            "https://kubernetes.default.svc.cluster.local".to_string(),
+        );
+        let jwt = signer.sign_sa_token_with_node(
+            "svcaccounts-1",
+            "default",
+            "sa-uid-1",
+            Some("pod-1"),
+            Some("pod-uid-1"),
+            Some("worker-node-2"),
+            Some("node-uid-2"),
+            None,
+            Some(3600),
+        );
+        let review = evaluate_token_review(&signer, &json!({ "spec": { "token": jwt } })).unwrap();
+        assert_eq!(review["status"]["authenticated"], true);
+        assert_eq!(
+            review["status"]["user"]["extra"]["authentication.kubernetes.io/node-name"],
+            json!(["worker-node-2"])
+        );
+        assert_eq!(
+            review["status"]["user"]["extra"]["authentication.kubernetes.io/node-uid"],
+            json!(["node-uid-2"])
+        );
+        assert_eq!(
+            review["status"]["user"]["extra"]["authentication.kubernetes.io/pod-name"],
+            json!(["pod-1"])
+        );
     }
 }
