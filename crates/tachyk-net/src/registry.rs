@@ -1,8 +1,12 @@
 use crate::dns_config::DnsRuntimeConfig;
 use crate::model::{AlignedAtomicUsize, EndpointTarget, LbPolicy, SERVICES_PREFIX, Service};
+use crate::policy::{
+    NetworkPolicy, NetworkPolicyEngine, TENANT_ISOLATION_KEY, TENANT_ISOLATION_STRICT,
+    parse_k8s_network_policy,
+};
 use parking_lot::RwLock;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -38,6 +42,7 @@ pub struct PodDnsRecord {
     pub hostname: Option<String>,
     pub subdomain: Option<String>,
     pub ready: bool,
+    pub labels: BTreeMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -192,6 +197,10 @@ pub struct RegistrySnapshot {
     pub by_subdomain: HashMap<(String, String), Vec<PodDnsRecord>>,
     pub external_names: HashMap<(String, String), String>,
     pub dns_config: Arc<DnsRuntimeConfig>,
+    pub multi_tenancy_isolation: bool,
+    pub strict_namespaces: BTreeSet<String>,
+    pub namespace_labels: HashMap<String, BTreeMap<String, String>>,
+    pub policy_engine: NetworkPolicyEngine,
 }
 
 impl RegistrySnapshot {
@@ -316,6 +325,10 @@ struct RegistryState {
     k8s_slices: HashMap<String, K8sEndpointSliceRecord>,
     dns_configmaps: HashMap<String, DnsRuntimeConfig>,
     explicit_dns_config: Option<DnsRuntimeConfig>,
+    multi_tenancy_isolation: bool,
+    strict_namespaces: BTreeSet<String>,
+    namespace_labels: HashMap<String, BTreeMap<String, String>>,
+    k8s_network_policies: HashMap<String, NetworkPolicy>,
 }
 
 /// Lock-free read / atomic-swap endpoint registry fed by zero-polling Watch streams.
@@ -339,6 +352,10 @@ impl EndpointRegistry {
                 k8s_slices: HashMap::new(),
                 dns_configmaps: HashMap::new(),
                 explicit_dns_config: None,
+                multi_tenancy_isolation: false,
+                strict_namespaces: BTreeSet::new(),
+                namespace_labels: HashMap::new(),
+                k8s_network_policies: HashMap::new(),
             }),
             gen_tx,
         })
@@ -514,6 +531,86 @@ impl EndpointRegistry {
         Arc::clone(&self.snapshot.read().dns_config)
     }
 
+    pub fn set_multi_tenancy_isolation(&self, enabled: bool) {
+        let mut st = self.state.write();
+        st.multi_tenancy_isolation = enabled;
+        self.rebuild_locked(&st);
+    }
+
+    pub fn multi_tenancy_isolation(&self) -> bool {
+        self.state.read().multi_tenancy_isolation
+    }
+
+    pub fn upsert_k8s_namespace_json(&self, name: String, raw: &[u8]) {
+        let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
+            return;
+        };
+        let mut labels = BTreeMap::new();
+        labels.insert("kubernetes.io/metadata.name".to_string(), name.clone());
+        let mut is_strict = false;
+        if let Some(md_labels) = obj
+            .get("metadata")
+            .and_then(|m| m.get("labels"))
+            .and_then(Value::as_object)
+        {
+            for (k, v) in md_labels {
+                if let Some(s) = v.as_str() {
+                    labels.insert(k.clone(), s.to_string());
+                    if k == TENANT_ISOLATION_KEY && s.eq_ignore_ascii_case(TENANT_ISOLATION_STRICT)
+                    {
+                        is_strict = true;
+                    }
+                }
+            }
+        }
+        if let Some(md_ann) = obj
+            .get("metadata")
+            .and_then(|m| m.get("annotations"))
+            .and_then(Value::as_object)
+            && md_ann
+                .get(TENANT_ISOLATION_KEY)
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case(TENANT_ISOLATION_STRICT))
+        {
+            is_strict = true;
+        }
+        let mut st = self.state.write();
+        st.namespace_labels.insert(name.clone(), labels);
+        if is_strict {
+            st.strict_namespaces.insert(name);
+        } else {
+            st.strict_namespaces.remove(&name);
+        }
+        self.rebuild_locked(&st);
+    }
+
+    pub fn remove_k8s_namespace(&self, name: &str) {
+        let mut st = self.state.write();
+        let changed =
+            st.namespace_labels.remove(name).is_some() | st.strict_namespaces.remove(name);
+        if changed {
+            self.rebuild_locked(&st);
+        }
+    }
+
+    pub fn upsert_k8s_network_policy_json(&self, key: String, raw: &[u8]) {
+        let Ok(obj) = serde_json::from_slice::<Value>(raw) else {
+            return;
+        };
+        if let Some(pol) = parse_k8s_network_policy(&obj) {
+            let mut st = self.state.write();
+            st.k8s_network_policies.insert(key, pol);
+            self.rebuild_locked(&st);
+        }
+    }
+
+    pub fn remove_k8s_network_policy(&self, key: &str) {
+        let mut st = self.state.write();
+        if st.k8s_network_policies.remove(key).is_some() {
+            self.rebuild_locked(&st);
+        }
+    }
+
     fn rebuild_locked(&self, st: &RegistryState) {
         // Carry over active connection counters for existing backend SocketAddrs.
         let prev = self.snapshot.read();
@@ -554,6 +651,7 @@ impl EndpointRegistry {
                                 hostname: None,
                                 subdomain: None,
                                 ready: true,
+                                labels: pod.labels.clone(),
                             },
                         );
                     }
@@ -568,6 +666,7 @@ impl EndpointRegistry {
                                 hostname: None,
                                 subdomain: None,
                                 ready: true,
+                                labels: pod.labels.clone(),
                             },
                         );
                     }
@@ -590,6 +689,7 @@ impl EndpointRegistry {
                     hostname: kpod.hostname.clone(),
                     subdomain: kpod.subdomain.clone(),
                     ready: kpod.ready,
+                    labels: kpod.labels.clone(),
                 };
                 if let Some(ref sub) = rec.subdomain {
                     by_subdomain
@@ -839,6 +939,13 @@ impl EndpointRegistry {
 
         let dns_config = Arc::new(resolve_effective_dns_config(st));
 
+        let mut policy_engine =
+            NetworkPolicyEngine::new(st.k8s_network_policies.values().cloned().collect())
+                .with_multi_tenancy_isolation(st.multi_tenancy_isolation);
+        for ns in &st.strict_namespaces {
+            policy_engine.set_strict_namespace(ns.clone(), true);
+        }
+
         let new_snap = Arc::new(RegistrySnapshot {
             by_name,
             by_port,
@@ -849,6 +956,10 @@ impl EndpointRegistry {
             by_subdomain,
             external_names,
             dns_config,
+            multi_tenancy_isolation: st.multi_tenancy_isolation,
+            strict_namespaces: st.strict_namespaces.clone(),
+            namespace_labels: st.namespace_labels.clone(),
+            policy_engine,
         });
         *self.snapshot.write() = new_snap;
         let next_gen = self.gen_tx.borrow().wrapping_add(1);
