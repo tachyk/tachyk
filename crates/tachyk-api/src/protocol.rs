@@ -1,6 +1,7 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use serde::{Deserialize, Serialize};
 use std::io;
-use tachyk_store::{Entry, StoreStatus, WatchEvent, WatchEventKind};
+use tachyk_store::{Entry, RollbackApplyOptions, StoreStatus, WatchEvent, WatchEventKind};
 use tachyk_wal::{RecoveryStats, SnapshotStats};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -24,6 +25,12 @@ pub enum Opcode {
     Snapshot = 7,
     Status = 8,
     ClusterStatus = 9,
+    RollbackSave = 10,
+    RollbackList = 11,
+    RollbackDiff = 12,
+    RollbackApply = 13,
+    RollbackDelete = 14,
+    RollbackInspect = 15,
 
     Ok = 0x80,
     NotFound = 0x81,
@@ -43,6 +50,12 @@ impl Opcode {
             7 => Ok(Self::Snapshot),
             8 => Ok(Self::Status),
             9 => Ok(Self::ClusterStatus),
+            10 => Ok(Self::RollbackSave),
+            11 => Ok(Self::RollbackList),
+            12 => Ok(Self::RollbackDiff),
+            13 => Ok(Self::RollbackApply),
+            14 => Ok(Self::RollbackDelete),
+            15 => Ok(Self::RollbackInspect),
             0x80 => Ok(Self::Ok),
             0x81 => Ok(Self::NotFound),
             0x82 => Ok(Self::WatchEvent),
@@ -498,4 +511,31 @@ pub fn decode_snapshot_stats(payload: &[u8]) -> Result<SnapshotStats, ProtocolEr
         snapshot_bytes: u(2),
         wal_bytes_after: u(3),
     })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollbackSaveReq {
+    pub name: String,
+    #[serde(default)]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollbackNameReq {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollbackApplyReq {
+    pub name: String,
+    pub opts: RollbackApplyOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollbackDeleteResp {
+    pub deleted: bool,
 }
