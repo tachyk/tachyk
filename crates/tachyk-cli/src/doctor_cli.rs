@@ -1532,9 +1532,17 @@ async fn wireguard_peer_check(checks: &mut Vec<Check>, client: &reqwest::Client,
 /// Private and preshared keys returned by the kernel are never copied or reported.
 /// Returns `None` when no WireGuard interface exists or the query is not permitted.
 fn local_wireguard_handshakes() -> Option<(usize, usize)> {
-    wireguard_netlink::handshake_summary()
+    #[cfg(target_os = "linux")]
+    {
+        wireguard_netlink::handshake_summary()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
+#[cfg(target_os = "linux")]
 mod wireguard_netlink {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 

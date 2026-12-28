@@ -44,7 +44,9 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           cargo deb --no-build --locked --target ${{ matrix.target }} --deb-version "$version" --output ../..
+          ln -snf ../../target target
           cargo generate-rpm --target ${{ matrix.target }} --payload-compress gzip --set-metadata "version = \"$version\"" -o ../..
+          rm -f target
           ls -l ../../*.deb ../../*.rpm
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: sign
