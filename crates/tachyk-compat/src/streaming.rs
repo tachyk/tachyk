@@ -1,3 +1,4 @@
+use crate::spdy::{FLAG_FIN as SPDY_FLAG_FIN, SpdyFrame, SpdyFramer};
 use base64::Engine as _;
 use bytes::Bytes;
 use http::header::{
@@ -14,9 +15,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tachyk_agent::streams::{
-    ExecOutputChunk, ExecRequest, LogQuery, LogStreamKind, POD_EXEC_IN_PREFIX, POD_EXEC_OUT_PREFIX,
-    POD_EXEC_REQ_PREFIX, PodExecSession, PodLogRegistry, RemoteExecOutputChunk, RemoteExecRequest,
-    RemoteExecStdinChunk, detect_oci_container_root,
+    ExecOutputChunk, ExecRequest, LogQuery, LogStreamKind, POD_ATTACH_IN_PREFIX,
+    POD_ATTACH_OUT_PREFIX, POD_ATTACH_REQ_PREFIX, POD_EXEC_IN_PREFIX, POD_EXEC_OUT_PREFIX,
+    POD_EXEC_REQ_PREFIX, POD_PF_IN_PREFIX, POD_PF_OUT_PREFIX, POD_PF_REQ_PREFIX, PodExecSession,
+    PodLogRegistry, RemoteAttachOutputChunk, RemoteAttachRequest, RemoteExecOutputChunk,
+    RemoteExecRequest, RemoteExecStdinChunk, RemotePortForwardChunk, RemotePortForwardRequest,
+    connect_in_pod_netns, detect_oci_container_root,
 };
 use tachyk_store::{Store, WatchEventKind};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1350,7 +1354,23 @@ pub(crate) fn handle_pod_exec_or_attach(
         };
         let mut ws = TokioIo::new(upgraded);
         if is_attach {
-            run_attach_session(&mut ws, &logs, &ns_owned, &name_owned, container.as_deref()).await;
+            if let Some(ref node_name) = pod_node_name {
+                run_remote_attach_session(
+                    &mut ws,
+                    &store_owned,
+                    node_name,
+                    &ns_owned,
+                    &name_owned,
+                    container.as_deref(),
+                    stdin,
+                    stdout,
+                    stderr,
+                )
+                .await;
+            } else {
+                run_attach_session(&mut ws, &logs, &ns_owned, &name_owned, container.as_deref())
+                    .await;
+            }
         } else {
             let send_v4_status =
                 matches!(negotiated, Some("v4.channel.k8s.io" | "v5.channel.k8s.io"));
@@ -1769,6 +1789,134 @@ async fn run_exec_session<IO>(
     let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_remote_attach_session<IO>(
+    ws: &mut IO,
+    store: &Arc<Store>,
+    node_name: &str,
+    ns: &str,
+    name: &str,
+    container: Option<&str>,
+    stdin: bool,
+    stdout: bool,
+    stderr: bool,
+) where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    static REMOTE_ATTACH_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq_id = REMOTE_ATTACH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let req_id = format!("{}-{seq_id}", now_epoch_ns());
+
+    let req = RemoteAttachRequest {
+        req_id: req_id.clone(),
+        namespace: ns.to_string(),
+        pod_name: name.to_string(),
+        container_name: container.map(str::to_string),
+        stdin,
+        stdout,
+        stderr,
+        timeout_secs: 120,
+    };
+
+    let req_key = format!("{POD_ATTACH_REQ_PREFIX}{node_name}/{req_id}");
+    let in_prefix = format!("{POD_ATTACH_IN_PREFIX}{node_name}/{req_id}/");
+    let out_prefix = format!("{POD_ATTACH_OUT_PREFIX}{req_id}/");
+
+    let mut out_watch = store.watch(out_prefix.as_bytes().to_vec());
+    let Ok(req_bytes) = serde_json::to_vec(&req) else {
+        return;
+    };
+    if store.put(req_key.as_bytes().to_vec(), req_bytes).is_err() {
+        return;
+    }
+
+    let mut ws_reader = WsFrameReader::new();
+    let mut in_seq: u64 = 0;
+    let mut stdin_closed_sent = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => break,
+            ev = out_watch.recv() => {
+                let Ok(ev) = ev else {
+                    break;
+                };
+                if ev.kind != WatchEventKind::Put {
+                    continue;
+                }
+                if let Some(ref val) = ev.value && let Ok(chunk) = serde_json::from_slice::<RemoteAttachOutputChunk>(val) {
+                    match chunk {
+                        RemoteAttachOutputChunk::Stdout { data_b64 } => {
+                            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(data_b64)
+                                && write_ws_channel_frame(ws, CHANNEL_STDOUT, &raw).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        RemoteAttachOutputChunk::Stderr { data_b64 } => {
+                            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(data_b64)
+                                && write_ws_channel_frame(ws, CHANNEL_STDERR, &raw).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        RemoteAttachOutputChunk::Done => break,
+                    }
+                }
+            }
+            frame = ws_reader.read_frame(ws) => {
+                match frame {
+                    Ok(Some((WS_OP_CLOSE, _))) | Ok(None) | Err(_) => {
+                        if stdin
+                            && !stdin_closed_sent
+                            && let Ok(bytes) = serde_json::to_vec(&RemoteExecStdinChunk::Eof)
+                        {
+                            let k = format!("{in_prefix}{in_seq:08}");
+                            let _ = store.put(k.into_bytes(), bytes);
+                        }
+                        break;
+                    }
+                    Ok(Some((WS_OP_PING, payload))) => {
+                        let _ = write_ws_frame(ws, WS_OP_PONG, &payload).await;
+                    }
+                    Ok(Some((WS_OP_BINARY | WS_OP_TEXT, payload))) => {
+                        if let Some((&ch, data)) = payload.split_first() {
+                            if ch == CHANNEL_STDIN && stdin && !stdin_closed_sent {
+                                let chunk = RemoteExecStdinChunk::Data {
+                                    data_b64: base64::engine::general_purpose::STANDARD.encode(data),
+                                };
+                                if let Ok(bytes) = serde_json::to_vec(&chunk) {
+                                    let k = format!("{in_prefix}{in_seq:08}");
+                                    in_seq = in_seq.saturating_add(1);
+                                    let _ = store.put(k.into_bytes(), bytes);
+                                }
+                            } else if ch == CHANNEL_CLOSE
+                                && data.first() == Some(&CHANNEL_STDIN)
+                                && stdin
+                                && !stdin_closed_sent
+                            {
+                                stdin_closed_sent = true;
+                                if let Ok(bytes) = serde_json::to_vec(&RemoteExecStdinChunk::Eof) {
+                                    let k = format!("{in_prefix}{in_seq:08}");
+                                    in_seq = in_seq.saturating_add(1);
+                                    let _ = store.put(k.into_bytes(), bytes);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    cleanup_remote_exec_keys(store, &req_key, &in_prefix, &out_prefix);
+    let status = json!({ "metadata": {}, "status": "Success" });
+    let _ = write_ws_channel_frame(ws, CHANNEL_ERROR, status.to_string().as_bytes()).await;
+    let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
+}
+
 async fn run_attach_session<IO>(
     ws: &mut IO,
     log_registry: &Arc<PodLogRegistry>,
@@ -1841,7 +1989,7 @@ async fn run_attach_session<IO>(
 
 pub(crate) fn handle_pod_portforward(
     mut req: Request<Incoming>,
-    store: &Store,
+    store: &Arc<Store>,
     ns: &str,
     name: &str,
     version: Version,
@@ -1872,6 +2020,7 @@ pub(crate) fn handle_pod_portforward(
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<IpAddr>().ok())
         .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let pod_node_name = resolve_pod_node_name(store, ns, name);
 
     let params = parse_query_multi(req.uri().query().unwrap_or(""));
     let mut ports: Vec<u16> = Vec::new();
@@ -1902,12 +2051,36 @@ pub(crate) fn handle_pod_portforward(
     );
 
     let on_upgrade = hyper::upgrade::on(&mut req);
+    let store_owned = Arc::clone(store);
+    let ns_owned = ns.to_string();
+    let name_owned = name.to_string();
     tokio::spawn(async move {
         let Ok(upgraded) = on_upgrade.await else {
             return;
         };
         let mut ws = TokioIo::new(upgraded);
-        run_portforward_session(&mut ws, target_addr, target_port).await;
+        if negotiated == Some("SPDY/3.1+portforward.k8s.io") {
+            run_spdy_portforward_session(
+                &mut ws,
+                &store_owned,
+                &ns_owned,
+                &name_owned,
+                pod_ip,
+                pod_node_name.as_deref(),
+            )
+            .await;
+        } else {
+            run_portforward_session(
+                &mut ws,
+                &store_owned,
+                &ns_owned,
+                &name_owned,
+                target_addr,
+                target_port,
+                pod_node_name.as_deref(),
+            )
+            .await;
+        }
     });
 
     let mut resp = Response::new(ShimBody::Full(None));
@@ -1927,8 +2100,419 @@ pub(crate) fn handle_pod_portforward(
     resp
 }
 
-async fn run_portforward_session<IO>(ws: &mut IO, target_addr: SocketAddr, port: u16)
-where
+enum PfUpstreamWrite {
+    Data(Vec<u8>),
+    Close,
+}
+
+enum SpdyOutEvent {
+    Data {
+        stream_id: u32,
+        payload: Vec<u8>,
+    },
+    Fin {
+        data_stream_id: u32,
+        error_stream_id: Option<u32>,
+    },
+    Error {
+        data_stream_id: u32,
+        error_stream_id: Option<u32>,
+        message: String,
+    },
+}
+
+/// Attempts direct TCP connect to `pod_ip:port`, then local pod netns `127.0.0.1:port`,
+/// then local loopback `127.0.0.1:port` (single-node hostNetwork).
+async fn try_direct_or_local_netns_connect(
+    ns: &str,
+    name: &str,
+    pod_ip: IpAddr,
+    port: u16,
+    allow_host_loopback: bool,
+) -> Result<TcpStream, String> {
+    let target_addr = SocketAddr::new(pod_ip, port);
+    match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target_addr)).await {
+        Ok(Ok(s)) => {
+            let _ = s.set_nodelay(true);
+            Ok(s)
+        }
+        primary_err => {
+            let pod_key = format!("pods/{ns}/{name}");
+            let netns_path = tachyk_agent::pod_netns::pod_netns_names(&pod_key).netns_path;
+            if std::path::Path::new(&netns_path).exists()
+                && let Ok(s) = connect_in_pod_netns(&netns_path, port).await
+            {
+                let _ = s.set_nodelay(true);
+                return Ok(s);
+            }
+            let localhost_addr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port);
+            if allow_host_loopback
+                && target_addr != localhost_addr
+                && let Ok(Ok(s)) =
+                    tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(localhost_addr))
+                        .await
+            {
+                let _ = s.set_nodelay(true);
+                return Ok(s);
+            }
+            Err(match primary_err {
+                Ok(Err(e)) => format!("error forwarding port {port}: {e}"),
+                _ => format!("timed out connecting to {target_addr}"),
+            })
+        }
+    }
+}
+
+/// Spawns a port-forward upstream bridge for one SPDY/3.1 data stream.
+/// Uses direct TCP / local pod-netns when reachable, falling back to store-backed
+/// `tachyk-agent` pod-netns relay for worker-node `localhost` listeners.
+#[allow(clippy::too_many_arguments)]
+fn spawn_spdy_portforward_upstream(
+    store: Arc<Store>,
+    ns: String,
+    name: String,
+    pod_ip: IpAddr,
+    pod_node_name: Option<String>,
+    port: u16,
+    data_stream_id: u32,
+    error_stream_id: Option<u32>,
+    mut client_rx: mpsc::Receiver<PfUpstreamWrite>,
+    out_tx: mpsc::Sender<SpdyOutEvent>,
+) {
+    tokio::spawn(async move {
+        // 1. Fast path: direct TCP to podIP:port or local pod netns.
+        match try_direct_or_local_netns_connect(&ns, &name, pod_ip, port, pod_node_name.is_none())
+            .await
+        {
+            Ok(tcp) => {
+                let (mut tcp_read, mut tcp_write) = tcp.into_split();
+                let writer = tokio::spawn(async move {
+                    while let Some(msg) = client_rx.recv().await {
+                        match msg {
+                            PfUpstreamWrite::Data(bytes) => {
+                                if tcp_write.write_all(&bytes).await.is_err() {
+                                    break;
+                                }
+                            }
+                            PfUpstreamWrite::Close => {
+                                let _ = tcp_write.shutdown().await;
+                                break;
+                            }
+                        }
+                    }
+                });
+                let mut buf = [0u8; 8192];
+                loop {
+                    match tcp_read.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if out_tx
+                                .send(SpdyOutEvent::Data {
+                                    stream_id: data_stream_id,
+                                    payload: buf[..n].to_vec(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                writer.abort();
+                let _ = out_tx
+                    .send(SpdyOutEvent::Fin {
+                        data_stream_id,
+                        error_stream_id,
+                    })
+                    .await;
+            }
+            Err(direct_err) => {
+                // 2. Multi-node worker fallback: relay via store to tachyk-agent pod netns.
+                let Some(node_name) = pod_node_name else {
+                    let _ = out_tx
+                        .send(SpdyOutEvent::Error {
+                            data_stream_id,
+                            error_stream_id,
+                            message: direct_err,
+                        })
+                        .await;
+                    return;
+                };
+
+                static REMOTE_PF_SEQ: AtomicU64 = AtomicU64::new(1);
+                let seq_id = REMOTE_PF_SEQ.fetch_add(1, Ordering::Relaxed);
+                let req_id = format!("{}-{seq_id}", now_epoch_ns());
+                let req = RemotePortForwardRequest {
+                    req_id: req_id.clone(),
+                    namespace: ns,
+                    pod_name: name,
+                    port,
+                    timeout_secs: 120,
+                };
+                let req_key = format!("{POD_PF_REQ_PREFIX}{node_name}/{req_id}");
+                let in_prefix = format!("{POD_PF_IN_PREFIX}{node_name}/{req_id}/");
+                let out_prefix = format!("{POD_PF_OUT_PREFIX}{req_id}/");
+
+                let mut out_watch = store.watch(out_prefix.as_bytes().to_vec());
+                let Ok(req_bytes) = serde_json::to_vec(&req) else {
+                    let _ = out_tx
+                        .send(SpdyOutEvent::Error {
+                            data_stream_id,
+                            error_stream_id,
+                            message: direct_err,
+                        })
+                        .await;
+                    return;
+                };
+                if store.put(req_key.as_bytes().to_vec(), req_bytes).is_err() {
+                    let _ = out_tx
+                        .send(SpdyOutEvent::Error {
+                            data_stream_id,
+                            error_stream_id,
+                            message: direct_err,
+                        })
+                        .await;
+                    return;
+                }
+
+                let mut in_seq: u64 = 0;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+                let mut sent_error = false;
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        msg = client_rx.recv() => {
+                            match msg {
+                                Some(PfUpstreamWrite::Data(bytes)) => {
+                                    let chunk = RemotePortForwardChunk::Data {
+                                        data_b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                                    };
+                                    if let Ok(raw) = serde_json::to_vec(&chunk) {
+                                        let k = format!("{in_prefix}{in_seq:08}");
+                                        in_seq = in_seq.saturating_add(1);
+                                        let _ = store.put(k.into_bytes(), raw);
+                                    }
+                                }
+                                Some(PfUpstreamWrite::Close) | None => {
+                                    if let Ok(raw) = serde_json::to_vec(&RemotePortForwardChunk::Close) {
+                                        let k = format!("{in_prefix}{in_seq:08}");
+                                        in_seq = in_seq.saturating_add(1);
+                                        let _ = store.put(k.into_bytes(), raw);
+                                    }
+                                }
+                            }
+                        }
+                        ev = out_watch.recv() => {
+                            let Ok(ev) = ev else {
+                                break;
+                            };
+                            if ev.kind != WatchEventKind::Put {
+                                continue;
+                            }
+                            if let Some(ref val) = ev.value && let Ok(chunk) = serde_json::from_slice::<RemotePortForwardChunk>(val) {
+                                match chunk {
+                                    RemotePortForwardChunk::Data { data_b64 } => {
+                                        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(data_b64)
+                                            && out_tx
+                                                .send(SpdyOutEvent::Data {
+                                                    stream_id: data_stream_id,
+                                                    payload: raw,
+                                                })
+                                                .await
+                                                .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    RemotePortForwardChunk::Close => break,
+                                    RemotePortForwardChunk::Error { message } => {
+                                        sent_error = true;
+                                        let _ = out_tx
+                                            .send(SpdyOutEvent::Error {
+                                                data_stream_id,
+                                                error_stream_id,
+                                                message,
+                                            })
+                                            .await;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                cleanup_remote_exec_keys(&store, &req_key, &in_prefix, &out_prefix);
+                if !sent_error {
+                    let _ = out_tx
+                        .send(SpdyOutEvent::Fin {
+                            data_stream_id,
+                            error_stream_id,
+                        })
+                        .await;
+                }
+            }
+        }
+    });
+}
+
+/// Runs a Kubernetes `SPDY/3.1+portforward.k8s.io` WebSocket tunneling session (KEP-4006).
+pub(crate) async fn run_spdy_portforward_session<IO>(
+    ws: &mut IO,
+    store: &Arc<Store>,
+    ns: &str,
+    name: &str,
+    pod_ip: IpAddr,
+    pod_node_name: Option<&str>,
+) where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut ws_reader = WsFrameReader::new();
+    let mut framer = SpdyFramer::new();
+    let mut error_streams: HashMap<String, u32> = HashMap::new();
+    let mut data_writers: HashMap<u32, mpsc::Sender<PfUpstreamWrite>> = HashMap::new();
+    let (out_tx, mut out_rx) = mpsc::channel::<SpdyOutEvent>(128);
+
+    loop {
+        tokio::select! {
+            out = out_rx.recv() => {
+                let Some(ev) = out else {
+                    break;
+                };
+                match ev {
+                    SpdyOutEvent::Data { stream_id, payload } => {
+                        let frame = SpdyFramer::encode_data(stream_id, 0, &payload);
+                        if write_ws_frame(ws, WS_OP_BINARY, &frame).await.is_err() {
+                            return;
+                        }
+                    }
+                    SpdyOutEvent::Fin { data_stream_id, error_stream_id } => {
+                        data_writers.remove(&data_stream_id);
+                        let data_fin = SpdyFramer::encode_data(data_stream_id, SPDY_FLAG_FIN, &[]);
+                        if write_ws_frame(ws, WS_OP_BINARY, &data_fin).await.is_err() {
+                            return;
+                        }
+                        if let Some(err_id) = error_stream_id {
+                            let err_fin = SpdyFramer::encode_data(err_id, SPDY_FLAG_FIN, &[]);
+                            if write_ws_frame(ws, WS_OP_BINARY, &err_fin).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    SpdyOutEvent::Error { data_stream_id, error_stream_id, message } => {
+                        data_writers.remove(&data_stream_id);
+                        if let Some(err_id) = error_stream_id {
+                            let err_frame = SpdyFramer::encode_data(err_id, SPDY_FLAG_FIN, message.as_bytes());
+                            if write_ws_frame(ws, WS_OP_BINARY, &err_frame).await.is_err() {
+                                return;
+                            }
+                        }
+                        let data_fin = SpdyFramer::encode_data(data_stream_id, SPDY_FLAG_FIN, &[]);
+                        if write_ws_frame(ws, WS_OP_BINARY, &data_fin).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            frame = ws_reader.read_frame(ws) => {
+                match frame {
+                    Ok(Some((WS_OP_CLOSE, _))) | Ok(None) | Err(_) => break,
+                    Ok(Some((WS_OP_PING, payload))) => {
+                        let _ = write_ws_frame(ws, WS_OP_PONG, &payload).await;
+                    }
+                    Ok(Some((WS_OP_BINARY, payload))) => {
+                        framer.push_bytes(&payload);
+                        loop {
+                            match framer.next_frame() {
+                                Ok(Some(SpdyFrame::Ping { ping_id })) => {
+                                    let pong = SpdyFramer::encode_ping(ping_id);
+                                    if write_ws_frame(ws, WS_OP_BINARY, &pong).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                Ok(Some(SpdyFrame::SynStream { stream_id, headers, .. })) => {
+                                    let Ok(reply) = framer.encode_syn_reply(stream_id, 0, &[]) else {
+                                        return;
+                                    };
+                                    if write_ws_frame(ws, WS_OP_BINARY, &reply).await.is_err() {
+                                        return;
+                                    }
+                                    let stream_type = headers
+                                        .get("streamtype")
+                                        .map(String::as_str)
+                                        .unwrap_or("");
+                                    let req_id = headers
+                                        .get("requestid")
+                                        .cloned()
+                                        .unwrap_or_else(|| "0".to_string());
+                                    let port: u16 = headers
+                                        .get("port")
+                                        .and_then(|s| s.parse().ok())
+                                        .unwrap_or(80);
+                                    if stream_type.eq_ignore_ascii_case("error") {
+                                        error_streams.insert(req_id, stream_id);
+                                    } else if stream_type.eq_ignore_ascii_case("data") {
+                                        let err_stream_id = error_streams.remove(&req_id);
+                                        let (tx, rx) = mpsc::channel::<PfUpstreamWrite>(64);
+                                        data_writers.insert(stream_id, tx);
+                                        spawn_spdy_portforward_upstream(
+                                            Arc::clone(store),
+                                            ns.to_string(),
+                                            name.to_string(),
+                                            pod_ip,
+                                            pod_node_name.map(str::to_string),
+                                            port,
+                                            stream_id,
+                                            err_stream_id,
+                                            rx,
+                                            out_tx.clone(),
+                                        );
+                                    }
+                                }
+                                Ok(Some(SpdyFrame::Data { stream_id, flags, payload })) => {
+                                    if !payload.is_empty() {
+                                        let wu = SpdyFramer::encode_window_update(stream_id, payload.len() as u32);
+                                        let _ = write_ws_frame(ws, WS_OP_BINARY, &wu).await;
+                                        if let Some(tx) = data_writers.get(&stream_id) {
+                                            let _ = tx.send(PfUpstreamWrite::Data(payload)).await;
+                                        }
+                                    }
+                                    if (flags & SPDY_FLAG_FIN) != 0
+                                        && let Some(tx) = data_writers.get(&stream_id)
+                                    {
+                                        let _ = tx.send(PfUpstreamWrite::Close).await;
+                                    }
+                                }
+                                Ok(Some(SpdyFrame::RstStream { stream_id, .. })) => {
+                                    if let Some(tx) = data_writers.remove(&stream_id) {
+                                        let _ = tx.send(PfUpstreamWrite::Close).await;
+                                    }
+                                }
+                                Ok(Some(SpdyFrame::GoAway { .. })) => return,
+                                Ok(Some(_)) => {}
+                                Ok(None) => break,
+                                Err(_) => return,
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
+}
+
+async fn run_portforward_session<IO>(
+    ws: &mut IO,
+    _store: &Arc<Store>,
+    ns: &str,
+    name: &str,
+    target_addr: SocketAddr,
+    port: u16,
+    _pod_node_name: Option<&str>,
+) where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let port_le = port.to_le_bytes();
@@ -1939,29 +2523,15 @@ where
         return;
     }
 
-    let primary_connect =
-        tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target_addr)).await;
-    let mut tcp = match primary_connect {
-        Ok(Ok(s)) => s,
-        primary_err => {
-            let localhost_addr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port);
-            if target_addr != localhost_addr
-                && let Ok(Ok(s)) =
-                    tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(localhost_addr))
-                        .await
-            {
-                s
-            } else {
-                let msg = match primary_err {
-                    Ok(Err(e)) => format!("error forwarding port {port}: {e}"),
-                    _ => format!("timed out connecting to {target_addr}"),
-                };
+    let mut tcp =
+        match try_direct_or_local_netns_connect(ns, name, target_addr.ip(), port, true).await {
+            Ok(s) => s,
+            Err(msg) => {
                 let _ = write_ws_channel_frame(ws, 1, msg.as_bytes()).await;
                 let _ = write_ws_frame(ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
                 return;
             }
-        }
-    };
+        };
 
     let mut tcp_buf = [0u8; 8192];
     let mut ws_reader = WsFrameReader::new();
@@ -2441,8 +3011,15 @@ pub(crate) async fn handle_resource_proxy(
     let ct_header = content_type
         .map(|ct| format!("Content-Type: {ct}\r\n"))
         .unwrap_or_default();
+    let forwarded_uri = format!(
+        "/api/v1/namespaces/{ns}/{plural}/{raw_name}/proxy{}",
+        match subpath {
+            Some(p) if !p.is_empty() => format!("/{p}"),
+            _ => "/".to_string(),
+        }
+    );
     let req_head = format!(
-        "{method} {path_and_query} HTTP/1.1\r\nHost: {target_addr}\r\n{ct_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {path_and_query} HTTP/1.1\r\nHost: {target_addr}\r\nX-Forwarded-Uri: {forwarded_uri}\r\n{ct_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
 
@@ -2541,7 +3118,12 @@ pub(crate) async fn handle_resource_proxy(
         .and_then(|c| StatusCode::from_u16(c).ok())
         .unwrap_or(StatusCode::OK);
 
+    let path_prepend = format!("/api/v1/namespaces/{ns}/{plural}/{raw_name}/proxy");
+    let target_host = target_addr.to_string();
+
     let mut is_chunked = false;
+    let mut resp_content_type: Option<String> = None;
+    let mut resp_content_encoding: Option<String> = None;
     let mut forwarded_headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -2553,41 +3135,368 @@ pub(crate) async fn handle_resource_proxy(
                 }
                 continue;
             }
+            if k_lower == "content-type" {
+                resp_content_type = Some(val_trimmed.to_string());
+            } else if k_lower == "content-encoding" {
+                resp_content_encoding = Some(val_trimmed.to_ascii_lowercase());
+            }
             if (matches!(
                 k_lower.as_str(),
                 "content-type"
+                    | "content-encoding"
                     | "location"
                     | "set-cookie"
                     | "cache-control"
                     | "vary"
                     | "www-authenticate"
             ) || k_lower.starts_with("x-"))
-                && let (Ok(hn), Ok(hv)) = (
-                    HeaderName::from_bytes(k.trim().as_bytes()),
-                    HeaderValue::from_str(val_trimmed),
-                )
+                && let Ok(hn) = HeaderName::from_bytes(k.trim().as_bytes())
             {
-                forwarded_headers.push((hn, hv));
+                let effective_val = if k_lower == "location" {
+                    rewrite_proxy_url(val_trimmed, &target_host, None, &path_prepend)
+                } else {
+                    val_trimmed.to_string()
+                };
+                if let Ok(hv) = HeaderValue::from_str(&effective_val) {
+                    forwarded_headers.push((hn, hv));
+                }
             }
         }
     }
 
-    let resp_body = if is_chunked {
-        match decode_chunked_body(raw_body) {
-            Some(decoded) => Bytes::from(decoded),
-            None => Bytes::copy_from_slice(raw_body),
-        }
+    let decoded_body = if is_chunked {
+        decode_chunked_body(raw_body).unwrap_or_else(|| raw_body.to_vec())
     } else {
-        Bytes::copy_from_slice(raw_body)
+        raw_body.to_vec()
     };
 
-    let mut resp = Response::new(ShimBody::Full(Some(resp_body)));
+    let is_html = resp_content_type
+        .as_deref()
+        .and_then(|ct| ct.split(';').next())
+        .is_some_and(|mt| mt.trim().eq_ignore_ascii_case("text/html"));
+
+    let final_body = if is_html {
+        rewrite_proxy_html_body(
+            decoded_body,
+            resp_content_encoding.as_deref(),
+            &target_host,
+            None,
+            &path_prepend,
+        )
+    } else {
+        decoded_body
+    };
+
+    let mut resp = Response::new(ShimBody::Full(Some(Bytes::from(final_body))));
     *resp.status_mut() = status_code;
     *resp.version_mut() = version;
     for (hn, hv) in forwarded_headers {
         resp.headers_mut().append(hn, hv);
     }
     resp
+}
+
+/// Rewrites a single URL attribute or `Location` header value for Kubernetes API server
+/// resource proxying (`k8s.io/apimachinery/pkg/util/proxy/transport.go` `rewriteURL`).
+pub(crate) fn rewrite_proxy_url(
+    raw_url: &str,
+    target_host: &str,
+    request_host: Option<&str>,
+    path_prepend: &str,
+) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return raw_url.to_string();
+    }
+
+    // Scheme-relative URL: "//host/path"
+    if let Some(rest) = trimmed.strip_prefix("//") {
+        let (host, path_and_rest) = match rest.find(['/', '?', '#']) {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        let same_host = host.eq_ignore_ascii_case(target_host)
+            || request_host.is_some_and(|rh| host.eq_ignore_ascii_case(rh));
+        if !same_host || !path_and_rest.starts_with('/') {
+            return raw_url.to_string();
+        }
+        return prepend_proxy_path(path_prepend, path_and_rest);
+    }
+
+    // Absolute URL with scheme: "http://host/path" or "https://host/path"
+    if let Some(scheme_end) = trimmed.find("://") {
+        let scheme = &trimmed[..scheme_end];
+        if scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            let rest = &trimmed[scheme_end + 3..];
+            let (host, path_and_rest) = match rest.find(['/', '?', '#']) {
+                Some(idx) => (&rest[..idx], &rest[idx..]),
+                None => (rest, ""),
+            };
+            let same_host = host.eq_ignore_ascii_case(target_host)
+                || request_host.is_some_and(|rh| host.eq_ignore_ascii_case(rh));
+            if !same_host || !path_and_rest.starts_with('/') {
+                return raw_url.to_string();
+            }
+            return prepend_proxy_path(path_prepend, path_and_rest);
+        }
+    }
+
+    // Root-relative path: "/rewriteme"
+    if trimmed.starts_with('/') {
+        return prepend_proxy_path(path_prepend, trimmed);
+    }
+
+    // Relative path, fragment, query-only, mailto:, javascript:, etc.
+    raw_url.to_string()
+}
+
+fn prepend_proxy_path(path_prepend: &str, path_and_rest: &str) -> String {
+    let prepend = path_prepend.trim_end_matches('/');
+    if path_and_rest == prepend
+        || path_and_rest
+            .strip_prefix(prepend)
+            .is_some_and(|rem| rem.starts_with('/') || rem.starts_with('?') || rem.starts_with('#'))
+    {
+        return path_and_rest.to_string();
+    }
+    format!("{prepend}{path_and_rest}")
+}
+
+/// Returns whether `attr` on `tag` is a URL-valued HTML attribute per Kubernetes
+/// `k8s.io/apimachinery/pkg/util/proxy/transport.go` (`atomsToAttrs`).
+fn is_html_url_attr(tag: &str, attr: &str) -> bool {
+    match tag {
+        "a" | "area" | "base" | "link" => attr == "href",
+        "applet" => attr == "codebase",
+        "audio" | "embed" | "script" | "source" => attr == "src",
+        "blockquote" | "del" | "ins" | "q" => attr == "cite",
+        "body" => attr == "background",
+        "button" => attr == "formaction",
+        "command" => attr == "icon",
+        "form" => attr == "action",
+        "frame" | "iframe" => matches!(attr, "src" | "longdesc"),
+        "head" => attr == "profile",
+        "html" => attr == "manifest",
+        "img" => matches!(attr, "src" | "longdesc" | "usemap"),
+        "input" => matches!(attr, "src" | "usemap" | "formaction"),
+        "object" => matches!(attr, "classid" | "codebase" | "data" | "usemap"),
+        "video" => matches!(attr, "poster" | "src"),
+        _ => false,
+    }
+}
+
+/// Rewrites absolute/same-host URL attributes inside an HTML document.
+pub(crate) fn rewrite_proxy_html(
+    html: &str,
+    target_host: &str,
+    request_host: Option<&str>,
+    path_prepend: &str,
+) -> String {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 64);
+    let mut i = 0usize;
+
+    while i < len {
+        let Some(lt_rel) = bytes[i..].iter().position(|&b| b == b'<') else {
+            out.push_str(&html[i..]);
+            break;
+        };
+        out.push_str(&html[i..i + lt_rel]);
+        i += lt_rel;
+
+        // HTML comment <!-- ... -->
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(end_rel) = bytes[i + 4..].windows(3).position(|w| w == b"-->") {
+                let end = i + 4 + end_rel + 3;
+                out.push_str(&html[i..end]);
+                i = end;
+                continue;
+            } else {
+                out.push_str(&html[i..]);
+                break;
+            }
+        }
+
+        // Closing tag, DOCTYPE, or processing instruction: copy through '>'
+        if i + 1 < len && matches!(bytes[i + 1], b'/' | b'!' | b'?') {
+            if let Some(gt_rel) = bytes[i..].iter().position(|&b| b == b'>') {
+                let end = i + gt_rel + 1;
+                out.push_str(&html[i..end]);
+                i = end;
+                continue;
+            } else {
+                out.push_str(&html[i..]);
+                break;
+            }
+        }
+
+        // Start or self-closing tag: parse tag name
+        let tag_start = i + 1;
+        let mut p = tag_start;
+        while p < len
+            && (bytes[p].is_ascii_alphanumeric() || matches!(bytes[p], b'-' | b'_' | b':'))
+        {
+            p += 1;
+        }
+        if p == tag_start {
+            out.push('<');
+            i += 1;
+            continue;
+        }
+        let tag_lower = html[tag_start..p].to_ascii_lowercase();
+        out.push_str(&html[i..p]);
+        i = p;
+
+        // Parse attributes until '>'
+        while i < len {
+            // Preserve whitespace
+            let ws_start = i;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            out.push_str(&html[ws_start..i]);
+            if i >= len {
+                break;
+            }
+            if bytes[i] == b'>' {
+                out.push('>');
+                i += 1;
+                break;
+            }
+            if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'>' {
+                out.push_str("/>");
+                i += 2;
+                break;
+            }
+
+            // Attribute name
+            let attr_start = i;
+            while i < len
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'=' | b'>' | b'/')
+            {
+                i += 1;
+            }
+            if i == attr_start {
+                out.push(bytes[i] as char);
+                i += 1;
+                continue;
+            }
+            let attr_lower = html[attr_start..i].to_ascii_lowercase();
+            out.push_str(&html[attr_start..i]);
+
+            // Optional whitespace + '='
+            let eq_ws_start = i;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < len && bytes[i] == b'=' {
+                i += 1;
+                while i < len && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                out.push_str(&html[eq_ws_start..i]);
+                if i >= len {
+                    break;
+                }
+                let should_rewrite = is_html_url_attr(&tag_lower, &attr_lower);
+                if bytes[i] == b'"' || bytes[i] == b'\'' {
+                    let quote = bytes[i];
+                    let val_start = i + 1;
+                    if let Some(close_rel) = bytes[val_start..].iter().position(|&b| b == quote) {
+                        let val_end = val_start + close_rel;
+                        let val = &html[val_start..val_end];
+                        out.push(quote as char);
+                        if should_rewrite {
+                            out.push_str(&rewrite_proxy_url(
+                                val,
+                                target_host,
+                                request_host,
+                                path_prepend,
+                            ));
+                        } else {
+                            out.push_str(val);
+                        }
+                        out.push(quote as char);
+                        i = val_end + 1;
+                    } else {
+                        out.push_str(&html[i..]);
+                        i = len;
+                    }
+                } else {
+                    let val_start = i;
+                    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                    let val = &html[val_start..i];
+                    if should_rewrite {
+                        out.push_str(&rewrite_proxy_url(
+                            val,
+                            target_host,
+                            request_host,
+                            path_prepend,
+                        ));
+                    } else {
+                        out.push_str(val);
+                    }
+                }
+            } else {
+                out.push_str(&html[eq_ws_start..i]);
+            }
+        }
+    }
+
+    out
+}
+
+fn rewrite_proxy_html_body(
+    body: Vec<u8>,
+    content_encoding: Option<&str>,
+    target_host: &str,
+    request_host: Option<&str>,
+    path_prepend: &str,
+) -> Vec<u8> {
+    use std::io::{Read, Write};
+    match content_encoding.map(str::trim).unwrap_or("") {
+        "" | "identity" => match std::str::from_utf8(&body) {
+            Ok(html) => {
+                rewrite_proxy_html(html, target_host, request_host, path_prepend).into_bytes()
+            }
+            Err(_) => body,
+        },
+        "gzip" => {
+            let mut dec = flate2::read::GzDecoder::new(&body[..]);
+            let mut plain = String::new();
+            if dec.read_to_string(&mut plain).is_err() {
+                return body;
+            }
+            let rewritten = rewrite_proxy_html(&plain, target_host, request_host, path_prepend);
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            if enc.write_all(rewritten.as_bytes()).is_err() {
+                return body;
+            }
+            enc.finish().unwrap_or(body)
+        }
+        "deflate" => {
+            let mut dec = flate2::read::DeflateDecoder::new(&body[..]);
+            let mut plain = String::new();
+            if dec.read_to_string(&mut plain).is_err() {
+                return body;
+            }
+            let rewritten = rewrite_proxy_html(&plain, target_host, request_host, path_prepend);
+            let mut enc =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            if enc.write_all(rewritten.as_bytes()).is_err() {
+                return body;
+            }
+            enc.finish().unwrap_or(body)
+        }
+        _ => body,
+    }
 }
 
 /// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body (RFC 9112 Section 7.1).
@@ -3352,5 +4261,572 @@ mod exec_tests {
             out,
             "2026-12-24T10:00:05.000000000Z line2\n2026-12-24T10:00:10.000000000Z line3\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod ws_proxy_conformance_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn proxy_html_rewriting_matches_k8s_conformance_expectations() {
+        let cases = [
+            (
+                "/api/v1/namespaces/proxy-4943/pods/proxy-service-28tx6:1080/proxy",
+                r#"<a href="/rewriteme">test</a>"#,
+                r#"<a href="/api/v1/namespaces/proxy-4943/pods/proxy-service-28tx6:1080/proxy/rewriteme">test</a>"#,
+            ),
+            (
+                "/api/v1/namespaces/proxy-4943/pods/proxy-service-28tx6/proxy",
+                r#"<a href="/rewriteme">test</a>"#,
+                r#"<a href="/api/v1/namespaces/proxy-4943/pods/proxy-service-28tx6/proxy/rewriteme">test</a>"#,
+            ),
+            (
+                "/api/v1/namespaces/proxy-4943/pods/http:proxy-service-28tx6:1080/proxy",
+                r#"<a href="/rewriteme">test</a>"#,
+                r#"<a href="/api/v1/namespaces/proxy-4943/pods/http:proxy-service-28tx6:1080/proxy/rewriteme">test</a>"#,
+            ),
+            (
+                "/api/v1/namespaces/proxy-4943/pods/https:proxy-service-28tx6:443/proxy",
+                r#"<a href="/tlsrewriteme">test</a>"#,
+                r#"<a href="/api/v1/namespaces/proxy-4943/pods/https:proxy-service-28tx6:443/proxy/tlsrewriteme">test</a>"#,
+            ),
+        ];
+        for (prepend, input, expected) in cases {
+            assert_eq!(
+                rewrite_proxy_html(input, "10.244.2.2:1080", None, prepend),
+                expected
+            );
+        }
+
+        // Relative, external, and already-prefixed links stay intact; img/src and form/action rewrite.
+        let prepend = "/api/v1/namespaces/ns/services/svc:80/proxy";
+        let mixed = concat!(
+            r#"<a href="relative/path">rel</a>"#,
+            r#"<a href="https://example.com/out">ext</a>"#,
+            r#"<a href="http://10.244.2.2:80/same">same</a>"#,
+            r#"<img src="/img.png" alt="/not-a-url"/>"#,
+            r#"<form action='/submit?x=1'></form>"#,
+            r#"<a href="/api/v1/namespaces/ns/services/svc:80/proxy/already">dup</a>"#,
+        );
+        let rewritten = rewrite_proxy_html(mixed, "10.244.2.2:80", None, prepend);
+        assert!(rewritten.contains(r#"href="relative/path""#));
+        assert!(rewritten.contains(r#"href="https://example.com/out""#));
+        assert!(rewritten.contains(r#"href="/api/v1/namespaces/ns/services/svc:80/proxy/same""#));
+        assert!(rewritten.contains(r#"src="/api/v1/namespaces/ns/services/svc:80/proxy/img.png""#));
+        assert!(rewritten.contains(r#"alt="/not-a-url""#));
+        assert!(
+            rewritten
+                .contains(r#"action='/api/v1/namespaces/ns/services/svc:80/proxy/submit?x=1'"#)
+        );
+        assert!(
+            rewritten.contains(r#"href="/api/v1/namespaces/ns/services/svc:80/proxy/already""#)
+        );
+
+        // Location header rewriting
+        assert_eq!(
+            rewrite_proxy_url("/login", "10.244.2.2:80", None, prepend),
+            "/api/v1/namespaces/ns/services/svc:80/proxy/login"
+        );
+        assert_eq!(
+            rewrite_proxy_url("https://other.example/x", "10.244.2.2:80", None, prepend),
+            "https://other.example/x"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_resource_proxy_rewrites_html_and_location_end_to_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let body = r#"<a href="/rewriteme">test</a>"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let pod_val = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "echo-pod", "namespace": "proxy-ns" },
+            "spec": { "containers": [{ "name": "main", "ports": [{ "containerPort": addr.port() }] }] },
+            "status": { "podIP": "127.0.0.1" }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/proxy-ns/echo-pod".to_vec(),
+                serde_json::to_vec(&pod_val).unwrap(),
+            )
+            .unwrap();
+
+        let raw_name = format!("echo-pod:{}", addr.port());
+        let resp = handle_resource_proxy(
+            &store,
+            "pods",
+            "proxy-ns",
+            &raw_name,
+            None,
+            None,
+            &Method::GET,
+            None,
+            b"",
+            Version::HTTP_11,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = match resp.into_body() {
+            ShimBody::Full(Some(b)) => b,
+            _ => panic!("expected full body"),
+        };
+        let body_str = String::from_utf8(body_bytes.to_vec()).unwrap();
+        let expected = format!(
+            r#"<a href="/api/v1/namespaces/proxy-ns/pods/{raw_name}/proxy/rewriteme">test</a>"#
+        );
+        assert_eq!(body_str, expected);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn spdy_portforward_tunnel_forwards_data_and_empty_error_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = listener.local_addr().unwrap().port();
+        let backend = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut got = [0u8; 3];
+            sock.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"def");
+            let payload = vec![b'x'; 100];
+            sock.write_all(&payload).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap());
+        let (mut client_ws, mut server_ws) = tokio::io::duplex(65536);
+
+        let store_c = Arc::clone(&store);
+        let server_task = tokio::spawn(async move {
+            run_spdy_portforward_session(
+                &mut server_ws,
+                &store_c,
+                "default",
+                "websocket-portforward",
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                None,
+            )
+            .await;
+        });
+
+        let mut client_framer = SpdyFramer::new();
+        let mut client_reader = WsFrameReader::new();
+
+        // 1. Open error stream (stream 1) and expect SYN_REPLY(1)
+        let syn_err = client_framer
+            .encode_syn_stream(
+                1,
+                0,
+                &[
+                    ("streamType".to_string(), "error".to_string()),
+                    ("port".to_string(), target_port.to_string()),
+                    ("requestID".to_string(), "0".to_string()),
+                ],
+            )
+            .unwrap();
+        write_ws_frame(&mut client_ws, WS_OP_BINARY, &syn_err)
+            .await
+            .unwrap();
+        let (_, reply1_bytes) = client_reader
+            .read_frame(&mut client_ws)
+            .await
+            .unwrap()
+            .unwrap();
+        client_framer.push_bytes(&reply1_bytes);
+        assert!(matches!(
+            client_framer.next_frame().unwrap().unwrap(),
+            SpdyFrame::SynReply { stream_id: 1, .. }
+        ));
+
+        // 2. Open data stream (stream 3) and expect SYN_REPLY(3)
+        let syn_data = client_framer
+            .encode_syn_stream(
+                3,
+                0,
+                &[
+                    ("streamType".to_string(), "data".to_string()),
+                    ("port".to_string(), target_port.to_string()),
+                    ("requestID".to_string(), "0".to_string()),
+                ],
+            )
+            .unwrap();
+        write_ws_frame(&mut client_ws, WS_OP_BINARY, &syn_data)
+            .await
+            .unwrap();
+        let (_, reply3_bytes) = client_reader
+            .read_frame(&mut client_ws)
+            .await
+            .unwrap()
+            .unwrap();
+        client_framer.push_bytes(&reply3_bytes);
+        assert!(matches!(
+            client_framer.next_frame().unwrap().unwrap(),
+            SpdyFrame::SynReply { stream_id: 3, .. }
+        ));
+
+        // 3. Write "def" on data stream 3 and read until both data (3) and error (1) receive FIN
+        let data_frame = SpdyFramer::encode_data(3, 0, b"def");
+        write_ws_frame(&mut client_ws, WS_OP_BINARY, &data_frame)
+            .await
+            .unwrap();
+
+        let mut received_data = Vec::new();
+        let mut received_err = Vec::new();
+        let mut data_fin = false;
+        let mut err_fin = false;
+        while !(data_fin && err_fin) {
+            let (op, payload) = client_reader
+                .read_frame(&mut client_ws)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(op, WS_OP_BINARY);
+            client_framer.push_bytes(&payload);
+            while let Some(f) = client_framer.next_frame().unwrap() {
+                if let SpdyFrame::Data {
+                    stream_id,
+                    flags,
+                    payload,
+                } = f
+                {
+                    if stream_id == 3 {
+                        received_data.extend_from_slice(&payload);
+                        if (flags & SPDY_FLAG_FIN) != 0 {
+                            data_fin = true;
+                        }
+                    } else if stream_id == 1 {
+                        received_err.extend_from_slice(&payload);
+                        if (flags & SPDY_FLAG_FIN) != 0 {
+                            err_fin = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        assert_eq!(received_data, vec![b'x'; 100]);
+        assert!(received_err.is_empty(), "error stream must be empty");
+
+        let _ = write_ws_frame(&mut client_ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
+        server_task.await.unwrap();
+        backend.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn spdy_portforward_tunnel_relays_via_store_for_worker_localhost() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap());
+        let (mut client_ws, mut server_ws) = tokio::io::duplex(65536);
+
+        // Simulated worker-node agent relay watching pod_pf/req/worker-1/
+        let agent_store = Arc::clone(&store);
+        let agent_task = tokio::spawn(async move {
+            let mut req_watch =
+                agent_store.watch(format!("{POD_PF_REQ_PREFIX}worker-1/").into_bytes());
+            let ev = req_watch.recv().await.unwrap();
+            let req: RemotePortForwardRequest =
+                serde_json::from_slice(ev.value.as_ref().unwrap()).unwrap();
+            assert_eq!(req.port, 80);
+
+            let in_prefix = format!("{POD_PF_IN_PREFIX}worker-1/{}/", req.req_id);
+            let mut in_watch = agent_store.watch(in_prefix.clone().into_bytes());
+            let mut got = Vec::new();
+            for e in agent_store.list_prefix(in_prefix.as_bytes()) {
+                if let Ok(RemotePortForwardChunk::Data { data_b64 }) =
+                    serde_json::from_slice(&e.value)
+                {
+                    got.extend_from_slice(
+                        &base64::engine::general_purpose::STANDARD
+                            .decode(data_b64)
+                            .unwrap(),
+                    );
+                }
+            }
+            while got.len() < 3 {
+                let ev = in_watch.recv().await.unwrap();
+                if let Some(ref val) = ev.value
+                    && let Ok(RemotePortForwardChunk::Data { data_b64 }) =
+                        serde_json::from_slice(val)
+                {
+                    got.extend_from_slice(
+                        &base64::engine::general_purpose::STANDARD
+                            .decode(data_b64)
+                            .unwrap(),
+                    );
+                }
+            }
+            assert_eq!(&got, b"def");
+
+            let out_prefix = format!("{POD_PF_OUT_PREFIX}{}/", req.req_id);
+            let reply = RemotePortForwardChunk::Data {
+                data_b64: base64::engine::general_purpose::STANDARD.encode(b"xxxxx"),
+            };
+            agent_store
+                .put(
+                    format!("{out_prefix}00000000").into_bytes(),
+                    serde_json::to_vec(&reply).unwrap(),
+                )
+                .unwrap();
+            agent_store
+                .put(
+                    format!("{out_prefix}00000001").into_bytes(),
+                    serde_json::to_vec(&RemotePortForwardChunk::Close).unwrap(),
+                )
+                .unwrap();
+        });
+
+        let store_c = Arc::clone(&store);
+        let server_task = tokio::spawn(async move {
+            // Use an unreachable loopback port (127.0.0.1:80 is not bound on test host) so direct
+            // connect fails immediately and falls back to the worker-1 store relay.
+            run_spdy_portforward_session(
+                &mut server_ws,
+                &store_c,
+                "default",
+                "localhost-pod",
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                Some("worker-1"),
+            )
+            .await;
+        });
+
+        let mut client_framer = SpdyFramer::new();
+        let mut client_reader = WsFrameReader::new();
+        let syn_err = client_framer
+            .encode_syn_stream(
+                1,
+                0,
+                &[
+                    ("streamType".to_string(), "error".to_string()),
+                    ("port".to_string(), "80".to_string()),
+                    ("requestID".to_string(), "0".to_string()),
+                ],
+            )
+            .unwrap();
+        write_ws_frame(&mut client_ws, WS_OP_BINARY, &syn_err)
+            .await
+            .unwrap();
+        let (_, r1) = client_reader
+            .read_frame(&mut client_ws)
+            .await
+            .unwrap()
+            .unwrap();
+        client_framer.push_bytes(&r1);
+        assert!(matches!(
+            client_framer.next_frame().unwrap().unwrap(),
+            SpdyFrame::SynReply { stream_id: 1, .. }
+        ));
+
+        let syn_data = client_framer
+            .encode_syn_stream(
+                3,
+                0,
+                &[
+                    ("streamType".to_string(), "data".to_string()),
+                    ("port".to_string(), "80".to_string()),
+                    ("requestID".to_string(), "0".to_string()),
+                ],
+            )
+            .unwrap();
+        write_ws_frame(&mut client_ws, WS_OP_BINARY, &syn_data)
+            .await
+            .unwrap();
+        let (_, r3) = client_reader
+            .read_frame(&mut client_ws)
+            .await
+            .unwrap()
+            .unwrap();
+        client_framer.push_bytes(&r3);
+        assert!(matches!(
+            client_framer.next_frame().unwrap().unwrap(),
+            SpdyFrame::SynReply { stream_id: 3, .. }
+        ));
+
+        write_ws_frame(
+            &mut client_ws,
+            WS_OP_BINARY,
+            &SpdyFramer::encode_data(3, 0, b"def"),
+        )
+        .await
+        .unwrap();
+
+        let mut data_out = Vec::new();
+        let mut err_out = Vec::new();
+        let mut data_fin = false;
+        let mut err_fin = false;
+        while !(data_fin && err_fin) {
+            let (_, payload) = client_reader
+                .read_frame(&mut client_ws)
+                .await
+                .unwrap()
+                .unwrap();
+            client_framer.push_bytes(&payload);
+            while let Some(f) = client_framer.next_frame().unwrap() {
+                if let SpdyFrame::Data {
+                    stream_id,
+                    flags,
+                    payload,
+                } = f
+                {
+                    if stream_id == 3 {
+                        data_out.extend_from_slice(&payload);
+                        if (flags & SPDY_FLAG_FIN) != 0 {
+                            data_fin = true;
+                        }
+                    } else if stream_id == 1 {
+                        err_out.extend_from_slice(&payload);
+                        if (flags & SPDY_FLAG_FIN) != 0 {
+                            err_fin = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(data_out, b"xxxxx");
+        assert!(err_out.is_empty());
+
+        let _ = write_ws_frame(&mut client_ws, WS_OP_CLOSE, &1000u16.to_be_bytes()).await;
+        server_task.await.unwrap();
+        agent_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_attach_v5_delivers_stdin_and_close_frame_over_store_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap());
+        let (mut client_ws, mut server_ws) = tokio::io::duplex(65536);
+
+        let agent_store = Arc::clone(&store);
+        let agent_task = tokio::spawn(async move {
+            let mut req_watch =
+                agent_store.watch(format!("{POD_ATTACH_REQ_PREFIX}worker-1/").into_bytes());
+            let ev = req_watch.recv().await.unwrap();
+            let req: RemoteAttachRequest =
+                serde_json::from_slice(ev.value.as_ref().unwrap()).unwrap();
+            assert!(req.stdin);
+            assert_eq!(req.container_name.as_deref(), Some("main"));
+
+            let in_prefix = format!("{POD_ATTACH_IN_PREFIX}worker-1/{}/", req.req_id);
+            let mut in_watch = agent_store.watch(in_prefix.clone().into_bytes());
+            let mut received = Vec::new();
+            let mut saw_eof = false;
+            for e in agent_store.list_prefix(in_prefix.as_bytes()) {
+                if let Ok(chunk) = serde_json::from_slice::<RemoteExecStdinChunk>(&e.value) {
+                    match chunk {
+                        RemoteExecStdinChunk::Data { data_b64 } => {
+                            received.extend_from_slice(
+                                &base64::engine::general_purpose::STANDARD
+                                    .decode(data_b64)
+                                    .unwrap(),
+                            );
+                        }
+                        RemoteExecStdinChunk::Eof => saw_eof = true,
+                    }
+                }
+            }
+            while !saw_eof {
+                let ev = in_watch.recv().await.unwrap();
+                if let Some(ref val) = ev.value
+                    && let Ok(chunk) = serde_json::from_slice::<RemoteExecStdinChunk>(val)
+                {
+                    match chunk {
+                        RemoteExecStdinChunk::Data { data_b64 } => {
+                            received.extend_from_slice(
+                                &base64::engine::general_purpose::STANDARD
+                                    .decode(data_b64)
+                                    .unwrap(),
+                            );
+                        }
+                        RemoteExecStdinChunk::Eof => saw_eof = true,
+                    }
+                }
+            }
+            assert_eq!(received, b"attached");
+
+            let out_prefix = format!("{POD_ATTACH_OUT_PREFIX}{}/", req.req_id);
+            let out_chunk = RemoteAttachOutputChunk::Stdout {
+                data_b64: base64::engine::general_purpose::STANDARD
+                    .encode(b"attached\nstdin closed\n"),
+            };
+            agent_store
+                .put(
+                    format!("{out_prefix}00000000").into_bytes(),
+                    serde_json::to_vec(&out_chunk).unwrap(),
+                )
+                .unwrap();
+            agent_store
+                .put(
+                    format!("{out_prefix}00000001").into_bytes(),
+                    serde_json::to_vec(&RemoteAttachOutputChunk::Done).unwrap(),
+                )
+                .unwrap();
+        });
+
+        let store_c = Arc::clone(&store);
+        let server_task = tokio::spawn(async move {
+            run_remote_attach_session(
+                &mut server_ws,
+                &store_c,
+                "worker-1",
+                "default",
+                "websocket-attach",
+                Some("main"),
+                true,
+                true,
+                true,
+            )
+            .await;
+        });
+
+        // Client sends stdin "attached" on CHANNEL_STDIN (0), then v5 CHANNEL_CLOSE [255, 0]
+        write_ws_channel_frame(&mut client_ws, CHANNEL_STDIN, b"attached")
+            .await
+            .unwrap();
+        write_ws_channel_frame(&mut client_ws, CHANNEL_CLOSE, &[CHANNEL_STDIN])
+            .await
+            .unwrap();
+
+        let mut reader = WsFrameReader::new();
+        let mut stdout = Vec::new();
+        let mut status_json = String::new();
+        loop {
+            let Some((op, payload)) = reader.read_frame(&mut client_ws).await.unwrap() else {
+                break;
+            };
+            if op == WS_OP_CLOSE {
+                break;
+            }
+            if let Some((&ch, data)) = payload.split_first() {
+                if ch == CHANNEL_STDOUT {
+                    stdout.extend_from_slice(data);
+                } else if ch == CHANNEL_ERROR {
+                    status_json.push_str(&String::from_utf8_lossy(data));
+                }
+            }
+        }
+        assert_eq!(stdout, b"attached\nstdin closed\n");
+        assert!(status_json.contains("\"Success\""), "status={status_json}");
+
+        server_task.await.unwrap();
+        agent_task.await.unwrap();
     }
 }
