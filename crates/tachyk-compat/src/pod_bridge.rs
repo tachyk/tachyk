@@ -3152,6 +3152,46 @@ fn project_k8s_pod_to_native(
     {
         env.insert("TACHYK_CONTAINERS_JSON".to_string(), cj);
     }
+    let mut host_ports: Vec<Value> = Vec::new();
+    for field in ["containers", "initContainers"] {
+        if let Some(arr) = pod
+            .pointer(&format!("/spec/{field}"))
+            .and_then(Value::as_array)
+        {
+            for c in arr {
+                if let Some(ports) = c.get("ports").and_then(Value::as_array) {
+                    for p in ports {
+                        let hp = p.get("hostPort").and_then(Value::as_u64).unwrap_or(0);
+                        let cp = p.get("containerPort").and_then(Value::as_u64).unwrap_or(0);
+                        if hp > 0 && hp <= 65535 && cp > 0 && cp <= 65535 {
+                            let host_ip = p
+                                .get("hostIP")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let protocol = p
+                                .get("protocol")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("TCP")
+                                .to_ascii_uppercase();
+                            host_ports.push(json!({
+                                "host_ip": host_ip,
+                                "host_port": hp,
+                                "container_port": cp,
+                                "protocol": protocol,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !host_ports.is_empty()
+        && let Ok(hp_json) = serde_json::to_string(&host_ports)
+    {
+        env.insert("TACHYK_HOST_PORTS_JSON".to_string(), hp_json);
+    }
 
     // Resolve spec.initContainers into TACHYK_INIT_LAUNCH_JSON so the node agent executes
     // them sequentially before starting app containers.
@@ -3535,20 +3575,12 @@ pub(crate) fn schedule_pending_pods(store: &Store, token_signer: &TokenSigner, a
         {
             continue;
         }
-        if matches!(
-            pod.get("status")
-                .and_then(|s| s.get("phase"))
-                .and_then(Value::as_str),
-            Some("Succeeded" | "Failed")
-        ) {
-            continue;
-        }
-        let has_node = pod
-            .get("spec")
-            .and_then(|s| s.get("nodeName"))
+        let phase = pod
+            .get("status")
+            .and_then(|s| s.get("phase"))
             .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty());
-        if has_node {
+            .unwrap_or("");
+        if matches!(phase, "Succeeded" | "Failed") {
             continue;
         }
         let ns = pod
@@ -3568,6 +3600,14 @@ pub(crate) fn schedule_pending_pods(store: &Store, token_signer: &TokenSigner, a
         else {
             continue;
         };
+        let has_node = pod
+            .get("spec")
+            .and_then(|s| s.get("nodeName"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if has_node && (phase == "Running" || store.get(pod_key(&ns, &name).as_bytes()).is_some()) {
+            continue;
+        }
         let prio = pod
             .get("spec")
             .and_then(|s| s.get("priority"))
@@ -6786,5 +6826,62 @@ mod tests {
             _ => panic!("expected Bind"),
         };
         assert_eq!(second, "node-b");
+    }
+
+    #[test]
+    fn schedule_pending_pods_bridges_prebound_daemonset_pod_and_exports_host_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let signer = TokenSigner::new_random();
+        crate::bootstrap::bootstrap_cluster_resources(&store);
+
+        let ds_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "ds-pod-abc", "namespace": "default" },
+            "spec": {
+                "nodeName": "worker-1",
+                "containers": [{
+                    "name": "c",
+                    "image": "registry.k8s.io/pause:3.10",
+                    "ports": [{
+                        "containerPort": 8080,
+                        "hostPort": 54323,
+                        "hostIP": "127.0.0.1",
+                        "protocol": "TCP"
+                    }]
+                }]
+            },
+            "status": { "phase": "Pending" }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/default/ds-pod-abc".to_vec(),
+                serde_json::to_vec(&ds_pod).unwrap(),
+            )
+            .unwrap();
+
+        assert!(
+            store
+                .get(pod_key("default", "ds-pod-abc").as_bytes())
+                .is_none()
+        );
+        schedule_pending_pods(&store, &signer, 6443);
+
+        let native_entry = store
+            .get(pod_key("default", "ds-pod-abc").as_bytes())
+            .expect("pre-bound DaemonSet pod must be bridged to native store");
+        let native_pod = Pod::decode(&native_entry.value).unwrap();
+        assert_eq!(native_pod.node_name.as_deref(), Some("worker-1"));
+        let hp_raw = native_pod
+            .runtime_spec
+            .env
+            .get("TACHYK_HOST_PORTS_JSON")
+            .expect("TACHYK_HOST_PORTS_JSON must be exported");
+        let hp: Value = serde_json::from_str(hp_raw).unwrap();
+        assert_eq!(hp[0]["host_ip"], "127.0.0.1");
+        assert_eq!(hp[0]["host_port"], 54323);
+        assert_eq!(hp[0]["container_port"], 8080);
+        assert_eq!(hp[0]["protocol"], "TCP");
     }
 }
