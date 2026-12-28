@@ -8,3 +8,5 @@ description = "Repository maintenance tasks for tachyk (cargo xtask)"
 
 [dependencies]
 serde_json = { workspace = true }
+serde-saphyr = { workspace = true }
+sha2 = { workspace = true }
