@@ -21,6 +21,7 @@ on:
       - '.dockerignore'
       - 'install.sh'
       - '.github/workflows/defensive-security.yml'
+      - '.github/workflows/schemathesis-requirements.txt'
       - '.github/workflows/ci.yml'
       - '.github/workflows/cflite.yml'
   push:
@@ -40,6 +41,7 @@ on:
       - '.dockerignore'
       - 'install.sh'
       - '.github/workflows/defensive-security.yml'
+      - '.github/workflows/schemathesis-requirements.txt'
       - '.github/workflows/ci.yml'
       - '.github/workflows/cflite.yml'
   schedule:
@@ -59,7 +61,6 @@ env:
   CARGO_AUDIT_SHA256: "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811"
   CARGO_DENY_RELEASE: "0.22.3"
   CARGO_DENY_SHA256: "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
-  SCHEMATHESIS_RELEASE: "4.36.5"
   KUBESCAPE_RELEASE: "4.0.23"
   KUBESCAPE_SHA256: "f45a23693afc143b0930bc8980c392f575fb9f833e17322ea8ba6e90aa4083b2"
   KUBE_BENCH_RELEASE: "0.17.0"
@@ -195,7 +196,7 @@ jobs:
         run: cargo build --locked -p tachyk-cli -p xtask
 
       - name: Install Schemathesis
-        run: python3 -m pip install --disable-pip-version-check "schemathesis==${SCHEMATHESIS_RELEASE}"
+        run: python3 -m pip install --disable-pip-version-check --require-hashes -r .github/workflows/schemathesis-requirements.txt
 
       - name: Start tachyk serve with RBAC and a static admin token
         run: |

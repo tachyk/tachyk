@@ -1,6 +1,6 @@
 # Defensive Security CI
 
-The workflow [`.github/workflows/defensive-security.yml`](../.github/workflows/defensive-security.yml) runs a defensive security suite on every pull request and every push to `main` that changes product files: `crates/`, `xtask/`, `fuzz/`, `.clusterfuzzlite/`, `appliance/`, `templates/`, `scripts/`, `Cargo.toml`, `Cargo.lock`, `deny.toml`, `Dockerfile`, `.dockerignore`, `install.sh`, and the `ci`, `cflite`, and `defensive-security` workflows. Documentation-only changes do not trigger it. A daily schedule (02:23 UTC) reruns the suite so newly published RustSec advisories are caught without a code change.
+The workflow [`.github/workflows/defensive-security.yml`](../.github/workflows/defensive-security.yml) runs a defensive security suite on every pull request and every push to `main` that changes product files: `crates/`, `xtask/`, `fuzz/`, `.clusterfuzzlite/`, `appliance/`, `templates/`, `scripts/`, `Cargo.toml`, `Cargo.lock`, `deny.toml`, `Dockerfile`, `.dockerignore`, `install.sh`, the `ci`, `cflite`, and `defensive-security` workflows, and the hash-locked Schemathesis requirements file `.github/workflows/schemathesis-requirements.txt`. Documentation-only changes do not trigger it. A daily schedule (02:23 UTC) reruns the suite so newly published RustSec advisories are caught without a code change.
 
 The suite is defensive only: dependency auditing, bounded fuzzing, API contract and authentication checks, hardening regression tests, and Kubernetes posture scans. Every job fails closed when a tool cannot run, a report is missing, or a check finds a regression.
 
@@ -19,6 +19,7 @@ Notes:
 - On a fresh single-node API, Kubescape reports the medium control "Cluster internal networking" as failed because the default namespaces have no NetworkPolicy. Medium and low findings are printed in the job log and uploaded with the report, but only high and critical failures fail the gate.
 - kube-bench audits kubeadm-style node files, processes, and kubelet configuration that a tachyk control plane does not ship, so most of its checks report FAIL or WARN on a CI runner. The job records the PASS/FAIL/WARN totals and uploads the JSON report for review; it fails only when kube-bench cannot run or produces no results.
 - Scanner and tool downloads are pinned by version and SHA-256 checksum.
+- Schemathesis 4.36.5 and all of its transitive dependencies are installed from [`.github/workflows/schemathesis-requirements.txt`](../.github/workflows/schemathesis-requirements.txt) with `pip install --require-hashes`, so every downloaded distribution is verified against a pinned SHA-256 hash.
 
 ## Running the suite locally
 
