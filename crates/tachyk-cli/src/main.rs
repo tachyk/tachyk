@@ -8,6 +8,7 @@ mod cell_cli;
 mod dev_cli;
 mod migrate_cli;
 mod net_cli;
+mod playground_cli;
 mod raft_cli;
 mod sched_cli;
 mod sec_cli;
@@ -311,6 +312,11 @@ enum Commands {
     Cell {
         #[command(subcommand)]
         cmd: cell_cli::CellCmd,
+    },
+    /// Serve the browser-based Kubernetes playground backed by ephemeral per-session Cells.
+    Playground {
+        #[command(subcommand)]
+        cmd: playground_cli::PlaygroundCmd,
     },
     /// Provision and manage isolated multi-tenant namespaces.
     Tenant {
@@ -1629,6 +1635,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Cell { cmd } => {
             cell_cli::run_cell_cmd(&cli.data_dir, cmd).await?;
+        }
+        Commands::Playground { cmd } => {
+            playground_cli::run_playground_cmd(&cli.data_dir, cmd).await?;
         }
         Commands::Tenant { cmd } => {
             tenant_cli::run_tenant_cmd(cmd).await?;
