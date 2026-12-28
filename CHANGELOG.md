@@ -6,6 +6,13 @@ All notable changes are documented here. Format follows
 
 ## [Unreleased]
 
+### Added
+- **Browser Playground v2 (`tachyk playground serve`)**:
+  - Added an interactive **AI Agent Sandbox & Tenant CRD Isolation** scenario with real CRD and Custom Resource support in playground `kubectl` (`get crds`, dynamic custom resource `apply`/`get`), a hardened `PodSecurity: restricted` + `ResourceQuota` + least-privilege RBAC sandbox baseline, conflicting per-tenant CRD versions (`v1alpha1` vs `v1beta1`), and live verification via `tachyk verify ai-agent-sandbox`.
+  - Added a 1-click **Free Sandbox (Kubernetes 1.38)** mode with a collapsible guide pane and URL hash deep-linking (`/#free-sandbox`, `/#ai-agent-sandbox`, `/#live-benchmark`, and all guided scenarios).
+  - Extended scoped, time-limited `kubeconfig` export with optional `?cell=<name>` targeting, sub-cell Kubernetes API proxying (`/api/sessions/{id}/cells/{cell}/k8s`), `tachyk cell kubeconfig [name]`, and one-click Copy/Download buttons in the UI.
+  - Added a visible **Isolated Ephemeral Sandbox** status indicator with live TTL countdown and 1-click Reset, an end-of-scenario local install conversion block, and zero-PII anonymous funnel counters exposed on `/api/stats` and `/metrics`.
+
 ### Changed
 - **Defensive security CI**: the Schemathesis API contract fuzzing job now installs Schemathesis 4.36.5 and its transitive dependencies from the hash-locked file `.github/workflows/schemathesis-requirements.txt` with `pip install --require-hashes`, so every downloaded distribution is verified against a pinned SHA-256 hash.
 

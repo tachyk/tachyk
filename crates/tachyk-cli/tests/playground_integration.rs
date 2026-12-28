@@ -678,3 +678,293 @@ async fn playground_five_scenarios_end_to_end() {
         .expect("delete");
     assert_eq!(del.status().as_u16(), 200);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn playground_v2_ai_sandbox_crd_isolation_kubeconfig_and_funnel() {
+    let srv = Server::start(&[
+        "--ttl",
+        "10m",
+        "--requests-per-minute",
+        "1000",
+        "--public-url",
+        "https://play.tachyk.dev",
+    ]);
+    let c = client();
+
+    // 1. UI serves Free Sandbox, AI Agent Sandbox, deep-link support, isolation badge, and conversion links.
+    let html = c
+        .get(format!("{}/", srv.base))
+        .send()
+        .await
+        .expect("GET /")
+        .text()
+        .await
+        .expect("html");
+    for needle in [
+        "free-sandbox",
+        "ai-agent-sandbox",
+        "Free Sandbox (Kubernetes 1.38)",
+        "Isolated Ephemeral Sandbox",
+        "Copy Kubeconfig",
+        "hashchange",
+        "/api/events/install-copy",
+        "https://github.com/tachyk/tachyk",
+        "https://github.com/tachyk/terraform-null-tachyk",
+    ] {
+        assert!(
+            html.contains(needle),
+            "UI missing expected marker: {needle}"
+        );
+    }
+
+    // 2. Start session A with scenario tag + session B for cross-session auth checks.
+    let resp_a = c
+        .post(format!("{}/api/sessions", srv.base))
+        .json(&json!({ "scenario": "ai-agent-sandbox" }))
+        .send()
+        .await
+        .expect("create session a");
+    assert_eq!(resp_a.status().as_u16(), 201);
+    let sa: Value = resp_a.json().await.expect("session a json");
+    let id_a = sa["session_id"].as_str().expect("id_a").to_string();
+    let cell_a = sa["cell_name"].as_str().expect("cell_a").to_string();
+
+    let (st_b, sb) = create_session(&c, &srv.base).await;
+    assert_eq!(st_b, 201);
+    let id_b = sb["session_id"].as_str().expect("id_b").to_string();
+
+    // 3. Provision hardened AI Agent Sandbox Cell.
+    let out = run(&c, &srv.base, &id_a, "tachyk cell create ai-agent-sandbox").await;
+    assert!(
+        out.contains("ai-agent-sandbox") && out.contains("created in"),
+        "{out}"
+    );
+
+    let sandbox_yaml = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: agent-work\n  labels:\n    pod-security.kubernetes.io/enforce: restricted\n    pod-security.kubernetes.io/enforce-version: latest\n---\napiVersion: v1\nkind: ResourceQuota\nmetadata:\n  name: agent-quota\n  namespace: agent-work\nspec:\n  hard:\n    pods: \"4\"\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata:\n  name: agent-readonly\n  namespace: agent-work\nrules:\n- apiGroups: [\"\"]\n  resources: [\"pods\", \"configmaps\"]\n  verbs: [\"get\", \"list\", \"watch\"]\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: agent-readonly-binding\n  namespace: agent-work\nsubjects:\n- kind: ServiceAccount\n  name: coding-agent\n  namespace: agent-work\nroleRef:\n  kind: Role\n  name: agent-readonly\n  apiGroup: rbac.authorization.k8s.io\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: coding-agent-0\n  namespace: agent-work\nspec:\n  securityContext:\n    runAsNonRoot: true\n    runAsUser: 65532\n    seccompProfile:\n      type: RuntimeDefault\n  containers:\n  - name: agent\n    image: alpine:3.21\n    securityContext:\n      allowPrivilegeEscalation: false\n      readOnlyRootFilesystem: true\n      capabilities:\n        drop: [\"ALL\"]\n";
+    let (code, v) = exec(
+        &c,
+        &srv.base,
+        &id_a,
+        json!({
+            "command": "kubectl --cell ai-agent-sandbox apply -f -",
+            "manifest": sandbox_yaml,
+            "scenario": "ai-agent-sandbox"
+        }),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(v["ok"], true, "sandbox apply failed: {v}");
+
+    // 4. Tenant CRD Isolation: conflicting versions of widgets.demo.tachyk.dev in tenant-a (v1alpha1) vs tenant-b (v1beta1).
+    run(&c, &srv.base, &id_a, "tachyk cell create tenant-a").await;
+    run(&c, &srv.base, &id_a, "tachyk cell create tenant-b").await;
+
+    let crd_a = "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: widgets.demo.tachyk.dev\nspec:\n  group: demo.tachyk.dev\n  scope: Namespaced\n  names:\n    plural: widgets\n    singular: widget\n    kind: Widget\n  versions:\n  - name: v1alpha1\n    served: true\n    storage: true\n    schema:\n      openAPIV3Schema:\n        type: object\n";
+    let widget_a = "apiVersion: demo.tachyk.dev/v1alpha1\nkind: Widget\nmetadata:\n  name: alpha-widget\n  namespace: default\nspec:\n  tier: standard\n";
+    let crd_b = "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: widgets.demo.tachyk.dev\nspec:\n  group: demo.tachyk.dev\n  scope: Namespaced\n  names:\n    plural: widgets\n    singular: widget\n    kind: Widget\n  versions:\n  - name: v1beta1\n    served: true\n    storage: true\n    schema:\n      openAPIV3Schema:\n        type: object\n";
+    let widget_b = "apiVersion: demo.tachyk.dev/v1beta1\nkind: Widget\nmetadata:\n  name: beta-widget\n  namespace: default\nspec:\n  plan: enterprise\n";
+
+    for (cell, manifest) in [
+        ("tenant-a", crd_a),
+        ("tenant-a", widget_a),
+        ("tenant-b", crd_b),
+        ("tenant-b", widget_b),
+    ] {
+        let (_, res) = exec(
+            &c,
+            &srv.base,
+            &id_a,
+            json!({
+                "command": format!("kubectl --cell {cell} apply -f -"),
+                "manifest": manifest
+            }),
+        )
+        .await;
+        assert_eq!(res["ok"], true, "apply in {cell} failed: {res}");
+    }
+
+    let crds_a = run(&c, &srv.base, &id_a, "kubectl --cell tenant-a get crds").await;
+    assert!(
+        crds_a.contains("widgets.demo.tachyk.dev")
+            && crds_a.contains("v1alpha1")
+            && !crds_a.contains("v1beta1"),
+        "{crds_a}"
+    );
+    let crds_b = run(&c, &srv.base, &id_a, "kubectl --cell tenant-b get crds").await;
+    assert!(
+        crds_b.contains("widgets.demo.tachyk.dev")
+            && crds_b.contains("v1beta1")
+            && !crds_b.contains("v1alpha1"),
+        "{crds_b}"
+    );
+
+    let widgets_a = run(&c, &srv.base, &id_a, "kubectl --cell tenant-a get widgets").await;
+    assert!(
+        widgets_a.contains("alpha-widget") && !widgets_a.contains("beta-widget"),
+        "{widgets_a}"
+    );
+    let widgets_b = run(&c, &srv.base, &id_a, "kubectl --cell tenant-b get widgets").await;
+    assert!(
+        widgets_b.contains("beta-widget") && !widgets_b.contains("alpha-widget"),
+        "{widgets_b}"
+    );
+
+    let verify_out = run(&c, &srv.base, &id_a, "tachyk verify ai-agent-sandbox").await;
+    assert!(
+        verify_out.contains("RESULT: PASS (4/4 checks succeeded"),
+        "{verify_out}"
+    );
+
+    // 5. Kubeconfig CLI + sub-cell kubeconfig HTTP endpoint + scoped sub-cell proxy + cross-session rejection.
+    let cli_kc = run(&c, &srv.base, &id_a, "tachyk cell kubeconfig tenant-a").await;
+    assert!(
+        cli_kc.contains("https://play.tachyk.dev/api/sessions/"),
+        "{cli_kc}"
+    );
+    assert!(cli_kc.contains("/cells/"), "{cli_kc}");
+    assert!(cli_kc.contains(&format!("token: {id_a}")), "{cli_kc}");
+
+    let sub_kc_resp = c
+        .get(format!(
+            "{}/api/sessions/{id_a}/kubeconfig?cell=tenant-a",
+            srv.base
+        ))
+        .send()
+        .await
+        .expect("sub-cell kubeconfig");
+    assert_eq!(sub_kc_resp.status().as_u16(), 200);
+    let sub_kc_yaml = sub_kc_resp.text().await.expect("yaml");
+    let full_tenant_a = format!("{cell_a}-tenant-a");
+    assert!(
+        sub_kc_yaml.contains(&format!("/api/sessions/{id_a}/cells/{full_tenant_a}/k8s")),
+        "{sub_kc_yaml}"
+    );
+
+    // Valid sub-cell K8s API proxy request succeeds.
+    let sub_proxy = c
+        .get(format!(
+            "{}/api/sessions/{id_a}/cells/{full_tenant_a}/k8s/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            srv.base
+        ))
+        .bearer_auth(&id_a)
+        .send()
+        .await
+        .expect("sub-cell proxy");
+    assert_eq!(sub_proxy.status().as_u16(), 200);
+    let sub_proxy_json: Value = sub_proxy.json().await.expect("crd list json");
+    assert!(
+        sub_proxy_json
+            .to_string()
+            .contains("widgets.demo.tachyk.dev")
+    );
+
+    // Cross-session sub-cell access is rejected with 403 Forbidden.
+    let cross_kc = c
+        .get(format!(
+            "{}/api/sessions/{id_b}/kubeconfig?cell={full_tenant_a}",
+            srv.base
+        ))
+        .send()
+        .await
+        .expect("cross kubeconfig");
+    assert_eq!(cross_kc.status().as_u16(), 403);
+    let cross_proxy = c
+        .get(format!(
+            "{}/api/sessions/{id_b}/cells/{full_tenant_a}/k8s/api/v1/namespaces",
+            srv.base
+        ))
+        .bearer_auth(&id_b)
+        .send()
+        .await
+        .expect("cross proxy");
+    assert_eq!(cross_proxy.status().as_u16(), 403);
+
+    // 6. Funnel events + /api/stats + /metrics.
+    let f1 = c
+        .post(format!("{}/api/funnel", srv.base))
+        .json(&json!({ "event": "scenario_completed", "scenario": "ai-agent-sandbox" }))
+        .send()
+        .await
+        .expect("funnel");
+    assert_eq!(f1.status().as_u16(), 200);
+
+    let f2 = c
+        .post(format!("{}/api/events/install-copy", srv.base))
+        .json(&json!({ "scenario": "ai-agent-sandbox" }))
+        .send()
+        .await
+        .expect("install-copy");
+    assert_eq!(f2.status().as_u16(), 200);
+
+    let stats: Value = c
+        .get(format!("{}/api/stats", srv.base))
+        .send()
+        .await
+        .expect("stats")
+        .json()
+        .await
+        .expect("stats json");
+    assert_eq!(stats["funnel"]["sessions_started"], 2);
+    assert_eq!(stats["funnel"]["first_command_executed"], 1);
+    assert_eq!(stats["funnel"]["scenarios_completed"], 1);
+    assert_eq!(stats["funnel"]["install_command_copied"], 1);
+    assert_eq!(stats["funnel"]["kubeconfig_exported"], 2);
+    assert_eq!(
+        stats["funnel"]["by_scenario"]["ai-agent-sandbox"]["scenarios_completed"],
+        1
+    );
+
+    let metrics = c
+        .get(format!("{}/metrics", srv.base))
+        .send()
+        .await
+        .expect("metrics")
+        .text()
+        .await
+        .expect("metrics text");
+    assert!(
+        metrics.contains("tachyk_playground_funnel_sessions_started_total 2"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("tachyk_playground_funnel_first_command_executed_total 1"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("tachyk_playground_funnel_scenarios_completed_total 1"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("tachyk_playground_funnel_install_command_copied_total 1"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("tachyk_playground_funnel_kubeconfig_exported_total 2"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("scenario=\"ai-agent-sandbox\""),
+        "{metrics}"
+    );
+
+    // Clean teardown of cells & sessions; expired/deleted session token returns 401.
+    run(&c, &srv.base, &id_a, "tachyk cell rm ai-agent-sandbox").await;
+    run(&c, &srv.base, &id_a, "tachyk cell rm tenant-a").await;
+    run(&c, &srv.base, &id_a, "tachyk cell rm tenant-b").await;
+    let del_a = c
+        .delete(format!("{}/api/sessions/{id_a}", srv.base))
+        .send()
+        .await
+        .expect("del a");
+    assert_eq!(del_a.status().as_u16(), 200);
+    let after_del = c
+        .get(format!(
+            "{}/api/sessions/{id_a}/k8s/api/v1/namespaces",
+            srv.base
+        ))
+        .bearer_auth(&id_a)
+        .send()
+        .await
+        .expect("after del");
+    assert_eq!(after_del.status().as_u16(), 401);
+}
