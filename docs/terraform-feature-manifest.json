@@ -277,6 +277,11 @@
       "flags": []
     },
     {
+      "name": "upgrade",
+      "doc": "Zero-downtime rolling control-plane and worker upgrades (plan, apply, status, rollback).",
+      "flags": []
+    },
+    {
       "name": "bench-raft",
       "doc": "Benchmark 3-node Raft HA quorum writes and reads.",
       "flags": [

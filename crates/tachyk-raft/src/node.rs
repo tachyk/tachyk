@@ -265,6 +265,23 @@ impl RaftNode {
         self.inner.lock().role == Role::Leader
     }
 
+    /// Gracefully steps down from leadership to Follower so an up-to-date peer
+    /// can assume leadership during rolling control-plane upgrades.
+    /// Returns `true` if this node was leader and stepped down, `false` otherwise.
+    pub fn step_down(&self) -> bool {
+        let mut g = self.inner.lock();
+        if g.role != Role::Leader {
+            return false;
+        }
+        g.role = Role::Follower;
+        g.leader_id = None;
+        g.lease_valid_until = None;
+        // Refresh our own contact timestamp so healthy peers with shorter
+        // remaining election timers win the next election first.
+        g.last_leader_contact = Instant::now();
+        true
+    }
+
     pub fn applied_index(&self) -> u64 {
         self.inner.lock().applied_index
     }
