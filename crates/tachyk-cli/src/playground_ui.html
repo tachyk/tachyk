@@ -1,0 +1,589 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tachyk playground - instant Kubernetes sandbox</title>
+<meta name="description" content="Launch an isolated tachyk Cell in your browser and try kubectl-compatible commands against a real Kubernetes API.">
+<style>
+  :root {
+    --bg: #0f0f0e;
+    --panel: #161614;
+    --panel-2: #1c1b19;
+    --ink: #eceae4;
+    --muted: #9b968c;
+    --rule: #2c2a26;
+    --accent: #e0703f;
+    --accent-ink: #1a0d07;
+    --ok: #7fbf7f;
+    --warn: #e0b15a;
+    --bad: #e07070;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink); }
+  body { font-family: var(--sans); font-size: 14px; line-height: 1.55; min-height: 100vh; display: flex; flex-direction: column; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code, pre, .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px;
+    padding: 14px 22px; border-bottom: 1px solid var(--rule);
+  }
+  .brand { display: inline-flex; align-items: baseline; gap: 10px; color: var(--ink); }
+  .brand:hover { text-decoration: none; }
+  .brand-name { font-family: var(--mono); font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
+  .brand-sub { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  nav { display: flex; flex-wrap: wrap; gap: 16px; font-size: 13px; }
+  nav a { color: var(--muted); }
+  nav a:hover { color: var(--accent); }
+  main { flex: 1; padding: 18px 22px 28px; max-width: 1440px; width: 100%; margin: 0 auto; }
+  button {
+    font: inherit; border: 1px solid var(--rule); background: var(--panel-2); color: var(--ink);
+    padding: 6px 12px; border-radius: 4px;
+  }
+  button:hover:not(:disabled) { border-color: var(--muted); }
+  button:disabled { opacity: 0.45; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:hover:not(:disabled) { filter: brightness(1.08); }
+  .hero { max-width: 760px; margin: 8vh auto 0; text-align: left; }
+  .hero h1 { font-size: 28px; line-height: 1.25; margin: 0 0 12px; font-weight: 600; letter-spacing: -0.015em; }
+  .hero p { color: var(--muted); margin: 0 0 14px; }
+  .hero ul { color: var(--muted); padding-left: 18px; margin: 0 0 22px; }
+  .hero .primary { font-size: 16px; padding: 11px 20px; }
+  .msg { color: var(--bad); min-height: 1.4em; margin-top: 12px; font-size: 13px; }
+  .toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 14px;
+    border: 1px solid var(--rule); background: var(--panel); border-radius: 6px; margin-bottom: 14px;
+  }
+  .toolbar .kv { display: inline-flex; gap: 6px; align-items: baseline; font-size: 13px; }
+  .toolbar .k { color: var(--muted); }
+  .toolbar .spacer { flex: 1; }
+  .pill { font-family: var(--mono); font-size: 12px; padding: 1px 7px; border: 1px solid var(--rule); border-radius: 999px; }
+  .pill.running { color: var(--ok); border-color: #2f4a2f; }
+  .pill.sleeping { color: var(--warn); border-color: #4d4026; }
+  .grid { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: 14px; }
+  @media (max-width: 960px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+  .card { border: 1px solid var(--rule); background: var(--panel); border-radius: 6px; display: flex; flex-direction: column; min-width: 0; }
+  .card h2 { font-size: 13px; font-weight: 600; margin: 0; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--rule); }
+  .presets { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px 14px; border-bottom: 1px solid var(--rule); }
+  .presets button { font-size: 13px; }
+  #term { flex: 1; min-height: 380px; max-height: 62vh; overflow: auto; padding: 12px 14px; font-family: var(--mono); font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+  .line-cmd { color: var(--ink); }
+  .line-cmd::before { content: "$ "; color: var(--accent); }
+  .line-out { color: #cfccc4; margin: 2px 0 10px; }
+  .line-err { color: var(--bad); margin: 2px 0 10px; }
+  .line-sys { color: var(--muted); margin: 2px 0 10px; font-style: italic; }
+  form.input { display: flex; border-top: 1px solid var(--rule); align-items: stretch; }
+  form.input .prompt { padding: 10px 0 10px 14px; color: var(--accent); font-family: var(--mono); }
+  #cmd {
+    flex: 1; resize: vertical; min-height: 42px; max-height: 240px; border: 0; outline: none; background: transparent; color: var(--ink);
+    font-family: var(--mono); font-size: 13px; padding: 10px 10px;
+  }
+  form.input button { border: 0; border-left: 1px solid var(--rule); border-radius: 0; padding: 0 16px; }
+  .hint { padding: 6px 14px 10px; color: var(--muted); font-size: 12px; border-top: 1px solid var(--rule); }
+  .tabs { display: flex; flex-wrap: wrap; gap: 4px; }
+  .tabs button { padding: 3px 9px; font-size: 12px; background: transparent; }
+  .tabs button.active { background: var(--panel-2); border-color: var(--muted); }
+  .table-wrap { overflow: auto; padding: 4px 0 8px; }
+  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12.5px; }
+  th, td { text-align: left; padding: 6px 14px; border-bottom: 1px solid var(--rule); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; font-size: 11.5px; letter-spacing: 0.04em; }
+  td.msg-cell { white-space: normal; }
+  .empty { color: var(--muted); padding: 14px; font-size: 13px; }
+  .status-running { color: var(--ok); }
+  .status-pending { color: var(--warn); }
+  .status-bad { color: var(--bad); }
+  pre.metrics { margin: 0; padding: 12px 14px; max-height: 62vh; overflow: auto; font-size: 12px; white-space: pre; }
+  footer { padding: 12px 22px; border-top: 1px solid var(--rule); color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; gap: 6px 18px; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <a class="brand" href="/"><span class="brand-name">tachyk</span><span class="brand-sub">playground</span></a>
+  <nav>
+    <a href="https://tachyk.dev/">tachyk.dev</a>
+    <a href="https://github.com/tachyk/tachyk/blob/main/docs/playground.md">Docs</a>
+    <a href="https://github.com/tachyk/tachyk">GitHub</a>
+  </nav>
+</header>
+<main>
+  <section id="hero" class="hero">
+    <h1>Instant Kubernetes sandbox, powered by tachyk Cells.</h1>
+    <p>Launch a private, isolated <code>tachyk cell</code> with its own store, write-ahead log, and Kubernetes API server. Run <code>kubectl</code>-compatible commands from the terminal, watch Pods, Deployments, Services, and Events update live, and try Cell snapshots and clones.</p>
+    <ul>
+      <li>Each session gets a real, isolated Cell that starts in well under a second.</li>
+      <li>Sessions expire automatically after <span id="ttl-label">15 minutes</span> and are deleted completely.</li>
+      <li>Commands run only against your session's Cell API. There is no host shell.</li>
+    </ul>
+    <button id="launch" class="primary">Launch Sandbox</button>
+    <div id="hero-msg" class="msg"></div>
+  </section>
+
+  <section id="app" class="hidden">
+    <div class="toolbar">
+      <span class="kv"><span class="k">Cell</span><span class="mono" id="cell-name">-</span></span>
+      <span class="kv"><span class="k">State</span><span class="pill" id="cell-state">-</span></span>
+      <span class="kv"><span class="k">Expires in</span><span class="mono" id="countdown">-</span></span>
+      <span class="kv"><span class="k">Pods</span><span class="mono" id="pod-count">0</span></span>
+      <span class="spacer"></span>
+      <button id="download-kubeconfig">Download kubeconfig</button>
+      <button id="end-session">End session</button>
+    </div>
+    <div class="grid">
+      <div class="card">
+        <div class="card-head"><h2>Terminal</h2><button id="clear-term">Clear</button></div>
+        <div class="presets">
+          <button data-preset="nginx">Deploy nginx</button>
+          <button data-preset="scale">Scale to 3 replicas</button>
+          <button data-preset="clone">Snapshot &amp; Clone Cell</button>
+          <button data-preset="metrics">Inspect OpenMetrics</button>
+          <button data-preset="getall">kubectl get all</button>
+        </div>
+        <div id="term" aria-live="polite"></div>
+        <form class="input" id="cmd-form">
+          <span class="prompt">$</span>
+          <textarea id="cmd" rows="1" spellcheck="false" placeholder="kubectl get pods -A   (Shift+Enter for multi-line YAML)"></textarea>
+          <button type="submit" id="run">Run</button>
+        </form>
+        <div class="hint">Type <code>help</code> for supported commands. To apply YAML, write <code>kubectl apply -f -</code> on the first line and paste the manifest below it.</div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>Cluster explorer</h2>
+          <div class="tabs" id="tabs">
+            <button data-tab="pods" class="active">Pods</button>
+            <button data-tab="deployments">Deployments</button>
+            <button data-tab="services">Services</button>
+            <button data-tab="events">Events</button>
+            <button data-tab="namespaces">Namespaces</button>
+            <button data-tab="cell">Cell</button>
+          </div>
+        </div>
+        <div id="explorer" class="table-wrap"></div>
+        <pre id="metrics" class="metrics hidden"></pre>
+      </div>
+    </div>
+  </section>
+</main>
+<footer>
+  <span>tachyk playground</span>
+  <span>Ephemeral sessions backed by isolated tachyk Cells</span>
+  <span><a href="https://github.com/tachyk/tachyk/blob/main/docs/cells.md">About Cells</a></span>
+</footer>
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var session = null;
+  var state = null;
+  var tab = "pods";
+  var pollTimer = null;
+  var tickTimer = null;
+  var history = [];
+  var histIdx = 0;
+  var busy = false;
+  var showingMetrics = false;
+
+  var NGINX = [
+    "apiVersion: apps/v1",
+    "kind: Deployment",
+    "metadata:",
+    "  name: nginx",
+    "  labels:",
+    "    app: nginx",
+    "spec:",
+    "  replicas: 1",
+    "  selector:",
+    "    matchLabels:",
+    "      app: nginx",
+    "  template:",
+    "    metadata:",
+    "      labels:",
+    "        app: nginx",
+    "    spec:",
+    "      containers:",
+    "      - name: nginx",
+    "        image: nginx:1.27",
+    "        ports:",
+    "        - containerPort: 80",
+    "---",
+    "apiVersion: v1",
+    "kind: Service",
+    "metadata:",
+    "  name: nginx",
+    "spec:",
+    "  selector:",
+    "    app: nginx",
+    "  ports:",
+    "  - port: 80",
+    "    targetPort: 80"
+  ].join("\n");
+
+  function store(key, value) {
+    try {
+      if (value === null) { sessionStorage.removeItem(key); } else { sessionStorage.setItem(key, value); }
+    } catch (e) { /* storage unavailable */ }
+  }
+  function load(key) {
+    try { return sessionStorage.getItem(key); } catch (e) { return null; }
+  }
+
+  function api(path, opts) {
+    return fetch(path, opts).then(function (r) {
+      return r.text().then(function (t) {
+        var body = null;
+        try { body = t ? JSON.parse(t) : null; } catch (e) { body = t; }
+        return { status: r.status, body: body, text: t, headers: r.headers };
+      });
+    });
+  }
+
+  function addLine(text, cls) {
+    var div = document.createElement("div");
+    div.className = cls;
+    div.textContent = text;
+    $("term").appendChild(div);
+    $("term").scrollTop = $("term").scrollHeight;
+  }
+
+  function showHero(msg) {
+    $("app").classList.add("hidden");
+    $("hero").classList.remove("hidden");
+    $("hero-msg").textContent = msg || "";
+    stopTimers();
+  }
+
+  function showApp() {
+    $("hero").classList.add("hidden");
+    $("app").classList.remove("hidden");
+  }
+
+  function stopTimers() {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+  }
+
+  function startTimers() {
+    stopTimers();
+    pollTimer = setInterval(refreshState, 2500);
+    tickTimer = setInterval(updateCountdown, 1000);
+  }
+
+  function fmtRemaining(sec) {
+    sec = Math.max(0, Math.floor(sec));
+    var m = Math.floor(sec / 60), s = sec % 60;
+    return m + ":" + (s < 10 ? "0" : "") + s;
+  }
+
+  function updateCountdown() {
+    if (!state) { return; }
+    var exp = Date.parse(state.expires_at);
+    var rem = (exp - Date.now()) / 1000;
+    $("countdown").textContent = fmtRemaining(rem);
+  }
+
+  function launch() {
+    var btn = $("launch");
+    btn.disabled = true;
+    $("hero-msg").textContent = "";
+    api("/api/sessions", { method: "POST" }).then(function (r) {
+      btn.disabled = false;
+      if (r.status !== 201 && r.status !== 200) {
+        $("hero-msg").textContent = (r.body && r.body.error) || ("Could not start a session (HTTP " + r.status + ").");
+        return;
+      }
+      session = r.body;
+      store("tachyk-playground-session", session.session_id);
+      $("term").textContent = "";
+      addLine("Session ready: Cell " + session.cell_name + " started in " + session.startup_ms + " ms. Session expires at " + session.expires_at + ".", "line-sys");
+      addLine("Try a preset above, or type help.", "line-sys");
+      $("cell-name").textContent = session.cell_name;
+      showApp();
+      startTimers();
+      refreshState();
+      $("cmd").focus();
+    }).catch(function (e) {
+      btn.disabled = false;
+      $("hero-msg").textContent = "Network error: " + e;
+    });
+  }
+
+  function refreshState() {
+    if (!session) { return Promise.resolve(); }
+    return api("/api/sessions/" + session.session_id + "/state").then(function (r) {
+      if (r.status === 404) {
+        sessionEnded("Your session expired and its Cell was deleted. Launch a new sandbox to continue.");
+        return;
+      }
+      if (r.status === 200 && r.body) {
+        state = r.body;
+        renderState();
+      }
+    }).catch(function () { /* transient */ });
+  }
+
+  function sessionEnded(msg) {
+    session = null;
+    state = null;
+    store("tachyk-playground-session", null);
+    showHero(msg);
+  }
+
+  function cell(text, cls) {
+    var td = document.createElement("td");
+    td.textContent = text === undefined || text === null ? "-" : String(text);
+    if (cls) { td.className = cls; }
+    return td;
+  }
+
+  function statusClass(st) {
+    if (st === "Running" || st === "Active" || st === "Succeeded") { return "status-running"; }
+    if (st === "Pending" || st === "ContainerCreating") { return "status-pending"; }
+    return "status-bad";
+  }
+
+  function renderTable(headers, rows) {
+    var wrap = $("explorer");
+    wrap.textContent = "";
+    if (!rows.length) {
+      var e = document.createElement("div");
+      e.className = "empty";
+      e.textContent = "No resources found.";
+      wrap.appendChild(e);
+      return;
+    }
+    var table = document.createElement("table");
+    var thead = document.createElement("thead");
+    var tr = document.createElement("tr");
+    headers.forEach(function (h) { var th = document.createElement("th"); th.textContent = h; tr.appendChild(th); });
+    thead.appendChild(tr);
+    table.appendChild(thead);
+    var tbody = document.createElement("tbody");
+    rows.forEach(function (r) {
+      var row = document.createElement("tr");
+      r.forEach(function (c) { row.appendChild(c instanceof Node ? c : cell(c)); });
+      tbody.appendChild(row);
+    });
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+  }
+
+  function renderState() {
+    if (!state) { return; }
+    $("cell-name").textContent = state.cell_name;
+    var cs = state.cell && state.cell.state ? state.cell.state : "-";
+    $("cell-state").textContent = cs;
+    $("cell-state").className = "pill " + String(cs).toLowerCase();
+    $("pod-count").textContent = String((state.pods || []).length);
+    updateCountdown();
+    if (showingMetrics && tab !== "cell") { /* keep metrics view until tab changes */ }
+    switch (tab) {
+      case "pods":
+        renderTable(["NAMESPACE", "NAME", "READY", "STATUS", "RESTARTS", "NODE", "AGE"], (state.pods || []).map(function (p) {
+          return [p.namespace, p.name, p.ready, cell(p.status, statusClass(p.status)), p.restarts, p.node, p.age];
+        }));
+        break;
+      case "deployments":
+        renderTable(["NAMESPACE", "NAME", "READY", "UP-TO-DATE", "AVAILABLE", "AGE"], (state.deployments || []).map(function (d) {
+          return [d.namespace, d.name, d.ready, d.up_to_date, d.available, d.age];
+        }));
+        break;
+      case "services":
+        renderTable(["NAMESPACE", "NAME", "TYPE", "CLUSTER-IP", "PORT(S)", "AGE"], (state.services || []).map(function (s) {
+          return [s.namespace, s.name, s.type, s.cluster_ip, s.ports, s.age];
+        }));
+        break;
+      case "events":
+        renderTable(["AGE", "TYPE", "REASON", "OBJECT", "MESSAGE"], (state.events || []).slice().reverse().map(function (e) {
+          return [e.age, e.type, e.reason, e.object, cell(e.message, "msg-cell")];
+        }));
+        break;
+      case "namespaces":
+        renderTable(["NAME", "STATUS", "AGE"], (state.namespaces || []).map(function (n) {
+          return [n.name, cell(n.status, statusClass(n.status)), n.age];
+        }));
+        break;
+      case "cell":
+        var c = state.cell || {};
+        renderTable(["FIELD", "VALUE"], [
+          ["Cell", c.name],
+          ["State", c.state],
+          ["Uptime", (c.uptime_secs || 0) + "s"],
+          ["Pods", c.pod_count],
+          ["Sleep count", c.sleep_count],
+          ["Wake count", c.wake_count],
+          ["Idle timeout", c.idle_timeout_ms ? (c.idle_timeout_ms / 1000) + "s" : "disabled"],
+          ["Snapshots", (state.snapshots || []).join(", ") || "-"],
+          ["Clones", (state.clones || []).join(", ") || "-"],
+          ["Commands executed", state.commands_executed],
+          ["Pod quota", state.limits ? state.limits.max_pods : "-"],
+          ["Replica limit", state.limits ? state.limits.max_replicas : "-"]
+        ]);
+        break;
+    }
+  }
+
+  function exec(command, manifest, display) {
+    if (!session || busy) { return Promise.resolve(); }
+    busy = true;
+    $("run").disabled = true;
+    var shown = display || command;
+    shown.split("\n").forEach(function (l, i) { addLine(i === 0 ? l : "  " + l, "line-cmd"); });
+    var payload = { command: command };
+    if (manifest) { payload.manifest = manifest; }
+    return api("/api/sessions/" + session.session_id + "/exec", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload)
+    }).then(function (r) {
+      busy = false;
+      $("run").disabled = false;
+      if (r.status === 404) {
+        sessionEnded("Your session expired and its Cell was deleted. Launch a new sandbox to continue.");
+        return;
+      }
+      if (r.status !== 200) {
+        addLine((r.body && r.body.error) || ("HTTP " + r.status), "line-err");
+        return;
+      }
+      var out = r.body.output || "";
+      if (command.trim() === "clear") { $("term").textContent = ""; }
+      else if (out) { addLine(out, r.body.ok ? "line-out" : "line-err"); }
+      if (r.body.state) { state = r.body.state; renderState(); }
+    }).catch(function (e) {
+      busy = false;
+      $("run").disabled = false;
+      addLine("Network error: " + e, "line-err");
+    });
+  }
+
+  function showMetrics() {
+    if (!session) { return; }
+    addLine("GET /metrics (OpenMetrics from your session Cell)", "line-cmd");
+    fetch("/api/sessions/" + session.session_id + "/k8s/metrics", {
+      headers: { "authorization": "Bearer " + session.session_id }
+    }).then(function (r) {
+      return r.text().then(function (t) {
+        if (r.status === 404 && !session) { return; }
+        var lines = t.split("\n");
+        var help = lines.filter(function (l) { return l.indexOf("# HELP") === 0; }).length;
+        addLine("HTTP " + r.status + ": " + lines.filter(function (l) { return l && l[0] !== "#"; }).length + " samples, " + help + " metric families. Full output is shown in the explorer panel.", r.status === 200 ? "line-out" : "line-err");
+        showingMetrics = true;
+        $("explorer").classList.add("hidden");
+        $("metrics").classList.remove("hidden");
+        $("metrics").textContent = t;
+      });
+    }).catch(function (e) { addLine("Network error: " + e, "line-err"); });
+  }
+
+  function preset(name) {
+    if (name === "nginx") {
+      exec("kubectl apply -f -", NGINX, "kubectl apply -f -\n" + NGINX);
+    } else if (name === "scale") {
+      exec("kubectl scale deployment/nginx --replicas=3");
+    } else if (name === "clone") {
+      var snap = "demo-" + Math.floor(Date.now() / 1000);
+      exec("tachyk cell snapshot " + snap).then(function () {
+        return exec("tachyk cell clone");
+      }).then(function () {
+        return exec("tachyk cell ls");
+      });
+    } else if (name === "metrics") {
+      showMetrics();
+    } else if (name === "getall") {
+      exec("kubectl get all -A");
+    }
+  }
+
+  $("launch").addEventListener("click", launch);
+  $("clear-term").addEventListener("click", function () { $("term").textContent = ""; });
+  Array.prototype.forEach.call(document.querySelectorAll("[data-preset]"), function (b) {
+    b.addEventListener("click", function () { preset(b.getAttribute("data-preset")); });
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("#tabs button"), function (b) {
+    b.addEventListener("click", function () {
+      tab = b.getAttribute("data-tab");
+      showingMetrics = false;
+      $("metrics").classList.add("hidden");
+      $("explorer").classList.remove("hidden");
+      Array.prototype.forEach.call(document.querySelectorAll("#tabs button"), function (x) { x.classList.toggle("active", x === b); });
+      renderState();
+    });
+  });
+  $("cmd-form").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var v = $("cmd").value;
+    if (!v.trim()) { return; }
+    history.push(v);
+    histIdx = history.length;
+    $("cmd").value = "";
+    exec(v.trim());
+  });
+  $("cmd").addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter" && !ev.shiftKey) {
+      ev.preventDefault();
+      $("cmd-form").requestSubmit();
+    } else if (ev.key === "ArrowUp" && $("cmd").value.indexOf("\n") < 0 && histIdx > 0) {
+      histIdx -= 1;
+      $("cmd").value = history[histIdx];
+      ev.preventDefault();
+    } else if (ev.key === "ArrowDown" && $("cmd").value.indexOf("\n") < 0 && histIdx < history.length) {
+      histIdx += 1;
+      $("cmd").value = histIdx < history.length ? history[histIdx] : "";
+      ev.preventDefault();
+    }
+  });
+  $("download-kubeconfig").addEventListener("click", function () {
+    if (!session) { return; }
+    fetch("/api/sessions/" + session.session_id + "/kubeconfig").then(function (r) {
+      if (!r.ok) { throw new Error("HTTP " + r.status); }
+      return r.blob();
+    }).then(function (b) {
+      var a = document.createElement("a");
+      a.href = URL.createObjectURL(b);
+      a.download = (state ? state.cell_name : "tachyk-playground") + ".kubeconfig";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+      addLine("Downloaded ephemeral kubeconfig. Use it with kubectl until the session expires.", "line-sys");
+    }).catch(function (e) { addLine("Could not download kubeconfig: " + e, "line-err"); });
+  });
+  $("end-session").addEventListener("click", function () {
+    if (!session) { return; }
+    var id = session.session_id;
+    api("/api/sessions/" + id, { method: "DELETE" }).then(function () {
+      sessionEnded("Session ended and its Cell was deleted.");
+    });
+  });
+
+  api("/healthz").then(function (r) {
+    if (r.body && r.body.ttl_seconds) {
+      var t = r.body.ttl_seconds;
+      $("ttl-label").textContent = t % 60 === 0 ? (t / 60) + " minutes" : t + " seconds";
+    }
+  }).catch(function () {});
+
+  var saved = load("tachyk-playground-session");
+  if (saved && /^[0-9a-f]{32}$/.test(saved)) {
+    api("/api/sessions/" + saved + "/state").then(function (r) {
+      if (r.status === 200 && r.body) {
+        session = { session_id: saved, cell_name: r.body.cell_name };
+        state = r.body;
+        showApp();
+        startTimers();
+        renderState();
+        addLine("Reconnected to Cell " + r.body.cell_name + ".", "line-sys");
+      } else {
+        store("tachyk-playground-session", null);
+      }
+    }).catch(function () {});
+  }
+})();
+</script>
+</body>
+</html>
