@@ -221,6 +221,42 @@ fn next_uid() -> String {
     format!("{a:08x}-{b:04x}-{c:04x}-{d:04x}-{e:012x}")
 }
 
+/// Mirrors extended (non-standard) resources from `Node.status.capacity` into
+/// `Node.status.allocatable`, matching Kubernetes kubelet/node-controller semantics
+/// when clients add, update, or remove extended resources via `/status` PUT or PATCH.
+fn sync_node_extended_resources(obj: &mut Value) {
+    let is_std = |k: &str| {
+        matches!(k, "cpu" | "memory" | "pods" | "ephemeral-storage") || k.starts_with("hugepages-")
+    };
+    let Some(status_obj) = obj.get_mut("status").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(cap_map) = status_obj.get("capacity").and_then(Value::as_object) else {
+        return;
+    };
+    let cap_ext: BTreeMap<String, Value> = cap_map
+        .iter()
+        .filter(|(k, v)| !is_std(k) && !v.is_null())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if !cap_ext.is_empty() {
+        let alloc = status_obj
+            .entry("allocatable".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(alloc_map) = alloc.as_object_mut() {
+            alloc_map.retain(|k, _| is_std(k) || cap_ext.contains_key(k));
+            for (k, v) in cap_ext {
+                alloc_map.insert(k, v);
+            }
+        }
+    } else if let Some(alloc_map) = status_obj
+        .get_mut("allocatable")
+        .and_then(Value::as_object_mut)
+    {
+        alloc_map.retain(|k, _| is_std(k));
+    }
+}
+
 pub(crate) fn k8s_status_error_value(code: u16, reason: &str, message: &str) -> Value {
     k8s_status_error(code, reason, message)
 }
@@ -4931,32 +4967,7 @@ async fn dispatch_request(
                     }
                 }
                 if route.group == "v1" && route.plural == "nodes" {
-                    let is_std = |k: &str| {
-                        matches!(k, "cpu" | "memory" | "pods" | "ephemeral-storage")
-                            || k.starts_with("hugepages-")
-                    };
-                    if let Some(status_obj) = obj.get_mut("status").and_then(Value::as_object_mut) {
-                        let cap_ext: Vec<(String, Value)> = status_obj
-                            .get("capacity")
-                            .and_then(Value::as_object)
-                            .map(|c| {
-                                c.iter()
-                                    .filter(|(k, _)| !is_std(k))
-                                    .map(|(k, v)| (k.clone(), v.clone()))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if !cap_ext.is_empty() {
-                            let alloc = status_obj
-                                .entry("allocatable".to_string())
-                                .or_insert_with(|| Value::Object(Map::new()));
-                            if let Some(alloc_map) = alloc.as_object_mut() {
-                                for (k, v) in cap_ext {
-                                    alloc_map.entry(k).or_insert(v);
-                                }
-                            }
-                        }
-                    }
+                    sync_node_extended_resources(&mut obj);
                 }
                 set_resource_version(&mut obj, store.status().revision + 1);
                 if dry_run {
@@ -5189,6 +5200,9 @@ async fn dispatch_request(
                         }
                     }
                 }
+                if route.group == "v1" && route.plural == "nodes" {
+                    sync_node_extended_resources(&mut obj);
+                }
                 set_resource_version(&mut obj, store.status().revision + 1);
                 if dry_run {
                     return json_value_response(StatusCode::OK, &obj, version, keep_alive);
@@ -5197,6 +5211,13 @@ async fn dispatch_request(
                 match store.put(key.into_bytes(), encoded) {
                     Ok(rec) => set_resource_version(&mut obj, rec.revision),
                     Err(err) => return store_write_error_response(&err, version, keep_alive),
+                }
+                if route.group == "v1" && route.plural == "nodes" {
+                    crate::pod_bridge::schedule_pending_pods(
+                        store,
+                        &state.token_signer,
+                        state.listen_port,
+                    );
                 }
                 if route.group == "v1"
                     && route.plural == "pods"
@@ -14819,6 +14840,138 @@ Connection: close
             created["spec"]["securityContext"]["seccompProfile"]["type"],
             "RuntimeDefault"
         );
+
+        let _ = shutdown.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn patch_node_status_json_patch_syncs_extended_resources_and_schedules_pending_pod() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown, rx) = oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let patch_json = |path: String, payload: String| async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "PATCH {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json-patch+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.unwrap();
+            let (head, b) = resp.split_once("\r\n\r\n").unwrap();
+            let code: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (code, b.to_string())
+        };
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let node = json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {
+                "name": "node-ext-1",
+                "labels": { "kubernetes.io/hostname": "node-ext-1" },
+                "annotations": { "tachyk.io/heartbeat-ms": now_ms.to_string() }
+            },
+            "status": {
+                "capacity": { "cpu": "4", "memory": "8Gi", "pods": "110" },
+                "allocatable": { "cpu": "4", "memory": "8Gi", "pods": "110" },
+                "conditions": [{ "type": "Ready", "status": "True" }]
+            }
+        });
+        let (code, _) = http_req(addr, "POST", "/api/v1/nodes", Some(&node.to_string())).await;
+        assert_eq!(code, 201);
+
+        // Create a Pod requesting example.com/fakecpu before the node advertises it -> stays Pending.
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "rs-pod1-ext", "namespace": "default" },
+            "spec": {
+                "nodeSelector": { "kubernetes.io/hostname": "node-ext-1" },
+                "containers": [{
+                    "name": "pause",
+                    "image": "registry.k8s.io/pause:3.10",
+                    "resources": {
+                        "requests": { "example.com/fakecpu": "200" },
+                        "limits": { "example.com/fakecpu": "200" }
+                    }
+                }]
+            }
+        });
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(&pod.to_string()),
+        )
+        .await;
+        assert_eq!(code, 201);
+        let created_pod: Value = serde_json::from_str(&body).unwrap();
+        assert!(created_pod["spec"]["nodeName"].is_null());
+
+        // PATCH /api/v1/nodes/node-ext-1/status with JSON Patch adding example.com/fakecpu to capacity.
+        let add_patch = serde_json::to_string(&json!([
+            { "op": "add", "path": "/status/capacity/example.com~1fakecpu", "value": "1000" }
+        ]))
+        .unwrap();
+        let (code, body) =
+            patch_json("/api/v1/nodes/node-ext-1/status".to_string(), add_patch).await;
+        assert_eq!(code, 200, "node status PATCH failed: {body}");
+        let patched_node: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            patched_node["status"]["capacity"]["example.com/fakecpu"],
+            "1000"
+        );
+        assert_eq!(
+            patched_node["status"]["allocatable"]["example.com/fakecpu"],
+            "1000"
+        );
+
+        // Pending pod must now be scheduled onto node-ext-1.
+        let (code, body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/rs-pod1-ext",
+            None,
+        )
+        .await;
+        assert_eq!(code, 200);
+        let sched_pod: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(sched_pod["spec"]["nodeName"], "node-ext-1");
+
+        // Removing the extended resource from capacity must also remove it from allocatable.
+        let rm_patch = serde_json::to_string(&json!([
+            { "op": "remove", "path": "/status/capacity/example.com~1fakecpu" }
+        ]))
+        .unwrap();
+        let (code, body) =
+            patch_json("/api/v1/nodes/node-ext-1/status".to_string(), rm_patch).await;
+        assert_eq!(code, 200);
+        let cleaned_node: Value = serde_json::from_str(&body).unwrap();
+        assert!(cleaned_node["status"]["capacity"]["example.com/fakecpu"].is_null());
+        assert!(cleaned_node["status"]["allocatable"]["example.com/fakecpu"].is_null());
 
         let _ = shutdown.send(());
         let _ = srv.await;

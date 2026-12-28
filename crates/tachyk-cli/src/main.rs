@@ -568,7 +568,7 @@ enum Commands {
     /// Run the lean networking daemon (Watch EndpointRegistry + In-Memory UDP/TCP DNS + L4 TCP Proxy).
     Net {
         /// UDP/TCP bind address for the in-memory DNS server.
-        #[arg(long, default_value = "127.0.0.1:5353")]
+        #[arg(long, default_value = "0.0.0.0:5353")]
         dns_bind: std::net::SocketAddr,
         /// Optional upstream DNS resolver(s) (repeatable, e.g. --dns-upstream 1.1.1.1:53). Defaults to all nameservers in host /etc/resolv.conf.
         #[arg(long = "dns-upstream")]

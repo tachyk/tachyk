@@ -128,23 +128,34 @@ pub fn render_iptables_restore(snap: &RegistrySnapshot, cfg: &ServiceProxyConfig
         "-A TACHYK-POSTROUTING -m mark --mark {mark_hex}/{mark_hex} -j MASQUERADE"
     );
 
-    // Optional Cluster DNS VIP DNAT (UDP + TCP port 53 -> local DnsServer)
+    // Optional Cluster DNS VIP redirect/DNAT (UDP + TCP port 53 -> local DnsServer).
+    // When DnsServer binds 0.0.0.0:<port>, REDIRECT rewrites PREROUTING traffic from
+    // isolated pod netns to the incoming bridge IP (tachyk-br0) and host OUTPUT traffic
+    // to 127.0.0.1, avoiding Linux loopback/route_localnet drops on bridge interfaces.
     if let (Some(dns_ip), Some(dns_target)) = (cfg.cluster_dns_ip, cfg.dns_target) {
-        let target_ip = match dns_target.ip() {
-            IpAddr::V4(v4) if v4.is_unspecified() => Ipv4Addr::LOCALHOST,
-            IpAddr::V4(v4) => v4,
-            IpAddr::V6(_) => Ipv4Addr::LOCALHOST,
-        };
         let target_port = dns_target.port();
-        for proto in ["udp", "tcp"] {
-            let _ = writeln!(
-                rules,
-                "-A TACHYK-SERVICES -d {dns_ip}/32 -p {proto} -m {proto} --dport 53 -j TACHYK-MARK-MASQ"
-            );
-            let _ = writeln!(
-                rules,
-                "-A TACHYK-SERVICES -d {dns_ip}/32 -p {proto} -m {proto} --dport 53 -j DNAT --to-destination {target_ip}:{target_port}"
-            );
+        if dns_target.ip().is_unspecified() {
+            for proto in ["udp", "tcp"] {
+                let _ = writeln!(
+                    rules,
+                    "-A TACHYK-SERVICES -d {dns_ip}/32 -p {proto} -m {proto} --dport 53 -j REDIRECT --to-ports {target_port}"
+                );
+            }
+        } else {
+            let target_ip = match dns_target.ip() {
+                IpAddr::V4(v4) => v4,
+                IpAddr::V6(_) => Ipv4Addr::LOCALHOST,
+            };
+            for proto in ["udp", "tcp"] {
+                let _ = writeln!(
+                    rules,
+                    "-A TACHYK-SERVICES -d {dns_ip}/32 -p {proto} -m {proto} --dport 53 -j TACHYK-MARK-MASQ"
+                );
+                let _ = writeln!(
+                    rules,
+                    "-A TACHYK-SERVICES -d {dns_ip}/32 -p {proto} -m {proto} --dport 53 -j DNAT --to-destination {target_ip}:{target_port}"
+                );
+            }
         }
     }
 
@@ -751,6 +762,25 @@ mod tests {
         assert!(rules.contains(
             "-d 10.96.0.10/32 -p tcp -m tcp --dport 53 -j DNAT --to-destination 127.0.0.1:5353"
         ));
+    }
+
+    #[test]
+    fn renders_cluster_dns_redirect_for_unspecified_bind() {
+        let reg = EndpointRegistry::new();
+        let cfg = ServiceProxyConfig {
+            cluster_dns_ip: Some(Ipv4Addr::new(10, 96, 0, 10)),
+            dns_target: Some("0.0.0.0:5353".parse().unwrap()),
+            masquerade_mark: 0x4000,
+            enable_ebpf_lb: false,
+        };
+        let rules = render_iptables_restore(&reg.snapshot(), &cfg);
+        assert!(
+            rules.contains("-d 10.96.0.10/32 -p udp -m udp --dport 53 -j REDIRECT --to-ports 5353")
+        );
+        assert!(
+            rules.contains("-d 10.96.0.10/32 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 5353")
+        );
+        assert!(!rules.contains("127.0.0.1:5353"));
     }
 
     #[test]
