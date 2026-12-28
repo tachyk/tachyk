@@ -14,11 +14,14 @@ fips = ["tachyk-security/fips", "tachyk-api/fips", "tachyk-store/fips", "tachyk-
 fips-module = ["fips", "tachyk-security/fips-module", "tachyk-api/fips-module", "tachyk-store/fips-module", "tachyk-wal/fips-module"]
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 clap.workspace = true
 crc32fast.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde-saphyr.workspace = true
 sha2.workspace = true
 libc.workspace = true
 mimalloc.workspace = true
