@@ -27,6 +27,7 @@ tachyk doctor --data-dir /var/lib/tachyk --strict
 | `--data-dir <path>` | Data directory used by `tachyk serve` (or `tachyk dev`). Cluster checks run only when `--data-dir` or `TACHYK_DATA_DIR` is set explicitly. The `store/` subdirectory used by `tachyk dev` is detected automatically. |
 | `--api <url>` | Kubernetes-compatible API base URL (the HTTP shim, default port 6443) for live checks. A bare `host:port` is treated as `https://`. Use the global `--tls-ca`, `--tls-cert`, and `--tls-key` flags for TLS and mTLS. |
 | `--strict` | Treat warnings as failures. |
+| `--baseline`, `--compare`, `--allowlist`, `--output` | Before/after comparison; see [Before and after comparison](#before-and-after-comparison-with---baseline-and---compare). |
 
 ### Exit codes
 
@@ -75,6 +76,93 @@ With `--api`:
 | `cluster.raft_quorum` | Raft leader metrics when the endpoint exports them; otherwise skipped with a pointer to `tachyk cluster status --addr`. |
 | `network.wireguard_peers` | Registered auto-mesh peers from `/tachyk/v1/wg-mesh/peers`, combined with local WireGuard handshake timestamps read through generic netlink. Warns when local peers have no handshake in the last 3 minutes. |
 | `network.cluster_dns` | Resolves `kubernetes.default.svc.cluster.local` over UDP against the API host and `127.0.0.1` on port 53. |
+
+### Before and after comparison with --baseline and --compare
+
+`tachyk doctor` can capture a cluster health baseline before an upgrade or
+maintenance window and compare the live cluster against it afterwards. Only
+failures that are new since the baseline turn the comparison red.
+
+```sh
+# Before the upgrade: write a baseline snapshot (atomic temp file + rename).
+tachyk doctor --api https://127.0.0.1:6443 --tls-ca /var/lib/tachyk/pki/ca.crt \
+  --baseline ./pre-upgrade-baseline.json
+
+# After the upgrade: compare the live cluster with the baseline.
+tachyk doctor --api https://127.0.0.1:6443 --tls-ca /var/lib/tachyk/pki/ca.crt \
+  --compare ./pre-upgrade-baseline.json
+
+# Allow known failures explicitly and emit structured JSON.
+tachyk doctor --api https://127.0.0.1:6443 --compare ./pre-upgrade-baseline.json \
+  --allowlist ./known-failures.txt --output json
+```
+
+| Flag | Description |
+| --- | --- |
+| `--baseline <path>` | Capture the current cluster health and write it as JSON to `<path>`. Mutually exclusive with `--compare`. |
+| `--compare <baseline-path>` | Capture the current cluster health and compare it with the baseline snapshot. |
+| `--allowlist <path>` | Only with `--compare`. One regular expression per line, matched against finding IDs. Empty lines and lines starting with `#` are ignored. An invalid regular expression or unreadable file aborts with a non-zero exit code before anything is compared. |
+| `--output text\|json` | Only with `--compare`. Output format (default: the value of `--format`). |
+
+The baseline snapshot contains the capture time (UTC RFC 3339), the tachyk
+version, control-plane and Raft health, nodes (name, Ready status,
+unschedulable), pods (`namespace/name`, UID, phase, start time, node name,
+restart count), PersistentVolumeClaims and PersistentVolumes, Cells stored under
+`<data-dir>/cells` when `--data-dir` is given, every doctor check, and the list
+of findings. All lists are sorted so snapshots are stable across runs. Live
+cluster resources are collected only when `--api` is set.
+
+Every finding has a stable, machine-matchable `id`, plus `section`, `severity`,
+and `message`:
+
+| Finding ID | Meaning |
+| --- | --- |
+| `pod/<namespace>/<name>:NotReady` | Pod is running but its `Ready` condition is not `True`. |
+| `pod/<namespace>/<name>:Pending`, `:Failed`, `:Unknown` | Pod phase is Pending, Failed, or Unknown. |
+| `node/<name>:NotReady` | Node `Ready` condition is not `True`. |
+| `pvc/<namespace>/<name>:Pending`, `:Lost` | PersistentVolumeClaim is not bound. |
+| `pv/<name>:Failed` | PersistentVolume is in phase Failed. |
+| `check/<check-id>:Warn`, `:Fail` | A doctor check from the tables above produced a warning or failure. |
+| `query/<section>:Failed` | A cluster query itself failed (API unreachable, timeout, HTTP error, invalid response). |
+
+`--compare` classifies every current finding:
+
+| Class | Meaning |
+| --- | --- |
+| `allowed_preexisting` | The finding was already present in the baseline, or its ID matches an allowlist pattern. |
+| `new_regression` | The finding is neither in the baseline nor allowed by the allowlist. Any new regression makes the exit code non-zero. |
+| `resolved` | The finding was present in the baseline and is gone now. |
+
+Query failures are never excused: if a cluster query or probe itself fails
+(for example the API is unreachable), or the baseline was captured with `--api`
+but `--compare` runs without `--api`, the comparison fails regardless of the
+allowlist or the baseline. Capturing a baseline that contains query failures
+still writes the file, but exits with code 1 so an incomplete baseline is not
+mistaken for a healthy one.
+
+The comparison also prints a **Pod Continuity Report** that matches baseline
+pods with current pods by `namespace/name`:
+
+| Status | Meaning |
+| --- | --- |
+| `kept` | Same name, UID, and start time, and the restart count did not increase: the pod ran uninterrupted. |
+| `replaced` | Same name, but the UID or start time changed, or the restart count increased. |
+| `added` | Pod exists now but was not in the baseline. |
+| `removed` | Pod was in the baseline but no longer exists. |
+
+When a pod does not report `status.startTime`, `metadata.creationTimestamp` is
+used instead.
+
+Text output ends with one of `Result: OK`, `Result: OK (allowed pre-existing: N)`,
+or `Result: FAILED (new regressions: N)`. JSON output contains the classified
+findings, query failures, the full Pod Continuity Report with a per-namespace
+breakdown, and the current snapshot.
+
+| Exit code (`--baseline`, `--compare`) | Meaning |
+| --- | --- |
+| 0 | Baseline written, or comparison found no new regressions and no query failures. |
+| 1 | Comparison found new regressions or query failures, or the baseline is incomplete. |
+| 2 | Invalid usage, unreadable or invalid baseline, or invalid allowlist. |
 
 ### JSON output
 
