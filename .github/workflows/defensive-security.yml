@@ -215,7 +215,7 @@ jobs:
           (cd "$dir" && ar x libsqlite3.deb && tar -xJf data.tar.xz)
           libdir="$dir/usr/lib/x86_64-linux-gnu"
           echo "LD_LIBRARY_PATH=$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-          LD_LIBRARY_PATH="$libdir" python3 -c 'import sqlite3; print(sqlite3.sqlite_version)'
+          LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" python3 -c 'import sqlite3; print(sqlite3.sqlite_version)'
 
       - name: Install Schemathesis
         run: python3 -m pip install --disable-pip-version-check --require-hashes -r .github/workflows/schemathesis-requirements.txt
