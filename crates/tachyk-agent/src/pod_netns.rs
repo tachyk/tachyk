@@ -223,6 +223,34 @@ pub fn setup_builtin_pod_netns(
         &["-o", POD_BRIDGE_NAME, "-j", "ACCEPT"],
     );
     ensure_iptables_rule(
+        "filter",
+        "INPUT",
+        &[
+            "-i",
+            POD_BRIDGE_NAME,
+            "-p",
+            "udp",
+            "--dport",
+            "5353",
+            "-j",
+            "ACCEPT",
+        ],
+    );
+    ensure_iptables_rule(
+        "filter",
+        "INPUT",
+        &[
+            "-i",
+            POD_BRIDGE_NAME,
+            "-p",
+            "tcp",
+            "--dport",
+            "5353",
+            "-j",
+            "ACCEPT",
+        ],
+    );
+    ensure_iptables_rule(
         "nat",
         "POSTROUTING",
         &[

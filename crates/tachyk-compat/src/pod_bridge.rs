@@ -628,6 +628,21 @@ fn node_allocatable_limits(node: &Value) -> NodeAllocatable {
             }
         }
     }
+    if let Some(cap_map) = node
+        .get("status")
+        .and_then(|s| s.get("capacity"))
+        .and_then(Value::as_object)
+    {
+        for (k, v) in cap_map {
+            if !is_standard_k8s_resource(k)
+                && !extended.contains_key(k)
+                && let Some(qty) = parse_extended_resource_qty(v)
+                && qty > 0
+            {
+                extended.insert(k.clone(), qty);
+            }
+        }
+    }
     NodeAllocatable {
         cpu,
         mem,
