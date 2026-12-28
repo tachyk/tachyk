@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tachyk_scheduler::now_ms;
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
@@ -488,6 +488,202 @@ pub fn detect_oci_container_root(container_id: &str, root: Option<&str>) -> Opti
     None
 }
 
+/// Store key prefix for remote container attach requests targeted at a worker node.
+pub const POD_ATTACH_REQ_PREFIX: &str = "pod_attach/req/";
+/// Store key prefix for remote container attach stdin chunks.
+pub const POD_ATTACH_IN_PREFIX: &str = "pod_attach/in/";
+/// Store key prefix for remote container attach stdout/stderr/done chunks.
+pub const POD_ATTACH_OUT_PREFIX: &str = "pod_attach/out/";
+
+/// Remote attach request published by the API server and executed by the target node agent.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RemoteAttachRequest {
+    pub req_id: String,
+    pub namespace: String,
+    pub pod_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_name: Option<String>,
+    #[serde(default)]
+    pub stdin: bool,
+    #[serde(default = "default_true")]
+    pub stdout: bool,
+    #[serde(default = "default_true")]
+    pub stderr: bool,
+    #[serde(default = "default_exec_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+/// Output chunk published by the worker node agent during a remote attach session.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemoteAttachOutputChunk {
+    Stdout { data_b64: String },
+    Stderr { data_b64: String },
+    Done,
+}
+
+/// Store key prefix for remote pod-netns port-forward requests targeted at a worker node.
+pub const POD_PF_REQ_PREFIX: &str = "pod_pf/req/";
+/// Store key prefix for remote port-forward client-to-pod data chunks.
+pub const POD_PF_IN_PREFIX: &str = "pod_pf/in/";
+/// Store key prefix for remote port-forward pod-to-client data chunks.
+pub const POD_PF_OUT_PREFIX: &str = "pod_pf/out/";
+
+/// Remote port-forward request published by the API server when direct podIP connect fails
+/// (for example, when the container listens only on `127.0.0.1` inside its pod netns).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RemotePortForwardRequest {
+    pub req_id: String,
+    pub namespace: String,
+    pub pod_name: String,
+    pub port: u16,
+    #[serde(default = "default_exec_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+/// Bidirectional data/control chunk for a remote port-forward relay session.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemotePortForwardChunk {
+    Data { data_b64: String },
+    Close,
+    Error { message: String },
+}
+
+/// In-memory registry of open container `ChildStdin` pipes owned by `NodeAgent`.
+///
+/// Taking `child.stdin` out of `tokio::process::Child` before `child.wait()` prevents Tokio
+/// from closing stdin prematurely (which would immediately send EOF to `stdin: true` containers
+/// like `cat && echo stdin closed`), and enables WebSocket `attach` sessions to write stdin
+/// data and signal EOF via `CHANNEL_CLOSE`.
+#[derive(Debug, Default)]
+pub struct ContainerStdinRegistry {
+    handles: tokio::sync::Mutex<HashMap<String, ChildStdin>>,
+}
+
+impl ContainerStdinRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn key(namespace: &str, pod_name: &str, container_name: Option<&str>) -> String {
+        match container_name.filter(|s| !s.is_empty()) {
+            Some(c) => format!("{namespace}/{pod_name}/{c}"),
+            None => format!("{namespace}/{pod_name}"),
+        }
+    }
+
+    pub async fn register(&self, key: String, stdin: ChildStdin) {
+        self.handles.lock().await.insert(key, stdin);
+    }
+
+    pub async fn write(
+        &self,
+        namespace: &str,
+        pod_name: &str,
+        container_name: Option<&str>,
+        data: &[u8],
+    ) -> Result<(), String> {
+        let mut guard = self.handles.lock().await;
+        let resolved_key = Self::resolve_key_locked(&guard, namespace, pod_name, container_name)
+            .ok_or_else(|| "container stdin is not open".to_string())?;
+        let Some(stdin) = guard.get_mut(&resolved_key) else {
+            return Err("container stdin is not open".to_string());
+        };
+        stdin.write_all(data).await.map_err(|e| e.to_string())?;
+        stdin.flush().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn close(
+        &self,
+        namespace: &str,
+        pod_name: &str,
+        container_name: Option<&str>,
+    ) -> bool {
+        let mut guard = self.handles.lock().await;
+        if let Some(resolved_key) =
+            Self::resolve_key_locked(&guard, namespace, pod_name, container_name)
+        {
+            return guard.remove(&resolved_key).is_some();
+        }
+        false
+    }
+
+    pub async fn remove(&self, key: &str) {
+        self.handles.lock().await.remove(key);
+    }
+
+    pub async fn is_open(
+        &self,
+        namespace: &str,
+        pod_name: &str,
+        container_name: Option<&str>,
+    ) -> bool {
+        let guard = self.handles.lock().await;
+        Self::resolve_key_locked(&guard, namespace, pod_name, container_name).is_some()
+    }
+
+    fn resolve_key_locked(
+        guard: &HashMap<String, ChildStdin>,
+        namespace: &str,
+        pod_name: &str,
+        container_name: Option<&str>,
+    ) -> Option<String> {
+        if let Some(c) = container_name.filter(|s| !s.is_empty()) {
+            let exact = format!("{namespace}/{pod_name}/{c}");
+            if guard.contains_key(&exact) {
+                return Some(exact);
+            }
+        }
+        let pod_only = format!("{namespace}/{pod_name}");
+        if guard.contains_key(&pod_only) {
+            return Some(pod_only);
+        }
+        let prefix = format!("{namespace}/{pod_name}/");
+        guard.keys().find(|k| k.starts_with(&prefix)).cloned()
+    }
+}
+
+/// Connects to `127.0.0.1:<port>` inside the given Linux network namespace path (e.g.
+/// `/var/run/netns/tachyk-xxxxxxxx`) on a dedicated OS thread so the Tokio worker thread's
+/// network namespace is never modified.
+#[cfg(target_os = "linux")]
+pub async fn connect_in_pod_netns(netns_path: &str, port: u16) -> std::io::Result<TcpStream> {
+    use std::os::fd::AsRawFd;
+    let ns_path = netns_path.to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("tachyk-netns-dial".to_string())
+        .spawn(move || {
+            let res = (|| -> std::io::Result<std::net::TcpStream> {
+                let ns_file = std::fs::File::open(&ns_path)?;
+                let rc = unsafe { libc::setns(ns_file.as_raw_fd(), libc::CLONE_NEWNET) };
+                if rc != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let addr: SocketAddr = (std::net::Ipv4Addr::LOCALHOST, port).into();
+                let stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+                stream.set_nonblocking(true)?;
+                Ok(stream)
+            })();
+            let _ = tx.send(res);
+        })
+        .map_err(std::io::Error::other)?;
+    let std_stream = rx
+        .await
+        .map_err(|_| std::io::Error::other("netns dial thread terminated unexpectedly"))??;
+    TcpStream::from_std(std_stream)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn connect_in_pod_netns(_netns_path: &str, port: u16) -> std::io::Result<TcpStream> {
+    let addr: SocketAddr = (std::net::Ipv4Addr::LOCALHOST, port).into();
+    tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"))?
+}
+
 /// Returns true when the OCI container state directory exists on the local host.
 pub fn is_oci_container_local(container_id: &str, root: Option<&str>) -> bool {
     detect_oci_container_root(container_id, root).is_some()
@@ -800,6 +996,47 @@ mod tests {
         assert_eq!(
             detect_oci_container_root("runc-cid", Some(runc_str)).as_deref(),
             Some(runc_str)
+        );
+    }
+
+    #[tokio::test]
+    async fn container_stdin_registry_keeps_cat_alive_and_closes_on_eof() {
+        let reg = ContainerStdinRegistry::new();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "cat && echo stdin closed"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().expect("spawn sh");
+        let key = ContainerStdinRegistry::key("default", "websocket-attach", Some("main"));
+        let stdin = child.stdin.take().expect("piped stdin");
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        reg.register(key.clone(), stdin).await;
+
+        // While registered, child must remain running even when we poll it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "cat must stay alive while stdin is registered"
+        );
+
+        reg.write("default", "websocket-attach", Some("main"), b"attached\n")
+            .await
+            .expect("write stdin");
+        assert!(reg.close("default", "websocket-attach", Some("main")).await);
+
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("child should exit after stdin close")
+            .expect("wait");
+        assert!(status.success());
+
+        let mut out = String::new();
+        stdout.read_to_string(&mut out).await.unwrap();
+        assert!(out.contains("attached"), "stdout missing attached: {out:?}");
+        assert!(
+            out.contains("stdin closed"),
+            "stdout missing stdin closed: {out:?}"
         );
     }
 }
