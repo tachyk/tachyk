@@ -138,6 +138,8 @@ struct RawResources {
 struct RawResourceQuantities {
     cpu: Option<String>,
     memory: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -220,6 +222,40 @@ pub fn parse_mem_mib(s: &str) -> Result<u64, CompatError> {
     }
 }
 
+fn extract_extended_resources(containers: &[RawContainer]) -> BTreeMap<String, u64> {
+    let mut totals: BTreeMap<String, u64> = BTreeMap::new();
+    for c in containers {
+        let Some(res) = &c.resources else {
+            continue;
+        };
+        let mut per_container: BTreeMap<String, u64> = BTreeMap::new();
+        for q in [&res.requests, &res.limits].into_iter().flatten() {
+            for (k, v) in &q.extra {
+                if matches!(k.as_str(), "ephemeral-storage" | "pods") || k.starts_with("hugepages-")
+                {
+                    continue;
+                }
+                let qty = match v {
+                    serde_json::Value::Number(n) => n.as_u64(),
+                    serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
+                    _ => None,
+                };
+                if let Some(n) = qty
+                    && n > 0
+                {
+                    let slot = per_container.entry(k.clone()).or_insert(0);
+                    *slot = (*slot).max(n);
+                }
+            }
+        }
+        for (k, qty) in per_container {
+            *totals.entry(k).or_insert(0) =
+                totals.get(&k).copied().unwrap_or(0).saturating_add(qty);
+        }
+    }
+    totals
+}
+
 fn extract_resources(c: Option<&RawContainer>) -> Result<(u64, u64), CompatError> {
     let mut cpu = 100u64;
     let mut mem = 64u64;
@@ -270,6 +306,7 @@ pub fn parse_k8s_yaml(yaml: &str) -> Result<Vec<K8sResource>, CompatError> {
                 };
                 let first = spec.containers.first();
                 let (cpu_millis, mem_mib) = extract_resources(first)?;
+                let extended_resources = extract_extended_resources(&spec.containers);
                 let mut env = BTreeMap::new();
                 let (command, args, pod_port) = if let Some(c) = first {
                     for e in &c.env {
@@ -304,6 +341,7 @@ pub fn parse_k8s_yaml(yaml: &str) -> Result<Vec<K8sResource>, CompatError> {
                     },
                     labels: meta.labels,
                     pod_port,
+                    extended_resources,
                     ..Pod::default()
                 })));
             }

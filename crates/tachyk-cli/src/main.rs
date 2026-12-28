@@ -420,6 +420,19 @@ enum Commands {
         /// Enable built-in local-path CSI driver and default StorageClass/VolumeSnapshotClass (enabled by default).
         #[arg(long, env = "TACHYK_ENABLE_LOCAL_CSI", default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
         enable_local_csi: bool,
+        /// Enable zero-config NVIDIA CDI and host GPU auto-detection (true by default).
+        #[arg(long, env = "TACHYK_ENABLE_GPU_CDI", default_value_t = true, action = clap::ArgAction::Set)]
+        enable_gpu_cdi: bool,
+        /// Additional or override CDI specification directories (defaults to /etc/cdi and /var/run/cdi).
+        #[arg(
+            long = "gpu-cdi-dir",
+            env = "TACHYK_GPU_CDI_DIR",
+            value_delimiter = ','
+        )]
+        gpu_cdi_dir: Vec<PathBuf>,
+        /// Number of logical schedulable GPU replicas per physical GPU for time-slicing (default 1).
+        #[arg(long, env = "TACHYK_GPU_TIME_SLICING_REPLICAS", default_value_t = 1)]
+        gpu_time_slicing_replicas: u32,
     },
     /// Benchmark end-to-end Pod cold-start (Put -> Scheduled -> Agent Spawn -> Running -> Succeeded).
     BenchAgent {
@@ -564,6 +577,19 @@ enum Commands {
         /// Enable built-in local-path CSI driver and default StorageClass/VolumeSnapshotClass (enabled by default).
         #[arg(long, env = "TACHYK_ENABLE_LOCAL_CSI", default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
         enable_local_csi: bool,
+        /// Enable zero-config NVIDIA CDI and host GPU auto-detection (true by default).
+        #[arg(long, env = "TACHYK_ENABLE_GPU_CDI", default_value_t = true, action = clap::ArgAction::Set)]
+        enable_gpu_cdi: bool,
+        /// Additional or override CDI specification directories (defaults to /etc/cdi and /var/run/cdi).
+        #[arg(
+            long = "gpu-cdi-dir",
+            env = "TACHYK_GPU_CDI_DIR",
+            value_delimiter = ','
+        )]
+        gpu_cdi_dir: Vec<PathBuf>,
+        /// Number of logical schedulable GPU replicas per physical GPU for time-slicing (default 1).
+        #[arg(long, env = "TACHYK_GPU_TIME_SLICING_REPLICAS", default_value_t = 1)]
+        gpu_time_slicing_replicas: u32,
         /// Existing Raft cluster peer address (host:port) to send the join RPC to.
         #[arg(long)]
         peer: Option<std::net::SocketAddr>,
@@ -1540,6 +1566,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             registry_mirror,
             local_storage_path,
             enable_local_csi,
+            enable_gpu_cdi,
+            gpu_cdi_dir,
+            gpu_time_slicing_replicas,
         } => {
             if enable_local_csi {
                 let _ = tachyk_agent::csi::LocalPathCsiDriver::new(local_storage_path);
@@ -1548,6 +1577,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 &image_store,
             )?);
             agent_cli::set_registry_mirror_cli(registry_mirror);
+            agent_cli::set_gpu_cli(build_gpu_config_from_cli(
+                enable_gpu_cdi,
+                gpu_cdi_dir,
+                gpu_time_slicing_replicas,
+            ));
             agent_cli::set_cni_cli(cni_settings_from_cli(cni, cni_conf_dir, cni_bin_dir)?);
             agent_cli::set_overlay_cli(overlay_settings_from_cli(
                 overlay_mode,
@@ -1664,6 +1698,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             registry_mirror,
             local_storage_path,
             enable_local_csi,
+            enable_gpu_cdi,
+            gpu_cdi_dir,
+            gpu_time_slicing_replicas,
             peer,
             node_id,
             raft_addr,
@@ -1675,6 +1712,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 &image_store,
             )?);
             agent_cli::set_registry_mirror_cli(registry_mirror);
+            agent_cli::set_gpu_cli(build_gpu_config_from_cli(
+                enable_gpu_cdi,
+                gpu_cdi_dir,
+                gpu_time_slicing_replicas,
+            ));
             agent_cli::set_cni_cli(cni_settings_from_cli(cni, cni_conf_dir, cni_bin_dir)?);
             agent_cli::set_overlay_cli(overlay_settings_from_cli(
                 overlay_mode,
@@ -2911,4 +2953,20 @@ enum RegistryCmd {
         #[arg(long, alias = "registry-offline", env = "TACHYK_REGISTRY_OFFLINE")]
         offline: bool,
     },
+}
+
+fn build_gpu_config_from_cli(
+    enabled: bool,
+    cdi_dirs: Vec<PathBuf>,
+    time_slicing_replicas: u32,
+) -> tachyk_agent::gpu::GpuConfig {
+    let mut cfg = tachyk_agent::gpu::GpuConfig {
+        enabled,
+        time_slicing_replicas: time_slicing_replicas.max(1),
+        ..Default::default()
+    };
+    if !cdi_dirs.is_empty() {
+        cfg.cdi_dirs = cdi_dirs;
+    }
+    cfg
 }
