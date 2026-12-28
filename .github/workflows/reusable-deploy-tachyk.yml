@@ -45,6 +45,14 @@ on:
         required: false
         type: boolean
         default: false
+      runs-on:
+        description: >-
+          JSON array of runner labels for the deploy job. Defaults to the
+          self-hosted Linux X64 runners. Callers outside this runner pool can
+          pass their own labels as a JSON array.
+        required: false
+        type: string
+        default: '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]'
     outputs:
       version:
         description: Release tag that was installed.
@@ -58,7 +66,7 @@ permissions:
 
 jobs:
   deploy:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
     outputs:
       version: ${{ steps.install.outputs.version }}
       metrics-url: ${{ steps.smoke.outputs.metrics-url }}

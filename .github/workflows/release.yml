@@ -14,10 +14,10 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             arch: x86_64
-            runner: ubuntu-latest
+            runner: [self-hosted, Linux, X64, hetzner, tachyk]
           - target: aarch64-unknown-linux-gnu
             arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: [self-hosted, Linux, X64, hetzner, tachyk]
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -28,7 +28,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }} -p tachyk-cli
+      # cargo-zigbuild links against glibc 2.36 and cross-compiles the aarch64
+      # binary on the self-hosted Linux X64 runners, which have no C cross
+      # toolchain for aarch64 installed.
+      - name: Install Zig and cargo-zigbuild
+        env:
+          ZIG_VERSION: 0.17.1
+          ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+          CARGO_ZIGBUILD_VERSION: 0.25.1
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/zig-tools"
+          mkdir -p "$tools"
+          curl -fsSL --retry 5 -o "$tools/zig.tar.xz" \
+            "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          echo "${ZIG_SHA256}  $tools/zig.tar.xz" | sha256sum -c -
+          tar -xJf "$tools/zig.tar.xz" -C "$tools"
+          export PATH="$tools/zig-x86_64-linux-${ZIG_VERSION}:$PATH"
+          cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION" --locked --root "$tools/czb"
+          echo "$tools/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          echo "$tools/czb/bin" >> "$GITHUB_PATH"
+          zig version
+      - run: cargo zigbuild --release --locked --target ${{ matrix.target }}.2.36 -p tachyk-cli
       - name: package
         run: |
           name=tachyk-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}
@@ -65,7 +86,7 @@ jobs:
 
   publish:
     needs: [build-linux]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     permissions:
       contents: write
       id-token: write
@@ -78,6 +99,10 @@ jobs:
           merge-multiple: true
           path: dist-release
       - run: cd dist-release && sha256sum ./*.tar.gz ./*.deb ./*.rpm > SHA256SUMS
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
       - name: sbom
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
@@ -213,7 +238,7 @@ jobs:
   publish-macos:
     needs: [publish, build-macos]
     if: needs.publish.result == 'success' && needs.build-macos.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     continue-on-error: true
     permissions:
       contents: write
@@ -269,7 +294,7 @@ jobs:
   publish-packages:
     needs: [publish, publish-macos]
     if: always() && needs.publish.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     permissions:
       contents: write
       id-token: write

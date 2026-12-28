@@ -19,7 +19,7 @@ permissions: read-all
 jobs:
   analysis:
     name: Scorecard analysis
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     # Scorecard only supports the default branch.
     if: ${{ github.event.repository.default_branch == github.ref_name }}
     permissions:

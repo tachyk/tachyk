@@ -13,7 +13,7 @@ permissions: read-all
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     permissions:
       actions: read
       contents: read

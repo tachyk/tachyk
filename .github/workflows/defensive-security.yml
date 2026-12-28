@@ -69,12 +69,16 @@ env:
 jobs:
   dependency-audit:
     name: Dependency audit (cargo-audit, cargo-deny)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # cargo-audit and cargo-deny run as cargo subcommands, and the
+      # self-hosted runners do not all have cargo on PATH.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Install cargo-audit and cargo-deny
         run: |
@@ -106,7 +110,7 @@ jobs:
 
   fuzz-smoke:
     name: Fuzz smoke (cargo-fuzz)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -150,7 +154,7 @@ jobs:
 
   hardening-regression:
     name: Hardening regression tests (RBAC, NetworkPolicy, Seccomp, Landlock, mTLS)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     timeout-minutes: 40
     env:
       TACHYK_REQUIRE_SANDBOX: "1"
@@ -182,7 +186,7 @@ jobs:
 
   api-security:
     name: API contract and auth fuzzing (Schemathesis)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -194,6 +198,28 @@ jobs:
 
       - name: Build tachyk and xtask
         run: cargo build --locked -p tachyk-cli -p xtask
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # The actions/setup-python build links the sqlite3 module against the
+      # system libsqlite3.so.0, which is not installed on the self-hosted
+      # runners. Provide the library from the Debian package without root.
+      - name: Provide libsqlite3 for Python
+        env:
+          LIBSQLITE3_DEB: https://deb.debian.org/debian/pool/main/s/sqlite3/libsqlite3-0_3.40.1-2+deb12u2_amd64.deb
+          LIBSQLITE3_SHA256: a8d78b40e9b4e422224aeebfe0e4dfc243f6acf3532490b0c05480d4283d41e2
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/libsqlite3"
+          mkdir -p "$dir"
+          curl -fsSL --retry 5 -o "$dir/libsqlite3.deb" "$LIBSQLITE3_DEB"
+          echo "${LIBSQLITE3_SHA256}  $dir/libsqlite3.deb" | sha256sum -c -
+          (cd "$dir" && ar x libsqlite3.deb && tar -xJf data.tar.xz)
+          libdir="$dir/usr/lib/x86_64-linux-gnu"
+          echo "LD_LIBRARY_PATH=$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" python3 -c 'import sqlite3; print(sqlite3.sqlite_version)'
 
       - name: Install Schemathesis
         run: python3 -m pip install --disable-pip-version-check --require-hashes -r .github/workflows/schemathesis-requirements.txt
@@ -263,7 +289,7 @@ jobs:
 
   cluster-posture:
     name: Cluster posture (Kubescape, kube-bench)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

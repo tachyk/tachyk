@@ -215,9 +215,21 @@ async fn workload_spawn_enforces_seccomp_bpf_filter_on_child_process() {
         )
         .unwrap();
         let base_st = baseline.child.wait().await.unwrap();
+        let base_err = fs::read_to_string(&baseline.stderr_log).unwrap_or_default();
+        // Container hosts such as Docker apply their own seccomp profile, which
+        // denies SYS_unshare before the workload starts. In that environment the
+        // unfiltered baseline cannot succeed, so the denial comparison below
+        // cannot distinguish the workload filter from the host filter. The
+        // Seccomp: 2 and NoNewPrivs: 1 checks above still verify the filter.
+        if !base_st.success() && base_err.contains("Operation not permitted") {
+            eprintln!(
+                "skipping unshare denial check: the surrounding runtime denies unshare: {base_err}"
+            );
+            return;
+        }
         assert!(
             base_st.success(),
-            "unfiltered unshare(0) should succeed as baseline"
+            "unfiltered unshare(0) should succeed as baseline, stderr: {base_err}"
         );
 
         let filtered_pod = test_pod(
