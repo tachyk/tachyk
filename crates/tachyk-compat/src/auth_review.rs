@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tachyk_security::rbac::{RbacEngine, Verb};
+use tachyk_security::spiffe::SpiffeCa;
 use tachyk_store::Store;
 
 #[cfg(test)]
@@ -26,6 +27,8 @@ pub(crate) struct TokenSigner {
     public_key_bytes: Vec<u8>,
     kid: String,
     issuer: String,
+    spiffe_ca: Option<Arc<SpiffeCa>>,
+    enable_pod_mtls: bool,
 }
 
 impl TokenSigner {
@@ -49,7 +52,23 @@ impl TokenSigner {
             public_key_bytes,
             kid,
             issuer,
+            spiffe_ca: None,
+            enable_pod_mtls: false,
         }
+    }
+
+    pub(crate) fn with_spiffe(mut self, ca: Arc<SpiffeCa>, enable_pod_mtls: bool) -> Self {
+        self.spiffe_ca = Some(ca);
+        self.enable_pod_mtls = enable_pod_mtls;
+        self
+    }
+
+    pub(crate) fn spiffe_ca(&self) -> Option<&Arc<SpiffeCa>> {
+        self.spiffe_ca.as_ref()
+    }
+
+    pub(crate) fn enable_pod_mtls(&self) -> bool {
+        self.enable_pod_mtls
     }
 
     pub(crate) fn generate_jti(&self) -> String {
