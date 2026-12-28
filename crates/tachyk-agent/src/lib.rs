@@ -213,6 +213,7 @@ pub struct NodeAgent {
     status_client: Mutex<Option<Client>>,
     readiness: Arc<PodReadinessRegistry>,
     logs: Arc<PodLogRegistry>,
+    container_stdins: Arc<crate::streams::ContainerStdinRegistry>,
     overlay_mode: overlay_sync::OverlayMode,
     pod_ipam: Arc<overlay_sync::NodePodIpam>,
     external_cni: Option<Arc<tachyk_net::cni::ExternalCniRunner>>,
@@ -265,6 +266,7 @@ impl NodeAgent {
             status_client: Mutex::new(None),
             readiness: PodReadinessRegistry::new(),
             logs: PodLogRegistry::new(),
+            container_stdins: Arc::new(crate::streams::ContainerStdinRegistry::new()),
             overlay_mode,
             pod_ipam: Arc::new(overlay_sync::NodePodIpam::new()),
             external_cni,
@@ -440,6 +442,29 @@ impl NodeAgent {
             run_remote_exec_relay_loop(exec_endpoint, exec_node_name, exec_stop_rx).await;
         });
 
+        let attach_stop_rx = hb_stop_tx.subscribe();
+        let attach_endpoint = self.cfg.endpoint.clone();
+        let attach_node_name = self.cfg.node_name.clone();
+        let attach_stdins = Arc::clone(&self.container_stdins);
+        let attach_logs = Arc::clone(&self.logs);
+        let attach_relay_handle = tokio::spawn(async move {
+            run_remote_attach_relay_loop(
+                attach_endpoint,
+                attach_node_name,
+                attach_stdins,
+                attach_logs,
+                attach_stop_rx,
+            )
+            .await;
+        });
+
+        let pf_stop_rx = hb_stop_tx.subscribe();
+        let pf_endpoint = self.cfg.endpoint.clone();
+        let pf_node_name = self.cfg.node_name.clone();
+        let pf_relay_handle = tokio::spawn(async move {
+            run_remote_portforward_relay_loop(pf_endpoint, pf_node_name, pf_stop_rx).await;
+        });
+
         let npd_stop_rx = hb_stop_tx.subscribe();
         let npd_cfg = self.cfg.node_problem_detector.clone();
         let npd_endpoint = self.cfg.endpoint.clone();
@@ -552,6 +577,8 @@ impl NodeAgent {
         let _ = hb_stop_tx.send(true);
         let _ = hb_handle.await;
         let _ = exec_relay_handle.await;
+        let _ = attach_relay_handle.await;
+        let _ = pf_relay_handle.await;
         let _ = npd_handle.await;
         self.stop_all_pods().await;
         Ok(())
@@ -2208,6 +2235,17 @@ impl NodeAgent {
                     };
 
                     let mut child = spawned.child;
+                    let c_stdin_key = crate::streams::ContainerStdinRegistry::key(
+                        &c_pod.namespace,
+                        &c_pod.name,
+                        Some(&c_spec.name),
+                    );
+                    if let Some(child_stdin) = child.stdin.take() {
+                        agent
+                            .container_stdins
+                            .register(c_stdin_key.clone(), child_stdin)
+                            .await;
+                    }
                     let pgid = spawned.pgid;
                     let c_spawn_workdir = spawned.workdir;
                     let oci_cleanup = spawned.oci_cleanup;
@@ -2386,7 +2424,10 @@ impl NodeAgent {
                                                 .await;
                                         }
                                     }
-                                    res = child.wait() => break res,
+                                    res = child.wait() => {
+                                        agent.container_stdins.remove(&c_stdin_key).await;
+                                        break res;
+                                    }
                                     _ = log_tick.tick() => {
                                         if let Ok(md) = std::fs::metadata(&log_file)
                                             && md.len() != last_synced_log_len
@@ -2598,259 +2639,270 @@ impl NodeAgent {
                 poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tokio::select! {
-                                biased;
-                                _ = cancel_e.changed() => break,
-                                _ = eph_stop_rx.changed() => break,
-                                _ = poll.tick() => {
-                                    let Some(raw) = agent.get_raw_kv(&specs_key).await else {
+                            biased;
+                            _ = cancel_e.changed() => break,
+                            _ = eph_stop_rx.changed() => break,
+                            _ = poll.tick() => {
+                                let Some(raw) = agent.get_raw_kv(&specs_key).await else {
+                                    continue;
+                                };
+                                let Ok(specs) = serde_json::from_slice::<Vec<ContainerSpecInput>>(&raw) else {
+                                    continue;
+                                };
+                                for ec in specs {
+                                    if !launched.insert(ec.name.clone()) {
                                         continue;
+                                    }
+                                    let e_dir = pod_workdir_e
+                                        .join("ephemeral")
+                                        .join(sanitize_path_component(&ec.name));
+                                    let log_path =
+                                        e_dir.join("output.log").to_string_lossy().into_owned();
+                                    let e_idx = {
+                                        let mut guard = eph_statuses.lock().await;
+                                        let idx = guard.len();
+                                        guard.push(ContainerRuntimeStatus {
+                                            name: ec.name.clone(),
+                                            image: ec.image.clone(),
+                                            state: "waiting".to_string(),
+                                            ready: false,
+                                            started: false,
+                                            restart_count: 0,
+                                            exit_code: None,
+                                            reason: Some("ContainerCreating".to_string()),
+                                            message: None,
+                                            started_at_ms: 0,
+                                            finished_at_ms: 0,
+                                            log_path: Some(log_path),
+                                            oci_binary: None,
+                                            oci_container_id: None,
+                                            oci_root: None,
+                                            last_terminated: None,
+                                        });
+                                        idx
                                     };
-                                    let Ok(specs) = serde_json::from_slice::<Vec<ContainerSpecInput>>(&raw) else {
-                                        continue;
-                                    };
-                                    for ec in specs {
-                                        if !launched.insert(ec.name.clone()) {
-                                            continue;
+                                    let agent_t = Arc::clone(&agent);
+                                    let pod_state_t = Arc::clone(&pod_state_e);
+                                    let eph_statuses_t = Arc::clone(&eph_statuses);
+                                    let statuses_key_t = statuses_key.clone();
+                                    let mut cancel_t = cancel_e.clone();
+                                    let vol_dir_t = vol_dir_e.clone();
+                                    let p_ns_t = p_ns.clone();
+                                    let p_name_t = p_name.clone();
+                                    eph_tasks.push(tokio::spawn(async move {
+                                        let mut e_env = ec.env.clone();
+                                        e_env.insert("TACHYK_COMBINED_LOG".to_string(), "1".to_string());
+                                        e_env.insert(
+                                            "TACHYK_POD_VOLUMES_DIR".to_string(),
+                                            vol_dir_t.to_string_lossy().into_owned(),
+                                        );
+                                        if let Some(ref wd) = ec.working_dir {
+                                            e_env.insert("TACHYK_WORKDIR".to_string(), wd.clone());
                                         }
-                                        let e_dir = pod_workdir_e
-                                            .join("ephemeral")
-                                            .join(sanitize_path_component(&ec.name));
-                                        let log_path =
-                                            e_dir.join("output.log").to_string_lossy().into_owned();
-                                        let e_idx = {
-                                            let mut guard = eph_statuses.lock().await;
-                                            let idx = guard.len();
-                                            guard.push(ContainerRuntimeStatus {
-                                                name: ec.name.clone(),
-                                                image: ec.image.clone(),
-                                                state: "waiting".to_string(),
-                                                ready: false,
-                                                started: false,
-                                                restart_count: 0,
-                                                exit_code: None,
-                                                reason: Some("ContainerCreating".to_string()),
-                                                message: None,
-                                                started_at_ms: 0,
-                                                finished_at_ms: 0,
-                                                log_path: Some(log_path),
-                                                oci_binary: None,
-                                                oci_container_id: None,
-                                                oci_root: None,
-                                                last_terminated: None,
-                                            });
-                                            idx
-                                        };
-                                        let agent_t = Arc::clone(&agent);
-                                        let pod_state_t = Arc::clone(&pod_state_e);
-                                        let eph_statuses_t = Arc::clone(&eph_statuses);
-                                        let statuses_key_t = statuses_key.clone();
-                                        let mut cancel_t = cancel_e.clone();
-                                        let vol_dir_t = vol_dir_e.clone();
-                                        let p_ns_t = p_ns.clone();
-                                        let p_name_t = p_name.clone();
-                                        eph_tasks.push(tokio::spawn(async move {
-                                            let mut e_env = ec.env.clone();
-                                            e_env.insert("TACHYK_COMBINED_LOG".to_string(), "1".to_string());
-                                            e_env.insert(
-                                                "TACHYK_POD_VOLUMES_DIR".to_string(),
-                                                vol_dir_t.to_string_lossy().into_owned(),
-                                            );
-                                            if let Some(ref wd) = ec.working_dir {
-                                                e_env.insert("TACHYK_WORKDIR".to_string(), wd.clone());
-                                            }
-                                            if !ec.volume_mounts.is_empty()
-                                                && let Ok(mj) = serde_json::to_string(&ec.volume_mounts)
+                                        if !ec.volume_mounts.is_empty()
+                                            && let Ok(mj) = serde_json::to_string(&ec.volume_mounts)
+                                        {
+                                            e_env.insert("TACHYK_MOUNTS_JSON".to_string(), mj);
+                                        }
+                                        if !e_env.contains_key("TACHYK_ROOTFS") && !ec.image.is_empty()
+                                        {
+                                            let cache_dir = agent_t.cfg.work_dir.join("oci-cache");
+                                            if let Ok(rootfs) =
+                                                crate::oci_image::pull_image_with_mirror(&ec.image, &cache_dir, agent_t.cfg.registry_mirror.as_deref()).await
                                             {
-                                                e_env.insert("TACHYK_MOUNTS_JSON".to_string(), mj);
+                                                e_env.insert(
+                                                    "TACHYK_ROOTFS".to_string(),
+                                                    rootfs.display().to_string(),
+                                                );
                                             }
-                                            if !e_env.contains_key("TACHYK_ROOTFS") && !ec.image.is_empty()
-                                            {
-                                                let cache_dir = agent_t.cfg.work_dir.join("oci-cache");
-                                                if let Ok(rootfs) =
-                                                    crate::oci_image::pull_image_with_mirror(&ec.image, &cache_dir, agent_t.cfg.registry_mirror.as_deref()).await
+                                        }
+                                        let mut e_pod = pod_state_t.lock().await.clone();
+                                        for pod_key_env in [
+                                            "TACHYK_VOLUMES_JSON",
+                                            "TACHYK_HOST_ALIASES_JSON",
+                                            "TACHYK_HOST_NETWORK",
+                                            "TACHYK_POD_NETNS_PATH",
+                                            "TACHYK_DNS_CONFIG_JSON",
+                                            "TACHYK_POD_HOSTNAME",
+                                            "TACHYK_POD_SUBDOMAIN",
+                                            "TACHYK_SET_HOSTNAME_AS_FQDN",
+                                            "TACHYK_POD_NAMESPACE",
+                                        ] {
+                                            if let Some(val) = e_pod.runtime_spec.env.get(pod_key_env) {
+                                                e_env
+                                                    .entry(pod_key_env.to_string())
+                                                    .or_insert_with(|| val.clone());
+                                            }
+                                        }
+                                        e_pod.runtime_spec.command = ec.command.clone();
+                                        e_pod.runtime_spec.args = ec.args.clone();
+                                        e_pod.runtime_spec.env = e_env;
+                                        let isolation = agent_t.isolation_options();
+                                        let spawned = match spawn_pod_process_in_workdir_with_isolation(
+                                            &agent_t.backend,
+                                            &agent_t.cfg.work_dir,
+                                            &e_dir,
+                                            &vol_dir_t,
+                                            &agent_t.cfg.node_name,
+                                            &e_pod,
+                                            &isolation,
+                                        ) {
+                                            Ok(s) => s,
+                                            Err(err) => {
                                                 {
-                                                    e_env.insert(
-                                                        "TACHYK_ROOTFS".to_string(),
-                                                        rootfs.display().to_string(),
-                                                    );
-                                                }
-                                            }
-                                            let mut e_pod = pod_state_t.lock().await.clone();
-                                            for pod_key_env in [
-                                                "TACHYK_VOLUMES_JSON",
-                                                "TACHYK_HOST_ALIASES_JSON",
-                                                "TACHYK_HOST_NETWORK",
-                                                "TACHYK_POD_NETNS_PATH",
-                                                "TACHYK_DNS_CONFIG_JSON",
-                                                "TACHYK_POD_HOSTNAME",
-                                                "TACHYK_POD_SUBDOMAIN",
-                                                "TACHYK_SET_HOSTNAME_AS_FQDN",
-                                                "TACHYK_POD_NAMESPACE",
-                                            ] {
-                                                if let Some(val) = e_pod.runtime_spec.env.get(pod_key_env) {
-                                                    e_env
-                                                        .entry(pod_key_env.to_string())
-                                                        .or_insert_with(|| val.clone());
-                                                }
-                                            }
-                                            e_pod.runtime_spec.command = ec.command.clone();
-                                            e_pod.runtime_spec.args = ec.args.clone();
-                                            e_pod.runtime_spec.env = e_env;
-                                            let isolation = agent_t.isolation_options();
-                                            let spawned = match spawn_pod_process_in_workdir_with_isolation(
-                                                &agent_t.backend,
-                                                &agent_t.cfg.work_dir,
-                                                &e_dir,
-                                                &vol_dir_t,
-                                                &agent_t.cfg.node_name,
-                                                &e_pod,
-                                                &isolation,
-                                            ) {
-                                                Ok(s) => s,
-                                                Err(err) => {
-                                                    {
-                                                        let mut g = eph_statuses_t.lock().await;
-                                                        if let Some(st) = g.get_mut(e_idx) {
-                                                            st.state = "terminated".to_string();
-                                                            st.exit_code = Some(-1);
-                                                            st.reason =
-                                                                Some("CreateContainerError".to_string());
-                                                            st.message = Some(err.to_string());
-                                                            st.finished_at_ms = now_ms();
-                                                        }
-                                                        if let Ok(raw) = serde_json::to_vec(&*g) {
-                                                            agent_t
-                                                                .report_raw_kv(&statuses_key_t, &raw)
-                                                                .await;
-                                                        }
+                                                    let mut g = eph_statuses_t.lock().await;
+                                                    if let Some(st) = g.get_mut(e_idx) {
+                                                        st.state = "terminated".to_string();
+                                                        st.exit_code = Some(-1);
+                                                        st.reason =
+                                                            Some("CreateContainerError".to_string());
+                                                        st.message = Some(err.to_string());
+                                                        st.finished_at_ms = now_ms();
                                                     }
+                                                    if let Ok(raw) = serde_json::to_vec(&*g) {
+                                                        agent_t
+                                                            .report_raw_kv(&statuses_key_t, &raw)
+                                                            .await;
+                                                    }
+                                                }
+                                                return;
+                                            }
+                                        };
+                                        let mut child = spawned.child;
+                                        let e_stdin_key = crate::streams::ContainerStdinRegistry::key(
+                                            &e_pod.namespace,
+                                            &e_pod.name,
+                                            Some(&ec.name),
+                                        );
+                                        if let Some(child_stdin) = child.stdin.take() {
+                                            agent_t.container_stdins.register(e_stdin_key.clone(), child_stdin).await;
+                                        }
+                                        let pgid = spawned.pgid;
+                                        let oci_cleanup = spawned.oci_cleanup;
+                                        let overlay_merged = spawned.overlay_merged;
+                                        let cgroup_dir = spawned.cgroup_dir;
+                                        let log_file = spawned.stderr_log;
+                                        let _ = wait_for_oci_state_ready(
+                                            &mut child,
+                                            oci_cleanup.as_ref(),
+                                            Duration::from_millis(2000),
+                                        )
+                                        .await;
+                                        {
+                                            let mut g = eph_statuses_t.lock().await;
+                                            if let Some(st) = g.get_mut(e_idx) {
+                                                st.state = "running".to_string();
+                                                st.ready = true;
+                                                st.started = true;
+                                                st.started_at_ms = now_ms();
+                                                st.log_path =
+                                                    Some(log_file.to_string_lossy().into_owned());
+                                                if let Some((ref bin, ref cid, ref oci_root)) = oci_cleanup {
+                                                    st.oci_binary =
+                                                        Some(bin.to_string_lossy().into_owned());
+                                                    st.oci_container_id = Some(cid.clone());
+                                                    st.oci_root =
+                                                        Some(oci_root.to_string_lossy().into_owned());
+                                                }
+                                            }
+                                            if let Ok(raw) = serde_json::to_vec(&*g) {
+                                                agent_t.report_raw_kv(&statuses_key_t, &raw).await;
+                                            }
+                                        }
+                                        let mut log_tick =
+                                            tokio::time::interval(Duration::from_millis(250));
+                                        log_tick.set_missed_tick_behavior(
+                                            tokio::time::MissedTickBehavior::Delay,
+                                        );
+                                        log_tick.tick().await;
+                                        let mut last_len = 0u64;
+                                        let exit_status = loop {
+                                            tokio::select! {
+                                                biased;
+                                                _ = cancel_t.changed() => {
+                                                    terminate_process_group(
+                                                        &mut child,
+                                                        pgid,
+                                                        agent_t.cfg.grace_period,
+                                                        oci_cleanup.as_ref(),
+                                                    ).await;
+                                                    if let Some(ref merged) = overlay_merged {
+                                                        unmount_overlay_rootfs(merged);
+                                                    }
+                    cleanup_pod_cgroup(cgroup_dir.as_deref());
                                                     return;
                                                 }
-                                            };
-                                            let mut child = spawned.child;
-                                            let pgid = spawned.pgid;
-                                            let oci_cleanup = spawned.oci_cleanup;
-                                            let overlay_merged = spawned.overlay_merged;
-                    let cgroup_dir = spawned.cgroup_dir;
-                                            let log_file = spawned.stderr_log;
-                                            let _ = wait_for_oci_state_ready(
-                                                &mut child,
-                                                oci_cleanup.as_ref(),
-                                                Duration::from_millis(2000),
+                                                res = child.wait() => {
+                                                    agent_t.container_stdins.remove(&e_stdin_key).await;
+                                                    break res;
+                                                }
+                                                _ = log_tick.tick() => {
+                                                    if let Ok(md) = std::fs::metadata(&log_file)
+                                                        && md.len() != last_len
+                                                        && md.len() > 0
+                                                    {
+                                                        last_len = md.len();
+                                                        agent_t
+                                                            .sync_container_log_to_store(
+                                                                &p_ns_t,
+                                                                &p_name_t,
+                                                                &ec.name,
+                                                                &log_file,
+                                                            )
+                                                            .await;
+                                                    }
+                                                }
+                                            }
+                                        };
+                                        let exit_code = match exit_status {
+                                            Ok(st) => st.code().unwrap_or(-1),
+                                            Err(_) => -1,
+                                        };
+                                        if let Some((bin, cid, oci_root)) = &oci_cleanup {
+                                            let _ = std::process::Command::new(bin)
+                                                .arg("--root")
+                                                .arg(oci_root)
+                                                .args(["delete", "-f", cid])
+                                                .stdout(std::process::Stdio::null())
+                                                .stderr(std::process::Stdio::null())
+                                                .status();
+                                        }
+                                        if let Some(ref merged) = overlay_merged {
+                                            unmount_overlay_rootfs(merged);
+                                        }
+                    cleanup_pod_cgroup(cgroup_dir.as_deref());
+                                        agent_t
+                                            .sync_container_log_to_store(
+                                                &p_ns_t,
+                                                &p_name_t,
+                                                &ec.name,
+                                                &log_file,
                                             )
                                             .await;
-                                            {
-                                                let mut g = eph_statuses_t.lock().await;
-                                                if let Some(st) = g.get_mut(e_idx) {
-                                                    st.state = "running".to_string();
-                                                    st.ready = true;
-                                                    st.started = true;
-                                                    st.started_at_ms = now_ms();
-                                                    st.log_path =
-                                                        Some(log_file.to_string_lossy().into_owned());
-                                                    if let Some((ref bin, ref cid, ref oci_root)) = oci_cleanup {
-                                                        st.oci_binary =
-                                                            Some(bin.to_string_lossy().into_owned());
-                                                        st.oci_container_id = Some(cid.clone());
-                                                        st.oci_root =
-                                                            Some(oci_root.to_string_lossy().into_owned());
-                                                    }
-                                                }
-                                                if let Ok(raw) = serde_json::to_vec(&*g) {
-                                                    agent_t.report_raw_kv(&statuses_key_t, &raw).await;
-                                                }
+                                        {
+                                            let mut g = eph_statuses_t.lock().await;
+                                            if let Some(st) = g.get_mut(e_idx) {
+                                                st.state = "terminated".to_string();
+                                                st.ready = false;
+                                                st.started = false;
+                                                st.exit_code = Some(exit_code);
+                                                st.reason = Some(if exit_code == 0 {
+                                                    "Completed".to_string()
+                                                } else {
+                                                    "Error".to_string()
+                                                });
+                                                st.finished_at_ms = now_ms();
+                                                st.oci_binary = None;
+                                                st.oci_container_id = None;
                                             }
-                                            let mut log_tick =
-                                                tokio::time::interval(Duration::from_millis(250));
-                                            log_tick.set_missed_tick_behavior(
-                                                tokio::time::MissedTickBehavior::Delay,
-                                            );
-                                            log_tick.tick().await;
-                                            let mut last_len = 0u64;
-                                            let exit_status = loop {
-                                                tokio::select! {
-                                                    biased;
-                                                    _ = cancel_t.changed() => {
-                                                        terminate_process_group(
-                                                            &mut child,
-                                                            pgid,
-                                                            agent_t.cfg.grace_period,
-                                                            oci_cleanup.as_ref(),
-                                                        ).await;
-                                                        if let Some(ref merged) = overlay_merged {
-                                                            unmount_overlay_rootfs(merged);
-                                                        }
-                        cleanup_pod_cgroup(cgroup_dir.as_deref());
-                                                        return;
-                                                    }
-                                                    res = child.wait() => break res,
-                                                    _ = log_tick.tick() => {
-                                                        if let Ok(md) = std::fs::metadata(&log_file)
-                                                            && md.len() != last_len
-                                                            && md.len() > 0
-                                                        {
-                                                            last_len = md.len();
-                                                            agent_t
-                                                                .sync_container_log_to_store(
-                                                                    &p_ns_t,
-                                                                    &p_name_t,
-                                                                    &ec.name,
-                                                                    &log_file,
-                                                                )
-                                                                .await;
-                                                        }
-                                                    }
-                                                }
-                                            };
-                                            let exit_code = match exit_status {
-                                                Ok(st) => st.code().unwrap_or(-1),
-                                                Err(_) => -1,
-                                            };
-                                            if let Some((bin, cid, oci_root)) = &oci_cleanup {
-                                                let _ = std::process::Command::new(bin)
-                                                    .arg("--root")
-                                                    .arg(oci_root)
-                                                    .args(["delete", "-f", cid])
-                                                    .stdout(std::process::Stdio::null())
-                                                    .stderr(std::process::Stdio::null())
-                                                    .status();
+                                            if let Ok(raw) = serde_json::to_vec(&*g) {
+                                                agent_t.report_raw_kv(&statuses_key_t, &raw).await;
                                             }
-                                            if let Some(ref merged) = overlay_merged {
-                                                unmount_overlay_rootfs(merged);
-                                            }
-                        cleanup_pod_cgroup(cgroup_dir.as_deref());
-                                            agent_t
-                                                .sync_container_log_to_store(
-                                                    &p_ns_t,
-                                                    &p_name_t,
-                                                    &ec.name,
-                                                    &log_file,
-                                                )
-                                                .await;
-                                            {
-                                                let mut g = eph_statuses_t.lock().await;
-                                                if let Some(st) = g.get_mut(e_idx) {
-                                                    st.state = "terminated".to_string();
-                                                    st.ready = false;
-                                                    st.started = false;
-                                                    st.exit_code = Some(exit_code);
-                                                    st.reason = Some(if exit_code == 0 {
-                                                        "Completed".to_string()
-                                                    } else {
-                                                        "Error".to_string()
-                                                    });
-                                                    st.finished_at_ms = now_ms();
-                                                    st.oci_binary = None;
-                                                    st.oci_container_id = None;
-                                                }
-                                                if let Ok(raw) = serde_json::to_vec(&*g) {
-                                                    agent_t.report_raw_kv(&statuses_key_t, &raw).await;
-                                                }
-                                            }
-                                        }));
-                                    }
+                                        }
+                                    }));
                                 }
                             }
+                        }
                 }
                 for t in eph_tasks {
                     let _ = t.await;
@@ -3077,6 +3129,22 @@ impl NodeAgent {
             };
 
             let mut child = spawned.child;
+            let single_container_name = pod
+                .runtime_spec
+                .env
+                .get("TACHYK_CONTAINER_NAME")
+                .cloned()
+                .unwrap_or_else(|| "main".to_string());
+            let single_stdin_key = crate::streams::ContainerStdinRegistry::key(
+                &pod.namespace,
+                &pod.name,
+                Some(&single_container_name),
+            );
+            if let Some(child_stdin) = child.stdin.take() {
+                self.container_stdins
+                    .register(single_stdin_key.clone(), child_stdin)
+                    .await;
+            }
             let pgid = spawned.pgid;
             let pod_workdir = spawned.workdir;
             let oci_cleanup = spawned.oci_cleanup;
@@ -3284,7 +3352,10 @@ impl NodeAgent {
                             self.report_pod_status(&key, &pod).await;
                         }
                     }
-                    res = child.wait() => break res,
+                    res = child.wait() => {
+                        self.container_stdins.remove(&single_stdin_key).await;
+                        break res;
+                    }
                 }
             };
 
@@ -3851,6 +3922,495 @@ async fn execute_remote_exec_request(
     if let Some(h) = stdin_task {
         h.abort();
     }
+}
+
+async fn run_remote_attach_relay_loop(
+    endpoint: Endpoint,
+    node_name: String,
+    container_stdins: Arc<crate::streams::ContainerStdinRegistry>,
+    logs: Arc<PodLogRegistry>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let req_prefix = format!("{}{}/", crate::streams::POD_ATTACH_REQ_PREFIX, node_name);
+    'outer: loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+        let watch_client = match Client::connect(&endpoint).await {
+            Ok(c) => c,
+            Err(_) => {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break 'outer,
+                    () = tokio::time::sleep(Duration::from_millis(500)) => continue 'outer,
+                }
+            }
+        };
+        let mut stream = match watch_client.watch(req_prefix.as_bytes()).await {
+            Ok(s) => s,
+            Err(_) => {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break 'outer,
+                    () = tokio::time::sleep(Duration::from_millis(500)) => continue 'outer,
+                }
+            }
+        };
+
+        if let Ok(mut cli) = Client::connect(&endpoint).await
+            && let Ok(existing) = cli.list_prefix(req_prefix.as_bytes()).await
+        {
+            for entry in existing {
+                if let Ok(req) =
+                    serde_json::from_slice::<crate::streams::RemoteAttachRequest>(&entry.value)
+                {
+                    let _ = cli.delete(&entry.key, false).await;
+                    let ep = endpoint.clone();
+                    let nn = node_name.clone();
+                    let st = Arc::clone(&container_stdins);
+                    let lg = Arc::clone(&logs);
+                    tokio::spawn(async move {
+                        execute_remote_attach_request(ep, nn, st, lg, req).await;
+                    });
+                }
+            }
+        }
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop_rx.changed() => break 'outer,
+                ev = stream.recv() => {
+                    let Ok(ev) = ev else {
+                        break;
+                    };
+                    if ev.kind == WatchEventKind::Put
+                        && let Some(ref val) = ev.value
+                        && let Ok(req) = serde_json::from_slice::<crate::streams::RemoteAttachRequest>(val)
+                    {
+                        if let Ok(mut cli) = Client::connect(&endpoint).await {
+                            let _ = cli.delete(&ev.key, false).await;
+                        }
+                        let ep = endpoint.clone();
+                        let nn = node_name.clone();
+                        let st = Arc::clone(&container_stdins);
+                        let lg = Arc::clone(&logs);
+                        tokio::spawn(async move {
+                            execute_remote_attach_request(ep, nn, st, lg, req).await;
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn execute_remote_attach_request(
+    endpoint: Endpoint,
+    node_name: String,
+    container_stdins: Arc<crate::streams::ContainerStdinRegistry>,
+    logs: Arc<PodLogRegistry>,
+    req: crate::streams::RemoteAttachRequest,
+) {
+    use crate::streams::{
+        LogQuery, LogStreamKind, POD_ATTACH_IN_PREFIX, POD_ATTACH_OUT_PREFIX,
+        RemoteAttachOutputChunk, RemoteExecStdinChunk,
+    };
+    use base64::Engine as _;
+
+    let Ok(mut out_cli) = Client::connect(&endpoint).await else {
+        return;
+    };
+    let out_prefix = format!("{POD_ATTACH_OUT_PREFIX}{}/", req.req_id);
+    let mut seq: u64 = 0;
+
+    let log_key = match req.container_name.as_deref().filter(|s| !s.is_empty()) {
+        Some(c) => format!("pods/{}/{}/{}", req.namespace, req.pod_name, c),
+        None => format!("pods/{}/{}", req.namespace, req.pod_name),
+    };
+    let log_buf = logs.get_or_create(&log_key).await;
+    let (_snapshot, mut log_rx) = log_buf.follow(&LogQuery::default());
+
+    let (stdin_done_tx, mut stdin_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut stdin_task: Option<JoinHandle<()>> = None;
+    if req.stdin {
+        let in_ep = endpoint.clone();
+        let in_prefix = format!("{POD_ATTACH_IN_PREFIX}{node_name}/{}/", req.req_id);
+        let st = Arc::clone(&container_stdins);
+        let ns = req.namespace.clone();
+        let pod_name = req.pod_name.clone();
+        let cname = req.container_name.clone();
+        stdin_task = Some(tokio::spawn(async move {
+            let Ok(watch_cli) = Client::connect(&in_ep).await else {
+                let _ = stdin_done_tx.send(());
+                return;
+            };
+            let Ok(mut in_stream) = watch_cli.watch(in_prefix.as_bytes()).await else {
+                let _ = stdin_done_tx.send(());
+                return;
+            };
+            let mut seen = std::collections::BTreeSet::<String>::new();
+            if let Ok(mut list_cli) = Client::connect(&in_ep).await
+                && let Ok(mut existing) = list_cli.list_prefix(in_prefix.as_bytes()).await
+            {
+                existing.sort_by(|a, b| a.key.cmp(&b.key));
+                for entry in existing {
+                    let k = String::from_utf8_lossy(&entry.key).into_owned();
+                    if !seen.insert(k) {
+                        continue;
+                    }
+                    if let Ok(chunk) = serde_json::from_slice::<RemoteExecStdinChunk>(&entry.value)
+                    {
+                        match chunk {
+                            RemoteExecStdinChunk::Data { data_b64 } => {
+                                if let Ok(raw) =
+                                    base64::engine::general_purpose::STANDARD.decode(data_b64)
+                                {
+                                    let _ = st.write(&ns, &pod_name, cname.as_deref(), &raw).await;
+                                }
+                            }
+                            RemoteExecStdinChunk::Eof => {
+                                let _ = st.close(&ns, &pod_name, cname.as_deref()).await;
+                                let _ = stdin_done_tx.send(());
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            while let Ok(ev) = in_stream.recv().await {
+                if ev.kind != WatchEventKind::Put {
+                    continue;
+                }
+                let k = String::from_utf8_lossy(&ev.key).into_owned();
+                if !seen.insert(k) {
+                    continue;
+                }
+                if let Some(ref val) = ev.value
+                    && let Ok(chunk) = serde_json::from_slice::<RemoteExecStdinChunk>(val)
+                {
+                    match chunk {
+                        RemoteExecStdinChunk::Data { data_b64 } => {
+                            if let Ok(raw) =
+                                base64::engine::general_purpose::STANDARD.decode(data_b64)
+                            {
+                                let _ = st.write(&ns, &pod_name, cname.as_deref(), &raw).await;
+                            }
+                        }
+                        RemoteExecStdinChunk::Eof => {
+                            let _ = st.close(&ns, &pod_name, cname.as_deref()).await;
+                            let _ = stdin_done_tx.send(());
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = stdin_done_tx.send(());
+        }));
+    }
+
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(req.timeout_secs.clamp(5, 300));
+    let mut poll_tick = tokio::time::interval(Duration::from_millis(100));
+    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let stdin_closed = !req.stdin;
+
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => break,
+            _ = &mut stdin_done_rx, if !stdin_closed => {
+                let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while tokio::time::Instant::now() < drain_deadline {
+                    if let Ok(Some(entry)) = out_cli
+                        .get(format!("pod_containers/{}/{}", req.namespace, req.pod_name).as_bytes())
+                        .await
+                        && let Ok(statuses) = serde_json::from_slice::<Vec<ContainerRuntimeStatus>>(&entry.value)
+                    {
+                        let matched = match req.container_name.as_deref().filter(|s| !s.is_empty()) {
+                            Some(cname) => statuses.iter().find(|s| s.name == cname),
+                            None => statuses.first(),
+                        };
+                        if let Some(st) = matched && st.state == "terminated" {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                break;
+            }
+            entry = log_rx.recv() => {
+                if let Ok(e) = entry {
+                    let mut out = e.line.into_bytes();
+                    out.push(b'\n');
+                    let data_b64 = base64::engine::general_purpose::STANDARD.encode(&out);
+                    let wire = match e.stream {
+                        LogStreamKind::Stdout if req.stdout => Some(RemoteAttachOutputChunk::Stdout { data_b64 }),
+                        LogStreamKind::Stderr if req.stderr => Some(RemoteAttachOutputChunk::Stderr { data_b64 }),
+                        _ => None,
+                    };
+                    if let Some(w) = wire
+                        && let Ok(bytes) = serde_json::to_vec(&w)
+                    {
+                        let key = format!("{out_prefix}{seq:08}");
+                        seq = seq.saturating_add(1);
+                        let _ = out_cli.put(key.as_bytes(), &bytes, false).await;
+                    }
+                }
+            }
+            _ = poll_tick.tick() => {
+                if let Ok(Some(entry)) = out_cli
+                    .get(format!("pod_containers/{}/{}", req.namespace, req.pod_name).as_bytes())
+                    .await
+                    && let Ok(statuses) = serde_json::from_slice::<Vec<ContainerRuntimeStatus>>(&entry.value)
+                {
+                    let matched = match req.container_name.as_deref().filter(|s| !s.is_empty()) {
+                        Some(cname) => statuses.iter().find(|s| s.name == cname),
+                        None => statuses.first(),
+                    };
+                    if let Some(st) = matched
+                        && st.state == "terminated"
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(bytes) = serde_json::to_vec(&RemoteAttachOutputChunk::Done) {
+        let key = format!("{out_prefix}{seq:08}");
+        let _ = out_cli.put(key.as_bytes(), &bytes, false).await;
+    }
+    if let Some(h) = stdin_task {
+        h.abort();
+    }
+}
+
+async fn run_remote_portforward_relay_loop(
+    endpoint: Endpoint,
+    node_name: String,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let req_prefix = format!("{}{}/", crate::streams::POD_PF_REQ_PREFIX, node_name);
+    'outer: loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+        let watch_client = match Client::connect(&endpoint).await {
+            Ok(c) => c,
+            Err(_) => {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break 'outer,
+                    () = tokio::time::sleep(Duration::from_millis(500)) => continue 'outer,
+                }
+            }
+        };
+        let mut stream = match watch_client.watch(req_prefix.as_bytes()).await {
+            Ok(s) => s,
+            Err(_) => {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break 'outer,
+                    () = tokio::time::sleep(Duration::from_millis(500)) => continue 'outer,
+                }
+            }
+        };
+
+        if let Ok(mut cli) = Client::connect(&endpoint).await
+            && let Ok(existing) = cli.list_prefix(req_prefix.as_bytes()).await
+        {
+            for entry in existing {
+                if let Ok(req) =
+                    serde_json::from_slice::<crate::streams::RemotePortForwardRequest>(&entry.value)
+                {
+                    let _ = cli.delete(&entry.key, false).await;
+                    let ep = endpoint.clone();
+                    let nn = node_name.clone();
+                    tokio::spawn(async move {
+                        execute_remote_portforward_request(ep, nn, req).await;
+                    });
+                }
+            }
+        }
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop_rx.changed() => break 'outer,
+                ev = stream.recv() => {
+                    let Ok(ev) = ev else {
+                        break;
+                    };
+                    if ev.kind == WatchEventKind::Put
+                        && let Some(ref val) = ev.value
+                        && let Ok(req) = serde_json::from_slice::<crate::streams::RemotePortForwardRequest>(val)
+                    {
+                        if let Ok(mut cli) = Client::connect(&endpoint).await {
+                            let _ = cli.delete(&ev.key, false).await;
+                        }
+                        let ep = endpoint.clone();
+                        let nn = node_name.clone();
+                        tokio::spawn(async move {
+                            execute_remote_portforward_request(ep, nn, req).await;
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn execute_remote_portforward_request(
+    endpoint: Endpoint,
+    node_name: String,
+    req: crate::streams::RemotePortForwardRequest,
+) {
+    use crate::streams::{
+        POD_PF_IN_PREFIX, POD_PF_OUT_PREFIX, RemotePortForwardChunk, connect_in_pod_netns,
+    };
+    use base64::Engine as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Ok(mut out_cli) = Client::connect(&endpoint).await else {
+        return;
+    };
+    let out_prefix = format!("{POD_PF_OUT_PREFIX}{}/", req.req_id);
+    let mut seq: u64 = 0;
+
+    let pod_key = format!("pods/{}/{}", req.namespace, req.pod_name);
+    let netns_path = crate::pod_netns::pod_netns_names(&pod_key).netns_path;
+    let tcp = if std::path::Path::new(&netns_path).exists() {
+        connect_in_pod_netns(&netns_path, req.port).await
+    } else {
+        let addr: std::net::SocketAddr = (std::net::Ipv4Addr::LOCALHOST, req.port).into();
+        match tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr))
+            .await
+        {
+            Ok(res) => res,
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connect timed out",
+            )),
+        }
+    };
+
+    let stream = match tcp {
+        Ok(s) => {
+            let _ = s.set_nodelay(true);
+            s
+        }
+        Err(e) => {
+            let err_chunk = RemotePortForwardChunk::Error {
+                message: format!("error forwarding port {}: {e}", req.port),
+            };
+            if let Ok(bytes) = serde_json::to_vec(&err_chunk) {
+                let key = format!("{out_prefix}{seq:08}");
+                let _ = out_cli.put(key.as_bytes(), &bytes, false).await;
+            }
+            return;
+        }
+    };
+
+    let (mut tcp_read, mut tcp_write) = stream.into_split();
+    let in_ep = endpoint.clone();
+    let in_prefix = format!("{POD_PF_IN_PREFIX}{node_name}/{}/", req.req_id);
+    let writer_task = tokio::spawn(async move {
+        let Ok(watch_cli) = Client::connect(&in_ep).await else {
+            return;
+        };
+        let Ok(mut in_stream) = watch_cli.watch(in_prefix.as_bytes()).await else {
+            return;
+        };
+        let mut seen = std::collections::BTreeSet::<String>::new();
+        if let Ok(mut list_cli) = Client::connect(&in_ep).await
+            && let Ok(mut existing) = list_cli.list_prefix(in_prefix.as_bytes()).await
+        {
+            existing.sort_by(|a, b| a.key.cmp(&b.key));
+            for entry in existing {
+                let k = String::from_utf8_lossy(&entry.key).into_owned();
+                if !seen.insert(k) {
+                    continue;
+                }
+                if let Ok(chunk) = serde_json::from_slice::<RemotePortForwardChunk>(&entry.value) {
+                    match chunk {
+                        RemotePortForwardChunk::Data { data_b64 } => {
+                            if let Ok(raw) =
+                                base64::engine::general_purpose::STANDARD.decode(data_b64)
+                            {
+                                if tcp_write.write_all(&raw).await.is_err() {
+                                    return;
+                                }
+                                let _ = tcp_write.flush().await;
+                            }
+                        }
+                        RemotePortForwardChunk::Close | RemotePortForwardChunk::Error { .. } => {
+                            let _ = tcp_write.shutdown().await;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        while let Ok(ev) = in_stream.recv().await {
+            if ev.kind != WatchEventKind::Put {
+                continue;
+            }
+            let k = String::from_utf8_lossy(&ev.key).into_owned();
+            if !seen.insert(k) {
+                continue;
+            }
+            if let Some(ref val) = ev.value
+                && let Ok(chunk) = serde_json::from_slice::<RemotePortForwardChunk>(val)
+            {
+                match chunk {
+                    RemotePortForwardChunk::Data { data_b64 } => {
+                        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(data_b64)
+                        {
+                            if tcp_write.write_all(&raw).await.is_err() {
+                                return;
+                            }
+                            let _ = tcp_write.flush().await;
+                        }
+                    }
+                    RemotePortForwardChunk::Close | RemotePortForwardChunk::Error { .. } => {
+                        let _ = tcp_write.shutdown().await;
+                        return;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut buf = [0u8; 8192];
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(req.timeout_secs.clamp(5, 300));
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => break,
+            res = tcp_read.read(&mut buf) => {
+                match res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let chunk = RemotePortForwardChunk::Data {
+                            data_b64: base64::engine::general_purpose::STANDARD.encode(&buf[..n]),
+                        };
+                        if let Ok(bytes) = serde_json::to_vec(&chunk) {
+                            let key = format!("{out_prefix}{seq:08}");
+                            seq = seq.saturating_add(1);
+                            let _ = out_cli.put(key.as_bytes(), &bytes, false).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(bytes) = serde_json::to_vec(&RemotePortForwardChunk::Close) {
+        let key = format!("{out_prefix}{seq:08}");
+        let _ = out_cli.put(key.as_bytes(), &bytes, false).await;
+    }
+    writer_task.abort();
 }
 
 #[cfg(test)]
