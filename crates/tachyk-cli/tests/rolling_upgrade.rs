@@ -1,3 +1,5 @@
+use serde_json::json;
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};
@@ -6,8 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::time::Duration;
 use tachyk_api::{Client, Endpoint, Server};
 use tachyk_cli::upgrade::{
-    StagedUpgradeConfig, StepRole, UPGRADE_TAINT_KEY, UpgradePhase, UpgradePlan, UpgradeState,
-    compute_file_sha256, execute_staged_upgrade,
+    ClusterTopology, FindingSeverity, NodeProbe, ParsedClusterStatus, PreflightReport,
+    PreflightSnapshot, PreflightThresholds, StagedUpgradeConfig, StepRole, UPGRADE_TAINT_KEY,
+    UpgradePhase, UpgradePlan, UpgradeState, build_upgrade_plan_with_cells, compute_file_sha256,
+    evaluate_disk_space, evaluate_preflight, execute_staged_upgrade,
 };
 use tachyk_raft::{PeerConfig, RaftConfig, RaftNode, Role};
 use tachyk_scheduler::{Node, Pod, PodPhase, node_key, now_ns, pod_key};
@@ -309,11 +313,16 @@ async fn three_node_ha_rolling_upgrade_zero_downtime() {
         endpoints: endpoints.clone(),
         install_path: install_path.clone(),
         state_dir: state_dir.clone(),
+        data_dir: None,
         health_timeout: Duration::from_secs(10),
         drain_timeout: Duration::from_secs(5),
         auto_rollback: true,
         control_plane_only: false,
         workers_only: false,
+        skip_preflight: false,
+        force: false,
+        exclude_cells: Vec::new(),
+        suspend_cells: Vec::new(),
     };
 
     let nodes_for_cb = Arc::clone(&nodes);
@@ -362,7 +371,10 @@ async fn three_node_ha_rolling_upgrade_zero_downtime() {
                     node.start().await;
                     Ok(())
                 }
-                StepRole::Worker | StepRole::Preflight => Ok(()),
+                StepRole::Worker
+                | StepRole::Preflight
+                | StepRole::CellSuspend
+                | StepRole::CellResume => Ok(()),
             }
         }
     })
@@ -444,11 +456,16 @@ async fn rolling_upgrade_automatic_rollback_on_unhealthy_target() {
         endpoints: endpoints.clone(),
         install_path: install_path.clone(),
         state_dir: state_dir.clone(),
+        data_dir: None,
         health_timeout: Duration::from_millis(600),
         drain_timeout: Duration::from_secs(2),
         auto_rollback: true,
         control_plane_only: true,
         workers_only: false,
+        skip_preflight: false,
+        force: false,
+        exclude_cells: Vec::new(),
+        suspend_cells: Vec::new(),
     };
 
     let nodes_for_cb = Arc::clone(&nodes);
@@ -562,6 +579,8 @@ async fn cli_upgrade_plan_apply_status_rollback_e2e() {
     );
     let plan: UpgradePlan = serde_json::from_slice(&plan_out.stdout).unwrap();
     assert!(plan.quorum_healthy);
+    assert_eq!(plan.cluster_topology, ClusterTopology::SingleNode);
+    assert!(plan.single_node_notice.is_some());
     assert_eq!(plan.target_version, "0.4.0");
     assert!(plan.steps.len() >= 2);
 
@@ -636,6 +655,553 @@ async fn cli_upgrade_plan_apply_status_rollback_e2e() {
     assert!(rb.rollback_verified);
     assert_eq!(compute_file_sha256(&install_path).unwrap().1, old_sha);
 
+    let _ = srv.kill();
+    let _ = srv.wait();
+}
+
+fn sample_ha_probes() -> Vec<NodeProbe> {
+    (1..=3u64)
+        .map(|id| NodeProbe {
+            endpoint: format!("10.0.0.{id}:7443"),
+            reachable: true,
+            status: Some(ParsedClusterStatus {
+                mode: "raft".to_string(),
+                node_id: Some(id),
+                role: if id == 1 { "leader" } else { "follower" }.to_string(),
+                term: Some(3),
+                leader_id: Some(1),
+                commit_index: Some(42),
+                applied_index: Some(42),
+                peers: BTreeMap::from([(1, true), (2, true), (3, true)]),
+            }),
+            error: None,
+        })
+        .collect()
+}
+
+fn sample_single_node_probe() -> Vec<NodeProbe> {
+    vec![NodeProbe {
+        endpoint: "127.0.0.1:7443".to_string(),
+        reachable: true,
+        status: Some(ParsedClusterStatus {
+            mode: "standalone".to_string(),
+            node_id: None,
+            role: "standalone".to_string(),
+            term: None,
+            leader_id: None,
+            commit_index: None,
+            applied_index: None,
+            peers: BTreeMap::new(),
+        }),
+        error: None,
+    }]
+}
+
+#[test]
+fn preflight_detects_all_operational_risks() {
+    let probes = sample_ha_probes();
+    let workers = vec!["worker-a".to_string(), "worker-b".to_string()];
+
+    let node_a = Node {
+        name: "worker-a".to_string(),
+        cpu_capacity_millis: 4000,
+        mem_capacity_mib: 4096,
+        cpu_allocatable_millis: 4000,
+        mem_allocatable_mib: 4096,
+        ready: true,
+        ..Node::default()
+    };
+    let node_b = Node {
+        name: "worker-b".to_string(),
+        cpu_capacity_millis: 4000,
+        mem_capacity_mib: 4096,
+        cpu_allocatable_millis: 4000,
+        mem_allocatable_mib: 4096,
+        ready: true,
+        ..Node::default()
+    };
+
+    // High usage on both nodes so draining worker-a exceeds worker-b free CPU/RAM
+    let heavy_a = Pod {
+        namespace: "prod".to_string(),
+        name: "db-0".to_string(),
+        cpu_millis: 3000,
+        mem_mib: 3072,
+        phase: PodPhase::Running,
+        node_name: Some("worker-a".to_string()),
+        labels: BTreeMap::from([("app".to_string(), "db".to_string())]),
+        ..Pod::default()
+    };
+    let heavy_b = Pod {
+        namespace: "prod".to_string(),
+        name: "api-0".to_string(),
+        cpu_millis: 2500,
+        mem_mib: 2560,
+        phase: PodPhase::Running,
+        node_name: Some("worker-b".to_string()),
+        ..Pod::default()
+    };
+
+    let k8s_pod_risky = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "namespace": "prod",
+            "name": "sqlite-pinned",
+            "labels": { "app": "db" }
+        },
+        "spec": {
+            "nodeName": "worker-a",
+            "schedulerName": "custom-batch-scheduler",
+            "nodeSelector": { "kubernetes.io/hostname": "worker-a" },
+            "volumes": [
+                { "name": "data", "hostPath": { "path": "/var/lib/sqlite" } },
+                { "name": "scratch", "emptyDir": {} }
+            ]
+        },
+        "status": { "phase": "Running" }
+    });
+
+    let blocking_pdb = json!({
+        "apiVersion": "policy/v1",
+        "kind": "PodDisruptionBudget",
+        "metadata": { "namespace": "prod", "name": "db-pdb" },
+        "spec": {
+            "minAvailable": 1,
+            "selector": { "matchLabels": { "app": "db" } }
+        },
+        "status": {
+            "currentHealthy": 1,
+            "disruptionsAllowed": 0
+        }
+    });
+
+    let foreign_lease = json!({
+        "apiVersion": "coordination.k8s.io/v1",
+        "kind": "Lease",
+        "metadata": { "namespace": "kube-system", "name": "kube-scheduler" },
+        "spec": { "holderIdentity": "external-sched-node-9" }
+    });
+
+    let drifted_system_cm = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "namespace": "kube-system",
+            "name": "coredns",
+            "annotations": {
+                "kubectl.kubernetes.io/last-applied-configuration": "{}"
+            }
+        }
+    });
+
+    let snapshot = PreflightSnapshot {
+        nodes: vec![node_a, node_b],
+        scheduler_pods: vec![heavy_a, heavy_b],
+        k8s_pods: vec![k8s_pod_risky],
+        pdbs: vec![blocking_pdb],
+        leases: vec![foreign_lease],
+        kube_system_objects: vec![drifted_system_cm],
+        // 100 MiB free out of 10 GiB -> critical disk space
+        disk_space: Some((100 * 1024 * 1024, 10 * 1024 * 1024 * 1024)),
+        known_cells: Some(vec!["alpha".to_string()]),
+    };
+
+    let report = evaluate_preflight(
+        &probes,
+        &workers,
+        &snapshot,
+        PreflightThresholds::default(),
+        Some("disk/.tachyk-data"),
+        &["missing-excl".to_string()],
+        &["missing-susp".to_string()],
+    );
+
+    assert!(!report.passed, "critical findings must fail preflight");
+    assert_eq!(report.cluster_topology, ClusterTopology::MultiNodeHa);
+
+    let has = |id: &str, sev: FindingSeverity| {
+        report
+            .findings
+            .iter()
+            .any(|f| f.id == id && f.severity == sev)
+    };
+    assert!(has("pod_hostpath_volume", FindingSeverity::Critical));
+    assert!(has("pod_emptydir_volume", FindingSeverity::Warning));
+    assert!(has("pod_hostname_pinned", FindingSeverity::Critical));
+    assert!(has("low_disk_space", FindingSeverity::Critical));
+    assert!(has(
+        "insufficient_drain_headroom",
+        FindingSeverity::Critical
+    ));
+    assert!(has("blocking_pdb", FindingSeverity::Critical));
+    assert!(has("third_party_scheduler_lease", FindingSeverity::Warning));
+    assert!(has("custom_pod_scheduler", FindingSeverity::Warning));
+    assert!(has("system_object_manual_drift", FindingSeverity::Warning));
+    assert!(has("cell_not_found", FindingSeverity::Critical));
+    assert!(has("excluded_cell_not_found", FindingSeverity::Warning));
+
+    // Also verify disk warning band
+    let warn_disk = evaluate_disk_space(
+        512 * 1024 * 1024,
+        10 * 1024 * 1024 * 1024,
+        PreflightThresholds::default(),
+        "disk/test",
+    )
+    .expect("512 MiB free should emit warning");
+    assert_eq!(warn_disk.severity, FindingSeverity::Warning);
+}
+
+#[test]
+fn single_node_plan_and_cell_flags() {
+    let probes = sample_single_node_probe();
+    let workers = vec!["combined-node-1".to_string()];
+    let plan = build_upgrade_plan_with_cells(
+        "0.5.0",
+        "0.6.0",
+        &probes,
+        &workers,
+        false,
+        false,
+        &["tenant-skip".to_string()],
+        &["tenant-freeze".to_string()],
+    );
+
+    assert_eq!(plan.cluster_topology, ClusterTopology::SingleNode);
+    assert!(plan.single_node_notice.is_some());
+    assert_eq!(plan.excluded_cells, vec!["tenant-skip"]);
+    assert_eq!(plan.suspended_cells, vec!["tenant-freeze"]);
+
+    // Order: Preflight -> CellSuspend -> ControlPlaneLeader -> Worker (in-place) -> CellResume
+    assert_eq!(plan.steps.len(), 5);
+    assert_eq!(plan.steps[0].role, StepRole::Preflight);
+    assert_eq!(plan.steps[1].role, StepRole::CellSuspend);
+    assert_eq!(plan.steps[1].target, "tenant-freeze");
+    assert_eq!(plan.steps[2].role, StepRole::ControlPlaneLeader);
+    assert!(
+        plan.steps[2]
+            .actions
+            .iter()
+            .any(|a| a.contains("brief API restart window"))
+    );
+    assert_eq!(plan.steps[3].role, StepRole::Worker);
+    assert!(
+        plan.steps[3]
+            .actions
+            .iter()
+            .any(|a| a.contains("topologySpreadConstraints"))
+    );
+    assert_eq!(plan.steps[4].role, StepRole::CellResume);
+    assert_eq!(plan.steps[4].target, "tenant-freeze");
+}
+
+#[tokio::test]
+async fn cli_preflight_blocks_apply_and_force_overrides_with_cells() {
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("upgrade-state");
+    let sock_path = dir.path().join("tachyk.sock");
+    let listen_arg = format!("unix://{}", sock_path.display());
+    let endpoint = Endpoint::Unix(sock_path.clone());
+    let bin = env!("CARGO_BIN_EXE_tachyk");
+
+    let mut srv = Command::new(bin)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["serve", "--listen", &listen_arg])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn tachyk serve");
+
+    let mut ready = false;
+    for _ in 0..50 {
+        if let Ok(mut c) = Client::connect(&endpoint).await
+            && c.ping().await.is_ok()
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(ready, "tachyk serve did not become ready");
+
+    // Seed a risky hostPath + hostname-pinned pod and a blocking PDB into live store
+    {
+        let mut cli = Client::connect(&endpoint).await.unwrap();
+        let combined_worker = Node {
+            name: "single-node-1".to_string(),
+            cpu_capacity_millis: 4000,
+            mem_capacity_mib: 4096,
+            cpu_allocatable_millis: 4000,
+            mem_allocatable_mib: 4096,
+            ready: true,
+            ..Node::default()
+        };
+        cli.put(
+            node_key(&combined_worker.name).as_bytes(),
+            &combined_worker.encode(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        let risky_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "namespace": "default",
+                "name": "local-sqlite",
+                "labels": { "app": "sqlite" }
+            },
+            "spec": {
+                "nodeName": "single-node-1",
+                "nodeSelector": { "kubernetes.io/hostname": "single-node-1" },
+                "volumes": [{ "name": "db", "hostPath": { "path": "/data/sqlite" } }],
+                "topologySpreadConstraints": [{
+                    "maxSkew": 1,
+                    "topologyKey": "kubernetes.io/hostname",
+                    "whenUnsatisfiable": "DoNotSchedule"
+                }]
+            },
+            "status": { "phase": "Running" }
+        });
+        cli.put(
+            b"k8s/v1/pods/default/local-sqlite",
+            serde_json::to_vec(&risky_pod).unwrap().as_slice(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        let pdb = json!({
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": { "namespace": "default", "name": "sqlite-pdb" },
+            "spec": {
+                "minAvailable": 1,
+                "selector": { "matchLabels": { "app": "sqlite" } }
+            },
+            "status": { "currentHealthy": 1, "disruptionsAllowed": 0 }
+        });
+        cli.put(
+            b"k8s/policy/v1/poddisruptionbudgets/default/sqlite-pdb",
+            serde_json::to_vec(&pdb).unwrap().as_slice(),
+            true,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Create two Cells: one to suspend during upgrade, one to exclude
+    let create_a = Command::new(bin)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["cell", "create", "freeze-cell", "--no-tls"])
+        .output()
+        .expect("create freeze-cell");
+    assert!(
+        create_a.status.success(),
+        "create freeze-cell failed: {}",
+        String::from_utf8_lossy(&create_a.stderr)
+    );
+    let create_b = Command::new(bin)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["cell", "create", "skip-cell", "--no-tls"])
+        .output()
+        .expect("create skip-cell");
+    assert!(
+        create_b.status.success(),
+        "create skip-cell failed: {}",
+        String::from_utf8_lossy(&create_b.stderr)
+    );
+
+    // 1. tachyk upgrade preflight --output json must exit non-zero with critical findings
+    let pf_out = Command::new(bin)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args([
+            "--addr",
+            &listen_arg,
+            "upgrade",
+            "preflight",
+            "--exclude-cell",
+            "skip-cell",
+            "--suspend-cell",
+            "freeze-cell",
+            "--output",
+            "json",
+        ])
+        .output()
+        .expect("run upgrade preflight");
+    assert!(
+        !pf_out.status.success(),
+        "preflight must exit non-zero on critical findings"
+    );
+    let report: PreflightReport = serde_json::from_slice(&pf_out.stdout).unwrap();
+    assert!(!report.passed);
+    assert_eq!(report.cluster_topology, ClusterTopology::SingleNode);
+    assert!(report.critical_count >= 3);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.id == "pod_hostpath_volume")
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.id == "pod_hostname_pinned")
+    );
+    assert!(report.findings.iter().any(|f| f.id == "blocking_pdb"));
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.id == "single_node_topology_spread")
+    );
+    assert_eq!(report.excluded_cells, vec!["skip-cell"]);
+    assert_eq!(report.suspended_cells, vec!["freeze-cell"]);
+
+    // 2. tachyk upgrade apply without --force must fail closed without mutating install_path
+    let install_path = dir.path().join("bin/tachyk");
+    let new_bin = dir.path().join("tachyk-0.6.0");
+    fs::create_dir_all(install_path.parent().unwrap()).unwrap();
+    fs::write(&install_path, b"old-binary-v0.5.0").unwrap();
+    fs::write(&new_bin, b"new-binary-v0.6.0").unwrap();
+    let (_, old_sha) = compute_file_sha256(&install_path).unwrap();
+    let (_, new_sha) = compute_file_sha256(&new_bin).unwrap();
+
+    let blocked_out = Command::new(bin)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args([
+            "--addr",
+            &listen_arg,
+            "upgrade",
+            "apply",
+            "--target-version",
+            "0.6.0",
+            "--binary",
+            new_bin.to_str().unwrap(),
+            "--sha256",
+            &new_sha,
+            "--install-path",
+            install_path.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--exclude-cell",
+            "skip-cell",
+            "--suspend-cell",
+            "freeze-cell",
+            "--output",
+            "json",
+        ])
+        .output()
+        .expect("run blocked upgrade apply");
+    assert!(
+        !blocked_out.status.success(),
+        "apply must fail closed on critical preflight"
+    );
+    assert_eq!(
+        compute_file_sha256(&install_path).unwrap().1,
+        old_sha,
+        "install_path must remain untouched when preflight blocks apply"
+    );
+
+    // 3. Re-run with --force: single-node worker swap succeeds without drain deadlock,
+    //    freeze-cell is suspended and resumed, and excluded/suspended cells are persisted in state.
+    let forced_out = Command::new(bin)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args([
+            "--addr",
+            &listen_arg,
+            "upgrade",
+            "apply",
+            "--target-version",
+            "0.6.0",
+            "--binary",
+            new_bin.to_str().unwrap(),
+            "--sha256",
+            &new_sha,
+            "--install-path",
+            install_path.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--exclude-cell",
+            "skip-cell",
+            "--suspend-cell",
+            "freeze-cell",
+            "--force",
+            "--output",
+            "json",
+        ])
+        .output()
+        .expect("run forced upgrade apply");
+    assert!(
+        forced_out.status.success(),
+        "forced apply failed: {}",
+        String::from_utf8_lossy(&forced_out.stderr)
+    );
+    let applied: UpgradeState = serde_json::from_slice(&forced_out.stdout).unwrap();
+    assert_eq!(applied.phase, UpgradePhase::Completed);
+    assert_eq!(applied.cluster_topology, Some(ClusterTopology::SingleNode));
+    assert!(applied.preflight_skipped);
+    assert_eq!(applied.excluded_cells, vec!["skip-cell"]);
+    assert_eq!(applied.suspended_cells, vec!["freeze-cell"]);
+    assert!(
+        applied
+            .steps
+            .iter()
+            .any(|s| s.role == StepRole::CellSuspend && s.succeeded)
+    );
+    assert!(
+        applied
+            .steps
+            .iter()
+            .any(|s| s.role == StepRole::CellResume && s.succeeded)
+    );
+    assert!(
+        applied
+            .steps
+            .iter()
+            .any(|s| s.role == StepRole::Worker && s.detail.contains("single-node mode"))
+    );
+    assert_eq!(compute_file_sha256(&install_path).unwrap().1, new_sha);
+
+    // Verify freeze-cell was actually put to sleep and woken back up (sleep_count >= 1, wake_count >= 1)
+    let cell_st = Command::new(bin)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["cell", "status", "freeze-cell", "--json"])
+        .output()
+        .expect("cell status freeze-cell");
+    assert!(cell_st.status.success());
+    let cell_json: serde_json::Value = serde_json::from_slice(&cell_st.stdout).unwrap();
+    assert_eq!(cell_json["state"].as_str(), Some("Running"));
+    assert!(
+        cell_json["sleep_count"].as_u64().unwrap_or(0) >= 1,
+        "freeze-cell must have been suspended during upgrade: {cell_json}"
+    );
+    assert!(
+        cell_json["wake_count"].as_u64().unwrap_or(0) >= 1,
+        "freeze-cell must have been resumed after upgrade: {cell_json}"
+    );
+
+    // Cleanup cells & server
+    let _ = Command::new(bin)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["cell", "rm", "freeze-cell"])
+        .output();
+    let _ = Command::new(bin)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["cell", "rm", "skip-cell"])
+        .output();
     let _ = srv.kill();
     let _ = srv.wait();
 }
