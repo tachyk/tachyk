@@ -2497,6 +2497,23 @@ fn decode_volume(buf: &[u8]) -> Result<Value, String> {
                             }
                             v.insert("projected".to_string(), Value::Object(pm));
                         }
+                        (31, 2) => {
+                            let mut ir = PbReader::new(sr.read_bytes()?);
+                            let mut im = Map::new();
+                            while !ir.is_eof() {
+                                let (ifield, iwt) = ir.read_tag()?;
+                                match (ifield, iwt) {
+                                    (1, 2) => {
+                                        insert_non_empty(&mut im, "reference", ir.read_string()?)
+                                    }
+                                    (2, 2) => {
+                                        insert_non_empty(&mut im, "pullPolicy", ir.read_string()?)
+                                    }
+                                    _ => ir.skip_field(iwt)?,
+                                }
+                            }
+                            v.insert("image".to_string(), Value::Object(im));
+                        }
                         _ => sr.skip_field(swt)?,
                     }
                 }
@@ -9727,5 +9744,28 @@ mod tests {
             decoded["status"]["conditions"][0]["message"],
             "Set from e2e test"
         );
+    }
+
+    #[test]
+    fn decode_volume_image_volume_source() {
+        let mut img_src = Vec::new();
+        write_bytes_field(
+            &mut img_src,
+            1,
+            b"registry.k8s.io/e2e-test-images/agnhost:2.68.0",
+        );
+        write_bytes_field(&mut img_src, 2, b"Always");
+        let mut vol_src = Vec::new();
+        write_bytes_field(&mut vol_src, 31, &img_src);
+        let mut vol = Vec::new();
+        write_bytes_field(&mut vol, 1, b"volume");
+        write_bytes_field(&mut vol, 2, &vol_src);
+        let decoded = decode_volume(&vol).unwrap();
+        assert_eq!(decoded["name"], "volume");
+        assert_eq!(
+            decoded["image"]["reference"],
+            "registry.k8s.io/e2e-test-images/agnhost:2.68.0"
+        );
+        assert_eq!(decoded["image"]["pullPolicy"], "Always");
     }
 }

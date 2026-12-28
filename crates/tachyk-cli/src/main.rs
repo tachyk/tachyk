@@ -7,6 +7,7 @@ mod backup_cli;
 mod cell_cli;
 mod dev_cli;
 mod doctor_cli;
+mod dr_cli;
 mod migrate_cli;
 mod net_cli;
 mod playground_cli;
@@ -817,6 +818,11 @@ enum Commands {
         /// Output machine-readable JSON summary.
         #[arg(long)]
         json: bool,
+    },
+    /// Multi-cluster Disaster Recovery (DR) federation: standby replication, fencing, failover, and failback.
+    Dr {
+        #[command(subcommand)]
+        cmd: dr_cli::DrCmd,
     },
     /// Named point-in-time cluster state snapshots, diff, and atomic rollback.
     Rollback {
@@ -2409,6 +2415,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 return Err("specify a backup <source> path/URI or --src <pitr-uri>".into());
             }
+        }
+        Commands::Dr { cmd } => {
+            let tls = sec_cli::ClientTlsOpts {
+                ca: cli.tls_ca.clone(),
+                cert: cli.tls_cert.clone(),
+                key: cli.tls_key.clone(),
+                server_name: cli.tls_server_name.clone(),
+            };
+            dr_cli::run_dr_cmd(cmd, &cli.data_dir, &tls).await?;
         }
         Commands::Rollback { cmd } => {
             let tls = sec_cli::ClientTlsOpts {

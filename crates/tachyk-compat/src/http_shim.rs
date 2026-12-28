@@ -11,7 +11,7 @@ use crate::api_machinery::{
     validate_strict_fields,
 };
 use crate::auth_review::{
-    TokenSigner, build_token_request_response, evaluate_k8s_rbac_from_store,
+    TokenSigner, build_token_request_response_with_store, evaluate_k8s_rbac_from_store,
     evaluate_self_subject_rules_review, evaluate_subject_access_review,
     evaluate_token_review_with_oidc,
 };
@@ -50,8 +50,8 @@ use crate::patch::{
 };
 use crate::pod_bridge::{
     NoExecuteTaintManager, delete_bridged_native_pod, list_pods_for_node_proxy,
-    reconcile_no_execute_taints, refresh_namespace_pod_volumes, schedule_and_bridge_k8s_pod,
-    schedule_pending_pods, spawn_native_pod_status_projector,
+    reconcile_no_execute_taints, refresh_all_pod_volumes, refresh_namespace_pod_volumes,
+    schedule_and_bridge_k8s_pod, schedule_pending_pods, spawn_native_pod_status_projector,
 };
 use crate::policy_resources::{
     apply_and_validate_limit_ranges, apply_and_validate_pvc_limit_ranges,
@@ -1741,6 +1741,9 @@ impl ShimMetrics {
         ));
         out.push_str(&tachyk_store::backup::render_prometheus_metrics(
             tachyk_store::backup::backup_metrics_snapshot(),
+        ));
+        out.push_str(&tachyk_store::dr::render_prometheus_metrics(
+            tachyk_store::dr::dr_metrics_snapshot(),
         ));
         if let Some(audit) = audit_stream {
             out.push_str(&audit.metrics().render_prometheus());
@@ -4391,7 +4394,8 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
                 }
             };
-            return match build_token_request_response(
+            return match build_token_request_response_with_store(
+                Some(store),
                 &state.token_signer,
                 ns,
                 name,
@@ -5048,6 +5052,15 @@ async fn dispatch_request(
                 if route.plural == "podcertificaterequests"
                     && let Some(ns_name) = ns
                 {
+                    mirror_cert_resource_between_apis(
+                        store,
+                        &route.group,
+                        "podcertificaterequests",
+                        Some(ns_name),
+                        name,
+                        &obj,
+                    );
+                    schedule_pending_pods(store, &state.token_signer, state.listen_port);
                     refresh_namespace_pod_volumes(
                         store,
                         &state.token_signer,
@@ -5282,6 +5295,15 @@ async fn dispatch_request(
                 if route.plural == "podcertificaterequests"
                     && let Some(ns_name) = ns
                 {
+                    mirror_cert_resource_between_apis(
+                        store,
+                        &route.group,
+                        "podcertificaterequests",
+                        Some(ns_name),
+                        name,
+                        &obj,
+                    );
+                    schedule_pending_pods(store, &state.token_signer, state.listen_port);
                     refresh_namespace_pod_volumes(
                         store,
                         &state.token_signer,
@@ -7741,6 +7763,35 @@ fn sync_after_write(
         ("v1" | "events.k8s.io/v1", "events") => {
             mirror_event_between_apis(&state.store, group, ns_name, name, obj);
         }
+        ("certificates.k8s.io/v1" | "certificates.k8s.io/v1beta1", "clustertrustbundles") => {
+            mirror_cert_resource_between_apis(
+                &state.store,
+                group,
+                "clustertrustbundles",
+                None,
+                name,
+                obj,
+            );
+            schedule_pending_pods(&state.store, &state.token_signer, state.listen_port);
+            refresh_all_pod_volumes(&state.store, &state.token_signer, state.listen_port);
+        }
+        ("certificates.k8s.io/v1" | "certificates.k8s.io/v1beta1", "podcertificaterequests") => {
+            mirror_cert_resource_between_apis(
+                &state.store,
+                group,
+                "podcertificaterequests",
+                Some(ns_name),
+                name,
+                obj,
+            );
+            schedule_pending_pods(&state.store, &state.token_signer, state.listen_port);
+            refresh_namespace_pod_volumes(
+                &state.store,
+                &state.token_signer,
+                state.listen_port,
+                ns_name,
+            );
+        }
         ("networking.k8s.io/v1", "networkpolicies") => {
             if let Ok(raw) = serde_json::to_vec(obj) {
                 let np_key = format!("k8s/networking.k8s.io/v1/networkpolicies/{ns_name}/{name}");
@@ -7832,6 +7883,37 @@ fn sync_after_write(
             schedule_pending_pods(&state.store, &state.token_signer, state.listen_port);
         }
         _ => {}
+    }
+}
+
+/// Mirrors writes between `certificates.k8s.io/v1` and `certificates.k8s.io/v1beta1`
+/// for ClusterTrustBundle and PodCertificateRequest so watchers on either version stay in sync.
+fn mirror_cert_resource_between_apis(
+    store: &Store,
+    source_group: &str,
+    plural: &str,
+    ns: Option<&str>,
+    name: &str,
+    obj: &Value,
+) {
+    let target_group = if source_group == "certificates.k8s.io/v1" {
+        "certificates.k8s.io/v1beta1"
+    } else if source_group == "certificates.k8s.io/v1beta1" {
+        "certificates.k8s.io/v1"
+    } else {
+        return;
+    };
+    let mut mirrored = obj.clone();
+    if let Some(m) = mirrored.as_object_mut() {
+        m.insert(
+            "apiVersion".to_string(),
+            Value::String(target_group.to_string()),
+        );
+    }
+    let scope = ns.unwrap_or("_cluster");
+    let target_key = format!("k8s/{target_group}/{plural}/{scope}/{name}");
+    if let Ok(encoded) = serde_json::to_vec(&mirrored) {
+        let _ = store.put(target_key.into_bytes(), encoded);
     }
 }
 
