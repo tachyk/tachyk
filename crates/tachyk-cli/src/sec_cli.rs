@@ -675,6 +675,153 @@ pub async fn run_bench_security(
     Ok(())
 }
 
+#[derive(Subcommand, Debug)]
+pub enum SpiffeCmd {
+    /// Inspect an issued SPIFFE X.509-SVID and JWT-SVID for a Kubernetes workload identity (never prints private keys or raw tokens).
+    Inspect {
+        /// Kubernetes namespace of the workload.
+        #[arg(long)]
+        namespace: String,
+        /// Kubernetes ServiceAccount name of the workload.
+        #[arg(long)]
+        service_account: String,
+        /// SPIFFE trust domain (default: cluster.local).
+        #[arg(
+            long,
+            env = "TACHYK_SPIFFE_TRUST_DOMAIN",
+            default_value = tachyk_security::DEFAULT_SPIFFE_TRUST_DOMAIN
+        )]
+        trust_domain: String,
+        /// SVID lifetime to inspect (e.g. 30m, 1h, 24h).
+        #[arg(long, env = "TACHYK_SPIFFE_SVID_TTL", default_value = "1h")]
+        ttl: String,
+        /// Optional SPIFFE CA directory (defaults to <data-dir>/spiffe).
+        #[arg(long)]
+        ca_dir: Option<PathBuf>,
+        /// Optional JWT-SVID audience (defaults to spiffe://<trust-domain>).
+        #[arg(long)]
+        audience: Option<String>,
+    },
+    /// Export the cluster SPIFFE trust bundle (JWKS JSON or root CA PEM).
+    Bundle {
+        /// SPIFFE trust domain (default: cluster.local).
+        #[arg(
+            long,
+            env = "TACHYK_SPIFFE_TRUST_DOMAIN",
+            default_value = tachyk_security::DEFAULT_SPIFFE_TRUST_DOMAIN
+        )]
+        trust_domain: String,
+        /// Optional SPIFFE CA directory (defaults to <data-dir>/spiffe).
+        #[arg(long)]
+        ca_dir: Option<PathBuf>,
+        /// Output format: json (SPIFFE Trust Bundle JWKS) or pem (root CA bundle.crt).
+        #[arg(long, default_value = "json")]
+        format: String,
+    },
+}
+
+pub fn run_spiffe_cmd(data_dir: &Path, cmd: SpiffeCmd) -> Result<(), Box<dyn std::error::Error>> {
+    match cmd {
+        SpiffeCmd::Inspect {
+            namespace,
+            service_account,
+            trust_domain,
+            ttl,
+            ca_dir,
+            audience,
+        } => {
+            let ttl_dur = tachyk_security::parse_spiffe_duration(&ttl)?;
+            let dir = ca_dir.unwrap_or_else(|| data_dir.join("spiffe"));
+            let ca = tachyk_security::SpiffeCa::load_or_init(&dir, trust_domain, ttl_dur)?;
+            let x509 = ca.issue_x509_svid(&namespace, &service_account, Some(ttl_dur))?;
+            let auds = audience.map(|a| vec![a]).unwrap_or_default();
+            let jwt = ca.issue_jwt_svid(&namespace, &service_account, &auds, Some(ttl_dur))?;
+            let issued_secs = x509
+                .issued_at
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let expires_secs = x509
+                .expires_at
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let summary = serde_json::json!({
+                "spiffe_id": x509.spiffe_id.uri(),
+                "trust_domain": x509.spiffe_id.trust_domain(),
+                "namespace": x509.spiffe_id.namespace(),
+                "service_account": x509.spiffe_id.service_account(),
+                "mount_path": tachyk_security::SPIFFE_MOUNT_PATH,
+                "x509_svid": {
+                    "uri_san": x509.spiffe_id.uri(),
+                    "fingerprint_sha256": x509.fingerprint_sha256,
+                    "issued_at_unix": issued_secs,
+                    "expires_at_unix": expires_secs,
+                    "key_algorithm": "ECDSA-P256",
+                    "key_permissions": "0600",
+                },
+                "jwt_svid_claims": {
+                    "sub": jwt.claims.sub,
+                    "iss": jwt.claims.iss,
+                    "aud": jwt.claims.aud,
+                    "iat": jwt.claims.iat,
+                    "exp": jwt.claims.exp,
+                },
+            });
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        SpiffeCmd::Bundle {
+            trust_domain,
+            ca_dir,
+            format,
+        } => {
+            let dir = ca_dir.unwrap_or_else(|| data_dir.join("spiffe"));
+            let default_ttl =
+                std::time::Duration::from_secs(tachyk_security::DEFAULT_SPIFFE_SVID_TTL_SECS);
+            let ca = tachyk_security::SpiffeCa::load_or_init(&dir, trust_domain, default_ttl)?;
+            let bundle = ca.trust_bundle();
+            match format.to_ascii_lowercase().as_str() {
+                "json" => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&bundle.to_spiffe_bundle_json())?
+                    );
+                }
+                "pem" => {
+                    let jwks_doc = bundle.to_spiffe_bundle_json();
+                    let x5c_b64 = jwks_doc
+                        .get("keys")
+                        .and_then(serde_json::Value::as_array)
+                        .and_then(|keys| {
+                            keys.iter().find_map(|k| {
+                                k.get("x5c")
+                                    .and_then(serde_json::Value::as_array)
+                                    .and_then(|arr| arr.first())
+                                    .and_then(serde_json::Value::as_str)
+                            })
+                        })
+                        .ok_or("SPIFFE trust bundle missing public x5c trust anchor")?;
+                    let mut pem_lines = vec!["-----BEGIN CERTIFICATE-----".to_string()];
+                    for chunk in x5c_b64.as_bytes().chunks(64) {
+                        if let Ok(line) = std::str::from_utf8(chunk) {
+                            pem_lines.push(line.to_string());
+                        }
+                    }
+                    pem_lines.push("-----END CERTIFICATE-----".to_string());
+                    println!("{}", pem_lines.join("\n"));
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported --format '{other}' (expected 'json' or 'pem')"
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod secrets_cli_tests {
     use super::*;

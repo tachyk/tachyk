@@ -233,6 +233,19 @@ enum Commands {
         /// Optional path to a Kubernetes audit.k8s.io/v1 Policy YAML/JSON file.
         #[arg(long, env = "TACHYK_AUDIT_POLICY_FILE")]
         audit_policy_file: Option<PathBuf>,
+        /// SPIFFE trust domain for the built-in workload identity CA and pod SVIDs.
+        #[arg(
+            long,
+            env = "TACHYK_SPIFFE_TRUST_DOMAIN",
+            default_value = "cluster.local"
+        )]
+        spiffe_trust_domain: String,
+        /// Default lifetime for issued pod X.509-SVIDs and JWT-SVIDs (e.g. 30m, 1h, 24h).
+        #[arg(long, env = "TACHYK_SPIFFE_SVID_TTL", default_value = "1h")]
+        spiffe_svid_ttl: String,
+        /// Automatically project SPIFFE X.509-SVID and JWT-SVID bundles into all pods for zero-config pod-to-pod mTLS.
+        #[arg(long, env = "TACHYK_ENABLE_POD_MTLS")]
+        enable_pod_mtls: bool,
     },
     /// Pull and unpack OCI container images into the local content-addressed rootfs cache.
     Image {
@@ -248,6 +261,11 @@ enum Commands {
     Cert {
         #[command(subcommand)]
         cmd: sec_cli::CertCmd,
+    },
+    /// Inspect SPIFFE workload identities and export the cluster SPIFFE trust bundle.
+    Spiffe {
+        #[command(subcommand)]
+        cmd: sec_cli::SpiffeCmd,
     },
     /// Inspect and evaluate built-in in-memory RBAC policies.
     Rbac {
@@ -892,6 +910,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             audit_s3_region,
             audit_s3_prefix,
             audit_policy_file,
+            spiffe_trust_domain,
+            spiffe_svid_ttl,
+            enable_pod_mtls,
         } => {
             if wg_relay && !wg_auto_mesh {
                 return Err("--wg-relay requires --wg-auto-mesh".into());
@@ -1198,6 +1219,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         bearer_tokens.insert(tok.trim().to_string(), subj.trim().to_string());
                     }
                 }
+                let parsed_spiffe_ttl = tachyk_security::parse_spiffe_duration(&spiffe_svid_ttl)?;
+                let spiffe_ca = Arc::new(tachyk_security::SpiffeCa::load_or_init(
+                    &cli.data_dir.join("spiffe"),
+                    spiffe_trust_domain.clone(),
+                    parsed_spiffe_ttl,
+                )?);
                 let k8s_cfg = tachyk_compat::http_shim::HttpShimConfig {
                     auth: k8s_rbac.map(|eng| tachyk_compat::http_shim::HttpAuthConfig {
                         rbac: eng,
@@ -1212,6 +1239,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         ..tachyk_compat::storage::LocalStorageConfig::default()
                     },
                     audit_stream: audit_stream_dispatcher.clone(),
+                    spiffe_ca: Some(spiffe_ca),
+                    enable_pod_mtls,
                     ..tachyk_compat::http_shim::HttpShimConfig::default()
                 };
                 let advertised_ip = tachyk_agent::detect_node_ip();
@@ -1490,6 +1519,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         },
         Commands::Cert { cmd } => {
             sec_cli::run_cert_cmd(cmd)?;
+        }
+        Commands::Spiffe { cmd } => {
+            sec_cli::run_spiffe_cmd(&cli.data_dir, cmd)?;
         }
         Commands::Rbac { cmd } => {
             sec_cli::run_rbac_cmd(cmd)?;
