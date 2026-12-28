@@ -9,6 +9,54 @@ use tachyk_store::Store;
 static CTRL_UID_COUNTER: AtomicU64 = AtomicU64::new(1);
 static POD_IP_COUNTER: AtomicU64 = AtomicU64::new(10);
 
+static JOB_POD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_job_pod_seq() -> usize {
+    JOB_POD_SEQ.fetch_add(1, Ordering::Relaxed) as usize
+}
+
+/// Scans for terminated (Failed / Succeeded) pods owned by a StatefulSet
+/// and reconciles their owning StatefulSets so evicted or rejected pods are
+/// promptly deleted and recreated. Returns true if any StatefulSet was
+/// reconciled.
+pub(crate) fn reconcile_failed_statefulset_pods(
+    store: &Store,
+    registry: &EndpointRegistry,
+    ts: &str,
+) -> bool {
+    let mut owners: BTreeSet<(String, String)> = BTreeSet::new();
+    for (_key, pod) in list_json(store, "k8s/v1/pods/") {
+        if !pod_is_terminated(&pod) || has_deletion_timestamp(&pod) {
+            continue;
+        }
+        let ns = pod
+            .get("metadata")
+            .and_then(|m| m.get("namespace"))
+            .and_then(Value::as_str)
+            .unwrap_or("default");
+        if let Some(refs) = pod
+            .get("metadata")
+            .and_then(|m| m.get("ownerReferences"))
+            .and_then(Value::as_array)
+        {
+            for r in refs {
+                if r.get("kind").and_then(Value::as_str) == Some("StatefulSet")
+                    && let Some(owner_name) = r.get("name").and_then(Value::as_str)
+                {
+                    owners.insert((ns.to_string(), owner_name.to_string()));
+                }
+            }
+        }
+    }
+    if owners.is_empty() {
+        return false;
+    }
+    for (ns, name) in owners {
+        reconcile_statefulset(store, registry, &ns, &name, ts);
+    }
+    true
+}
+
 fn next_ctrl_uid(prefix: &str) -> String {
     let seq = CTRL_UID_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
@@ -3400,10 +3448,10 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
             {
                 continue;
             }
-            let mut attempt = owned_pods.len() + index;
+            let mut attempt = next_job_pod_seq();
             let cand = loop {
                 let c = format!("{name}-{index}-{}", short_suffix(&job_uid, attempt));
-                attempt += 1;
+                attempt = next_job_pod_seq();
                 let pk = store_key("v1", "pods", Some(ns), &c);
                 if !existing_names.contains(&c) && store.get(pk.as_bytes()).is_none() {
                     break c;
@@ -3440,7 +3488,6 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
         let target_active = parallelism.min(remaining) as usize;
         if active_pods.len() < target_active {
             let to_spawn = target_active - active_pods.len();
-            let mut idx = owned_pods.len();
             let mut spawned = 0usize;
             let mut extra = BTreeMap::new();
             extra.insert("job-name".to_string(), name.to_string());
@@ -3451,8 +3498,8 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
                 job_uid.clone(),
             );
             while spawned < to_spawn {
+                let idx = next_job_pod_seq();
                 let cand = format!("{name}-{}", short_suffix(&job_uid, idx));
-                idx += 1;
                 if existing_names.contains(&cand) {
                     continue;
                 }
