@@ -302,7 +302,7 @@ pub struct PodVolumeFile {
     pub mode: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PodVolumeSpec {
     pub name: String,
     pub kind: String,
@@ -310,6 +310,12 @@ pub struct PodVolumeSpec {
     pub medium: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_path_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_reference: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_pull_policy: Option<String>,
     #[serde(default)]
     pub files: Vec<PodVolumeFile>,
 }
@@ -575,12 +581,42 @@ pub fn materialize_pod_volumes_with_fs_group(
     fs::create_dir_all(volumes_root)?;
     for vol in volumes {
         let vol_dir = volumes_root.join(sanitize_path_component(&vol.name));
+        if vol.kind == "image" {
+            // Image volumes are prepared asynchronously by the agent (OCI pull -> symlink).
+            continue;
+        }
         if (vol.kind == "persistentVolumeClaim" || vol.kind == "hostPath")
             && let Some(ref backing_str) = vol.host_path
             && !backing_str.is_empty()
         {
             let backing = Path::new(backing_str);
-            fs::create_dir_all(backing)?;
+            let exists = fs::symlink_metadata(backing).is_ok();
+            let mut is_dir_backing = backing.is_dir();
+            if !exists {
+                match vol.host_path_type.as_deref() {
+                    Some("FileOrCreate") => {
+                        if let Some(parent) = backing.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .truncate(false)
+                            .open(backing)?;
+                        is_dir_backing = false;
+                    }
+                    Some(t @ ("File" | "Directory" | "Socket" | "CharDevice" | "BlockDevice")) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("hostPath {} does not exist (type={t})", backing.display()),
+                        ));
+                    }
+                    _ => {
+                        fs::create_dir_all(backing)?;
+                        is_dir_backing = true;
+                    }
+                }
+            }
             #[cfg(unix)]
             {
                 let already_linked = fs::symlink_metadata(&vol_dir)
@@ -603,7 +639,9 @@ pub fn materialize_pod_volumes_with_fs_group(
             {
                 fs::create_dir_all(&vol_dir)?;
             }
-            apply_fs_group(backing, fs_group, true);
+            if is_dir_backing {
+                apply_fs_group(backing, fs_group, true);
+            }
             continue;
         }
         fs::create_dir_all(&vol_dir)?;
@@ -1659,7 +1697,16 @@ pub fn build_oci_config_json(
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| work_mount_src.to_path_buf());
-    if pod_shared_dir.is_dir() && !is_host_network {
+    let has_explicit_etc_hosts_mount = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_MOUNTS_JSON")
+        .and_then(|raw| serde_json::from_str::<Vec<ContainerVolumeMount>>(raw).ok())
+        .is_some_and(|vms| {
+            vms.iter()
+                .any(|vm| vm.mount_path.trim_end_matches('/') == "/etc/hosts")
+        });
+    if pod_shared_dir.is_dir() && !is_host_network && !has_explicit_etc_hosts_mount {
         let hosts_path = pod_shared_dir.join("hosts");
         let hosts_ready = if hosts_path.exists() {
             true
@@ -1866,12 +1913,23 @@ pub fn build_oci_config_json(
                 continue;
             }
             let vol_root = volumes_dir.join(sanitize_path_component(&vm.name));
-            ensure_world_writable_dir(&vol_root, None);
+            let is_image_vol = vol_specs
+                .iter()
+                .any(|v| v.name == vm.name && v.kind == "image");
+            let is_file_vol = fs::metadata(&vol_root).is_ok_and(|m| m.is_file());
+            if !is_image_vol && !is_file_vol {
+                ensure_world_writable_dir(&vol_root, None);
+            }
             let src = match vm.sub_path.as_deref().filter(|s| !s.is_empty()) {
+                Some(sp) if is_image_vol => vol_root.join(sp.trim_start_matches('/')),
                 Some(sp) => ensure_world_writable_dir(&vol_root, Some(sp)),
                 None => vol_root,
             };
-            let access = if vm.read_only { "ro" } else { "rw" };
+            let access = if vm.read_only || is_image_vol {
+                "ro"
+            } else {
+                "rw"
+            };
             mounts.push(format!(
                 r#"    {{
       "destination": {},
@@ -2709,6 +2767,9 @@ mod oci_tests {
                 kind: "emptyDir".to_string(),
                 medium: None,
                 host_path: None,
+                host_path_type: None,
+                image_reference: None,
+                image_pull_policy: None,
                 files: Vec::new(),
             },
             PodVolumeSpec {
@@ -2716,6 +2777,9 @@ mod oci_tests {
                 kind: "files".to_string(),
                 medium: None,
                 host_path: None,
+                host_path_type: None,
+                image_reference: None,
+                image_pull_policy: None,
                 files: vec![
                     PodVolumeFile {
                         path: "labels".to_string(),
@@ -2743,6 +2807,9 @@ mod oci_tests {
             kind: "files".to_string(),
             medium: None,
             host_path: None,
+            host_path_type: None,
+            image_reference: None,
+            image_pull_policy: None,
             files: vec![PodVolumeFile {
                 path: "labels".to_string(),
                 content_b64: BASE64_STD.encode(b"tier=\"backend\""),
@@ -2844,6 +2911,9 @@ mod oci_tests {
             kind: "projected".to_string(),
             medium: None,
             host_path: None,
+            host_path_type: None,
+            image_reference: None,
+            image_pull_policy: None,
             files: vec![
                 PodVolumeFile {
                     path: "token".to_string(),
@@ -2893,6 +2963,9 @@ mod oci_tests {
                 kind: "files".to_string(),
                 medium: None,
                 host_path: None,
+                host_path_type: None,
+                image_reference: None,
+                image_pull_policy: None,
                 files: vec![],
             },
             PodVolumeSpec {
@@ -2900,6 +2973,9 @@ mod oci_tests {
                 kind: "files".to_string(),
                 medium: None,
                 host_path: None,
+                host_path_type: None,
+                image_reference: None,
+                image_pull_policy: None,
                 files: vec![PodVolumeFile {
                     path: "labels".to_string(),
                     content_b64: BASE64_STD.encode(b"app=\"v1\""),
@@ -2921,6 +2997,9 @@ mod oci_tests {
                 kind: "files".to_string(),
                 medium: None,
                 host_path: None,
+                host_path_type: None,
+                image_reference: None,
+                image_pull_policy: None,
                 files: vec![
                     PodVolumeFile {
                         path: "data-1".to_string(),
@@ -2939,6 +3018,9 @@ mod oci_tests {
                 kind: "files".to_string(),
                 medium: None,
                 host_path: None,
+                host_path_type: None,
+                image_reference: None,
+                image_pull_policy: None,
                 files: vec![PodVolumeFile {
                     path: "labels".to_string(),
                     content_b64: BASE64_STD.encode(b"app=\"v2\""),
@@ -2967,6 +3049,9 @@ mod oci_tests {
                 kind: "files".to_string(),
                 medium: None,
                 host_path: None,
+                host_path_type: None,
+                image_reference: None,
+                image_pull_policy: None,
                 files: vec![PodVolumeFile {
                     path: "data-1".to_string(),
                     content_b64: BASE64_STD.encode(b"secret-value-updated"),
@@ -2978,6 +3063,9 @@ mod oci_tests {
                 kind: "files".to_string(),
                 medium: None,
                 host_path: None,
+                host_path_type: None,
+                image_reference: None,
+                image_pull_policy: None,
                 files: vec![PodVolumeFile {
                     path: "labels".to_string(),
                     content_b64: BASE64_STD.encode(b"app=\"v2\""),
@@ -3084,6 +3172,9 @@ mod oci_tests {
                 kind: "emptyDir".to_string(),
                 medium: Some("Memory".to_string()),
                 host_path: None,
+                host_path_type: None,
+                image_reference: None,
+                image_pull_policy: None,
                 files: vec![],
             }])
             .unwrap(),
@@ -3142,6 +3233,9 @@ mod oci_tests {
                 kind: "emptyDir".to_string(),
                 medium: Some("Memory".to_string()),
                 host_path: None,
+                host_path_type: None,
+                image_reference: None,
+                image_pull_policy: None,
                 files: vec![],
             }])
             .unwrap(),
@@ -3202,6 +3296,9 @@ mod oci_tests {
             kind: "files".to_string(),
             medium: None,
             host_path: None,
+            host_path_type: None,
+            image_reference: None,
+            image_pull_policy: None,
             files: vec![PodVolumeFile {
                 path: "data-1".to_string(),
                 content_b64: BASE64_STD.encode(b"secret-val"),
@@ -3614,5 +3711,131 @@ mod kernel_phase1_runtime_tests {
         let _ = sleep_child.wait();
 
         assert!(pidfd_exits_total() >= before_exits + 2);
+    }
+
+    #[test]
+    fn hostpath_file_or_create_existing_file_and_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing_file = dir.path().join("etc-hosts");
+        fs::write(&existing_file, b"127.0.0.1 localhost\n").unwrap();
+        let new_file = dir.path().join("sub").join("created-file");
+        let vols_root = dir.path().join("volumes");
+
+        let vols = vec![
+            PodVolumeSpec {
+                name: "host-etc-hosts".to_string(),
+                kind: "hostPath".to_string(),
+                host_path: Some(existing_file.to_string_lossy().to_string()),
+                host_path_type: Some("FileOrCreate".to_string()),
+                ..Default::default()
+            },
+            PodVolumeSpec {
+                name: "new-host-file".to_string(),
+                kind: "hostPath".to_string(),
+                host_path: Some(new_file.to_string_lossy().to_string()),
+                host_path_type: Some("FileOrCreate".to_string()),
+                ..Default::default()
+            },
+        ];
+        materialize_pod_volumes(&vols_root, &vols).unwrap();
+        assert_eq!(
+            fs::read_to_string(vols_root.join("host-etc-hosts")).unwrap(),
+            "127.0.0.1 localhost\n"
+        );
+        assert!(new_file.is_file());
+        assert!(vols_root.join("new-host-file").exists());
+    }
+
+    #[test]
+    fn explicit_etc_hosts_mount_suppresses_auto_hosts_and_image_vol_is_ro() {
+        let dir = tempfile::tempdir().unwrap();
+        let work_dir = dir.path().join("work");
+        let vols_dir = dir.path().join("volumes");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&vols_dir).unwrap();
+
+        let host_hosts = dir.path().join("host-hosts");
+        fs::write(&host_hosts, b"127.0.0.1 host\n").unwrap();
+        let img_rootfs = dir.path().join("img-rootfs");
+        fs::create_dir_all(&img_rootfs).unwrap();
+        fs::write(img_rootfs.join("data.json"), b"{\"img\":\"kitten.jpg\"}").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&host_hosts, vols_dir.join("host-etc-hosts")).unwrap();
+            std::os::unix::fs::symlink(&img_rootfs, vols_dir.join("img-vol")).unwrap();
+        }
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "TACHYK_POD_VOLUMES_DIR".to_string(),
+            vols_dir.to_string_lossy().to_string(),
+        );
+        env.insert(
+            "TACHYK_VOLUMES_JSON".to_string(),
+            serde_json::to_string(&vec![
+                PodVolumeSpec {
+                    name: "host-etc-hosts".to_string(),
+                    kind: "hostPath".to_string(),
+                    host_path: Some(host_hosts.to_string_lossy().to_string()),
+                    host_path_type: Some("FileOrCreate".to_string()),
+                    ..Default::default()
+                },
+                PodVolumeSpec {
+                    name: "img-vol".to_string(),
+                    kind: "image".to_string(),
+                    image_reference: Some(
+                        "registry.k8s.io/e2e-test-images/agnhost:2.68.0".to_string(),
+                    ),
+                    image_pull_policy: Some("Always".to_string()),
+                    ..Default::default()
+                },
+            ])
+            .unwrap(),
+        );
+        env.insert(
+            "TACHYK_MOUNTS_JSON".to_string(),
+            serde_json::json!([
+                { "name": "host-etc-hosts", "mount_path": "/etc/hosts", "read_only": false },
+                { "name": "img-vol", "mount_path": "/volume", "read_only": false }
+            ])
+            .to_string(),
+        );
+
+        let pod = Pod {
+            namespace: "default".to_string(),
+            name: "etc-hosts-pod".to_string(),
+            pod_ip: Some("10.244.0.9".to_string()),
+            runtime_spec: tachyk_scheduler::PodRuntimeSpec {
+                command: vec!["/bin/sh".to_string()],
+                args: vec![],
+                env,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let cfg = build_oci_config_json(
+            &dir.path().to_string_lossy(),
+            &work_dir,
+            &[],
+            "/bin/sh",
+            &[],
+            "node-1",
+            &pod,
+            0,
+            0,
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&cfg).unwrap();
+        let mounts = parsed["mounts"].as_array().unwrap();
+        let hosts_mounts: Vec<_> = mounts
+            .iter()
+            .filter(|m| m["destination"] == "/etc/hosts")
+            .collect();
+        assert_eq!(hosts_mounts.len(), 1, "must not duplicate /etc/hosts mount");
+        let img_mount = mounts
+            .iter()
+            .find(|m| m["destination"] == "/volume")
+            .expect("image volume mount present");
+        let opts = img_mount["options"].as_array().unwrap();
+        assert!(opts.iter().any(|o| o == "ro"), "image volume must be ro");
     }
 }

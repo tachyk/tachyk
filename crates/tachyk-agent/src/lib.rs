@@ -1861,6 +1861,67 @@ impl NodeAgent {
         Ok(())
     }
 
+    async fn prepare_image_volumes(
+        &self,
+        volumes_dir: &std::path::Path,
+        env: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let Some(raw) = env.get("TACHYK_VOLUMES_JSON").filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let volumes: Vec<crate::runtime::PodVolumeSpec> =
+            serde_json::from_str(raw).unwrap_or_default();
+        let image_vols: Vec<&crate::runtime::PodVolumeSpec> =
+            volumes.iter().filter(|v| v.kind == "image").collect();
+        if image_vols.is_empty() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(volumes_dir)
+            .map_err(|e| format!("create volumes dir {}: {e}", volumes_dir.display()))?;
+        let cache_dir = self.cfg.work_dir.join("images");
+        for vol in image_vols {
+            let img_ref = vol
+                .image_reference
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("image volume '{}' missing image_reference", vol.name))?;
+            let rootfs = crate::oci_image::pull_image_with_mirror(
+                img_ref,
+                &cache_dir,
+                self.cfg.registry_mirror.as_deref(),
+            )
+            .await
+            .map_err(|e| format!("pull image volume '{}' ({img_ref}): {e}", vol.name))?;
+            let vol_dir = volumes_dir.join(sanitize_path_component(&vol.name));
+            #[cfg(unix)]
+            {
+                let already_linked = std::fs::symlink_metadata(&vol_dir)
+                    .ok()
+                    .filter(|m| m.file_type().is_symlink())
+                    .and_then(|_| std::fs::read_link(&vol_dir).ok())
+                    .is_some_and(|t| t == rootfs);
+                if !already_linked {
+                    if let Ok(meta) = std::fs::symlink_metadata(&vol_dir) {
+                        if meta.file_type().is_symlink() || meta.is_file() {
+                            let _ = std::fs::remove_file(&vol_dir);
+                        } else if meta.is_dir() {
+                            let _ = std::fs::remove_dir_all(&vol_dir);
+                        }
+                    }
+                    std::os::unix::fs::symlink(&rootfs, &vol_dir).map_err(|e| {
+                        format!(
+                            "symlink image volume '{}' ({} -> {}): {e}",
+                            vol.name,
+                            vol_dir.display(),
+                            rootfs.display()
+                        )
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn run_multi_container_pod_lifecycle(
         self: Arc<Self>,
         key: String,
@@ -1874,6 +1935,20 @@ impl NodeAgent {
 
         let pod_workdir = pod_workdir_path(&self.cfg.work_dir, &pod.namespace, &pod.name);
         let volumes_dir = pod_workdir.join("volumes");
+        if let Err(err) = self
+            .prepare_image_volumes(&volumes_dir, &pod.runtime_spec.env)
+            .await
+        {
+            let msg = format!("failed to prepare image volumes: {err}");
+            eprintln!("tachyk-agent [ERROR] pod={key} stage=image_volumes error={err}");
+            pod.phase = PodPhase::Failed;
+            pod.runtime_status.exit_code = Some(-1);
+            pod.runtime_status.reason = Some("ErrImagePull".to_string());
+            pod.runtime_status.message = Some(msg);
+            pod.runtime_status.finished_at_ms = now_ms();
+            self.report_pod_status(&key, &pod).await;
+            return;
+        }
         if let Err(err) = materialize_volumes_from_env(&volumes_dir, &pod.runtime_spec.env) {
             let msg = format!("failed to materialize pod volumes: {err}");
             eprintln!("tachyk-agent [ERROR] pod={key} stage=volumes error={err}");
@@ -2900,6 +2975,21 @@ impl NodeAgent {
             let (sidecar_cancel_tx, sidecar_handles) = {
                 let pod_workdir = pod_workdir_path(&self.cfg.work_dir, &pod.namespace, &pod.name);
                 let volumes_dir = pod_workdir.join("volumes");
+                if let Err(err) = self
+                    .prepare_image_volumes(&volumes_dir, &pod.runtime_spec.env)
+                    .await
+                {
+                    let msg = format!("failed to prepare image volumes: {err}");
+                    eprintln!("tachyk-agent [ERROR] pod={key} stage=image_volumes error={err}");
+                    pod.phase = PodPhase::Failed;
+                    pod.runtime_status.exit_code = Some(-1);
+                    pod.runtime_status.reason = Some("ErrImagePull".to_string());
+                    pod.runtime_status.message = Some(msg);
+                    pod.runtime_status.finished_at_ms = now_ms();
+                    self.report_pod_status(&key, &pod).await;
+                    self.readiness.remove(&key).await;
+                    return;
+                }
                 let _ = materialize_volumes_from_env(&volumes_dir, &pod.runtime_spec.env);
                 match self
                     .run_oci_init_containers(
