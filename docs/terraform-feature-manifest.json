@@ -398,6 +398,11 @@
       ]
     },
     {
+      "name": "dr",
+      "doc": "Multi-cluster Disaster Recovery (DR) federation: standby replication, fencing, failover, and failback.",
+      "flags": []
+    },
+    {
       "name": "rollback",
       "doc": "Named point-in-time cluster state snapshots, diff, and atomic rollback.",
       "flags": []
