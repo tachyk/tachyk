@@ -1706,7 +1706,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-agent"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1737,7 +1737,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-api"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "libc",
@@ -1757,7 +1757,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-cli"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1790,7 +1790,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-compat"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1819,7 +1819,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-net"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1850,7 +1850,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-raft"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -1866,7 +1866,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-scheduler"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "tachyk-store",
@@ -1877,7 +1877,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-security"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1897,7 +1897,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-store"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1924,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-wal"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -2452,7 +2452,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "serde-saphyr",
  "serde_json",
