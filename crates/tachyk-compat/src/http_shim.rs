@@ -6494,6 +6494,9 @@ async fn dispatch_request(
             {
                 prune_unknown_fields(&mut obj, &schema);
             }
+            if route.group == "v1" && route.plural == "pods" {
+                apply_pod_container_defaults(&mut obj);
+            }
             let should_bump_gen =
                 !optional_values_semantically_eq(old_spec_for_gen.as_ref(), obj.get("spec"))
                     || old_del_for_gen.as_ref()
@@ -6927,6 +6930,9 @@ async fn dispatch_request(
                         keep_alive,
                     );
                 }
+            }
+            if route.group == "v1" && route.plural == "pods" {
+                apply_pod_container_defaults(&mut obj);
             }
             let should_bump_gen = !created
                 && (!optional_values_semantically_eq(old_spec_for_gen.as_ref(), obj.get("spec"))
@@ -8767,6 +8773,18 @@ fn apply_pod_container_defaults(pod: &mut Value) {
                         "imagePullPolicy".to_string(),
                         Value::String(default_pull.to_string()),
                     );
+                }
+                if let Some(ports) = cm.get_mut("ports").and_then(Value::as_array_mut) {
+                    for p in ports {
+                        if let Some(pm) = p.as_object_mut()
+                            && pm
+                                .get("protocol")
+                                .and_then(Value::as_str)
+                                .is_none_or(str::is_empty)
+                        {
+                            pm.insert("protocol".to_string(), Value::String("TCP".to_string()));
+                        }
+                    }
                 }
             }
         }
@@ -14633,6 +14651,135 @@ Connection: close
         assert_eq!(conds[1]["type"], "StatusUpdate");
 
         let _ = tx.send(());
+        let _ = srv.await;
+    }
+    #[tokio::test]
+    async fn protobuf_pod_with_restricted_security_context_passes_psa() {
+        fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        fn pb_tag(out: &mut Vec<u8>, field: u32, wt: u8) {
+            pb_varint(out, ((field as u64) << 3) | (wt as u64));
+        }
+        fn pb_bytes(out: &mut Vec<u8>, field: u32, data: &[u8]) {
+            pb_tag(out, field, 2);
+            pb_varint(out, data.len() as u64);
+            out.extend_from_slice(data);
+        }
+        fn pb_u64(out: &mut Vec<u8>, field: u32, val: u64) {
+            pb_tag(out, field, 0);
+            pb_varint(out, val);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        // Create a namespace with pod-security.kubernetes.io/enforce=restricted.
+        let ns_body = serde_json::to_string(&json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": "psa-pb-restricted",
+                "labels": {
+                    "pod-security.kubernetes.io/enforce": "restricted"
+                }
+            }
+        }))
+        .unwrap();
+        let (st, _) = http_req(addr, "POST", "/api/v1/namespaces", Some(&ns_body)).await;
+        assert_eq!(st, 201);
+
+        // Encode a restricted-compliant Pod in Kubernetes protobuf wire format.
+        let mut caps = Vec::new();
+        pb_bytes(&mut caps, 2, b"ALL"); // drop: ["ALL"]
+        let mut seccomp = Vec::new();
+        pb_bytes(&mut seccomp, 1, b"RuntimeDefault");
+        let mut csc = Vec::new();
+        pb_bytes(&mut csc, 1, &caps);
+        pb_u64(&mut csc, 5, 1); // runAsNonRoot = true
+        pb_u64(&mut csc, 7, 0); // allowPrivilegeEscalation = false
+        pb_bytes(&mut csc, 11, &seccomp);
+
+        let mut container = Vec::new();
+        pb_bytes(&mut container, 1, b"pause");
+        pb_bytes(&mut container, 2, b"registry.k8s.io/pause:3.10");
+        pb_bytes(&mut container, 15, &csc);
+
+        let mut psc = Vec::new();
+        pb_u64(&mut psc, 3, 1); // runAsNonRoot = true
+        pb_bytes(&mut psc, 10, &seccomp);
+
+        let mut spec = Vec::new();
+        pb_bytes(&mut spec, 2, &container);
+        pb_bytes(&mut spec, 14, &psc);
+
+        let mut meta = Vec::new();
+        pb_bytes(&mut meta, 1, b"pod-pb-restricted");
+        pb_bytes(&mut meta, 3, b"psa-pb-restricted");
+
+        let mut pod_raw = Vec::new();
+        pb_bytes(&mut pod_raw, 1, &meta);
+        pb_bytes(&mut pod_raw, 2, &spec);
+
+        let mut tm = Vec::new();
+        pb_bytes(&mut tm, 1, b"v1");
+        pb_bytes(&mut tm, 2, b"Pod");
+
+        let mut wire = b"k8s\0".to_vec();
+        pb_bytes(&mut wire, 1, &tm);
+        pb_bytes(&mut wire, 2, &pod_raw);
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req_head = format!(
+            "POST /api/v1/namespaces/psa-pb-restricted/pods HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/vnd.kubernetes.protobuf\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            wire.len()
+        );
+        stream.write_all(req_head.as_bytes()).await.unwrap();
+        stream.write_all(&wire).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        let status_line = resp_str.lines().next().unwrap_or("");
+        assert!(
+            status_line.contains("201"),
+            "protobuf Pod with capabilities.drop=[ALL] must pass restricted PSA: {resp_str}"
+        );
+        let body_str = resp_str.split("\r\n\r\n").nth(1).unwrap_or("");
+        let created: Value = serde_json::from_str(body_str).unwrap();
+        assert_eq!(
+            created["spec"]["containers"][0]["securityContext"]["capabilities"]["drop"],
+            json!(["ALL"])
+        );
+        assert_eq!(
+            created["spec"]["containers"][0]["securityContext"]["seccompProfile"]["type"],
+            "RuntimeDefault"
+        );
+        assert_eq!(
+            created["spec"]["securityContext"]["seccompProfile"]["type"],
+            "RuntimeDefault"
+        );
+
+        let _ = shutdown.send(());
         let _ = srv.await;
     }
 }
