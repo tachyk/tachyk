@@ -116,6 +116,7 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 | Zero-downtime rolling upgrades | Native `tachyk upgrade plan|apply|status|rollback` with Raft leader step-down, SHA-256 artifact verification, atomic staged binary swaps, worker cordon/drain/uncordon, and automatic rollback. See [Zero-Downtime Rolling Upgrades](docs/upgrades.md). | Shipped |
 | GitOps compatibility (Argo CD, Flux, Helm) | Verified CRD registration, dynamic discovery, Server-Side Apply, Watch streams with bookmarks, `/status` subresources, finalizers, and Helm v3 release Secrets. See [GitOps Compatibility](docs/gitops.md). | Shipped |
 | SIEM audit log streaming | Kubernetes `audit.k8s.io/v1` policy engine, automatic Secret/token redaction, non-blocking bounded batch dispatcher, and pure-Rust Webhook, OpenTelemetry OTLP/HTTP JSON, and S3 SigV4 JSONL sinks with Prometheus metrics. See [SIEM Audit Log Streaming](docs/audit-streaming.md). | Shipped |
+| Zero-config NVIDIA CDI & GPU scheduling | Pure-Rust CDI JSON/YAML parser, host NVIDIA GPU auto-detection, MIG profile discovery, GPU time-slicing (`--gpu-time-slicing-replicas`), `nvidia.com/gpu` scheduling & exhaustion enforcement, OCI `config.json` device/mount/hook/env injection, and Prometheus GPU gauges. See [Zero-Config NVIDIA CDI & GPU Scheduling](docs/gpu.md). | Shipped |
 
 ## 4. Networking and node connectivity
 
