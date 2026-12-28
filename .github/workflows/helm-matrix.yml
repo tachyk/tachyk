@@ -34,6 +34,7 @@ jobs:
 
       - name: Report runner environment (temporary diagnosis)
         run: |
+          set +e
           id || true
           cat /etc/os-release || true
           uname -a || true
