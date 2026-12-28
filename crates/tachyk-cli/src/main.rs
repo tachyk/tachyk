@@ -64,6 +64,7 @@ struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Run the tachyk binary API server over TCP or Unix Domain Socket.
     Serve {
@@ -137,6 +138,24 @@ enum Commands {
         /// Directory containing external CNI plugin binaries (CNI_PATH).
         #[arg(long, env = "TACHYK_CNI_BIN_DIR", default_value = tachyk_net::cni::DEFAULT_CNI_BIN_DIR)]
         cni_bin_dir: PathBuf,
+        /// Optional built-in Gateway API L7 HTTP reverse proxy listen address (e.g. 0.0.0.0:8080).
+        #[arg(long, env = "TACHYK_GATEWAY_BIND")]
+        gateway_bind: Option<std::net::SocketAddr>,
+        /// Optional built-in Gateway API L7 HTTPS (TLS SNI) reverse proxy listen address (e.g. 0.0.0.0:8443).
+        #[arg(long, env = "TACHYK_GATEWAY_HTTPS_BIND")]
+        gateway_https_bind: Option<std::net::SocketAddr>,
+        /// Contact email address for automatic ACME / Let's Encrypt TLS certificate registration.
+        #[arg(long, env = "TACHYK_ACME_EMAIL")]
+        acme_email: Option<String>,
+        /// ACME v2 directory URL (defaults to Let's Encrypt production, or staging with --acme-staging).
+        #[arg(long, env = "TACHYK_ACME_DIRECTORY")]
+        acme_directory: Option<String>,
+        /// Use Let's Encrypt staging ACME v2 directory for testing automatic TLS issuance.
+        #[arg(long, env = "TACHYK_ACME_STAGING")]
+        acme_staging: bool,
+        /// Comma-separated domain names for automatic ACME TLS provisioning (in addition to Gateway HTTPS hostnames).
+        #[arg(long, env = "TACHYK_ACME_DOMAINS", value_delimiter = ',')]
+        acme_domains: Vec<String>,
         /// Enable optional node-to-node WireGuard auto-mesh peer registry and key exchange (off by default).
         #[arg(long, env = "TACHYK_WG_AUTO_MESH")]
         wg_auto_mesh: bool,
@@ -727,6 +746,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             cni,
             cni_conf_dir,
             cni_bin_dir,
+            gateway_bind,
+            gateway_https_bind,
+            acme_email,
+            acme_directory,
+            acme_staging,
+            acme_domains,
             wg_auto_mesh,
             wg_relay,
             wg_relay_addr,
@@ -1075,6 +1100,89 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     return Err("--s3-backup-interval requires --s3-backup-bucket".into());
                 }
                 (None, None) => {}
+            }
+
+            if gateway_bind.is_some() || gateway_https_bind.is_some() {
+                let gw_cfg = tachyk_net::GatewayProxyConfig {
+                    http_bind: gateway_bind,
+                    https_bind: gateway_https_bind,
+                    ..tachyk_net::GatewayProxyConfig::default()
+                };
+                let challenges = Arc::new(tachyk_net::ChallengeStore::new());
+                let resolver = Arc::new(tachyk_net::SniCertResolver::new(challenges));
+                let gw_state = Arc::new(tachyk_net::GatewayProxyState::new(
+                    Arc::clone(&store),
+                    Arc::clone(&resolver),
+                    &gw_cfg,
+                ));
+                if let Some(addr) = gateway_bind {
+                    println!("tachyk Gateway API L7 HTTP proxy listening on http://{addr}");
+                }
+                if let Some(addr) = gateway_https_bind {
+                    println!("tachyk Gateway API L7 HTTPS proxy listening on https://{addr}");
+                }
+                let mut rx_gw = stop_tx.subscribe();
+                let gw_state_srv = Arc::clone(&gw_state);
+                bg_tasks.push(tokio::spawn(async move {
+                    if let Err(e) =
+                        tachyk_net::serve_gateway_proxy(gw_cfg, gw_state_srv, async move {
+                            let _ = rx_gw.recv().await;
+                        })
+                        .await
+                    {
+                        eprintln!("gateway proxy error: {e}");
+                    }
+                }));
+
+                if acme_email.is_some()
+                    || acme_directory.is_some()
+                    || acme_staging
+                    || !acme_domains.is_empty()
+                {
+                    let directory_url = acme_directory.unwrap_or_else(|| {
+                        if acme_staging {
+                            tachyk_net::LETS_ENCRYPT_STAGING_DIRECTORY.to_string()
+                        } else {
+                            tachyk_net::LETS_ENCRYPT_PRODUCTION_DIRECTORY.to_string()
+                        }
+                    });
+                    let acme_cfg = tachyk_net::AcmeConfig {
+                        directory_url,
+                        email: acme_email,
+                        node_id: format!("node-{}", node_id.unwrap_or(0)),
+                        ..tachyk_net::AcmeConfig::default()
+                    };
+                    match tachyk_net::AcmeClient::new(
+                        acme_cfg,
+                        Arc::clone(&store),
+                        Arc::clone(&resolver),
+                        None,
+                    ) {
+                        Ok(client) => {
+                            let client = Arc::new(client);
+                            let st_acme = Arc::clone(&store);
+                            let mut rx_acme = stop_tx.subscribe();
+                            let domains: Vec<String> = acme_domains
+                                .into_iter()
+                                .map(|d| d.trim().to_string())
+                                .filter(|d| !d.is_empty())
+                                .collect();
+                            bg_tasks.push(tokio::spawn(async move {
+                                tachyk_net::run_acme_renewal_loop(
+                                    client,
+                                    domains,
+                                    st_acme,
+                                    std::time::Duration::from_secs(300),
+                                    async move {
+                                        let _ = rx_acme.recv().await;
+                                    },
+                                )
+                                .await;
+                            }));
+                        }
+                        Err(e) => eprintln!("acme client init error: {e}"),
+                    }
+                }
             }
             let mut rx_srv = stop_tx.subscribe();
             let stop_tx_sig = stop_tx.clone();
