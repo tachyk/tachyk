@@ -164,14 +164,14 @@ fn doctor_warns_on_certificates_close_to_expiry() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let report: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
     let cert = find_check(&report, "cluster.certificate.server.crt");
-    assert_eq!(cert["status"], "warn", "{cert}");
+    assert_eq!(cert["status"], "warn", "expiring certificate must warn");
     assert!(
         cert["summary"].as_str().unwrap().contains("expires in"),
-        "{cert}"
+        "warning summary must state the remaining days"
     );
     assert!(
         cert["remediation"].as_str().unwrap().contains("renew"),
-        "{cert}"
+        "warning must include a renewal hint"
     );
     assert!(
         out.status.success(),
@@ -415,11 +415,11 @@ fn support_bundle_redacts_private_keys_tokens_and_secret_payloads() {
     for secret in &secrets {
         assert!(
             !contains(&members, secret),
-            "secret leaked into bundle member: {secret}"
+            "a seeded secret leaked into a bundle member"
         );
         assert!(
             !contains(&raw, secret),
-            "secret leaked into archive stream: {secret}"
+            "a seeded secret leaked into the archive stream"
         );
     }
     for marker in [
@@ -587,7 +587,7 @@ async fn doctor_and_support_bundle_collect_live_api_snapshots_with_redaction() {
     let secrets_snapshot = String::from_utf8_lossy(&files["api/secrets-redacted.json"]);
     assert!(
         secrets_snapshot.contains("api-secret"),
-        "{secrets_snapshot}"
+        "redacted Secrets snapshot must keep object names"
     );
     let members = all_bytes(&files);
     for leak in ["YXBpLXNlY3JldC1wYXNzd29yZA==", "api-plain-token-value"] {

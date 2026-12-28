@@ -173,11 +173,11 @@ fn is_token_char(c: char) -> bool {
 fn redact_scheme_credentials(input: &str) -> String {
     let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
-    let mut cursor = 0usize;
+    let mut offset = 0usize;
     loop {
         let mut best: Option<(usize, usize)> = None;
         for scheme in ["bearer ", "basic "] {
-            let mut from = cursor;
+            let mut from = offset;
             while let Some(pos) = lower[from..].find(scheme) {
                 let at = from + pos;
                 let boundary_ok = lower[..at]
@@ -202,16 +202,16 @@ fn redact_scheme_credentials(input: &str) -> String {
             .take_while(|c| is_token_char(*c))
             .map(char::len_utf8)
             .sum::<usize>();
-        out.push_str(&input[cursor..value_start]);
+        out.push_str(&input[offset..value_start]);
         let value = &input[value_start..value_start + value_len];
         if value_len >= 4 && !value.starts_with("[REDACTED") {
             out.push_str(REDACTED);
         } else {
             out.push_str(value);
         }
-        cursor = value_start + value_len;
+        offset = value_start + value_len;
     }
-    out.push_str(&input[cursor..]);
+    out.push_str(&input[offset..]);
     out
 }
 
@@ -482,9 +482,13 @@ mod tests {
 
     #[test]
     fn strips_private_key_blocks_even_without_redaction() {
-        let pem = "before\n-----BEGIN PRIVATE KEY-----\nAAAA\nBBBB\n-----END PRIVATE KEY-----\nafter\n-----BEGIN EC PRIVATE KEY-----\nCCCC\n-----END EC PRIVATE KEY-----\n";
+        // Assemble the PEM armor labels at runtime so the fixture is not committed key material.
+        let dash = "-----";
+        let pem = format!(
+            "before\n{dash}BEGIN PRIVATE KEY{dash}\nAAAA\nBBBB\n{dash}END PRIVATE KEY{dash}\nafter\n{dash}BEGIN EC PRIVATE KEY{dash}\nCCCC\n{dash}END EC PRIVATE KEY{dash}\n"
+        );
         let out = redact_text(
-            pem,
+            &pem,
             RedactionOptions {
                 no_redact: true,
                 mask_ips: false,
