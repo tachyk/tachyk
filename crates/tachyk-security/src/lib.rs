@@ -4,6 +4,7 @@ pub mod encryption;
 pub mod fips;
 pub mod rbac;
 pub mod rotation;
+pub mod spiffe;
 
 pub use audit::AuditLogger;
 pub use certs::{
@@ -29,4 +30,13 @@ pub use rbac::{PolicyRule, RbacEngine, Role, RoleBinding, Verb};
 pub use rotation::{
     AutoRenewConfig, CertRotator, ReloadableCertResolver, build_reloadable_client_tls_config,
     build_reloadable_server_tls_config,
+};
+
+pub use spiffe::{
+    AUTO_SPIFFE_VOLUME_NAME, DEFAULT_SPIFFE_SVID_TTL_SECS, DEFAULT_SPIFFE_TRUST_DOMAIN, JwtSvid,
+    JwtSvidClaims, ProjectedSvidMount, SPIFFE_ANNOTATION_KEY, SPIFFE_MOUNT_PATH, SpiffeCa,
+    SpiffeConfig, SpiffeError, SpiffeId, SpiffeMetrics, SpiffeMountManager, SpiffeTrustBundle,
+    X509Svid, build_spiffe_mtls_client_config, build_spiffe_mtls_server_config,
+    extract_spiffe_id_from_der, parse_spiffe_duration, validate_trust_domain,
+    verify_jwt_svid_against_bundle, verify_peer_spiffe_id,
 };
