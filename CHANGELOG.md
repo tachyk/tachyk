@@ -115,6 +115,7 @@ All notable changes are documented here. Format follows
   the JSONL security audit log (`--audit-log`), is unchanged.
 
 ### Fixed
+- `tachyk-raft`: After `RaftNode::step_down()`, the former leader now refrains from campaigning for a short window so a follower can win the next election. Previously the former leader could win again under load, and the 3-node HA rolling upgrade test failed with `no new leader elected after step_down`.
 - `ReloadableCertResolver::renew_from_ca` now reports `true` whenever the active certificate changed, even when a concurrent `CertRotator` poll loads the freshly written certificate before the renewal call reloads it. Previously the call could return `false` after a successful rotation, which made the zero-downtime mTLS rotation test fail intermittently.
 - `tachyk-api::kernel_tune`: Included `FS_IOCTL_DEV` in Landlock ABI v5+ `rw_file_access` so `ioctl` on allowed device nodes such as `/dev/null` is not rejected on Linux 6.12+ kernels.
 - `tachyk-net::dns`: `DnsServer::bind_with_upstream` now retries ephemeral port (`:0`) UDP+TCP binding up to 16 times when the companion TCP port is occupied in Linux/BSD's independent TCP ephemeral port pool, eliminating intermittent `has_tcp()` failures in parallel runs.
