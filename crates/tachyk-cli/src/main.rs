@@ -20,6 +20,7 @@ mod sec_cli;
 mod support_bundle;
 mod tenant_cli;
 mod upgrade;
+mod upgrade_preflight;
 
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
@@ -750,7 +751,7 @@ enum Commands {
         #[command(subcommand)]
         cmd: raft_cli::ClusterCmd,
     },
-    /// Zero-downtime rolling control-plane and worker upgrades (plan, apply, status, rollback).
+    /// Zero-downtime rolling control-plane and worker upgrades (preflight, plan, apply, status, rollback).
     Upgrade {
         #[command(subcommand)]
         cmd: upgrade::UpgradeCmd,
