@@ -2986,13 +2986,13 @@ fn decode_statefulset(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), S
                         (7, 2) => {
                             insert_non_empty(&mut status, "updateRevision", sr.read_string()?)
                         }
-                        (8, 0) => {
+                        (9, 0) => {
                             status.insert(
                                 "collisionCount".to_string(),
                                 json!(sr.read_varint()? as i32),
                             );
                         }
-                        (9, 2) => {
+                        (10, 2) => {
                             let cond = decode_workload_condition(sr.read_bytes()?)?;
                             if !cond.as_object().is_none_or(Map::is_empty) {
                                 match status.get_mut("conditions").and_then(Value::as_array_mut) {
@@ -3006,7 +3006,7 @@ fn decode_statefulset(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), S
                                 }
                             }
                         }
-                        (10, 0) => {
+                        (11, 0) => {
                             status.insert(
                                 "availableReplicas".to_string(),
                                 json!(sr.read_varint()? as i32),
@@ -9346,7 +9346,9 @@ mod tests {
 
         let mut status_raw = Vec::new();
         write_varint_field(&mut status_raw, 2, 1);
-        write_bytes_field(&mut status_raw, 9, &cond_raw);
+        write_varint_field(&mut status_raw, 9, 2);
+        write_bytes_field(&mut status_raw, 10, &cond_raw);
+        write_varint_field(&mut status_raw, 11, 1);
 
         let mut meta_raw = Vec::new();
         write_bytes_field(&mut meta_raw, 1, b"ss");
@@ -9373,6 +9375,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(v["status"]["replicas"], 1);
+        assert_eq!(v["status"]["collisionCount"], 2);
+        assert_eq!(v["status"]["availableReplicas"], 1);
         assert_eq!(v["status"]["conditions"][0]["type"], "StatusUpdate");
         assert_eq!(v["status"]["conditions"][0]["status"], "True");
         assert_eq!(v["status"]["conditions"][0]["reason"], "E2E");
