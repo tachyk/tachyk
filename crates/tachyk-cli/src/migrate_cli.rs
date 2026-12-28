@@ -15,7 +15,9 @@ use tachyk_api::{Client, Endpoint};
 use tachyk_scheduler::{
     NODES_PREFIX, Node, PODS_PREFIX, Pod, PodPhase, Taint, TaintEffect, node_key, now_ns,
 };
-use tachyk_store::{Entry, Store, StoreConfig};
+use tachyk_store::{
+    Entry, MigrationOptions, MigrationPlan, MigrationReport, MigrationStatus, Store, StoreConfig,
+};
 
 pub const UNSCHEDULABLE_TAINT_KEY: &str = "node.kubernetes.io/unschedulable";
 const MIGRATION_MARKER_PREFIX: &str = "_tachyk/migrations/";
@@ -84,6 +86,48 @@ pub enum MigrateCmd {
         /// Output format: table | json.
         #[arg(long, default_value = "table")]
         format: String,
+    },
+    /// Run numbered, idempotent, resumable Raft store schema migrations with automatic rollback snapshots.
+    Schema {
+        #[command(subcommand)]
+        cmd: SchemaMigrateCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SchemaMigrateCmd {
+    /// Show the persisted schema version counter, applied history, and pending migrations.
+    Status {
+        /// Output JSON instead of a formatted table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview pending store migrations up to the target version without mutating state.
+    Plan {
+        /// Optional target schema version (defaults to latest built-in version).
+        #[arg(long)]
+        target: Option<u64>,
+        /// Output JSON instead of a formatted table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply pending numbered migrations strictly in order, capturing an automatic safety snapshot first.
+    Apply {
+        /// Optional target schema version (defaults to latest built-in version).
+        #[arg(long)]
+        target: Option<u64>,
+        /// Preview pending migrations without creating a snapshot or mutating state.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip creating the automatic pre-migration rollback snapshot.
+        #[arg(long)]
+        no_snapshot: bool,
+        /// Optional upgrade label used to name the safety snapshot `pre-upgrade-<label>`.
+        #[arg(long)]
+        label: Option<String>,
+        /// Output JSON instead of a formatted table.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -347,7 +391,172 @@ pub async fn run_migrate(
             }
             Ok(())
         }
+        MigrateCmd::Schema { cmd } => run_schema_migrate(cmd, data_dir, addr),
     }
+}
+
+fn run_schema_migrate(
+    cmd: SchemaMigrateCmd,
+    data_dir: &Path,
+    addr: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if addr.is_some() {
+        return Err(
+            "schema migrations operate directly on --data-dir; stop the daemon or omit --addr"
+                .into(),
+        );
+    }
+    let store = Store::open(data_dir, StoreConfig::default())?;
+    match cmd {
+        SchemaMigrateCmd::Status { json } => {
+            let status = store.migration_status()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                print!("{}", format_schema_status_table(&status));
+            }
+        }
+        SchemaMigrateCmd::Plan { target, json } => {
+            let plan = store.plan_migrations(target)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            } else {
+                print!("{}", format_schema_plan_table(&plan));
+            }
+        }
+        SchemaMigrateCmd::Apply {
+            target,
+            dry_run,
+            no_snapshot,
+            label,
+            json,
+        } => {
+            let report = store.run_migrations(MigrationOptions {
+                target_version: target,
+                dry_run,
+                no_snapshot,
+                snapshot_label: label,
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_schema_report_table(&report));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn format_schema_status_table(status: &MigrationStatus) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Schema version: v{} / v{} ({})",
+        status.current_version,
+        status.latest_version,
+        if status.up_to_date {
+            "up to date"
+        } else {
+            "migrations pending"
+        }
+    );
+    if !status.applied.is_empty() {
+        let _ = writeln!(out, "\nApplied migrations ({}):", status.applied.len());
+        let _ = writeln!(
+            out,
+            "  {:<4} {:<36} {:<10} DETAILS",
+            "ID", "NAME", "UPDATED"
+        );
+        for rec in &status.applied {
+            let _ = writeln!(
+                out,
+                "  {:<4} {:<36} {:<10} {}",
+                rec.id, rec.name, rec.keys_updated, rec.details
+            );
+        }
+    }
+    if !status.pending.is_empty() {
+        let _ = writeln!(out, "\nPending migrations ({}):", status.pending.len());
+        let _ = writeln!(out, "  {:<4} {:<36} DESCRIPTION", "ID", "NAME");
+        for m in &status.pending {
+            let _ = writeln!(out, "  {:<4} {:<36} {}", m.id, m.name, m.description);
+        }
+    }
+    out
+}
+
+fn format_schema_plan_table(plan: &MigrationPlan) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Schema migration plan: v{} -> v{} (latest v{})",
+        plan.current_version, plan.target_version, plan.latest_version
+    );
+    if plan.up_to_date {
+        let _ = writeln!(out, "  Status: already up to date (no migrations to run)");
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "  Safety snapshot: {}",
+        if plan.will_create_snapshot {
+            "will be captured automatically before applying"
+        } else {
+            "disabled"
+        }
+    );
+    let _ = writeln!(out, "  Pending migrations ({}):", plan.pending.len());
+    for m in &plan.pending {
+        let _ = writeln!(out, "    #{}: {} — {}", m.id, m.name, m.description);
+    }
+    out
+}
+
+fn format_schema_report_table(report: &MigrationReport) -> String {
+    let mut out = String::new();
+    let elapsed_ms = report.elapsed_us as f64 / 1000.0;
+    if report.already_up_to_date {
+        let _ = writeln!(
+            out,
+            "UP-TO-DATE schema=v{} (target=v{}, 0 migrations run, {elapsed_ms:.3} ms)",
+            report.version_after, report.target_version
+        );
+        return out;
+    }
+    if report.dry_run {
+        let _ = writeln!(
+            out,
+            "DRY-RUN schema migration v{} -> v{} ({} pending, {elapsed_ms:.3} ms)",
+            report.version_before,
+            report.target_version,
+            report.pending.len()
+        );
+        for m in &report.pending {
+            let _ = writeln!(out, "  would run #{}: {} — {}", m.id, m.name, m.description);
+        }
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "APPLIED schema migrations v{} -> v{} ({} step(s), {elapsed_ms:.3} ms)",
+        report.version_before,
+        report.version_after,
+        report.applied.len()
+    );
+    if let Some(snap) = &report.snapshot_name {
+        let _ = writeln!(
+            out,
+            "  safety_snapshot={snap} (restore via: tachyk rollback apply {snap})"
+        );
+    }
+    for rec in &report.applied {
+        let _ = writeln!(
+            out,
+            "  #{}: {} (scanned={}, updated={}) — {}",
+            rec.id, rec.name, rec.keys_scanned, rec.keys_updated, rec.details
+        );
+    }
+    out
 }
 
 struct NodeMigrateParams {
@@ -1420,5 +1629,68 @@ mod tests {
         // Source prod keys were drained, dev key untouched.
         assert!(src.get(b"pods/prod/api-1").await.unwrap().is_none());
         assert!(src.get(b"pods/dev/tmp-1").await.unwrap().is_some());
+    }
+
+    #[test]
+    fn schema_migrate_cli_status_plan_apply_and_rejects_remote_addr() {
+        let dir = TempDir::new().unwrap();
+
+        // Reject --addr for offline schema migrations.
+        let err = run_schema_migrate(
+            SchemaMigrateCmd::Status { json: false },
+            dir.path(),
+            Some("127.0.0.1:7443"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--data-dir"));
+
+        // Plan & Status on fresh store.
+        run_schema_migrate(SchemaMigrateCmd::Status { json: true }, dir.path(), None).unwrap();
+        run_schema_migrate(
+            SchemaMigrateCmd::Plan {
+                target: None,
+                json: false,
+            },
+            dir.path(),
+            None,
+        )
+        .unwrap();
+
+        // Dry-run does not advance schema version.
+        run_schema_migrate(
+            SchemaMigrateCmd::Apply {
+                target: None,
+                dry_run: true,
+                no_snapshot: false,
+                label: None,
+                json: false,
+            },
+            dir.path(),
+            None,
+        )
+        .unwrap();
+        {
+            let s = Store::open(dir.path(), StoreConfig::default()).unwrap();
+            assert_eq!(s.schema_version().unwrap(), 0);
+        }
+
+        // Real apply advances to latest and creates a named safety snapshot.
+        run_schema_migrate(
+            SchemaMigrateCmd::Apply {
+                target: None,
+                dry_run: false,
+                no_snapshot: false,
+                label: Some("v0.6.0".into()),
+                json: false,
+            },
+            dir.path(),
+            None,
+        )
+        .unwrap();
+        {
+            let s = Store::open(dir.path(), StoreConfig::default()).unwrap();
+            assert_eq!(s.schema_version().unwrap(), 3);
+            assert!(s.inspect_named_snapshot("pre-upgrade-v0.6.0").is_ok());
+        }
     }
 }
