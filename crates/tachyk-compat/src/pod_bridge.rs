@@ -55,7 +55,7 @@ pub(crate) struct MaterializedFile {
     pub mode: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct MaterializedVolume {
     pub name: String,
     pub kind: String,
@@ -63,6 +63,12 @@ pub(crate) struct MaterializedVolume {
     pub medium: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_path_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_reference: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_pull_policy: Option<String>,
     #[serde(default)]
     pub files: Vec<MaterializedFile>,
 }
@@ -1871,6 +1877,23 @@ pub(crate) fn resolve_pod_volumes(
         .get("metadata")
         .and_then(|m| m.get("uid"))
         .and_then(Value::as_str);
+    let node_name = pod
+        .get("spec")
+        .and_then(|s| s.get("nodeName"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let node_uid = node_name.and_then(|nn| {
+        store
+            .get(format!("k8s/v1/nodes/_cluster/{nn}").as_bytes())
+            .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+            .and_then(|v| {
+                v.get("metadata")
+                    .and_then(|m| m.get("uid"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
+    });
 
     let mut volumes = Vec::new();
     let mut existing_names = std::collections::BTreeSet::new();
@@ -1899,8 +1922,7 @@ pub(crate) fn resolve_pod_volumes(
                     name: vname.to_string(),
                     kind: "emptyDir".to_string(),
                     medium,
-                    host_path: None,
-                    files: Vec::new(),
+                    ..Default::default()
                 });
             } else if let Some(pvc_src) =
                 vol.get("persistentVolumeClaim").and_then(Value::as_object)
@@ -1947,9 +1969,8 @@ pub(crate) fn resolve_pod_volumes(
                                 volumes.push(MaterializedVolume {
                                     name: vname.to_string(),
                                     kind: "persistentVolumeClaim".to_string(),
-                                    medium: None,
                                     host_path: Some(host_path),
-                                    files: Vec::new(),
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -1961,14 +1982,38 @@ pub(crate) fn resolve_pod_volumes(
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
+                    let host_path_type = hp
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
                     volumes.push(MaterializedVolume {
                         name: vname.to_string(),
                         kind: "hostPath".to_string(),
-                        medium: None,
                         host_path: Some(path.to_string()),
-                        files: Vec::new(),
+                        host_path_type,
+                        ..Default::default()
                     });
                 }
+            } else if let Some(img) = vol.get("image").and_then(Value::as_object) {
+                let reference = img
+                    .get("reference")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("image volume '{vname}' missing required reference"))?;
+                let pull_policy = img
+                    .get("pullPolicy")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "IfNotPresent".to_string());
+                volumes.push(MaterializedVolume {
+                    name: vname.to_string(),
+                    kind: "image".to_string(),
+                    image_reference: Some(reference.to_string()),
+                    image_pull_policy: Some(pull_policy),
+                    ..Default::default()
+                });
             } else if let Some(cm) = vol.get("configMap").and_then(Value::as_object) {
                 let cm_name = cm.get("name").and_then(Value::as_str).unwrap_or("");
                 let items = cm.get("items").and_then(Value::as_array).map(Vec::as_slice);
@@ -1982,9 +2027,8 @@ pub(crate) fn resolve_pod_volumes(
                 volumes.push(MaterializedVolume {
                     name: vname.to_string(),
                     kind: "files".to_string(),
-                    medium: None,
-                    host_path: None,
                     files,
+                    ..Default::default()
                 });
             } else if let Some(sec) = vol.get("secret").and_then(Value::as_object) {
                 let sec_name = sec.get("secretName").and_then(Value::as_str).unwrap_or("");
@@ -2005,9 +2049,8 @@ pub(crate) fn resolve_pod_volumes(
                 volumes.push(MaterializedVolume {
                     name: vname.to_string(),
                     kind: "files".to_string(),
-                    medium: None,
-                    host_path: None,
                     files,
+                    ..Default::default()
                 });
             } else if let Some(dapi) = vol.get("downwardAPI").and_then(Value::as_object) {
                 let items = dapi
@@ -2023,9 +2066,8 @@ pub(crate) fn resolve_pod_volumes(
                 volumes.push(MaterializedVolume {
                     name: vname.to_string(),
                     kind: "files".to_string(),
-                    medium: None,
-                    host_path: None,
                     files,
+                    ..Default::default()
                 });
             } else if let Some(proj) = vol.get("projected").and_then(Value::as_object) {
                 let default_mode = proj
@@ -2044,12 +2086,14 @@ pub(crate) fn resolve_pod_volumes(
                                 .unwrap_or("token");
                             let audience = sat.get("audience").and_then(Value::as_str);
                             let exp = sat.get("expirationSeconds").and_then(Value::as_i64);
-                            let jwt = token_signer.sign_sa_token(
+                            let jwt = token_signer.sign_sa_token_with_node(
                                 ns,
                                 sa_name,
                                 &sa_uid,
                                 Some(name),
                                 pod_uid,
+                                node_name,
+                                node_uid.as_deref(),
                                 audience,
                                 exp,
                             );
@@ -2138,9 +2182,8 @@ pub(crate) fn resolve_pod_volumes(
                 volumes.push(MaterializedVolume {
                     name: vname.to_string(),
                     kind: "files".to_string(),
-                    medium: None,
-                    host_path: None,
                     files: merged.into_values().collect(),
+                    ..Default::default()
                 });
             }
         }
@@ -2152,13 +2195,21 @@ pub(crate) fn resolve_pod_volumes(
             .iter()
             .any(|n| n.starts_with(AUTO_SA_VOLUME_NAME))
     {
-        let jwt = token_signer.sign_sa_token(ns, sa_name, &sa_uid, Some(name), pod_uid, None, None);
+        let jwt = token_signer.sign_sa_token_with_node(
+            ns,
+            sa_name,
+            &sa_uid,
+            Some(name),
+            pod_uid,
+            node_name,
+            node_uid.as_deref(),
+            None,
+            None,
+        );
         let ca_pem = ca_crt_for_namespace(store, ns);
         volumes.push(MaterializedVolume {
             name: AUTO_SA_VOLUME_NAME.to_string(),
             kind: "files".to_string(),
-            medium: None,
-            host_path: None,
             files: vec![
                 MaterializedFile {
                     path: "token".to_string(),
@@ -2176,6 +2227,7 @@ pub(crate) fn resolve_pod_volumes(
                     mode: Some(0o644),
                 },
             ],
+            ..Default::default()
         });
     }
 
@@ -2196,8 +2248,6 @@ pub(crate) fn resolve_pod_volumes(
         volumes.push(MaterializedVolume {
             name: AUTO_SPIFFE_VOLUME_NAME.to_string(),
             kind: "files".to_string(),
-            medium: None,
-            host_path: None,
             files: vec![
                 MaterializedFile {
                     path: "svid.crt".to_string(),
@@ -2220,6 +2270,7 @@ pub(crate) fn resolve_pod_volumes(
                     mode: Some(0o600),
                 },
             ],
+            ..Default::default()
         });
         automount_spiffe = true;
     }
@@ -3570,6 +3621,26 @@ pub(crate) fn refresh_namespace_pod_volumes(
     }
 }
 
+/// Refreshes projected/config volumes for all active scheduled Pods across all namespaces
+/// (e.g. when a cluster-scoped ClusterTrustBundle is created or updated).
+pub(crate) fn refresh_all_pod_volumes(store: &Store, token_signer: &TokenSigner, api_port: u16) {
+    let mut namespaces = std::collections::BTreeSet::new();
+    for entry in store.list_prefix(b"k8s/v1/pods/") {
+        if let Ok(pod) = serde_json::from_slice::<Value>(&entry.value)
+            && let Some(ns) = pod
+                .get("metadata")
+                .and_then(|m| m.get("namespace"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        {
+            namespaces.insert(ns.to_string());
+        }
+    }
+    for ns in namespaces {
+        refresh_namespace_pod_volumes(store, token_signer, api_port, &ns);
+    }
+}
+
 /// Removes the bridged native `pods/<ns>/<name>` entry when a K8s Pod is deleted.
 pub(crate) fn delete_bridged_native_pod(store: &Store, ns: &str, name: &str) {
     let _ = store.delete(pod_key(ns, name).as_bytes());
@@ -4226,9 +4297,165 @@ pub(crate) fn project_native_pod_status_to_k8s(store: &Store, native: &Pod) -> O
 
     if let Ok(encoded) = serde_json::to_vec(&k8s_pod) {
         let _ = store.put(k8s_key.into_bytes(), encoded);
+        let pod_uid = k8s_pod
+            .get("metadata")
+            .and_then(|m| m.get("uid"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let node_name = native
+            .node_name
+            .as_deref()
+            .or_else(|| {
+                k8s_pod
+                    .get("spec")
+                    .and_then(|s| s.get("nodeName"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("");
+        let primary_cname = k8s_pod
+            .get("spec")
+            .and_then(|s| s.get("containers"))
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("main");
+        match native.phase {
+            PodPhase::Running | PodPhase::Succeeded => {
+                emit_pod_lifecycle_event_once(
+                    store,
+                    &native.namespace,
+                    &native.name,
+                    pod_uid,
+                    node_name,
+                    primary_cname,
+                    "Normal",
+                    "Started",
+                    &format!("Started container {primary_cname}"),
+                    &ts,
+                );
+            }
+            PodPhase::Failed => {
+                let msg = native
+                    .runtime_status
+                    .message
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Pod failed");
+                emit_pod_lifecycle_event_once(
+                    store,
+                    &native.namespace,
+                    &native.name,
+                    pod_uid,
+                    node_name,
+                    primary_cname,
+                    "Warning",
+                    "Failed",
+                    msg,
+                    &ts,
+                );
+            }
+            PodPhase::Pending | PodPhase::Scheduled | PodPhase::Starting => {}
+        }
         return Some(k8s_pod);
     }
     None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_pod_lifecycle_event_once(
+    store: &Store,
+    ns: &str,
+    pod_name: &str,
+    pod_uid: &str,
+    node_name: &str,
+    container_name: &str,
+    event_type: &str,
+    reason: &str,
+    message: &str,
+    ts: &str,
+) {
+    let suffix = reason.to_ascii_lowercase();
+    let uid_tag: String = pod_uid
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .collect();
+    let ev_name = if uid_tag.is_empty() {
+        format!("{pod_name}.{suffix}")
+    } else {
+        format!("{pod_name}.{uid_tag}.{suffix}")
+    };
+    let v1_key = format!("k8s/v1/events/{ns}/{ev_name}");
+    if store.get(v1_key.as_bytes()).is_some() {
+        return;
+    }
+    let rev = store.current_revision() + 1;
+    let field_path = format!("spec.containers{{{container_name}}}");
+    let v1_ev = json!({
+        "apiVersion": "v1",
+        "kind": "Event",
+        "metadata": {
+            "name": ev_name,
+            "namespace": ns,
+            "uid": crate::bootstrap::synthetic_uid(&format!("ev:{ns}:{ev_name}")),
+            "resourceVersion": rev.to_string(),
+            "creationTimestamp": ts,
+        },
+        "involvedObject": {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "name": pod_name,
+            "namespace": ns,
+            "uid": pod_uid,
+            "fieldPath": field_path,
+        },
+        "reason": reason,
+        "message": message,
+        "source": {
+            "component": "kubelet",
+            "host": node_name,
+        },
+        "firstTimestamp": ts,
+        "lastTimestamp": ts,
+        "count": 1,
+        "type": event_type,
+        "reportingComponent": "kubelet",
+        "reportingInstance": node_name,
+    });
+    if let Ok(encoded) = serde_json::to_vec(&v1_ev) {
+        let _ = store.put(v1_key.into_bytes(), encoded);
+    }
+    let ev1_key = format!("k8s/events.k8s.io/v1/events/{ns}/{ev_name}");
+    let ev1_obj = json!({
+        "apiVersion": "events.k8s.io/v1",
+        "kind": "Event",
+        "metadata": {
+            "name": ev_name,
+            "namespace": ns,
+            "uid": crate::bootstrap::synthetic_uid(&format!("ev:{ns}:{ev_name}")),
+            "resourceVersion": (rev + 1).to_string(),
+            "creationTimestamp": ts,
+        },
+        "eventTime": ts,
+        "reportingController": "kubelet",
+        "reportingInstance": node_name,
+        "action": reason,
+        "reason": reason,
+        "note": message,
+        "type": event_type,
+        "regarding": {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "name": pod_name,
+            "namespace": ns,
+            "uid": pod_uid,
+            "fieldPath": field_path,
+        },
+    });
+    if let Ok(encoded) = serde_json::to_vec(&ev1_obj) {
+        let _ = store.put(ev1_key.into_bytes(), encoded);
+    }
 }
 
 /// Terminates any non-terminal Pod whose `spec.activeDeadlineSeconds` has elapsed since
@@ -5027,13 +5254,23 @@ fn load_pod_certificate_entries(
     // Create or check a backing PodCertificateRequest so in-cluster signers can issue
     // CA-signed certificate chains matching the ClusterTrustBundle.
     let pcr_name = pcr_dns_name(pod_name, vol_name);
-    let pcr_key = format!("k8s/certificates.k8s.io/v1beta1/podcertificaterequests/{ns}/{pcr_name}");
+    let pcr_key_v1beta1 =
+        format!("k8s/certificates.k8s.io/v1beta1/podcertificaterequests/{ns}/{pcr_name}");
+    let pcr_key_v1 = format!("k8s/certificates.k8s.io/v1/podcertificaterequests/{ns}/{pcr_name}");
     let pcr_priv_key = format!("tachyk/internal/pcr-keys/{ns}/{pcr_name}");
 
     let mut signer_issued: Option<tachyk_security::IssuedPodCertificate> = None;
-    if let Some(entry) = store.get(pcr_key.as_bytes())
-        && let Ok(pcr_obj) = serde_json::from_slice::<Value>(&entry.value)
-    {
+    let existing_pcr = [pcr_key_v1beta1.as_str(), pcr_key_v1.as_str()]
+        .iter()
+        .filter_map(|k| store.get(k.as_bytes()))
+        .filter_map(|e| serde_json::from_slice::<Value>(&e.value).ok())
+        .max_by_key(|v| {
+            v.get("status")
+                .and_then(|s| s.get("certificateChain"))
+                .and_then(Value::as_str)
+                .map_or(0usize, |s| if s.trim().is_empty() { 0 } else { 1 })
+        });
+    if let Some(pcr_obj) = existing_pcr {
         if let Some(chain) = pcr_obj
             .get("status")
             .and_then(|s| s.get("certificateChain"))
@@ -5141,7 +5378,17 @@ fn load_pod_certificate_entries(
         });
         let _ = store.put(pcr_priv_key.into_bytes(), kp.private_key_pem.into_bytes());
         if let Ok(encoded) = serde_json::to_vec(&pcr_doc) {
-            let _ = store.put(pcr_key.into_bytes(), encoded);
+            let _ = store.put(pcr_key_v1beta1.into_bytes(), encoded);
+        }
+        let mut pcr_doc_v1 = pcr_doc;
+        if let Some(obj) = pcr_doc_v1.as_object_mut() {
+            obj.insert(
+                "apiVersion".to_string(),
+                Value::String("certificates.k8s.io/v1".to_string()),
+            );
+        }
+        if let Ok(encoded) = serde_json::to_vec(&pcr_doc_v1) {
+            let _ = store.put(pcr_key_v1.into_bytes(), encoded);
         }
     }
 
@@ -6898,5 +7145,141 @@ mod tests {
         assert_eq!(hp[0]["host_port"], 54323);
         assert_eq!(hp[0]["container_port"], 8080);
         assert_eq!(hp[0]["protocol"], "TCP");
+    }
+
+    #[test]
+    fn sa_token_embeds_node_name_and_uid_for_token_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let signer = TokenSigner::new_with_issuer(
+            "https://kubernetes.default.svc.cluster.local".to_string(),
+        );
+        let node = json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": { "name": "worker-9", "uid": "node-uid-9" },
+            "status": { "conditions": [{ "type": "Ready", "status": "True" }] }
+        });
+        store
+            .put(
+                b"k8s/v1/nodes/_cluster/worker-9".to_vec(),
+                serde_json::to_vec(&node).unwrap(),
+            )
+            .unwrap();
+        ensure_default_service_account(&store, "default");
+        ensure_kube_root_ca_configmap(&store, "default");
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "sa-pod", "namespace": "default", "uid": "pod-uid-9" },
+            "spec": {
+                "nodeName": "worker-9",
+                "containers": [{ "name": "c", "image": "busybox" }]
+            }
+        });
+        let (vols, _, _) = resolve_pod_volumes(&store, &signer, "default", "sa-pod", &pod).unwrap();
+        let sa_vol = vols
+            .iter()
+            .find(|v| v.name == AUTO_SA_VOLUME_NAME)
+            .expect("auto SA volume");
+        let tok_file = sa_vol.files.iter().find(|f| f.path == "token").unwrap();
+        let jwt = String::from_utf8(BASE64_STD.decode(&tok_file.content_b64).unwrap()).unwrap();
+        let review = crate::auth_review::evaluate_token_review(
+            &signer,
+            &json!({ "spec": { "token": jwt } }),
+        )
+        .unwrap();
+        assert_eq!(review["status"]["authenticated"], true);
+        assert_eq!(
+            review["status"]["user"]["extra"]["authentication.kubernetes.io/node-name"],
+            json!(["worker-9"])
+        );
+        assert_eq!(
+            review["status"]["user"]["extra"]["authentication.kubernetes.io/node-uid"],
+            json!(["node-uid-9"])
+        );
+    }
+
+    #[test]
+    fn project_native_pod_status_emits_started_event_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "sysctl-pod", "namespace": "sysctl-ns", "uid": "uid-sysctl-1" },
+            "spec": {
+                "nodeName": "w1",
+                "containers": [{ "name": "test-container", "image": "busybox" }]
+            },
+            "status": { "phase": "Pending" }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/sysctl-ns/sysctl-pod".to_vec(),
+                serde_json::to_vec(&pod).unwrap(),
+            )
+            .unwrap();
+        let native = Pod {
+            namespace: "sysctl-ns".to_string(),
+            name: "sysctl-pod".to_string(),
+            node_name: Some("w1".to_string()),
+            phase: PodPhase::Succeeded,
+            ..Default::default()
+        };
+        let updated = project_native_pod_status_to_k8s(&store, &native).unwrap();
+        assert_eq!(updated["status"]["phase"], "Succeeded");
+        let v1_events = store.list_prefix(b"k8s/v1/events/sysctl-ns/");
+        assert_eq!(v1_events.len(), 1, "should emit one Started event");
+        let ev: Value = serde_json::from_slice(&v1_events[0].value).unwrap();
+        assert_eq!(ev["type"], "Normal");
+        assert_eq!(ev["reason"], "Started");
+        assert_eq!(ev["involvedObject"]["name"], "sysctl-pod");
+        let _ = project_native_pod_status_to_k8s(&store, &native).unwrap();
+        assert_eq!(store.list_prefix(b"k8s/v1/events/sysctl-ns/").len(), 1);
+    }
+
+    #[test]
+    fn resolve_pod_volumes_supports_image_volume_and_hostpath_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let signer = TokenSigner::new_with_issuer(
+            "https://kubernetes.default.svc.cluster.local".to_string(),
+        );
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "img-pod", "namespace": "default" },
+            "spec": {
+                "automountServiceAccountToken": false,
+                "containers": [{ "name": "c", "image": "busybox" }],
+                "volumes": [
+                    {
+                        "name": "img-vol",
+                        "image": {
+                            "reference": "registry.k8s.io/e2e-test-images/agnhost:2.68.0",
+                            "pullPolicy": "Always"
+                        }
+                    },
+                    {
+                        "name": "host-etc-hosts",
+                        "hostPath": { "path": "/etc/hosts", "type": "FileOrCreate" }
+                    }
+                ]
+            }
+        });
+        let (vols, _, _) =
+            resolve_pod_volumes(&store, &signer, "default", "img-pod", &pod).unwrap();
+        let iv = vols.iter().find(|v| v.name == "img-vol").unwrap();
+        assert_eq!(iv.kind, "image");
+        assert_eq!(
+            iv.image_reference.as_deref(),
+            Some("registry.k8s.io/e2e-test-images/agnhost:2.68.0")
+        );
+        assert_eq!(iv.image_pull_policy.as_deref(), Some("Always"));
+        let hp = vols.iter().find(|v| v.name == "host-etc-hosts").unwrap();
+        assert_eq!(hp.kind, "hostPath");
+        assert_eq!(hp.host_path.as_deref(), Some("/etc/hosts"));
+        assert_eq!(hp.host_path_type.as_deref(), Some("FileOrCreate"));
     }
 }

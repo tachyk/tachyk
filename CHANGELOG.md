@@ -17,6 +17,13 @@ All notable changes are documented here. Format follows
 - **Defensive security CI**: the Schemathesis API contract fuzzing job now installs Schemathesis 4.36.5 and its transitive dependencies from the hash-locked file `.github/workflows/schemathesis-requirements.txt` with `pip install --require-hashes`, so every downloaded distribution is verified against a pinned SHA-256 hash.
 
 ### Fixed
+- **Kubernetes 1.38 Conformance (Auth, Node & API Aggregation)**:
+  - Embedded `kubernetes.io.node` (`name`/`uid`) claims in ServiceAccount JWTs (projected, auto-mounted, and `TokenRequest` pod-bound tokens) and exposed `authentication.kubernetes.io/node-name` and `authentication.kubernetes.io/node-uid` in `TokenReview` user extra info.
+  - Emitted idempotent Kubernetes `Normal` `Started` and `Warning` `Failed` pod lifecycle `Event` objects (mirrored between `v1` and `events.k8s.io/v1`) so event-watching specs such as `Sysctls` observe container start immediately.
+  - Fixed `hostPath` volume materialization for `File`/`FileOrCreate` paths (avoiding `EEXIST` on existing files such as `/etc/hosts`) and suppressed the automatic kubelet-managed `/etc/hosts` bind mount when a container explicitly mounts `/etc/hosts`.
+  - Bootstrapped the built-in `kube-system/extension-apiserver-authentication-reader` `Role` and `system:auth-delegator` `ClusterRole` required by aggregated API servers.
+  - Added Kubernetes `ImageVolume` (`v1.VolumeSource.image`) protobuf decoding, pod-bridge resolution, and read-only OCI image volume pulling/mounting in `tachyk-agent`.
+  - Mirrored `ClusterTrustBundle` and `PodCertificateRequest` writes between `certificates.k8s.io/v1` and `certificates.k8s.io/v1beta1` and re-triggered pending pod scheduling and volume refresh when `ClusterTrustBundle` or `PodCertificateRequest` resources are created or updated.
 - **Kubernetes 1.38 conformance (DaemonSet, Cluster DNS in pod netns, and Node extended resources)**:
   - DaemonSet controller now generates unique replacement pod names when retrying `Failed` daemon pods, emits strategic-merge-patch `ControllerRevision.data` matching Kubernetes `daemon.Match` (`"$patch": "replace"`, `creationTimestamp: null`, and `resources: {}`), and preserves `status.conditions` and `status.collisionCount` across reconciles and Protobuf `/status` decoding.
   - `tachyk net` now binds its in-memory Cluster DNS server to `0.0.0.0:5353` by default and programs `REDIRECT --to-ports` for the `10.96.0.10:53` VIP so pods in isolated Linux network namespaces resolve short in-namespace Service names without loopback `route_localnet` drops.
