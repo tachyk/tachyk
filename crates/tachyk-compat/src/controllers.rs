@@ -2401,11 +2401,7 @@ fn sync_daemonset_controller_revision(
                     "labels": Value::Object(cr_labels),
                     "ownerReferences": [owner_ref.clone()]
                 },
-                "data": {
-                    "spec": {
-                        "template": template
-                    }
-                },
+                "data": daemonset_revision_patch(template),
                 "revision": next_num
             });
             put_json(store, &rev_key, &mut cr);
@@ -2439,6 +2435,40 @@ fn sync_daemonset_controller_revision(
     }
 
     (rev_hash, current_rev_num)
+}
+
+/// Builds the strategic merge patch stored in a DaemonSet ControllerRevision's `data` field,
+/// matching Kubernetes `pkg/controller/daemon/update.go:getPatch(ds)` byte-for-byte.
+fn daemonset_revision_patch(template: &Value) -> Value {
+    let mut patched = template.clone();
+    if let Some(tmap) = patched.as_object_mut() {
+        tmap.insert("$patch".to_string(), Value::String("replace".to_string()));
+        let md = tmap
+            .entry("metadata".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(md_map) = md.as_object_mut() {
+            md_map
+                .entry("creationTimestamp".to_string())
+                .or_insert(Value::Null);
+        }
+        if let Some(spec_map) = tmap.get_mut("spec").and_then(Value::as_object_mut) {
+            for field in ["containers", "initContainers", "ephemeralContainers"] {
+                if let Some(arr) = spec_map.get_mut(field).and_then(Value::as_array_mut) {
+                    for c in arr {
+                        if let Some(cmap) = c.as_object_mut() {
+                            cmap.entry("resources".to_string())
+                                .or_insert_with(|| Value::Object(Map::new()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    json!({
+        "spec": {
+            "template": patched
+        }
+    })
 }
 
 fn pod_revision_hash(pod: &Value) -> Option<&str> {
@@ -2480,6 +2510,7 @@ fn reconcile_daemonset(store: &Store, registry: &EndpointRegistry, ns: &str, nam
 
     let pod_prefix = store_prefix("v1", "pods", Some(ns));
     let mut existing_by_node: BTreeMap<String, (String, String, Value)> = BTreeMap::new();
+    let mut deleted_pod_names: BTreeSet<String> = BTreeSet::new();
     let mut misscheduled = 0i64;
     for (pkey, pod) in list_json(store, &pod_prefix) {
         if !is_owned_by(&pod, &ds_uid) || has_deletion_timestamp(&pod) {
@@ -2505,6 +2536,7 @@ fn reconcile_daemonset(store: &Store, registry: &EndpointRegistry, ns: &str, nam
             if !target_nodes.contains(&node_name) && !pod_is_terminated(&pod) {
                 misscheduled += 1;
             }
+            deleted_pod_names.insert(pname.clone());
             let _ = store.delete(pkey.as_bytes());
             crate::pod_bridge::delete_bridged_native_pod(store, ns, &pname);
             on_pod_deleted(store, registry, ns, &pname, ts);
@@ -2576,6 +2608,7 @@ fn reconcile_daemonset(store: &Store, registry: &EndpointRegistry, ns: &str, nam
                 break;
             }
             if let Some((old_pname, old_pkey, _)) = existing_by_node.remove(&stale_node) {
+                deleted_pod_names.insert(old_pname.clone());
                 let _ = store.delete(old_pkey.as_bytes());
                 crate::pod_bridge::delete_bridged_native_pod(store, ns, &old_pname);
                 on_pod_deleted(store, registry, ns, &old_pname, ts);
@@ -2595,15 +2628,16 @@ fn reconcile_daemonset(store: &Store, registry: &EndpointRegistry, ns: &str, nam
 
     for node_name in &target_nodes {
         if !existing_by_node.contains_key(node_name) {
+            let nonce = next_ctrl_uid("dspod");
             let mut attempt = 0usize;
             let (pod_name, pod_key) = loop {
                 let suffix = short_suffix(
-                    &format!("{ds_uid}:{node_name}:{rev_hash}:{current_rev_num}"),
+                    &format!("{ds_uid}:{node_name}:{rev_hash}:{current_rev_num}:{nonce}"),
                     attempt,
                 );
                 let candidate = format!("{name}-{suffix}");
                 let ckey = store_key("v1", "pods", Some(ns), &candidate);
-                if store.get(ckey.as_bytes()).is_none() {
+                if !deleted_pod_names.contains(&candidate) && store.get(ckey.as_bytes()).is_none() {
                     break (candidate, ckey);
                 }
                 attempt += 1;
@@ -2639,19 +2673,22 @@ fn reconcile_daemonset(store: &Store, registry: &EndpointRegistry, ns: &str, nam
     let unavailable = (desired - ready).max(0);
     let obs_gen = observed_generation(&ds);
     if let Some(root) = ds.as_object_mut() {
-        root.insert(
-            "status".to_string(),
-            json!({
-                "desiredNumberScheduled": desired,
-                "currentNumberScheduled": current,
-                "numberMisscheduled": misscheduled,
-                "numberReady": ready,
-                "updatedNumberScheduled": updated,
-                "numberAvailable": ready,
-                "numberUnavailable": unavailable,
-                "observedGeneration": obs_gen
-            }),
-        );
+        let status_obj = root
+            .entry("status".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !status_obj.is_object() {
+            *status_obj = Value::Object(Map::new());
+        }
+        if let Some(sm) = status_obj.as_object_mut() {
+            sm.insert("desiredNumberScheduled".to_string(), json!(desired));
+            sm.insert("currentNumberScheduled".to_string(), json!(current));
+            sm.insert("numberMisscheduled".to_string(), json!(misscheduled));
+            sm.insert("numberReady".to_string(), json!(ready));
+            sm.insert("updatedNumberScheduled".to_string(), json!(updated));
+            sm.insert("numberAvailable".to_string(), json!(ready));
+            sm.insert("numberUnavailable".to_string(), json!(unavailable));
+            sm.insert("observedGeneration".to_string(), json!(obs_gen));
+        }
     }
     put_json(store, &key, &mut ds);
 }
@@ -4982,18 +5019,39 @@ mod tests {
         );
         assert_eq!(revs1.len(), 1);
         assert_eq!(revs1[0].1["revision"], 1);
+        assert_eq!(revs1[0].1["data"]["spec"]["template"]["$patch"], "replace");
+        assert!(
+            revs1[0].1["data"]["spec"]["template"]["metadata"]
+                .as_object()
+                .is_some_and(|m| m.get("creationTimestamp") == Some(&Value::Null))
+        );
+        assert_eq!(
+            revs1[0].1["data"]["spec"]["template"]["spec"]["containers"][0]["resources"],
+            json!({})
+        );
         let pods1 = list_json(&store, &store_prefix("v1", "pods", Some("default")));
         assert_eq!(pods1.len(), 1);
+        let pod1_key = pods1[0].0.clone();
         let pod1_name = pods1[0].1["metadata"]["name"].as_str().unwrap().to_string();
         let rev1_hash = pods1[0].1["metadata"]["labels"]["controller-revision-hash"]
             .as_str()
             .unwrap()
             .to_string();
 
-        // Simulate pod failure -> reconcile must delete Failed pod and recreate a fresh one.
+        // Status conditions written via /status must be preserved across reconciles.
+        let mut ds_with_cond = get_json(&store, &ds_key).unwrap();
+        ds_with_cond["status"]["conditions"] = json!([{
+            "type": "StatusUpdate",
+            "status": "True",
+            "reason": "E2E",
+            "message": "Set from e2e test"
+        }]);
+        put_json(&store, &ds_key, &mut ds_with_cond);
+
+        // Simulate pod failure -> reconcile must delete Failed pod and recreate a fresh one with a new name.
         let mut failed_pod = pods1[0].1.clone();
         failed_pod["status"]["phase"] = json!("Failed");
-        put_json(&store, &pods1[0].0, &mut failed_pod);
+        put_json(&store, &pod1_key, &mut failed_pod);
         reconcile_workload(
             &store,
             &registry,
@@ -5003,9 +5061,20 @@ mod tests {
             "ds-test",
             ts,
         );
+        assert!(
+            get_json(&store, &pod1_key).is_none(),
+            "old Failed daemon pod must be deleted rather than reused"
+        );
         let pods_retried = list_json(&store, &store_prefix("v1", "pods", Some("default")));
         assert_eq!(pods_retried.len(), 1);
+        assert_ne!(pods_retried[0].1["metadata"]["name"], pod1_name);
         assert_ne!(pods_retried[0].1["status"]["phase"], "Failed");
+        let ds_after_retry = get_json(&store, &ds_key).unwrap();
+        assert_eq!(
+            ds_after_retry["status"]["conditions"][0]["type"],
+            "StatusUpdate"
+        );
+        assert_eq!(ds_after_retry["status"]["conditions"][0]["reason"], "E2E");
 
         // RollingUpdate to v2 -> creates rev=2 and replaces pod on n1.
         let mut ds_v2 = get_json(&store, &ds_key).unwrap();

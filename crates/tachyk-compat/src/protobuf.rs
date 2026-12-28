@@ -3166,6 +3166,21 @@ fn decode_daemonset(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), Str
                                 json!(sr.read_varint()? as i32),
                             );
                         }
+                        (9, 0) => {
+                            status.insert(
+                                "collisionCount".to_string(),
+                                json!(sr.read_varint()? as i32),
+                            );
+                        }
+                        (10, 2) => {
+                            let cond = decode_daemonset_condition(sr.read_bytes()?)?;
+                            let arr = status
+                                .entry("conditions".to_string())
+                                .or_insert_with(|| Value::Array(Vec::new()));
+                            if let Some(v) = arr.as_array_mut() {
+                                v.push(cond);
+                            }
+                        }
                         _ => sr.skip_field(swt)?,
                     }
                 }
@@ -3177,6 +3192,27 @@ fn decode_daemonset(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), Str
         }
     }
     Ok(())
+}
+
+fn decode_daemonset_condition(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut cond = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut cond, "type", r.read_string()?),
+            (2, 2) => insert_non_empty(&mut cond, "status", r.read_string()?),
+            (3, 2) => {
+                if let Some(ts) = decode_time_rfc3339(r.read_bytes()?)? {
+                    cond.insert("lastTransitionTime".to_string(), Value::String(ts));
+                }
+            }
+            (4, 2) => insert_non_empty(&mut cond, "reason", r.read_string()?),
+            (5, 2) => insert_non_empty(&mut cond, "message", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(cond))
 }
 
 fn decode_replication_controller(raw: &[u8], root: &mut Map<String, Value>) -> Result<(), String> {
@@ -9653,5 +9689,39 @@ mod tests {
         assert_eq!(decoded["status"]["allocatable"]["example.com/foo"], "5");
         assert_eq!(decoded["status"]["conditions"][0]["type"], "Ready");
         assert_eq!(decoded["status"]["conditions"][0]["status"], "True");
+    }
+
+    #[test]
+    fn decodes_daemonset_status_conditions_and_collision_count() {
+        let mut meta = Vec::new();
+        write_bytes_field(&mut meta, 1, b"daemon-set");
+        write_bytes_field(&mut meta, 3, b"daemonsets-1");
+
+        let mut cond = Vec::new();
+        write_bytes_field(&mut cond, 1, b"StatusUpdate");
+        write_bytes_field(&mut cond, 2, b"True");
+        write_bytes_field(&mut cond, 4, b"E2E");
+        write_bytes_field(&mut cond, 5, b"Set from e2e test");
+
+        let mut status = Vec::new();
+        write_varint_field(&mut status, 3, 2); // desiredNumberScheduled
+        write_varint_field(&mut status, 9, 1); // collisionCount
+        write_bytes_field(&mut status, 10, &cond); // conditions
+
+        let mut body = Vec::new();
+        write_bytes_field(&mut body, 1, &meta);
+        write_bytes_field(&mut body, 3, &status);
+
+        let env = wrap_unknown("apps/v1", "DaemonSet", &body);
+        let decoded = decode_k8s_protobuf(&env, "apps/v1", "DaemonSet").unwrap();
+        assert_eq!(decoded["status"]["desiredNumberScheduled"], 2);
+        assert_eq!(decoded["status"]["collisionCount"], 1);
+        assert_eq!(decoded["status"]["conditions"][0]["type"], "StatusUpdate");
+        assert_eq!(decoded["status"]["conditions"][0]["status"], "True");
+        assert_eq!(decoded["status"]["conditions"][0]["reason"], "E2E");
+        assert_eq!(
+            decoded["status"]["conditions"][0]["message"],
+            "Set from e2e test"
+        );
     }
 }
