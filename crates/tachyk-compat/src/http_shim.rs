@@ -1742,6 +1742,9 @@ impl ShimMetrics {
         out.push_str(&tachyk_store::backup::render_prometheus_metrics(
             tachyk_store::backup::backup_metrics_snapshot(),
         ));
+        out.push_str(&tachyk_store::dr::render_prometheus_metrics(
+            tachyk_store::dr::dr_metrics_snapshot(),
+        ));
         if let Some(audit) = audit_stream {
             out.push_str(&audit.metrics().render_prometheus());
         } else {
