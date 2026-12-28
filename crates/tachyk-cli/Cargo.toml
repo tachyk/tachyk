@@ -22,11 +22,13 @@ hyper-util = { workspace = true, features = ["tokio"] }
 bytes.workspace = true
 clap.workspace = true
 crc32fast.workspace = true
+flate2.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true
 sha2.workspace = true
+tar.workspace = true
 libc.workspace = true
 mimalloc.workspace = true
 tachyk-agent = { path = "../tachyk-agent" }
@@ -64,3 +66,7 @@ assets = [
     { source = "../../LICENSE", dest = "/usr/share/doc/tachyk/LICENSE", mode = "644", doc = true },
     { source = "../../README.md", dest = "/usr/share/doc/tachyk/README.md", mode = "644", doc = true },
 ]
+
+[dev-dependencies]
+flate2.workspace = true
+tar.workspace = true

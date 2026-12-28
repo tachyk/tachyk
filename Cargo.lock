@@ -1763,6 +1763,7 @@ dependencies = [
  "bytes",
  "clap",
  "crc32fast",
+ "flate2",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -1782,6 +1783,7 @@ dependencies = [
  "tachyk-security",
  "tachyk-store",
  "tachyk-wal",
+ "tar",
  "tempfile",
  "tokio",
 ]
