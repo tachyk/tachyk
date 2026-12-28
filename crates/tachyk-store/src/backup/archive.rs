@@ -6,7 +6,7 @@ use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -125,7 +125,7 @@ fn append_tar_bytes<W: std::io::Write>(
     header.set_size(data.len() as u64);
     header.set_mode(0o600);
     header.set_cksum();
-    builder.append_data(&mut header, path, Cursor::new(data))?;
+    builder.append_data(&mut header, path, data)?;
     Ok(())
 }
 
@@ -196,7 +196,7 @@ pub fn extract_cluster_archive(
         return Err(BackupError::TargetNotEmpty(target_dir.to_path_buf()));
     }
 
-    let decoder = GzDecoder::new(Cursor::new(archive_bytes));
+    let decoder = GzDecoder::new(archive_bytes);
     let mut archive = tar::Archive::new(decoder);
 
     let mut manifest: Option<BackupManifest> = None;
