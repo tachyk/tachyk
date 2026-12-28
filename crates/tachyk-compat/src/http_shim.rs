@@ -1646,6 +1646,7 @@ impl ShimMetrics {
             );
         }
         out.push_str(&spiffe_ca.render_prometheus_metrics());
+        out.push_str(&store.render_rollback_prometheus_metrics());
         out.push_str("# HELP tachyk_service_dataplane_info Active service dataplane mode (value is always 1).\n");
         out.push_str("# TYPE tachyk_service_dataplane_info gauge\n");
         let _ = writeln!(

@@ -39,6 +39,185 @@ impl Default for ServiceProxyConfig {
     }
 }
 
+/// Built-in pod bridge interface name created by `tachyk-agent`.
+const POD_BRIDGE_IFACE: &str = "tachyk-br0";
+
+/// Queries the primary IPv4 address assigned to a Linux network interface via `SIOCGIFADDR`.
+#[cfg(target_os = "linux")]
+fn discover_interface_ipv4(iface: &str) -> Option<Ipv4Addr> {
+    let bytes = iface.as_bytes();
+    if bytes.is_empty() || bytes.len() >= libc::IFNAMSIZ {
+        return None;
+    }
+    // SAFETY: Standard POSIX AF_INET UDP socket + SIOCGIFADDR ioctl on a zero-initialized ifreq.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return None;
+        }
+        let mut ifr: libc::ifreq = std::mem::zeroed();
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            ifr.ifr_name.as_mut_ptr().cast::<u8>(),
+            bytes.len(),
+        );
+        let rc = libc::ioctl(fd, libc::SIOCGIFADDR, &raw mut ifr);
+        libc::close(fd);
+        if rc < 0 {
+            return None;
+        }
+        let sa = &*(&raw const ifr.ifr_ifru.ifru_addr).cast::<libc::sockaddr_in>();
+        let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+        (!ip.is_unspecified()).then_some(ip)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn discover_interface_ipv4(_iface: &str) -> Option<Ipv4Addr> {
+    None
+}
+
+/// Collects the deduplicated list of IPv4 DNS VIPs to redirect from port 53 to `dns_target`.
+fn collect_dns_redirect_ips(
+    cluster_dns_ip: Option<Ipv4Addr>,
+    bridge_ip: Option<Ipv4Addr>,
+) -> Vec<Ipv4Addr> {
+    let mut ips = Vec::with_capacity(2);
+    if let Some(ip) = cluster_dns_ip
+        && !ip.is_unspecified()
+    {
+        ips.push(ip);
+    }
+    if let Some(ip) = bridge_ip
+        && !ip.is_unspecified()
+        && !ips.contains(&ip)
+    {
+        ips.push(ip);
+    }
+    ips
+}
+
+/// Renders an atomic `iptables-restore --noflush` ruleset for the dedicated `TACHYK-DNS` NAT
+/// chain so Cluster DNS port-53 -> `dns_target` redirection remains active even when `--ebpf-lb`
+/// handles ClusterIP/NodePort Service load balancing via cgroup v2 eBPF.
+pub fn render_dns_iptables_restore(
+    dns_ips: &[Ipv4Addr],
+    dns_target: SocketAddr,
+    masquerade_mark: u32,
+) -> String {
+    let mut rules = String::with_capacity(512);
+    rules.push_str(
+        "*nat
+:TACHYK-DNS - [0:0]
+-F TACHYK-DNS
+",
+    );
+    let target_port = dns_target.port();
+    if dns_target.ip().is_unspecified() {
+        for dns_ip in dns_ips {
+            for proto in ["udp", "tcp"] {
+                let _ = writeln!(
+                    rules,
+                    "-A TACHYK-DNS -d {dns_ip}/32 -p {proto} -m {proto} --dport 53 -j REDIRECT --to-ports {target_port}"
+                );
+            }
+        }
+    } else {
+        let target_ip = match dns_target.ip() {
+            IpAddr::V4(v4) => v4,
+            IpAddr::V6(_) => Ipv4Addr::LOCALHOST,
+        };
+        rules.push_str(
+            ":TACHYK-DNS-POST - [0:0]
+-F TACHYK-DNS-POST
+",
+        );
+        let _ = writeln!(
+            rules,
+            "-A TACHYK-DNS-POST -m mark --mark {masquerade_mark:#x}/{masquerade_mark:#x} -j MASQUERADE"
+        );
+        for dns_ip in dns_ips {
+            for proto in ["udp", "tcp"] {
+                let _ = writeln!(
+                    rules,
+                    "-A TACHYK-DNS -d {dns_ip}/32 -p {proto} -m {proto} --dport 53 -j MARK --or-mark {masquerade_mark:#x}"
+                );
+                let _ = writeln!(
+                    rules,
+                    "-A TACHYK-DNS -d {dns_ip}/32 -p {proto} -m {proto} --dport 53 -j DNAT --to-destination {target_ip}:{target_port}"
+                );
+            }
+        }
+    }
+    rules.push_str(
+        "COMMIT
+",
+    );
+    rules
+}
+
+/// Renders an atomic pure-Rust `nf_tables` netlink batch for the dedicated `tachyk_dns` IPv4
+/// table when `iptables-restore` is unavailable.
+pub fn render_dns_nftables_batch(
+    dns_ips: &[Ipv4Addr],
+    dns_target: SocketAddr,
+    masquerade_mark: u32,
+) -> Vec<u8> {
+    const TABLE: &str = "tachyk_dns";
+    let mut builder = NftBatchBuilder::new(1);
+    builder
+        .add_table(NFPROTO_IPV4, TABLE)
+        .add_base_chain(
+            NFPROTO_IPV4,
+            TABLE,
+            "prerouting",
+            "nat",
+            NF_INET_PRE_ROUTING,
+            NF_IP_PRI_NAT_DST,
+        )
+        .add_base_chain(
+            NFPROTO_IPV4,
+            TABLE,
+            "output",
+            "nat",
+            NF_INET_LOCAL_OUT,
+            NF_IP_PRI_NAT_DST,
+        )
+        .add_base_chain(
+            NFPROTO_IPV4,
+            TABLE,
+            "postrouting",
+            "nat",
+            NF_INET_POST_ROUTING,
+            NF_IP_PRI_NAT_SRC,
+        )
+        .add_masquerade_rule(NFPROTO_IPV4, TABLE, "postrouting", masquerade_mark);
+
+    let target_ip = match dns_target.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => Ipv4Addr::LOCALHOST,
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(_) => Ipv4Addr::LOCALHOST,
+    };
+    let target_port = dns_target.port();
+    for dns_ip in dns_ips {
+        for proto in [17u8, 6u8] {
+            for chain in ["prerouting", "output"] {
+                builder.add_dnat_rule_v4(
+                    NFPROTO_IPV4,
+                    TABLE,
+                    chain,
+                    Some(*dns_ip),
+                    proto,
+                    53,
+                    target_ip,
+                    target_port,
+                );
+            }
+        }
+    }
+    builder.finish()
+}
+
 /// Computes a short, deterministic 16-hex-char FNV-1a chain suffix (iptables chain names are <= 28 chars).
 fn chain_hash(parts: &[&str]) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -132,29 +311,37 @@ pub fn render_iptables_restore(snap: &RegistrySnapshot, cfg: &ServiceProxyConfig
     // When DnsServer binds 0.0.0.0:<port>, REDIRECT rewrites PREROUTING traffic from
     // isolated pod netns to the incoming bridge IP (tachyk-br0) and host OUTPUT traffic
     // to 127.0.0.1, avoiding Linux loopback/route_localnet drops on bridge interfaces.
-    if let (Some(dns_ip), Some(dns_target)) = (cfg.cluster_dns_ip, cfg.dns_target) {
+    if let Some(dns_target) = cfg.dns_target {
+        let dns_ips = collect_dns_redirect_ips(
+            cfg.cluster_dns_ip,
+            discover_interface_ipv4(POD_BRIDGE_IFACE),
+        );
         let target_port = dns_target.port();
         if dns_target.ip().is_unspecified() {
-            for proto in ["udp", "tcp"] {
-                let _ = writeln!(
-                    rules,
-                    "-A TACHYK-SERVICES -d {dns_ip}/32 -p {proto} -m {proto} --dport 53 -j REDIRECT --to-ports {target_port}"
-                );
+            for dns_ip in dns_ips {
+                for proto in ["udp", "tcp"] {
+                    let _ = writeln!(
+                        rules,
+                        "-A TACHYK-SERVICES -d {dns_ip}/32 -p {proto} -m {proto} --dport 53 -j REDIRECT --to-ports {target_port}"
+                    );
+                }
             }
         } else {
             let target_ip = match dns_target.ip() {
                 IpAddr::V4(v4) => v4,
                 IpAddr::V6(_) => Ipv4Addr::LOCALHOST,
             };
-            for proto in ["udp", "tcp"] {
-                let _ = writeln!(
-                    rules,
-                    "-A TACHYK-SERVICES -d {dns_ip}/32 -p {proto} -m {proto} --dport 53 -j TACHYK-MARK-MASQ"
-                );
-                let _ = writeln!(
-                    rules,
-                    "-A TACHYK-SERVICES -d {dns_ip}/32 -p {proto} -m {proto} --dport 53 -j DNAT --to-destination {target_ip}:{target_port}"
-                );
+            for dns_ip in dns_ips {
+                for proto in ["udp", "tcp"] {
+                    let _ = writeln!(
+                        rules,
+                        "-A TACHYK-SERVICES -d {dns_ip}/32 -p {proto} -m {proto} --dport 53 -j TACHYK-MARK-MASQ"
+                    );
+                    let _ = writeln!(
+                        rules,
+                        "-A TACHYK-SERVICES -d {dns_ip}/32 -p {proto} -m {proto} --dport 53 -j DNAT --to-destination {target_ip}:{target_port}"
+                    );
+                }
             }
         }
     }
@@ -373,25 +560,31 @@ pub fn render_nftables_batch(snap: &RegistrySnapshot, cfg: &ServiceProxyConfig) 
         .add_masquerade_rule(NFPROTO_IPV4, TABLE, "postrouting", cfg.masquerade_mark);
 
     // Optional Cluster DNS VIP DNAT (UDP + TCP port 53 -> local DnsServer)
-    if let (Some(dns_ip), Some(dns_target)) = (cfg.cluster_dns_ip, cfg.dns_target) {
+    if let Some(dns_target) = cfg.dns_target {
+        let dns_ips = collect_dns_redirect_ips(
+            cfg.cluster_dns_ip,
+            discover_interface_ipv4(POD_BRIDGE_IFACE),
+        );
         let target_ip = match dns_target.ip() {
             IpAddr::V4(v4) if v4.is_unspecified() => Ipv4Addr::LOCALHOST,
             IpAddr::V4(v4) => v4,
             IpAddr::V6(_) => Ipv4Addr::LOCALHOST,
         };
         let target_port = dns_target.port();
-        for proto in [17u8, 6u8] {
-            for chain in ["prerouting", "output"] {
-                builder.add_dnat_rule_v4(
-                    NFPROTO_IPV4,
-                    TABLE,
-                    chain,
-                    Some(dns_ip),
-                    proto,
-                    53,
-                    target_ip,
-                    target_port,
-                );
+        for dns_ip in dns_ips {
+            for proto in [17u8, 6u8] {
+                for chain in ["prerouting", "output"] {
+                    builder.add_dnat_rule_v4(
+                        NFPROTO_IPV4,
+                        TABLE,
+                        chain,
+                        Some(dns_ip),
+                        proto,
+                        53,
+                        target_ip,
+                        target_port,
+                    );
+                }
             }
         }
     }
@@ -544,6 +737,8 @@ impl ServiceProxyReconciler {
         };
         let mut nft_client = NftNetlinkClient::open().ok();
         let mut last_err: Option<String> = None;
+        let mut dns_hooks_installed = false;
+        let mut last_dns_ips: Vec<Ipv4Addr> = Vec::new();
         loop {
             let snap = self.registry.snapshot();
             let mut committed = false;
@@ -555,6 +750,50 @@ impl ServiceProxyReconciler {
                     SVC_PROXY_EBPF_SYNCS.fetch_add(1, Ordering::Relaxed);
                     committed = true;
                     last_err = None;
+                }
+            }
+
+            // Ensure Cluster DNS port-53 -> dns_target NAT redirect is programmed even when
+            // eBPF cgroup LB handles ClusterIP/NodePort traffic (eBPF LB does not rewrite
+            // pod/host port-53 DNS traffic destined for 10.96.0.10 or tachyk-br0).
+            if committed && let Some(dns_target) = self.config.dns_target {
+                let bridge_ip = discover_interface_ipv4(POD_BRIDGE_IFACE);
+                let dns_ips = collect_dns_redirect_ips(self.config.cluster_dns_ip, bridge_ip);
+                if !dns_ips.is_empty() && (!dns_hooks_installed || dns_ips != last_dns_ips) {
+                    let dns_script = render_dns_iptables_restore(
+                        &dns_ips,
+                        dns_target,
+                        self.config.masquerade_mark,
+                    );
+                    match apply_iptables_restore(&dns_script) {
+                        Ok(()) => {
+                            let ok_pre = ensure_iptables_jump("nat", "PREROUTING", "TACHYK-DNS");
+                            let ok_out = ensure_iptables_jump("nat", "OUTPUT", "TACHYK-DNS");
+                            let ok_post = if dns_target.ip().is_unspecified() {
+                                true
+                            } else {
+                                ensure_iptables_jump("nat", "POSTROUTING", "TACHYK-DNS-POST")
+                            };
+                            dns_hooks_installed = ok_pre && ok_out && ok_post;
+                            if dns_hooks_installed {
+                                last_dns_ips = dns_ips;
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(ref mut nft) = nft_client {
+                                let batch = render_dns_nftables_batch(
+                                    &dns_ips,
+                                    dns_target,
+                                    self.config.masquerade_mark,
+                                );
+                                if nft.commit_batch(&batch).is_ok() {
+                                    SVC_PROXY_NETLINK_COMMITS.fetch_add(1, Ordering::Relaxed);
+                                    dns_hooks_installed = true;
+                                    last_dns_ips = dns_ips;
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -593,6 +832,8 @@ impl ServiceProxyReconciler {
                 }
             }
 
+            let bridge_missing = self.config.dns_target.is_some()
+                && discover_interface_ipv4(POD_BRIDGE_IFACE).is_none();
             tokio::select! {
                 biased;
                 () = &mut shutdown => break,
@@ -607,6 +848,7 @@ impl ServiceProxyReconciler {
                         () = tokio::time::sleep(Duration::from_millis(10)) => {}
                     }
                 }
+                () = tokio::time::sleep(Duration::from_secs(2)), if bridge_missing => {}
             }
         }
     }
@@ -762,6 +1004,35 @@ mod tests {
         assert!(rules.contains(
             "-d 10.96.0.10/32 -p tcp -m tcp --dport 53 -j DNAT --to-destination 127.0.0.1:5353"
         ));
+    }
+
+    #[test]
+    fn renders_dedicated_dns_redirect_chain_for_ebpf_mode_and_bridge_ip() {
+        let dns_ips = collect_dns_redirect_ips(
+            Some(Ipv4Addr::new(10, 96, 0, 10)),
+            Some(Ipv4Addr::new(10, 244, 0, 1)),
+        );
+        assert_eq!(
+            dns_ips,
+            vec![Ipv4Addr::new(10, 96, 0, 10), Ipv4Addr::new(10, 244, 0, 1)]
+        );
+        let rules = render_dns_iptables_restore(&dns_ips, "0.0.0.0:5353".parse().unwrap(), 0x4000);
+        assert!(rules.contains(":TACHYK-DNS - [0:0]"));
+        assert!(rules.contains(
+            "-A TACHYK-DNS -d 10.96.0.10/32 -p udp -m udp --dport 53 -j REDIRECT --to-ports 5353"
+        ));
+        assert!(rules.contains(
+            "-A TACHYK-DNS -d 10.96.0.10/32 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 5353"
+        ));
+        assert!(rules.contains(
+            "-A TACHYK-DNS -d 10.244.0.1/32 -p udp -m udp --dport 53 -j REDIRECT --to-ports 5353"
+        ));
+        assert!(rules.contains(
+            "-A TACHYK-DNS -d 10.244.0.1/32 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 5353"
+        ));
+        let nft_batch =
+            render_dns_nftables_batch(&dns_ips, "0.0.0.0:5353".parse().unwrap(), 0x4000);
+        assert!(!nft_batch.is_empty());
     }
 
     #[test]
