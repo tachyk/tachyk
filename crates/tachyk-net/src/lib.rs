@@ -1,9 +1,11 @@
+pub mod acme;
 pub mod cni;
 pub mod dns;
 pub mod dns_config;
 pub mod ebpf_lb;
 pub mod ebpf_policy;
 pub mod gateway;
+pub mod gateway_proxy;
 pub mod model;
 pub mod netlink;
 pub mod overlay;
@@ -15,6 +17,13 @@ pub mod service_proxy;
 pub mod sockmap;
 pub mod wg_mesh;
 
+pub use acme::{
+    ACME_ACCOUNTS_PREFIX, ACME_CERTS_PREFIX, ACME_LEASES_PREFIX, ACME_TLS_ALPN_PROTOCOL,
+    AcmeChallengeType, AcmeClient, AcmeConfig, AcmeError, ChallengeStore, Dns01Provider,
+    LETS_ENCRYPT_PRODUCTION_DIRECTORY, LETS_ENCRYPT_STAGING_DIRECTORY, SniCertResolver,
+    StoredCertificate, build_tls_alpn01_cert, certified_key_from_pem, jwk_thumbprint,
+    parse_leaf_not_after_from_pem, run_acme_renewal_loop,
+};
 pub use cni::{
     CniBandwidth, CniCommand, CniDns, CniError, CniInterface, CniInvocation, CniIpEntry,
     CniIpamConfig, CniLoadedConfig, CniMetricsSnapshot, CniMode, CniNetworkConfig, CniPluginError,
@@ -44,9 +53,17 @@ pub use ebpf_policy::{
     build_cgroup_skb_policy_program, build_tc_policy_program, ebpf_policy_global_metrics,
 };
 pub use gateway::{
-    Gateway, GatewayClass, GatewayListener, GatewayRouter, HttpBackendRef, HttpHeaderMatch,
-    HttpPathMatch, HttpRoute, HttpRouteMatch, HttpRouteRule, ParentReference, PathMatchType,
-    ResolvedBackend, RouteRequest,
+    Gateway, GatewayClass, GatewayListener, GatewayRouter, GatewayTlsConfig, GrpcMethodMatch,
+    GrpcRoute, GrpcRouteMatch, GrpcRouteRule, HttpBackendRef, HttpHeader, HttpHeaderFilter,
+    HttpHeaderMatch, HttpPathMatch, HttpPathModifier, HttpQueryParamMatch,
+    HttpRequestRedirectFilter, HttpRoute, HttpRouteFilter, HttpRouteMatch, HttpRouteRule,
+    HttpRouteTimeouts, HttpUrlRewriteFilter, ParentReference, PathMatchType, ResolvedBackend,
+    RouteAction, RouteRequest, SecretObjectReference, TACHYK_GATEWAY_CONTROLLER, TlsRoute,
+    TlsRouteRule, ValueMatchType, reconcile_gateway_status,
+};
+pub use gateway_proxy::{
+    GatewayMetrics, GatewayProxyConfig, GatewayProxyState, build_gateway_tls_config,
+    render_global_prometheus, serve_gateway_proxy, serve_gateway_proxy_on_listeners,
 };
 pub use model::{
     AlignedAtomicUsize, EndpointTarget, LbPolicy, NetModelError, SERVICES_PREFIX, Service,
