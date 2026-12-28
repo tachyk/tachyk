@@ -98,7 +98,7 @@ fn parse_struct_flags(lines: &[&str], marker: &str) -> Result<Vec<FlagSpec>, Str
             break;
         }
     }
-    Ok(extract_flags_from_block(&body))
+    Ok(extract_flags_from_block(&body, lines, 0))
 }
 
 fn parse_enum_commands(lines: &[&str], marker: &str) -> Result<Vec<CommandSpec>, String> {
@@ -157,7 +157,7 @@ fn parse_enum_commands(lines: &[&str], marker: &str) -> Result<Vec<CommandSpec>,
                             break;
                         }
                     }
-                    let flags = extract_flags_from_block(&v_lines);
+                    let flags = extract_flags_from_block(&v_lines, lines, 0);
                     commands.push(CommandSpec {
                         name: cmd_name,
                         doc,
@@ -188,8 +188,13 @@ fn parse_enum_commands(lines: &[&str], marker: &str) -> Result<Vec<CommandSpec>,
     Ok(commands)
 }
 
-fn extract_flags_from_block(lines: &[&str]) -> Vec<FlagSpec> {
+/// Collects `--long` flags from a struct or enum-variant body.
+///
+/// Fields marked `#[command(flatten)]` contribute the flags of the referenced
+/// `clap::Args` struct (optionally wrapped in `Box<_>`), resolved from `all`.
+fn extract_flags_from_block(lines: &[&str], all: &[&str], depth: usize) -> Vec<FlagSpec> {
     let mut flags = Vec::new();
+    let mut flatten_next = false;
     let mut pending_docs: Vec<String> = Vec::new();
     let mut attr_buf = String::new();
     let mut in_attr = false;
@@ -222,11 +227,27 @@ fn extract_flags_from_block(lines: &[&str]) -> Vec<FlagSpec> {
             continue;
         }
         if t.starts_with("#[") || t.is_empty() || t.starts_with("//") {
+            if t.starts_with("#[command(") && t.contains("flatten") {
+                flatten_next = true;
+            }
             continue;
         }
         // Field line: `field_name: Type,`
-        if let Some((field_part, _rest)) = t.split_once(':') {
+        if let Some((field_part, rest)) = t.split_once(':') {
             let field_name = field_part.trim().trim_start_matches("pub ").trim();
+            if flatten_next {
+                flatten_next = false;
+                if depth < 4
+                    && let Some(ty) = flattened_type_name(rest)
+                    && let Some(body) = struct_body(all, &format!("struct {ty} {{"))
+                {
+                    flags.extend(extract_flags_from_block(&body, all, depth + 1));
+                }
+                pending_docs.clear();
+                has_arg_long = false;
+                explicit_long = None;
+                continue;
+            }
             if has_arg_long && is_ident(field_name) {
                 let flag_name = explicit_long
                     .take()
@@ -243,6 +264,39 @@ fn extract_flags_from_block(lines: &[&str]) -> Vec<FlagSpec> {
     }
 
     flags
+}
+
+fn flattened_type_name(rest: &str) -> Option<String> {
+    let mut ty = rest.trim().trim_end_matches(',').trim();
+    if let Some(inner) = ty.strip_prefix("Box<").and_then(|s| s.strip_suffix('>')) {
+        ty = inner.trim();
+    }
+    is_ident(ty).then(|| ty.to_string())
+}
+
+fn struct_body<'a>(lines: &[&'a str], marker: &str) -> Option<Vec<&'a str>> {
+    let start = lines.iter().position(|l| {
+        let t = l.trim();
+        t.starts_with(marker)
+            || t.strip_prefix("pub ")
+                .is_some_and(|r| r.starts_with(marker))
+    })?;
+    let mut depth: i32 = 0;
+    let mut body = Vec::new();
+    for line in &lines[start..] {
+        for ch in line.chars() {
+            if ch == '{' {
+                depth += 1;
+            } else if ch == '}' {
+                depth -= 1;
+            }
+        }
+        body.push(*line);
+        if depth <= 0 {
+            break;
+        }
+    }
+    Some(body)
 }
 
 fn inspect_arg_attr(attr: &str, has_long: &mut bool, explicit_long: &mut Option<String>) {
@@ -414,6 +468,47 @@ mod tests {
         let join = find_cmd("join");
         assert!(join.flags.iter().any(|f| f.flag == "--url"));
         assert!(join.flags.iter().any(|f| f.flag == "--token"));
+    }
+
+    #[test]
+    fn expands_flattened_args_structs() {
+        let root = repo_root();
+        let src = fs::read_to_string(root.join(CLI_SOURCE_REL)).expect("read cli main.rs");
+        let manifest = parse_cli_source(&src).expect("parse cli source");
+        let serve = manifest
+            .commands
+            .iter()
+            .find(|c| c.name == "serve")
+            .expect("serve command");
+        for expected in [
+            "--oidc-issuer-url",
+            "--oidc-client-id",
+            "--oidc-username-claim",
+            "--oidc-username-prefix",
+            "--oidc-groups-claim",
+            "--oidc-groups-prefix",
+            "--oidc-required-claim",
+            "--oidc-ca-file",
+        ] {
+            assert!(
+                serve.flags.iter().any(|f| f.flag == expected),
+                "serve missing flattened {expected}"
+            );
+        }
+        let issuer = serve
+            .flags
+            .iter()
+            .position(|f| f.flag == "--oidc-issuer-url")
+            .expect("issuer flag");
+        let token = serve
+            .flags
+            .iter()
+            .position(|f| f.flag == "--k8s-token")
+            .expect("token flag");
+        assert!(
+            token < issuer,
+            "flattened flags keep their declaration order"
+        );
     }
 
     #[test]

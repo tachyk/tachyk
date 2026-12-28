@@ -68,6 +68,34 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(clap::Args, Debug)]
+struct OidcServeArgs {
+    /// OpenID Connect issuer URL for kubectl/API SSO JWT authentication (e.g. Entra ID, Okta, Keycloak, GitHub).
+    #[arg(long, env = "TACHYK_OIDC_ISSUER_URL")]
+    oidc_issuer_url: Option<String>,
+    /// Expected OpenID Connect client ID validated against the JWT aud claim.
+    #[arg(long, env = "TACHYK_OIDC_CLIENT_ID")]
+    oidc_client_id: Option<String>,
+    /// JWT claim mapped to the Kubernetes username (default: sub; commonly email).
+    #[arg(long, env = "TACHYK_OIDC_USERNAME_CLAIM", default_value = "sub")]
+    oidc_username_claim: String,
+    /// Optional prefix prepended to OIDC usernames (e.g. oidc:; "-" disables prefixing).
+    #[arg(long, env = "TACHYK_OIDC_USERNAME_PREFIX")]
+    oidc_username_prefix: Option<String>,
+    /// Optional JWT claim mapped to Kubernetes RBAC groups (string array or single string).
+    #[arg(long, env = "TACHYK_OIDC_GROUPS_CLAIM")]
+    oidc_groups_claim: Option<String>,
+    /// Optional prefix prepended to each OIDC group name (e.g. oidc:).
+    #[arg(long, env = "TACHYK_OIDC_GROUPS_PREFIX")]
+    oidc_groups_prefix: Option<String>,
+    /// Repeatable required JWT claim in key=value format that must match for authentication to succeed.
+    #[arg(long = "oidc-required-claim", env = "TACHYK_OIDC_REQUIRED_CLAIM")]
+    oidc_required_claims: Vec<String>,
+    /// Optional PEM CA certificate bundle for TLS verification against the OIDC provider.
+    #[arg(long, env = "TACHYK_OIDC_CA_FILE")]
+    oidc_ca_file: Option<PathBuf>,
+}
+
 #[derive(Subcommand, Debug)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
@@ -128,6 +156,9 @@ enum Commands {
         /// Optional static bearer tokens for the K8s HTTP shim in token=subject format (comma-separated).
         #[arg(long = "k8s-token", value_delimiter = ',')]
         k8s_tokens: Vec<String>,
+        /// OpenID Connect / SSO flags, boxed so `serve` stays close in size to the other subcommands.
+        #[command(flatten)]
+        oidc: Box<OidcServeArgs>,
         /// Cluster-wide IPv4 pod CIDR from which per-node pod CIDRs are carved.
         #[arg(long, env = "TACHYK_CLUSTER_CIDR", default_value = "10.244.0.0/16")]
         cluster_cidr: String,
@@ -953,6 +984,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             audit_log,
             k8s_http,
             k8s_tokens,
+            oidc,
             cluster_cidr,
             node_cidr_mask_size,
             cni,
@@ -1020,6 +1052,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 dry_run: remediation_dry_run,
                 ..Default::default()
             };
+            let OidcServeArgs {
+                oidc_issuer_url,
+                oidc_client_id,
+                oidc_username_claim,
+                oidc_username_prefix,
+                oidc_groups_claim,
+                oidc_groups_prefix,
+                oidc_required_claims,
+                oidc_ca_file,
+            } = *oidc;
             if wg_relay && !wg_auto_mesh {
                 return Err("--wg-relay requires --wg-auto-mesh".into());
             }
@@ -1057,6 +1099,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     extra_ro.push(p.clone());
                 }
                 if let Some(p) = &s3_credentials_file {
+                    extra_ro.push(p.clone());
+                }
+                if let Some(p) = &oidc_ca_file {
                     extra_ro.push(p.clone());
                 }
                 let mut extra_rw = Vec::new();
@@ -1331,12 +1376,50 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     spiffe_trust_domain.clone(),
                     parsed_spiffe_ttl,
                 )?);
-                let k8s_cfg = tachyk_compat::http_shim::HttpShimConfig {
-                    auth: k8s_rbac.map(|eng| tachyk_compat::http_shim::HttpAuthConfig {
+                let oidc_auth = match (&oidc_issuer_url, &oidc_client_id) {
+                    (Some(issuer), Some(client_id)) => {
+                        let mut required_claims = Vec::with_capacity(oidc_required_claims.len());
+                        for raw in &oidc_required_claims {
+                            required_claims
+                                .push(tachyk_security::OidcConfig::parse_required_claim(raw)?);
+                        }
+                        let mut oidc_cfg =
+                            tachyk_security::OidcConfig::new(issuer.clone(), client_id.clone());
+                        oidc_cfg.username_claim = oidc_username_claim.clone();
+                        oidc_cfg.username_prefix = oidc_username_prefix.clone();
+                        oidc_cfg.groups_claim = oidc_groups_claim.clone();
+                        oidc_cfg.groups_prefix = oidc_groups_prefix.clone();
+                        oidc_cfg.required_claims = required_claims;
+                        oidc_cfg.ca_file = oidc_ca_file.clone();
+                        Some(Arc::new(tachyk_security::OidcAuthenticator::new(oidc_cfg)?))
+                    }
+                    (Some(_), None) => {
+                        return Err(
+                            "--oidc-issuer-url requires --oidc-client-id to be specified".into(),
+                        );
+                    }
+                    (None, Some(_)) => {
+                        return Err(
+                            "--oidc-client-id requires --oidc-issuer-url to be specified".into(),
+                        );
+                    }
+                    (None, None) => None,
+                };
+                let effective_k8s_auth = if k8s_rbac.is_some() || oidc_auth.is_some() {
+                    let eng =
+                        k8s_rbac.unwrap_or_else(tachyk_security::RbacEngine::with_default_roles);
+                    let trust_remote_user = bearer_tokens.is_empty() && oidc_auth.is_none();
+                    Some(tachyk_compat::http_shim::HttpAuthConfig {
                         rbac: eng,
-                        trust_remote_user: bearer_tokens.is_empty(),
+                        trust_remote_user,
                         bearer_tokens,
-                    }),
+                        oidc: oidc_auth,
+                    })
+                } else {
+                    None
+                };
+                let k8s_cfg = tachyk_compat::http_shim::HttpShimConfig {
+                    auth: effective_k8s_auth,
                     wg_mesh: wg_mesh_registry.clone(),
                     multi_tenancy_isolation,
                     local_storage: tachyk_compat::storage::LocalStorageConfig {
