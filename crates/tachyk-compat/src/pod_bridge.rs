@@ -524,7 +524,79 @@ fn pod_effective_resource_requests(pod: &Value) -> (u64, u64) {
     (sum_cpu, sum_mem)
 }
 
-type NodeAllocatable = (Option<u64>, Option<u64>, Option<u64>);
+fn is_standard_k8s_resource(name: &str) -> bool {
+    matches!(name, "cpu" | "memory" | "pods" | "ephemeral-storage")
+        || name.starts_with("hugepages-")
+}
+
+fn parse_extended_resource_qty(val: &Value) -> Option<u64> {
+    match val {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+pub(crate) fn pod_effective_extended_resources(pod: &Value) -> BTreeMap<String, u64> {
+    let Some(spec) = pod.get("spec") else {
+        return BTreeMap::new();
+    };
+    let mut totals: BTreeMap<String, u64> = BTreeMap::new();
+    if let Some(containers) = spec.get("containers").and_then(Value::as_array) {
+        for c in containers {
+            let Some(res) = c.get("resources") else {
+                continue;
+            };
+            let mut per_container: BTreeMap<String, u64> = BTreeMap::new();
+            for field in ["requests", "limits"] {
+                if let Some(map) = res.get(field).and_then(Value::as_object) {
+                    for (k, v) in map {
+                        if !is_standard_k8s_resource(k)
+                            && let Some(qty) = parse_extended_resource_qty(v)
+                            && qty > 0
+                        {
+                            let slot = per_container.entry(k.clone()).or_insert(0);
+                            *slot = (*slot).max(qty);
+                        }
+                    }
+                }
+            }
+            for (k, qty) in per_container {
+                *totals.entry(k).or_insert(0) =
+                    totals.get(&k).copied().unwrap_or(0).saturating_add(qty);
+            }
+        }
+    }
+    if let Some(init_containers) = spec.get("initContainers").and_then(Value::as_array) {
+        for ic in init_containers {
+            let Some(res) = ic.get("resources") else {
+                continue;
+            };
+            for field in ["requests", "limits"] {
+                if let Some(map) = res.get(field).and_then(Value::as_object) {
+                    for (k, v) in map {
+                        if !is_standard_k8s_resource(k)
+                            && let Some(qty) = parse_extended_resource_qty(v)
+                            && qty > 0
+                        {
+                            let slot = totals.entry(k.clone()).or_insert(0);
+                            *slot = (*slot).max(qty);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    totals
+}
+
+#[derive(Debug, Clone, Default)]
+struct NodeAllocatable {
+    cpu: Option<u64>,
+    mem: Option<u64>,
+    pods: Option<u64>,
+    extended: BTreeMap<String, u64>,
+}
 
 fn node_allocatable_limits(node: &Value) -> NodeAllocatable {
     let alloc = node.get("status").and_then(|s| s.get("allocatable"));
@@ -543,7 +615,23 @@ fn node_allocatable_limits(node: &Value) -> NodeAllocatable {
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&v| v > 0);
-    (cpu, mem, pods)
+    let mut extended = BTreeMap::new();
+    if let Some(map) = alloc.and_then(Value::as_object) {
+        for (k, v) in map {
+            if !is_standard_k8s_resource(k)
+                && let Some(qty) = parse_extended_resource_qty(v)
+                && qty > 0
+            {
+                extended.insert(k.clone(), qty);
+            }
+        }
+    }
+    NodeAllocatable {
+        cpu,
+        mem,
+        pods,
+        extended,
+    }
 }
 
 fn node_matches_required_affinity(node: &Value, pod: &Value) -> bool {
@@ -904,6 +992,7 @@ struct BoundPodSummary {
     priority: i64,
     cpu_millis: u64,
     mem_bytes: u64,
+    extended_resources: BTreeMap<String, u64>,
     host_ports: Vec<HostPortClaim>,
     pod: Value,
 }
@@ -955,6 +1044,7 @@ fn collect_active_bound_pods_by_node(
             continue;
         }
         let (cpu_millis, mem_bytes) = pod_effective_resource_requests(&p);
+        let extended_resources = pod_effective_extended_resources(&p);
         let priority = p
             .get("spec")
             .and_then(|s| s.get("priority"))
@@ -972,6 +1062,7 @@ fn collect_active_bound_pods_by_node(
                 priority,
                 cpu_millis,
                 mem_bytes,
+                extended_resources,
                 host_ports,
                 pod: p,
             });
@@ -980,34 +1071,50 @@ fn collect_active_bound_pods_by_node(
 }
 
 fn node_fits_dynamic(
-    alloc: NodeAllocatable,
+    alloc: &NodeAllocatable,
     bound: &[BoundPodSummary],
     req_cpu: u64,
     req_mem: u64,
+    req_ext: &BTreeMap<String, u64>,
     req_ports: &[HostPortClaim],
-) -> Result<(), &'static str> {
+) -> Result<(), String> {
     let used_cpu: u64 = bound.iter().map(|b| b.cpu_millis).sum();
     let used_mem: u64 = bound.iter().map(|b| b.mem_bytes).sum();
     let used_pods = bound.len() as u64;
-    if let Some(max_cpu) = alloc.0
+    if let Some(max_cpu) = alloc.cpu
         && used_cpu.saturating_add(req_cpu) > max_cpu
     {
-        return Err("Insufficient cpu");
+        return Err("Insufficient cpu".to_string());
     }
-    if let Some(max_mem) = alloc.1
+    if let Some(max_mem) = alloc.mem
         && used_mem.saturating_add(req_mem) > max_mem
     {
-        return Err("Insufficient memory");
+        return Err("Insufficient memory".to_string());
     }
-    if let Some(max_pods) = alloc.2
+    if let Some(max_pods) = alloc.pods
         && used_pods.saturating_add(1) > max_pods
     {
-        return Err("Too many pods");
+        return Err("Too many pods".to_string());
+    }
+    for (res, &req) in req_ext {
+        if req == 0 {
+            continue;
+        }
+        let max_qty = alloc.extended.get(res).copied().unwrap_or(0);
+        let used_qty: u64 = bound
+            .iter()
+            .map(|b| b.extended_resources.get(res).copied().unwrap_or(0))
+            .sum();
+        if used_qty.saturating_add(req) > max_qty {
+            return Err(format!("Insufficient {res}"));
+        }
     }
     for rp in req_ports {
         for bp in bound {
             if bp.host_ports.iter().any(|hp| hp.conflicts_with(rp)) {
-                return Err("node(s) didn't have free ports for the requested pod ports");
+                return Err(
+                    "node(s) didn't have free ports for the requested pod ports".to_string()
+                );
             }
         }
     }
@@ -1050,6 +1157,7 @@ fn evaluate_scheduling_for_pod(
     }
 
     let (req_cpu, req_mem) = pod_effective_resource_requests(pod);
+    let req_ext = pod_effective_extended_resources(pod);
     let req_ports = extract_pod_host_ports(pod);
     let bound_by_node = collect_active_bound_pods_by_node(store, ns, name);
 
@@ -1076,10 +1184,10 @@ fn evaluate_scheduling_for_pod(
         }
         let alloc = node_allocatable_limits(node);
         let bound = bound_by_node.get(nname).map(Vec::as_slice).unwrap_or(&[]);
-        match node_fits_dynamic(alloc, bound, req_cpu, req_mem, &req_ports) {
+        match node_fits_dynamic(&alloc, bound, req_cpu, req_mem, &req_ext, &req_ports) {
             Ok(()) => fitting_candidates.push((bound.len(), nname.clone())),
             Err(reason) => {
-                failure_reasons.push(reason.to_string());
+                failure_reasons.push(reason);
                 static_candidates.push((nname.clone(), alloc));
             }
         }
@@ -1106,7 +1214,7 @@ fn evaluate_scheduling_for_pod(
     if preemption_policy != "Never" && !static_candidates.is_empty() {
         let mut best: Option<(i64, usize, String, Vec<BoundPodSummary>)> = None;
         for (nname, alloc) in &static_candidates {
-            if node_fits_dynamic(*alloc, &[], req_cpu, req_mem, &req_ports).is_err() {
+            if node_fits_dynamic(alloc, &[], req_cpu, req_mem, &req_ext, &req_ports).is_err() {
                 continue;
             }
             let bound = bound_by_node.get(nname).map(Vec::as_slice).unwrap_or(&[]);
@@ -1123,7 +1231,16 @@ fn evaluate_scheduling_for_pod(
                 .filter(|b| b.priority >= pod_priority)
                 .cloned()
                 .collect();
-            if node_fits_dynamic(*alloc, &higher_or_equal, req_cpu, req_mem, &req_ports).is_err() {
+            if node_fits_dynamic(
+                alloc,
+                &higher_or_equal,
+                req_cpu,
+                req_mem,
+                &req_ext,
+                &req_ports,
+            )
+            .is_err()
+            {
                 continue;
             }
             lower.sort_by_key(|b| {
@@ -1137,14 +1254,17 @@ fn evaluate_scheduling_for_pod(
             let mut victims = Vec::new();
             let mut remaining = bound.to_vec();
             for cand in lower {
-                if node_fits_dynamic(*alloc, &remaining, req_cpu, req_mem, &req_ports).is_ok() {
+                if node_fits_dynamic(alloc, &remaining, req_cpu, req_mem, &req_ext, &req_ports)
+                    .is_ok()
+                {
                     break;
                 }
                 remaining.retain(|r| r.store_key != cand.store_key);
                 victims.push(cand);
             }
             if !victims.is_empty()
-                && node_fits_dynamic(*alloc, &remaining, req_cpu, req_mem, &req_ports).is_ok()
+                && node_fits_dynamic(alloc, &remaining, req_cpu, req_mem, &req_ext, &req_ports)
+                    .is_ok()
             {
                 let max_prio = victims.iter().map(|v| v.priority).max().unwrap_or(i64::MIN);
                 let count = victims.len();
@@ -3032,6 +3152,7 @@ fn project_k8s_pod_to_native(
         env.insert("TACHYK_INIT_LAUNCH_JSON".to_string(), ij);
     }
 
+    let extended_resources = pod_effective_extended_resources(pod);
     let now = now_ns();
     let native_pod = Pod {
         namespace: ns.to_string(),
@@ -3050,6 +3171,7 @@ fn project_k8s_pod_to_native(
             restart_policy,
         },
         labels,
+        extended_resources,
         ..Pod::default()
     };
 

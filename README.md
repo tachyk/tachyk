@@ -312,6 +312,7 @@ cargo xtask docs-check  # documentation drift gate
 - [Built-in Local-Path CSI and VolumeSnapshots](docs/storage.md)
 - [Node Agent and Runtime](docs/node-agent.md)
 - [OCI Registry Mirror and Air-Gap Image Bundles](docs/registry-mirror.md)
+- [Zero-Config NVIDIA CDI & GPU Scheduling](docs/gpu.md) (pure-Rust CDI spec parser, host GPU auto-detection, MIG profile discovery, time-slicing, OCI runtime injection, and Prometheus metrics)
 - [Autoscaling (Pod HPA and Cluster Node Autoscaler)](docs/autoscaling.md)
 - [Security and Kubernetes Compatibility](docs/security-and-compat.md)
 - [Virtual Sub-Clusters (`tachyk cell` / Cells)](docs/cells.md) (sub-second isolated virtual Kubernetes control planes, auto-sleep with transparent wake-on-request proxy, instant hardlink snapshot/clone, and host-namespace workload syncing)

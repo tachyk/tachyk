@@ -205,7 +205,10 @@
         { "flag": "--image-store", "doc": "Container image rootfs storage driver: auto | composefs | overlayfs." },
         { "flag": "--registry-mirror", "doc": "Optional OCI registry mirror URL (e.g. http://10.0.0.1:5000) tried before upstream registries." },
         { "flag": "--local-storage-path", "doc": "Root directory for built-in local-path CSI persistent volumes and snapshots." },
-        { "flag": "--enable-local-csi", "doc": "Enable built-in local-path CSI driver and default StorageClass/VolumeSnapshotClass (enabled by default)." }
+        { "flag": "--enable-local-csi", "doc": "Enable built-in local-path CSI driver and default StorageClass/VolumeSnapshotClass (enabled by default)." },
+        { "flag": "--enable-gpu-cdi", "doc": "Enable zero-config NVIDIA CDI and host GPU auto-detection (true by default)." },
+        { "flag": "--gpu-cdi-dir", "doc": "Additional or override CDI specification directories (defaults to /etc/cdi and /var/run/cdi)." },
+        { "flag": "--gpu-time-slicing-replicas", "doc": "Number of logical schedulable GPU replicas per physical GPU for time-slicing (default 1)." }
       ]
     },
     {
@@ -277,6 +280,9 @@
         { "flag": "--registry-mirror", "doc": "Optional OCI registry mirror URL (e.g. http://10.0.0.1:5000) tried before upstream registries." },
         { "flag": "--local-storage-path", "doc": "Root directory for built-in local-path CSI persistent volumes and snapshots." },
         { "flag": "--enable-local-csi", "doc": "Enable built-in local-path CSI driver and default StorageClass/VolumeSnapshotClass (enabled by default)." },
+        { "flag": "--enable-gpu-cdi", "doc": "Enable zero-config NVIDIA CDI and host GPU auto-detection (true by default)." },
+        { "flag": "--gpu-cdi-dir", "doc": "Additional or override CDI specification directories (defaults to /etc/cdi and /var/run/cdi)." },
+        { "flag": "--gpu-time-slicing-replicas", "doc": "Number of logical schedulable GPU replicas per physical GPU for time-slicing (default 1)." },
         { "flag": "--peer", "doc": "Existing Raft cluster peer address (host:port) to send the join RPC to." },
         { "flag": "--node-id", "doc": "Unique numeric Raft node ID for the joining node." },
         { "flag": "--raft-addr", "doc": "Raft listen address of the joining node (defaults to <node-ip>:<7500+node_id>)." }
