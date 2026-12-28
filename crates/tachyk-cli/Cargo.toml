@@ -16,6 +16,9 @@ fips-module = ["fips", "tachyk-security/fips-module", "tachyk-api/fips-module", 
 
 [dependencies]
 base64.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 bytes.workspace = true
 clap.workspace = true
 crc32fast.workspace = true
