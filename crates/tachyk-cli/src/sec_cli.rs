@@ -675,116 +675,6 @@ pub async fn run_bench_security(
     Ok(())
 }
 
-#[cfg(test)]
-mod secrets_cli_tests {
-    use super::*;
-
-    #[test]
-    fn cli_secrets_keygen_status_and_rotate_end_to_end() {
-        let dir = TempDir::new().unwrap();
-        let data_dir = dir.path().join("data");
-        let key_v1 = dir.path().join("kek-v1.key");
-        let key_v2 = dir.path().join("kek-v2.key");
-        let cfg_v1 = dir.path().join("enc-v1.yaml");
-        let cfg_v2 = dir.path().join("enc-v2.yaml");
-
-        // 1. Keygen v1 + config
-        run_secrets_cmd(
-            &data_dir,
-            SecretsCmd::Keygen {
-                out: key_v1.clone(),
-                cipher: "aes-256-gcm".into(),
-                key_id: "key-v1".into(),
-                write_config: Some(cfg_v1.clone()),
-            },
-        )
-        .unwrap();
-        assert!(key_v1.exists());
-        assert!(cfg_v1.exists());
-
-        // 2. Write a legacy plaintext secret into the store
-        {
-            let store = Store::open(&data_dir, StoreConfig::default()).unwrap();
-            store
-                .put(
-                    b"k8s/v1/secrets/default/db-pass".as_slice(),
-                    br#"{"kind":"Secret","data":{"pw":"Q0xJX1RFU1RfU0VDUkVU"}}"#.as_slice(),
-                )
-                .unwrap();
-            store.flush().unwrap();
-        }
-
-        // 3. Status shows 1 plaintext secret before rotation
-        run_secrets_cmd(
-            &data_dir,
-            SecretsCmd::Status {
-                encryption_provider_config: Some(cfg_v1.clone()),
-                secrets_encryption_key_file: None,
-                json: true,
-            },
-        )
-        .unwrap();
-
-        // 4. Rotate plaintext -> key-v1
-        run_secrets_cmd(
-            &data_dir,
-            SecretsCmd::Rotate {
-                encryption_provider_config: Some(cfg_v1.clone()),
-                secrets_encryption_key_file: None,
-                json: false,
-            },
-        )
-        .unwrap();
-
-        // 5. Keygen v2 and build rotation config (key-v2 primary, key-v1 fallback)
-        run_secrets_cmd(
-            &data_dir,
-            SecretsCmd::Keygen {
-                out: key_v2.clone(),
-                cipher: "aes-256-gcm".into(),
-                key_id: "key-v2".into(),
-                write_config: None,
-            },
-        )
-        .unwrap();
-        let yaml_v2 = format!(
-            "apiVersion: apiserver.config.k8s.io/v1\nkind: EncryptionConfiguration\nresources:\n  - resources:\n      - secrets\n    providers:\n      - aesgcm:\n          keys:\n            - name: key-v2\n              secretFile: {}\n            - name: key-v1\n              secretFile: {}\n      - identity: {{}}\n",
-            key_v2.display(),
-            key_v1.display()
-        );
-        fs::write(&cfg_v2, yaml_v2).unwrap();
-
-        // 6. Rotate key-v1 -> key-v2
-        run_secrets_cmd(
-            &data_dir,
-            SecretsCmd::Rotate {
-                encryption_provider_config: Some(cfg_v2.clone()),
-                secrets_encryption_key_file: None,
-                json: true,
-            },
-        )
-        .unwrap();
-
-        // 7. Verify secret reads back identically with key-v2 only
-        let enc_v2_only =
-            SecretsEncryptor::from_key_file(&key_v2, "key-v2", CipherSuite::Aes256Gcm).unwrap();
-        let store = Store::open(
-            &data_dir,
-            StoreConfig {
-                secrets_encryptor: Some(Arc::new(enc_v2_only)),
-                ..StoreConfig::default()
-            },
-        )
-        .unwrap();
-        let got = store.get(b"k8s/v1/secrets/default/db-pass").unwrap();
-        assert!(String::from_utf8_lossy(&got.value).contains("Q0xJX1RFU1RfU0VDUkVU"));
-        let status = store.secrets_encryption_status();
-        assert_eq!(status.encrypted_count, 1);
-        assert_eq!(status.plaintext_count, 0);
-        assert_eq!(status.by_key_id.get("key-v2"), Some(&1));
-    }
-}
-
 #[derive(Subcommand, Debug)]
 pub enum SpiffeCmd {
     /// Inspect an issued SPIFFE X.509-SVID and JWT-SVID for a Kubernetes workload identity (never prints private keys or raw tokens).
@@ -910,4 +800,114 @@ pub fn run_spiffe_cmd(data_dir: &Path, cmd: SpiffeCmd) -> Result<(), Box<dyn std
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod secrets_cli_tests {
+    use super::*;
+
+    #[test]
+    fn cli_secrets_keygen_status_and_rotate_end_to_end() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        let key_v1 = dir.path().join("kek-v1.key");
+        let key_v2 = dir.path().join("kek-v2.key");
+        let cfg_v1 = dir.path().join("enc-v1.yaml");
+        let cfg_v2 = dir.path().join("enc-v2.yaml");
+
+        // 1. Keygen v1 + config
+        run_secrets_cmd(
+            &data_dir,
+            SecretsCmd::Keygen {
+                out: key_v1.clone(),
+                cipher: "aes-256-gcm".into(),
+                key_id: "key-v1".into(),
+                write_config: Some(cfg_v1.clone()),
+            },
+        )
+        .unwrap();
+        assert!(key_v1.exists());
+        assert!(cfg_v1.exists());
+
+        // 2. Write a legacy plaintext secret into the store
+        {
+            let store = Store::open(&data_dir, StoreConfig::default()).unwrap();
+            store
+                .put(
+                    b"k8s/v1/secrets/default/db-pass".as_slice(),
+                    br#"{"kind":"Secret","data":{"pw":"Q0xJX1RFU1RfU0VDUkVU"}}"#.as_slice(),
+                )
+                .unwrap();
+            store.flush().unwrap();
+        }
+
+        // 3. Status shows 1 plaintext secret before rotation
+        run_secrets_cmd(
+            &data_dir,
+            SecretsCmd::Status {
+                encryption_provider_config: Some(cfg_v1.clone()),
+                secrets_encryption_key_file: None,
+                json: true,
+            },
+        )
+        .unwrap();
+
+        // 4. Rotate plaintext -> key-v1
+        run_secrets_cmd(
+            &data_dir,
+            SecretsCmd::Rotate {
+                encryption_provider_config: Some(cfg_v1.clone()),
+                secrets_encryption_key_file: None,
+                json: false,
+            },
+        )
+        .unwrap();
+
+        // 5. Keygen v2 and build rotation config (key-v2 primary, key-v1 fallback)
+        run_secrets_cmd(
+            &data_dir,
+            SecretsCmd::Keygen {
+                out: key_v2.clone(),
+                cipher: "aes-256-gcm".into(),
+                key_id: "key-v2".into(),
+                write_config: None,
+            },
+        )
+        .unwrap();
+        let yaml_v2 = format!(
+            "apiVersion: apiserver.config.k8s.io/v1\nkind: EncryptionConfiguration\nresources:\n  - resources:\n      - secrets\n    providers:\n      - aesgcm:\n          keys:\n            - name: key-v2\n              secretFile: {}\n            - name: key-v1\n              secretFile: {}\n      - identity: {{}}\n",
+            key_v2.display(),
+            key_v1.display()
+        );
+        fs::write(&cfg_v2, yaml_v2).unwrap();
+
+        // 6. Rotate key-v1 -> key-v2
+        run_secrets_cmd(
+            &data_dir,
+            SecretsCmd::Rotate {
+                encryption_provider_config: Some(cfg_v2.clone()),
+                secrets_encryption_key_file: None,
+                json: true,
+            },
+        )
+        .unwrap();
+
+        // 7. Verify secret reads back identically with key-v2 only
+        let enc_v2_only =
+            SecretsEncryptor::from_key_file(&key_v2, "key-v2", CipherSuite::Aes256Gcm).unwrap();
+        let store = Store::open(
+            &data_dir,
+            StoreConfig {
+                secrets_encryptor: Some(Arc::new(enc_v2_only)),
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+        let got = store.get(b"k8s/v1/secrets/default/db-pass").unwrap();
+        assert!(String::from_utf8_lossy(&got.value).contains("Q0xJX1RFU1RfU0VDUkVU"));
+        let status = store.secrets_encryption_status();
+        assert_eq!(status.encrypted_count, 1);
+        assert_eq!(status.plaintext_count, 0);
+        assert_eq!(status.by_key_id.get("key-v2"), Some(&1));
+    }
 }
