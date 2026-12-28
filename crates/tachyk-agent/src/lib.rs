@@ -5,6 +5,7 @@ pub mod env;
 pub mod gpu;
 pub mod idmap;
 pub mod metrics;
+pub mod node_problem_detector;
 pub mod oci_image;
 pub mod overlay_sync;
 pub mod probes;
@@ -101,6 +102,8 @@ pub struct AgentConfig {
     pub registry_mirror: Option<String>,
     /// Zero-config NVIDIA CDI / GPU auto-detection and time-slicing settings.
     pub gpu: gpu::GpuConfig,
+    /// Built-in Node Problem Detector configuration.
+    pub node_problem_detector: node_problem_detector::NodeProblemDetectorConfig,
 }
 
 impl Default for AgentConfig {
@@ -125,6 +128,7 @@ impl Default for AgentConfig {
             image_store: composefs::ImageStoreMode::Auto,
             registry_mirror: None,
             gpu: gpu::GpuConfig::default(),
+            node_problem_detector: node_problem_detector::NodeProblemDetectorConfig::default(),
         }
     }
 }
@@ -384,9 +388,18 @@ impl NodeAgent {
     /// Registers or refreshes this Node in `tachyk serve`.
     pub async fn register_node(&self) -> Result<(), AgentError> {
         let mut cli = Client::connect(&self.cfg.endpoint).await?;
-        let node = self.build_node_object();
+        let mut node = self.build_node_object();
+        let key = node_key(&node.name);
+        if let Ok(Some(existing_entry)) = cli.get(key.as_bytes()).await
+            && let Ok(existing) = Node::decode(&existing_entry.value)
+        {
+            node.taints = existing.taints;
+            for (k, v) in existing.labels {
+                node.labels.entry(k).or_insert(v);
+            }
+        }
         cli.put(
-            node_key(&node.name).as_bytes(),
+            key.as_bytes(),
             &node.encode(),
             self.cfg.durable_status_updates,
         )
@@ -424,6 +437,39 @@ impl NodeAgent {
         let exec_node_name = self.cfg.node_name.clone();
         let exec_relay_handle = tokio::spawn(async move {
             run_remote_exec_relay_loop(exec_endpoint, exec_node_name, exec_stop_rx).await;
+        });
+
+        let npd_stop_rx = hb_stop_tx.subscribe();
+        let npd_cfg = self.cfg.node_problem_detector.clone();
+        let npd_endpoint = self.cfg.endpoint.clone();
+        let npd_node_name = self.cfg.node_name.clone();
+        let npd_durable = self.cfg.durable_status_updates;
+        let npd_handle = tokio::spawn(async move {
+            if !npd_cfg.enabled {
+                return;
+            }
+            let interval = npd_cfg.check_interval.max(Duration::from_secs(1));
+            let mut detector =
+                node_problem_detector::NodeProblemDetector::new(npd_node_name.clone(), npd_cfg);
+            let source = node_problem_detector::HostProblemProbeSource;
+            let mut stop_rx = npd_stop_rx;
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break,
+                    _ = ticker.tick() => {
+                        let report = detector.evaluate(&source);
+                        if let Ok(payload) = serde_json::to_vec(&report)
+                            && let Ok(mut cli) = Client::connect(&npd_endpoint).await
+                        {
+                            let key = node_problem_detector::node_health_key(&npd_node_name);
+                            let _ = cli.put(key.as_bytes(), &payload, npd_durable).await;
+                        }
+                    }
+                }
+            }
         });
 
         tokio::pin!(shutdown);
@@ -505,6 +551,7 @@ impl NodeAgent {
         let _ = hb_stop_tx.send(true);
         let _ = hb_handle.await;
         let _ = exec_relay_handle.await;
+        let _ = npd_handle.await;
         self.stop_all_pods().await;
         Ok(())
     }
