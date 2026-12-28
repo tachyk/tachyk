@@ -8,6 +8,7 @@ pub mod metrics;
 pub mod node_problem_detector;
 pub mod oci_image;
 pub mod overlay_sync;
+pub mod pod_netns;
 pub mod probes;
 pub mod psi_eviction;
 pub mod registry_mirror;
@@ -710,7 +711,23 @@ impl NodeAgent {
             guard.remove(&key);
         }
 
-        if let Some(ref runner) = self.external_cni {
+        let is_host_network = pod
+            .runtime_spec
+            .env
+            .get("TACHYK_HOST_NETWORK")
+            .is_some_and(|v| v == "true");
+
+        if is_host_network {
+            if pod.pod_ip.is_none() {
+                pod.pod_ip = Some(
+                    self.cfg
+                        .overlay
+                        .node_ip
+                        .map(|ip| ip.to_string())
+                        .unwrap_or_else(detect_node_ip),
+                );
+            }
+        } else if let Some(ref runner) = self.external_cni {
             // External CNI mode (--cni=external): delegate pod networking to external CNI 1.0.0
             // plugins and never allocate from built-in IPAM.
             if pod.pod_ip.is_none() {
@@ -727,7 +744,7 @@ impl NodeAgent {
                 );
                 let inv = tachyk_net::cni::CniInvocation::for_k8s_pod(
                     key.clone(),
-                    netns_path,
+                    netns_path.clone(),
                     "eth0",
                     pod.name.clone(),
                     pod.namespace.clone(),
@@ -739,6 +756,11 @@ impl NodeAgent {
                     Ok(Ok(cni_res)) => {
                         if let Some(ip) = cni_res.primary_ip() {
                             pod.pod_ip = Some(ip.to_string());
+                        }
+                        if std::path::Path::new(&netns_path).exists() {
+                            pod.runtime_spec
+                                .env
+                                .insert(crate::pod_netns::POD_NETNS_ENV.to_string(), netns_path);
                         }
                         self.external_cni_results
                             .lock()
@@ -757,24 +779,58 @@ impl NodeAgent {
                     }
                 }
             }
-        } else if self.overlay_mode.is_enabled() && pod.pod_ip.is_none() {
-            // Built-in tachyk-net mode with overlay enabled: allocate from this node's pod CIDR.
-            match self.pod_ipam.allocator().allocate(&key) {
-                Ok(ip) => {
-                    tachyk_net::cni::record_cni_operation(
-                        tachyk_net::cni::CniMode::Builtin,
-                        tachyk_net::cni::CniCommand::Add,
-                        true,
-                    );
-                    pod.pod_ip = Some(ip.to_string());
+        } else if self.overlay_mode.is_enabled() {
+            // Built-in tachyk-net mode with overlay enabled: allocate from this node's pod CIDR
+            // and create an isolated Linux network namespace + veth attached to tachyk-br0.
+            let allocated_ip = if let Some(ref existing) = pod.pod_ip {
+                existing.parse::<std::net::Ipv4Addr>().ok()
+            } else {
+                match self.pod_ipam.allocator().allocate(&key) {
+                    Ok(ip) => {
+                        tachyk_net::cni::record_cni_operation(
+                            tachyk_net::cni::CniMode::Builtin,
+                            tachyk_net::cni::CniCommand::Add,
+                            true,
+                        );
+                        pod.pod_ip = Some(ip.to_string());
+                        Some(ip)
+                    }
+                    Err(err) => {
+                        tachyk_net::cni::record_cni_operation(
+                            tachyk_net::cni::CniMode::Builtin,
+                            tachyk_net::cni::CniCommand::Add,
+                            false,
+                        );
+                        eprintln!("tachyk-agent [WARN] pod={key} stage=ipam error={err}");
+                        None
+                    }
                 }
-                Err(err) => {
-                    tachyk_net::cni::record_cni_operation(
-                        tachyk_net::cni::CniMode::Builtin,
-                        tachyk_net::cni::CniCommand::Add,
-                        false,
-                    );
-                    eprintln!("tachyk-agent [WARN] pod={key} stage=ipam error={err}");
+            };
+            if let Some(ip) = allocated_ip {
+                let cidr = if self.pod_ipam.is_node_assigned() {
+                    self.pod_ipam.pod_cidr()
+                } else {
+                    let o = ip.octets();
+                    format!("{}.{}.{}.0/24", o[0], o[1], o[2])
+                };
+                let key_net = key.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::pod_netns::setup_builtin_pod_netns(&key_net, ip, &cidr)
+                })
+                .await
+                {
+                    Ok(Ok(Some(netns_path))) => {
+                        pod.runtime_spec
+                            .env
+                            .insert(crate::pod_netns::POD_NETNS_ENV.to_string(), netns_path);
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(err)) => {
+                        eprintln!("tachyk-agent [WARN] pod={key} stage=pod-netns error={err}");
+                    }
+                    Err(err) => {
+                        eprintln!("tachyk-agent [WARN] pod={key} stage=pod-netns join_error={err}");
+                    }
                 }
             }
         }
@@ -960,13 +1016,19 @@ impl NodeAgent {
                 })
                 .await;
             }
-        } else if self.overlay_mode.is_enabled() && self.pod_ipam.allocator().release(key).is_some()
-        {
-            tachyk_net::cni::record_cni_operation(
-                tachyk_net::cni::CniMode::Builtin,
-                tachyk_net::cni::CniCommand::Del,
-                true,
-            );
+        } else if self.overlay_mode.is_enabled() {
+            let key_net = key.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::pod_netns::teardown_builtin_pod_netns(&key_net);
+            })
+            .await;
+            if self.pod_ipam.allocator().release(key).is_some() {
+                tachyk_net::cni::record_cni_operation(
+                    tachyk_net::cni::CniMode::Builtin,
+                    tachyk_net::cni::CniCommand::Del,
+                    true,
+                );
+            }
         }
         if let Some(rest) = key.strip_prefix("pods/")
             && let Some((ns, name)) = rest.split_once('/')
@@ -1347,6 +1409,7 @@ impl NodeAgent {
                     "TACHYK_VOLUMES_JSON",
                     "TACHYK_HOST_ALIASES_JSON",
                     "TACHYK_HOST_NETWORK",
+                    "TACHYK_POD_NETNS_PATH",
                     "TACHYK_DNS_CONFIG_JSON",
                 ] {
                     if let Some(v) = pod.runtime_spec.env.get(passthrough) {
@@ -1430,6 +1493,14 @@ impl NodeAgent {
                     if let Some((bin, cid, oci_root)) = &oci_cleanup {
                         lifecycle_cfg.rewrite_exec_for_oci(bin, Some(oci_root.as_path()), cid);
                     }
+                    if c_pod
+                        .runtime_spec
+                        .env
+                        .contains_key(crate::pod_netns::POD_NETNS_ENV)
+                        && let Some(ref ip) = c_pod.pod_ip
+                    {
+                        lifecycle_cfg.rewrite_loopback_host(ip);
+                    }
                     if let Some(post_start) = lifecycle_cfg.post_start.clone() {
                         tokio::spawn(async move {
                             let _ =
@@ -1444,6 +1515,14 @@ impl NodeAgent {
                         .unwrap_or_default();
                     if let Some((bin, cid, oci_root)) = &oci_cleanup {
                         probe_cfg.rewrite_exec_for_oci(bin, Some(oci_root.as_path()), cid);
+                    }
+                    if c_pod
+                        .runtime_spec
+                        .env
+                        .contains_key(crate::pod_netns::POD_NETNS_ENV)
+                        && let Some(ref ip) = c_pod.pod_ip
+                    {
+                        probe_cfg.rewrite_loopback_host(ip);
                     }
                     let startup_spec = probe_cfg.startup.clone();
                     let mut sidecar_started = startup_spec.is_none();
@@ -1936,6 +2015,7 @@ impl NodeAgent {
                         "TACHYK_VOLUMES_JSON",
                         "TACHYK_HOST_ALIASES_JSON",
                         "TACHYK_HOST_NETWORK",
+                        "TACHYK_POD_NETNS_PATH",
                         "TACHYK_DNS_CONFIG_JSON",
                     ] {
                         if let Some(val) = c_pod.runtime_spec.env.get(pod_key_env) {
@@ -2014,6 +2094,14 @@ impl NodeAgent {
                     if let Some((bin, cid, oci_root)) = &oci_cleanup {
                         lifecycle_cfg.rewrite_exec_for_oci(bin, Some(oci_root.as_path()), cid);
                     }
+                    if c_pod
+                        .runtime_spec
+                        .env
+                        .contains_key(crate::pod_netns::POD_NETNS_ENV)
+                        && let Some(ref ip) = c_pod.pod_ip
+                    {
+                        lifecycle_cfg.rewrite_loopback_host(ip);
+                    }
                     if let Some(post_start) = lifecycle_cfg.post_start.clone() {
                         tokio::spawn(async move {
                             let _ =
@@ -2029,6 +2117,14 @@ impl NodeAgent {
                         .unwrap_or_default();
                     if let Some((bin, cid, oci_root)) = &oci_cleanup {
                         probe_cfg.rewrite_exec_for_oci(bin, Some(oci_root.as_path()), cid);
+                    }
+                    if c_pod
+                        .runtime_spec
+                        .env
+                        .contains_key(crate::pod_netns::POD_NETNS_ENV)
+                        && let Some(ref ip) = c_pod.pod_ip
+                    {
+                        probe_cfg.rewrite_loopback_host(ip);
                     }
                     let has_probes = probe_cfg.startup.is_some()
                         || probe_cfg.liveness.is_some()
@@ -2448,6 +2544,7 @@ impl NodeAgent {
                                                 "TACHYK_VOLUMES_JSON",
                                                 "TACHYK_HOST_ALIASES_JSON",
                                                 "TACHYK_HOST_NETWORK",
+                                                "TACHYK_POD_NETNS_PATH",
                                                 "TACHYK_DNS_CONFIG_JSON",
                                             ] {
                                                 if let Some(val) = e_pod.runtime_spec.env.get(pod_key_env) {
@@ -2846,6 +2943,14 @@ impl NodeAgent {
             if let Some((bin, cid, oci_root)) = &oci_cleanup {
                 lifecycle_cfg.rewrite_exec_for_oci(bin, Some(oci_root.as_path()), cid);
             }
+            if pod
+                .runtime_spec
+                .env
+                .contains_key(crate::pod_netns::POD_NETNS_ENV)
+                && let Some(ref ip) = pod.pod_ip
+            {
+                lifecycle_cfg.rewrite_loopback_host(ip);
+            }
             if let Some(post_start) = lifecycle_cfg.post_start.clone() {
                 tokio::spawn(async move {
                     let _ = execute_post_start_hook(&post_start, Duration::from_secs(10)).await;
@@ -2861,6 +2966,14 @@ impl NodeAgent {
                 .unwrap_or_default();
             if let Some((bin, cid, oci_root)) = &oci_cleanup {
                 probe_cfg.rewrite_exec_for_oci(bin, Some(oci_root.as_path()), cid);
+            }
+            if pod
+                .runtime_spec
+                .env
+                .contains_key(crate::pod_netns::POD_NETNS_ENV)
+                && let Some(ref ip) = pod.pod_ip
+            {
+                probe_cfg.rewrite_loopback_host(ip);
             }
             let has_probes = probe_cfg.startup.is_some()
                 || probe_cfg.liveness.is_some()

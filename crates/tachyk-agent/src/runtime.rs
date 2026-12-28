@@ -485,6 +485,7 @@ const INTERNAL_CONTROL_ENV_KEYS: &[&str] = &[
     "TACHYK_TERM_MSG_POLICY",
     "TACHYK_DNS_CONFIG_JSON",
     "TACHYK_HOST_NETWORK",
+    "TACHYK_POD_NETNS_PATH",
     "TACHYK_LIFECYCLE_JSON",
     "TACHYK_CONTAINER_STDIN",
     "TACHYK_CDI_INJECTION_JSON",
@@ -1885,6 +1886,18 @@ pub fn build_oci_config_json(
         r#"      { "type": "uts" }"#.to_string(),
         r#"      { "type": "mount" }"#.to_string(),
     ];
+    if !is_host_network
+        && let Some(netns_path) = pod
+            .runtime_spec
+            .env
+            .get(crate::pod_netns::POD_NETNS_ENV)
+            .filter(|p| !p.is_empty() && Path::new(p.as_str()).exists())
+    {
+        namespaces.push(format!(
+            r#"      {{ "type": "network", "path": {} }}"#,
+            json_escape(netns_path)
+        ));
+    }
     if euid == 0 {
         namespaces.push(r#"      { "type": "cgroup" }"#.to_string());
         mounts.push(
