@@ -318,6 +318,7 @@ cargo xtask docs-check  # documentation drift gate
 - [Autoscaling (Pod HPA and Cluster Node Autoscaler)](docs/autoscaling.md)
 - [Security and Kubernetes Compatibility](docs/security-and-compat.md)
 - [Virtual Sub-Clusters (`tachyk cell` / Cells)](docs/cells.md) (sub-second isolated virtual Kubernetes control planes, auto-sleep with transparent wake-on-request proxy, instant hardlink snapshot/clone, and host-namespace workload syncing)
+- [Browser Playground (`tachyk playground serve`)](docs/playground.md) (ephemeral per-session Cells behind an embedded web UI, allowlisted kubectl-compatible commands, live cluster explorer, rate limits, and TTL cleanup)
 - [Strict Multi-Tenancy Enforcement](docs/multi-tenancy.md) (`ResourceQuota`, `LimitRange`, Pod Security Standards, `--multi-tenancy-isolation`, and `tachyk tenant create`)
 - [Secrets Encryption at Rest](docs/secrets-encryption.md) (per-secret envelope encryption, `EncryptionConfiguration`, KMS v2 UDS provider, and zero-downtime key rotation)
 - [Encrypted S3 Backup and Disaster Recovery](docs/backup-restore.md) (pure-Rust SigV4 S3 client, client-side AEAD encryption, scheduled backups, retention pruning, and verified restore)

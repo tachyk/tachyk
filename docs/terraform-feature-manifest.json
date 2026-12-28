@@ -111,6 +111,11 @@
       "flags": []
     },
     {
+      "name": "playground",
+      "doc": "Serve the browser-based Kubernetes playground backed by ephemeral per-session Cells.",
+      "flags": []
+    },
+    {
       "name": "tenant",
       "doc": "Provision and manage isolated multi-tenant namespaces.",
       "flags": []
