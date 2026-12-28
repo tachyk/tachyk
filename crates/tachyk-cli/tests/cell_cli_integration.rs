@@ -94,6 +94,11 @@ fn tachyk_cell_cli_lifecycle_end_to_end() {
         .expect("run cell kubeconfig");
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("tachyk-cell-alpha-clone"));
+    let kubeconfig: serde_json::Value =
+        serde_saphyr::from_slice(&out.stdout).expect("cell kubeconfig output must be valid YAML");
+    assert_eq!(kubeconfig["apiVersion"], "v1");
+    assert_eq!(kubeconfig["kind"], "Config");
+    assert_eq!(kubeconfig["current-context"], "tachyk-cell-alpha-clone");
 
     // 6. Cleanly remove both cells.
     for name in ["alpha", "alpha-clone"] {

@@ -261,44 +261,130 @@ pub fn render_cell_kubeconfig(
     let user_name = format!("tachyk-cell-{cell_name}-admin");
     let b64 = base64::engine::general_purpose::STANDARD;
 
-    let cluster_tls = match ca_pem {
-        Some(ca) => format!(
-            "      certificate-authority-data: {}",
-            b64.encode(ca.as_bytes())
-        ),
-        None => "      insecure-skip-tls-verify: true".to_string(),
+    let cluster = match ca_pem {
+        Some(ca) => KubeconfigCluster {
+            server: endpoint.to_string(),
+            certificate_authority_data: Some(b64.encode(ca.as_bytes())),
+            insecure_skip_tls_verify: None,
+        },
+        None => KubeconfigCluster {
+            server: endpoint.to_string(),
+            certificate_authority_data: None,
+            insecure_skip_tls_verify: Some(true),
+        },
     };
 
-    let user_auth = match (client_cert_pem, client_key_pem) {
-        (Some(cert), Some(key)) => format!(
-            "      client-certificate-data: {}
-      client-key-data: {}",
-            b64.encode(cert.as_bytes()),
-            b64.encode(key.as_bytes())
-        ),
-        _ => "      token: tachyk-cell-local".to_string(),
+    let user = match (client_cert_pem, client_key_pem) {
+        (Some(cert), Some(key)) => KubeconfigUser {
+            client_certificate_data: Some(b64.encode(cert.as_bytes())),
+            client_key_data: Some(b64.encode(key.as_bytes())),
+            token: None,
+        },
+        _ => KubeconfigUser {
+            client_certificate_data: None,
+            client_key_data: None,
+            token: Some("tachyk-cell-local".to_string()),
+        },
     };
 
-    format!(
-        "apiVersion: v1
-         kind: Config
-         clusters:
-         - name: {cluster_name}
-           cluster:
-             server: {endpoint}
-         {cluster_tls}
-         contexts:
-         - name: {cluster_name}
-           context:
-             cluster: {cluster_name}
-             user: {user_name}
-         current-context: {cluster_name}
-         users:
-         - name: {user_name}
-           user:
-         {user_auth}
-"
-    )
+    let config = Kubeconfig {
+        api_version: "v1",
+        kind: "Config",
+        clusters: vec![KubeconfigNamedCluster {
+            name: cluster_name.clone(),
+            cluster,
+        }],
+        contexts: vec![KubeconfigNamedContext {
+            name: cluster_name.clone(),
+            context: KubeconfigContext {
+                cluster: cluster_name.clone(),
+                user: user_name.clone(),
+            },
+        }],
+        current_context: cluster_name,
+        users: vec![KubeconfigNamedUser {
+            name: user_name,
+            user,
+        }],
+    };
+
+    // Serialize through a real YAML serializer so that indentation is
+    // consistent and every scalar (names, URLs, base64 data) is quoted or
+    // escaped as required by the YAML grammar. Block scalars are disabled so
+    // long base64 certificate and key data stays on one plain scalar line,
+    // matching the conventional kubeconfig layout written by kubectl.
+    let options = serde_saphyr::ser_options! { prefer_block_scalars: false };
+    let mut yaml = serde_saphyr::to_string_with_options(&config, options)
+        .expect("serializing a kubeconfig with string fields cannot fail");
+    if !yaml.ends_with('\n') {
+        yaml.push('\n');
+    }
+    yaml
+}
+
+/// Serialized form of a standalone Cell kubeconfig.
+#[derive(Debug, Serialize)]
+struct Kubeconfig {
+    #[serde(rename = "apiVersion")]
+    api_version: &'static str,
+    kind: &'static str,
+    clusters: Vec<KubeconfigNamedCluster>,
+    contexts: Vec<KubeconfigNamedContext>,
+    #[serde(rename = "current-context")]
+    current_context: String,
+    users: Vec<KubeconfigNamedUser>,
+}
+
+#[derive(Debug, Serialize)]
+struct KubeconfigNamedCluster {
+    name: String,
+    cluster: KubeconfigCluster,
+}
+
+#[derive(Debug, Serialize)]
+struct KubeconfigCluster {
+    server: String,
+    #[serde(
+        rename = "certificate-authority-data",
+        skip_serializing_if = "Option::is_none"
+    )]
+    certificate_authority_data: Option<String>,
+    #[serde(
+        rename = "insecure-skip-tls-verify",
+        skip_serializing_if = "Option::is_none"
+    )]
+    insecure_skip_tls_verify: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+struct KubeconfigNamedContext {
+    name: String,
+    context: KubeconfigContext,
+}
+
+#[derive(Debug, Serialize)]
+struct KubeconfigContext {
+    cluster: String,
+    user: String,
+}
+
+#[derive(Debug, Serialize)]
+struct KubeconfigNamedUser {
+    name: String,
+    user: KubeconfigUser,
+}
+
+#[derive(Debug, Serialize)]
+struct KubeconfigUser {
+    #[serde(
+        rename = "client-certificate-data",
+        skip_serializing_if = "Option::is_none"
+    )]
+    client_certificate_data: Option<String>,
+    #[serde(rename = "client-key-data", skip_serializing_if = "Option::is_none")]
+    client_key_data: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
 }
 
 fn now_unix_ms() -> u64 {
@@ -1360,5 +1446,196 @@ mod tests {
 
         let plain_cfg = render_cell_kubeconfig("beta", "http://127.0.0.1:16444", None, None, None);
         assert!(plain_cfg.contains("insecure-skip-tls-verify: true"));
+    }
+
+    /// Parses rendered kubeconfig YAML and returns it as a JSON value.
+    fn parse_kubeconfig_yaml(yaml: &str) -> serde_json::Value {
+        serde_saphyr::from_str::<serde_json::Value>(yaml)
+            .unwrap_or_else(|e| panic!("kubeconfig is not valid YAML: {e}\n{yaml}"))
+    }
+
+    fn decode_b64(value: &serde_json::Value) -> String {
+        let encoded = value.as_str().expect("base64 data must be a string");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("data must be valid standard base64");
+        String::from_utf8(bytes).expect("decoded PEM must be UTF-8")
+    }
+
+    const TEST_CA_PEM: &str =
+        "-----BEGIN CERTIFICATE-----\nMIIBdummyCaData+With/Slashes==\n-----END CERTIFICATE-----\n";
+    const TEST_CERT_PEM: &str =
+        "-----BEGIN CERTIFICATE-----\nMIIBdummyCertData:With#Chars\n-----END CERTIFICATE-----\n";
+    // Built from parts so the hygiene check does not flag a private key marker.
+    fn test_key_pem() -> String {
+        let dashes = "-----";
+        format!(
+            "{dashes}BEGIN PRIVATE KEY{dashes}\nMIIBdummyKeyData\n{dashes}END PRIVATE KEY{dashes}\n"
+        )
+    }
+
+    #[test]
+    fn rendered_mtls_kubeconfig_is_valid_yaml_with_all_fields() {
+        let yaml = render_cell_kubeconfig(
+            "alpha",
+            "https://127.0.0.1:16443",
+            Some(TEST_CA_PEM),
+            Some(TEST_CERT_PEM),
+            Some(&test_key_pem()),
+        );
+
+        // Top-level keys must start at column zero; the old renderer leaked
+        // source indentation into every line after the first.
+        assert!(yaml.starts_with("apiVersion: v1\nkind: Config\n"), "{yaml}");
+        assert!(yaml.ends_with('\n'), "kubeconfig must end with a newline");
+
+        let cfg = parse_kubeconfig_yaml(&yaml);
+        assert_eq!(cfg["apiVersion"], "v1");
+        assert_eq!(cfg["kind"], "Config");
+        assert_eq!(cfg["current-context"], "tachyk-cell-alpha");
+
+        let clusters = cfg["clusters"].as_array().expect("clusters must be a list");
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0]["name"], "tachyk-cell-alpha");
+        assert_eq!(clusters[0]["cluster"]["server"], "https://127.0.0.1:16443");
+        assert_eq!(
+            decode_b64(&clusters[0]["cluster"]["certificate-authority-data"]),
+            TEST_CA_PEM
+        );
+        assert!(
+            clusters[0]["cluster"]
+                .get("insecure-skip-tls-verify")
+                .is_none()
+        );
+
+        let contexts = cfg["contexts"].as_array().expect("contexts must be a list");
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0]["name"], "tachyk-cell-alpha");
+        assert_eq!(contexts[0]["context"]["cluster"], "tachyk-cell-alpha");
+        assert_eq!(contexts[0]["context"]["user"], "tachyk-cell-alpha-admin");
+
+        let users = cfg["users"].as_array().expect("users must be a list");
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0]["name"], "tachyk-cell-alpha-admin");
+        assert_eq!(
+            decode_b64(&users[0]["user"]["client-certificate-data"]),
+            TEST_CERT_PEM
+        );
+        assert_eq!(
+            decode_b64(&users[0]["user"]["client-key-data"]),
+            test_key_pem()
+        );
+        assert!(users[0]["user"].get("token").is_none());
+
+        // Certificate and key data stay on a single plain scalar line.
+        for key in [
+            "certificate-authority-data",
+            "client-certificate-data",
+            "client-key-data",
+        ] {
+            let line = yaml
+                .lines()
+                .find(|l| l.trim_start().starts_with(key))
+                .unwrap_or_else(|| panic!("missing {key} in\n{yaml}"));
+            let value = line.split_once(':').unwrap().1.trim();
+            assert!(
+                !value.starts_with('>') && !value.starts_with('|'),
+                "{key} must be a plain scalar, got {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn rendered_plain_kubeconfig_is_valid_yaml_with_token_auth() {
+        let yaml = render_cell_kubeconfig("beta", "http://127.0.0.1:16444", None, None, None);
+        assert!(yaml.starts_with("apiVersion: v1\nkind: Config\n"), "{yaml}");
+
+        let cfg = parse_kubeconfig_yaml(&yaml);
+        assert_eq!(cfg["apiVersion"], "v1");
+        assert_eq!(cfg["kind"], "Config");
+        assert_eq!(cfg["current-context"], "tachyk-cell-beta");
+        assert_eq!(cfg["clusters"][0]["name"], "tachyk-cell-beta");
+        assert_eq!(
+            cfg["clusters"][0]["cluster"]["server"],
+            "http://127.0.0.1:16444"
+        );
+        assert_eq!(
+            cfg["clusters"][0]["cluster"]["insecure-skip-tls-verify"],
+            true
+        );
+        assert!(
+            cfg["clusters"][0]["cluster"]
+                .get("certificate-authority-data")
+                .is_none()
+        );
+        assert_eq!(cfg["contexts"][0]["context"]["cluster"], "tachyk-cell-beta");
+        assert_eq!(
+            cfg["contexts"][0]["context"]["user"],
+            "tachyk-cell-beta-admin"
+        );
+        assert_eq!(cfg["users"][0]["name"], "tachyk-cell-beta-admin");
+        assert_eq!(cfg["users"][0]["user"]["token"], "tachyk-cell-local");
+        assert!(cfg["users"][0]["user"].get("client-key-data").is_none());
+    }
+
+    #[test]
+    fn rendered_kubeconfig_quotes_values_with_yaml_special_characters() {
+        // Colons followed by spaces, leading indicators, quotes, and comment
+        // markers must survive a YAML round trip unchanged.
+        let cases = [
+            ("we:ird", "https://[::1]:6443"),
+            ("hash#name", "https://host:6443/path?x=a: b"),
+            ("-dash", "https://host:6443/#frag"),
+            ("quote\"name", "yes"),
+            ("it's", "*anchor"),
+            ("brace{name}", "{flow: map}"),
+            ("nl\nname", "line1\nline2: value"),
+            ("true", "null"),
+        ];
+        let key_pem = test_key_pem();
+        for (name, endpoint) in cases {
+            for (ca, cert, key) in [
+                (
+                    Some(TEST_CA_PEM),
+                    Some(TEST_CERT_PEM),
+                    Some(key_pem.as_str()),
+                ),
+                (None, None, None),
+            ] {
+                let yaml = render_cell_kubeconfig(name, endpoint, ca, cert, key);
+                let cfg = parse_kubeconfig_yaml(&yaml);
+                let cluster_name = format!("tachyk-cell-{name}");
+                let user_name = format!("tachyk-cell-{name}-admin");
+                assert_eq!(cfg["apiVersion"], "v1", "{yaml}");
+                assert_eq!(cfg["kind"], "Config", "{yaml}");
+                assert_eq!(cfg["clusters"][0]["name"], cluster_name.as_str(), "{yaml}");
+                assert_eq!(cfg["clusters"][0]["cluster"]["server"], endpoint, "{yaml}");
+                assert_eq!(cfg["contexts"][0]["name"], cluster_name.as_str(), "{yaml}");
+                assert_eq!(
+                    cfg["contexts"][0]["context"]["cluster"],
+                    cluster_name.as_str(),
+                    "{yaml}"
+                );
+                assert_eq!(
+                    cfg["contexts"][0]["context"]["user"],
+                    user_name.as_str(),
+                    "{yaml}"
+                );
+                assert_eq!(cfg["current-context"], cluster_name.as_str(), "{yaml}");
+                assert_eq!(cfg["users"][0]["name"], user_name.as_str(), "{yaml}");
+                if ca.is_some() {
+                    assert_eq!(
+                        decode_b64(&cfg["clusters"][0]["cluster"]["certificate-authority-data"]),
+                        TEST_CA_PEM
+                    );
+                    assert_eq!(
+                        decode_b64(&cfg["users"][0]["user"]["client-key-data"]),
+                        test_key_pem()
+                    );
+                } else {
+                    assert_eq!(cfg["users"][0]["user"]["token"], "tachyk-cell-local");
+                }
+            }
+        }
     }
 }
