@@ -1541,6 +1541,9 @@ impl ShimMetrics {
         out.push_str(&tachyk_agent::registry_mirror::render_prometheus_metrics(
             tachyk_agent::registry_mirror::registry_mirror_metrics(),
         ));
+        out.push_str(&tachyk_store::backup::render_prometheus_metrics(
+            tachyk_store::backup::backup_metrics_snapshot(),
+        ));
         out
     }
 }

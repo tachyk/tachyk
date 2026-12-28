@@ -3,6 +3,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod agent_cli;
 mod autoscaler_cli;
+mod backup_cli;
 mod migrate_cli;
 mod net_cli;
 mod raft_cli;
@@ -63,6 +64,7 @@ struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Run the tachyk binary API server over TCP or Unix Domain Socket.
     Serve {
@@ -169,6 +171,34 @@ enum Commands {
         /// Path to a 256-bit local KEK file for envelope encryption of Kubernetes Secrets at rest.
         #[arg(long, env = "TACHYK_SECRETS_ENCRYPTION_KEY_FILE")]
         secrets_encryption_key_file: Option<PathBuf>,
+        /// Custom S3-compatible endpoint URL for scheduled cluster backups (AWS S3, R2, Hetzner, Scaleway, MinIO).
+        #[arg(long, env = "TACHYK_S3_BACKUP_ENDPOINT")]
+        s3_backup_endpoint: Option<String>,
+        /// S3 bucket name for scheduled cluster backups (enables background backup loop when set with --s3-backup-interval).
+        #[arg(long, env = "TACHYK_S3_BACKUP_BUCKET")]
+        s3_backup_bucket: Option<String>,
+        /// S3 region name for scheduled cluster backups.
+        #[arg(long, env = "TACHYK_S3_BACKUP_REGION", default_value = "us-east-1")]
+        s3_backup_region: String,
+        /// Object key prefix for scheduled S3 cluster backups.
+        #[arg(
+            long,
+            env = "TACHYK_S3_BACKUP_PREFIX",
+            default_value = "tachyk-backups"
+        )]
+        s3_backup_prefix: String,
+        /// Interval between scheduled S3 cluster backups (e.g. 15m, 1h, 6h, 24h).
+        #[arg(long, env = "TACHYK_S3_BACKUP_INTERVAL")]
+        s3_backup_interval: Option<String>,
+        /// Number of recent scheduled S3 backups to retain (0 disables automatic pruning).
+        #[arg(long, env = "TACHYK_S3_BACKUP_RETENTION", default_value_t = 24)]
+        s3_backup_retention: usize,
+        /// Path to a 256-bit encryption key file for client-side AEAD encryption of scheduled S3 backups.
+        #[arg(long, env = "TACHYK_S3_BACKUP_ENCRYPTION_KEY_FILE")]
+        s3_backup_encryption_key_file: Option<PathBuf>,
+        /// Optional path to an S3 credentials file (JSON or INI/env KEY=VALUE format) for scheduled S3 backups.
+        #[arg(long, env = "TACHYK_S3_CREDENTIALS_FILE")]
+        s3_credentials_file: Option<PathBuf>,
     },
     /// Pull and unpack OCI container images into the local content-addressed rootfs cache.
     Image {
@@ -528,23 +558,48 @@ enum Commands {
     Status,
     /// Persist an atomic snapshot and compact the WAL.
     Snapshot,
-    /// Archive snapshot and incremental WAL segments to an S3-compatible or local destination.
+    /// Create, list, prune, and manage encrypted local or S3-compatible cluster backups (or PITR archive via --dest).
     Backup {
-        /// Destination URI (e.g. s3://bucket/prefix or file:///path/to/backup).
+        /// Legacy PITR destination URI (e.g. s3://bucket/prefix or file:///path/to/backup).
         #[arg(long)]
-        dest: String,
+        dest: Option<String>,
+        #[command(subcommand)]
+        cmd: Option<backup_cli::BackupCmd>,
     },
-    /// Restore a data directory from an S3-compatible or local PITR backup archive.
+    /// Restore a verified (and optionally AEAD-encrypted) local or S3 cluster backup into --data-dir (or PITR archive via --src).
     Restore {
-        /// Source backup URI (e.g. s3://bucket/prefix or file:///path/to/backup).
+        /// Source local backup file or S3 URI (e.g. ./backup.tar.gz.enc or s3://bucket/prefix/backup.tar.gz.enc).
+        source: Option<String>,
+        /// Legacy PITR source backup URI (e.g. s3://bucket/prefix or file:///path/to/backup).
         #[arg(long)]
-        src: String,
-        /// Restore up to this MVCC revision (inclusive).
+        src: Option<String>,
+        /// Restore up to this MVCC revision (inclusive, PITR mode with --src).
         #[arg(long, conflicts_with = "target_time")]
         target_rev: Option<u64>,
-        /// Restore as of this RFC 3339 timestamp (e.g. 2026-12-23T15:00:00Z).
+        /// Restore as of this RFC 3339 timestamp (e.g. 2026-12-23T15:00:00Z, PITR mode with --src).
         #[arg(long, conflicts_with = "target_rev")]
         target_time: Option<String>,
+        /// Path to the 256-bit encryption key file required to decrypt encrypted backups.
+        #[arg(long, env = "TACHYK_BACKUP_ENCRYPTION_KEY_FILE")]
+        encrypt_key_file: Option<PathBuf>,
+        /// Allow overwriting an existing non-empty --data-dir.
+        #[arg(long)]
+        force: bool,
+        /// Custom S3-compatible endpoint URL.
+        #[arg(long, env = "TACHYK_S3_ENDPOINT")]
+        s3_endpoint: Option<String>,
+        /// S3 region name.
+        #[arg(long, env = "TACHYK_S3_REGION", default_value = "us-east-1")]
+        s3_region: String,
+        /// Optional path to an S3 credentials file.
+        #[arg(long, env = "TACHYK_S3_CREDENTIALS_FILE")]
+        s3_credentials_file: Option<PathBuf>,
+        /// Force S3 path-style addressing.
+        #[arg(long)]
+        s3_path_style: bool,
+        /// Output machine-readable JSON summary.
+        #[arg(long)]
+        json: bool,
     },
     /// Live migration of workloads between nodes or cluster state between clusters.
     Migrate {
@@ -702,6 +757,14 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             wg_relay_addr,
             encryption_provider_config,
             secrets_encryption_key_file,
+            s3_backup_endpoint,
+            s3_backup_bucket,
+            s3_backup_region,
+            s3_backup_prefix,
+            s3_backup_interval,
+            s3_backup_retention,
+            s3_backup_encryption_key_file,
+            s3_credentials_file,
         } => {
             if wg_relay && !wg_auto_mesh {
                 return Err("--wg-relay requires --wg-auto-mesh".into());
@@ -734,6 +797,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     extra_ro.push(p.clone());
                 }
                 if let Some(p) = &secrets_encryption_key_file {
+                    extra_ro.push(p.clone());
+                }
+                if let Some(p) = &s3_backup_encryption_key_file {
+                    extra_ro.push(p.clone());
+                }
+                if let Some(p) = &s3_credentials_file {
                     extra_ro.push(p.clone());
                 }
                 let mut extra_rw = Vec::new();
@@ -982,6 +1051,55 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         eprintln!("k8s-http server error: {e}");
                     }
                 }));
+            }
+            match (&s3_backup_bucket, &s3_backup_interval) {
+                (Some(bucket), Some(interval_str)) => {
+                    let interval = tachyk_store::backup::parse_duration_str(interval_str)?;
+                    let credentials = tachyk_store::backup::S3Credentials::resolve(
+                        s3_credentials_file.as_deref(),
+                    )?;
+                    let encryption_key = match &s3_backup_encryption_key_file {
+                        Some(p) => Some(tachyk_store::backup::BackupEncryptionKey::from_file(p)?),
+                        None => None,
+                    };
+                    let schedule_cfg = tachyk_store::backup::BackupScheduleConfig {
+                        s3: tachyk_store::backup::S3ClientConfig {
+                            endpoint: s3_backup_endpoint.clone(),
+                            region: s3_backup_region.clone(),
+                            force_path_style: None,
+                            ..tachyk_store::backup::S3ClientConfig::default()
+                        },
+                        bucket: bucket.clone(),
+                        prefix: s3_backup_prefix.clone(),
+                        interval,
+                        retention: s3_backup_retention,
+                        encryption_key,
+                        cipher: tachyk_store::backup::BackupCipher::Aes256Gcm,
+                        credentials,
+                        extra_paths: Vec::new(),
+                    };
+                    println!(
+                        "tachyk scheduled S3 backups active: bucket={} prefix={} interval={} retention={} encrypted={}",
+                        bucket,
+                        s3_backup_prefix,
+                        interval_str,
+                        s3_backup_retention,
+                        s3_backup_encryption_key_file.is_some(),
+                    );
+                    bg_tasks.push(tachyk_store::backup::spawn_scheduled_backup_loop(
+                        Arc::clone(&store),
+                        cli.data_dir.clone(),
+                        schedule_cfg,
+                        stop_tx.subscribe(),
+                    ));
+                }
+                (Some(_), None) => {
+                    return Err("--s3-backup-bucket requires --s3-backup-interval".into());
+                }
+                (None, Some(_)) => {
+                    return Err("--s3-backup-interval requires --s3-backup-bucket".into());
+                }
+                (None, None) => {}
             }
 
             if gateway_bind.is_some() || gateway_https_bind.is_some() {
@@ -1663,36 +1781,71 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 caps.thp_madvise
             );
         }
-        Commands::Backup { dest } => {
-            let backend = tachyk_wal::pitr::open_backend_from_uri(&dest)?;
-            let summary =
-                tachyk_wal::pitr::archive_data_dir(&cli.data_dir, backend.as_ref()).await?;
-            println!(
-                "backup complete dest={dest} snapshot_rev={:?} wal_records={} max_rev={}",
-                summary.archived_snapshot_rev,
-                summary.archived_wal_records,
-                summary.max_archived_rev
-            );
+        Commands::Backup { dest, cmd } => {
+            if let Some(sub) = cmd {
+                backup_cli::run_backup_cmd(&cli.data_dir, sub).await?;
+            } else if let Some(dest) = dest {
+                let backend = tachyk_wal::pitr::open_backend_from_uri(&dest)?;
+                let summary =
+                    tachyk_wal::pitr::archive_data_dir(&cli.data_dir, backend.as_ref()).await?;
+                println!(
+                    "backup complete dest={dest} snapshot_rev={:?} wal_records={} max_rev={}",
+                    summary.archived_snapshot_rev,
+                    summary.archived_wal_records,
+                    summary.max_archived_rev
+                );
+            } else {
+                return Err(
+                    "specify a backup subcommand (create|list|prune|keygen) or --dest <uri>".into(),
+                );
+            }
         }
         Commands::Restore {
+            source,
             src,
             target_rev,
             target_time,
+            encrypt_key_file,
+            force,
+            s3_endpoint,
+            s3_region,
+            s3_credentials_file,
+            s3_path_style,
+            json,
         } => {
-            let backend = tachyk_wal::pitr::open_backend_from_uri(&src)?;
-            let summary = if let Some(ts) = target_time {
-                tachyk_wal::pitr::restore_to_timestamp(backend.as_ref(), &cli.data_dir, &ts).await?
+            if let Some(source) = source {
+                backup_cli::run_restore_cmd(
+                    &cli.data_dir,
+                    source,
+                    encrypt_key_file,
+                    force,
+                    s3_endpoint,
+                    s3_region,
+                    s3_credentials_file,
+                    s3_path_style,
+                    json,
+                )
+                .await?;
+            } else if let Some(src) = src {
+                let backend = tachyk_wal::pitr::open_backend_from_uri(&src)?;
+                let summary = if let Some(ts) = target_time {
+                    tachyk_wal::pitr::restore_to_timestamp(backend.as_ref(), &cli.data_dir, &ts)
+                        .await?
+                } else {
+                    let rev = target_rev.unwrap_or(u64::MAX);
+                    tachyk_wal::pitr::restore_to_revision(backend.as_ref(), &cli.data_dir, rev)
+                        .await?
+                };
+                println!(
+                    "restore complete src={src} data_dir={} snapshot_rev={} wal_records={} max_rev={}",
+                    cli.data_dir.display(),
+                    summary.restored_snapshot_rev,
+                    summary.replayed_wal_records,
+                    summary.restored_max_rev
+                );
             } else {
-                let rev = target_rev.unwrap_or(u64::MAX);
-                tachyk_wal::pitr::restore_to_revision(backend.as_ref(), &cli.data_dir, rev).await?
-            };
-            println!(
-                "restore complete src={src} data_dir={} snapshot_rev={} wal_records={} max_rev={}",
-                cli.data_dir.display(),
-                summary.restored_snapshot_rev,
-                summary.replayed_wal_records,
-                summary.restored_max_rev
-            );
+                return Err("specify a backup <source> path/URI or --src <pitr-uri>".into());
+            }
         }
         Commands::Migrate { cmd } => {
             let tls = sec_cli::ClientTlsOpts {

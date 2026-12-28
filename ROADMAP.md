@@ -78,7 +78,7 @@ These kernel features were evaluated and are not planned, because they bring no 
 
 | Capability | Details |
 | --- | --- |
-| S3-compatible PITR backups | `tachyk backup --dest <s3://bucket/prefix \| file:///path/to/backup>` archives snapshots and WAL segments with a manifest and CRC32 integrity checks. |
+| Encrypted scheduled S3 backups & DR | `tachyk backup create\|list\|prune\|keygen`, `tachyk restore`, and scheduled `tachyk serve` S3 backups with pure-Rust SigV4, client-side AEAD encryption (`AES-256-GCM`/`ChaCha20-Poly1305`), SHA-256 manifest verification, retention pruning, and Prometheus metrics (see [Encrypted S3 Backup and Disaster Recovery](docs/backup-restore.md)). |
 | WAL snapshots | Atomic binary snapshots with CRC32, followed by WAL compaction; recovery replays valid WAL frames and truncates torn tails. |
 | Full cluster restore | `tachyk restore --src <uri> [--target-rev <N> \| --target-time <RFC3339>]` restores to the latest state, an exact revision, or a point in time. |
 | Built-in OCI registry mirror & air-gap bundles | Pure-Rust OCI Distribution v2 pull-through cache (`tachyk registry serve`), SHA-256 digest verification, single-flight dedup, LRU quota eviction, `--offline` mode, `--registry-mirror`, and OCI Image Layout `tachyk image export`/`import` bundles (see [Registry Mirror](docs/registry-mirror.md)). |
