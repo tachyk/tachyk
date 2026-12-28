@@ -6,6 +6,8 @@ All notable changes are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
 ### Added
 - **Browser Playground (`tachyk playground serve`)**:
   - Added a pure-Rust playground HTTP server that gives every visitor an ephemeral, isolated `tachyk cell` with a fixed TTL (default 15 minutes), idle auto-sleep, Pod and replica quotas, per-IP request and session-creation rate limits, per-IP and global concurrent session caps, and a background reaper that deletes expired sessions together with their Cells, clones, and snapshots.
@@ -122,6 +124,8 @@ All notable changes are documented here. Format follows
   the JSONL security audit log (`--audit-log`), is unchanged.
 
 ### Fixed
+- **Kubernetes 1.38 conformance fixes (PR #74)**:
+  - Fixed service proxy endpoint routing, VXLAN overlay peer programming, Server-Side Apply YAML patch handling, and StatefulSet pod lifecycle reconciliation (`tachyk-net`, `tachyk-compat`).
 - `tachyk dev`: Foreground `tachyk dev` now registers its SIGTERM and Ctrl+C handlers before it reports the cluster ready, so a SIGTERM sent right after `tachyk dev status` shows ready shuts the cluster down gracefully and removes ephemeral data instead of killing the process with the default signal action. This removes an intermittent `foreground dev exited with signal: 15 (SIGTERM)` failure in the dev end-to-end test.
 - `tachyk-raft`: After `RaftNode::step_down()`, the former leader now refrains from campaigning for a short window so a follower can win the next election. Previously the former leader could win again under load, and the 3-node HA rolling upgrade test failed with `no new leader elected after step_down`.
 - `ReloadableCertResolver::renew_from_ca` now reports `true` whenever the active certificate changed, even when a concurrent `CertRotator` poll loads the freshly written certificate before the renewal call reloads it. Previously the call could return `false` after a successful rotation, which made the zero-downtime mTLS rotation test fail intermittently.
