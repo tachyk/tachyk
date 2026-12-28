@@ -788,9 +788,27 @@ pub fn run_spiffe_cmd(data_dir: &Path, cmd: SpiffeCmd) -> Result<(), Box<dyn std
                     );
                 }
                 "pem" => {
-                    use std::io::Write as _;
-                    let mut out = std::io::stdout().lock();
-                    out.write_all(bundle.bundle_pem.as_bytes())?;
+                    let jwks_doc = bundle.to_spiffe_bundle_json();
+                    let x5c_b64 = jwks_doc
+                        .get("keys")
+                        .and_then(serde_json::Value::as_array)
+                        .and_then(|keys| {
+                            keys.iter().find_map(|k| {
+                                k.get("x5c")
+                                    .and_then(serde_json::Value::as_array)
+                                    .and_then(|arr| arr.first())
+                                    .and_then(serde_json::Value::as_str)
+                            })
+                        })
+                        .ok_or("SPIFFE trust bundle missing public x5c trust anchor")?;
+                    let mut pem_lines = vec!["-----BEGIN CERTIFICATE-----".to_string()];
+                    for chunk in x5c_b64.as_bytes().chunks(64) {
+                        if let Ok(line) = std::str::from_utf8(chunk) {
+                            pem_lines.push(line.to_string());
+                        }
+                    }
+                    pem_lines.push("-----END CERTIFICATE-----".to_string());
+                    println!("{}", pem_lines.join("\n"));
                 }
                 other => {
                     return Err(format!(
