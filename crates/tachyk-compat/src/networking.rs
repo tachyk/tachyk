@@ -344,6 +344,18 @@ pub(crate) fn bootstrap_net_registry(store: &Store, registry: &EndpointRegistry)
     for (ns, name, target) in external_names {
         registry.upsert_external_name(ns, name, target);
     }
+    for entry in store.list_prefix(b"k8s/v1/namespaces/_cluster/") {
+        if let Ok(key) = std::str::from_utf8(&entry.key)
+            && let Some(ns_name) = key.strip_prefix("k8s/v1/namespaces/_cluster/")
+        {
+            registry.upsert_k8s_namespace_json(ns_name.to_string(), &entry.value);
+        }
+    }
+    for entry in store.list_prefix(b"k8s/networking.k8s.io/v1/networkpolicies/") {
+        if let Ok(key) = std::str::from_utf8(&entry.key) {
+            registry.upsert_k8s_network_policy_json(key.to_string(), &entry.value);
+        }
+    }
 }
 
 fn extract_external_name(svc_obj: &Value) -> Option<(String, String, String)> {
