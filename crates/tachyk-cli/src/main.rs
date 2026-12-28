@@ -246,6 +246,41 @@ enum Commands {
         /// Automatically project SPIFFE X.509-SVID and JWT-SVID bundles into all pods for zero-config pod-to-pod mTLS.
         #[arg(long, env = "TACHYK_ENABLE_POD_MTLS")]
         enable_pod_mtls: bool,
+        /// Enable built-in Node Problem Detector health projection on the control plane (enabled by default).
+        #[arg(long, env = "TACHYK_NODE_PROBLEM_DETECTOR", default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+        node_problem_detector: bool,
+        /// Enable automatic node remediation (cordon -> drain -> self-heal -> replace) on unhealthy nodes (off by default).
+        #[arg(long, env = "TACHYK_AUTO_REMEDIATION")]
+        auto_remediation: bool,
+        /// Cluster-wide maximum unavailable nodes during automatic remediation (count or percentage, e.g. 1 or 25%).
+        #[arg(long, env = "TACHYK_REMEDIATION_MAX_UNAVAILABLE", default_value = "1")]
+        remediation_max_unavailable: String,
+        /// Per-node cooldown duration between automatic remediation escalations (e.g. 10m, 600s).
+        #[arg(long, env = "TACHYK_REMEDIATION_COOLDOWN", default_value = "10m")]
+        remediation_cooldown: String,
+        /// Node heartbeat staleness threshold before automatic remediation treats a node as unresponsive (e.g. 60s).
+        #[arg(
+            long,
+            env = "TACHYK_REMEDIATION_HEARTBEAT_TIMEOUT",
+            default_value = "60s"
+        )]
+        remediation_heartbeat_timeout: String,
+        /// Graceful pod eviction timeout in seconds during automatic node drain.
+        #[arg(
+            long,
+            env = "TACHYK_REMEDIATION_DRAIN_GRACE_SECS",
+            default_value_t = 30
+        )]
+        remediation_drain_grace_secs: u64,
+        /// Cloud/provider hook for Stage 4 node replacement: none | webhook | hetzner | scaleway | fly | bare-metal-ipxe.
+        #[arg(long, env = "TACHYK_REMEDIATION_PROVIDER", default_value = "none")]
+        remediation_provider: String,
+        /// Optional HTTP webhook URL invoked for Stage 4 automatic node replacement.
+        #[arg(long, env = "TACHYK_REMEDIATION_WEBHOOK")]
+        remediation_webhook: Option<String>,
+        /// Run automatic node remediation in dry-run mode (plan and audit only, no mutations).
+        #[arg(long, env = "TACHYK_REMEDIATION_DRY_RUN")]
+        remediation_dry_run: bool,
     },
     /// Pull and unpack OCI container images into the local content-addressed rootfs cache.
     Image {
@@ -451,6 +486,24 @@ enum Commands {
         /// Number of logical schedulable GPU replicas per physical GPU for time-slicing (default 1).
         #[arg(long, env = "TACHYK_GPU_TIME_SLICING_REPLICAS", default_value_t = 1)]
         gpu_time_slicing_replicas: u32,
+        /// Enable built-in Node Problem Detector continuous health monitoring on this node (enabled by default).
+        #[arg(long, env = "TACHYK_NODE_PROBLEM_DETECTOR", default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+        node_problem_detector: bool,
+        /// Node Problem Detector evaluation interval in seconds.
+        #[arg(long, env = "TACHYK_NPD_INTERVAL_SECS", default_value_t = 30)]
+        npd_interval_secs: u64,
+        /// Disk usage percentage threshold triggering DiskPressure (0..=100).
+        #[arg(long, env = "TACHYK_NPD_DISK_PRESSURE_PCT", default_value_t = 85)]
+        npd_disk_pressure_pct: u8,
+        /// Memory usage percentage threshold triggering MemoryPressure (0..=100).
+        #[arg(long, env = "TACHYK_NPD_MEMORY_PRESSURE_PCT", default_value_t = 90)]
+        npd_memory_pressure_pct: u8,
+        /// PID usage percentage threshold triggering PIDPressure (0..=100).
+        #[arg(long, env = "TACHYK_NPD_PID_PRESSURE_PCT", default_value_t = 85)]
+        npd_pid_pressure_pct: u8,
+        /// Number of OOM kills within the sliding window triggering FrequentOOM.
+        #[arg(long, env = "TACHYK_NPD_OOM_BURST_THRESHOLD", default_value_t = 3)]
+        npd_oom_burst_threshold: u64,
     },
     /// Benchmark end-to-end Pod cold-start (Put -> Scheduled -> Agent Spawn -> Running -> Succeeded).
     BenchAgent {
@@ -608,6 +661,24 @@ enum Commands {
         /// Number of logical schedulable GPU replicas per physical GPU for time-slicing (default 1).
         #[arg(long, env = "TACHYK_GPU_TIME_SLICING_REPLICAS", default_value_t = 1)]
         gpu_time_slicing_replicas: u32,
+        /// Enable built-in Node Problem Detector continuous health monitoring on this node (enabled by default).
+        #[arg(long, env = "TACHYK_NODE_PROBLEM_DETECTOR", default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+        node_problem_detector: bool,
+        /// Node Problem Detector evaluation interval in seconds.
+        #[arg(long, env = "TACHYK_NPD_INTERVAL_SECS", default_value_t = 30)]
+        npd_interval_secs: u64,
+        /// Disk usage percentage threshold triggering DiskPressure (0..=100).
+        #[arg(long, env = "TACHYK_NPD_DISK_PRESSURE_PCT", default_value_t = 85)]
+        npd_disk_pressure_pct: u8,
+        /// Memory usage percentage threshold triggering MemoryPressure (0..=100).
+        #[arg(long, env = "TACHYK_NPD_MEMORY_PRESSURE_PCT", default_value_t = 90)]
+        npd_memory_pressure_pct: u8,
+        /// PID usage percentage threshold triggering PIDPressure (0..=100).
+        #[arg(long, env = "TACHYK_NPD_PID_PRESSURE_PCT", default_value_t = 85)]
+        npd_pid_pressure_pct: u8,
+        /// Number of OOM kills within the sliding window triggering FrequentOOM.
+        #[arg(long, env = "TACHYK_NPD_OOM_BURST_THRESHOLD", default_value_t = 3)]
+        npd_oom_burst_threshold: u64,
         /// Existing Raft cluster peer address (host:port) to send the join RPC to.
         #[arg(long)]
         peer: Option<std::net::SocketAddr>,
@@ -913,7 +984,36 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             spiffe_trust_domain,
             spiffe_svid_ttl,
             enable_pod_mtls,
+            node_problem_detector,
+            auto_remediation,
+            remediation_max_unavailable,
+            remediation_cooldown,
+            remediation_heartbeat_timeout,
+            remediation_drain_grace_secs,
+            remediation_provider,
+            remediation_webhook,
+            remediation_dry_run,
         } => {
+            let _ = node_problem_detector;
+            let node_remediation_cfg = tachyk_compat::node_remediation::NodeRemediationConfig {
+                enabled: auto_remediation,
+                max_unavailable: tachyk_compat::node_remediation::MaxUnavailable::parse(
+                    &remediation_max_unavailable,
+                )?,
+                cooldown: tachyk_compat::node_remediation::parse_duration_str(
+                    &remediation_cooldown,
+                )?,
+                heartbeat_timeout: tachyk_compat::node_remediation::parse_duration_str(
+                    &remediation_heartbeat_timeout,
+                )?,
+                drain_grace_period_secs: remediation_drain_grace_secs,
+                provider: tachyk_compat::node_remediation::RemediationProviderKind::parse(
+                    &remediation_provider,
+                )?,
+                webhook_url: remediation_webhook.clone(),
+                dry_run: remediation_dry_run,
+                ..Default::default()
+            };
             if wg_relay && !wg_auto_mesh {
                 return Err("--wg-relay requires --wg-auto-mesh".into());
             }
@@ -1241,6 +1341,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     audit_stream: audit_stream_dispatcher.clone(),
                     spiffe_ca: Some(spiffe_ca),
                     enable_pod_mtls,
+                    node_remediation: node_remediation_cfg.clone(),
                     ..tachyk_compat::http_shim::HttpShimConfig::default()
                 };
                 let advertised_ip = tachyk_agent::detect_node_ip();
@@ -1601,7 +1702,25 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             enable_gpu_cdi,
             gpu_cdi_dir,
             gpu_time_slicing_replicas,
+            node_problem_detector,
+            npd_interval_secs,
+            npd_disk_pressure_pct,
+            npd_memory_pressure_pct,
+            npd_pid_pressure_pct,
+            npd_oom_burst_threshold,
         } => {
+            agent_cli::set_node_problem_detector_cli(
+                tachyk_agent::node_problem_detector::NodeProblemDetectorConfig {
+                    enabled: node_problem_detector,
+                    check_interval: std::time::Duration::from_secs(npd_interval_secs.max(1)),
+                    disk_pressure_threshold_pct: npd_disk_pressure_pct.min(100),
+                    image_store_pressure_threshold_pct: npd_disk_pressure_pct.min(100),
+                    memory_pressure_threshold_pct: npd_memory_pressure_pct.min(100),
+                    pid_pressure_threshold_pct: npd_pid_pressure_pct.min(100),
+                    oom_burst_threshold: npd_oom_burst_threshold,
+                    ..Default::default()
+                },
+            );
             if enable_local_csi {
                 let _ = tachyk_agent::csi::LocalPathCsiDriver::new(local_storage_path);
             }
@@ -1733,10 +1852,28 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             enable_gpu_cdi,
             gpu_cdi_dir,
             gpu_time_slicing_replicas,
+            node_problem_detector,
+            npd_interval_secs,
+            npd_disk_pressure_pct,
+            npd_memory_pressure_pct,
+            npd_pid_pressure_pct,
+            npd_oom_burst_threshold,
             peer,
             node_id,
             raft_addr,
         } => {
+            agent_cli::set_node_problem_detector_cli(
+                tachyk_agent::node_problem_detector::NodeProblemDetectorConfig {
+                    enabled: node_problem_detector,
+                    check_interval: std::time::Duration::from_secs(npd_interval_secs.max(1)),
+                    disk_pressure_threshold_pct: npd_disk_pressure_pct.min(100),
+                    image_store_pressure_threshold_pct: npd_disk_pressure_pct.min(100),
+                    memory_pressure_threshold_pct: npd_memory_pressure_pct.min(100),
+                    pid_pressure_threshold_pct: npd_pid_pressure_pct.min(100),
+                    oom_burst_threshold: npd_oom_burst_threshold,
+                    ..Default::default()
+                },
+            );
             if enable_local_csi {
                 let _ = tachyk_agent::csi::LocalPathCsiDriver::new(local_storage_path);
             }
