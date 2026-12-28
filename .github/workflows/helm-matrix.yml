@@ -24,7 +24,7 @@ env:
 jobs:
   helm-matrix:
     name: Top-20 Helm compatibility matrix
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,7 +38,10 @@ jobs:
           curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz.sha256sum" -o /tmp/helm.sha256sum
           echo "$(cut -d' ' -f1 /tmp/helm.sha256sum)  /tmp/helm.tar.gz" | sha256sum -c -
           tar -xzf /tmp/helm.tar.gz -C /tmp
-          sudo install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 /tmp/linux-amd64/helm "$RUNNER_TEMP/bin/helm"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
           helm version
 
       - name: Install kubectl
@@ -46,7 +49,10 @@ jobs:
           curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" -o /tmp/kubectl
           curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256" -o /tmp/kubectl.sha256
           echo "$(cat /tmp/kubectl.sha256)  /tmp/kubectl" | sha256sum -c -
-          sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 /tmp/kubectl "$RUNNER_TEMP/bin/kubectl"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
           kubectl version --client
 
       - name: Build tachyk

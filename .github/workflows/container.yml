@@ -19,11 +19,21 @@ permissions:
 
 env:
   IMAGE: ghcr.io/tachyk/tachyk
+  # Pinned base image, identical to the runtime stage of the Dockerfile.
+  BASE_IMAGE: debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+  # Debian bookworm ca-certificates package (all architecture).
+  CA_CERTIFICATES_DEB: https://deb.debian.org/debian/pool/main/c/ca-certificates/ca-certificates_20230311+deb12u1_all.deb
+  CA_CERTIFICATES_SHA256: 0d5f444f594e48c1e16a41d8fc628a09b24c658916a1274025c2330f2a802bed
+  ZIG_VERSION: 0.17.1
+  ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+  CARGO_ZIGBUILD_VERSION: 0.25.1
+  CRANE_VERSION: 0.22.1
+  CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
 
 jobs:
   image:
     name: Build and publish container image
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     permissions:
       contents: read
       packages: write
@@ -34,42 +44,170 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # The self-hosted runners have no Docker daemon, no sudo, and no system
+      # Python. The image is therefore assembled without a daemon: the binary is
+      # cross-built with cargo-zigbuild against glibc 2.36 (the Debian bookworm
+      # glibc), and crane appends it, the runtime user, and the CA certificates
+      # to the pinned debian:bookworm-slim base image.
+      - name: Install Zig, cargo-zigbuild, and crane
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/oci-tools"
+          mkdir -p "$tools"
+          curl -fsSL --retry 5 -o "$tools/zig.tar.xz" \
+            "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          echo "${ZIG_SHA256}  $tools/zig.tar.xz" | sha256sum -c -
+          tar -xJf "$tools/zig.tar.xz" -C "$tools"
+          curl -fsSL --retry 5 -o "$tools/crane.tgz" \
+            "https://github.com/google/go-containerregistry/releases/download/v${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz"
+          echo "${CRANE_SHA256}  $tools/crane.tgz" | sha256sum -c -
+          tar -xzf "$tools/crane.tgz" -C "$tools" crane
+          export PATH="$tools/zig-x86_64-linux-${ZIG_VERSION}:$PATH"
+          cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION" --locked --root "$tools/czb"
+          echo "$tools" >> "$GITHUB_PATH"
+          echo "$tools/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          echo "$tools/czb/bin" >> "$GITHUB_PATH"
+          "$tools/crane" version
+          zig version
+
+      - name: Build tachyk for linux/amd64 (glibc 2.36)
+        run: cargo zigbuild --release --locked -p tachyk-cli --bin tachyk --target x86_64-unknown-linux-gnu.2.36
+
+      - name: Assemble OCI image
+        id: build
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/oci-image"
+          rm -rf "$work"
+          mkdir -p "$work/ca" "$work/layer"
+          cd "$work"
+
+          # Runtime user and CA certificates, mirroring the Dockerfile runtime stage.
+          curl -fsSL --retry 5 -o ca/ca.deb "$CA_CERTIFICATES_DEB"
+          echo "${CA_CERTIFICATES_SHA256}  ca/ca.deb" | sha256sum -c -
+          (cd ca && ar x ca.deb && tar -xJf data.tar.xz -C ../layer)
+
+          crane pull --platform linux/amd64 "$BASE_IMAGE" base.tar
+          mkdir -p base
+          layer_blob="$(tar -xOf base.tar manifest.json | jq -r '.[0].Layers[0]')"
+          tar -xOf base.tar "$layer_blob" | tar -xz -C base
+          cp base/etc/passwd base/etc/group layer/etc/
+          echo 'tachyk:x:65532:65532::/var/lib/tachyk:/usr/sbin/nologin' >> layer/etc/passwd
+          echo 'tachyk:x:65532:' >> layer/etc/group
+
+          root="$PWD/layer"
+          (cd "$root/usr/share/ca-certificates" && find . -name '*.crt' | LC_ALL=C sort | sed 's|^\./||') \
+            > "$root/etc/ca-certificates.conf"
+          sh "$root/usr/sbin/update-ca-certificates" --fresh \
+            --certsconf "$root/etc/ca-certificates.conf" \
+            --certsdir "$root/usr/share/ca-certificates" \
+            --localcertsdir "$root/usr/local/share/ca-certificates" \
+            --etccertsdir "$root/etc/ssl/certs" \
+            --hooksdir "$root/etc/ca-certificates/update.d"
+          test -s "$root/etc/ssl/certs/ca-certificates.crt"
+
+          install -D -m 0755 "$GITHUB_WORKSPACE/target/x86_64-unknown-linux-gnu/release/tachyk" layer/usr/local/bin/tachyk
+          mkdir -p layer/usr/share/doc/tachyk layer/var/lib/tachyk/data
+          cp "$GITHUB_WORKSPACE/LICENSE" "$GITHUB_WORKSPACE/NOTICE" layer/usr/share/doc/tachyk/
+          tar --owner=0 --group=0 --numeric-owner -cf layer.tar -C layer --exclude=./var .
+          tar --owner=65532 --group=65532 --numeric-owner -cf var.tar -C layer ./var
+
+          crane append --platform linux/amd64 -b "$BASE_IMAGE" -f layer.tar -f var.tar -t tachyk:local -o appended.tar
+
+          # Apply the Dockerfile runtime configuration to the image config.
+          mkdir -p cfg
+          tar --force-local -xf appended.tar -C cfg
+          cfg_name="$(jq -r '.[0].Config' cfg/manifest.json)"
+          jq \
+            --arg version "$GITHUB_REF_NAME" \
+            --arg revision "$GITHUB_SHA" \
+            '.config.Entrypoint = ["tachyk"]
+             | .config.Cmd = ["--help"]
+             | .config.User = "tachyk"
+             | .config.WorkingDir = "/var/lib/tachyk"
+             | .config.Volumes = {"/var/lib/tachyk/data": {}}
+             | .config.Labels = ((.config.Labels // {}) + {
+                 "org.opencontainers.image.title": "tachyk",
+                 "org.opencontainers.image.description": "RAM-first, Kubernetes-compatible container orchestrator",
+                 "org.opencontainers.image.source": "https://github.com/tachyk/tachyk",
+                 "org.opencontainers.image.licenses": "Apache-2.0",
+                 "org.opencontainers.image.version": $version,
+                 "org.opencontainers.image.revision": $revision
+               })' "cfg/$cfg_name" > cfg/new-config.json
+          new_digest="$(sha256sum cfg/new-config.json | cut -d' ' -f1)"
+          case "$cfg_name" in
+            sha256:*) new_name="sha256:$new_digest" ;;
+            *) new_name="$new_digest" ;;
+          esac
+          rm "cfg/$cfg_name"
+          mv cfg/new-config.json "cfg/$new_name"
+          jq --arg name "$new_name" '.[0].Config = $name' cfg/manifest.json > cfg/manifest.new.json
+          mv cfg/manifest.new.json cfg/manifest.json
+          tar -cf image.tar -C cfg .
+
+          # Verify the assembled image before it can be published.
+          config="$(tar --force-local -xOf image.tar "./$new_name")"
+          echo "$config" | jq -e '
+            .config.Entrypoint == ["tachyk"]
+            and .config.Cmd == ["--help"]
+            and .config.User == "tachyk"
+            and .config.WorkingDir == "/var/lib/tachyk"
+            and (.config.Volumes | has("/var/lib/tachyk/data"))
+            and .architecture == "amd64"' > /dev/null
+          rm -rf fs
+          mkdir fs
+          for blob in $(tar --force-local -xOf image.tar ./manifest.json | jq -r '.[0].Layers[]'); do
+            tar --force-local -xOf image.tar "./$blob" | tar -xz -C fs
+          done
+          test -x fs/usr/local/bin/tachyk
+          grep -q '^tachyk:x:65532:65532:' fs/etc/passwd
+          test -s fs/etc/ssl/certs/ca-certificates.crt
+          fs/usr/local/bin/tachyk --version
+          echo "$config" | jq -c '{config, architecture}'
+          echo "image=$work/image.tar" >> "$GITHUB_OUTPUT"
+
+      - name: Compute image tags
+        if: github.event_name != 'pull_request'
+        id: meta
+        run: |
+          set -euo pipefail
+          short_sha="${GITHUB_SHA:0:7}"
+          tags=("$IMAGE:sha-$short_sha")
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            tags+=("$IMAGE:$version")
+            if [[ "$version" =~ ^([0-9]+)\.([0-9]+)\. ]]; then
+              tags+=("$IMAGE:${BASH_REMATCH[1]}.${BASH_REMATCH[2]}")
+            fi
+          elif [[ "$GITHUB_REF" == refs/heads/* ]]; then
+            tags+=("$IMAGE:${GITHUB_REF_NAME//\//-}")
+          fi
+          printf '%s\n' "${tags[@]}" | tee "$RUNNER_TEMP/image-tags"
 
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | crane auth login ghcr.io --username "${{ github.actor }}" --password-stdin
 
-      - name: Image metadata
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ env.IMAGE }}
-          tags: |
-            type=ref,event=branch
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix=sha-
-
-      - name: Build and push
-        id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: Dockerfile
-          platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            VERSION=${{ github.ref_name }}
-            REVISION=${{ github.sha }}
-          provenance: mode=max
-          sbom: true
+      - name: Push image
+        if: github.event_name != 'pull_request'
+        id: push
+        env:
+          IMAGE_TAR: ${{ steps.build.outputs.image }}
+        run: |
+          set -euo pipefail
+          digest=""
+          while IFS= read -r tag; do
+            crane push "$IMAGE_TAR" "$tag"
+            digest="$(crane digest "$tag")"
+          done < "$RUNNER_TEMP/image-tags"
+          test -n "$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Pushed $IMAGE@$digest"
 
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         if: github.event_name != 'pull_request'
@@ -77,7 +215,7 @@ jobs:
       - name: Sign image with Cosign
         if: github.event_name != 'pull_request'
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.push.outputs.digest }}
         run: cosign sign --yes "${IMAGE}@${DIGEST}"
 
       - name: Attest image provenance
@@ -85,5 +223,5 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
