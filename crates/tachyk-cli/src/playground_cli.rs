@@ -34,7 +34,7 @@ use tokio::sync::Mutex;
 const UI_HTML: &str = include_str!("playground_ui.html");
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
-const MAX_CLONES_PER_SESSION: usize = 3;
+const MAX_CLONES_PER_SESSION: usize = 6;
 const MAX_SNAPSHOTS_PER_SESSION: usize = 8;
 const SNAPSHOTS_DIR: &str = ".snapshots";
 
@@ -1187,6 +1187,9 @@ enum Resource {
     Secrets,
     ReplicaSets,
     Nodes,
+    Quotas,
+    Roles,
+    RoleBindings,
 }
 
 impl Resource {
@@ -1201,6 +1204,9 @@ impl Resource {
             "secret" | "secrets" => Self::Secrets,
             "replicaset" | "replicasets" | "rs" => Self::ReplicaSets,
             "node" | "nodes" | "no" => Self::Nodes,
+            "resourcequota" | "resourcequotas" | "quota" => Self::Quotas,
+            "role" | "roles" => Self::Roles,
+            "rolebinding" | "rolebindings" => Self::RoleBindings,
             _ => return None,
         })
     }
@@ -1216,6 +1222,9 @@ impl Resource {
             Self::Secrets => "secrets",
             Self::ReplicaSets => "replicasets",
             Self::Nodes => "nodes",
+            Self::Quotas => "resourcequotas",
+            Self::Roles => "roles",
+            Self::RoleBindings => "rolebindings",
         }
     }
 
@@ -1226,6 +1235,7 @@ impl Resource {
     fn collection_path(self, ns: Option<&str>) -> String {
         let prefix = match self {
             Self::Deployments | Self::ReplicaSets => "/apis/apps/v1",
+            Self::Roles | Self::RoleBindings => "/apis/rbac.authorization.k8s.io/v1",
             _ => "/api/v1",
         };
         match (self.namespaced(), ns) {
@@ -1245,6 +1255,9 @@ impl Resource {
             Self::Secrets => "Secret",
             Self::ReplicaSets => "ReplicaSet",
             Self::Nodes => "Node",
+            Self::Quotas => "ResourceQuota",
+            Self::Roles => "Role",
+            Self::RoleBindings => "RoleBinding",
         }
     }
 }
@@ -1535,6 +1548,80 @@ fn render_list(resource: Resource, items: &[Value], all_ns: bool, output: Option
                 ]);
             }
         }
+        Resource::Quotas => {
+            headers.extend(["NAME", "AGE", "REQUEST"]);
+            for q in items {
+                let hard = q["spec"]["hard"]
+                    .as_object()
+                    .map(|m| {
+                        m.iter()
+                            .map(|(k, v)| {
+                                let used = q["status"]["used"][k]
+                                    .as_str()
+                                    .or_else(|| q["status"]["used"][k].as_u64().map(|_| ""))
+                                    .unwrap_or("0");
+                                let used_s = if used.is_empty() {
+                                    s(&q["status"]["used"][k])
+                                } else {
+                                    used.to_string()
+                                };
+                                format!("{k}: {used_s}/{}", s(v))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                let mut row = Vec::new();
+                if ns_col {
+                    row.push(s(&q["metadata"]["namespace"]));
+                }
+                row.extend([s(&q["metadata"]["name"]), age_of(q), hard]);
+                rows.push(row);
+            }
+        }
+        Resource::Roles => {
+            headers.extend(["NAME", "RULES", "AGE"]);
+            for r in items {
+                let rules = r["rules"].as_array().map(|a| a.len()).unwrap_or(0);
+                let mut row = Vec::new();
+                if ns_col {
+                    row.push(s(&r["metadata"]["namespace"]));
+                }
+                row.extend([s(&r["metadata"]["name"]), rules.to_string(), age_of(r)]);
+                rows.push(row);
+            }
+        }
+        Resource::RoleBindings => {
+            headers.extend(["NAME", "ROLE", "SUBJECTS", "AGE"]);
+            for rb in items {
+                let role = format!(
+                    "{}/{}",
+                    str_or(&rb["roleRef"]["kind"], "Role"),
+                    str_or(&rb["roleRef"]["name"], "")
+                );
+                let subjects = rb["subjects"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|sub| {
+                                format!(
+                                    "{}/{}",
+                                    str_or(&sub["kind"], "User"),
+                                    str_or(&sub["name"], "")
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default();
+                let mut row = Vec::new();
+                if ns_col {
+                    row.push(s(&rb["metadata"]["namespace"]));
+                }
+                row.extend([s(&rb["metadata"]["name"]), role, subjects, age_of(rb)]);
+                rows.push(row);
+            }
+        }
     }
     render_table(&headers, &rows)
 }
@@ -1628,15 +1715,18 @@ async fn session_exec(app: &Playground, id: &str, body: &[u8]) -> Resp {
 }
 
 const HELP: &str = "Supported commands (executed against your session's isolated tachyk Cell API):\n\
-  kubectl get <pods|deployments|services|namespaces|events|configmaps|secrets|replicasets|nodes|all> [name] [-n NS|-A] [-o wide|json|yaml|name] [-l SELECTOR]\n\
-  kubectl apply -f -            (paste YAML on the following lines, or use a preset)\n\
-  kubectl describe <resource> <name> [-n NS]\n\
-  kubectl delete <resource> <name> [-n NS]\n\
-  kubectl scale deployment/<name> --replicas=N [-n NS]\n\
-  kubectl logs <pod> [-n NS]\n\
-  kubectl create namespace <name>\n\
-  kubectl version | kubectl cluster-info | kubectl api-resources\n\
-  tachyk cell status | tachyk cell ls | tachyk cell snapshot [id] | tachyk cell clone [name] | tachyk cell sleep | tachyk cell wake\n\
+  kubectl [--cell NAME] get <pods|deployments|services|namespaces|events|configmaps|secrets|replicasets|nodes|resourcequotas|roles|rolebindings|all> [name] [-n NS|-A] [-o wide|json|yaml|name] [-l SELECTOR]\n\
+  kubectl [--cell NAME] apply -f -            (paste YAML on the following lines, or use YAML Editor)\n\
+  kubectl [--cell NAME] describe <resource> <name> [-n NS]\n\
+  kubectl [--cell NAME] delete <resource> <name> [-n NS]\n\
+  kubectl [--cell NAME] scale deployment/<name> --replicas=N [-n NS]\n\
+  kubectl [--cell NAME] label <resource> <name> <key=value>... [-n NS]\n\
+  kubectl [--cell NAME] logs <pod> [-n NS]\n\
+  kubectl [--cell NAME] create namespace <name>\n\
+  kubectl [--cell NAME] version | cluster-info | api-resources\n\
+  tachyk cell create <name> | rm <name> | status [name] | ls | snapshot [id] | snapshots | clone [name] [--from-snapshot=ID] | restore <id> | sleep | wake\n\
+  tachyk bench [count]                        (live API latency benchmark against your session Cell)\n\
+  tachyk verify sre-breakfix                  (verify live cluster state for the SRE Break-Fix scenario)\n\
   help | clear";
 
 async fn execute(ctx: &ExecCtx<'_>, command: &str) -> ExecOutcome {
@@ -1680,35 +1770,85 @@ async fn kubectl(
     args: &[String],
     inline_manifest: Option<String>,
 ) -> ExecOutcome {
-    let Some(verb) = args.first().map(String::as_str) else {
+    // Allow --cell <name> or --cell=<name> anywhere in the kubectl command.
+    let mut target_cell: Option<String> = None;
+    let mut filtered: Vec<String> = Vec::with_capacity(args.len());
+    let mut idx = 0;
+    while idx < args.len() {
+        let tok = &args[idx];
+        if let Some(val) = tok.strip_prefix("--cell=") {
+            target_cell = Some(val.to_string());
+        } else if tok == "--cell" {
+            idx += 1;
+            let Some(val) = args.get(idx) else {
+                return ExecOutcome::err("flag --cell requires a value");
+            };
+            target_cell = Some(val.clone());
+        } else {
+            filtered.push(tok.clone());
+        }
+        idx += 1;
+    }
+
+    let owned_ctx = if let Some(ref cell_req) = target_cell {
+        let resolved = match session_clone_name(ctx, cell_req).await {
+            Ok(name) => name,
+            Err(e) => return ExecOutcome::err(e),
+        };
+        let ep = match cell_endpoint(ctx.app, &resolved).await {
+            Ok(ep) => ep,
+            Err(e) => return ExecOutcome::err(e),
+        };
+        Some(ExecCtx {
+            app: ctx.app,
+            session_id: ctx.session_id.clone(),
+            cell: resolved,
+            endpoint: ep,
+            manifest: ctx.manifest.clone(),
+        })
+    } else {
+        None
+    };
+    let active_ctx = owned_ctx.as_ref().unwrap_or(ctx);
+
+    let Some(verb) = filtered.first().map(String::as_str) else {
         return ExecOutcome::err("kubectl: missing command. Type 'help' for supported commands.");
     };
-    let flags = match parse_flags(&args[1..]) {
+    let flags = match parse_flags(&filtered[1..]) {
         Ok(f) => f,
         Err(e) => return ExecOutcome::err(e),
     };
     match verb {
-        "get" => kubectl_get(ctx, &flags).await,
+        "get" => kubectl_get(active_ctx, &flags).await,
         "apply" => {
-            let manifest = ctx
+            let manifest = active_ctx
                 .manifest
                 .clone()
                 .or(inline_manifest)
                 .filter(|m| !m.trim().is_empty());
             match manifest {
-                Some(m) => apply_manifest(ctx, &m).await,
+                Some(m) => apply_manifest(active_ctx, &m).await,
                 None => ExecOutcome::err(
                     "kubectl apply: no manifest provided. Use a preset button or paste YAML on the lines after 'kubectl apply -f -'.",
                 ),
             }
         }
-        "describe" => kubectl_describe(ctx, &flags).await,
-        "delete" => kubectl_delete(ctx, &flags).await,
-        "scale" => kubectl_scale(ctx, &flags).await,
-        "logs" | "log" => kubectl_logs(ctx, &flags).await,
-        "create" => kubectl_create(ctx, &flags).await,
+        "describe" => kubectl_describe(active_ctx, &flags).await,
+        "delete" => kubectl_delete(active_ctx, &flags).await,
+        "scale" => kubectl_scale(active_ctx, &flags).await,
+        "label" => kubectl_label(active_ctx, &flags).await,
+        "logs" | "log" => kubectl_logs(active_ctx, &flags).await,
+        "create" => kubectl_create(active_ctx, &flags).await,
         "version" => {
-            match k8s_request(ctx.app, &ctx.endpoint, Method::GET, "/version", None).await {
+            match k8s_request(
+                active_ctx.app,
+                &active_ctx.endpoint,
+                Method::GET,
+                "/version",
+                None,
+            )
+            .await
+            {
                 Ok((200, v, _)) => ExecOutcome::ok(format!(
                     "Server Version: {}",
                     v["gitVersion"].as_str().unwrap_or("unknown")
@@ -1719,10 +1859,10 @@ async fn kubectl(
         }
         "cluster-info" => ExecOutcome::ok(format!(
             "Kubernetes control plane is running as tachyk Cell {}\nThe Cell API server is an isolated loopback endpoint reachable only through this session.",
-            ctx.cell
+            active_ctx.cell
         )),
         "api-resources" => ExecOutcome::ok(
-            "NAME          SHORTNAMES   APIVERSION   NAMESPACED   KIND\npods          po           v1           true         Pod\nservices      svc          v1           true         Service\nnamespaces    ns           v1           false        Namespace\nevents        ev           v1           true         Event\nconfigmaps    cm           v1           true         ConfigMap\nsecrets                    v1           true         Secret\nnodes         no           v1           false        Node\ndeployments   deploy       apps/v1      true         Deployment\nreplicasets   rs           apps/v1      true         ReplicaSet",
+            "NAME             SHORTNAMES   APIVERSION                     NAMESPACED   KIND\npods             po           v1                             true         Pod\nservices         svc          v1                             true         Service\nnamespaces       ns           v1                             false        Namespace\nevents           ev           v1                             true         Event\nconfigmaps       cm           v1                             true         ConfigMap\nsecrets                       v1                             true         Secret\nresourcequotas   quota        v1                             true         ResourceQuota\nnodes            no           v1                             false        Node\ndeployments      deploy       apps/v1                        true         Deployment\nreplicasets      rs           apps/v1                        true         ReplicaSet\nroles                         rbac.authorization.k8s.io/v1   true         Role\nrolebindings                  rbac.authorization.k8s.io/v1   true         RoleBinding",
         ),
         other => ExecOutcome::err(format!(
             "kubectl {other}: not available in the playground. Type 'help' for supported commands."
@@ -1911,6 +2051,9 @@ fn object_path(kind: &str, obj: &Value) -> Result<(String, String), String> {
         "Job" => format!("/apis/batch/v1/namespaces/{ns}/jobs"),
         "CronJob" => format!("/apis/batch/v1/namespaces/{ns}/cronjobs"),
         "Ingress" => format!("/apis/networking.k8s.io/v1/namespaces/{ns}/ingresses"),
+        "ResourceQuota" => format!("/api/v1/namespaces/{ns}/resourcequotas"),
+        "Role" => format!("/apis/rbac.authorization.k8s.io/v1/namespaces/{ns}/roles"),
+        "RoleBinding" => format!("/apis/rbac.authorization.k8s.io/v1/namespaces/{ns}/rolebindings"),
         "HorizontalPodAutoscaler" => {
             format!("/apis/autoscaling/v2/namespaces/{ns}/horizontalpodautoscalers")
         }
@@ -2272,19 +2415,502 @@ async fn kubectl_create(ctx: &ExecCtx<'_>, flags: &Flags) -> ExecOutcome {
     }
 }
 
-async fn tachyk_cmd(ctx: &ExecCtx<'_>, args: &[String]) -> ExecOutcome {
-    if args.first().map(String::as_str) != Some("cell") {
-        return ExecOutcome::err("only 'tachyk cell ...' commands are available in the playground");
+async fn kubectl_label(ctx: &ExecCtx<'_>, flags: &Flags) -> ExecOutcome {
+    let Some(first) = flags.positional.first() else {
+        return ExecOutcome::err(
+            "kubectl label: usage: kubectl label <resource> <name> <key=value>... [-n NS]",
+        );
+    };
+    let (res_tok, inline_name) = split_resource_name(first);
+    let Some(res) = Resource::parse(&res_tok) else {
+        return ExecOutcome::err(format!("unknown resource type '{res_tok}'"));
+    };
+    let (name, label_start) = match inline_name {
+        Some(n) => (n, 1),
+        None => match flags.positional.get(1) {
+            Some(n) => (n.clone(), 2),
+            None => return ExecOutcome::err("kubectl label: missing resource name"),
+        },
+    };
+    if !valid_k8s_name(&name) {
+        return ExecOutcome::err(format!("invalid name '{name}'"));
     }
-    let sub = args.get(1).map(String::as_str).unwrap_or("status");
+    let label_args = &flags.positional[label_start..];
+    if label_args.is_empty() {
+        return ExecOutcome::err("kubectl label: specify at least one key=value label");
+    }
+    let mut labels = serde_json::Map::new();
+    for pair in label_args {
+        if let Some(key) = pair.strip_suffix('-') {
+            if key.is_empty() {
+                return ExecOutcome::err(format!("invalid label '{pair}'"));
+            }
+            labels.insert(key.to_string(), Value::Null);
+        } else if let Some((k, v)) = pair.split_once('=') {
+            if k.is_empty() {
+                return ExecOutcome::err(format!("invalid label '{pair}'"));
+            }
+            labels.insert(k.to_string(), Value::String(v.to_string()));
+        } else {
+            return ExecOutcome::err(format!(
+                "invalid label '{pair}': expected key=value or key-"
+            ));
+        }
+    }
+    let path = item_path(res, flags, &name);
+    let patch = json!({ "metadata": { "labels": labels } });
+    match k8s_request(
+        ctx.app,
+        &ctx.endpoint,
+        Method::PATCH,
+        &path,
+        Some((patch, "application/merge-patch+json")),
+    )
+    .await
+    {
+        Ok((code, _, _)) if (200..300).contains(&code) => ExecOutcome::ok(format!(
+            "{}/{name} labeled",
+            res.kind().to_ascii_lowercase()
+        )),
+        Ok((code, v, t)) => ExecOutcome::err(api_error(code, &v, &t)),
+        Err(e) => ExecOutcome::err(e),
+    }
+}
+
+async fn tachyk_cmd(ctx: &ExecCtx<'_>, args: &[String]) -> ExecOutcome {
+    match args.first().map(String::as_str) {
+        Some("cell") => tachyk_cell_cmd(ctx, &args[1..]).await,
+        Some("bench") => tachyk_bench(ctx, &args[1..]).await,
+        Some("verify") => tachyk_verify(ctx, &args[1..]).await,
+        _ => ExecOutcome::err(
+            "available tachyk commands: 'tachyk cell ...', 'tachyk bench [count]', 'tachyk verify sre-breakfix'",
+        ),
+    }
+}
+
+async fn tachyk_bench(ctx: &ExecCtx<'_>, args: &[String]) -> ExecOutcome {
+    let count: usize = match args.first() {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if (1..=100).contains(&n) => n,
+            _ => {
+                return ExecOutcome::err(
+                    "tachyk bench: count must be an integer between 1 and 100 (default 50)",
+                );
+            }
+        },
+        None => 50,
+    };
+
+    // Ensure a dedicated 'bench' namespace exists (ignore 409 AlreadyExists).
+    let ns_body =
+        json!({ "apiVersion": "v1", "kind": "Namespace", "metadata": { "name": "bench" } });
+    let _ = k8s_request(
+        ctx.app,
+        &ctx.endpoint,
+        Method::POST,
+        "/api/v1/namespaces",
+        Some((ns_body, "application/json")),
+    )
+    .await;
+
+    let run_id = now_unix() % 100_000;
+    let mut create_us = Vec::with_capacity(count);
+    let mut get_us = Vec::with_capacity(count);
+    let mut patch_us = Vec::with_capacity(count);
+    let mut delete_us = Vec::with_capacity(count);
+    let total_start = Instant::now();
+
+    for i in 0..count {
+        let name = format!("bench-{run_id}-{i}");
+        let cm = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": { "name": name, "namespace": "bench", "labels": { "bench": "true" } },
+            "data": { "iter": i.to_string(), "engine": "tachyk-cell" }
+        });
+        let item = format!("/api/v1/namespaces/bench/configmaps/{name}");
+
+        let t0 = Instant::now();
+        match k8s_request(
+            ctx.app,
+            &ctx.endpoint,
+            Method::POST,
+            "/api/v1/namespaces/bench/configmaps",
+            Some((cm, "application/json")),
+        )
+        .await
+        {
+            Ok((code, _, _)) if (200..300).contains(&code) => {
+                create_us.push(t0.elapsed().as_micros() as u64);
+            }
+            Ok((code, v, t)) => return ExecOutcome::err(api_error(code, &v, &t)),
+            Err(e) => return ExecOutcome::err(e),
+        }
+
+        let t1 = Instant::now();
+        match k8s_request(ctx.app, &ctx.endpoint, Method::GET, &item, None).await {
+            Ok((200, _, _)) => get_us.push(t1.elapsed().as_micros() as u64),
+            Ok((code, v, t)) => return ExecOutcome::err(api_error(code, &v, &t)),
+            Err(e) => return ExecOutcome::err(e),
+        }
+
+        let t2 = Instant::now();
+        let patch = json!({ "data": { "patched": "true" } });
+        match k8s_request(
+            ctx.app,
+            &ctx.endpoint,
+            Method::PATCH,
+            &item,
+            Some((patch, "application/merge-patch+json")),
+        )
+        .await
+        {
+            Ok((code, _, _)) if (200..300).contains(&code) => {
+                patch_us.push(t2.elapsed().as_micros() as u64);
+            }
+            Ok((code, v, t)) => return ExecOutcome::err(api_error(code, &v, &t)),
+            Err(e) => return ExecOutcome::err(e),
+        }
+
+        let t3 = Instant::now();
+        match k8s_request(ctx.app, &ctx.endpoint, Method::DELETE, &item, None).await {
+            Ok((code, _, _)) if (200..300).contains(&code) => {
+                delete_us.push(t3.elapsed().as_micros() as u64);
+            }
+            Ok((code, v, t)) => return ExecOutcome::err(api_error(code, &v, &t)),
+            Err(e) => return ExecOutcome::err(e),
+        }
+    }
+
+    let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+    let total_ops = count * 4;
+    let ops_per_sec = if total_ms > 0.0 {
+        (total_ops as f64) / (total_ms / 1000.0)
+    } else {
+        0.0
+    };
+
+    let stats_row = |label: &str, mut samples: Vec<u64>| -> Vec<String> {
+        samples.sort_unstable();
+        let pct = |p: f64| -> f64 {
+            let idx = (((samples.len().saturating_sub(1)) as f64) * p).round() as usize;
+            samples[idx.min(samples.len().saturating_sub(1))] as f64 / 1000.0
+        };
+        let min = *samples.first().unwrap_or(&0) as f64 / 1000.0;
+        let max = *samples.last().unwrap_or(&0) as f64 / 1000.0;
+        vec![
+            label.to_string(),
+            samples.len().to_string(),
+            format!("{min:.2}ms"),
+            format!("{:.2}ms", pct(0.50)),
+            format!("{:.2}ms", pct(0.95)),
+            format!("{:.2}ms", pct(0.99)),
+            format!("{max:.2}ms"),
+        ]
+    };
+
+    let rows = vec![
+        stats_row("POST   ConfigMap", create_us),
+        stats_row("GET    ConfigMap", get_us),
+        stats_row("PATCH  ConfigMap", patch_us),
+        stats_row("DELETE ConfigMap", delete_us),
+    ];
+    let table = render_table(
+        &["OPERATION", "COUNT", "MIN", "P50", "P95", "P99", "MAX"],
+        &rows,
+    );
+    ExecOutcome::ok(format!(
+        "Live Control-Plane Benchmark on Cell {}\nExecuted {total_ops} real HTTP API calls ({count}x create/get/patch/delete) in {total_ms:.1} ms ({ops_per_sec:.0} ops/s)\n\n{table}\n\nAll {count} temporary benchmark ConfigMaps cleaned up. Open Cluster -> Metrics to inspect live OpenMetrics counters.",
+        ctx.cell
+    ))
+}
+
+async fn tachyk_verify(ctx: &ExecCtx<'_>, args: &[String]) -> ExecOutcome {
+    let target = args.first().map(String::as_str).unwrap_or("sre-breakfix");
+    if target != "sre-breakfix" {
+        return ExecOutcome::err(format!(
+            "unknown verify target '{target}'; available: 'tachyk verify sre-breakfix'"
+        ));
+    }
+
+    let mut checks: Vec<(bool, String)> = Vec::new();
+
+    // 1. Secret 'payments-db-secret' exists in namespace 'incident' with at least one key
+    match k8s_request(
+        ctx.app,
+        &ctx.endpoint,
+        Method::GET,
+        "/api/v1/namespaces/incident/secrets/payments-db-secret",
+        None,
+    )
+    .await
+    {
+        Ok((200, v, _)) => {
+            let keys = v["data"].as_object().map(|m| m.len()).unwrap_or(0)
+                + v["stringData"].as_object().map(|m| m.len()).unwrap_or(0);
+            if keys > 0 {
+                checks.push((
+                    true,
+                    format!("Secret incident/payments-db-secret exists ({keys} key(s))"),
+                ));
+            } else {
+                checks.push((
+                    false,
+                    "Secret incident/payments-db-secret exists but has no data keys".into(),
+                ));
+            }
+        }
+        _ => checks.push((
+            false,
+            "Secret incident/payments-db-secret is missing".into(),
+        )),
+    }
+
+    // 2. Service 'payments-api' selector matches app=payments-api
+    match k8s_request(
+        ctx.app,
+        &ctx.endpoint,
+        Method::GET,
+        "/api/v1/namespaces/incident/services/payments-api",
+        None,
+    )
+    .await
+    {
+        Ok((200, v, _)) => {
+            let sel = v["spec"]["selector"]["app"].as_str().unwrap_or("");
+            if sel == "payments-api" {
+                checks.push((
+                    true,
+                    "Service incident/payments-api selector matches app=payments-api".into(),
+                ));
+            } else {
+                checks.push((
+                    false,
+                    format!("Service incident/payments-api selector mismatch (app='{sel}', expected 'payments-api')"),
+                ));
+            }
+        }
+        _ => checks.push((false, "Service incident/payments-api is missing".into())),
+    }
+
+    // 3. Deployment 'payments-api' replicas fit within incident-quota (1..=2) and label app=payments-api
+    match k8s_request(
+        ctx.app,
+        &ctx.endpoint,
+        Method::GET,
+        "/apis/apps/v1/namespaces/incident/deployments/payments-api",
+        None,
+    )
+    .await
+    {
+        Ok((200, v, _)) => {
+            let replicas = v["spec"]["replicas"].as_u64().unwrap_or(0);
+            let pod_app = v["spec"]["template"]["metadata"]["labels"]["app"]
+                .as_str()
+                .unwrap_or("");
+            if (1..=2).contains(&replicas) && pod_app == "payments-api" {
+                checks.push((
+                    true,
+                    format!("Deployment incident/payments-api replicas={replicas} (fits quota pods=2, label app=payments-api)"),
+                ));
+            } else {
+                checks.push((
+                    false,
+                    format!(
+                        "Deployment incident/payments-api needs replicas in 1..=2 and label app=payments-api (got replicas={replicas}, app='{pod_app}')"
+                    ),
+                ));
+            }
+        }
+        _ => checks.push((false, "Deployment incident/payments-api is missing".into())),
+    }
+
+    // 4. Live Pods in namespace 'incident' with app=payments-api within quota (1..=2)
+    let pods = list_items(
+        ctx.app,
+        &ctx.endpoint,
+        "/api/v1/namespaces/incident/pods?labelSelector=app%3Dpayments-api",
+    )
+    .await;
+    if (1..=2).contains(&pods.len()) {
+        checks.push((
+            true,
+            format!(
+                "Live Pods matching app=payments-api in incident: {} (within quota)",
+                pods.len()
+            ),
+        ));
+    } else {
+        checks.push((
+            false,
+            format!(
+                "Expected 1..=2 live Pods matching app=payments-api in incident, found {}",
+                pods.len()
+            ),
+        ));
+    }
+
+    let passed = checks.iter().filter(|(ok, _)| *ok).count();
+    let total = checks.len();
+    let mut out = String::from(
+        "SRE Break-Fix Live Verification (namespace: incident)
+",
+    );
+    for (ok, msg) in &checks {
+        out.push_str(&format!(
+            "  [{}] {msg}
+",
+            if *ok { "PASS" } else { "FAIL" }
+        ));
+    }
+    if passed == total {
+        out.push_str(&format!(
+            "
+RESULT: PASS ({passed}/{total} checks succeeded — incident resolved)"
+        ));
+        ExecOutcome::ok(out)
+    } else {
+        out.push_str(&format!(
+            "
+RESULT: FAIL ({passed}/{total} checks passed — fix the failing items in YAML Editor and re-run verify)"
+        ));
+        ExecOutcome::err(out)
+    }
+}
+
+async fn tachyk_cell_cmd(ctx: &ExecCtx<'_>, args: &[String]) -> ExecOutcome {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
     // Optional positional names; flags are ignored except --from-snapshot.
     let names: Vec<&String> = args
         .iter()
-        .skip(2)
+        .skip(1)
         .filter(|a| !a.starts_with('-'))
         .collect();
     let mgr = &ctx.app.manager;
     match sub {
+        "create" => {
+            let Some(requested) = names.first() else {
+                return ExecOutcome::err("tachyk cell create: missing cell name");
+            };
+            let clean = requested.trim().to_ascii_lowercase();
+            if tachyk_compat::cell::validate_cell_name(&clean).is_err() || clean.len() > 30 {
+                return ExecOutcome::err(format!("invalid cell name '{clean}'"));
+            }
+            let existing = {
+                let sessions = ctx.app.sessions.lock().await;
+                sessions
+                    .get(&ctx.session_id)
+                    .map(|s| s.clones.len())
+                    .unwrap_or(0)
+            };
+            if existing >= MAX_CLONES_PER_SESSION {
+                return ExecOutcome::err(format!(
+                    "sub-cell limit reached ({MAX_CLONES_PER_SESSION} per session); remove one with 'tachyk cell rm <name>'"
+                ));
+            }
+            let full_name = format!("{}-{}", ctx.cell, clean.trim_start_matches("play-"));
+            let started = Instant::now();
+            let mut cfg = CellConfig::new(full_name.clone());
+            cfg.idle_timeout = ctx.app.cfg.cell_idle_timeout;
+            cfg.tls = false;
+            match mgr.create(cfg).await {
+                Ok(st) => {
+                    if let Some(s) = ctx.app.sessions.lock().await.get_mut(&ctx.session_id)
+                        && !s.clones.contains(&full_name)
+                    {
+                        s.clones.push(full_name.clone());
+                    }
+                    ExecOutcome::ok(format!(
+                        "cell '{}' created in {} ms (state {}, isolated API & WAL store ready)",
+                        full_name,
+                        started.elapsed().as_millis(),
+                        st.state
+                    ))
+                }
+                Err(e) => ExecOutcome::err(e.to_string()),
+            }
+        }
+        "rm" | "delete" | "remove" => {
+            let Some(requested) = names.first() else {
+                return ExecOutcome::err("tachyk cell rm: missing cell name");
+            };
+            let target = match session_clone_name(ctx, requested).await {
+                Ok(n) => n,
+                Err(e) => return ExecOutcome::err(e),
+            };
+            if target == ctx.cell {
+                return ExecOutcome::err(
+                    "cannot remove the primary session cell; use Reset to start a fresh session",
+                );
+            }
+            match mgr.remove(&target).await {
+                Ok(()) => {
+                    if let Some(s) = ctx.app.sessions.lock().await.get_mut(&ctx.session_id) {
+                        s.clones.retain(|c| c != &target);
+                    }
+                    ExecOutcome::ok(format!("cell '{target}' removed"))
+                }
+                Err(e) => ExecOutcome::err(e.to_string()),
+            }
+        }
+        "restore" => {
+            let Some(snap_id) = names.first() else {
+                return ExecOutcome::err("tachyk cell restore: missing snapshot id");
+            };
+            if tachyk_compat::cell::validate_cell_name(snap_id).is_err() {
+                return ExecOutcome::err(format!("invalid snapshot id '{snap_id}'"));
+            }
+            let snap_store = mgr
+                .cells_root()
+                .join(SNAPSHOTS_DIR)
+                .join(&ctx.cell)
+                .join(snap_id)
+                .join("store");
+            if !snap_store.is_dir() {
+                return ExecOutcome::err(format!(
+                    "snapshot '{snap_id}' not found for cell '{}'",
+                    ctx.cell
+                ));
+            }
+            let started = Instant::now();
+            if let Err(e) = mgr.sleep(&ctx.cell).await {
+                return ExecOutcome::err(format!("failed to quiesce cell before restore: {e}"));
+            }
+            let cell_store = mgr.cells_root().join(&ctx.cell).join("store");
+            if cell_store.exists()
+                && let Err(e) = fs::remove_dir_all(&cell_store)
+            {
+                let _ = mgr.wake(&ctx.cell).await;
+                return ExecOutcome::err(format!("failed to clear cell store: {e}"));
+            }
+            if let Err(e) = tachyk_compat::cell::clone_store_dir(&snap_store, &cell_store) {
+                let _ = mgr.wake(&ctx.cell).await;
+                return ExecOutcome::err(format!("failed to restore snapshot store: {e}"));
+            }
+            match mgr.wake(&ctx.cell).await {
+                Ok(st) => {
+                    let (deploys, pods) = match cell_endpoint(ctx.app, &ctx.cell).await {
+                        Ok(ep) => (
+                            list_items(ctx.app, &ep, "/apis/apps/v1/deployments")
+                                .await
+                                .len(),
+                            list_items(ctx.app, &ep, "/api/v1/pods").await.len(),
+                        ),
+                        Err(_) => (0, st.pod_count),
+                    };
+                    ExecOutcome::ok(format!(
+                        "cell '{}' restored from snapshot '{}' in {} ms ({} deployment(s), {} pod(s), state {})",
+                        ctx.cell,
+                        snap_id,
+                        started.elapsed().as_millis(),
+                        deploys,
+                        pods,
+                        st.state
+                    ))
+                }
+                Err(e) => ExecOutcome::err(format!("failed to wake cell after restore: {e}")),
+            }
+        }
         "status" => {
             let target = match names.first() {
                 Some(n) => match session_clone_name(ctx, n).await {
