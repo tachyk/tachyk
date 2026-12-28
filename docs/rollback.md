@@ -92,3 +92,7 @@ Exposed on the Kubernetes HTTP shim `/metrics` endpoint:
 - `tachyk_rollback_applies_total{result="success|dry_run|error"}` (counter): cumulative rollback apply operations by outcome.
 - `tachyk_rollback_keys_restored_total{op="put|delete"}` (counter): cumulative keys mutated during rollback applies by operation.
 - `tachyk_rollback_integrity_failures_total` (counter): cumulative snapshot CRC32/SHA-256 integrity verification failures.
+
+## Related Documentation
+
+- [Numbered, Resumable Store Migrations](migrations.md) — automatic `pre-upgrade-*` / `pre-migration-*` rollback snapshots before Raft store schema migrations.
