@@ -26,21 +26,32 @@ Opening the page automatically provisions a dedicated Cell for the session in we
 
 | Command | Description |
 | --- | --- |
-| `kubectl get <resource> [name] [-n NS \| -A] [-o wide\|json\|yaml\|name] [-l SELECTOR]` | List or read Pods, Deployments, Services, Namespaces, Events, ConfigMaps, Secrets, ReplicaSets, and Nodes. Comma-separated resources and `all` are supported. |
-| `kubectl apply -f -` | Create or replace objects from a YAML or JSON manifest (multi-document supported). In the terminal, put the command on the first line and the manifest on the following lines. |
-| `kubectl describe <resource> <name> [-n NS]` | Show object details and related Events. |
-| `kubectl delete <resource> <name> [-n NS]` | Delete an object. Built-in namespaces are protected. |
-| `kubectl scale deployment/<name> --replicas=N` | Scale a Deployment or ReplicaSet within the replica limit. |
-| `kubectl logs <pod> [-n NS]` | Read Pod logs from the Cell API. |
-| `kubectl create namespace <name>` | Create a Namespace. |
-| `kubectl version`, `kubectl cluster-info`, `kubectl api-resources` | Server version and resource discovery. |
-| `tachyk cell status`, `tachyk cell ls` | Inspect the session Cell and its clones. |
-| `tachyk cell snapshot [id]` | Create a hardlinked point-in-time snapshot of the session Cell. |
+| `kubectl [--cell NAME] get <resource> [name] [-n NS \| -A] [-o wide\|json\|yaml\|name] [-l SELECTOR]` | List or read Pods, Deployments, Services, Namespaces, Events, ConfigMaps, Secrets, ReplicaSets, Nodes, ResourceQuotas, Roles, and RoleBindings. Comma-separated resources, `all`, and `--cell <name>` targeting are supported. |
+| `kubectl [--cell NAME] apply -f -` | Create or replace objects from a YAML or JSON manifest (multi-document supported). In the terminal, put the command on the first line and the manifest on the following lines. |
+| `kubectl [--cell NAME] describe <resource> <name> [-n NS]` | Show object details and related Events. |
+| `kubectl [--cell NAME] delete <resource> <name> [-n NS]` | Delete an object. Built-in namespaces are protected. |
+| `kubectl [--cell NAME] scale deployment/<name> --replicas=N` | Scale a Deployment or ReplicaSet within the replica limit. |
+| `kubectl [--cell NAME] label <resource> <name> <key=value>... [-n NS]` | Add, update, or remove labels on a Namespace or namespaced resource. |
+| `kubectl [--cell NAME] logs <pod> [-n NS]` | Read Pod logs from the Cell API. |
+| `kubectl [--cell NAME] create namespace <name>` | Create a Namespace. |
+| `kubectl [--cell NAME] version`, `cluster-info`, `api-resources` | Server version and resource discovery. |
+| `tachyk cell create <name>`, `tachyk cell rm <name>` | Provision or delete an additional isolated sub-cell owned by the current session. |
+| `tachyk cell status [name]`, `tachyk cell ls` | Inspect the session Cell and its sub-cells/clones. |
+| `tachyk cell snapshot [id]`, `tachyk cell snapshots` | Create or list hardlinked point-in-time snapshots of the session Cell. |
 | `tachyk cell clone [name] [--from-snapshot=ID]` | Clone the session Cell (or one of its snapshots) into a new isolated Cell owned by the same session. |
+| `tachyk cell restore <id>` | Restore the session Cell's store directly from a hardlinked snapshot in milliseconds. |
 | `tachyk cell sleep`, `tachyk cell wake` | Suspend or resume the session Cell. |
+| `tachyk bench [count]` | Run a real HTTP CRUD latency and throughput benchmark (`1..=100` cycles of create/get/patch/delete) against the session Cell. |
+| `tachyk verify sre-breakfix` | Validate live cluster state in namespace `incident` for the SRE Break-Fix Challenge. |
 | `help`, `clear` | Show supported commands or clear the terminal. |
 
-The UI also includes three interactive multi-step scenarios (**Kubernetes Basics on tachyk**, **tachyk Cells: Snapshots & Clones**, and **Namespaces, YAML & Kubeconfig**) with click-to-execute command blocks, a **YAML Editor** tab, and a **Cluster** resource/metrics tab.
+The UI includes five interactive multi-step scenarios with click-to-execute command blocks, a **YAML Editor** tab, and a **Cluster** resource/metrics tab:
+
+1. **Multi-Tenant SaaS & PR Previews (`tachyk cell`)** — provision isolated `tenant-a`, `tenant-b`, and `pr-142` Cells in milliseconds, deploy distinct workloads into each using `kubectl --cell`, verify strict tenant isolation, and tear them down cleanly.
+2. **Production Incident & Instant Time-Travel Recovery** — deploy a multi-resource stack into `prod`, capture a hardlinked snapshot, delete the Deployment and Secret, spin up a forensic clone, and restore the primary Cell from the snapshot in milliseconds.
+3. **Live Control-Plane Speed & OpenMetrics Inspection** — execute 200–400 live HTTP CRUD calls against the session Cell with `tachyk bench`, measure real min/p50/p95/p99/max latencies, and inspect live Prometheus counters in **Cluster -> Metrics**.
+4. **Live Security Hardening (`PodSecurity: restricted` + RBAC + ResourceQuota)** — enforce `pod-security.kubernetes.io/enforce=restricted`, attach a `ResourceQuota` and RBAC rules, watch PodSecurity Admission reject an insecure privileged Pod live, then harden and apply it via **YAML Editor**.
+5. **SRE Break-Fix Challenge (with Live Verify)** — deploy a broken workload in `incident` (quota overflow, Service selector mismatch, missing Secret), diagnose with `kubectl`, fix it in **YAML Editor**, and confirm with `tachyk verify sre-breakfix`.
 
 ## HTTP API
 
