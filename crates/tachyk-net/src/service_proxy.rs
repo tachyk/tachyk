@@ -122,10 +122,7 @@ pub fn render_iptables_restore(snap: &RegistrySnapshot, cfg: &ServiceProxyConfig
     );
 
     // Masquerade helpers
-    let _ = writeln!(
-        rules,
-        "-A TACHYK-MARK-MASQ -j MARK --or-mark {mark_hex}/{mark_hex}"
-    );
+    let _ = writeln!(rules, "-A TACHYK-MARK-MASQ -j MARK --or-mark {mark_hex}");
     let _ = writeln!(
         rules,
         "-A TACHYK-POSTROUTING -m mark --mark {mark_hex}/{mark_hex} -j MASQUERADE"
@@ -539,17 +536,8 @@ impl ServiceProxyReconciler {
                 }
             }
 
-            // 2. Pure-Rust AF_NETLINK nf_tables atomic batch commit
-            if !committed && let Some(ref mut nft) = nft_client {
-                let batch = render_nftables_batch(&snap, &self.config);
-                if nft.commit_batch(&batch).is_ok() {
-                    SVC_PROXY_NETLINK_COMMITS.fetch_add(1, Ordering::Relaxed);
-                    committed = true;
-                    last_err = None;
-                }
-            }
-
-            // 3. Probed iptables-restore fallback
+            // 2. Full-featured atomic iptables-restore (multi-endpoint random LB,
+            //    ClientIP SessionAffinity, hairpin NAT, masquerade mark, atomic chain flush)
             if !committed {
                 let script = render_iptables_restore(&snap, &self.config);
                 match apply_iptables_restore(&script) {
@@ -566,7 +554,16 @@ impl ServiceProxyReconciler {
                         }
                     }
                     Err(e) => {
-                        if last_err.as_deref() != Some(e.as_str()) {
+                        // 3. Pure-Rust AF_NETLINK nf_tables fallback when iptables-restore is unavailable
+                        if let Some(ref mut nft) = nft_client {
+                            let batch = render_nftables_batch(&snap, &self.config);
+                            if nft.commit_batch(&batch).is_ok() {
+                                SVC_PROXY_NETLINK_COMMITS.fetch_add(1, Ordering::Relaxed);
+                                committed = true;
+                                last_err = None;
+                            }
+                        }
+                        if !committed && last_err.as_deref() != Some(e.as_str()) {
                             eprintln!("service-proxy iptables-restore failed: {e}");
                             last_err = Some(e);
                         }
