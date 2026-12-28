@@ -311,6 +311,7 @@ pub(crate) fn bootstrap_cluster_resources(store: &Store) {
     });
     put_if_missing_local(store, svc_key, svc_obj);
 
+    let apiserver_ip = detect_local_node_ip();
     let ep_key = "k8s/v1/endpoints/default/kubernetes";
     let ep_obj = json!({
         "apiVersion": "v1",
@@ -322,7 +323,7 @@ pub(crate) fn bootstrap_cluster_resources(store: &Store) {
             "creationTimestamp": ts,
         },
         "subsets": [{
-            "addresses": [{ "ip": "127.0.0.1" }],
+            "addresses": [{ "ip": apiserver_ip }],
             "ports": [{
                 "name": "https",
                 "port": 6443,
@@ -347,7 +348,7 @@ pub(crate) fn bootstrap_cluster_resources(store: &Store) {
         },
         "addressType": "IPv4",
         "endpoints": [{
-            "addresses": ["127.0.0.1"],
+            "addresses": [apiserver_ip],
             "conditions": { "ready": true }
         }],
         "ports": [{

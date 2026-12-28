@@ -274,8 +274,13 @@ impl NodePodIpam {
         if st.cidr == next {
             return false;
         }
+        let reconcile_cidr = assigned.then(|| next.clone());
         st.cidr = next;
         st.allocator = None;
+        drop(st);
+        if let Some(c) = reconcile_cidr {
+            crate::pod_netns::reconcile_pod_bridge_if_present(&c);
+        }
         true
     }
 
