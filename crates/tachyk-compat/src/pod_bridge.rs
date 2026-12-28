@@ -3434,6 +3434,101 @@ fn project_k8s_pod_to_native(
 
 /// Schedules an unbound K8s Pod onto an available Ready Node (if one exists) and
 /// projects the bound Pod into the native `pods/<ns>/<name>` store for `tachyk-agent`.
+static SCHED_EVENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[allow(clippy::too_many_arguments)]
+fn emit_pod_scheduling_event(
+    store: &Store,
+    ns: &str,
+    pod_name: &str,
+    pod: &Value,
+    event_type: &str,
+    reason: &str,
+    action: &str,
+    message: &str,
+    ts: &str,
+) {
+    let seq = SCHED_EVENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let rev = store.current_revision() + 1;
+    let ev_name = format!("{pod_name}.{rev:08x}{seq:08x}");
+    let pod_uid = pod
+        .get("metadata")
+        .and_then(|m| m.get("uid"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let pod_rv = pod
+        .get("metadata")
+        .and_then(|m| m.get("resourceVersion"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let ev_uid = format!("tk-ev-sched-{rev:x}-{seq:x}");
+    let involved = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "name": pod_name,
+        "namespace": ns,
+        "uid": pod_uid,
+        "resourceVersion": pod_rv,
+    });
+    let core_ev = json!({
+        "apiVersion": "v1",
+        "kind": "Event",
+        "metadata": {
+            "name": ev_name,
+            "namespace": ns,
+            "uid": ev_uid,
+            "resourceVersion": rev.to_string(),
+            "creationTimestamp": ts,
+        },
+        "involvedObject": involved,
+        "reason": reason,
+        "message": message,
+        "type": event_type,
+        "action": action,
+        "source": {
+            "component": "default-scheduler",
+        },
+        "reportingComponent": "default-scheduler",
+        "reportingInstance": "tachyk-scheduler",
+        "firstTimestamp": ts,
+        "lastTimestamp": ts,
+        "count": 1,
+    });
+    let core_key = format!("k8s/v1/events/{ns}/{ev_name}");
+    if let Ok(encoded) = serde_json::to_vec(&core_ev) {
+        let _ = store.put(core_key.into_bytes(), encoded);
+    }
+    let rev2 = store.current_revision() + 1;
+    let v1_ev = json!({
+        "apiVersion": "events.k8s.io/v1",
+        "kind": "Event",
+        "metadata": {
+            "name": ev_name,
+            "namespace": ns,
+            "uid": ev_uid,
+            "resourceVersion": rev2.to_string(),
+            "creationTimestamp": ts,
+        },
+        "regarding": involved,
+        "reason": reason,
+        "note": message,
+        "type": event_type,
+        "action": action,
+        "reportingController": "default-scheduler",
+        "reportingInstance": "tachyk-scheduler",
+        "deprecatedSource": {
+            "component": "default-scheduler",
+        },
+        "deprecatedFirstTimestamp": ts,
+        "deprecatedLastTimestamp": ts,
+        "deprecatedCount": 1,
+    });
+    let v1_key = format!("k8s/events.k8s.io/v1/events/{ns}/{ev_name}");
+    if let Ok(encoded) = serde_json::to_vec(&v1_ev) {
+        let _ = store.put(v1_key.into_bytes(), encoded);
+    }
+}
+
 pub(crate) fn schedule_and_bridge_k8s_pod(
     store: &Store,
     token_signer: &TokenSigner,
@@ -3466,6 +3561,70 @@ pub(crate) fn schedule_and_bridge_k8s_pod(
         .filter(|s| !s.is_empty());
 
     if let Some(node_name) = existing_node {
+        // Enforce kubelet PodFitsHostPorts admission for newly pre-bound pods
+        // (not yet Running and not yet bridged to native storage).
+        let already_admitted = store.get(pod_key(ns, name).as_bytes()).is_some();
+        if !already_admitted {
+            let req_ports = extract_pod_host_ports(pod);
+            if !req_ports.is_empty() {
+                let bound_by_node = collect_active_bound_pods_by_node(store, ns, name);
+                let bound = bound_by_node
+                    .get(node_name)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let conflicts = req_ports.iter().any(|rp| {
+                    bound
+                        .iter()
+                        .any(|bp| bp.host_ports.iter().any(|hp| hp.conflicts_with(rp)))
+                });
+                if conflicts {
+                    let ts = now_rfc3339();
+                    let msg =
+                        "Pod rejected: node didn't have free ports for the requested pod ports";
+                    let mut rejected = pod.clone();
+                    if let Some(root) = rejected.as_object_mut() {
+                        let status = root
+                            .entry("status".to_string())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        if let Some(stm) = status.as_object_mut() {
+                            stm.insert("phase".to_string(), Value::String("Failed".to_string()));
+                            stm.insert(
+                                "reason".to_string(),
+                                Value::String("HostPortConflict".to_string()),
+                            );
+                            stm.insert("message".to_string(), Value::String(msg.to_string()));
+                            let host_ip = node_internal_ip(store, Some(node_name));
+                            stm.entry("hostIP".to_string())
+                                .or_insert_with(|| Value::String(host_ip));
+                            stm.entry("startTime".to_string())
+                                .or_insert_with(|| Value::String(ts.clone()));
+                        }
+                        if let Some(md) = root.get_mut("metadata").and_then(Value::as_object_mut) {
+                            md.insert(
+                                "resourceVersion".to_string(),
+                                Value::String((store.current_revision() + 1).to_string()),
+                            );
+                        }
+                    }
+                    let k8s_key = format!("k8s/v1/pods/{ns}/{name}");
+                    if let Ok(encoded) = serde_json::to_vec(&rejected) {
+                        let _ = store.put(k8s_key.into_bytes(), encoded);
+                    }
+                    emit_pod_scheduling_event(
+                        store,
+                        ns,
+                        name,
+                        &rejected,
+                        "Warning",
+                        "HostPortConflict",
+                        "Admitting",
+                        msg,
+                        &ts,
+                    );
+                    return;
+                }
+            }
+        }
         project_k8s_pod_to_native(store, token_signer, api_port, ns, name, pod, node_name);
         return;
     }
@@ -3567,6 +3726,17 @@ pub(crate) fn schedule_and_bridge_k8s_pod(
                 if let Ok(encoded) = serde_json::to_vec(&updated) {
                     let _ = store.put(k8s_key.into_bytes(), encoded);
                 }
+                emit_pod_scheduling_event(
+                    store,
+                    ns,
+                    name,
+                    &updated,
+                    "Warning",
+                    "FailedScheduling",
+                    "Scheduling",
+                    &msg,
+                    &ts,
+                );
             }
             return;
         }
@@ -3616,6 +3786,17 @@ pub(crate) fn schedule_and_bridge_k8s_pod(
     if let Ok(encoded) = serde_json::to_vec(&updated) {
         let _ = store.put(k8s_key.into_bytes(), encoded);
     }
+    emit_pod_scheduling_event(
+        store,
+        ns,
+        name,
+        &updated,
+        "Normal",
+        "Scheduled",
+        "Binding",
+        &format!("Successfully assigned {ns}/{name} to {chosen_node}"),
+        &ts,
+    );
     project_k8s_pod_to_native(
         store,
         token_signer,
