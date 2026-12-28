@@ -1057,16 +1057,32 @@ impl OverlayReconciler {
         store: &Store,
         exec: &mut dyn OverlayExecutor,
     ) -> Result<OverlayDiff, OverlayError> {
-        let mut local_key = K8S_NODES_PREFIX.to_vec();
-        local_key.extend_from_slice(self.cfg.local_node.as_bytes());
-        if let Some(entry) = store.get(&local_key)
-            && let Ok(node) = serde_json::from_slice::<Value>(&entry.value)
-            && let Some(cidr) = node
+        for entry in store.list_prefix(K8S_NODES_PREFIX) {
+            let Ok(node) = serde_json::from_slice::<Value>(&entry.value) else {
+                continue;
+            };
+            if node.pointer("/metadata/name").and_then(Value::as_str)
+                != Some(self.cfg.local_node.as_str())
+            {
+                continue;
+            }
+            if let Some(cidr) = node
                 .pointer("/spec/podCIDR")
                 .and_then(Value::as_str)
+                .or_else(|| {
+                    node.pointer("/spec/podCIDRs")
+                        .and_then(Value::as_array)
+                        .and_then(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .find(|c| !c.contains(':'))
+                        })
+                })
                 .and_then(canonical_cidr)
-        {
-            self.cfg.local_pod_cidr = Some(cidr);
+            {
+                self.cfg.local_pod_cidr = Some(cidr);
+            }
+            break;
         }
         let peers = peers_from_store(store, &self.cfg.local_node);
         self.reconcile(&peers, exec)

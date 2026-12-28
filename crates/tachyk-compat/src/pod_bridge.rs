@@ -2405,15 +2405,26 @@ fn resolve_container_env(
     api_port: u16,
 ) -> Result<BTreeMap<String, String>, String> {
     let mut env = BTreeMap::new();
-    env.insert(
-        "KUBERNETES_SERVICE_HOST".to_string(),
-        "127.0.0.1".to_string(),
-    );
-    env.insert("KUBERNETES_SERVICE_PORT".to_string(), api_port.to_string());
-    env.insert(
-        "KUBERNETES_SERVICE_PORT_HTTPS".to_string(),
-        api_port.to_string(),
-    );
+    let (k8s_host, k8s_port) = store
+        .get(b"k8s/v1/services/default/kubernetes")
+        .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+        .and_then(|svc| {
+            let ip = svc
+                .pointer("/spec/clusterIP")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && *s != "None")?
+                .to_string();
+            let port = svc
+                .pointer("/spec/ports/0/port")
+                .and_then(Value::as_u64)
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "443".to_string());
+            Some((ip, port))
+        })
+        .unwrap_or_else(|| ("127.0.0.1".to_string(), api_port.to_string()));
+    env.insert("KUBERNETES_SERVICE_HOST".to_string(), k8s_host);
+    env.insert("KUBERNETES_SERVICE_PORT".to_string(), k8s_port.clone());
+    env.insert("KUBERNETES_SERVICE_PORT_HTTPS".to_string(), k8s_port);
 
     if let Some(ef_arr) = container.get("envFrom").and_then(Value::as_array) {
         for ef in ef_arr {
