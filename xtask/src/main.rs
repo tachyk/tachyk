@@ -7,6 +7,8 @@
 //! - `cargo xtask ci-scope`: classify a pull request for the CI fast path.
 //! - `cargo xtask api-auth-check [--base-url <url>] [--token <token>]`:
 //!   verify a live `tachyk serve` rejects unauthenticated Kubernetes API requests.
+//! - `cargo xtask helm-matrix [--report <path>] [--chart <name>]`:
+//!   run the Top-20 Helm compatibility matrix against ephemeral `tachyk dev` servers.
 //! - `cargo xtask scan-report <kubescape|kube-bench> <report.json>`:
 //!   gate Kubescape and kube-bench JSON reports.
 //! - `cargo xtask dashboards-check`: validate `dashboards/*.json` and verify
@@ -19,6 +21,7 @@ mod apiauth;
 mod changes;
 mod dashboards;
 mod docs;
+mod helm_matrix;
 mod hygiene;
 mod packages;
 mod scanreport;
@@ -30,7 +33,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo xtask <check|hygiene [dir]|docs-check|ci-scope|api-auth-check|terraform-manifest|dashboards-check|render-packages|packages-check>";
+const USAGE: &str = "usage: cargo xtask <check|hygiene [dir]|docs-check|ci-scope|api-auth-check|helm-matrix|terraform-manifest|dashboards-check|render-packages|packages-check>";
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -229,6 +232,7 @@ fn main() -> ExitCode {
         Some("packages-check") => packages::check(&root),
         Some("render-packages") => packages::render_packages(&root, &args[1..]),
         Some("api-auth-check") => apiauth::check(&args[1..]),
+        Some("helm-matrix") => helm_matrix::run_matrix(&root, &args[1..]),
         Some("scan-report") => match (args.get(1).map(String::as_str), args.get(2)) {
             (Some("kubescape"), Some(path)) => scanreport::kubescape(path),
             (Some("kube-bench"), Some(path)) => scanreport::kube_bench(path),

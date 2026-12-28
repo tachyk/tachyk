@@ -1,0 +1,192 @@
+{
+  "description": "Top 20 Helm charts verified by `cargo xtask helm-matrix`. Chart archives are pinned by version and SHA-256.",
+  "charts": [
+    {
+      "name": "ingress-nginx",
+      "chart": "ingress-nginx",
+      "repository": "https://kubernetes.github.io/ingress-nginx",
+      "version": "4.15.1",
+      "app_version": "1.15.1",
+      "sha256": "3eff0bd18151d6e6b1c441463410571443dda1ac78292cb189346628de784f0c",
+      "set": []
+    },
+    {
+      "name": "cert-manager",
+      "chart": "cert-manager",
+      "repository": "https://charts.jetstack.io",
+      "version": "v1.22.0",
+      "app_version": "v1.22.0",
+      "sha256": "32282a777ad6a5719960dc9792877520bfa209dd5344e27f642860f28bd19301",
+      "set": [
+        "crds.enabled=true"
+      ]
+    },
+    {
+      "name": "kube-prometheus-stack",
+      "chart": "kube-prometheus-stack",
+      "repository": "https://prometheus-community.github.io/helm-charts",
+      "version": "96.11.0",
+      "app_version": "v0.96.0",
+      "sha256": "ac896d7acdda6d1e90abef05eb2006720c225deeb0eff77ac204b1ae65b61e03",
+      "set": []
+    },
+    {
+      "name": "grafana",
+      "chart": "grafana",
+      "repository": "https://grafana.github.io/helm-charts",
+      "version": "10.5.15",
+      "app_version": "12.3.1",
+      "sha256": "c08c87969270402e7d5227edb8385af67cc32ee34817bff89773ad02303b5d79",
+      "set": []
+    },
+    {
+      "name": "argo-cd",
+      "chart": "argo-cd",
+      "repository": "https://argoproj.github.io/argo-helm",
+      "version": "10.20.14",
+      "app_version": "v3.6.7",
+      "sha256": "7968492da54e6185dfcdb87d51b15cea29b8a07025e263111d20bc77a2e5fb43",
+      "set": []
+    },
+    {
+      "name": "flux2",
+      "chart": "flux2",
+      "repository": "https://fluxcd-community.github.io/helm-charts",
+      "version": "2.20.0",
+      "app_version": "2.10.0",
+      "sha256": "61965e50b3fb5b95d6a040dca7ea8833769ce8a0d218a9aed87c432fc76d14bc",
+      "set": []
+    },
+    {
+      "name": "metallb",
+      "chart": "metallb",
+      "repository": "https://metallb.github.io/metallb",
+      "version": "0.16.2",
+      "app_version": "v0.16.2",
+      "sha256": "96667a810bdf9b9d1e6d320af16a4e66c63ba56301bc21005e645cd7a1c298a4",
+      "set": []
+    },
+    {
+      "name": "cilium",
+      "chart": "cilium",
+      "repository": "https://helm.cilium.io/",
+      "version": "1.20.6",
+      "app_version": "1.20.6",
+      "sha256": "f7039072dc5b78e038aa6327deb37f6e74f9a0a659b9a2113e9616aab750d46a",
+      "set": []
+    },
+    {
+      "name": "traefik",
+      "chart": "traefik",
+      "repository": "https://traefik.github.io/charts",
+      "version": "43.4.0",
+      "app_version": "v3.8.3",
+      "sha256": "5a76c662e184b27149eb920fdefe45a1cc32f8bd564fbaa5b861f5112daa9233",
+      "set": []
+    },
+    {
+      "name": "postgresql",
+      "chart": "postgresql",
+      "repository": "https://charts.bitnami.com/bitnami",
+      "version": "18.12.34",
+      "app_version": "18.7.0",
+      "sha256": "3b679881a648641234cabda0db4bb2736a0b62125c366b0a7b55563e41929679",
+      "set": []
+    },
+    {
+      "name": "redis",
+      "chart": "redis",
+      "repository": "https://charts.bitnami.com/bitnami",
+      "version": "28.3.20",
+      "app_version": "8.10.5",
+      "sha256": "bd5acc13c3c72db892c762983063409b3c3816567c95a2015f960b425ccb302b",
+      "set": []
+    },
+    {
+      "name": "kafka",
+      "chart": "kafka",
+      "repository": "https://charts.bitnami.com/bitnami",
+      "version": "32.4.3",
+      "app_version": "4.0.0",
+      "sha256": "fe39cc71f350929c35561b30c1c7f3e16019de69edab9b82d656d0aca7667a64",
+      "set": []
+    },
+    {
+      "name": "minio",
+      "chart": "minio",
+      "repository": "https://charts.min.io/",
+      "version": "5.4.0",
+      "app_version": "RELEASE.2024-12-18T13-15-44Z",
+      "sha256": "25fa2740480d1ebc9e64340854a6c42d3a7bc39c2a77378da91b21f144faa9af",
+      "set": []
+    },
+    {
+      "name": "harbor",
+      "chart": "harbor",
+      "repository": "https://helm.goharbor.io",
+      "version": "1.20.0",
+      "app_version": "2.16.0",
+      "sha256": "6b7caf06c86ea94ef00aa6519769b48f634ecc3375ac68db4af724638bd03ae2",
+      "set": []
+    },
+    {
+      "name": "vault",
+      "chart": "vault",
+      "repository": "https://helm.releases.hashicorp.com",
+      "version": "0.35.0",
+      "app_version": "2.2.2",
+      "sha256": "af113ee85a97e425dabd2c6a92f04cd46716a370c0dc4e66034d456647ada1de",
+      "set": []
+    },
+    {
+      "name": "loki",
+      "chart": "loki",
+      "repository": "https://grafana.github.io/helm-charts",
+      "version": "7.8.0",
+      "app_version": "3.6.21",
+      "sha256": "0bab0107864bf03dd4718674cf3bfb2de5875027e39427c249599e8c75a5f4c3",
+      "set": [
+        "loki.useTestSchema=true",
+        "loki.storage.bucketNames.chunks=chunks",
+        "loki.storage.bucketNames.ruler=ruler",
+        "loki.storage.bucketNames.admin=admin"
+      ]
+    },
+    {
+      "name": "jaeger",
+      "chart": "jaeger",
+      "repository": "https://jaegertracing.github.io/helm-charts",
+      "version": "4.21.0",
+      "app_version": "2.23.0",
+      "sha256": "ac25937728770a86311ad6a5b1a95f008dd8f3cc1ae80d32cb49c0f880f5e81f",
+      "set": []
+    },
+    {
+      "name": "keycloak",
+      "chart": "keycloakx",
+      "repository": "https://codecentric.github.io/helm-charts",
+      "version": "7.4.1",
+      "app_version": "26.8.3",
+      "sha256": "1bba1185a2c9dc70dbabd62e162d542258c6ba6677bef32ff5a2685c2b07c6e8",
+      "set": []
+    },
+    {
+      "name": "velero",
+      "chart": "velero",
+      "repository": "https://vmware-tanzu.github.io/helm-charts",
+      "version": "12.2.6",
+      "app_version": "1.18.2",
+      "sha256": "c76ed250a97f50df5ea6247d75e46f3da8c1de5c5b6897b6c4a478ab13462e1b",
+      "set": []
+    },
+    {
+      "name": "kyverno",
+      "chart": "kyverno",
+      "repository": "https://kyverno.github.io/kyverno/",
+      "version": "3.10.0",
+      "app_version": "v1.20.0",
+      "sha256": "55961392dc0821eb367323f0e9585c061dd4407ef7ada921bd56ea1642c2a301",
+      "set": []
+    }
+  ]
+}
