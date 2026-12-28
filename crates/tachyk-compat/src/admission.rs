@@ -194,16 +194,19 @@ impl RuleWithOperations {
                 .operations
                 .iter()
                 .any(|o| o == "*" || o.eq_ignore_ascii_case(req.operation.as_str()));
+        let (req_base, req_sub) = req
+            .resource
+            .split_once('/')
+            .unwrap_or((req.resource.as_str(), ""));
         let res_ok = self.resources.is_empty()
             || self.resources.iter().any(|r| {
                 if r == "*" || r == "*/*" || r == &req.resource {
                     return true;
                 }
-                if let Some((base, sub)) = r.split_once('/')
-                    && sub == "*"
-                    && (base == "*" || base == req.resource)
-                {
-                    return true;
+                if let Some((base, sub)) = r.split_once('/') {
+                    let base_ok = base == "*" || base == req_base;
+                    let sub_ok = sub == "*" || sub == req_sub;
+                    return base_ok && sub_ok;
                 }
                 false
             });
@@ -1501,14 +1504,16 @@ fn host_without_port(host_port: &str) -> String {
     }
 }
 
-/// Returns true for synthetic cluster Service CIDRs (`10.96.0.0/12`) and Pod CIDRs
-/// (`10.244.0.0/16`) that are not bound on host interfaces in single-node host-network mode.
+/// Returns true for virtual Service ClusterIP CIDRs (`10.96.0.0/12`) that are not
+/// directly bound on host interfaces when falling back without Endpoints.
+/// Pod IPs (`10.244.0.0/16`) are directly routable via per-pod Linux network namespaces
+/// (`tachyk-br0` locally and `tachyk-vxlan0` across worker nodes) and MUST NOT be rewritten.
 fn is_synthetic_cluster_ip(ip: &str) -> bool {
     let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() else {
         return false;
     };
     let [a, b, _, _] = v4.octets();
-    (a == 10 && (96..=111).contains(&b)) || (a == 10 && b == 244)
+    a == 10 && (96..=111).contains(&b)
 }
 
 fn connect_host_for_backend_ip(ip: &str) -> String {
@@ -1520,11 +1525,12 @@ fn connect_host_for_backend_ip(ip: &str) -> String {
 }
 
 fn resolve_endpoint_connect_host(store: &Store, ns: &str, addr: &Value, ip: &str) -> String {
+    // Non-Service-VIP Endpoint addresses (including per-pod netns IPs in 10.244.0.0/16
+    // and hostNetwork pod IPs) are directly routable from the control plane.
     if !is_synthetic_cluster_ip(ip) {
         return ip.to_string();
     }
-    // Prefer the backing Pod's routable status.hostIP so cross-node webhooks reach the
-    // node actually hosting the container rather than dialing 127.0.0.1 on the control plane.
+    // Only synthetic Service VIPs (10.96.0.0/12) need hostIP/loopback resolution.
     if let Some(tref) = addr.get("targetRef").and_then(Value::as_object)
         && tref.get("kind").and_then(Value::as_str) == Some("Pod")
         && let Some(pod_name) = tref
@@ -1540,23 +1546,6 @@ fn resolve_endpoint_connect_host(store: &Store, ns: &str, addr: &Value, ip: &str
         let pod_key = format!("k8s/v1/pods/{pod_ns}/{pod_name}");
         if let Some(entry) = store.get(pod_key.as_bytes())
             && let Ok(pod_obj) = serde_json::from_slice::<Value>(&entry.value)
-            && let Some(host_ip) = pod_obj
-                .get("status")
-                .and_then(|s| s.get("hostIP"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty() && !is_synthetic_cluster_ip(s))
-        {
-            return host_ip.to_string();
-        }
-    }
-    let pod_prefix = format!("k8s/v1/pods/{ns}/");
-    for entry in store.list_prefix(pod_prefix.as_bytes()) {
-        if let Ok(pod_obj) = serde_json::from_slice::<Value>(&entry.value)
-            && pod_obj
-                .get("status")
-                .and_then(|s| s.get("podIP"))
-                .and_then(Value::as_str)
-                == Some(ip)
             && let Some(host_ip) = pod_obj
                 .get("status")
                 .and_then(|s| s.get("hostIP"))
@@ -3996,7 +3985,7 @@ mod tests {
         assert_eq!(fallback.host_header, "wh-svc.wh-ns.svc:443");
         assert_eq!(fallback.path, "/mutate-pods");
 
-        // With a synthetic Pod IP Endpoint (10.244.0.15), also routes to loopback while keeping SNI.
+        // With a Pod IP Endpoint (10.244.0.15), routes directly to the pod's isolated netns IP while keeping SNI.
         let synth_ep = json!({
             "apiVersion": "v1",
             "kind": "Endpoints",
@@ -4014,7 +4003,7 @@ mod tests {
             .unwrap();
         let synth_resolved = resolve_webhook_target(&cc, Some(&store)).unwrap();
         assert!(synth_resolved.is_https);
-        assert_eq!(synth_resolved.connect_addr, "127.0.0.1:8443");
+        assert_eq!(synth_resolved.connect_addr, "10.244.0.15:8443");
         assert_eq!(synth_resolved.sni_name, "wh-svc.wh-ns.svc");
         assert_eq!(synth_resolved.host_header, "wh-svc.wh-ns.svc:443");
 
@@ -4463,7 +4452,7 @@ mod tests {
             ca_bundle: None,
         };
         let target = resolve_webhook_target(&cfg, Some(&store)).unwrap();
-        assert_eq!(target.connect_addr, "78.232.59.233:8443");
+        assert_eq!(target.connect_addr, "10.244.1.12:8443");
         assert_eq!(target.sni_name, "e2e-test-webhook.webhook-ns.svc");
         assert_eq!(target.path, "/validate");
     }
@@ -4575,5 +4564,50 @@ mod tests {
             "expected webhook path with ?timeout=1s"
         );
         server.abort();
+    }
+    #[test]
+    fn rule_with_operations_matches_subresource_wildcards() {
+        let attach_req = AdmissionRequest {
+            uid: "u-attach".to_string(),
+            operation: AdmissionOperation::Connect,
+            group: String::new(),
+            version: "v1".to_string(),
+            resource: "pods/attach".to_string(),
+            namespace: Some("default".to_string()),
+            name: "p1".to_string(),
+            object: json!({"kind": "PodAttachOptions"}),
+            old_object: None,
+        };
+        let rule_exact = RuleWithOperations {
+            api_groups: vec![String::new()],
+            api_versions: vec!["v1".to_string()],
+            operations: vec!["CONNECT".to_string()],
+            resources: vec!["pods/attach".to_string()],
+        };
+        assert!(rule_exact.matches(&attach_req));
+
+        let rule_pod_wild = RuleWithOperations {
+            api_groups: vec![String::new()],
+            api_versions: vec!["v1".to_string()],
+            operations: vec!["CONNECT".to_string()],
+            resources: vec!["pods/*".to_string()],
+        };
+        assert!(rule_pod_wild.matches(&attach_req));
+
+        let rule_sub_wild = RuleWithOperations {
+            api_groups: vec![String::new()],
+            api_versions: vec!["v1".to_string()],
+            operations: vec!["CONNECT".to_string()],
+            resources: vec!["*/attach".to_string()],
+        };
+        assert!(rule_sub_wild.matches(&attach_req));
+
+        let rule_other_sub = RuleWithOperations {
+            api_groups: vec![String::new()],
+            api_versions: vec!["v1".to_string()],
+            operations: vec!["CONNECT".to_string()],
+            resources: vec!["pods/exec".to_string()],
+        };
+        assert!(!rule_other_sub.matches(&attach_req));
     }
 }

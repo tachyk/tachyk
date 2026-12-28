@@ -1725,14 +1725,109 @@ fn decode_resource_requirements(buf: &[u8]) -> Result<Value, String> {
     Ok(Value::Object(rm))
 }
 
+fn decode_capabilities(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut add = Vec::new();
+    let mut drop = Vec::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => {
+                let s = r.read_string()?;
+                if !s.is_empty() {
+                    add.push(Value::String(s));
+                }
+            }
+            (2, 2) => {
+                let s = r.read_string()?;
+                if !s.is_empty() {
+                    drop.push(Value::String(s));
+                }
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    let mut m = Map::new();
+    if !add.is_empty() {
+        m.insert("add".to_string(), Value::Array(add));
+    }
+    if !drop.is_empty() {
+        m.insert("drop".to_string(), Value::Array(drop));
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_selinux_options(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut m, "user", r.read_string()?),
+            (2, 2) => insert_non_empty(&mut m, "role", r.read_string()?),
+            (3, 2) => insert_non_empty(&mut m, "type", r.read_string()?),
+            (4, 2) => insert_non_empty(&mut m, "level", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_windows_security_context_options(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut m, "gmsaCredentialSpecName", r.read_string()?),
+            (2, 2) => insert_non_empty(&mut m, "gmsaCredentialSpec", r.read_string()?),
+            (3, 2) => insert_non_empty(&mut m, "runAsUserName", r.read_string()?),
+            (4, 0) => {
+                m.insert(
+                    "hostProcess".to_string(),
+                    Value::Bool(r.read_varint()? != 0),
+                );
+            }
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn decode_typed_profile(buf: &[u8]) -> Result<Value, String> {
+    let mut r = PbReader::new(buf);
+    let mut m = Map::new();
+    while !r.is_eof() {
+        let (f, wt) = r.read_tag()?;
+        match (f, wt) {
+            (1, 2) => insert_non_empty(&mut m, "type", r.read_string()?),
+            (2, 2) => insert_non_empty(&mut m, "localhostProfile", r.read_string()?),
+            _ => r.skip_field(wt)?,
+        }
+    }
+    Ok(Value::Object(m))
+}
+
 fn decode_container_security_context(buf: &[u8]) -> Result<Value, String> {
     let mut r = PbReader::new(buf);
     let mut m = Map::new();
     while !r.is_eof() {
         let (f, wt) = r.read_tag()?;
         match (f, wt) {
+            (1, 2) => {
+                let caps = decode_capabilities(r.read_bytes()?)?;
+                if !caps.as_object().is_none_or(Map::is_empty) {
+                    m.insert("capabilities".to_string(), caps);
+                }
+            }
             (2, 0) => {
                 m.insert("privileged".to_string(), Value::Bool(r.read_varint()? != 0));
+            }
+            (3, 2) => {
+                let sel = decode_selinux_options(r.read_bytes()?)?;
+                if !sel.as_object().is_none_or(Map::is_empty) {
+                    m.insert("seLinuxOptions".to_string(), sel);
+                }
             }
             (4, 0) => {
                 m.insert("runAsUser".to_string(), json!(r.read_varint()? as i64));
@@ -1759,6 +1854,24 @@ fn decode_container_security_context(buf: &[u8]) -> Result<Value, String> {
                 m.insert("runAsGroup".to_string(), json!(r.read_varint()? as i64));
             }
             (9, 2) => insert_non_empty(&mut m, "procMount", r.read_string()?),
+            (10, 2) => {
+                let win = decode_windows_security_context_options(r.read_bytes()?)?;
+                if !win.as_object().is_none_or(Map::is_empty) {
+                    m.insert("windowsOptions".to_string(), win);
+                }
+            }
+            (11, 2) => {
+                let sp = decode_typed_profile(r.read_bytes()?)?;
+                if !sp.as_object().is_none_or(Map::is_empty) {
+                    m.insert("seccompProfile".to_string(), sp);
+                }
+            }
+            (12, 2) => {
+                let aa = decode_typed_profile(r.read_bytes()?)?;
+                if !aa.as_object().is_none_or(Map::is_empty) {
+                    m.insert("appArmorProfile".to_string(), aa);
+                }
+            }
             _ => r.skip_field(wt)?,
         }
     }
@@ -1772,6 +1885,12 @@ fn decode_pod_security_context(buf: &[u8]) -> Result<Value, String> {
     while !r.is_eof() {
         let (f, wt) = r.read_tag()?;
         match (f, wt) {
+            (1, 2) => {
+                let sel = decode_selinux_options(r.read_bytes()?)?;
+                if !sel.as_object().is_none_or(Map::is_empty) {
+                    m.insert("seLinuxOptions".to_string(), sel);
+                }
+            }
             (2, 0) => {
                 m.insert("runAsUser".to_string(), json!(r.read_varint()? as i64));
             }
@@ -1817,7 +1936,27 @@ fn decode_pod_security_context(buf: &[u8]) -> Result<Value, String> {
                         .push(Value::Object(sym));
                 }
             }
+            (8, 2) => {
+                let win = decode_windows_security_context_options(r.read_bytes()?)?;
+                if !win.as_object().is_none_or(Map::is_empty) {
+                    m.insert("windowsOptions".to_string(), win);
+                }
+            }
             (9, 2) => insert_non_empty(&mut m, "fsGroupChangePolicy", r.read_string()?),
+            (10, 2) => {
+                let sp = decode_typed_profile(r.read_bytes()?)?;
+                if !sp.as_object().is_none_or(Map::is_empty) {
+                    m.insert("seccompProfile".to_string(), sp);
+                }
+            }
+            (11, 2) => {
+                let aa = decode_typed_profile(r.read_bytes()?)?;
+                if !aa.as_object().is_none_or(Map::is_empty) {
+                    m.insert("appArmorProfile".to_string(), aa);
+                }
+            }
+            (12, 2) => insert_non_empty(&mut m, "supplementalGroupsPolicy", r.read_string()?),
+            (13, 2) => insert_non_empty(&mut m, "seLinuxChangePolicy", r.read_string()?),
             _ => r.skip_field(wt)?,
         }
     }
@@ -9188,6 +9327,82 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .starts_with("2023-11-14T")
+        );
+    }
+    #[test]
+    fn decode_restricted_pod_security_context_capabilities_and_seccomp() {
+        let mut caps = Vec::new();
+        write_bytes_field(&mut caps, 1, b"NET_BIND_SERVICE");
+        write_bytes_field(&mut caps, 2, b"ALL");
+
+        let mut seccomp = Vec::new();
+        write_bytes_field(&mut seccomp, 1, b"RuntimeDefault");
+
+        let mut apparmor = Vec::new();
+        write_bytes_field(&mut apparmor, 1, b"RuntimeDefault");
+
+        let mut selinux = Vec::new();
+        write_bytes_field(&mut selinux, 4, b"s0:c123,c456");
+
+        let mut csc = Vec::new();
+        write_bytes_field(&mut csc, 1, &caps);
+        write_varint_field(&mut csc, 5, 1); // runAsNonRoot
+        write_varint_field(&mut csc, 7, 0); // allowPrivilegeEscalation = false
+        write_bytes_field(&mut csc, 3, &selinux);
+        write_bytes_field(&mut csc, 11, &seccomp);
+        write_bytes_field(&mut csc, 12, &apparmor);
+
+        let mut container = Vec::new();
+        write_bytes_field(&mut container, 1, b"pause");
+        write_bytes_field(&mut container, 2, b"registry.k8s.io/pause:3.10");
+        write_bytes_field(&mut container, 15, &csc);
+
+        let mut psc = Vec::new();
+        write_varint_field(&mut psc, 3, 1); // runAsNonRoot
+        write_bytes_field(&mut psc, 10, &seccomp);
+        write_bytes_field(&mut psc, 11, &apparmor);
+
+        let mut spec = Vec::new();
+        write_bytes_field(&mut spec, 2, &container);
+        write_bytes_field(&mut spec, 14, &psc);
+
+        let mut meta = Vec::new();
+        write_bytes_field(&mut meta, 1, b"restricted-pod");
+        write_bytes_field(&mut meta, 3, b"pods-test");
+
+        let mut pod_raw = Vec::new();
+        write_bytes_field(&mut pod_raw, 1, &meta);
+        write_bytes_field(&mut pod_raw, 2, &spec);
+
+        let wire = wrap_unknown("v1", "Pod", &pod_raw);
+        let decoded = decode_k8s_protobuf(&wire, "v1", "Pod").unwrap();
+        let c = &decoded["spec"]["containers"][0];
+        assert_eq!(c["securityContext"]["capabilities"]["drop"], json!(["ALL"]));
+        assert_eq!(
+            c["securityContext"]["capabilities"]["add"],
+            json!(["NET_BIND_SERVICE"])
+        );
+        assert_eq!(c["securityContext"]["allowPrivilegeEscalation"], false);
+        assert_eq!(c["securityContext"]["runAsNonRoot"], true);
+        assert_eq!(
+            c["securityContext"]["seccompProfile"]["type"],
+            "RuntimeDefault"
+        );
+        assert_eq!(
+            c["securityContext"]["appArmorProfile"]["type"],
+            "RuntimeDefault"
+        );
+        assert_eq!(
+            c["securityContext"]["seLinuxOptions"]["level"],
+            "s0:c123,c456"
+        );
+        assert_eq!(
+            decoded["spec"]["securityContext"]["seccompProfile"]["type"],
+            "RuntimeDefault"
+        );
+        assert_eq!(
+            decoded["spec"]["securityContext"]["appArmorProfile"]["type"],
+            "RuntimeDefault"
         );
     }
 }
