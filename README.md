@@ -308,6 +308,7 @@ cargo xtask docs-check  # documentation drift gate
 - [GitOps Compatibility (Argo CD, Flux, and Helm)](docs/gitops.md)
 - [Scheduler](docs/scheduler.md)
 - [Networking](docs/networking.md)
+- [Pod-to-Pod mTLS and SPIFFE Workload Identity](docs/spiffe-mtls.md) (built-in SPIFFE CA, automatic `/var/run/secrets/spiffe.io` X.509-SVID & JWT-SVID projection, atomic pre-half-TTL rotation, and TLS 1.3 mTLS verifiers)
 - [Gateway API L7 Ingress and ACME TLS](docs/gateway-api-acme.md) (built-in HTTP/1.1, HTTP/2, TLS SNI, WebSocket reverse proxy and automatic RFC 8555 ACME / Let's Encrypt TLS)
 - [Built-in Local-Path CSI and VolumeSnapshots](docs/storage.md)
 - [Node Agent and Runtime](docs/node-agent.md)

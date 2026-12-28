@@ -156,6 +156,10 @@ pub struct HttpShimConfig {
     pub local_storage: LocalStorageConfig,
     /// Optional SIEM audit log streaming dispatcher (`None` when disabled).
     pub audit_stream: Option<Arc<crate::audit_stream::AuditStreamDispatcher>>,
+    /// Optional built-in SPIFFE workload identity CA (defaults to a fresh `cluster.local` CA with 1h TTL).
+    pub spiffe_ca: Option<Arc<tachyk_security::SpiffeCa>>,
+    /// Automatically project SPIFFE X.509-SVID and JWT-SVID bundles into all pods.
+    pub enable_pod_mtls: bool,
 }
 
 impl Default for HttpShimConfig {
@@ -175,6 +179,8 @@ impl Default for HttpShimConfig {
             multi_tenancy_isolation: false,
             local_storage: LocalStorageConfig::default(),
             audit_stream: None,
+            spiffe_ca: None,
+            enable_pod_mtls: false,
         }
     }
 }
@@ -1326,6 +1332,7 @@ impl ShimMetrics {
         wg_mesh: Option<&Arc<tachyk_net::wg_mesh::WgMeshRegistry>>,
         storage: &LocalStorageController,
         audit_stream: Option<&Arc<crate::audit_stream::AuditStreamDispatcher>>,
+        spiffe_ca: &tachyk_security::SpiffeCa,
     ) -> String {
         let mut out = String::with_capacity(1024);
         out.push_str("# HELP tachyk_http_requests_total Total HTTP requests handled by the Kubernetes API shim.\n");
@@ -1585,6 +1592,7 @@ impl ShimMetrics {
                 &tachyk_net::wg_mesh::WgMeshMetrics::default().render_prometheus(false, 0),
             );
         }
+        out.push_str(&spiffe_ca.render_prometheus_metrics());
         out.push_str("# HELP tachyk_service_dataplane_info Active service dataplane mode (value is always 1).\n");
         out.push_str("# TYPE tachyk_service_dataplane_info gauge\n");
         let _ = writeln!(
@@ -1737,6 +1745,7 @@ struct ShimState {
     admission: Arc<AdmissionRegistry>,
     net_allocator: ServiceNetworkAllocator,
     token_signer: Arc<TokenSigner>,
+    spiffe_ca: Arc<tachyk_security::SpiffeCa>,
     default_rbac: Arc<RbacEngine>,
     taint_manager: Arc<NoExecuteTaintManager>,
     storage: Arc<LocalStorageController>,
@@ -1870,7 +1879,19 @@ where
     } else {
         format!("https://{issuer_host}:{listen_port}")
     };
-    let token_signer = Arc::new(TokenSigner::new_with_issuer(issuer));
+    let spiffe_ca = config.spiffe_ca.clone().unwrap_or_else(|| {
+        Arc::new(
+            tachyk_security::SpiffeCa::new(
+                tachyk_security::DEFAULT_SPIFFE_TRUST_DOMAIN,
+                Duration::from_secs(tachyk_security::DEFAULT_SPIFFE_SVID_TTL_SECS),
+            )
+            .expect("initialize default SPIFFE CA"),
+        )
+    });
+    let token_signer = Arc::new(
+        TokenSigner::new_with_issuer(issuer)
+            .with_spiffe(Arc::clone(&spiffe_ca), config.enable_pod_mtls),
+    );
     let node_proj_stop =
         spawn_native_node_projector(Arc::clone(&store), Arc::clone(&token_signer), listen_port);
     let pod_proj_stop = spawn_native_pod_status_projector(
@@ -1949,6 +1970,7 @@ where
         admission,
         net_allocator,
         token_signer,
+        spiffe_ca,
         default_rbac: RbacEngine::with_default_roles(),
         taint_manager,
         storage,
@@ -2748,6 +2770,8 @@ fn classify_resource_label(path: &str) -> &'static str {
         | "/apis"
         | "/openapi/v2"
         | "/.well-known/openid-configuration"
+        | "/.well-known/spiffe-bundle"
+        | "/api/v1/spiffe/bundle"
         | "/openid/v1/jwks" => "discovery",
         p if p.starts_with("/apis/") && p.split('/').filter(|s| !s.is_empty()).count() == 3 => {
             "discovery"
@@ -2954,6 +2978,7 @@ async fn dispatch_request(
                     state.config.wg_mesh.as_ref(),
                     &state.storage,
                     state.config.audit_stream.as_ref(),
+                    &state.spiffe_ca,
                 );
                 return text_response(
                     StatusCode::OK,
@@ -2987,6 +3012,28 @@ async fn dispatch_request(
             }
             "/openid/v1/jwks" => {
                 let v = state.token_signer.jwks_json();
+                return json_value_response(StatusCode::OK, &v, version, keep_alive);
+            }
+            "/.well-known/spiffe-bundle" => {
+                let v = state.spiffe_ca.trust_bundle().to_spiffe_bundle_json();
+                return json_value_response(StatusCode::OK, &v, version, keep_alive);
+            }
+            "/api/v1/spiffe/bundle" => {
+                let bundle = state.spiffe_ca.trust_bundle();
+                let wants_pem = query.get("format").map(String::as_str) == Some("pem")
+                    || accept_header
+                        .as_deref()
+                        .is_some_and(|a| a.contains("application/x-pem-file"));
+                if wants_pem {
+                    return text_response(
+                        StatusCode::OK,
+                        "application/x-pem-file",
+                        bundle.bundle_pem,
+                        version,
+                        keep_alive,
+                    );
+                }
+                let v = bundle.to_spiffe_bundle_json();
                 return json_value_response(StatusCode::OK, &v, version, keep_alive);
             }
             "/api" => {

@@ -17,6 +17,7 @@ use tachyk_store::{Store, WatchEventKind};
 use tokio::sync::oneshot;
 
 const SA_MOUNT_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
+use tachyk_security::spiffe::{AUTO_SPIFFE_VOLUME_NAME, SPIFFE_ANNOTATION_KEY, SPIFFE_MOUNT_PATH};
 
 fn node_internal_ip(store: &Store, node_name: Option<&str>) -> String {
     if let Some(nn) = node_name.filter(|s| !s.is_empty()) {
@@ -215,7 +216,8 @@ pub(crate) fn sync_ephemeral_container_specs(
         {
             c_env.insert("TACHYK_TERM_MSG_POLICY".to_string(), tpol.to_string());
         }
-        let c_mounts = resolve_container_mounts(ec, &c_env, automount_sa).unwrap_or_default();
+        let c_mounts =
+            resolve_container_mounts(ec, &c_env, automount_sa, false).unwrap_or_default();
         let c_cmd: Vec<String> = ec
             .get("command")
             .and_then(Value::as_array)
@@ -1772,6 +1774,22 @@ fn load_downward_api_entries(
     files
 }
 
+fn should_project_spiffe_svid(pod: &Value, default_enabled: bool) -> bool {
+    if let Some(val) = pod
+        .get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(|a| a.get(SPIFFE_ANNOTATION_KEY))
+        .and_then(Value::as_str)
+    {
+        return match val.trim() {
+            "true" | "1" | "yes" => true,
+            "false" | "0" | "no" => false,
+            _ => default_enabled,
+        };
+    }
+    default_enabled
+}
+
 fn should_automount_sa_token(store: &Store, ns: &str, pod: &Value, sa_name: &str) -> bool {
     if let Some(flag) = pod
         .get("spec")
@@ -1826,7 +1844,7 @@ pub(crate) fn resolve_pod_volumes(
     ns: &str,
     name: &str,
     pod: &Value,
-) -> Result<(Vec<MaterializedVolume>, bool), String> {
+) -> Result<(Vec<MaterializedVolume>, bool, bool), String> {
     let sa_name = pod
         .get("spec")
         .and_then(|s| s.get("serviceAccountName"))
@@ -2146,7 +2164,52 @@ pub(crate) fn resolve_pod_volumes(
         });
     }
 
-    Ok((volumes, automount))
+    let mut automount_spiffe = false;
+    if let Some(spiffe_ca) = token_signer.spiffe_ca()
+        && should_project_spiffe_svid(pod, token_signer.enable_pod_mtls())
+        && !existing_names
+            .iter()
+            .any(|n| n.starts_with(AUTO_SPIFFE_VOLUME_NAME))
+    {
+        let x509 = spiffe_ca
+            .issue_x509_svid(ns, sa_name, None)
+            .map_err(|e| format!("SPIFFE X.509-SVID issuance failed: {e}"))?;
+        let jwt = spiffe_ca
+            .issue_jwt_svid(ns, sa_name, &[], None)
+            .map_err(|e| format!("SPIFFE JWT-SVID issuance failed: {e}"))?;
+        let bundle = spiffe_ca.trust_bundle();
+        volumes.push(MaterializedVolume {
+            name: AUTO_SPIFFE_VOLUME_NAME.to_string(),
+            kind: "files".to_string(),
+            medium: None,
+            host_path: None,
+            files: vec![
+                MaterializedFile {
+                    path: "svid.crt".to_string(),
+                    content_b64: BASE64_STD.encode(x509.cert_pem.as_bytes()),
+                    mode: Some(0o644),
+                },
+                MaterializedFile {
+                    path: "svid.key".to_string(),
+                    content_b64: BASE64_STD.encode(x509.private_key_pem.as_bytes()),
+                    mode: Some(0o600),
+                },
+                MaterializedFile {
+                    path: "bundle.crt".to_string(),
+                    content_b64: BASE64_STD.encode(bundle.bundle_pem.as_bytes()),
+                    mode: Some(0o644),
+                },
+                MaterializedFile {
+                    path: "svid.jwt".to_string(),
+                    content_b64: BASE64_STD.encode(jwt.token.as_bytes()),
+                    mode: Some(0o600),
+                },
+            ],
+        });
+        automount_spiffe = true;
+    }
+
+    Ok((volumes, automount, automount_spiffe))
 }
 
 fn parse_quantity_divisor(divisor: Option<&str>, is_cpu: bool) -> u64 {
@@ -2529,9 +2592,11 @@ fn resolve_container_mounts(
     container: &Value,
     env: &BTreeMap<String, String>,
     automount_sa: bool,
+    automount_spiffe: bool,
 ) -> Result<Vec<ResolvedVolumeMount>, String> {
     let mut mounts = Vec::new();
     let mut has_sa_mount = false;
+    let mut has_spiffe_mount = false;
     if let Some(vms) = container.get("volumeMounts").and_then(Value::as_array) {
         for vm in vms {
             let Some(vname) = vm
@@ -2550,6 +2615,9 @@ fn resolve_container_mounts(
             };
             if mpath == SA_MOUNT_PATH {
                 has_sa_mount = true;
+            }
+            if mpath == SPIFFE_MOUNT_PATH {
+                has_spiffe_mount = true;
             }
             let read_only = vm.get("readOnly").and_then(Value::as_bool).unwrap_or(false);
             let sub_path = if let Some(expr) = vm
@@ -2582,6 +2650,14 @@ fn resolve_container_mounts(
         mounts.push(ResolvedVolumeMount {
             name: AUTO_SA_VOLUME_NAME.to_string(),
             mount_path: SA_MOUNT_PATH.to_string(),
+            sub_path: None,
+            read_only: true,
+        });
+    }
+    if automount_spiffe && !has_spiffe_mount {
+        mounts.push(ResolvedVolumeMount {
+            name: AUTO_SPIFFE_VOLUME_NAME.to_string(),
+            mount_path: SPIFFE_MOUNT_PATH.to_string(),
             sub_path: None,
             read_only: true,
         });
@@ -2698,16 +2774,20 @@ fn project_k8s_pod_to_native(
     {
         // Pod is already running/scheduled on this node; propagate live secret, configMap,
         // downwardAPI, and projected volume updates without restarting.
-        if let Ok((mut volumes, _)) = resolve_pod_volumes(store, token_signer, ns, name, pod) {
-            if let Some(prev_sa) = ex_pod
+        if let Ok((mut volumes, _, _)) = resolve_pod_volumes(store, token_signer, ns, name, pod) {
+            if let Some(prev_vols) = ex_pod
                 .runtime_spec
                 .env
                 .get("TACHYK_VOLUMES_JSON")
                 .and_then(|raw| serde_json::from_str::<Vec<MaterializedVolume>>(raw).ok())
-                .and_then(|prev| prev.into_iter().find(|v| v.name == AUTO_SA_VOLUME_NAME))
-                && let Some(cur_sa) = volumes.iter_mut().find(|v| v.name == AUTO_SA_VOLUME_NAME)
             {
-                *cur_sa = prev_sa;
+                for preserve_name in [AUTO_SA_VOLUME_NAME, AUTO_SPIFFE_VOLUME_NAME] {
+                    if let Some(prev_v) = prev_vols.iter().find(|v| v.name == preserve_name)
+                        && let Some(cur_v) = volumes.iter_mut().find(|v| v.name == preserve_name)
+                    {
+                        *cur_v = prev_v.clone();
+                    }
+                }
             }
             if let Ok(vol_json) = serde_json::to_string(&volumes)
                 && ex_pod
@@ -2727,13 +2807,14 @@ fn project_k8s_pod_to_native(
         return;
     }
 
-    let (volumes, automount_sa) = match resolve_pod_volumes(store, token_signer, ns, name, pod) {
-        Ok(v) => v,
-        Err(msg) => {
-            mark_pod_config_error(store, ns, name, pod, "CreateContainerConfigError", &msg);
-            return;
-        }
-    };
+    let (volumes, automount_sa, automount_spiffe) =
+        match resolve_pod_volumes(store, token_signer, ns, name, pod) {
+            Ok(v) => v,
+            Err(msg) => {
+                mark_pod_config_error(store, ns, name, pod, "CreateContainerConfigError", &msg);
+                return;
+            }
+        };
 
     let mut labels = BTreeMap::new();
     if let Some(lbls) = pod
@@ -2835,7 +2916,8 @@ fn project_k8s_pod_to_native(
             {
                 c_env.insert("TACHYK_TERM_MSG_POLICY".to_string(), tpol.to_string());
             }
-            let c_mounts = match resolve_container_mounts(c, &c_env, automount_sa) {
+            let c_mounts = match resolve_container_mounts(c, &c_env, automount_sa, automount_spiffe)
+            {
                 Ok(m) => m,
                 Err(msg) => {
                     mark_pod_config_error(store, ns, name, pod, "CreateContainerConfigError", &msg);
@@ -3081,13 +3163,21 @@ fn project_k8s_pod_to_native(
             {
                 ic_env.insert("TACHYK_SECURITY_CONTEXT_JSON".to_string(), sc_json);
             }
-            let ic_mounts = match resolve_container_mounts(ic, &ic_env, automount_sa) {
-                Ok(m) => m,
-                Err(msg) => {
-                    mark_pod_config_error(store, ns, name, pod, "CreateContainerConfigError", &msg);
-                    return;
-                }
-            };
+            let ic_mounts =
+                match resolve_container_mounts(ic, &ic_env, automount_sa, automount_spiffe) {
+                    Ok(m) => m,
+                    Err(msg) => {
+                        mark_pod_config_error(
+                            store,
+                            ns,
+                            name,
+                            pod,
+                            "CreateContainerConfigError",
+                            &msg,
+                        );
+                        return;
+                    }
+                };
             let ic_cmd: Vec<String> = ic
                 .get("command")
                 .and_then(Value::as_array)
@@ -5723,7 +5813,7 @@ mod tests {
                 }]
             }
         });
-        let (vols, _) = resolve_pod_volumes(&store, &signer, "default", "p1", &pod).unwrap();
+        let (vols, _, _) = resolve_pod_volumes(&store, &signer, "default", "p1", &pod).unwrap();
         let cert_vol = vols.iter().find(|v| v.name == "certs").unwrap();
         let ca_file = cert_vol.files.iter().find(|f| f.path == "ca.pem").unwrap();
         let ca_text = String::from_utf8(BASE64_STD.decode(&ca_file.content_b64).unwrap()).unwrap();
@@ -5768,7 +5858,7 @@ mod tests {
         store
             .put(pcr_key.to_vec(), serde_json::to_vec(&pcr_obj).unwrap())
             .unwrap();
-        let (vols2, _) = resolve_pod_volumes(&store, &signer, "default", "p1", &pod).unwrap();
+        let (vols2, _, _) = resolve_pod_volumes(&store, &signer, "default", "p1", &pod).unwrap();
         let bundle2 = vols2
             .iter()
             .find(|v| v.name == "certs")
@@ -6189,7 +6279,8 @@ mod tests {
                 }]
             }
         });
-        let (vols, _) = resolve_pod_volumes(&store, &signer, "default", "p-all", &pod_all).unwrap();
+        let (vols, _, _) =
+            resolve_pod_volumes(&store, &signer, "default", "p-all", &pod_all).unwrap();
         let f = vols
             .iter()
             .find(|v| v.name == "ctb")
@@ -6222,7 +6313,7 @@ mod tests {
                 }]
             }
         });
-        let (vols_opt, _) =
+        let (vols_opt, _, _) =
             resolve_pod_volumes(&store, &signer, "default", "p-opt", &pod_opt).unwrap();
         let f_opt = vols_opt
             .iter()
