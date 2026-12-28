@@ -53,9 +53,10 @@ use crate::pod_bridge::{
     schedule_pending_pods, spawn_native_pod_status_projector,
 };
 use crate::policy_resources::{
-    apply_and_validate_limit_ranges, check_pod_eviction_allowed, check_resource_quota,
+    apply_and_validate_limit_ranges, apply_and_validate_pvc_limit_ranges,
+    check_pod_eviction_allowed, check_resource_quota, check_resource_quota_with_existing,
     reconcile_pdbs_in_namespace, reconcile_resource_quotas, record_pod_disruption,
-    resolve_pod_priority,
+    resolve_pod_priority, validate_pod_security_standards,
 };
 use crate::protobuf::decode_request_body;
 use crate::resources::{
@@ -147,6 +148,9 @@ pub struct HttpShimConfig {
     pub hpa_state: Arc<HpaControllerState>,
     /// Optional WireGuard auto-mesh peer registry and metrics (`None` when disabled).
     pub wg_mesh: Option<Arc<tachyk_net::wg_mesh::WgMeshRegistry>>,
+    /// Enable cluster-wide strict multi-tenancy namespace isolation (default-deny cross-namespace
+    /// DNS/traffic + baseline Pod Security Standards enforcement on tenant namespaces).
+    pub multi_tenancy_isolation: bool,
 }
 
 impl Default for HttpShimConfig {
@@ -163,6 +167,7 @@ impl Default for HttpShimConfig {
             hpa_sync_interval: Duration::from_secs(15),
             hpa_state: HpaControllerState::new(),
             wg_mesh: None,
+            multi_tenancy_isolation: false,
         }
     }
 }
@@ -1793,6 +1798,9 @@ where
     let auto_tls_acceptor = TlsAcceptor::from(crate::bootstrap::cluster_tls_server_config());
     let net_allocator = ServiceNetworkAllocator::new(&config.service_cidr);
     net_allocator.seed_from_store(&store);
+    config
+        .endpoint_registry
+        .set_multi_tenancy_isolation(config.multi_tenancy_isolation);
     bootstrap_net_registry(&store, &config.endpoint_registry);
     let state = Arc::new(ShimState {
         store,
@@ -5281,6 +5289,17 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
                 }
                 if let Some(ns_name) = ns
+                    && let Err(msg) = validate_pod_security_standards(
+                        store,
+                        ns_name,
+                        &obj,
+                        state.config.multi_tenancy_isolation,
+                    )
+                {
+                    let err = k8s_status_error(403, "Forbidden", &msg);
+                    return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+                }
+                if let Some(ns_name) = ns
                     && let Err(msg) = apply_and_validate_limit_ranges(store, ns_name, &mut obj)
                 {
                     let err = k8s_status_error(403, "Forbidden", &msg);
@@ -5295,6 +5314,14 @@ async fn dispatch_request(
                         stm.insert("qosClass".to_string(), Value::String(qos.to_string()));
                     }
                 }
+            }
+            if route.group == "v1"
+                && route.plural == "persistentvolumeclaims"
+                && let Some(ns_name) = ns
+                && let Err(msg) = apply_and_validate_pvc_limit_ranges(store, ns_name, &mut obj)
+            {
+                let err = k8s_status_error(403, "Forbidden", &msg);
+                return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
             }
             if let Some(ns_name) = ns
                 && let Err(msg) =
@@ -5739,6 +5766,52 @@ async fn dispatch_request(
             }
             if route.group == "v1" && route.plural == "pods" {
                 apply_pod_container_defaults(&mut obj);
+                if let Some(ns_name) = ns {
+                    if let Err(msg) = validate_pod_security_standards(
+                        store,
+                        ns_name,
+                        &obj,
+                        state.config.multi_tenancy_isolation,
+                    ) {
+                        let err = k8s_status_error(403, "Forbidden", &msg);
+                        return json_value_response(
+                            StatusCode::FORBIDDEN,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                    if let Err(msg) = apply_and_validate_limit_ranges(store, ns_name, &mut obj) {
+                        let err = k8s_status_error(403, "Forbidden", &msg);
+                        return json_value_response(
+                            StatusCode::FORBIDDEN,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                }
+            }
+            if route.group == "v1"
+                && route.plural == "persistentvolumeclaims"
+                && let Some(ns_name) = ns
+                && let Err(msg) = apply_and_validate_pvc_limit_ranges(store, ns_name, &mut obj)
+            {
+                let err = k8s_status_error(403, "Forbidden", &msg);
+                return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+            }
+            if let Some(ns_name) = ns
+                && let Err(msg) = check_resource_quota_with_existing(
+                    store,
+                    ns_name,
+                    &route.group,
+                    route.plural,
+                    &obj,
+                    old_obj.as_ref(),
+                )
+            {
+                let err = k8s_status_error(403, "Forbidden", &msg);
+                return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
             }
             let old_spec_for_gen = old_obj.as_ref().and_then(|o| o.get("spec")).cloned();
             let old_del_for_gen = old_obj
@@ -6064,6 +6137,52 @@ async fn dispatch_request(
             enrich_object(&mut obj, &meta, ns, name, store.status().revision + 1);
             if route.group == "v1" && route.plural == "pods" {
                 apply_pod_container_defaults(&mut obj);
+                if let Some(ns_name) = ns {
+                    if let Err(msg) = validate_pod_security_standards(
+                        store,
+                        ns_name,
+                        &obj,
+                        state.config.multi_tenancy_isolation,
+                    ) {
+                        let err = k8s_status_error(403, "Forbidden", &msg);
+                        return json_value_response(
+                            StatusCode::FORBIDDEN,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                    if let Err(msg) = apply_and_validate_limit_ranges(store, ns_name, &mut obj) {
+                        let err = k8s_status_error(403, "Forbidden", &msg);
+                        return json_value_response(
+                            StatusCode::FORBIDDEN,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                }
+            }
+            if route.group == "v1"
+                && route.plural == "persistentvolumeclaims"
+                && let Some(ns_name) = ns
+                && let Err(msg) = apply_and_validate_pvc_limit_ranges(store, ns_name, &mut obj)
+            {
+                let err = k8s_status_error(403, "Forbidden", &msg);
+                return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+            }
+            if let Some(ns_name) = ns
+                && let Err(msg) = check_resource_quota_with_existing(
+                    store,
+                    ns_name,
+                    &route.group,
+                    route.plural,
+                    &obj,
+                    old_obj.as_ref(),
+                )
+            {
+                let err = k8s_status_error(403, "Forbidden", &msg);
+                return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
             }
             let (adm_group, adm_ver) = split_group_version(&route.group);
             let old_svc_type = if route.group == "v1" && route.plural == "services" {
@@ -6829,6 +6948,15 @@ fn sync_after_write(
         reconcile_on_node_event(&state.store, &state.config.endpoint_registry, &ts);
         return;
     }
+    if group == "v1" && plural == "namespaces" {
+        if let Ok(raw) = serde_json::to_vec(obj) {
+            state
+                .config
+                .endpoint_registry
+                .upsert_k8s_namespace_json(name.to_string(), &raw);
+        }
+        return;
+    }
     let Some(ns_name) = ns else {
         return;
     };
@@ -6872,6 +7000,15 @@ fn sync_after_write(
         }
         ("v1" | "events.k8s.io/v1", "events") => {
             mirror_event_between_apis(&state.store, group, ns_name, name, obj);
+        }
+        ("networking.k8s.io/v1", "networkpolicies") => {
+            if let Ok(raw) = serde_json::to_vec(obj) {
+                let np_key = format!("k8s/networking.k8s.io/v1/networkpolicies/{ns_name}/{name}");
+                state
+                    .config
+                    .endpoint_registry
+                    .upsert_k8s_network_policy_json(np_key, &raw);
+            }
         }
         ("v1", "resourcequotas") => {
             reconcile_rc_and_rs_in_namespace(
@@ -7079,6 +7216,10 @@ fn sync_after_delete(
         reconcile_on_node_event(&state.store, &state.config.endpoint_registry, ts);
         return;
     }
+    if group == "v1" && plural == "namespaces" {
+        state.config.endpoint_registry.remove_k8s_namespace(name);
+        return;
+    }
     let Some(ns_name) = ns else {
         return;
     };
@@ -7141,6 +7282,13 @@ fn sync_after_delete(
                 ts,
             );
             schedule_pending_pods(&state.store, &state.token_signer, state.listen_port);
+        }
+        ("networking.k8s.io/v1", "networkpolicies") => {
+            let np_key = format!("k8s/networking.k8s.io/v1/networkpolicies/{ns_name}/{name}");
+            state
+                .config
+                .endpoint_registry
+                .remove_k8s_network_policy(&np_key);
         }
         ("v1", "resourcequotas") => {
             reconcile_rc_and_rs_in_namespace(
