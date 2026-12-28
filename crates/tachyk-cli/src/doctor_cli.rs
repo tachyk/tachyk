@@ -2023,11 +2023,13 @@ mod tests {
         )
         .expect("issue cert");
         let info = parse_certificate_pem("pod.crt", &issued.cert_chain_pem).expect("parse");
-        assert!(info.subject.contains("CN=default/pod"), "{}", info.subject);
+        assert!(
+            info.subject.contains("CN=default/pod"),
+            "parsed subject must contain the certificate common name"
+        );
         assert!(
             (8..=10).contains(&info.days_remaining),
-            "{}",
-            info.days_remaining
+            "parsed certificate validity must be between 8 and 10 days"
         );
     }
 }
