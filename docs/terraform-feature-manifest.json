@@ -89,6 +89,11 @@
       "flags": []
     },
     {
+      "name": "cell",
+      "doc": "Manage isolated virtual Kubernetes sub-clusters (Cells) with auto-sleep and instant snapshot/clone.",
+      "flags": []
+    },
+    {
       "name": "tenant",
       "doc": "Provision and manage isolated multi-tenant namespaces.",
       "flags": []

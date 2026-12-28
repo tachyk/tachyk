@@ -4,6 +4,7 @@ pub mod audit_stream;
 mod auth_review;
 pub mod autoscaler;
 mod bootstrap;
+pub mod cell;
 mod controllers;
 mod crd;
 pub mod hpa;

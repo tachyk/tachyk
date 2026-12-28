@@ -4,6 +4,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod agent_cli;
 mod autoscaler_cli;
 mod backup_cli;
+mod cell_cli;
 mod dev_cli;
 mod migrate_cli;
 mod net_cli;
@@ -252,6 +253,11 @@ enum Commands {
     Rbac {
         #[command(subcommand)]
         cmd: sec_cli::RbacCmd,
+    },
+    /// Manage isolated virtual Kubernetes sub-clusters (Cells) with auto-sleep and instant snapshot/clone.
+    Cell {
+        #[command(subcommand)]
+        cmd: cell_cli::CellCmd,
     },
     /// Provision and manage isolated multi-tenant namespaces.
     Tenant {
@@ -1461,6 +1467,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Rbac { cmd } => {
             sec_cli::run_rbac_cmd(cmd)?;
+        }
+        Commands::Cell { cmd } => {
+            cell_cli::run_cell_cmd(&cli.data_dir, cmd).await?;
         }
         Commands::Tenant { cmd } => {
             tenant_cli::run_tenant_cmd(cmd).await?;
