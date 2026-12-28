@@ -56,7 +56,9 @@
         { "flag": "--s3-backup-retention", "doc": "Number of recent scheduled S3 backups to retain (0 disables automatic pruning)." },
         { "flag": "--s3-backup-encryption-key-file", "doc": "Path to a 256-bit encryption key file for client-side AEAD encryption of scheduled S3 backups." },
         { "flag": "--s3-credentials-file", "doc": "Optional path to an S3 credentials file (JSON or INI/env KEY=VALUE format) for scheduled S3 backups." },
-        { "flag": "--multi-tenancy-isolation", "doc": "Enable cluster-wide strict multi-tenancy namespace isolation (blocks cross-namespace Service/DNS discovery and traffic by default and enforces baseline Pod Security Standards on tenant namespaces)." }
+        { "flag": "--multi-tenancy-isolation", "doc": "Enable cluster-wide strict multi-tenancy namespace isolation (blocks cross-namespace Service/DNS discovery and traffic by default and enforces baseline Pod Security Standards on tenant namespaces)." },
+        { "flag": "--local-storage-path", "doc": "Root directory for built-in local-path CSI persistent volumes and snapshots." },
+        { "flag": "--enable-local-csi", "doc": "Enable built-in local-path CSI driver and default StorageClass/VolumeSnapshotClass (enabled by default)." }
       ]
     },
     {
@@ -189,7 +191,9 @@
         { "flag": "--cni-conf-dir", "doc": "Directory containing external CNI configuration files (.conflist/.conf/.json)." },
         { "flag": "--cni-bin-dir", "doc": "Directory containing external CNI plugin binaries (CNI_PATH)." },
         { "flag": "--image-store", "doc": "Container image rootfs storage driver: auto | composefs | overlayfs." },
-        { "flag": "--registry-mirror", "doc": "Optional OCI registry mirror URL (e.g. http://10.0.0.1:5000) tried before upstream registries." }
+        { "flag": "--registry-mirror", "doc": "Optional OCI registry mirror URL (e.g. http://10.0.0.1:5000) tried before upstream registries." },
+        { "flag": "--local-storage-path", "doc": "Root directory for built-in local-path CSI persistent volumes and snapshots." },
+        { "flag": "--enable-local-csi", "doc": "Enable built-in local-path CSI driver and default StorageClass/VolumeSnapshotClass (enabled by default)." }
       ]
     },
     {
@@ -259,6 +263,8 @@
         { "flag": "--cni-bin-dir", "doc": "Directory containing external CNI plugin binaries (CNI_PATH)." },
         { "flag": "--image-store", "doc": "Container image rootfs storage driver: auto | composefs | overlayfs." },
         { "flag": "--registry-mirror", "doc": "Optional OCI registry mirror URL (e.g. http://10.0.0.1:5000) tried before upstream registries." },
+        { "flag": "--local-storage-path", "doc": "Root directory for built-in local-path CSI persistent volumes and snapshots." },
+        { "flag": "--enable-local-csi", "doc": "Enable built-in local-path CSI driver and default StorageClass/VolumeSnapshotClass (enabled by default)." },
         { "flag": "--peer", "doc": "Existing Raft cluster peer address (host:port) to send the join RPC to." },
         { "flag": "--node-id", "doc": "Unique numeric Raft node ID for the joining node." },
         { "flag": "--raft-addr", "doc": "Raft listen address of the joining node (defaults to <node-ip>:<7500+node_id>)." }
