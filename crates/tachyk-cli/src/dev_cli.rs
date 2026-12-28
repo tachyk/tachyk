@@ -1034,6 +1034,11 @@ async fn run_up(opts: DevTopFlags) -> Result<(), Box<dyn std::error::Error>> {
         0
     };
 
+    // Register the SIGTERM/Ctrl+C handlers before publishing readiness, so a
+    // SIGTERM sent as soon as `dev status` reports ready is handled gracefully
+    // instead of terminating the process with the default signal action.
+    let shutdown_signals = ShutdownSignals::install();
+
     state.ready = true;
     write_state(&state)?;
 
@@ -1064,7 +1069,7 @@ async fn run_up(opts: DevTopFlags) -> Result<(), Box<dyn std::error::Error>> {
         let _ = std::io::stdout().flush();
     }
 
-    wait_for_shutdown_signal().await;
+    shutdown_signals.wait().await;
 
     let _ = stop_tx.send(());
     for t in bg_tasks {
@@ -1093,26 +1098,50 @@ fn cleanup_on_exit(state: &DevState) {
     }
 }
 
-async fn wait_for_shutdown_signal() {
+/// Shutdown signal listeners for foreground `tachyk dev`.
+///
+/// Installing the listeners registers the process signal handlers, so create
+/// them before the cluster is reported ready and await them afterwards.
+struct ShutdownSignals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        match sigterm.as_mut() {
-            Some(term) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = term.recv() => {}
-                }
-            }
-            None => {
-                let _ = tokio::signal::ctrl_c().await;
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignals {
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Self {
+                sigterm: signal(SignalKind::terminate()).ok(),
             }
         }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+
+    async fn wait(self) {
+        #[cfg(unix)]
+        {
+            let mut sigterm = self.sigterm;
+            match sigterm.as_mut() {
+                Some(term) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = term.recv() => {}
+                    }
+                }
+                None => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
 }
 
