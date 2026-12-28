@@ -184,6 +184,9 @@ Notes on Batch 1:
 curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/install.sh | sh
 ```
 
+Other installation methods, including Homebrew, Debian and RPM packages, Nix,
+and Cosign verification of the install script, are in [Installation](docs/installation.md).
+
 Zero-config local development & CI cluster (auto-generates TLS certs and kubeconfig on `127.0.0.1`):
 
 ```sh
@@ -295,6 +298,7 @@ cargo xtask docs-check  # documentation drift gate
 
 ## Documentation
 
+- [Installation](docs/installation.md) (Homebrew, Debian and RPM packages, Nix, and the Cosign-verified install script)
 - [Roadmap](ROADMAP.md) (Linux kernel performance phases, disaster recovery and backups, conformance, security, ecosystem, and networking)
 - [Local Development and CI (`tachyk dev`)](docs/local-dev.md) (zero-config local cluster lifecycle, `--apply`, `--detach`, `--ephemeral`, and GitHub Actions usage)
 - [Kubernetes 1.38 API Conformance](docs/conformance.md) (58/58 live HTTP/1.1 + HTTP/2 API checks, `hydrophone` runner instructions)
@@ -323,8 +327,8 @@ cargo xtask docs-check  # documentation drift gate
 
 ## Community
 
-Prebuilt binaries and `install.sh` are published on [GitHub Releases](https://github.com/tachyk/tachyk/releases);
-the install command is in the [Quickstart](#quickstart) above.
+Prebuilt binaries, `.deb` and `.rpm` packages, and `install.sh` are published on [GitHub Releases](https://github.com/tachyk/tachyk/releases).
+See [Installation](docs/installation.md) for Homebrew, distribution packages, Nix, and Cosign verification.
 
 - Report bugs and request enhancements on [GitHub Issues](https://github.com/tachyk/tachyk/issues).
 - To contribute code or docs, read [CONTRIBUTING.md](CONTRIBUTING.md) and open a pull request.
