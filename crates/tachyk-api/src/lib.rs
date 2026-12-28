@@ -24,10 +24,11 @@ pub use seccomp::{
 
 use bytes::{Buf, BytesMut};
 use protocol::{
-    FLAG_AT_REVISION, FLAG_DURABLE, FRAME_HEADER_LEN, Opcode, ProtocolError, decode_entry_at,
-    decode_get_at_rev_slice, decode_list_resp, decode_put_payload, decode_snapshot_stats,
-    decode_status, decode_watch_event, decode_write_resp, encode_entry_into, encode_frame_bytes,
-    encode_frame_into, encode_get_at_rev_payload, encode_list_resp_into, encode_put_payload,
+    FLAG_AT_REVISION, FLAG_DURABLE, FRAME_HEADER_LEN, Opcode, ProtocolError, RollbackApplyReq,
+    RollbackDeleteResp, RollbackNameReq, RollbackSaveReq, decode_entry_at, decode_get_at_rev_slice,
+    decode_list_resp, decode_put_payload, decode_snapshot_stats, decode_status, decode_watch_event,
+    decode_write_resp, encode_entry_into, encode_frame_bytes, encode_frame_into,
+    encode_get_at_rev_payload, encode_list_resp_into, encode_put_payload,
     encode_snapshot_stats_into, encode_status_into, encode_watch_event_into,
     encode_write_resp_into, read_frame_buffered, try_peek_frame, write_frame,
 };
@@ -41,7 +42,10 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use tachyk_security::{AuditLogger, RbacEngine, Verb, extract_cn_from_der};
-use tachyk_store::{Entry, Store, StoreStatus, WatchError, WatchEvent};
+use tachyk_store::{
+    Entry, NamedSnapshotMeta, RollbackApplyOptions, RollbackApplyResult, RollbackDiff, Store,
+    StoreStatus, WatchError, WatchEvent,
+};
 use tachyk_wal::SnapshotStats;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -918,6 +922,426 @@ async fn handle_connection<S>(
                         return;
                     }
                 }
+                Opcode::RollbackSave => {
+                    let payload = read_buf[FRAME_HEADER_LEN..frame_len].to_vec();
+                    read_buf.advance(frame_len);
+                    if let Err(msg) =
+                        check_auth(security.as_ref(), &subject, Verb::Put, "cluster/rollback")
+                    {
+                        let _ = encode_frame_bytes(
+                            &mut wire_buf,
+                            Opcode::Error,
+                            0,
+                            req_id,
+                            msg.as_bytes(),
+                        );
+                        continue;
+                    }
+                    let req: RollbackSaveReq = match serde_json::from_slice(&payload) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let msg = format!("malformed rollback save request: {e}");
+                            let _ = encode_frame_bytes(
+                                &mut wire_buf,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                msg.as_bytes(),
+                            );
+                            continue;
+                        }
+                    };
+                    if !flush_wire(&mut stream, &mut wire_buf).await {
+                        return;
+                    }
+                    let s = Arc::clone(&store);
+                    let res = tokio::task::spawn_blocking(move || {
+                        s.save_named_snapshot_scoped(
+                            &req.name,
+                            req.prefix.as_deref(),
+                            req.namespace.as_deref(),
+                            req.note.as_deref(),
+                        )
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(meta)) => match serde_json::to_vec(&meta) {
+                            Ok(bytes) => {
+                                if encode_frame_bytes(&mut wire_buf, Opcode::Ok, 0, req_id, &bytes)
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let _ = encode_frame_bytes(
+                                    &mut wire_buf,
+                                    Opcode::Error,
+                                    0,
+                                    req_id,
+                                    msg.as_bytes(),
+                                );
+                            }
+                        },
+                        Ok(Err(e)) => {
+                            let msg = e.to_string();
+                            let _ = encode_frame_bytes(
+                                &mut wire_buf,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                msg.as_bytes(),
+                            );
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let _ = encode_frame_bytes(
+                                &mut wire_buf,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                msg.as_bytes(),
+                            );
+                        }
+                    }
+                }
+                Opcode::RollbackList => {
+                    read_buf.advance(frame_len);
+                    if let Err(msg) =
+                        check_auth(security.as_ref(), &subject, Verb::Get, "cluster/rollback")
+                    {
+                        let _ = encode_frame_bytes(
+                            &mut wire_buf,
+                            Opcode::Error,
+                            0,
+                            req_id,
+                            msg.as_bytes(),
+                        );
+                        continue;
+                    }
+                    match store.list_named_snapshots() {
+                        Ok(metas) => match serde_json::to_vec(&metas) {
+                            Ok(bytes) => {
+                                if encode_frame_bytes(&mut wire_buf, Opcode::Ok, 0, req_id, &bytes)
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let _ = encode_frame_bytes(
+                                    &mut wire_buf,
+                                    Opcode::Error,
+                                    0,
+                                    req_id,
+                                    msg.as_bytes(),
+                                );
+                            }
+                        },
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let _ = encode_frame_bytes(
+                                &mut wire_buf,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                msg.as_bytes(),
+                            );
+                        }
+                    }
+                }
+                Opcode::RollbackInspect => {
+                    let payload = read_buf[FRAME_HEADER_LEN..frame_len].to_vec();
+                    read_buf.advance(frame_len);
+                    if let Err(msg) =
+                        check_auth(security.as_ref(), &subject, Verb::Get, "cluster/rollback")
+                    {
+                        let _ = encode_frame_bytes(
+                            &mut wire_buf,
+                            Opcode::Error,
+                            0,
+                            req_id,
+                            msg.as_bytes(),
+                        );
+                        continue;
+                    }
+                    let req: RollbackNameReq = match serde_json::from_slice(&payload) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let msg = format!("malformed rollback inspect request: {e}");
+                            let _ = encode_frame_bytes(
+                                &mut wire_buf,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                msg.as_bytes(),
+                            );
+                            continue;
+                        }
+                    };
+                    match store.inspect_named_snapshot(&req.name) {
+                        Ok(meta) => match serde_json::to_vec(&meta) {
+                            Ok(bytes) => {
+                                if encode_frame_bytes(&mut wire_buf, Opcode::Ok, 0, req_id, &bytes)
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let _ = encode_frame_bytes(
+                                    &mut wire_buf,
+                                    Opcode::Error,
+                                    0,
+                                    req_id,
+                                    msg.as_bytes(),
+                                );
+                            }
+                        },
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let _ = encode_frame_bytes(
+                                &mut wire_buf,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                msg.as_bytes(),
+                            );
+                        }
+                    }
+                }
+                Opcode::RollbackDiff => {
+                    let payload = read_buf[FRAME_HEADER_LEN..frame_len].to_vec();
+                    read_buf.advance(frame_len);
+                    if let Err(msg) =
+                        check_auth(security.as_ref(), &subject, Verb::Get, "cluster/rollback")
+                    {
+                        let _ = encode_frame_bytes(
+                            &mut wire_buf,
+                            Opcode::Error,
+                            0,
+                            req_id,
+                            msg.as_bytes(),
+                        );
+                        continue;
+                    }
+                    let req: RollbackNameReq = match serde_json::from_slice(&payload) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let msg = format!("malformed rollback diff request: {e}");
+                            let _ = encode_frame_bytes(
+                                &mut wire_buf,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                msg.as_bytes(),
+                            );
+                            continue;
+                        }
+                    };
+                    match store.diff_named_snapshot(&req.name) {
+                        Ok(diff) => match serde_json::to_vec(&diff) {
+                            Ok(bytes) => {
+                                if encode_frame_bytes(&mut wire_buf, Opcode::Ok, 0, req_id, &bytes)
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let _ = encode_frame_bytes(
+                                    &mut wire_buf,
+                                    Opcode::Error,
+                                    0,
+                                    req_id,
+                                    msg.as_bytes(),
+                                );
+                            }
+                        },
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let _ = encode_frame_bytes(
+                                &mut wire_buf,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                msg.as_bytes(),
+                            );
+                        }
+                    }
+                }
+                Opcode::RollbackApply => {
+                    let payload = read_buf[FRAME_HEADER_LEN..frame_len].to_vec();
+                    read_buf.advance(frame_len);
+                    if let Err(msg) =
+                        check_auth(security.as_ref(), &subject, Verb::Put, "cluster/rollback")
+                    {
+                        let _ = encode_frame_bytes(
+                            &mut wire_buf,
+                            Opcode::Error,
+                            0,
+                            req_id,
+                            msg.as_bytes(),
+                        );
+                        continue;
+                    }
+                    let req: RollbackApplyReq = match serde_json::from_slice(&payload) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let msg = format!("malformed rollback apply request: {e}");
+                            let _ = encode_frame_bytes(
+                                &mut wire_buf,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                msg.as_bytes(),
+                            );
+                            continue;
+                        }
+                    };
+                    if !flush_wire(&mut stream, &mut wire_buf).await {
+                        return;
+                    }
+                    let s = Arc::clone(&store);
+                    let res = tokio::task::spawn_blocking(move || {
+                        s.apply_named_snapshot(&req.name, req.opts)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(apply_res)) => match serde_json::to_vec(&apply_res) {
+                            Ok(bytes) => {
+                                if encode_frame_bytes(&mut wire_buf, Opcode::Ok, 0, req_id, &bytes)
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let _ = encode_frame_bytes(
+                                    &mut wire_buf,
+                                    Opcode::Error,
+                                    0,
+                                    req_id,
+                                    msg.as_bytes(),
+                                );
+                            }
+                        },
+                        Ok(Err(e)) => {
+                            let msg = e.to_string();
+                            let _ = encode_frame_bytes(
+                                &mut wire_buf,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                msg.as_bytes(),
+                            );
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let _ = encode_frame_bytes(
+                                &mut wire_buf,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                msg.as_bytes(),
+                            );
+                        }
+                    }
+                }
+                Opcode::RollbackDelete => {
+                    let payload = read_buf[FRAME_HEADER_LEN..frame_len].to_vec();
+                    read_buf.advance(frame_len);
+                    if let Err(msg) = check_auth(
+                        security.as_ref(),
+                        &subject,
+                        Verb::Delete,
+                        "cluster/rollback",
+                    ) {
+                        let _ = encode_frame_bytes(
+                            &mut wire_buf,
+                            Opcode::Error,
+                            0,
+                            req_id,
+                            msg.as_bytes(),
+                        );
+                        continue;
+                    }
+                    let req: RollbackNameReq = match serde_json::from_slice(&payload) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let msg = format!("malformed rollback delete request: {e}");
+                            let _ = encode_frame_bytes(
+                                &mut wire_buf,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                msg.as_bytes(),
+                            );
+                            continue;
+                        }
+                    };
+                    if !flush_wire(&mut stream, &mut wire_buf).await {
+                        return;
+                    }
+                    let s = Arc::clone(&store);
+                    let res =
+                        tokio::task::spawn_blocking(move || s.delete_named_snapshot(&req.name))
+                            .await;
+                    match res {
+                        Ok(Ok(deleted)) => {
+                            match serde_json::to_vec(&RollbackDeleteResp { deleted }) {
+                                Ok(bytes) => {
+                                    if encode_frame_bytes(
+                                        &mut wire_buf,
+                                        Opcode::Ok,
+                                        0,
+                                        req_id,
+                                        &bytes,
+                                    )
+                                    .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    let _ = encode_frame_bytes(
+                                        &mut wire_buf,
+                                        Opcode::Error,
+                                        0,
+                                        req_id,
+                                        msg.as_bytes(),
+                                    );
+                                }
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            let msg = e.to_string();
+                            let _ = encode_frame_bytes(
+                                &mut wire_buf,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                msg.as_bytes(),
+                            );
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let _ = encode_frame_bytes(
+                                &mut wire_buf,
+                                Opcode::Error,
+                                0,
+                                req_id,
+                                msg.as_bytes(),
+                            );
+                        }
+                    }
+                }
                 other => {
                     read_buf.advance(frame_len);
                     let msg = format!("unsupported request opcode: {other:?}");
@@ -1145,6 +1569,129 @@ impl Client {
         let resp = self.roundtrip(Opcode::ClusterStatus, 0, &[]).await?;
         match resp.opcode {
             Opcode::Ok => Ok(String::from_utf8_lossy(&resp.payload).into_owned()),
+            Opcode::Error => Err(ApiError::Server(
+                String::from_utf8_lossy(&resp.payload).into_owned(),
+            )),
+            other => Err(ApiError::UnexpectedOpcode(other)),
+        }
+    }
+
+    pub async fn rollback_save(
+        &mut self,
+        name: &str,
+        prefix: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<NamedSnapshotMeta, ApiError> {
+        self.rollback_save_scoped(name, prefix, None, note).await
+    }
+
+    pub async fn rollback_save_scoped(
+        &mut self,
+        name: &str,
+        prefix: Option<&str>,
+        namespace: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<NamedSnapshotMeta, ApiError> {
+        let req = RollbackSaveReq {
+            name: name.to_string(),
+            prefix: prefix.map(ToOwned::to_owned),
+            namespace: namespace.map(ToOwned::to_owned),
+            note: note.map(ToOwned::to_owned),
+        };
+        let body = serde_json::to_vec(&req)
+            .map_err(|e| ApiError::Server(format!("encode rollback save: {e}")))?;
+        let resp = self.roundtrip(Opcode::RollbackSave, 0, &body).await?;
+        match resp.opcode {
+            Opcode::Ok => serde_json::from_slice(&resp.payload)
+                .map_err(|e| ApiError::Server(format!("decode rollback save: {e}"))),
+            Opcode::Error => Err(ApiError::Server(
+                String::from_utf8_lossy(&resp.payload).into_owned(),
+            )),
+            other => Err(ApiError::UnexpectedOpcode(other)),
+        }
+    }
+
+    pub async fn rollback_list(&mut self) -> Result<Vec<NamedSnapshotMeta>, ApiError> {
+        let resp = self.roundtrip(Opcode::RollbackList, 0, &[]).await?;
+        match resp.opcode {
+            Opcode::Ok => serde_json::from_slice(&resp.payload)
+                .map_err(|e| ApiError::Server(format!("decode rollback list: {e}"))),
+            Opcode::Error => Err(ApiError::Server(
+                String::from_utf8_lossy(&resp.payload).into_owned(),
+            )),
+            other => Err(ApiError::UnexpectedOpcode(other)),
+        }
+    }
+
+    pub async fn rollback_inspect(&mut self, name: &str) -> Result<NamedSnapshotMeta, ApiError> {
+        let req = RollbackNameReq {
+            name: name.to_string(),
+        };
+        let body = serde_json::to_vec(&req)
+            .map_err(|e| ApiError::Server(format!("encode rollback inspect: {e}")))?;
+        let resp = self.roundtrip(Opcode::RollbackInspect, 0, &body).await?;
+        match resp.opcode {
+            Opcode::Ok => serde_json::from_slice(&resp.payload)
+                .map_err(|e| ApiError::Server(format!("decode rollback inspect: {e}"))),
+            Opcode::Error => Err(ApiError::Server(
+                String::from_utf8_lossy(&resp.payload).into_owned(),
+            )),
+            other => Err(ApiError::UnexpectedOpcode(other)),
+        }
+    }
+
+    pub async fn rollback_diff(&mut self, name: &str) -> Result<RollbackDiff, ApiError> {
+        let req = RollbackNameReq {
+            name: name.to_string(),
+        };
+        let body = serde_json::to_vec(&req)
+            .map_err(|e| ApiError::Server(format!("encode rollback diff: {e}")))?;
+        let resp = self.roundtrip(Opcode::RollbackDiff, 0, &body).await?;
+        match resp.opcode {
+            Opcode::Ok => serde_json::from_slice(&resp.payload)
+                .map_err(|e| ApiError::Server(format!("decode rollback diff: {e}"))),
+            Opcode::Error => Err(ApiError::Server(
+                String::from_utf8_lossy(&resp.payload).into_owned(),
+            )),
+            other => Err(ApiError::UnexpectedOpcode(other)),
+        }
+    }
+
+    pub async fn rollback_apply(
+        &mut self,
+        name: &str,
+        opts: RollbackApplyOptions,
+    ) -> Result<RollbackApplyResult, ApiError> {
+        let req = RollbackApplyReq {
+            name: name.to_string(),
+            opts,
+        };
+        let body = serde_json::to_vec(&req)
+            .map_err(|e| ApiError::Server(format!("encode rollback apply: {e}")))?;
+        let resp = self.roundtrip(Opcode::RollbackApply, 0, &body).await?;
+        match resp.opcode {
+            Opcode::Ok => serde_json::from_slice(&resp.payload)
+                .map_err(|e| ApiError::Server(format!("decode rollback apply: {e}"))),
+            Opcode::Error => Err(ApiError::Server(
+                String::from_utf8_lossy(&resp.payload).into_owned(),
+            )),
+            other => Err(ApiError::UnexpectedOpcode(other)),
+        }
+    }
+
+    pub async fn rollback_delete(&mut self, name: &str) -> Result<bool, ApiError> {
+        let req = RollbackNameReq {
+            name: name.to_string(),
+        };
+        let body = serde_json::to_vec(&req)
+            .map_err(|e| ApiError::Server(format!("encode rollback delete: {e}")))?;
+        let resp = self.roundtrip(Opcode::RollbackDelete, 0, &body).await?;
+        match resp.opcode {
+            Opcode::Ok => {
+                let parsed: RollbackDeleteResp = serde_json::from_slice(&resp.payload)
+                    .map_err(|e| ApiError::Server(format!("decode rollback delete: {e}")))?;
+                Ok(parsed.deleted)
+            }
             Opcode::Error => Err(ApiError::Server(
                 String::from_utf8_lossy(&resp.payload).into_owned(),
             )),
