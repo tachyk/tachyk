@@ -88,6 +88,7 @@ These kernel features were evaluated and are not planned, because they bring no 
 | Raft quorum and split-brain protection | Mutating requests on a minority node that has lost quorum fail with `503 Service Unavailable` instead of being accepted, and the minority reconciles with the majority after the partition heals ([PR #30](https://github.com/tachyk/tachyk/pull/30)). Pre-vote and leader-lease checks prevent stale reads and split-brain writes. |
 | Live node & cluster migration (`tachyk migrate`) | `tachyk migrate node` cordons and drains a node, reschedules workloads onto eligible Ready nodes, verifies readiness, and automatically rolls back pod bindings and cordoning on failure. `tachyk migrate cluster` transfers namespace or full state between clusters or data directories with `--dry-run`, SHA-256 + CRC32 readback verification, and `--atomic-cutover` with rollback on error. |
 | Read-only WAL & incident replay (`tachyk replay`) | `tachyk replay` inspects live data directories (including KMS-encrypted WALs) and PITR backup archives in strict read-only sandboxed mode with revision/timestamp/prefix filters, `table` or `json` output, and verified binary snapshot export (`--export-snapshot`). |
+| Named snapshots, diff, and atomic rollback (`tachyk rollback`) | Save named point-in-time snapshots (full, `--prefix`, or Kubernetes `--namespace` scoped) with CRC32 + SHA-256 integrity verification, inspect and diff live state against any snapshot, and atomically restore while keeping revisions monotonic, emitting watch events, creating automatic `pre-rollback-*` safety snapshots, and exporting Prometheus metrics (see [Named Snapshots and Atomic Rollback](docs/rollback.md)). |
 
 See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raft-ha.md).
 
@@ -95,7 +96,6 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 
 | Capability | Details | Target |
 | --- | --- | --- |
-| Named snapshots, diff, and atomic rollback | Save named point-in-time snapshots of cluster state, compare live state with a snapshot, and atomically restore a snapshot while keeping revisions monotonic, emitting watch events, and creating a safety snapshot before each rollback. Implemented with `tachyk rollback` subcommands; queued for review. | Next |
 | Multi-cluster DR federation | Disaster recovery across clusters, with failover to a standby cluster. | v0.6.0 |
 
 ## 3. Conformance, security, and ecosystem
