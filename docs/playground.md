@@ -1,0 +1,99 @@
+# Browser Playground (`tachyk playground serve`)
+
+`tachyk playground serve` runs a small HTTP server that gives each visitor an ephemeral, isolated Kubernetes sandbox backed by a real [`tachyk cell`](cells.md). The server embeds a dark, dependency-free web UI and exposes a JSON API used by that UI. The public deployment is available at [play.tachyk.dev](https://play.tachyk.dev).
+
+## Quick Start
+
+```bash
+# Start the playground on loopback (default 127.0.0.1:8787)
+tachyk playground serve
+
+# Open the UI
+xdg-open http://127.0.0.1:8787/
+```
+
+Click **Launch Sandbox**. The server creates a dedicated Cell for the session in well under a second and returns a `session_id`, the `cell_name`, and `expires_at`.
+
+## How It Works
+
+- **One Cell per session.** Each session owns a `tachyk cell` with its own store, write-ahead log, and Kubernetes API server bound to a loopback port. Sessions never share state.
+- **No host shell.** Commands typed in the browser are tokenized and matched against a fixed allowlist, then translated into HTTP requests against that session's Cell API server. Shell operators (`;`, `|`, `&`, backticks, `$`, redirection) are rejected, and no process is ever spawned to run user input.
+- **Session lifetime.** Sessions have a fixed TTL (default 15 minutes). A background reaper runs every second and deletes expired sessions together with their Cell, clones, and snapshots. Ending a session from the UI deletes it immediately. On startup and shutdown the playground removes all of its Cell data.
+- **Idle auto-sleep.** Session Cells sleep after `--cell-idle-timeout` (default 3 minutes) without API traffic and wake transparently on the next request.
+- **Limits.** Per-IP request and session-creation rate limits, a per-IP concurrent session cap, a global concurrent session cap, a Pod quota, and a replica limit protect the host.
+
+## Supported Commands
+
+| Command | Description |
+| --- | --- |
+| `kubectl get <resource> [name] [-n NS \| -A] [-o wide\|json\|yaml\|name] [-l SELECTOR]` | List or read Pods, Deployments, Services, Namespaces, Events, ConfigMaps, Secrets, ReplicaSets, and Nodes. Comma-separated resources and `all` are supported. |
+| `kubectl apply -f -` | Create or replace objects from a YAML or JSON manifest (multi-document supported). In the terminal, put the command on the first line and the manifest on the following lines. |
+| `kubectl describe <resource> <name> [-n NS]` | Show object details and related Events. |
+| `kubectl delete <resource> <name> [-n NS]` | Delete an object. Built-in namespaces are protected. |
+| `kubectl scale deployment/<name> --replicas=N` | Scale a Deployment or ReplicaSet within the replica limit. |
+| `kubectl logs <pod> [-n NS]` | Read Pod logs from the Cell API. |
+| `kubectl create namespace <name>` | Create a Namespace. |
+| `kubectl version`, `kubectl cluster-info`, `kubectl api-resources` | Server version and resource discovery. |
+| `tachyk cell status`, `tachyk cell ls` | Inspect the session Cell and its clones. |
+| `tachyk cell snapshot [id]` | Create a hardlinked point-in-time snapshot of the session Cell. |
+| `tachyk cell clone [name] [--from-snapshot=ID]` | Clone the session Cell (or one of its snapshots) into a new isolated Cell owned by the same session. |
+| `tachyk cell sleep`, `tachyk cell wake` | Suspend or resume the session Cell. |
+| `help`, `clear` | Show supported commands or clear the terminal. |
+
+The UI also offers one-click presets: **Deploy nginx**, **Scale to 3 replicas**, **Snapshot & Clone Cell**, and **Inspect OpenMetrics**.
+
+## HTTP API
+
+| Method and path | Description |
+| --- | --- |
+| `GET /` | Embedded browser UI. |
+| `GET /healthz` | Server health, active session count, Cell directory count, and counters. |
+| `POST /api/sessions` | Create a session and start its Cell. Returns `201` with `session_id`, `cell_name`, `expires_at`, `ttl_seconds`, and `startup_ms`. Returns `429` when a per-IP limit is hit and `503` when the global cap is reached. |
+| `GET /api/sessions/{id}/state` | Live JSON snapshot: Cell status, namespaces, pods, deployments, services, events, clones, snapshots, and remaining TTL. |
+| `POST /api/sessions/{id}/exec` | Run an allowlisted command. Body: `{"command": "...", "manifest": "..."}` (`manifest` optional). Returns `ok`, `exit_code`, `output`, `duration_ms`, and the updated `state`. |
+| `GET /api/sessions/{id}/kubeconfig` | Download an ephemeral kubeconfig that points kubectl at the session proxy and expires with the session. |
+| `GET /api/sessions/{id}/k8s/...` | Kubernetes API proxy to the session Cell. Requires `Authorization: Bearer <session_id>`. Only Kubernetes API, discovery, health, and `/metrics` paths are forwarded. |
+| `DELETE /api/sessions/{id}` | End the session and delete its Cells immediately. |
+
+Example:
+
+```bash
+SESSION=$(curl -s -X POST https://play.tachyk.dev/api/sessions)
+ID=$(echo "$SESSION" | tr ',' '\n' | grep '"session_id"' | cut -d'"' -f4)
+
+curl -s -X POST "https://play.tachyk.dev/api/sessions/$ID/exec" \
+  -H 'content-type: application/json' \
+  -d '{"command":"kubectl apply -f -","manifest":"apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: nginx\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: nginx\n  template:\n    metadata:\n      labels:\n        app: nginx\n    spec:\n      containers:\n      - name: nginx\n        image: nginx:1.27\n"}'
+
+curl -s -X POST "https://play.tachyk.dev/api/sessions/$ID/exec" \
+  -H 'content-type: application/json' \
+  -d '{"command":"kubectl get pods"}'
+
+curl -s -X DELETE "https://play.tachyk.dev/api/sessions/$ID"
+```
+
+## Flags
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--listen` | `127.0.0.1:8787` | Bind address. Keep it on loopback behind a tunnel or reverse proxy. |
+| `--ttl` | `15m` | Session time-to-live. |
+| `--cell-idle-timeout` | `3m` | Idle time before a session Cell sleeps (`0` disables). |
+| `--max-sessions` | `32` | Global concurrent session cap. |
+| `--max-sessions-per-ip` | `3` | Concurrent sessions per client IP. |
+| `--creates-per-minute` | `6` | New sessions per client IP per rolling minute. |
+| `--requests-per-minute` | `240` | API requests per client IP per rolling minute. |
+| `--max-pods` | `20` | Pod quota per session Cell. |
+| `--max-replicas` | `10` | Replica limit per Deployment scale or apply. |
+| `--public-url` | derived from `Host` | Public base URL written into downloadable kubeconfigs. |
+| `--trust-proxy-headers` | off | Use `CF-Connecting-IP` for client identification when the connection comes from loopback. |
+
+The playground stores Cell data under `<data-dir>/playground/cells`.
+
+## Deployment Notes
+
+For an internet-facing deployment, bind the server to loopback, place it behind a Cloudflare Tunnel or another TLS-terminating reverse proxy, run it as an unprivileged user, and set `--trust-proxy-headers` so rate limits apply per real client IP. A systemd unit with `MemoryMax=`, `TasksMax=`, `ProtectSystem=strict`, and `NoNewPrivileges=yes` keeps resource usage bounded.
+
+## Scope
+
+Playground Cells serve the Kubernetes API and its built-in controllers (for example Deployments create ReplicaSets and Pods, and Pod status is projected), but they do not run container processes. Workloads therefore appear as API objects with projected status, and `kubectl logs` usually returns no container output.
