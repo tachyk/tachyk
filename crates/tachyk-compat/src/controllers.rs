@@ -2035,11 +2035,46 @@ fn reconcile_statefulset(
         }
     }
     excess.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_, pname, pkey) in excess {
+    let mut excess_pods_by_ord: BTreeMap<usize, Value> = BTreeMap::new();
+    for (ord, _, pkey) in &excess {
+        if let Some(p) = get_json(store, pkey) {
+            excess_pods_by_ord.insert(*ord, p);
+        }
+    }
+    let mut remaining_excess_pods: Vec<Value> = Vec::new();
+    let mut halted = false;
+    for (ord, pname, pkey) in excess {
+        if halted {
+            if let Some(p) = excess_pods_by_ord.remove(&ord) {
+                remaining_excess_pods.push(p);
+            }
+            continue;
+        }
+        if pod_management_policy != "Parallel" {
+            let lower_unhealthy = active_pods.iter().any(|p| {
+                let p_ord = p
+                    .get("metadata")
+                    .and_then(|m| m.get("name"))
+                    .and_then(Value::as_str)
+                    .and_then(|n| parse_statefulset_ordinal(name, n));
+                p_ord.is_some_and(|o| o < ord) && !pod_is_ready(p)
+            }) || excess_pods_by_ord
+                .iter()
+                .any(|(&o, p)| o < ord && !pod_is_ready(p));
+            if lower_unhealthy {
+                halted = true;
+                if let Some(p) = excess_pods_by_ord.remove(&ord) {
+                    remaining_excess_pods.push(p);
+                }
+                continue;
+            }
+        }
+        excess_pods_by_ord.remove(&ord);
         let _ = store.delete(pkey.as_bytes());
         crate::pod_bridge::delete_bridged_native_pod(store, ns, &pname);
         on_pod_deleted(store, registry, ns, &pname, ts);
     }
+    active_pods.extend(remaining_excess_pods);
 
     let total = active_pods.len() as i64;
     let ready = active_pods.iter().filter(|p| pod_is_ready(p)).count() as i64;
