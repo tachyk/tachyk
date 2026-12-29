@@ -14,11 +14,15 @@ pub struct DoctorOptions {
     pub format: String,
     /// Data directory, only when `--data-dir` or `TACHYK_DATA_DIR` was given explicitly.
     pub data_dir: Option<PathBuf>,
+    /// Native API endpoint from the global `--addr`, used for live Raft member metadata.
+    pub addr: Option<String>,
     pub api: Option<String>,
     pub strict: bool,
     pub tls_ca: Option<PathBuf>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    /// TLS server name for the native API; defaults to localhost.
+    pub tls_server_name: Option<String>,
 }
 
 /// Result status of a single diagnostic check.
@@ -2193,6 +2197,7 @@ pub async fn run_checks(opts: &DoctorOptions) -> DoctorReport {
     if let Some(api) = &opts.api {
         api_checks(&mut checks, opts, api).await;
     }
+    failure_domain_check(&mut checks, opts).await;
     let mut summary = Summary::default();
     for c in &checks {
         match c.status {
@@ -2211,6 +2216,68 @@ pub async fn run_checks(opts: &DoctorOptions) -> DoctorReport {
         summary,
         checks,
     }
+}
+
+/// Warns when Raft voters are concentrated in one failure domain.
+async fn failure_domain_check(checks: &mut Vec<Check>, opts: &DoctorOptions) {
+    use crate::failure_domain as fd;
+    const CAT: &str = "cluster";
+    const ID: &str = "cluster.failure_domains";
+    let view = if let Some(addr) = &opts.addr {
+        let tls = crate::sec_cli::ClientTlsOpts {
+            ca: opts.tls_ca.clone(),
+            cert: opts.tls_cert.clone(),
+            key: opts.tls_key.clone(),
+            server_name: opts
+                .tls_server_name
+                .clone()
+                .unwrap_or_else(|| "localhost".to_string()),
+        };
+        match fd::collect_remote(addr, Some(&tls)).await {
+            Ok(v) => v,
+            Err(e) => {
+                check(
+                    checks,
+                    CAT,
+                    ID,
+                    CheckStatus::Skip,
+                    format!("cannot read Raft member metadata from {addr}: {e}"),
+                    None,
+                );
+                return;
+            }
+        }
+    } else if let Some(dir) = &opts.data_dir {
+        match fd::collect_local(dir) {
+            Ok(v) => v,
+            Err(_) => return,
+        }
+    } else {
+        return;
+    };
+    let voters = fd::voters_from_view(&view);
+    if voters.is_empty() {
+        if opts.addr.is_some() {
+            check(
+                checks,
+                CAT,
+                ID,
+                CheckStatus::Skip,
+                "server runs in single-node mode; failure-domain spread applies to Raft HA clusters",
+                None,
+            );
+        }
+        return;
+    }
+    let eval = fd::evaluate_spread(&voters);
+    let (status, remediation) = match eval.state {
+        fd::SpreadState::Spread | fd::SpreadState::NotApplicable => (CheckStatus::Pass, None),
+        fd::SpreadState::AllInOneDomain | fd::SpreadState::DomainHoldsQuorum => {
+            (CheckStatus::Warn, eval.suggestion.as_deref())
+        }
+        fd::SpreadState::Incomplete => (CheckStatus::Skip, eval.suggestion.as_deref()),
+    };
+    check(checks, CAT, ID, status, eval.message.clone(), remediation);
 }
 
 /// Renders the report as a text table.
