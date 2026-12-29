@@ -118,6 +118,8 @@ The encapsulation overhead is subtracted from that MTU:
 | WireGuard | 60 | 80 |
 | none | 0 | 0 |
 
+These overheads follow the Linux kernel: [VXLAN](https://github.com/torvalds/linux/blob/master/include/net/vxlan.h) accounts for the outer IP header, UDP, VXLAN, and the inner Ethernet header, and the [WireGuard driver](https://github.com/torvalds/linux/blob/master/drivers/net/wireguard/device.c) accounts for 32 bytes of WireGuard data header and authentication tag plus UDP and IP headers. The WireGuard driver reserves space for IPv6 by default; tachyk uses the size of the underlay address family actually used.
+
 The result is applied to pod `eth0`, both ends of each pod veth pair, `tachyk-br0`, and `tachyk-vxlan0` or `tachyk-wg0`, including existing pods when the agent restarts. If no uplink can be detected, tachyk assumes 1500 bytes. The agent writes the decision to its log with the prefix `mtu:`.
 
 Overrides, available on `tachyk agent` and `tachyk join`:
