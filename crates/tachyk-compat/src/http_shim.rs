@@ -5643,8 +5643,13 @@ async fn dispatch_request(
             };
 
             if wants_table {
-                let table =
-                    build_table_response(page, list_rv, next_continue.as_deref(), remaining_count);
+                let table = build_table_response(
+                    Some(&meta.kind),
+                    page,
+                    list_rv,
+                    next_continue.as_deref(),
+                    remaining_count,
+                );
                 return json_value_response(StatusCode::OK, &table, version, keep_alive);
             }
 
@@ -5732,8 +5737,13 @@ async fn dispatch_request(
                             apply_schema_defaults(&mut obj, schema);
                         }
                         if accepts_table(accept_header.as_deref()) {
-                            let table =
-                                build_table_response(&[obj], store.status().revision, None, None);
+                            let table = build_table_response(
+                                Some(&meta.kind),
+                                &[obj],
+                                store.status().revision,
+                                None,
+                                None,
+                            );
                             return json_value_response(
                                 StatusCode::OK,
                                 &table,
@@ -5749,8 +5759,13 @@ async fn dispatch_request(
                         if let Some(ref schema) = crd_read_schema {
                             apply_schema_defaults(&mut obj, schema);
                         }
-                        let table =
-                            build_table_response(&[obj], store.status().revision, None, None);
+                        let table = build_table_response(
+                            Some(&meta.kind),
+                            &[obj],
+                            store.status().revision,
+                            None,
+                            None,
+                        );
                         return json_value_response(StatusCode::OK, &table, version, keep_alive);
                     }
                     if (crd_read_schema.is_some() || crd_version_override.is_some())

@@ -12,7 +12,7 @@ cargo xtask check
 `cargo clippy --workspace --all-targets --locked -- -D warnings`,
 `cargo test --workspace --locked`, the repository hygiene scan
 (`cargo xtask hygiene`), and the documentation drift gate
-(`cargo xtask docs-check`), and the Grafana dashboard check (`cargo xtask dashboards-check`). The individual tasks can also be run on their own.
+(`cargo xtask docs-check`), the Grafana dashboard check (`cargo xtask dashboards-check`), and changelog fragment validation (`cargo xtask changelog --check`). The individual tasks can also be run on their own.
 
 The documentation drift gate fails when a workspace crate under `crates/` is
 not listed in `README.md`, when a local link or `#anchor` in `README.md`,
@@ -27,9 +27,27 @@ the Rust build, lint, and test steps.
 
 - One logical change per PR. Keep refactors separate from behavior changes.
 - Add a test for every bug fix.
-- Changes to the WAL or snapshot format need a note in CHANGELOG.md and a
-  migration path.
+- Changes to the WAL or snapshot format need a changelog fragment in
+  `changelog.d/` and a migration path.
 - Performance claims need before/after numbers and the hardware used.
+
+## Changelog
+
+Add a separate file `changelog.d/<short-slug>.md` for each notable change.
+Do not edit `CHANGELOG.md` directly. The first line names the section, followed
+by one or more Markdown bullets; see [Changelog fragments](changelog.d/README.md)
+for the format. Validate fragments with `cargo xtask changelog --check` and
+preview the merged changelog with `cargo xtask changelog --preview`.
+
+## Preparing a release
+
+Before releasing a version, preview it with
+`cargo xtask changelog --preview --release <version>`, then run
+`cargo xtask changelog --release <version>`. This merges the fragments into a
+dated release section in `CHANGELOG.md`, leaves a new empty Unreleased section,
+and deletes the merged fragments. Review and merge these changes through a pull
+request before pushing the version tag. See
+[Preparing a release](changelog.d/README.md#preparing-a-release).
 
 ## Commits
 

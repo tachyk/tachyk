@@ -572,6 +572,7 @@ struct RunningCellInner {
     server_task: JoinHandle<()>,
     syncer_task: Option<JoinHandle<()>>,
     started_at: Instant,
+    _cert_rotator: Option<tachyk_security::CertRotator>,
 }
 
 /// Live runtime handle for a single Cell, including its transparent wake-on-request
@@ -747,17 +748,25 @@ impl CellInstance {
         let store = Arc::new(Store::open(&store_dir, StoreConfig::default())?);
 
         let mut shim_cfg = HttpShimConfig::default();
-        if self.meta.tls {
+        let cert_rotator = if self.meta.tls {
             tachyk_security::install_default_crypto_provider();
             let pki_dir = self.cell_dir.join("pki");
-            let tls = tachyk_security::build_optional_mtls_server_tls_config(
-                &pki_dir.join("server.crt"),
-                &pki_dir.join("server.key"),
-                &pki_dir.join("ca.crt"),
-            )
-            .map_err(|e| CellError::Security(e.to_string()))?;
+            let (tls, resolver) =
+                tachyk_security::build_reloadable_optional_mtls_server_tls_config(
+                    &pki_dir.join("server.crt"),
+                    &pki_dir.join("server.key"),
+                    &pki_dir.join("ca.crt"),
+                )
+                .map_err(|e| CellError::Security(e.to_string()))?;
             shim_cfg.tls_config = Some(tls);
-        }
+            Some(tachyk_security::CertRotator::spawn(
+                resolver,
+                Duration::from_secs(2),
+                None,
+            ))
+        } else {
+            None
+        };
 
         let backend_listener =
             TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
@@ -795,6 +804,7 @@ impl CellInstance {
             server_task,
             syncer_task,
             started_at: Instant::now(),
+            _cert_rotator: cert_rotator,
         });
         *self.state.write() = CellState::Running;
         self.touch_request();
