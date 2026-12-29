@@ -115,17 +115,28 @@ fn put_json(store: &Store, key: &str, obj: &mut Value) {
 /// has not started deletion concurrently, preventing status reconciliation from resurrecting
 /// objects deleted by concurrent GC or DELETE requests.
 fn put_existing_json(store: &Store, key: &str, expected_uid: &str, obj: &mut Value) -> bool {
-    let Some(current) = get_json(store, key) else {
-        return false;
-    };
-    if extract_uid(&current).as_deref() != Some(expected_uid) {
-        return false;
+    let next_rev = store.status().revision + 1;
+    if let Some(m) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
+        m.insert(
+            "resourceVersion".to_string(),
+            Value::String(next_rev.to_string()),
+        );
     }
-    if has_deletion_timestamp(&current) && !has_deletion_timestamp(obj) {
-        return false;
-    }
-    put_json(store, key, obj);
-    true
+    let encoded = serde_json::to_vec(&*obj).unwrap_or_default();
+    // The existence, UID, and deletion-timestamp checks run atomically with the
+    // write, so a concurrent delete (for example during `helm uninstall` or
+    // namespace deletion) can never be undone by this status update.
+    store
+        .put_if(key.as_bytes().to_vec(), encoded, |current| {
+            let Ok(current) = serde_json::from_slice::<Value>(current) else {
+                return false;
+            };
+            if extract_uid(&current).as_deref() != Some(expected_uid) {
+                return false;
+            }
+            !(has_deletion_timestamp(&current) && !has_deletion_timestamp(obj))
+        })
+        .unwrap_or(false)
 }
 
 fn list_json(store: &Store, prefix: &str) -> Vec<(String, Value)> {
@@ -5012,6 +5023,52 @@ mod tests {
             &mut stale
         ));
         assert!(get_json(&store, &rc_key).is_none());
+    }
+
+    #[test]
+    fn controller_status_write_never_resurrects_concurrently_deleted_replicaset() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap(),
+        );
+        let mut resurrected = 0usize;
+        for i in 0..500 {
+            let name = format!("race-rs-{i}");
+            let key = format!("k8s/apps/v1/replicasets/default/{name}");
+            let uid = format!("uid-{name}");
+            let mut rs = json!({
+                "apiVersion": "apps/v1",
+                "kind": "ReplicaSet",
+                "metadata": { "name": name, "namespace": "default", "uid": uid },
+                "spec": { "replicas": 1 },
+                "status": { "replicas": 1 }
+            });
+            put_json(&store, &key, &mut rs);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let deleter = {
+                let store = std::sync::Arc::clone(&store);
+                let key = key.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let _ = store.delete(key.as_bytes());
+                })
+            };
+            barrier.wait();
+            let mut stale = rs.clone();
+            stale["status"]["replicas"] = json!(0);
+            let _ = put_existing_json(&store, &key, &uid, &mut stale);
+            deleter.join().unwrap();
+            // Whatever the interleaving, the delete is the last completed removal
+            // unless the stale status write landed after it and recreated the key.
+            if store.get(key.as_bytes()).is_some() {
+                resurrected += 1;
+            }
+        }
+        assert_eq!(
+            resurrected, 0,
+            "stale controller status writes resurrected deleted ReplicaSets"
+        );
     }
 
     #[test]
