@@ -12,6 +12,7 @@ pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
 pub const FLAG_DURABLE: u8 = 0x01;
 pub const FLAG_AT_REVISION: u8 = 0x02;
+pub const FLAG_CONSISTENT: u8 = 0x04;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

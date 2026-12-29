@@ -234,6 +234,21 @@ struct VersionEntry {
     entry: Option<Entry>,
 }
 
+/// Keys whose values are rewritten wholesale on a short interval (container log
+/// snapshots synced by the agent). Retaining every previous version of these
+/// keys makes resident memory grow with the total number of bytes ever written,
+/// so only the newest version is kept in MVCC history.
+fn retains_single_version(key: &[u8]) -> bool {
+    key.starts_with(b"pod_logs/")
+}
+
+fn push_history(slot: &mut KeySlot, key: &[u8], version: VersionEntry) {
+    if retains_single_version(key) {
+        slot.history.clear();
+    }
+    slot.history.push(version);
+}
+
 #[derive(Debug, Default)]
 struct KeySlot {
     current: Option<Entry>,
@@ -529,10 +544,14 @@ impl Store {
                     store.live_keys.0.fetch_add(1, Ordering::Relaxed);
                 }
                 if store.keep_history {
-                    slot.history.push(VersionEntry {
-                        revision: entry.mod_revision,
-                        entry: Some(entry.clone()),
-                    });
+                    push_history(
+                        slot,
+                        &se.key,
+                        VersionEntry {
+                            revision: entry.mod_revision,
+                            entry: Some(entry.clone()),
+                        },
+                    );
                 }
                 slot.current = Some(entry);
                 drop(shard);
@@ -576,10 +595,14 @@ impl Store {
                         version,
                     };
                     if store.keep_history {
-                        slot.history.push(VersionEntry {
-                            revision: rec.revision,
-                            entry: Some(entry.clone()),
-                        });
+                        push_history(
+                            slot,
+                            &entry.key,
+                            VersionEntry {
+                                revision: rec.revision,
+                                entry: Some(entry.clone()),
+                            },
+                        );
                     }
                     slot.current = Some(entry);
                     drop(shard);
@@ -592,10 +615,14 @@ impl Store {
                         store.live_keys.0.fetch_sub(1, Ordering::Relaxed);
                         slot.current = None;
                         if store.keep_history {
-                            slot.history.push(VersionEntry {
-                                revision: rec.revision,
-                                entry: None,
-                            });
+                            push_history(
+                                slot,
+                                &rec.key,
+                                VersionEntry {
+                                    revision: rec.revision,
+                                    entry: None,
+                                },
+                            );
                         }
                         drop(shard);
                         store.prefix_index.remove(&rec.key);
@@ -807,10 +834,14 @@ impl Store {
                     version: ver,
                 };
                 if self.keep_history {
-                    slot.history.push(VersionEntry {
-                        revision: rev,
-                        entry: Some(entry.clone()),
-                    });
+                    push_history(
+                        slot,
+                        &key,
+                        VersionEntry {
+                            revision: rev,
+                            entry: Some(entry.clone()),
+                        },
+                    );
                 }
                 slot.current = Some(entry);
                 (cr, ver, live)
@@ -941,10 +972,14 @@ impl Store {
             slot.current = None;
             self.live_keys.0.fetch_sub(1, Ordering::Relaxed);
             if self.keep_history {
-                slot.history.push(VersionEntry {
-                    revision: rev,
-                    entry: None,
-                });
+                push_history(
+                    slot,
+                    &key_bytes,
+                    VersionEntry {
+                        revision: rev,
+                        entry: None,
+                    },
+                );
             }
             let token = self.wal.append_delete(rev, key_bytes.clone())?;
             WriteReceipt {
@@ -1224,6 +1259,65 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
     use tempfile::TempDir;
+
+    #[test]
+    fn pod_log_snapshots_keep_only_the_newest_history_version() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let key: &[u8] = b"pod_logs/default/e2e/conformance";
+        let mut first = 0;
+        let mut last = 0;
+        for i in 0..200u32 {
+            let value = format!("snapshot-{i}-{}", "x".repeat(4096));
+            let receipt = store.put(key, value.clone().into_bytes()).unwrap();
+            if i == 0 {
+                first = receipt.revision;
+            }
+            last = receipt.revision;
+        }
+        // The current log snapshot stays readable.
+        let current = store.get(key).unwrap();
+        assert!(current.value.starts_with(b"snapshot-199-"));
+        assert_eq!(current.mod_revision, last);
+        // Superseded snapshots are not retained, so memory does not grow with
+        // the total number of log syncs.
+        assert!(
+            store.get_at_revision(key, first).is_none(),
+            "old pod log snapshots must not be retained"
+        );
+        assert!(store.get_at_revision(key, last).is_some());
+
+        // Ordinary keys keep their MVCC history.
+        let a = store.put("pods/default/web-1", "v1").unwrap();
+        store.put("pods/default/web-1", "v2").unwrap();
+        assert_eq!(
+            store
+                .get_at_revision(b"pods/default/web-1", a.revision)
+                .unwrap()
+                .value,
+            Bytes::from_static(b"v1")
+        );
+
+        // Recovery from the WAL applies the same bound.
+        store.flush().unwrap();
+        drop(store);
+        let reopened = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        assert!(
+            reopened
+                .get(key)
+                .unwrap()
+                .value
+                .starts_with(b"snapshot-199-")
+        );
+        assert!(reopened.get_at_revision(key, first).is_none());
+        assert_eq!(
+            reopened
+                .get_at_revision(b"pods/default/web-1", a.revision)
+                .unwrap()
+                .value,
+            Bytes::from_static(b"v1")
+        );
+    }
 
     #[test]
     fn crud_prefix_and_mvcc_history() {

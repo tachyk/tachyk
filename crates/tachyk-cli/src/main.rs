@@ -11,6 +11,7 @@ mod doctor_cli;
 mod doctor_hardening;
 mod dr_cli;
 mod failure_domain;
+mod maintenance;
 mod migrate_cli;
 mod net_cli;
 mod playground_cli;
@@ -358,6 +359,27 @@ enum Commands {
     Cert {
         #[command(subcommand)]
         cmd: sec_cli::CertCmd,
+    },
+    /// Render or refresh an admin kubeconfig using the active CA trust bundle (old+new during phase 1).
+    Kubeconfig {
+        /// PKI directory containing ca.crt, admin.crt, and admin.key (default: <data-dir>/pki).
+        #[arg(long)]
+        ca_dir: Option<PathBuf>,
+        /// Refresh and print the standalone kubeconfig for a named Cell.
+        #[arg(long)]
+        cell: Option<String>,
+        /// Kubernetes API server URL to embed in the kubeconfig.
+        #[arg(long, default_value = "https://127.0.0.1:6443")]
+        server: String,
+        /// Context and cluster name (default: tachyk).
+        #[arg(long)]
+        context: Option<String>,
+        /// Write the kubeconfig to a file instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Merge/update the context in-place inside --out instead of overwriting the whole file.
+        #[arg(long)]
+        merge: bool,
     },
     /// Inspect SPIFFE workload identities and export the cluster SPIFFE trust bundle.
     Spiffe {
@@ -804,6 +826,11 @@ enum Commands {
         #[command(subcommand)]
         cmd: raft_cli::ClusterCmd,
     },
+    /// Maintenance windows and opt-in automatic upgrades (set, status, run-now, controller).
+    Maintenance {
+        #[command(subcommand)]
+        cmd: maintenance::MaintenanceCmd,
+    },
     /// Zero-downtime rolling control-plane and worker upgrades (preflight, plan, apply, status, rollback).
     Upgrade {
         #[command(subcommand)]
@@ -1093,6 +1120,34 @@ fn main() {
     }
 }
 
+async fn send_membership_rpc(
+    tls_ca: Option<&std::path::Path>,
+    tls_cert: Option<&std::path::Path>,
+    tls_key: Option<&std::path::Path>,
+    tls_server_name: &str,
+    peer: std::net::SocketAddr,
+    req: tachyk_raft::rpc::RaftRpc,
+) -> Result<tachyk_raft::rpc::RaftRpc, Box<dyn std::error::Error>> {
+    let timeout = std::time::Duration::from_secs(5);
+    match (tls_ca, tls_cert, tls_key) {
+        (Some(ca), Some(cert), Some(key)) => {
+            let (client_config, _) =
+                tachyk_security::build_reloadable_client_tls_config(ca, cert, key)?;
+            Ok(tachyk_raft::rpc::send_one_shot_rpc_with_tls(
+                peer,
+                &req,
+                timeout,
+                Some((client_config, tls_server_name)),
+            )
+            .await?)
+        }
+        (None, None, None) => Ok(tachyk_raft::rpc::send_one_shot_rpc(peer, &req, timeout).await?),
+        _ => Err(
+            "Raft membership commands with mTLS require --tls-ca, --tls-cert, and --tls-key".into(),
+        ),
+    }
+}
+
 async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Serve {
@@ -1294,25 +1349,57 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let mut raft_shutdown_tx: Option<tokio::sync::oneshot::Sender<()>> = None;
             let mut raft_for_brake: Option<Arc<tachyk_raft::RaftNode>> = None;
             let mut raft_handle: Option<tokio::task::JoinHandle<()>> = None;
-            let (tls_cfg, _cert_rotator) = match (&cli.tls_cert, &cli.tls_key, &tls_client_ca) {
-                (Some(c), Some(k), Some(ca)) => {
-                    let (cfg, resolver) =
-                        tachyk_security::build_reloadable_server_tls_config(c, k, ca)?;
-                    let rotator = tachyk_security::CertRotator::spawn(
-                        resolver,
-                        std::time::Duration::from_secs(30),
-                        None,
-                    );
-                    (Some(cfg), Some(rotator))
-                }
-                (None, None, None) => (None, None),
-                _ => {
-                    return Err(
-                        "mTLS requires all three of --tls-cert, --tls-key, and --tls-client-ca"
-                            .into(),
-                    );
-                }
-            };
+            let cert_poll_ms: u64 = std::env::var("TACHYK_CERT_POLL_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(2_000)
+                .max(100);
+            let cert_poll = std::time::Duration::from_millis(cert_poll_ms);
+            let (ca_reload_tx, mut ca_reload_rx) = tokio::sync::watch::channel::<u64>(0);
+            let mut api_cert_resolver: Option<Arc<tachyk_security::ReloadableCertResolver>> = None;
+            let mut raft_cert_resolver: Option<Arc<tachyk_security::ReloadableCertResolver>> = None;
+            let (tls_cfg, _cert_rotator, _raft_cert_rotator, raft_tls_cfg) =
+                match (&cli.tls_cert, &cli.tls_key, &tls_client_ca) {
+                    (Some(c), Some(k), Some(ca)) => {
+                        let (cfg, resolver) =
+                            tachyk_security::build_reloadable_server_tls_config(c, k, ca)?;
+                        api_cert_resolver = Some(Arc::clone(&resolver));
+                        let tx_cb = ca_reload_tx.clone();
+                        let rotator = tachyk_security::CertRotator::spawn_with_callback(
+                            resolver,
+                            cert_poll,
+                            None,
+                            Some(Arc::new(move |_| {
+                                tx_cb.send_modify(|n| *n = n.wrapping_add(1));
+                            })),
+                        );
+                        let (raft_tls, raft_rotator) = if node_id.is_some() && raft_addr.is_some() {
+                            let (rcfg_client, r_resolver) =
+                                tachyk_security::build_reloadable_client_tls_config(ca, c, k)?;
+                            raft_cert_resolver = Some(Arc::clone(&r_resolver));
+                            let r_rot =
+                                tachyk_security::CertRotator::spawn(r_resolver, cert_poll, None);
+                            (
+                                Some(tachyk_raft::RaftTlsConfig {
+                                    server_config: Arc::clone(&cfg),
+                                    client_config: rcfg_client,
+                                    server_name: "localhost".to_string(),
+                                }),
+                                Some(r_rot),
+                            )
+                        } else {
+                            (None, None)
+                        };
+                        (Some(cfg), Some(rotator), raft_rotator, raft_tls)
+                    }
+                    (None, None, None) => (None, None, None, None),
+                    _ => {
+                        return Err(
+                            "mTLS requires all three of --tls-cert, --tls-key, and --tls-client-ca"
+                                .into(),
+                        );
+                    }
+                };
             let rbac_eng = if rbac {
                 Some(tachyk_security::RbacEngine::with_default_roles())
             } else {
@@ -1332,6 +1419,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 None
             };
+            let mut active_raft: Option<Arc<tachyk_raft::RaftNode>> = None;
             let server = if let (Some(nid), Some(raddr)) = (node_id, raft_addr) {
                 let peer_list = raft_cli::parse_peers(&peers, nid)?;
                 let rcfg = tachyk_raft::RaftConfig {
@@ -1346,8 +1434,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     lease_duration_ms: 75,
                     max_in_flight_appends: 4,
                 };
-                let raft = tachyk_raft::RaftNode::open(rcfg, Arc::clone(&store))?;
+                let raft =
+                    tachyk_raft::RaftNode::open_with_tls(rcfg, Arc::clone(&store), raft_tls_cfg)?;
                 raft.attach_store_replicator(false);
+                active_raft = Some(Arc::clone(&raft));
                 let (rtx, rrx) = tokio::sync::oneshot::channel::<()>();
                 let raft_bg = Arc::clone(&raft);
                 let rh = tokio::spawn(async move {
@@ -1420,6 +1510,129 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             let (stop_tx, _) = tokio::sync::broadcast::channel::<()>(1);
             let mut bg_tasks = Vec::new();
+            if let (Some(cert_p), Some(ca_p)) = (cli.tls_cert.clone(), tls_client_ca.clone()) {
+                let st_rep = Arc::clone(&store);
+                let raft_rep = active_raft.clone();
+                let api_report_resolver = api_cert_resolver.clone();
+                let raft_report_resolver = raft_cert_resolver.clone();
+                let mut rx_stop_rep = stop_tx.subscribe();
+                let node_label = node_id
+                    .map(|id| format!("node-{id}"))
+                    .unwrap_or_else(|| "standalone".to_string());
+                let has_raft = raft_rep.is_some();
+                bg_tasks.push(tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(cert_poll);
+                    let mut last_payload: Option<Vec<u8>> = None;
+                    loop {
+                        tokio::select! {
+                            _ = rx_stop_rep.recv() => break,
+                            _ = ca_reload_rx.changed() => {}
+                            _ = tick.tick() => {}
+                        }
+                        let state = st_rep
+                            .get(tachyk_security::CLUSTER_CA_ROTATION_STATE_KEY.as_bytes())
+                            .and_then(|e| {
+                                serde_json::from_slice::<tachyk_security::CaRotationState>(&e.value)
+                                    .ok()
+                            });
+                        let report_ca_dir = ca_p
+                            .parent()
+                            .map_or_else(|| ca_p.clone(), |d| d.to_path_buf());
+                        let evaluated = match api_report_resolver.as_ref() {
+                            Some(res) => tachyk_security::evaluate_loaded_node_ca_status(
+                                &node_label,
+                                "apiserver",
+                                &report_ca_dir,
+                                res.ca_bundle_fingerprints(),
+                                &res.leaf_cert_der(),
+                                state.as_ref(),
+                            ),
+                            None => tachyk_security::evaluate_node_ca_status(
+                                &node_label,
+                                "apiserver",
+                                &ca_p,
+                                &cert_p,
+                                state.as_ref(),
+                            ),
+                        };
+                        let Ok(status) = evaluated else {
+                            continue;
+                        };
+                        let Ok(bytes) = serde_json::to_vec(&status) else {
+                            continue;
+                        };
+                        let should_publish = last_payload.as_deref() != Some(bytes.as_slice())
+                            || state.as_ref().is_some_and(|s| {
+                                s.phase == tachyk_security::CaRotationPhase::Prepared
+                            });
+                        if !should_publish {
+                            continue;
+                        }
+                        let key = tachyk_security::node_ca_status_key(
+                            tachyk_security::CLUSTER_CA_ROTATION_NODES_PREFIX,
+                            &node_label,
+                            "apiserver",
+                        );
+                        let mut published = false;
+                        if let Some(ref raft) = raft_rep {
+                            if raft
+                                .propose(
+                                    tachyk_raft::RaftCommand::Put {
+                                        key: bytes::Bytes::from(key.into_bytes()),
+                                        value: bytes::Bytes::from(bytes.clone()),
+                                    },
+                                    false,
+                                )
+                                .await
+                                .is_ok()
+                            {
+                                published = true;
+                            }
+                            if has_raft {
+                                let raft_eval = match raft_report_resolver.as_ref() {
+                                    Some(res) => tachyk_security::evaluate_loaded_node_ca_status(
+                                        &node_label,
+                                        "raft",
+                                        &report_ca_dir,
+                                        res.ca_bundle_fingerprints(),
+                                        &res.leaf_cert_der(),
+                                        state.as_ref(),
+                                    )
+                                    .unwrap_or_else(|_| status.clone()),
+                                    None => {
+                                        let mut rs = status.clone();
+                                        rs.component = "raft".to_string();
+                                        rs
+                                    }
+                                };
+                                let mut raft_status = raft_eval;
+                                raft_status.component = "raft".to_string();
+                                if let Ok(rbytes) = serde_json::to_vec(&raft_status) {
+                                    let rkey = tachyk_security::node_ca_status_key(
+                                        tachyk_security::CLUSTER_CA_ROTATION_NODES_PREFIX,
+                                        &node_label,
+                                        "raft",
+                                    );
+                                    let _ = raft
+                                        .propose(
+                                            tachyk_raft::RaftCommand::Put {
+                                                key: bytes::Bytes::from(rkey.into_bytes()),
+                                                value: bytes::Bytes::from(rbytes),
+                                            },
+                                            false,
+                                        )
+                                        .await;
+                                }
+                            }
+                        } else if st_rep.put(key.into_bytes(), bytes.clone()).is_ok() {
+                            published = true;
+                        }
+                        if published {
+                            last_payload = Some(bytes);
+                        }
+                    }
+                }));
+            }
             if scheduler {
                 let mut rx1 = stop_tx.subscribe();
                 bg_tasks.push(tokio::spawn(
@@ -1968,7 +2181,23 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         },
         Commands::Cert { cmd } => {
-            sec_cli::run_cert_cmd(cmd)?;
+            let tls_opts = sec_cli::ClientTlsOpts {
+                ca: cli.tls_ca.clone(),
+                cert: cli.tls_cert.clone(),
+                key: cli.tls_key.clone(),
+                server_name: cli.tls_server_name.clone(),
+            };
+            sec_cli::run_cert_cmd(cmd, &cli.data_dir, cli.addr.as_deref(), &tls_opts).await?;
+        }
+        Commands::Kubeconfig {
+            ca_dir,
+            cell,
+            server,
+            context,
+            out,
+            merge,
+        } => {
+            sec_cli::run_kubeconfig_cmd(&cli.data_dir, ca_dir, cell, server, context, out, merge)?;
         }
         Commands::Spiffe { cmd } => {
             sec_cli::run_spiffe_cmd(&cli.data_dir, cmd)?;
@@ -2352,14 +2581,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
                     std::net::SocketAddr::new(ip, port)
                 });
-                let resp = tachyk_raft::rpc::send_one_shot_rpc(
+                let resp = send_membership_rpc(
+                    cli.tls_ca.as_deref(),
+                    cli.tls_cert.as_deref(),
+                    cli.tls_key.as_deref(),
+                    cli.tls_server_name.as_str(),
                     peer,
-                    &tachyk_raft::rpc::RaftRpc::MembershipChangeReq {
+                    tachyk_raft::rpc::RaftRpc::MembershipChangeReq {
                         add: true,
                         node_id,
                         raft_addr: Some(member_addr),
                     },
-                    std::time::Duration::from_secs(5),
                 )
                 .await?;
                 match resp {
@@ -2389,14 +2621,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Leave { node_id, peer } => {
-            let resp = tachyk_raft::rpc::send_one_shot_rpc(
+            let resp = send_membership_rpc(
+                cli.tls_ca.as_deref(),
+                cli.tls_cert.as_deref(),
+                cli.tls_key.as_deref(),
+                cli.tls_server_name.as_str(),
                 peer,
-                &tachyk_raft::rpc::RaftRpc::MembershipChangeReq {
+                tachyk_raft::rpc::RaftRpc::MembershipChangeReq {
                     add: false,
                     node_id,
                     raft_addr: None,
                 },
-                std::time::Duration::from_secs(5),
             )
             .await?;
             match resp {
@@ -2416,6 +2651,19 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Cluster { cmd } => {
             raft_cli::run_cluster_cmd(cli.addr.as_deref(), cmd).await?;
+        }
+        Commands::Maintenance { cmd } => {
+            let tls = upgrade::UpgradeTls {
+                ca: cli.tls_ca.clone(),
+                cert: cli.tls_cert.clone(),
+                key: cli.tls_key.clone(),
+                server_name: cli.tls_server_name.clone(),
+            };
+            upgrade::with_upgrade_tls(
+                tls,
+                maintenance::run_maintenance_cmd(&cli.data_dir, cli.addr.as_deref(), cmd),
+            )
+            .await?;
         }
         Commands::Upgrade { cmd } => {
             upgrade::run_upgrade_cmd(&cli.data_dir, cli.addr.as_deref(), cmd).await?;
