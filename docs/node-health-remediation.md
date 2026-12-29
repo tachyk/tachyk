@@ -41,6 +41,35 @@ Before taking any disruptive action, the controller enforces four hard safety ra
 - **Per-node Cooldown**: enforces a minimum delay between escalations on the same node (`--remediation-cooldown`, default `10m`).
 - **PodDisruptionBudget Enforcement**: drain refuses to evict pods protected by a PDB with `disruptionsAllowed == 0` and halts escalation until budget permits.
 
+### Remediation Safety Brake
+
+The safety rails above limit how many nodes remediation may touch, but they still let the controller act on the first nodes it sees. When many nodes look unhealthy at the same moment, the usual cause is not node failure but a network partition, a control-plane problem, or a shared infrastructure outage, and cordoning, draining, or replacing those nodes would make the incident worse. The safety brake pauses **all** automatic remediation stages (cordon, drain, self-heal, and replacement) while the cluster view is unreliable.
+
+The brake engages when any of these conditions holds:
+
+- **Too many nodes unhealthy at once**: more than `--remediation-max-unhealthy` of the registered nodes are NotReady (`Ready` is `False` or `Unknown`) or have a stale heartbeat. The default `30%` means more than 30 percent. In percentage mode the brake also engages when three or more nodes are unhealthy at once, and it never engages for a single unhealthy node, so an isolated node failure is still remediated even in small clusters. A plain count (for example `3`) engages the brake when at least that many nodes are unhealthy.
+- **Raft has no leader or no quorum**: in Raft HA mode, `tachyk serve` publishes its local Raft view once per second. If no leader is known, or the leader cannot confirm quorum (no valid quorum lease), remediation pauses. Standalone control planes skip this check.
+- **The control plane cannot reach the probe target**: when `--remediation-probe-target` is set (`host:port` or an `http(s)://` URL), the control plane opens a TCP connection to that target before each evaluation. If the connection fails, the control plane itself may be partitioned, so remediation pauses. Choose a stable target that is reachable from the control plane in normal operation, such as a network gateway or an internal service endpoint. Without this flag the probe is disabled.
+
+While the brake is engaged:
+
+- Automatic remediation and `POST /tachyk/v1/remediation/trigger` do not change any node; outcomes report `blocked_by: "safety_brake"`.
+- A Kubernetes `Event` with reason `RemediationPaused` is emitted, and the persisted `RemediationPaused` condition records `status`, `reason` (`TooManyUnhealthyNodes`, `RaftLeaderMissing`, `RaftQuorumLost`, `ControlPlaneProbeFailed`, or `AwaitingStableRecovery`), the unhealthy node count, and the unhealthy node names.
+- The Prometheus gauge `tachyk_remediation_paused{reason}` is `1`.
+
+The brake releases automatically with hysteresis: after every condition has cleared, remediation stays paused until the conditions have remained clear for 60 seconds, so a flapping network does not repeatedly resume and pause remediation. Recovery handling (uncordoning nodes that became healthy again) is never blocked. The brake state is visible in `tachyk status` (local `--data-dir`), in `GET /tachyk/v1/remediation/status` (`brake` field), and in `tachyk node remediation status`.
+
+~~~bash
+tachyk serve \
+  --k8s-http 0.0.0.0:6443 \
+  --auto-remediation \
+  --remediation-max-unhealthy 30% \
+  --remediation-probe-target 10.0.0.1:443
+
+# Show whether the safety brake is engaged
+tachyk --data-dir /var/lib/tachyk status
+~~~
+
 When a node recovers (all problem conditions `False` and fresh heartbeat), the controller automatically clears `tachyk.dev/unhealthy`, uncordons controller-cordoned nodes, resets the state machine to `healthy`, and emits a `NodeRecovered` event.
 
 ## CLI Reference
@@ -57,7 +86,8 @@ tachyk serve \
   --remediation-heartbeat-timeout 60s \
   --remediation-drain-grace-secs 30 \
   --remediation-provider hetzner \
-  --remediation-webhook https://ops.example.com/tachyk/replace
+  --remediation-webhook https://ops.example.com/tachyk/replace \
+  --remediation-max-unhealthy 30%
 ~~~
 
 Add `--remediation-dry-run` to plan and audit remediation actions without mutating cluster state.
@@ -90,6 +120,9 @@ tachyk node remediate worker-1 --max-stage drain --json
 # Inspect remediation states and audit trail
 tachyk node remediation status
 tachyk node remediation status --json
+
+# Show the remediation safety-brake state
+tachyk --data-dir /var/lib/tachyk status
 ~~~
 
 ## HTTP API and Prometheus Metrics
@@ -106,3 +139,4 @@ Prometheus metrics exposed on `GET /metrics`:
 - `tachyk_node_problems_total{node,condition,severity}`
 - `tachyk_node_remediations_total{node,stage,result}`
 - `tachyk_node_remediation_blocked_total{node,reason}`
+- `tachyk_remediation_paused{reason}`
