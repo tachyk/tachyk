@@ -30,6 +30,8 @@ pub enum SecurityError {
     Pem(String),
     #[error("FIPS 140-3 policy violation: {0}")]
     FipsPolicyViolation(String),
+    #[error("CA rotation error: {0}")]
+    CaRotation(String),
 }
 
 /// Generates a standalone self-signed cluster Root CA certificate in PEM format.
