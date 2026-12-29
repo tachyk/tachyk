@@ -520,6 +520,38 @@ where
 }
 
 /// Sends a single RPC to an arbitrary Raft peer address (used by CLI membership commands).
+/// Sends a single Raft RPC over mutual TLS (optionally kTLS-offloaded), for
+/// administrative membership changes against a cluster whose peers require mTLS.
+pub async fn send_one_shot_rpc_tls(
+    addr: SocketAddr,
+    msg: &RaftRpc,
+    timeout: Duration,
+    tls_client_config: Arc<rustls::ClientConfig>,
+    ktls_mode: KtlsMode,
+) -> Result<RaftRpc, RaftError> {
+    let tcp = tokio::time::timeout(timeout, TcpStream::connect(addr))
+        .await
+        .map_err(|_| RaftError::NoQuorum)??;
+    kernel_tune::tune_tcp_stream(&tcp);
+    let connector = TlsConnector::from(prepare_client_config_for_ktls(
+        &tls_client_config,
+        ktls_mode,
+    ));
+    let sni = ServerName::from(addr.ip());
+    let mut stream = tokio::time::timeout(
+        timeout,
+        connect_maybe_ktls(&connector, sni, tcp, ktls_mode, KtlsComponent::RaftClient),
+    )
+    .await
+    .map_err(|_| RaftError::NoQuorum)??;
+    tokio::time::timeout(timeout, async {
+        write_rpc_frame(&mut stream, msg).await?;
+        read_rpc_frame(&mut stream).await
+    })
+    .await
+    .map_err(|_| RaftError::NoQuorum)?
+}
+
 pub async fn send_one_shot_rpc(
     addr: SocketAddr,
     msg: &RaftRpc,

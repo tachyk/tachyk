@@ -25,6 +25,9 @@
         { "flag": "--no-dumpable", "doc": "Mark the server process non-dumpable (PR_SET_DUMPABLE=0) to block ptrace and core dumps." },
         { "flag": "--disable-io-uring", "doc": "Disable Linux io_uring WAL backend (forces pwrite+fdatasync for A/B testing)." },
         { "flag": "--ktls", "doc": "Linux kernel TLS (kTLS) offload mode for API, watch fan-out, and Raft mTLS: off | auto | on (always off in FIPS builds)." },
+        { "flag": "--raft-mtls", "doc": "Enable mutual TLS on Raft peer connections (peers present --tls-cert/--tls-key, or --raft-mtls-client-cert/--raft-mtls-client-key, and verify peers against --tls-client-ca or --tls-ca). Requires certificates whose SAN covers each peer IP and that allow both server and client authentication." },
+        { "flag": "--raft-mtls-client-cert", "doc": "Client certificate presented on outgoing Raft peer connections when --raft-mtls is set (defaults to --tls-cert)." },
+        { "flag": "--raft-mtls-client-key", "doc": "Private key for --raft-mtls-client-cert (defaults to --tls-key)." },
         { "flag": "--node-id", "doc": "Raft node ID (enables multi-node HA Raft mode when set with --raft-addr)." },
         { "flag": "--raft-addr", "doc": "TCP listen address for Raft peer-to-peer consensus RPCs (host:port)." },
         { "flag": "--peers", "doc": "Comma-separated Raft peers in id=host:port format (e.g. 1=127.0.0.1:7501,2=127.0.0.1:7502,3=127.0.0.1:7503)." },
@@ -328,7 +331,9 @@
         { "flag": "--npd-oom-burst-threshold", "doc": "Number of OOM kills within the sliding window triggering FrequentOOM." },
         { "flag": "--peer", "doc": "Existing Raft cluster peer address (host:port) to send the join RPC to." },
         { "flag": "--node-id", "doc": "Unique numeric Raft node ID for the joining node." },
-        { "flag": "--raft-addr", "doc": "Raft listen address of the joining node (defaults to <node-ip>:<7500+node_id>)." }
+        { "flag": "--raft-addr", "doc": "Raft listen address of the joining node (defaults to <node-ip>:<7500+node_id>)." },
+        { "flag": "--raft-mtls", "doc": "Send the Raft join RPC over mutual TLS using --tls-ca, --tls-cert, and --tls-key." },
+        { "flag": "--ktls", "doc": "Linux kernel TLS mode for the Raft join RPC when --raft-mtls is set: off | auto | on." }
       ]
     },
     {
@@ -336,7 +341,9 @@
       "doc": "Dynamically remove a voting node from a Raft cluster.",
       "flags": [
         { "flag": "--node-id", "doc": "Numeric Raft node ID to remove from the cluster." },
-        { "flag": "--peer", "doc": "Existing Raft cluster peer address (host:port) to send the leave RPC to." }
+        { "flag": "--peer", "doc": "Existing Raft cluster peer address (host:port) to send the leave RPC to." },
+        { "flag": "--raft-mtls", "doc": "Send the Raft leave RPC over mutual TLS using --tls-ca, --tls-cert, and --tls-key." },
+        { "flag": "--ktls", "doc": "Linux kernel TLS mode for the Raft leave RPC when --raft-mtls is set: off | auto | on." }
       ]
     },
     {
