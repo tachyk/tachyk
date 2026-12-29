@@ -1022,6 +1022,33 @@ impl WalIoBackend {
         Ok(())
     }
 
+    /// Submits queued `io_uring` entries and waits until at least `want` completions are
+    /// visible in the completion queue.
+    ///
+    /// `io_uring_enter(2)` can occasionally return successfully before the completions of the
+    /// submitted entries have been posted (observed on the retry after a write with
+    /// `RWF_DONTCACHE` was rejected with `EOPNOTSUPP`). Treating that as a failed write made the
+    /// background WAL writer exit, after which every store write failed with
+    /// "background WAL writer is closed". Waiting again is safe: the entries stay in flight and
+    /// their buffers stay borrowed until this function returns. `EINTR` is retried for the same
+    /// reason.
+    #[cfg(target_os = "linux")]
+    fn submit_and_wait_for_completions(
+        ring: &mut io_uring::IoUring,
+        want: usize,
+    ) -> io::Result<()> {
+        loop {
+            match ring.submit_and_wait(want) {
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+            if ring.completion().len() >= want {
+                return Ok(());
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[allow(clippy::too_many_arguments)]
     fn submit_uring_write_fixed(
@@ -1076,7 +1103,7 @@ impl WalIoBackend {
                 1
             };
 
-            ring.submit_and_wait(expected_cqes)?;
+            Self::submit_and_wait_for_completions(ring, expected_cqes)?;
 
             let mut write_res: Option<i32> = None;
             let mut fsync_res: Option<i32> = None;
@@ -1165,7 +1192,7 @@ impl WalIoBackend {
                 1
             };
 
-            ring.submit_and_wait(expected_cqes)?;
+            Self::submit_and_wait_for_completions(ring, expected_cqes)?;
 
             let mut write_res: Option<i32> = None;
             let mut fsync_res: Option<i32> = None;
