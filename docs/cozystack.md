@@ -26,7 +26,7 @@ Install tachyk on Cozystack `VMInstance` guests, one control plane and one or mo
 - Worker: `tachyk join --url <control-plane>:7443`
 - Overlay: `--overlay-mode vxlan --overlay-interface <guest NIC>`
 
-Use the OCI runtime (`--runtime oci`) when pods must mount persistent volumes. The linux-ns backend does not mount PVC volume mounts.
+Earlier builds mounted PVC volumes only with the OCI runtime (`--runtime oci`); later builds also bind-mount PVC-backed local volumes with the linux-ns runtime.
 
 A blank extra disk is created with `source.upload: {}`. An empty image name is rejected by the VMDisk schema. Upload the disk through a CDI upload token. The guest sees the disk only after the VM is stopped and started.
 
@@ -39,7 +39,7 @@ A blank extra disk is created with `source.upload: {}`. An empty image name is r
 | VM stop and start | Works | The alpha VM went Halted to Stopped, then Always to Running, and kept `10.42.0.xxx`. |
 | VM disk resize | Works with limitations | The alpha disk PVC grew from 12Gi to 14Gi and the guest disk became 15033327616 bytes. The guest filesystem did not grow automatically and must be expanded separately in the guest. |
 | Extra LINSTOR disk | Works with limitations | A blank uploaded disk bound as 8Gi RWX. It appeared in the guest as `vdb` only after the VM was stopped and started; hotplug did not work. The disk was formatted ext4 and used for the tachyk data directory. The mount did not survive a later VM restart and had to be mounted again. |
-| Local persistent volumes on the extra disk | Works with limitations | With `tachyk serve --local-storage-path` and the OCI runtime, PVC `data2` bound under that path and the file contained `tachyk-local-pv`. Passing the path only to the agent left volumes under the default directory. linux-ns did not mount the volume into the container. |
+| Local persistent volumes on the extra disk | Works with limitations | With `tachyk serve --local-storage-path` and the OCI runtime, PVC `data2` bound under that path and the file contained `tachyk-local-pv`. Passing the path only to the agent left volumes under the default directory, because local volumes are provisioned by the control plane and the agent flag only creates directories; set `--local-storage-path` on `tachyk serve`. In the tested build, linux-ns did not mount the volume into the container; later builds bind-mount PVC-backed local volumes for linux-ns as well. |
 | linux-ns pod network namespace | Fixed | Before the fix, linux-ns workloads stayed in the host network namespace. After the fix, the workload netns matched the pod netns and `curl` to the pod IP returned HTTP 200. |
 | LINSTOR snapshots | Works with limitations | `VirtualMachineSnapshot` `tachyk-w1-snap` succeeded and was ready to use. It was crash-consistent because the guest agent was absent. |
 | Live migration | Not verified | Migration of `tachyk-cp1` stayed in Scheduling. The target was unschedulable because of pod anti-affinity rules on the single test node, so live migration could not be completed or verified. |

@@ -931,26 +931,13 @@ pub fn spawn_pod_process_in_workdir_with_isolation(
                 .arg(&cid);
             c
         }
-        RuntimeBackendKind::LinuxNs { uts_ipc } => {
-            // The built-in overlay creates a per-pod network namespace, but
-            // `unshare` does not join an existing namespace. Enter it with
-            // nsenter before the user/pid namespaces are created so the
-            // workload keeps the pod IP instead of the host network.
-            let mut c = match linux_ns_join_netns(pod) {
-                Some(netns_path) => {
-                    let mut c = Command::new("nsenter");
-                    c.arg(format!("--net={netns_path}"));
-                    c.arg("--");
-                    c.arg("unshare");
-                    c
-                }
-                None => Command::new("unshare"),
-            };
-            c.args(["-r", "-p", "-f", "--mount-proc"]);
-            if *uts_ipc {
-                c.args(["-u", "-i"]);
-            }
-            c.arg("--").arg(&program).args(&full_args);
+        RuntimeBackendKind::LinuxNs { .. } => {
+            // Namespaces (user, mount, pid, optional uts/ipc, pod netns) and
+            // volume mounts are set up in `pre_exec` below, which replaces the
+            // external `nsenter`/`unshare` launch. The workload is executed
+            // directly, so it becomes PID 1 in its PID namespace.
+            let mut c = Command::new(&program);
+            c.args(&full_args);
             c
         }
         RuntimeBackendKind::Sandbox => {
@@ -1051,6 +1038,28 @@ pub fn spawn_pod_process_in_workdir_with_isolation(
         None
     };
     let seccomp_enforced = seccomp_bpf.is_some();
+    #[cfg(target_os = "linux")]
+    if let RuntimeBackendKind::LinuxNs { uts_ipc } = backend {
+        let plan = plan_linux_ns_mounts(workdir, pod)?;
+        let mut prepared = Vec::with_capacity(plan.len());
+        for m in plan {
+            prepared.push(PreparedLinuxNsMount {
+                source: cstring_path(&m.source)?,
+                destination: cstring_path(&m.destination)?,
+                read_only: m.read_only,
+                tmpfs: m.tmpfs,
+            });
+        }
+        let netns = linux_ns_join_netns(pod)
+            .map(std::ffi::CString::new)
+            .transpose()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        let setup = linux_ns_setup_pre_exec(netns, *uts_ipc, prepared);
+        unsafe {
+            cmd.pre_exec(setup);
+        }
+    }
+
     #[cfg(unix)]
     unsafe {
         cmd.pre_exec(move || {
@@ -1169,6 +1178,321 @@ pub fn spawn_pod_process_in_workdir_with_isolation(
         seccomp_enforced,
         landlock_enforced,
     })
+}
+
+/// A bind or tmpfs mount prepared for a linux-ns workload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LinuxNsMount {
+    /// Host source path (empty for tmpfs).
+    pub source: PathBuf,
+    /// Absolute destination path inside the workload mount namespace.
+    pub destination: PathBuf,
+    pub read_only: bool,
+    pub tmpfs: bool,
+}
+
+fn path_has_parent_component(p: &str) -> bool {
+    Path::new(p)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// Computes the volume mounts for a linux-ns workload from `TACHYK_MOUNTS_JSON`,
+/// mirroring the bind mounts that the OCI runtime writes into `config.json`.
+/// Destination mount points are created on the host beforehand.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn plan_linux_ns_mounts(workdir: &Path, pod: &Pod) -> io::Result<Vec<LinuxNsMount>> {
+    let env = &pod.runtime_spec.env;
+    let Some(mounts_raw) = env.get("TACHYK_MOUNTS_JSON") else {
+        return Ok(Vec::new());
+    };
+    let vol_mounts: Vec<ContainerVolumeMount> = serde_json::from_str(mounts_raw)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let volumes_dir = env
+        .get("TACHYK_POD_VOLUMES_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workdir.join("volumes"));
+    let vol_specs: Vec<PodVolumeSpec> = env
+        .get("TACHYK_VOLUMES_JSON")
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+
+    let mut plan = Vec::new();
+    for vm in vol_mounts {
+        let dest = vm.mount_path.trim_end_matches('/');
+        if !dest.starts_with('/') || dest.is_empty() || path_has_parent_component(dest) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid volume mount path {:?}", vm.mount_path),
+            ));
+        }
+        let destination = PathBuf::from(dest);
+        let sub_path = vm.sub_path.as_deref().filter(|s| !s.is_empty());
+        if let Some(sp) = sub_path
+            && (sp.starts_with('/') || path_has_parent_component(sp))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid volume subPath {sp:?}"),
+            ));
+        }
+        let is_memory_empty_dir = sub_path.is_none()
+            && vol_specs.iter().any(|v| {
+                v.name == vm.name
+                    && v.kind == "emptyDir"
+                    && v.medium
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("Memory"))
+            });
+        if is_memory_empty_dir {
+            fs::create_dir_all(&destination)?;
+            plan.push(LinuxNsMount {
+                source: PathBuf::new(),
+                destination,
+                read_only: vm.read_only,
+                tmpfs: true,
+            });
+            continue;
+        }
+        let vol_root = volumes_dir.join(sanitize_path_component(&vm.name));
+        let is_image_vol = vol_specs
+            .iter()
+            .any(|v| v.name == vm.name && v.kind == "image");
+        // PVC and hostPath volumes are symlinks to their backing directory.
+        let is_file_vol = fs::metadata(&vol_root).is_ok_and(|m| m.is_file());
+        if !is_image_vol && !is_file_vol {
+            ensure_world_writable_dir(&vol_root, None);
+        }
+        let source = match sub_path {
+            Some(sp) if is_image_vol => vol_root.join(sp.trim_start_matches('/')),
+            Some(sp) => ensure_world_writable_dir(&vol_root, Some(sp)),
+            None => vol_root,
+        };
+        let source_is_dir = fs::metadata(&source).map(|m| m.is_dir()).unwrap_or(true);
+        if source_is_dir {
+            fs::create_dir_all(&destination)?;
+        } else {
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if !destination.exists() {
+                File::create(&destination)?;
+            }
+        }
+        plan.push(LinuxNsMount {
+            source,
+            destination,
+            read_only: vm.read_only || is_image_vol,
+            tmpfs: false,
+        });
+    }
+    Ok(plan)
+}
+
+#[cfg(target_os = "linux")]
+struct PreparedLinuxNsMount {
+    source: std::ffi::CString,
+    destination: std::ffi::CString,
+    read_only: bool,
+    tmpfs: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn cstring_path(p: &Path) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(p.as_os_str().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
+}
+
+/// Enters the linux-ns namespaces and applies volume mounts, leaving the
+/// calling process ready to exec the workload.
+///
+/// Mirrors `unshare -r -p -f --mount-proc [-u -i]`: a new user namespace that
+/// maps the caller to root, a new mount namespace with a fresh `/proc`, a new
+/// PID namespace (this forks; the intermediate process waits for the workload
+/// and exits with its status), and optional UTS and IPC namespaces. When the
+/// pod has a prepared network namespace, it is joined first, as `nsenter --net`
+/// did before.
+///
+/// The mount namespace is made recursively private before volume mounts, so
+/// nothing propagates back to the host. Only async-signal-safe operations run
+/// here; all paths are converted to `CString` before fork.
+#[cfg(target_os = "linux")]
+fn linux_ns_setup_pre_exec(
+    netns: Option<std::ffi::CString>,
+    uts_ipc: bool,
+    mounts: Vec<PreparedLinuxNsMount>,
+) -> impl FnMut() -> io::Result<()> {
+    move || {
+        let last_errno = io::Error::last_os_error;
+        if let Some(ref path) = netns {
+            let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            if fd < 0 {
+                return Err(last_errno());
+            }
+            let rc = unsafe { libc::setns(fd, libc::CLONE_NEWNET) };
+            unsafe { libc::close(fd) };
+            if rc != 0 {
+                return Err(last_errno());
+            }
+        }
+
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        let mut flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNS;
+        if uts_ipc {
+            flags |= libc::CLONE_NEWUTS | libc::CLONE_NEWIPC;
+        }
+        if unsafe { libc::unshare(flags) } != 0 {
+            return Err(last_errno());
+        }
+
+        let write_file = |path: &std::ffi::CStr, data: &[u8]| -> bool {
+            let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+            if fd < 0 {
+                return false;
+            }
+            let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+            unsafe { libc::close(fd) };
+            n == data.len() as isize
+        };
+        let _ = write_file(c"/proc/self/setgroups", b"deny");
+        let mut buf = [0u8; 48];
+        let format_map = |buf: &mut [u8; 48], id: u32| -> usize {
+            buf[0] = b'0';
+            buf[1] = b' ';
+            let mut digits = [0u8; 10];
+            let mut n = 0;
+            let mut v = id;
+            loop {
+                digits[n] = b'0' + (v % 10) as u8;
+                v /= 10;
+                n += 1;
+                if v == 0 {
+                    break;
+                }
+            }
+            for i in 0..n {
+                buf[2 + i] = digits[n - 1 - i];
+            }
+            buf[2 + n] = b' ';
+            buf[3 + n] = b'1';
+            buf[4 + n] = b'\n';
+            5 + n
+        };
+        let len = format_map(&mut buf, uid);
+        if !write_file(c"/proc/self/uid_map", &buf[..len]) {
+            return Err(last_errno());
+        }
+        let len = format_map(&mut buf, gid);
+        if !write_file(c"/proc/self/gid_map", &buf[..len]) {
+            return Err(last_errno());
+        }
+
+        if unsafe { libc::unshare(libc::CLONE_NEWPID) } != 0 {
+            return Err(last_errno());
+        }
+        let child = unsafe { libc::fork() };
+        if child < 0 {
+            return Err(last_errno());
+        }
+        if child > 0 {
+            // Intermediate process: wait for the workload (PID 1 in the new PID
+            // namespace) and exit with its status.
+            loop {
+                let mut status: libc::c_int = 0;
+                let rc = unsafe { libc::waitpid(child, &mut status, 0) };
+                if rc < 0 {
+                    if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    unsafe { libc::_exit(125) };
+                }
+                if libc::WIFEXITED(status) {
+                    unsafe { libc::_exit(libc::WEXITSTATUS(status)) };
+                }
+                if libc::WIFSIGNALED(status) {
+                    let sig = libc::WTERMSIG(status);
+                    unsafe {
+                        libc::signal(sig, libc::SIG_DFL);
+                        libc::raise(sig);
+                        libc::_exit(128 + sig);
+                    }
+                }
+            }
+        }
+
+        // Workload process.
+        let mount = |src: *const libc::c_char,
+                     dst: *const libc::c_char,
+                     fstype: *const libc::c_char,
+                     flags: libc::c_ulong,
+                     data: *const libc::c_char| unsafe {
+            libc::mount(src, dst, fstype, flags, data.cast())
+        };
+        if mount(
+            std::ptr::null(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null(),
+        ) != 0
+        {
+            return Err(last_errno());
+        }
+        if mount(
+            c"proc".as_ptr(),
+            c"/proc".as_ptr(),
+            c"proc".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            std::ptr::null(),
+        ) != 0
+        {
+            return Err(last_errno());
+        }
+        for m in &mounts {
+            if m.tmpfs {
+                let mut flags = libc::MS_NOSUID | libc::MS_NODEV;
+                if m.read_only {
+                    flags |= libc::MS_RDONLY;
+                }
+                if mount(
+                    c"tmpfs".as_ptr(),
+                    m.destination.as_ptr(),
+                    c"tmpfs".as_ptr(),
+                    flags,
+                    c"mode=0777".as_ptr(),
+                ) != 0
+                {
+                    return Err(last_errno());
+                }
+                continue;
+            }
+            if mount(
+                m.source.as_ptr(),
+                m.destination.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND | libc::MS_REC,
+                std::ptr::null(),
+            ) != 0
+            {
+                return Err(last_errno());
+            }
+            if m.read_only
+                && mount(
+                    std::ptr::null(),
+                    m.destination.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_REC,
+                    std::ptr::null(),
+                ) != 0
+            {
+                return Err(last_errno());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Host directories read-only bind-mounted when executing bare host binaries without a custom rootfs.
