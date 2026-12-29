@@ -1,15 +1,15 @@
-//! Maintenance windows with opt-in automatic upgrades (\`tachyk maintenance\`).
+//! Maintenance windows with opt-in automatic upgrades (`tachyk maintenance`).
 //!
 //! Operators define a recurring weekly maintenance window in an IANA time zone
-//! and an automatic upgrade policy (\`none\`, \`patch\`, or \`minor\`). The policy
-//! defaults to \`none\`, so nothing is upgraded automatically unless an operator
+//! and an automatic upgrade policy (`none`, `patch`, or `minor`). The policy
+//! defaults to `none`, so nothing is upgraded automatically unless an operator
 //! opts in. The configuration and the last run result are persisted in the
 //! cluster store.
 //!
-//! \`tachyk maintenance controller\` evaluates the window periodically. Inside the
+//! `tachyk maintenance controller` evaluates the window periodically. Inside the
 //! window it looks up newer releases from the release source, verifies the
 //! release checksum file and the downloaded archive, runs the existing upgrade
-//! pre-flight through \`execute_staged_upgrade\`, and performs the existing
+//! pre-flight through `execute_staged_upgrade`, and performs the existing
 //! one-node-at-a-time rolling upgrade with automatic rollback. Every run is
 //! recorded in the cluster store and as a Kubernetes Event.
 
@@ -778,14 +778,14 @@ impl Window {
         out
     }
 
-    /// The occurrence containing \`now_utc\` (start inclusive, end exclusive).
+    /// The occurrence containing `now_utc` (start inclusive, end exclusive).
     pub fn current_occurrence(&self, tz: &TimeZone, now_utc: i64) -> Option<Occurrence> {
         self.nearby_occurrences(tz, now_utc)
             .into_iter()
             .find(|o| o.start_utc <= now_utc && now_utc < o.end_utc)
     }
 
-    /// Start of the next occurrence strictly after \`now_utc\`.
+    /// Start of the next occurrence strictly after `now_utc`.
     pub fn next_start(&self, tz: &TimeZone, now_utc: i64) -> Option<i64> {
         self.nearby_occurrences(tz, now_utc)
             .into_iter()
@@ -1117,7 +1117,7 @@ impl StoreAccess {
     async fn open(data_dir: &Path, addr: Option<&str>) -> Result<Self, String> {
         if let Some(a) = addr {
             let ep = Endpoint::parse(a).map_err(|e| format!("invalid --addr {a}: {e}"))?;
-            let c = Client::connect(&ep)
+            let c = crate::upgrade::connect_upgrade_client(&ep)
                 .await
                 .map_err(|e| format!("connect {a}: {e}"))?;
             Ok(StoreAccess::Remote(Box::new(c)))
@@ -1131,7 +1131,7 @@ impl StoreAccess {
     async fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
         match self {
             StoreAccess::Remote(c) => c
-                .get(key)
+                .get_consistent(key)
                 .await
                 .map(|o| o.map(|e| e.value.to_vec()))
                 .map_err(|e| format!("store get: {e}")),
@@ -1412,6 +1412,12 @@ async fn evaluate_once(
         .ok_or("selected release disappeared")?;
 
     // Re-check the window immediately before mutating anything.
+    // An operator may have changed the policy or disabled automatic upgrades.
+    if serde_json::to_value(load_config(st).await?).map_err(|e| e.to_string())?
+        != serde_json::to_value(&cfg).map_err(|e| e.to_string())?
+    {
+        return Ok(None);
+    }
     if trigger == Trigger::Window {
         let spec = cfg.window.as_deref().unwrap_or_default();
         let (window, tz) = Window::parse(spec)?;

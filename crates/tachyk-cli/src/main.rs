@@ -2160,7 +2160,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             raft_cli::run_cluster_cmd(cli.addr.as_deref(), cmd).await?;
         }
         Commands::Maintenance { cmd } => {
-            maintenance::run_maintenance_cmd(&cli.data_dir, cli.addr.as_deref(), cmd).await?;
+            let tls = upgrade::UpgradeTls {
+                ca: cli.tls_ca.clone(),
+                cert: cli.tls_cert.clone(),
+                key: cli.tls_key.clone(),
+                server_name: cli.tls_server_name.clone(),
+            };
+            upgrade::with_upgrade_tls(
+                tls,
+                maintenance::run_maintenance_cmd(&cli.data_dir, cli.addr.as_deref(), cmd),
+            )
+            .await?;
         }
         Commands::Upgrade { cmd } => {
             upgrade::run_upgrade_cmd(&cli.data_dir, cli.addr.as_deref(), cmd).await?;

@@ -505,9 +505,18 @@ fn maintenance_rejects_tampered_release_archive() {
         "--install-path",
         &inst,
     ]);
-    assert!(out.status.success());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    assert!(stdout.contains("checksum verification failed"), "{stdout}");
+    assert!(
+        stdout.contains("checksum verification failed"),
+        "controller output: {stdout}\nstderr: {}\nstatus: {}",
+        String::from_utf8_lossy(&out.stderr),
+        status_json(&cluster)
+    );
     assert_eq!(
         compute_file_sha256(&cluster.install_path).unwrap().1,
         old_sha
@@ -515,4 +524,120 @@ fn maintenance_rejects_tampered_release_archive() {
     let st = status_json(&cluster);
     assert_eq!(st["last_run"]["result"], "failed");
     assert_eq!(st["condition"]["status"], "False");
+}
+
+struct TlsNode(Child);
+
+impl Drop for TlsNode {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn maintenance_upgrades_over_mtls() {
+    let root = TempDir::new().unwrap();
+    let pki = root.path().join("pki");
+    tachyk_security::init_cluster_certs(&pki).unwrap();
+    let data = root.path().join("data");
+    let install = root.path().join("tachyk");
+    fs::copy(bin(), &install).unwrap();
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let file = |name: &str| pki.join(name).to_str().unwrap().to_string();
+    let mut node = None;
+    for _ in 0..30 {
+        match Command::new(&install)
+            .args([
+                "--data-dir",
+                data.to_str().unwrap(),
+                "--tls-cert",
+                &file("server.crt"),
+                "--tls-key",
+                &file("server.key"),
+                "serve",
+                "--listen",
+                &addr,
+                "--tls-client-ca",
+                &file("ca.crt"),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => {
+                node = Some(TlsNode(child));
+                break;
+            }
+            Err(e) if e.raw_os_error() == Some(26) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("spawn mTLS node: {e:?}"),
+        }
+    }
+    let _node = node.expect("spawn mTLS node");
+    let client_dir = root.path().join("client");
+    let cli = |args: &[&str]| {
+        Command::new(bin())
+            .arg("--data-dir")
+            .arg(&client_dir)
+            .args([
+                "--addr",
+                &addr,
+                "--tls-ca",
+                &file("ca.crt"),
+                "--tls-cert",
+                &file("admin.crt"),
+                "--tls-key",
+                &file("admin.key"),
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        if cli(&["maintenance", "status"]).status.success() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "mTLS node did not become ready");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let src = root.path().join("releases");
+    fs::create_dir_all(&src).unwrap();
+    let new_sha = make_release_source(&src, "0.5.1");
+    let out = cli(&[
+        "maintenance",
+        "set",
+        "--window",
+        &window_containing_now(),
+        "--auto-upgrade",
+        "patch",
+        "--release-source",
+        src.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = cli(&[
+        "maintenance",
+        "controller",
+        "--once",
+        "--install-path",
+        install.to_str().unwrap(),
+    ]);
+    let report = format!(
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{report}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("succeeded"),
+        "{report}"
+    );
+    assert_eq!(compute_file_sha256(&install).unwrap().1, new_sha);
 }

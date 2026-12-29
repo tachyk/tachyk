@@ -760,7 +760,7 @@ pub async fn run_preflight_checks(
         let Ok(ep) = Endpoint::parse(ep_str) else {
             continue;
         };
-        let Ok(mut cli) = Client::connect(&ep).await else {
+        let Ok(mut cli) = crate::upgrade::connect_upgrade_client(&ep).await else {
             continue;
         };
         if let Ok(entries) = cli.list_prefix(NODES_PREFIX).await {

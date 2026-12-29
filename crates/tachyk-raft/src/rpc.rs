@@ -80,6 +80,14 @@ pub enum RaftRpc {
         leader_id: Option<NodeId>,
         error: String,
     },
+    ForwardReadReq {
+        key: Bytes,
+    },
+    ForwardReadResp {
+        ok: bool,
+        entry: Option<tachyk_store::Entry>,
+        error: String,
+    },
 }
 
 pub fn encode_rpc(msg: &RaftRpc) -> Bytes {
@@ -239,6 +247,32 @@ pub fn encode_rpc(msg: &RaftRpc) -> Bytes {
             out.put_u32_le(error.len() as u32);
             out.put_slice(error.as_bytes());
         }
+    }
+    match msg {
+        RaftRpc::ForwardReadReq { key } => {
+            out.put_u8(13);
+            out.put_u32_le(key.len() as u32);
+            out.put_slice(key);
+        }
+        RaftRpc::ForwardReadResp { ok, entry, error } => {
+            out.put_u8(14);
+            out.put_u8(u8::from(*ok));
+            if let Some(e) = entry {
+                out.put_u8(1);
+                out.put_u32_le(e.key.len() as u32);
+                out.put_slice(&e.key);
+                out.put_u32_le(e.value.len() as u32);
+                out.put_slice(&e.value);
+                out.put_u64_le(e.create_revision);
+                out.put_u64_le(e.mod_revision);
+                out.put_u64_le(e.version);
+            } else {
+                out.put_u8(0);
+            }
+            out.put_u32_le(error.len() as u32);
+            out.put_slice(error.as_bytes());
+        }
+        _ => {}
     }
     let body_len = (out.len() - 4) as u32;
     out[0..4].copy_from_slice(&body_len.to_le_bytes());
@@ -402,6 +436,36 @@ pub fn decode_rpc(data: &[u8]) -> Result<RaftRpc, RaftError> {
                 error,
             })
         }
+        13 => {
+            let len = take_u32(data, &mut pos)? as usize;
+            Ok(RaftRpc::ForwardReadReq {
+                key: Bytes::copy_from_slice(take_slice(data, &mut pos, len)?),
+            })
+        }
+        14 => {
+            let ok = take_u8(data, &mut pos)? != 0;
+            let entry = if take_u8(data, &mut pos)? != 0 {
+                let klen = take_u32(data, &mut pos)? as usize;
+                let key = Bytes::copy_from_slice(take_slice(data, &mut pos, klen)?);
+                let vlen = take_u32(data, &mut pos)? as usize;
+                let value = Bytes::copy_from_slice(take_slice(data, &mut pos, vlen)?);
+                Some(tachyk_store::Entry {
+                    key,
+                    value,
+                    create_revision: take_u64(data, &mut pos)?,
+                    mod_revision: take_u64(data, &mut pos)?,
+                    version: take_u64(data, &mut pos)?,
+                })
+            } else {
+                None
+            };
+            let elen = take_u32(data, &mut pos)? as usize;
+            Ok(RaftRpc::ForwardReadResp {
+                ok,
+                entry,
+                error: String::from_utf8_lossy(take_slice(data, &mut pos, elen)?).into_owned(),
+            })
+        }
         _ => Err(RaftError::Malformed("unknown rpc tag")),
     }
 }
@@ -503,7 +567,9 @@ impl PeerTransport {
         };
         if matches!(
             msg,
-            RaftRpc::ForwardWriteReq { .. } | RaftRpc::MembershipChangeReq { .. }
+            RaftRpc::ForwardWriteReq { .. }
+                | RaftRpc::MembershipChangeReq { .. }
+                | RaftRpc::ForwardReadReq { .. }
         ) {
             return Self::send_forward_rpc(&chan, msg, timeout).await;
         }

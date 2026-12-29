@@ -139,6 +139,8 @@ A target version that failed, was blocked by pre-flight, or was rolled back is n
 
 Execution flags: `--endpoints` (defaults to `--addr`), `--install-path` (defaults to the running executable), `--reload-cmd` (executed after each binary swap with `TACHYK_UPGRADE_TARGET` set to the node being upgraded), `--health-timeout-secs`, and `--drain-timeout-secs`. As with `tachyk upgrade apply`, the reload command is responsible for restarting the target node, so multi-node clusters need a reload command that restarts the node named in `TACHYK_UPGRADE_TARGET`.
 
+On mTLS clusters, pass the global `--tls-ca`, `--tls-cert`, and `--tls-key` flags. The maintenance commands and the rolling upgrade they run use these certificates for every connection. Maintenance configuration and status are read consistently from the Raft leader, even when the command connects to a follower, so a change to the automatic upgrade policy takes effect on the next controller pass.
+
 The Terraform module `tachyk/terraform-null-tachyk` exposes `maintenance_window` and `auto_upgrade` and runs the controller as `tachyk-maintenance.service` on the first control-plane node.
 
 ## HA Quorum Guarantees and Automatic Rollback
