@@ -607,6 +607,12 @@ enum Commands {
         /// Enable eBPF NetworkPolicy enforcement on TCX/TC or cgroup hooks with automatic fallback.
         #[arg(long)]
         ebpf_policy: bool,
+        /// Enable XDP NodePort and ClusterIP ingress fast path on the node uplink interface with automatic native/generic detection and proxy fallback.
+        #[arg(long)]
+        xdp_nodeport: bool,
+        /// Optional uplink network interface name for XDP NodePort attachment (auto-detects default route when omitted).
+        #[arg(long)]
+        xdp_iface: Option<String>,
     },
     /// Benchmark In-Memory DNS QPS, Endpoint Convergence, and L4 Proxy throughput/latency.
     BenchNet {
@@ -2016,6 +2022,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             sockmap,
             ebpf_lb,
             ebpf_policy,
+            xdp_nodeport,
+            xdp_iface,
         } => {
             let addr = cli
                 .addr
@@ -2030,6 +2038,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 sockmap,
                 ebpf_lb,
                 ebpf_policy,
+                xdp_nodeport,
+                xdp_iface,
             )
             .await?;
         }

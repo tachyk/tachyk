@@ -90,6 +90,33 @@ fn hardening_repeated_sigkill_under_concurrent_write_load() {
             .spawn()
             .expect("spawn sigkill child");
 
+        // Start the kill interval only after this cycle has recorded durable writes.
+        // A fixed delay from process start can kill the child during startup or
+        // recovery on a slow runner, leaving too few committed writes.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let committed = match fs::read(&cycle_oracle) {
+                Ok(content) => String::from_utf8_lossy(&content)
+                    .split_inclusive('\n')
+                    .filter(|line| line.starts_with("OK\t") && line.ends_with("\tEND\n"))
+                    .count(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => panic!("cycle {cycle}: cannot read oracle: {e}"),
+            };
+            if committed >= 5 {
+                break;
+            }
+            let exited = child.try_wait().expect("poll sigkill child");
+            if exited.is_some() || Instant::now() >= deadline {
+                let _ = child.kill();
+                let status = child.wait().expect("wait sigkill child");
+                panic!(
+                    "cycle {cycle}: child recorded only {committed} durable writes before SIGKILL (status: {status})"
+                );
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+
         thread::sleep(Duration::from_millis(next_delay_ms()));
         // Hard SIGKILL (kill -9) while all 4 threads are actively writing & fdatasyncing!
         let _ = child.kill();

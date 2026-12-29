@@ -65,7 +65,7 @@ Started only when measurements show that the current path is the bottleneck.
 | 3.0d | Per-workload Linux Landlock LSM filesystem confinement (`tachyk agent --landlock`, async-signal-safe `pre_exec` ruleset enforcement, private per-pod `TMPDIR`, `tachyk_landlock_enforcements_total`) with live Linux `EACCES` verification | Shipped |
 | 3.0e | Process hardening via `PR_SET_DUMPABLE(0)` (`tachyk serve --no-dumpable`) and async-signal-safe `PR_CAPBSET_DROP` bounding-set drops for hardened workloads | Shipped |
 | 3.1 | kTLS offload for the API server, watch fan-out, and Raft mTLS in non-FIPS builds (`--ktls off\|auto\|on`, default `off`); FIPS builds keep TLS in userspace inside the validated module. See [Linux Kernel TLS (kTLS) Offload](docs/ktls-offload.md). | Shipped |
-| 3.2 | XDP fast path for NodePort and LoadBalancer traffic on supported network interfaces | Gated |
+| 3.2 | Pure-Rust XDP fast path for NodePort and ClusterIP/LoadBalancer IPv4 TCP/UDP ingress (`tachyk net --xdp-nodeport [--xdp-iface <iface>]`) with Native/Generic mode detection, paired TCX egress rev-NAT, `ClientIP` session affinity, healthy-endpoint map sync, and automatic proxy fallback | Shipped |
 | 3.3 | `io_uring` network receive with provided buffer rings for large watch fan-out | Gated |
 | 3.4 | `memfd_secret` storage for key material as optional hardening | Gated |
 
