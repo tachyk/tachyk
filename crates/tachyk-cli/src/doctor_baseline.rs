@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Schema version of the baseline snapshot format.
 pub const BASELINE_SCHEMA_VERSION: u32 = 1;
@@ -61,6 +61,12 @@ pub struct PodSnapshot {
     #[serde(default)]
     pub restart_count: u64,
     pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub container_ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reachable: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +221,33 @@ pub fn parse_pods(body: &str) -> Result<Vec<PodSnapshot>, String> {
             .unwrap_or("Unknown")
             .to_string();
         let ready = condition_true(&status, "Ready").unwrap_or(phase == "Succeeded");
+        let pod_ip = status
+            .get("podIP")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut ports_set = BTreeSet::new();
+        if let Some(containers) = item
+            .get("spec")
+            .and_then(|s| s.get("containers"))
+            .and_then(Value::as_array)
+        {
+            for c in containers {
+                if let Some(ports) = c.get("ports").and_then(Value::as_array) {
+                    for p in ports {
+                        let proto = p.get("protocol").and_then(Value::as_str).unwrap_or("TCP");
+                        if proto.eq_ignore_ascii_case("TCP")
+                            && let Some(port) = p.get("containerPort").and_then(Value::as_u64)
+                            && let Ok(port_u16) = u16::try_from(port)
+                            && port_u16 > 0
+                        {
+                            ports_set.insert(port_u16);
+                        }
+                    }
+                }
+            }
+        }
         out.push(PodSnapshot {
             pod: format!("{namespace}/{name}"),
             namespace,
@@ -233,6 +266,9 @@ pub fn parse_pods(body: &str) -> Result<Vec<PodSnapshot>, String> {
                 .map(str::to_string),
             restart_count: restart_sum(&status),
             ready,
+            pod_ip,
+            container_ports: ports_set.into_iter().collect(),
+            reachable: None,
         });
     }
     out.sort_by(|a, b| a.pod.cmp(&b.pod));
@@ -332,6 +368,41 @@ async fn fetch_list(client: &reqwest::Client, base: &str, path: &str) -> Result<
     }
 }
 
+async fn probe_pod_reachability(pods: &mut [PodSnapshot]) {
+    let probe_timeout = Duration::from_millis(1000);
+    let mut handles = Vec::new();
+    for (idx, p) in pods.iter().enumerate() {
+        if p.phase != "Running" || p.container_ports.is_empty() {
+            continue;
+        }
+        let Some(ip) = p.pod_ip.clone() else {
+            continue;
+        };
+        let ports = p.container_ports.clone();
+        handles.push(tokio::spawn(async move {
+            let mut all_ok = true;
+            for port in ports {
+                let target = format!("{ip}:{port}");
+                let ok = matches!(
+                    tokio::time::timeout(probe_timeout, tokio::net::TcpStream::connect(&target))
+                        .await,
+                    Ok(Ok(_))
+                );
+                if !ok {
+                    all_ok = false;
+                    break;
+                }
+            }
+            (idx, all_ok)
+        }));
+    }
+    for h in handles {
+        if let Ok((idx, ok)) = h.await {
+            pods[idx].reachable = Some(ok);
+        }
+    }
+}
+
 /// Captures the current cluster health snapshot.
 pub async fn capture(opts: &DoctorOptions) -> BaselineSnapshot {
     let report = doctor_cli::run_checks(opts).await;
@@ -408,7 +479,10 @@ pub async fn capture(opts: &DoctorOptions) -> BaselineSnapshot {
                     .await
                     .and_then(|b| parse_pods(&b))
                 {
-                    Ok(p) => pods = p,
+                    Ok(mut p) => {
+                        probe_pod_reachability(&mut p).await;
+                        pods = p;
+                    }
                     Err(e) => findings.push(query_failure("pods", e)),
                 }
                 match fetch_list(&client, &base, "/api/v1/persistentvolumeclaims")
@@ -454,6 +528,23 @@ pub async fn capture(opts: &DoctorOptions) -> BaselineSnapshot {
                 "pods",
                 if reason == "Pending" { "warn" } else { "fail" },
                 format!("pod {} is {reason} (phase {})", p.pod, p.phase),
+            ));
+        } else if p.reachable == Some(false) {
+            let ports = p
+                .container_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let ip = p.pod_ip.as_deref().unwrap_or("<unknown>");
+            findings.push(finding(
+                format!("pod/{}:Unreachable", p.pod),
+                "pods",
+                "fail",
+                format!(
+                    "pod {} is Running in API but container port(s) {ports} on {ip} are unreachable",
+                    p.pod
+                ),
             ));
         }
     }
@@ -666,6 +757,8 @@ pub struct ContinuityCounts {
     pub replaced: usize,
     pub added: usize,
     pub removed: usize,
+    #[serde(default)]
+    pub unreachable: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -680,6 +773,7 @@ fn bump(c: &mut ContinuityCounts, status: &str) {
         "kept" => c.kept += 1,
         "replaced" => c.replaced += 1,
         "added" => c.added += 1,
+        "unreachable" => c.unreachable += 1,
         _ => c.removed += 1,
     }
 }
@@ -693,14 +787,37 @@ pub fn pod_continuity(before: &[PodSnapshot], after: &[PodSnapshot]) -> PodConti
     for key in keys {
         let entry = match (b.get(key), a.get(key)) {
             (Some(x), Some(y)) => {
+                let mut status = "kept";
                 let mut reason = None;
-                if let (Some(u1), Some(u2)) = (&x.uid, &y.uid)
+                if y.reachable == Some(false) {
+                    status = "unreachable";
+                    let ports = y
+                        .container_ports
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    reason = Some(if ports.is_empty() {
+                        "pod is unreachable".to_string()
+                    } else {
+                        format!("container port(s) {ports} unreachable")
+                    });
+                } else if x.phase == "Running"
+                    && x.ready
+                    && (!y.ready || (y.phase != "Running" && y.phase != "Succeeded"))
+                {
+                    status = "unreachable";
+                    reason = Some(format!("pod no longer Ready (phase {})", y.phase));
+                } else if let (Some(u1), Some(u2)) = (&x.uid, &y.uid)
                     && u1 != u2
                 {
+                    status = "replaced";
                     reason = Some("uid changed".to_string());
                 } else if x.start_time != y.start_time {
+                    status = "replaced";
                     reason = Some("start_time changed".to_string());
                 } else if y.restart_count > x.restart_count {
+                    status = "replaced";
                     reason = Some(format!(
                         "restart_count increased from {} to {}",
                         x.restart_count, y.restart_count
@@ -709,7 +826,7 @@ pub fn pod_continuity(before: &[PodSnapshot], after: &[PodSnapshot]) -> PodConti
                 PodContinuityEntry {
                     pod: key.to_string(),
                     namespace: y.namespace.clone(),
-                    status: if reason.is_some() { "replaced" } else { "kept" }.to_string(),
+                    status: status.to_string(),
                     reason,
                     before_start_time: x.start_time.clone(),
                     after_start_time: y.start_time.clone(),
@@ -789,6 +906,28 @@ pub fn compare(
             "baseline was captured with --api, but --compare ran without --api".to_string(),
         ));
     }
+    let pod_continuity = pod_continuity(&baseline.pods, &current.pods);
+    for entry in &pod_continuity.pods {
+        if entry.status == "unreachable" {
+            let prefix = format!("pod/{}:", entry.pod);
+            let already_reported = current
+                .findings
+                .iter()
+                .any(|f| f.id.starts_with(&prefix) && f.severity == "fail");
+            if !already_reported {
+                let detail = entry
+                    .reason
+                    .as_deref()
+                    .unwrap_or("pod workload is unreachable");
+                current.findings.push(finding(
+                    format!("pod/{}:Unreachable", entry.pod),
+                    "pods",
+                    "fail",
+                    format!("pod {} is unreachable: {detail}", entry.pod),
+                ));
+            }
+        }
+    }
     let classes = classify(&baseline.findings, &current.findings, allowlist);
     let query_failures: Vec<Finding> = classes
         .new_regression
@@ -813,7 +952,6 @@ pub fn compare(
     } else {
         format!("FAILED (new regressions: {regressions})")
     };
-    let pod_continuity = pod_continuity(&baseline.pods, &current.pods);
     CompareReport {
         schema_version: 1,
         baseline_path: baseline_path.display().to_string(),
@@ -875,15 +1013,33 @@ pub fn render_compare_text(r: &CompareReport) -> String {
     ));
 
     let pc = &r.pod_continuity;
-    out.push_str(&format!(
-        "\nPod Continuity Report: {} kept, {} replaced, {} added, {} removed\n",
-        pc.summary.kept, pc.summary.replaced, pc.summary.added, pc.summary.removed
-    ));
-    for (ns, c) in &pc.namespaces {
+    if pc.summary.unreachable > 0 {
         out.push_str(&format!(
-            "  namespace {ns}: {} kept, {} replaced, {} added, {} removed\n",
-            c.kept, c.replaced, c.added, c.removed
+            "\nPod Continuity Report: {} kept, {} replaced, {} added, {} removed, {} unreachable\n",
+            pc.summary.kept,
+            pc.summary.replaced,
+            pc.summary.added,
+            pc.summary.removed,
+            pc.summary.unreachable
         ));
+    } else {
+        out.push_str(&format!(
+            "\nPod Continuity Report: {} kept, {} replaced, {} added, {} removed\n",
+            pc.summary.kept, pc.summary.replaced, pc.summary.added, pc.summary.removed
+        ));
+    }
+    for (ns, c) in &pc.namespaces {
+        if c.unreachable > 0 {
+            out.push_str(&format!(
+                "  namespace {ns}: {} kept, {} replaced, {} added, {} removed, {} unreachable\n",
+                c.kept, c.replaced, c.added, c.removed, c.unreachable
+            ));
+        } else {
+            out.push_str(&format!(
+                "  namespace {ns}: {} kept, {} replaced, {} added, {} removed\n",
+                c.kept, c.replaced, c.added, c.removed
+            ));
+        }
     }
     for p in pc.pods.iter().filter(|p| p.status != "kept") {
         let reason = p
@@ -993,6 +1149,9 @@ mod tests {
             node_name: None,
             restart_count: restarts,
             ready: true,
+            pod_ip: None,
+            container_ports: Vec::new(),
+            reachable: None,
         }
     }
 
@@ -1088,7 +1247,8 @@ mod tests {
                 kept: 1,
                 replaced: 3,
                 added: 1,
-                removed: 1
+                removed: 1,
+                unreachable: 0,
             }
         );
         assert_eq!(r.namespaces["default"].kept, 1);
@@ -1096,6 +1256,45 @@ mod tests {
         assert_eq!(r.namespaces["apps"].replaced, 2);
         assert_eq!(r.namespaces["apps"].added, 1);
         assert_eq!(r.namespaces["apps"].removed, 1);
+    }
+
+    #[test]
+    fn pod_continuity_flags_kept_but_unreachable_pod_as_failure() {
+        let mut before_pod = pod("default/web-0", "u1", "t1", 0);
+        before_pod.pod_ip = Some("127.0.0.1".to_string());
+        before_pod.container_ports = vec![8080];
+        before_pod.reachable = Some(true);
+
+        let mut after_pod = before_pod.clone();
+        after_pod.reachable = Some(false);
+
+        let continuity = pod_continuity(&[before_pod.clone()], &[after_pod.clone()]);
+        assert_eq!(continuity.summary.kept, 0);
+        assert_eq!(continuity.summary.unreachable, 1);
+        assert_eq!(continuity.pods[0].status, "unreachable");
+
+        let baseline = BaselineSnapshot {
+            schema_version: BASELINE_SCHEMA_VERSION,
+            kind: BASELINE_KIND.to_string(),
+            captured_at: "2026-12-29T00:00:00Z".to_string(),
+            tachyk_version: "0.5.0".to_string(),
+            control_plane: ControlPlaneSnapshot::default(),
+            nodes: Vec::new(),
+            pods: vec![before_pod],
+            volumes: Vec::new(),
+            cells: Vec::new(),
+            checks: Vec::new(),
+            findings: Vec::new(),
+        };
+        let mut current = baseline.clone();
+        current.pods = vec![after_pod];
+
+        let report = compare(Path::new("baseline.json"), &baseline, current, &[]);
+        assert!(!report.ok, "unreachable kept pod must fail compare");
+        assert!(report.result.starts_with("FAILED"), "{}", report.result);
+        assert_eq!(report.pod_continuity.summary.unreachable, 1);
+        let text = render_compare_text(&report);
+        assert!(text.contains("1 unreachable"), "{text}");
     }
 
     #[test]
