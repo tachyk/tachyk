@@ -897,6 +897,7 @@ fn run_shard_loop(
         let mut recv_cqes = 0u64;
         let mut recv_bytes = 0u64;
         rearm_queue.clear();
+        let mut pending_wakers = Vec::new();
 
         for &(ud, res, flags) in &cqe_scratch {
             if ud == UD_EVENTFD {
@@ -946,7 +947,7 @@ fn run_shard_loop(
                             (pause, q.waker.take())
                         };
                         if let Some(w) = waker {
-                            w.wake();
+                            pending_wakers.push(w);
                         }
                         if should_pause {
                             NET_BACKPRESSURE_PAUSES_TOTAL.fetch_add(1, Ordering::Relaxed);
@@ -973,7 +974,7 @@ fn run_shard_loop(
                         q.waker.take()
                     };
                     if let Some(w) = waker {
-                        w.wake();
+                        pending_wakers.push(w);
                     }
                     if entry.closing && !entry.recv_armed {
                         remove_conn = true;
@@ -1012,7 +1013,7 @@ fn run_shard_loop(
                             q.waker.take()
                         };
                         if let Some(w) = waker {
-                            w.wake();
+                            pending_wakers.push(w);
                         }
                         if entry.closing && !entry.recv_armed {
                             remove_conn = true;
@@ -1039,6 +1040,11 @@ fn run_shard_loop(
         }
         if recv_bytes > 0 {
             NET_RECV_BYTES_TOTAL.fetch_add(recv_bytes, Ordering::Relaxed);
+        }
+
+        // Wake readers only after the metrics for this batch are visible.
+        for waker in pending_wakers {
+            waker.wake();
         }
 
         for conn_id in rearm_queue.drain(..) {
