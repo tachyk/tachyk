@@ -26,7 +26,7 @@ pub use certs::{
     build_optional_mtls_server_tls_config, build_server_tls_config, extract_cn_from_der,
     generate_cluster_tls_bundle, generate_pod_certificate_keypair, generate_root_ca_pem,
     init_cluster_certs, install_default_crypto_provider, issue_client_cert,
-    issue_pod_certificate_pem,
+    issue_pod_certificate_pem, pod_certificate_stub_pkcs10,
 };
 pub use encryption::{
     CipherSuite, DEFAULT_SECRETS_PREFIX, ENVELOPE_PREFIX, EncryptionConfigFile, EncryptionError,

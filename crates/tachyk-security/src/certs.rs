@@ -544,6 +544,17 @@ pub struct GeneratedPodCertKeypair {
     pub proof_of_possession: Vec<u8>,
 }
 
+/// Builds a DER PKCS#10 certificate signing request for `stubPKCS10Request`.
+///
+/// Kubernetes 1.38 signers read `spec.stubPKCS10Request` and ignore the deprecated
+/// `pkixPublicKey` / `proofOfPossession` pair when issuing the certificate.
+pub fn pod_certificate_stub_pkcs10(private_key_pem: &str) -> Result<Vec<u8>, SecurityError> {
+    let key = KeyPair::from_pem(private_key_pem)?;
+    let params = CertificateParams::default();
+    let csr = params.serialize_request(&key)?;
+    Ok(csr.der().to_vec())
+}
+
 /// Generates an ECDSA P-256 keypair and signs `pop_payload` for a `PodCertificateRequest`.
 pub fn generate_pod_certificate_keypair(
     pop_payload: &[u8],
