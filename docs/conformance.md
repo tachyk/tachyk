@@ -11,12 +11,30 @@ for `tachyk` and provides instructions for running the official CNCF
 | Rust API Conformance Suite | `cargo test -p tachyk-compat --test conformance_suite` | **18 / 18 passed** (0 failed) |
 | Live `tachyk serve` HTTP/1.1 + HTTP/2 Suite | `./scripts/k8s-conformance-live.sh target/debug/tachyk` | **58 / 58 passed** (0 failed) |
 | `tachyk-compat` Full Crate Suite | `cargo test -p tachyk-compat` | **46 / 46 passed** (0 failed) |
-| Kubernetes Full Cluster E2E | `hydrophone --kubeconfig ... --conformance` | **467 / 467 passed**, maintainer-confirmed on 28 December 2026; public full-run report pending |
+| Kubernetes Full Cluster E2E, 2026-12-26 | `hydrophone --kubeconfig ... --conformance` | **467 / 467 passed** (0 failed) |
+| Kubernetes Full Cluster E2E, 2026-12-28 (latest complete run) | `hydrophone --kubeconfig ... --conformance` | **394 / 467 passed** (73 failed) |
 
-The 467/467 full-cluster result was confirmed by the maintainer outside the
-unprivileged build container. The report has not yet been attached to this
-repository. Publish the tested build, cluster setup, run date and raw report
-for independent verification. This result does not claim CNCF certification.
+### Recorded full-cluster runs
+
+Both runs used `hydrophone` with `registry.k8s.io/conformance:v1.38.0`
+(`--conformance`, 467 `[Conformance]` specs out of 3,303 e2e specs).
+
+| Run | Date (UTC) | Cluster | tachyk build | Passed | Failed |
+| --- | --- | --- | --- | ---: | ---: |
+| Full suite | 2026-12-25 23:08 to 2026-12-26 00:30 | 3-node Scaleway `DEV1-L`, Ubuntu 24.04, VXLAN overlay | v0.4.0 | 467 | 0 |
+| Full suite | 2026-12-28 09:13 to 11:03 | 3-node Hetzner Cloud, Ubuntu 24.04, VXLAN overlay | development build with the fixes from [PR #80](https://github.com/tachyk/tachyk/pull/80) | 394 | 73 |
+
+The 28 December 2026 run is the latest complete run on record. Conformance fixes
+merged later on 28 December 2026 ([PR #82](https://github.com/tachyk/tachyk/pull/82),
+[#85](https://github.com/tachyk/tachyk/pull/85), [#89](https://github.com/tachyk/tachyk/pull/89),
+[#91](https://github.com/tachyk/tachyk/pull/91), [#92](https://github.com/tachyk/tachyk/pull/92),
+[#93](https://github.com/tachyk/tachyk/pull/93), [#94](https://github.com/tachyk/tachyk/pull/94))
+were checked with partial reruns of the failing groups; the partial rerun after
+PR #89 (16:30 to 16:47 UTC) still had 3 failing specs in the Services, DNS and
+preemption groups. No later complete run has been recorded.
+
+Passing conformance specs is not CNCF certification; tachyk is not a
+CNCF-certified Kubernetes distribution.
 
 ## Measured Test Categories
 

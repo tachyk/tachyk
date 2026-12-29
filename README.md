@@ -9,11 +9,12 @@
 
 RAM-first, Kubernetes-compatible container orchestrator in Rust.
 
-A single static binary that contains the
+A single binary that contains the
 control plane, scheduler, node agent, service networking and Raft replication.
 The published v0.5.0 Linux x86_64 executable is 22,370,960 bytes (21.33 MiB);
-its tar.gz download is 8,995,719 bytes (8.58 MiB). The earlier 6.7 MiB release +
-LTO measurement describes a different build, not this published artifact.
+its tar.gz download is 8,995,719 bytes (8.58 MiB). The Linux binaries are
+dynamically linked against glibc. The earlier 6.7 MiB release + LTO measurement
+describes a different build, not this published artifact.
 State lives in memory and is made durable by an async group-commit WAL on
 `io_uring`. No etcd, no external database.
 
@@ -364,8 +365,17 @@ repository; their terms are described in the
 
 ## Conformance reporting
 
-The maintainer confirmed 467/467 Kubernetes conformance specs passed on
-28 December 2026. This is a maintainer-reported result, separate from the
-58/58 live API checks documented in [conformance](docs/conformance.md).
-A public full-run report with build, environment and date is still needed
-to independently verify the 467/467 result. Passing tests is not CNCF certification.
+Results of the official Kubernetes v1.38.0 conformance suite (467 `[Conformance]`
+specs), run with `hydrophone` and `registry.k8s.io/conformance:v1.38.0` on
+multi-node clusters:
+
+| Date (UTC) | Cluster | Result |
+| --- | --- | --- |
+| 2026-12-25 23:08 to 2026-12-26 00:30 | 3-node Scaleway `DEV1-L`, tachyk v0.4.0 | **467 / 467 passed**, 0 failed |
+| 2026-12-28 09:13 to 11:03 | 3-node Hetzner Cloud | **394 / 467 passed**, 73 failed |
+
+The 28 December 2026 run is the latest complete run on record. Later fixes for
+failing specs were merged on 28 December 2026 and checked with partial reruns,
+but no later complete run has been recorded. These results are separate from the
+58/58 live API checks documented in [conformance](docs/conformance.md), which
+also lists the recorded runs. Passing conformance specs is not CNCF certification.
