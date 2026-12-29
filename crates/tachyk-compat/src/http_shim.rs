@@ -14015,6 +14015,155 @@ Connection: close
     }
 
     #[tokio::test]
+    async fn preemption_reprieves_lower_priority_pod_that_does_not_free_extended_resource() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let node = r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"preempt-node-1"},"status":{"conditions":[{"type":"Ready","status":"True"}],"allocatable":{"cpu":"4","memory":"8Gi","pods":"110","scheduling.k8s.io/foo":"1"},"capacity":{"cpu":"4","memory":"8Gi","pods":"110","scheduling.k8s.io/foo":"1"}}}"#;
+        let (st_n, body_n) = http_req(addr, "POST", "/api/v1/nodes", Some(node)).await;
+        assert_eq!(st_n, 201, "{body_n}");
+
+        let pc_low = r#"{"apiVersion":"scheduling.k8s.io/v1","kind":"PriorityClass","metadata":{"name":"reprieve-low"},"value":1}"#;
+        let pc_high = r#"{"apiVersion":"scheduling.k8s.io/v1","kind":"PriorityClass","metadata":{"name":"reprieve-high"},"value":1000}"#;
+        let (st_pl, body_pl) = http_req(
+            addr,
+            "POST",
+            "/apis/scheduling.k8s.io/v1/priorityclasses",
+            Some(pc_low),
+        )
+        .await;
+        let (st_ph, body_ph) = http_req(
+            addr,
+            "POST",
+            "/apis/scheduling.k8s.io/v1/priorityclasses",
+            Some(pc_high),
+        )
+        .await;
+        assert_eq!(st_pl, 201, "{body_pl}");
+        assert_eq!(st_ph, 201, "{body_ph}");
+
+        let (st_ns, body_ns) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces",
+            Some(r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"outside-preemption"}}"#),
+        )
+        .await;
+        assert_eq!(st_ns, 201, "{body_ns}");
+
+        // Default priority 0, no extended resource. Lower than the victim (priority 1).
+        let bystander = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"bystander-pod"},"spec":{"containers":[{"name":"c","image":"busybox:1.36"}]}}"#;
+        let (st_b, body_b) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/outside-preemption/pods",
+            Some(bystander),
+        )
+        .await;
+        assert_eq!(st_b, 201, "{body_b}");
+        let (_, get_b) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/outside-preemption/pods/bystander-pod",
+            None,
+        )
+        .await;
+        let b_val: Value = serde_json::from_str(&get_b).unwrap();
+        assert_eq!(b_val["spec"]["nodeName"], "preempt-node-1", "{get_b}");
+
+        let victim = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"victim-pod","finalizers":["example.com/hold"]},"spec":{"priorityClassName":"reprieve-low","containers":[{"name":"c","image":"busybox:1.36","resources":{"requests":{"scheduling.k8s.io/foo":"1"},"limits":{"scheduling.k8s.io/foo":"1"}}}]}}"#;
+        let (st_v, body_v) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(victim),
+        )
+        .await;
+        assert_eq!(st_v, 201, "{body_v}");
+        let (_, get_v) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/victim-pod",
+            None,
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&get_v).unwrap()["spec"]["nodeName"],
+            "preempt-node-1",
+            "{get_v}"
+        );
+
+        let preemptor = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"preemptor-pod"},"spec":{"priorityClassName":"reprieve-high","containers":[{"name":"c","image":"busybox:1.36","resources":{"requests":{"scheduling.k8s.io/foo":"1"},"limits":{"scheduling.k8s.io/foo":"1"}}}]}}"#;
+        let (st_pr, body_pr) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(preemptor),
+        )
+        .await;
+        assert_eq!(st_pr, 201, "{body_pr}");
+
+        let (st_b2, get_b2) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/outside-preemption/pods/bystander-pod",
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_b2, 200,
+            "bystander outside the test namespace was deleted: {get_b2}"
+        );
+        let b2: Value = serde_json::from_str(&get_b2).unwrap();
+        let disrupted = b2["status"]["conditions"]
+            .as_array()
+            .map(|conds| {
+                conds.iter().any(|c| {
+                    c["type"] == "DisruptionTarget" && c["reason"] == "PreemptionByScheduler"
+                })
+            })
+            .unwrap_or(false);
+        assert!(
+            !disrupted,
+            "bystander that does not hold the extended resource was preempted: {get_b2}"
+        );
+
+        let (_, get_v2) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/victim-pod",
+            None,
+        )
+        .await;
+        let v2: Value = serde_json::from_str(&get_v2).unwrap();
+        assert!(
+            v2["status"]["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| {
+                    c["type"] == "DisruptionTarget"
+                        && c["status"] == "True"
+                        && c["reason"] == "PreemptionByScheduler"
+                }),
+            "expected the extended-resource victim to be preempted: {v2}"
+        );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
     async fn multi_version_crd_shares_storage_and_cross_version_watch() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
