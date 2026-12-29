@@ -14,11 +14,15 @@ pub struct DoctorOptions {
     pub format: String,
     /// Data directory, only when `--data-dir` or `TACHYK_DATA_DIR` was given explicitly.
     pub data_dir: Option<PathBuf>,
+    /// Native API endpoint from the global `--addr`, used for live Raft member metadata.
+    pub addr: Option<String>,
     pub api: Option<String>,
     pub strict: bool,
     pub tls_ca: Option<PathBuf>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    /// TLS server name for the native API; defaults to localhost.
+    pub tls_server_name: Option<String>,
 }
 
 /// Result status of a single diagnostic check.
@@ -1880,6 +1884,304 @@ async fn dns_check(checks: &mut Vec<Check>, base: &str) {
 // Report assembly and rendering
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Pod MTU check
+// ---------------------------------------------------------------------------
+
+/// Reads the MTU of a host interface from sysfs.
+fn iface_mtu(name: &str) -> Option<u16> {
+    read_trim(&format!("/sys/class/net/{name}/mtu")).and_then(|v| v.parse().ok())
+}
+
+/// Extracts overlay settings relevant to the MTU check from agent command lines
+/// (`/proc/<pid>/cmdline` contents) and the current process environment.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct MtuAgentConfig {
+    mode: Option<String>,
+    interface: Option<String>,
+    pod_mtu: Option<u16>,
+    overlay_mtu: Option<u16>,
+    wg_auto_mesh: bool,
+    node_ip: Option<String>,
+}
+
+fn parse_agent_args(args: &[String], cfg: &mut MtuAgentConfig) {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        let (key, inline) = match a.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v.to_string())),
+            _ => (a.as_str(), None),
+        };
+        let value = || inline.clone().or_else(|| args.get(i + 1).cloned());
+        match key {
+            "--overlay-mode" => cfg.mode = value(),
+            "--overlay-interface" => cfg.interface = value(),
+            "--pod-mtu" => cfg.pod_mtu = value().and_then(|v| v.trim().parse().ok()),
+            "--overlay-mtu" => cfg.overlay_mtu = value().and_then(|v| v.trim().parse().ok()),
+            "--node-ip" => cfg.node_ip = value(),
+            "--wg-auto-mesh" => cfg.wg_auto_mesh = true,
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn detect_agent_mtu_config() -> MtuAgentConfig {
+    let mut cfg = MtuAgentConfig::default();
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str() else { continue };
+            if !pid.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let args: Vec<String> = raw
+                .split(|b| *b == 0)
+                .filter(|a| !a.is_empty())
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect();
+            let is_agent = args.iter().take(3).any(|a| a == "agent" || a == "join")
+                && args
+                    .first()
+                    .is_some_and(|a| a.rsplit('/').next() == Some("tachyk"));
+            if is_agent {
+                parse_agent_args(&args[1..], &mut cfg);
+                // Environment of the agent process (readable as root).
+                if let Ok(env) = fs::read(entry.path().join("environ")) {
+                    for kv in env.split(|b| *b == 0) {
+                        let kv = String::from_utf8_lossy(kv);
+                        if let Some((k, v)) = kv.split_once('=') {
+                            apply_mtu_env(&mut cfg, k, v);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    for key in [
+        "TACHYK_OVERLAY_MODE",
+        "TACHYK_OVERLAY_INTERFACE",
+        "TACHYK_POD_MTU",
+        "TACHYK_OVERLAY_MTU",
+        "TACHYK_WG_AUTO_MESH",
+        "TACHYK_NODE_IP",
+    ] {
+        if let Ok(v) = std::env::var(key) {
+            apply_mtu_env(&mut cfg, key, &v);
+        }
+    }
+    cfg
+}
+
+fn apply_mtu_env(cfg: &mut MtuAgentConfig, key: &str, value: &str) {
+    let v = value.trim();
+    if v.is_empty() {
+        return;
+    }
+    match key {
+        "TACHYK_OVERLAY_MODE" if cfg.mode.is_none() => cfg.mode = Some(v.to_string()),
+        "TACHYK_OVERLAY_INTERFACE" if cfg.interface.is_none() => {
+            cfg.interface = Some(v.to_string())
+        }
+        "TACHYK_POD_MTU" if cfg.pod_mtu.is_none() => cfg.pod_mtu = v.parse().ok(),
+        "TACHYK_OVERLAY_MTU" if cfg.overlay_mtu.is_none() => cfg.overlay_mtu = v.parse().ok(),
+        "TACHYK_WG_AUTO_MESH"
+            if matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on") =>
+        {
+            cfg.wg_auto_mesh = true
+        }
+        "TACHYK_NODE_IP" if cfg.node_ip.is_none() => cfg.node_ip = Some(v.to_string()),
+        _ => {}
+    }
+}
+
+/// Largest MTU among the pod bridge and the interfaces of running pods.
+fn largest_live_pod_mtu() -> Option<u16> {
+    let mut values: Vec<u16> = iface_mtu("tachyk-br0").into_iter().collect();
+    if let Ok(entries) = fs::read_dir("/var/run/netns") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("tachyk-") {
+                continue;
+            }
+            let Ok(out) = std::process::Command::new("ip")
+                .args(["-n", &name, "-o", "link", "show", "dev", "eth0"])
+                .output()
+            else {
+                continue;
+            };
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let cols: Vec<&str> = text.split_whitespace().collect();
+                for pair in cols.windows(2) {
+                    if pair[0] == "mtu"
+                        && let Ok(mtu) = pair[1].parse::<u16>()
+                    {
+                        values.push(mtu);
+                    }
+                }
+            }
+        }
+    }
+    values.into_iter().max()
+}
+
+/// Reads the addresses of the peers currently configured on the overlay device.
+fn live_overlay_peers(mode: tachyk_net::mtu::MtuOverlayMode) -> Vec<std::net::IpAddr> {
+    use tachyk_net::mtu::MtuOverlayMode;
+    let (bin, args): (&str, &[&str]) = match mode {
+        MtuOverlayMode::Vxlan => ("bridge", &["fdb", "show", "dev", "tachyk-vxlan0"]),
+        MtuOverlayMode::Wireguard => ("wg", &["show", "tachyk-wg0", "endpoints"]),
+        MtuOverlayMode::None => return Vec::new(),
+    };
+    let Ok(out) = std::process::Command::new(bin).args(args).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_overlay_peers(mode, &String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_overlay_peers(
+    mode: tachyk_net::mtu::MtuOverlayMode,
+    output: &str,
+) -> Vec<std::net::IpAddr> {
+    use tachyk_net::mtu::MtuOverlayMode;
+    let mut peers = std::collections::BTreeSet::new();
+    for line in output.lines() {
+        if mode == MtuOverlayMode::Vxlan {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            for pair in cols.windows(2) {
+                if pair[0] == "dst"
+                    && let Ok(ip) = pair[1].parse()
+                {
+                    peers.insert(ip);
+                }
+            }
+        } else if let Some(endpoint) = line.split_whitespace().nth(1)
+            && let Ok(addr) = endpoint.parse::<std::net::SocketAddr>()
+        {
+            peers.insert(addr.ip());
+        }
+    }
+    peers.into_iter().collect()
+}
+
+/// Warns when the pod or overlay MTU plus the encapsulation overhead exceeds
+/// the MTU of the uplink that carries overlay traffic.
+fn mtu_checks(checks: &mut Vec<Check>) {
+    use tachyk_net::mtu::{MtuInputs, MtuOverlayMode, decide_mtu, detect_uplink_mtu};
+    const CAT: &str = "network";
+    const ID: &str = "network.pod_mtu";
+    if !cfg!(target_os = "linux") {
+        check(
+            checks,
+            CAT,
+            ID,
+            CheckStatus::Skip,
+            "MTU checks require Linux",
+            None,
+        );
+        return;
+    }
+    let cfg = detect_agent_mtu_config();
+    let vxlan_dev = iface_mtu("tachyk-vxlan0");
+    let wg_dev = iface_mtu("tachyk-wg0");
+    let mode = match (vxlan_dev, wg_dev) {
+        (Some(_), _) => MtuOverlayMode::Vxlan,
+        (_, Some(_)) => MtuOverlayMode::Wireguard,
+        _ => match cfg.mode.as_deref().map(|m| m.trim().to_ascii_lowercase()) {
+            Some(m) if m == "vxlan" => MtuOverlayMode::Vxlan,
+            Some(m) if m == "wireguard" || m == "wg" => MtuOverlayMode::Wireguard,
+            _ if cfg.wg_auto_mesh => MtuOverlayMode::Wireguard,
+            _ => MtuOverlayMode::None,
+        },
+    };
+    if mode == MtuOverlayMode::None {
+        check(
+            checks,
+            CAT,
+            ID,
+            CheckStatus::Skip,
+            "built-in pod overlay is not enabled on this host",
+            None,
+        );
+        return;
+    }
+    let node_ip: Option<std::net::IpAddr> = cfg.node_ip.as_deref().and_then(|v| v.parse().ok());
+    let peers = live_overlay_peers(mode);
+    let mut uplink = detect_uplink_mtu(cfg.interface.as_deref(), node_ip);
+    let mut underlay_ipv6 = node_ip.is_some_and(|ip| ip.is_ipv6());
+    if let Some((peer_uplink, ipv6)) =
+        tachyk_net::mtu::detect_peer_uplink(cfg.interface.as_deref(), mode, &peers)
+    {
+        uplink = peer_uplink;
+        underlay_ipv6 = ipv6;
+    }
+    let decision = decide_mtu(&MtuInputs {
+        mode,
+        underlay_ipv6,
+        uplink_mtu: uplink.mtu,
+        pod_mtu: cfg.pod_mtu,
+        overlay_mtu: cfg.overlay_mtu,
+    });
+    // Prefer the MTU actually programmed on the live devices.
+    let live_pod = largest_live_pod_mtu();
+    let live_overlay = vxlan_dev.or(wg_dev);
+    let pod_mtu = live_pod.unwrap_or(decision.pod_mtu);
+    let overlay_mtu = live_overlay.unwrap_or(decision.overlay_mtu);
+    let overhead = decision.overhead;
+    let uplink_name = uplink.interface.as_deref().unwrap_or("unknown");
+    let detail = format!(
+        "{} overlay: pod MTU {}{}, overlay MTU {}{}, overhead {}, uplink {} MTU {}",
+        mode.as_str(),
+        pod_mtu,
+        if live_pod.is_some() { " (live)" } else { "" },
+        overlay_mtu,
+        if live_overlay.is_some() {
+            " (device)"
+        } else {
+            ""
+        },
+        overhead,
+        uplink_name,
+        uplink.mtu
+    );
+    let pod_excess = u32::from(pod_mtu) + u32::from(overhead) > u32::from(uplink.mtu);
+    let overlay_excess = u32::from(overlay_mtu) + u32::from(overhead) > u32::from(uplink.mtu);
+    if pod_excess || overlay_excess {
+        check(
+            checks,
+            CAT,
+            ID,
+            CheckStatus::Warn,
+            format!(
+                "{detail}: MTU plus overhead exceeds the uplink MTU; large pod-to-pod packets across nodes may be dropped"
+            ),
+            Some(&format!(
+                "set the pod and overlay MTU to at most {} (uplink MTU minus {} bytes overhead), or remove --pod-mtu/--overlay-mtu overrides and restart the agent",
+                uplink.mtu.saturating_sub(overhead),
+                overhead
+            )),
+        );
+    } else {
+        check(
+            checks,
+            CAT,
+            ID,
+            CheckStatus::Pass,
+            format!("{detail}: fits the uplink"),
+            None,
+        );
+    }
+}
+
 /// Runs all diagnostic checks and builds the report.
 pub async fn run_checks(opts: &DoctorOptions) -> DoctorReport {
     let mut checks = Vec::new();
@@ -1888,12 +2190,14 @@ pub async fn run_checks(opts: &DoctorOptions) -> DoctorReport {
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
     host_checks(&mut checks, &disk_probe);
+    mtu_checks(&mut checks);
     if let Some(dir) = &opts.data_dir {
         data_dir_checks(&mut checks, dir);
     }
     if let Some(api) = &opts.api {
         api_checks(&mut checks, opts, api).await;
     }
+    failure_domain_check(&mut checks, opts).await;
     let mut summary = Summary::default();
     for c in &checks {
         match c.status {
@@ -1912,6 +2216,68 @@ pub async fn run_checks(opts: &DoctorOptions) -> DoctorReport {
         summary,
         checks,
     }
+}
+
+/// Warns when Raft voters are concentrated in one failure domain.
+async fn failure_domain_check(checks: &mut Vec<Check>, opts: &DoctorOptions) {
+    use crate::failure_domain as fd;
+    const CAT: &str = "cluster";
+    const ID: &str = "cluster.failure_domains";
+    let view = if let Some(addr) = &opts.addr {
+        let tls = crate::sec_cli::ClientTlsOpts {
+            ca: opts.tls_ca.clone(),
+            cert: opts.tls_cert.clone(),
+            key: opts.tls_key.clone(),
+            server_name: opts
+                .tls_server_name
+                .clone()
+                .unwrap_or_else(|| "localhost".to_string()),
+        };
+        match fd::collect_remote(addr, Some(&tls)).await {
+            Ok(v) => v,
+            Err(e) => {
+                check(
+                    checks,
+                    CAT,
+                    ID,
+                    CheckStatus::Skip,
+                    format!("cannot read Raft member metadata from {addr}: {e}"),
+                    None,
+                );
+                return;
+            }
+        }
+    } else if let Some(dir) = &opts.data_dir {
+        match fd::collect_local(dir) {
+            Ok(v) => v,
+            Err(_) => return,
+        }
+    } else {
+        return;
+    };
+    let voters = fd::voters_from_view(&view);
+    if voters.is_empty() {
+        if opts.addr.is_some() {
+            check(
+                checks,
+                CAT,
+                ID,
+                CheckStatus::Skip,
+                "server runs in single-node mode; failure-domain spread applies to Raft HA clusters",
+                None,
+            );
+        }
+        return;
+    }
+    let eval = fd::evaluate_spread(&voters);
+    let (status, remediation) = match eval.state {
+        fd::SpreadState::Spread | fd::SpreadState::NotApplicable => (CheckStatus::Pass, None),
+        fd::SpreadState::AllInOneDomain | fd::SpreadState::DomainHoldsQuorum => {
+            (CheckStatus::Warn, eval.suggestion.as_deref())
+        }
+        fd::SpreadState::Incomplete => (CheckStatus::Skip, eval.suggestion.as_deref()),
+    };
+    check(checks, CAT, ID, status, eval.message.clone(), remediation);
 }
 
 /// Renders the report as a text table.
@@ -2039,5 +2405,41 @@ mod tests {
             (8..=10).contains(&info.days_remaining),
             "parsed certificate validity must be between 8 and 10 days"
         );
+    }
+}
+
+#[cfg(test)]
+mod mtu_doctor_tests {
+    use super::*;
+    use tachyk_net::mtu::MtuOverlayMode;
+
+    #[test]
+    fn reads_overlay_peer_addresses() {
+        let vx = "00:00:00:00:00:00 dst 10.0.0.2 self permanent\n\
+                  02:00:00:00:00:01 dst 10.0.0.2 self permanent\n\
+                  02:00:00:00:00:02 dst 10.0.0.3 self permanent\n";
+        assert_eq!(
+            parse_overlay_peers(MtuOverlayMode::Vxlan, vx),
+            vec![
+                "10.0.0.2".parse::<std::net::IpAddr>().unwrap(),
+                "10.0.0.3".parse::<std::net::IpAddr>().unwrap()
+            ]
+        );
+        let wg = "key1\t192.0.2.1:51820\nkey2\t(none)\nkey3\t[2001:db8::1]:51820\n";
+        assert_eq!(
+            parse_overlay_peers(MtuOverlayMode::Wireguard, wg),
+            vec![
+                "192.0.2.1".parse::<std::net::IpAddr>().unwrap(),
+                "2001:db8::1".parse::<std::net::IpAddr>().unwrap()
+            ]
+        );
+        let mut cfg = MtuAgentConfig::default();
+        let args: Vec<String> = ["join", "--overlay-mode=vxlan", "--pod-mtu", "1380"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        parse_agent_args(&args, &mut cfg);
+        assert_eq!(cfg.mode.as_deref(), Some("vxlan"));
+        assert_eq!(cfg.pod_mtu, Some(1380));
     }
 }

@@ -9,6 +9,7 @@ mod dev_cli;
 mod doctor_baseline;
 mod doctor_cli;
 mod dr_cli;
+mod failure_domain;
 mod migrate_cli;
 mod net_cli;
 mod playground_cli;
@@ -147,6 +148,9 @@ enum Commands {
         /// Comma-separated Raft peers in id=host:port format (e.g. 1=127.0.0.1:7501,2=127.0.0.1:7502,3=127.0.0.1:7503).
         #[arg(long, default_value = "")]
         peers: String,
+        /// Failure domain (zone, site, or rack) of this control-plane server, recorded in the Raft member metadata and as the node label topology.kubernetes.io/zone. Falls back to TACHYK_FAILURE_DOMAIN or <data-dir>/failure-domain; never queried from a cloud metadata service.
+        #[arg(long, value_name = "DOMAIN")]
+        failure_domain: Option<String>,
 
         /// Client CA PEM file to verify mTLS client certificates.
         #[arg(long)]
@@ -487,6 +491,12 @@ enum Commands {
         /// File holding the local WireGuard private key (required for --overlay-mode wireguard).
         #[arg(long, env = "TACHYK_OVERLAY_WG_KEY_FILE")]
         overlay_wg_key_file: Option<PathBuf>,
+        /// Pod interface MTU for pod eth0, veth pairs, and the pod bridge (default: uplink MTU minus the overlay encapsulation overhead).
+        #[arg(long, env = "TACHYK_POD_MTU", value_name = "BYTES", value_parser = clap::value_parser!(u16).range(68..=65535))]
+        pod_mtu: Option<u16>,
+        /// MTU of the VXLAN or WireGuard overlay device (default: uplink MTU minus the encapsulation overhead).
+        #[arg(long, env = "TACHYK_OVERLAY_MTU", value_name = "BYTES", value_parser = clap::value_parser!(u16).range(68..=65535))]
+        overlay_mtu: Option<u16>,
         /// Enable optional automatic WireGuard key exchange and peer discovery (off by default).
         #[arg(long, env = "TACHYK_WG_AUTO_MESH")]
         wg_auto_mesh: bool,
@@ -548,6 +558,9 @@ enum Commands {
         /// Number of OOM kills within the sliding window triggering FrequentOOM.
         #[arg(long, env = "TACHYK_NPD_OOM_BURST_THRESHOLD", default_value_t = 3)]
         npd_oom_burst_threshold: u64,
+        /// Failure domain (zone, site, or rack) of this node, stored as the node label topology.kubernetes.io/zone. Falls back to TACHYK_FAILURE_DOMAIN; never queried from a cloud metadata service.
+        #[arg(long, value_name = "DOMAIN", env = "TACHYK_FAILURE_DOMAIN")]
+        failure_domain: Option<String>,
     },
     /// Benchmark end-to-end Pod cold-start (Put -> Scheduled -> Agent Spawn -> Running -> Succeeded).
     BenchAgent {
@@ -668,6 +681,12 @@ enum Commands {
         /// File holding the local WireGuard private key (required for --overlay-mode wireguard).
         #[arg(long, env = "TACHYK_OVERLAY_WG_KEY_FILE")]
         overlay_wg_key_file: Option<PathBuf>,
+        /// Pod interface MTU for pod eth0, veth pairs, and the pod bridge (default: uplink MTU minus the overlay encapsulation overhead).
+        #[arg(long, env = "TACHYK_POD_MTU", value_name = "BYTES", value_parser = clap::value_parser!(u16).range(68..=65535))]
+        pod_mtu: Option<u16>,
+        /// MTU of the VXLAN or WireGuard overlay device (default: uplink MTU minus the encapsulation overhead).
+        #[arg(long, env = "TACHYK_OVERLAY_MTU", value_name = "BYTES", value_parser = clap::value_parser!(u16).range(68..=65535))]
+        overlay_mtu: Option<u16>,
         /// Enable optional automatic WireGuard key exchange and peer discovery (off by default).
         #[arg(long, env = "TACHYK_WG_AUTO_MESH")]
         wg_auto_mesh: bool,
@@ -738,6 +757,9 @@ enum Commands {
         /// Raft listen address of the joining node (defaults to <node-ip>:<7500+node_id>).
         #[arg(long)]
         raft_addr: Option<std::net::SocketAddr>,
+        /// Failure domain (zone, site, or rack) of this node, stored as the node label topology.kubernetes.io/zone and, for Raft voters, in the Raft member metadata. Falls back to TACHYK_FAILURE_DOMAIN or <data-dir>/failure-domain; never queried from a cloud metadata service.
+        #[arg(long, value_name = "DOMAIN", env = "TACHYK_FAILURE_DOMAIN")]
+        failure_domain: Option<String>,
     },
     /// Dynamically remove a voting node from a Raft cluster.
     Leave {
@@ -781,7 +803,11 @@ enum Commands {
         value_size: usize,
     },
     /// Show store, WAL, snapshot, and recovery status.
-    Status,
+    Status {
+        /// Output format: text | json. JSON adds named conditions (RaftQuorum, VotersSpreadAcrossFailureDomains, NodesReady, CertificatesValid).
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
     /// Persist an atomic snapshot and compact the WAL.
     Snapshot,
     /// Create, list, prune, and manage encrypted local or S3-compatible cluster backups (or PITR archive via --dest).
@@ -971,6 +997,8 @@ fn overlay_settings_from_cli(
     interface: Option<String>,
     port: Option<u16>,
     wg_key_file: Option<PathBuf>,
+    pod_mtu: Option<u16>,
+    overlay_mtu: Option<u16>,
     node_ip: Option<&str>,
     wg_auto_mesh: bool,
     wg_relay: bool,
@@ -988,6 +1016,12 @@ fn overlay_settings_from_cli(
     }
     if wg_key_file.is_some() {
         settings.wg_private_key_file = wg_key_file;
+    }
+    if pod_mtu.is_some() {
+        settings.pod_mtu = pod_mtu;
+    }
+    if overlay_mtu.is_some() {
+        settings.overlay_mtu = overlay_mtu;
     }
     if wg_auto_mesh {
         settings.wg_auto_mesh = true;
@@ -1044,6 +1078,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             node_id,
             raft_addr,
             peers,
+            failure_domain,
             tls_client_ca,
             rbac,
             audit_log,
@@ -1296,6 +1331,43 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
             let _ = std::io::stdout().flush();
 
+            {
+                let domain = failure_domain::resolve_failure_domain(
+                    failure_domain.as_deref(),
+                    Some(&cli.data_dir),
+                )?;
+                if let Some(domain) = domain {
+                    failure_domain::persist_failure_domain(&cli.data_dir, &domain)?;
+                    // The node agent registers the control-plane node as `hostname -f`;
+                    // fall back to the kernel hostname when that lookup fails.
+                    let node_name = std::process::Command::new("hostname")
+                        .arg("-f")
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .filter(|h| !h.is_empty())
+                        .or_else(|| {
+                            std::fs::read_to_string("/proc/sys/kernel/hostname")
+                                .ok()
+                                .map(|h| h.trim().to_string())
+                                .filter(|h| !h.is_empty())
+                        });
+                    if let Some(nid) = node_id {
+                        failure_domain::spawn_member_metadata_publisher(
+                            Arc::clone(&store),
+                            failure_domain::MemberMetadata {
+                                node_id: nid,
+                                failure_domain: Some(domain.clone()),
+                                node_name: node_name.clone(),
+                            },
+                        );
+                    }
+                    if let Some(name) = node_name {
+                        failure_domain::spawn_node_zone_labeler(Arc::clone(&store), name, domain);
+                    }
+                }
+            }
             let (stop_tx, _) = tokio::sync::broadcast::channel::<()>(1);
             let mut bg_tasks = Vec::new();
             if scheduler {
@@ -1846,6 +1918,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             overlay_interface,
             overlay_port,
             overlay_wg_key_file,
+            pod_mtu,
+            overlay_mtu,
             wg_auto_mesh,
             wg_relay,
             wg_relay_addr,
@@ -1865,6 +1939,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             npd_memory_pressure_pct,
             npd_pid_pressure_pct,
             npd_oom_burst_threshold,
+            failure_domain,
         } => {
             agent_cli::set_node_problem_detector_cli(
                 tachyk_agent::node_problem_detector::NodeProblemDetectorConfig {
@@ -1896,6 +1971,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 overlay_interface,
                 overlay_port,
                 overlay_wg_key_file,
+                pod_mtu,
+                overlay_mtu,
                 None,
                 wg_auto_mesh,
                 wg_relay,
@@ -1904,19 +1981,40 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let addr = cli
                 .addr
                 .ok_or("--addr <uds|tcp> is required for tachyk agent")?;
-            agent_cli::run_agent_command(
-                addr,
-                node,
-                cpu_m,
-                mem_mib,
-                runtime,
-                work_dir,
-                heartbeat_ms,
-                durable,
-                seccomp,
-                landlock,
-            )
-            .await?;
+            let domain = failure_domain::resolve_failure_domain(failure_domain.as_deref(), None)?;
+            if let Some(domain) = domain {
+                let mut labels = std::collections::BTreeMap::new();
+                labels.insert(failure_domain::ZONE_LABEL.to_string(), domain);
+                agent_cli::run_agent_command_with_ip(
+                    addr,
+                    node,
+                    None,
+                    cpu_m,
+                    mem_mib,
+                    runtime,
+                    work_dir,
+                    heartbeat_ms,
+                    durable,
+                    seccomp,
+                    landlock,
+                    labels,
+                )
+                .await?;
+            } else {
+                agent_cli::run_agent_command(
+                    addr,
+                    node,
+                    cpu_m,
+                    mem_mib,
+                    runtime,
+                    work_dir,
+                    heartbeat_ms,
+                    durable,
+                    seccomp,
+                    landlock,
+                )
+                .await?;
+            }
         }
         Commands::BenchAgent {
             pods,
@@ -2000,6 +2098,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             overlay_interface,
             overlay_port,
             overlay_wg_key_file,
+            pod_mtu,
+            overlay_mtu,
             wg_auto_mesh,
             wg_relay,
             wg_relay_addr,
@@ -2022,7 +2122,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             peer,
             node_id,
             raft_addr,
+            failure_domain,
         } => {
+            let failure_domain = failure_domain::resolve_failure_domain(
+                failure_domain.as_deref(),
+                Some(&cli.data_dir),
+            )?;
             agent_cli::set_node_problem_detector_cli(
                 tachyk_agent::node_problem_detector::NodeProblemDetectorConfig {
                     enabled: node_problem_detector,
@@ -2053,6 +2158,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 overlay_interface,
                 overlay_port,
                 overlay_wg_key_file,
+                pod_mtu,
+                overlay_mtu,
                 node_ip.as_deref(),
                 wg_auto_mesh,
                 wg_relay,
@@ -2083,6 +2190,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         .split_once('=')
                         .ok_or_else(|| format!("invalid --label '{item}': expected KEY=VALUE"))?;
                     parsed_labels.insert(k.to_string(), v.to_string());
+                }
+                if let Some(domain) = &failure_domain {
+                    parsed_labels.insert(failure_domain::ZONE_LABEL.to_string(), domain.clone());
                 }
                 agent_cli::run_agent_command_with_ip(
                     clean_addr,
@@ -2122,6 +2232,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         println!(
                             "joined node_id={node_id} raft_addr={member_addr} via peer={peer}"
                         );
+                        if let Some(domain) = &failure_domain {
+                            failure_domain::persist_failure_domain(&cli.data_dir, domain)?;
+                            println!(
+                                "failure domain {domain} saved to {}; the server publishes it as Raft member metadata when started with the same --data-dir",
+                                cli.data_dir
+                                    .join(failure_domain::FAILURE_DOMAIN_FILE)
+                                    .display()
+                            );
+                        }
                     }
                     tachyk_raft::rpc::RaftRpc::MembershipChangeResp {
                         ok: false, error, ..
@@ -2315,11 +2434,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let opts = doctor_cli::DoctorOptions {
                 format,
                 data_dir: explicit_data_dir(&cli.data_dir),
+                addr: cli.addr.clone(),
                 api,
                 strict,
                 tls_ca: cli.tls_ca.clone(),
                 tls_cert: cli.tls_cert.clone(),
                 tls_key: cli.tls_key.clone(),
+                tls_server_name: Some(cli.tls_server_name.clone()),
             };
             if baseline.is_some() || compare.is_some() {
                 let code = doctor_baseline::run(
@@ -2364,7 +2485,27 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             })
             .await?;
         }
-        Commands::Status => {
+        Commands::Status { format } => {
+            if format == "json" {
+                let tls = sec_cli::ClientTlsOpts {
+                    ca: cli.tls_ca.clone(),
+                    cert: cli.tls_cert.clone(),
+                    key: cli.tls_key.clone(),
+                    server_name: cli.tls_server_name.clone(),
+                };
+                failure_domain::run_status_json(
+                    cli.addr.as_deref(),
+                    &cli.data_dir,
+                    explicit_data_dir(&cli.data_dir).is_some() || cli.addr.is_none(),
+                    &tls,
+                )
+                .await?;
+                return Ok(());
+            } else if format != "text" {
+                return Err(
+                    format!("unsupported --format '{format}' (expected 'text' or 'json')").into(),
+                );
+            }
             let (label, st) = if let Some(addr) = &cli.addr {
                 let mut client = Client::connect(&Endpoint::parse(addr)?).await?;
                 (addr.clone(), client.status().await?)
