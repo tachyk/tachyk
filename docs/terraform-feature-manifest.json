@@ -92,7 +92,9 @@
         { "flag": "--remediation-drain-grace-secs", "doc": "Graceful pod eviction timeout in seconds during automatic node drain." },
         { "flag": "--remediation-provider", "doc": "Cloud/provider hook for Stage 4 node replacement: none | webhook | hetzner | scaleway | fly | bare-metal-ipxe." },
         { "flag": "--remediation-webhook", "doc": "Optional HTTP webhook URL invoked for Stage 4 automatic node replacement." },
-        { "flag": "--remediation-dry-run", "doc": "Run automatic node remediation in dry-run mode (plan and audit only, no mutations)." }
+        { "flag": "--remediation-dry-run", "doc": "Run automatic node remediation in dry-run mode (plan and audit only, no mutations)." },
+        { "flag": "--remediation-max-unhealthy", "doc": "Safety brake: pause all automatic remediation when this many nodes (count or percentage, e.g. 3 or 30%) are simultaneously NotReady or stale; percentage mode also pauses at 3 or more nodes and never on a single node failure." },
+        { "flag": "--remediation-probe-target", "doc": "Safety brake: host:port or http(s) URL the control plane must be able to reach before remediating nodes (detects a partitioned control plane)." }
       ]
     },
     {
@@ -461,9 +463,11 @@
       "name": "doctor",
       "doc": "Run host and cluster preflight and health diagnostics with remediation hints.",
       "flags": [
-        { "flag": "--format", "doc": "Output format: text | json." },
+        { "flag": "--format", "doc": "Output format: text | json (profiles also accept sarif)." },
         { "flag": "--api", "doc": "Kubernetes-compatible API base URL for live cluster checks (e.g. https://127.0.0.1:6443)." },
         { "flag": "--strict", "doc": "Exit non-zero on warnings as well as failures." },
+        { "flag": "--profile", "doc": "Run a named diagnostic profile instead of the default checks (available: hardening)." },
+        { "flag": "--fail-on", "doc": "With --profile: when to exit non-zero: fail (default), warn, or none." },
         { "flag": "--baseline", "doc": "Capture a JSON cluster health baseline snapshot and write it atomically to this path." },
         { "flag": "--compare", "doc": "Compare the live cluster against a baseline snapshot written by --baseline." },
         { "flag": "--allowlist", "doc": "With --compare: file with one regular expression per line matching finding IDs of known pre-existing failures." },
