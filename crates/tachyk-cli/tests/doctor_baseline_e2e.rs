@@ -418,3 +418,115 @@ async fn api_query_failure_fails_even_with_catch_all_allowlist() {
         stdout(&out)
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compare_fails_when_kept_pod_port_becomes_unreachable() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let store_srv = Arc::clone(&store);
+    tokio::spawn(async move {
+        let _ = serve_k8s_http_on_listener_with_config(
+            listener,
+            store_srv,
+            HttpShimConfig::default(),
+            std::future::pending(),
+        )
+        .await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    for _ in 0..50 {
+        if client
+            .get(format!("{base}/healthz"))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    // Bind a real ephemeral listener to simulate a healthy Running pod port.
+    let pod_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pod_port = pod_listener.local_addr().unwrap().port();
+    let accept_task = tokio::spawn(async move {
+        loop {
+            if pod_listener.accept().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let pod_json = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": "web-0",
+            "namespace": "default",
+            "uid": "uid-web-0",
+            "creationTimestamp": "2026-12-29T00:00:00Z"
+        },
+        "spec": {
+            "nodeName": "worker-1",
+            "containers": [{
+                "name": "web",
+                "image": "example.invalid/web:1",
+                "ports": [{"containerPort": pod_port, "protocol": "TCP"}]
+            }]
+        },
+        "status": {
+            "phase": "Running",
+            "podIP": "127.0.0.1",
+            "startTime": "2026-12-29T00:00:00Z",
+            "conditions": [{"type": "Ready", "status": "True"}],
+            "containerStatuses": [{"name": "web", "ready": true, "restartCount": 0}]
+        }
+    });
+    store
+        .put(
+            "k8s/v1/pods/default/web-0",
+            serde_json::to_vec(&pod_json).unwrap(),
+        )
+        .unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let baseline = tmp.path().join("baseline.json");
+    let out = doctor(vec![
+        "doctor".into(),
+        "--api".into(),
+        base.clone(),
+        "--baseline".into(),
+        s(&baseline),
+    ])
+    .await;
+    assert_eq!(code(&out), 0, "baseline capture failed: {}", stderr(&out));
+
+    // Drop the listener while keeping the K8s pod record Running with the same UID.
+    accept_task.abort();
+    let _ = accept_task.await;
+
+    let out = doctor(vec![
+        "doctor".into(),
+        "--api".into(),
+        base.clone(),
+        "--compare".into(),
+        s(&baseline),
+        "--output".into(),
+        "json".into(),
+    ])
+    .await;
+    assert_ne!(
+        code(&out),
+        0,
+        "compare must fail when a kept pod port is unreachable; stdout={}",
+        stdout(&out)
+    );
+    let report: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(continuity_status(&report, "default/web-0"), "unreachable");
+    assert_eq!(report["pod_continuity"]["summary"]["kept"], 0);
+    assert_eq!(report["pod_continuity"]["summary"]["unreachable"], 1);
+}
