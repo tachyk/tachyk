@@ -35,6 +35,10 @@ tachyk serve --ktls on ...
 TACHYK_KTLS=auto tachyk serve ...
 ```
 
+The [Terraform and OpenTofu modules](https://github.com/tachyk/terraform-null-tachyk) expose the `ktls` variable on the root module, `modules/kernel-hardening`, and all provider modules.
+
+This feature is available on main and in the next release. It is not included in v0.5.0.
+
 ### Host Diagnostics
 
 `tachyk doctor` includes a `host.ktls` check that probes the kernel for `TCP_ULP = "tls"` and each supported TLS 1.3 / TLS 1.2 cipher suite, reporting whether kTLS is ready, unavailable (with `modprobe tls` remediation), or blocked by a FIPS build.

@@ -59,6 +59,10 @@ existing nodes, the pure-Rust **Node Autoscaler**
    - `HetznerCloudProvider`: native Hetzner Cloud REST API v1 client
      (`POST /v1/servers`, `GET /v1/servers?label_selector=tachyk.dev/node-pool=<pool>`,
      `DELETE /v1/servers/{id}`) using `HCLOUD_TOKEN` (redacted in all debug output).
+   - `OpenStackNovaProvider` (`provider: openstack`): creates and removes
+     OpenStack Nova servers using Keystone v3 authentication. Supports flavor and
+     image names or UUIDs, Neutron networks, security groups, and server groups.
+     See [Native Nova and Keystone Integration](openstack.md#9-native-nova-and-keystone-integration).
    - `MockCloudProvider`: deterministic in-memory provider for local testing and
      `--dry-run` verification.
 4. **Scale-down with cordon, drain, and cooldown:** Tracks when each managed

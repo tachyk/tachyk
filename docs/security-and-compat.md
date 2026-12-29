@@ -10,7 +10,7 @@
 
 ## 2. Transport Security & Built-In PKI (`tachyk-security/src/certs.rs`)
 
-- **mTLS TLS 1.3 (`rustls` + `aws-lc-rs`):** Enforces TLS 1.3 with strict `WebPkiClientVerifier` against `--tls-client-ca`, extracting the verified client `CN` from the X.509 certificate during the handshake. Plaintext UDS/TCP remains available when `--tls-cert` is omitted.
+- **mTLS TLS 1.3 (`rustls` + `aws-lc-rs`):** Enforces TLS 1.3 with strict `WebPkiClientVerifier` against `--tls-client-ca`, extracting the verified client `CN` from the X.509 certificate during the handshake. Plaintext UDS/TCP remains available when `--tls-cert` is omitted. Optional Linux kernel TLS (`--ktls`, default `off`) is disabled in FIPS builds; see [Linux Kernel TLS (kTLS) Offload](ktls-offload.md).
 - **Built-in CA and certificate issuance (`rcgen`, no external `openssl`):**
   - `tachyk cert init --out <dir>`: generates cluster CA (`ca.crt`, `ca.key`), server cert (`server.crt`, `server.key`), and default client certs (`admin`, `viewer`).
   - `tachyk cert issue --ca-dir <dir> --cn <subject> [--role <role>] --out <dir>`: signs client/node certificates with the cluster CA.
