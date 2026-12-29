@@ -1478,28 +1478,32 @@ impl RaftNode {
                 last_log_term,
             } => {
                 let mut g = self.inner.lock();
-                if term > g.storage.hard_state.current_term {
-                    let _ = g.storage.persist_hard_state(HardState {
-                        current_term: term,
-                        voted_for: None,
-                    });
-                    g.role = Role::Follower;
-                    g.leader_id = None;
-                }
-                let cur_term = g.storage.hard_state.current_term;
                 let up_to_date = last_log_term > g.storage.last_term()
                     || (last_log_term == g.storage.last_term()
                         && last_log_index >= g.storage.last_index());
-                let can_vote = term == cur_term
-                    && up_to_date
-                    && (g.storage.hard_state.voted_for.is_none()
-                        || g.storage.hard_state.voted_for == Some(candidate_id));
+                let higher_term = term > g.storage.hard_state.current_term;
+                let can_vote = up_to_date
+                    && (higher_term
+                        || (term == g.storage.hard_state.current_term
+                            && (g.storage.hard_state.voted_for.is_none()
+                                || g.storage.hard_state.voted_for == Some(candidate_id))));
+                if higher_term {
+                    g.role = Role::Follower;
+                    g.leader_id = None;
+                }
+                // Persist a new term and its vote together: one durable write instead of two.
+                // The response is sent only after this write completes.
                 if can_vote {
                     let _ = g.storage.persist_hard_state(HardState {
                         current_term: term,
                         voted_for: Some(candidate_id),
                     });
                     g.last_leader_contact = Instant::now();
+                } else if higher_term {
+                    let _ = g.storage.persist_hard_state(HardState {
+                        current_term: term,
+                        voted_for: None,
+                    });
                 }
                 RaftRpc::RequestVoteResp {
                     term: g.storage.hard_state.current_term,
@@ -2097,5 +2101,85 @@ mod peer_rpc_stream_tests {
         };
         assert_eq!(rc, 0);
         assert_ne!(value, 0);
+    }
+    #[tokio::test]
+    async fn vote_requests_persist_term_and_single_vote() {
+        let raft_dir = tempfile::TempDir::new().unwrap();
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let store =
+            Arc::new(Store::open(store_dir.path(), tachyk_store::StoreConfig::default()).unwrap());
+        let cfg = RaftConfig {
+            node_id: 1,
+            data_dir: raft_dir.path().to_path_buf(),
+            raft_addr: "127.0.0.1:0".parse().unwrap(),
+            peers: Vec::new(),
+            heartbeat_interval_ms: 30,
+            election_timeout_min_ms: 120,
+            election_timeout_max_ms: 240,
+            max_batch_size: 128,
+            lease_duration_ms: 60,
+            max_in_flight_appends: 4,
+        };
+        let node = RaftNode::open(cfg, store).unwrap();
+        {
+            let mut g = node.inner.lock();
+            g.storage
+                .persist_hard_state(HardState {
+                    current_term: 2,
+                    voted_for: None,
+                })
+                .unwrap();
+            g.storage
+                .append_entries(
+                    &[LogEntry {
+                        index: 1,
+                        term: 2,
+                        cmd: RaftCommand::Put {
+                            key: Bytes::from_static(b"k"),
+                            value: Bytes::from_static(b"v"),
+                        },
+                    }],
+                    true,
+                )
+                .unwrap();
+        }
+        // (term, candidate, last index, last term, expected response term, granted, stored vote)
+        let cases = [
+            (3, 2, 1, 2, 3, true, Some(2)),
+            (3, 2, 1, 2, 3, true, Some(2)),
+            (3, 3, 1, 2, 3, false, Some(2)),
+            (1, 4, 1, 2, 3, false, Some(2)),
+            (4, 3, 0, 0, 4, false, None),
+            (4, 4, 1, 2, 4, true, Some(4)),
+            (4, 2, 1, 2, 4, false, Some(4)),
+            (5, 3, 1, 2, 5, true, Some(3)),
+        ];
+        for (term, candidate_id, last_log_index, last_log_term, want_term, want_grant, want_vote) in
+            cases
+        {
+            let resp = node
+                .handle_rpc(RaftRpc::RequestVoteReq {
+                    term,
+                    candidate_id,
+                    last_log_index,
+                    last_log_term,
+                })
+                .await;
+            match resp {
+                RaftRpc::RequestVoteResp { term, vote_granted } => {
+                    assert_eq!((term, vote_granted), (want_term, want_grant));
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+            let data = std::fs::read(raft_dir.path().join("raft_hard_state.bin")).unwrap();
+            assert_eq!(
+                u64::from_le_bytes(data[0..8].try_into().unwrap()),
+                want_term
+            );
+            assert_eq!(
+                u64::from_le_bytes(data[8..16].try_into().unwrap()),
+                want_vote.unwrap_or(0)
+            );
+        }
     }
 }
