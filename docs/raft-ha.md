@@ -83,6 +83,14 @@ tachyk serve --listen 10.0.0.12:7443 --node-id 2 --raft-addr 10.0.0.12:7501 --pe
 tachyk serve --listen 10.0.0.13:7443 --node-id 3 --raft-addr 10.0.0.13:7501 --peers 1=10.0.0.11:7501,2=10.0.0.12:7501,3=10.0.0.13:7501 --failure-domain zone-c
 ```
 
+### Terraform and OpenTofu
+
+The root module and provider modules in [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk)
+accept `control_plane_failure_domains`, a list with one domain per control-plane
+server, and `worker_failure_domain` for the worker pool. The
+`cloud-init-worker-join` module accepts `failure_domain`, which it passes to
+`tachyk join --failure-domain`.
+
 ### Placement rule
 
 With `n` voters, the quorum is `floor(n / 2) + 1`. Losing `k` voters removes the
