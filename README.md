@@ -226,9 +226,12 @@ tachyk serve --data-dir /var/lib/tachyk
 With the Kubernetes HTTP shim, so `kubectl` and Helm work unchanged:
 
 ```sh
-tachyk serve --data-dir /var/lib/tachyk --k8s-http 127.0.0.1:6443
+tachyk serve --data-dir /var/lib/tachyk --k8s-http 127.0.0.1:6443 --scheduler
+sudo tachyk agent --node node-1 --addr 127.0.0.1:7443 --runtime oci --work-dir /var/lib/tachyk/work
 kubectl --server http://127.0.0.1:6443 get pods
 ```
+
+`tachyk dev` and rootless `tachyk agent` run unprivileged (mapping `/etc/subuid` and `/etc/subgid` ranges via `newuidmap`/`newgidmap` when available so multi-UID OCI images run without root). Isolated per-pod Linux network namespaces (`tachyk-br0`), cgroups v2, and host ClusterIP Service NAT require Linux with `crun` or `runc` and root privileges (`sudo`).
 
 Apply manifests and pull images:
 
@@ -319,6 +322,7 @@ Repository checks are collected in the `xtask` crate:
 cargo xtask check       # fmt, clippy, tests, hygiene, and docs-check
 cargo xtask hygiene     # scan tracked files and git history
 cargo xtask docs-check  # documentation drift gate
+cargo xtask changelog --check  # validate changelog fragments
 ```
 
 ## Documentation
