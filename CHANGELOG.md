@@ -6,6 +6,10 @@ All notable changes are documented here. Format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Automatic pod MTU for overlay networks**: Pod interfaces, veth pairs, and `tachyk-br0` now use the MTU of the uplink toward overlay peers minus the VXLAN or WireGuard encapsulation overhead for IPv4 or IPv6, instead of a fixed 1450 bytes. The agent logs its decision. Override it with `tachyk agent` / `tachyk join` `--pod-mtu` and `--overlay-mtu`. `tachyk doctor` warns when the pod or overlay MTU plus overhead exceeds the uplink MTU. See [Networking](docs/networking.md#pod-and-overlay-mtu) and [Deploying on OpenStack](docs/openstack.md).
+
 ### Added
 - **Opt-in OpenStack Nova & Keystone v3 integration (`--cloud-provider openstack`)**:
   - Added OpenStack instance metadata discovery in `tachyk-agent` (config-drive with metadata service fallback) populating and preserving Kubernetes Node `spec.providerID` (`openstack:///<instance-uuid>`), `InternalIP`/`ExternalIP`, and `topology.kubernetes.io/region`, `topology.kubernetes.io/zone`, and `node.kubernetes.io/instance-type` labels when `--cloud-provider openstack` is enabled (default remains vendor-neutral `none`).
