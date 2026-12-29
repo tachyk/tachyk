@@ -570,3 +570,91 @@ async fn graceful_step_down_hands_leadership_to_a_peer() {
         n.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn cluster_status_reports_all_peers_up_from_every_node() {
+    let addrs = [free_addr(), free_addr(), free_addr()];
+    let all_peers: Vec<PeerConfig> = (0..3)
+        .map(|i| PeerConfig {
+            id: (i + 1) as u64,
+            raft_addr: addrs[i],
+        })
+        .collect();
+    let nodes: Vec<TestNode> = (0..3)
+        .map(|i| {
+            let id = (i + 1) as u64;
+            let peers = all_peers.iter().filter(|p| p.id != id).cloned().collect();
+            TestNode::start(id, addrs[i], peers)
+        })
+        .collect();
+
+    let leader_idx = wait_for_leader(&nodes, LEADER_WAIT).await;
+
+    // Followers only exchange Raft RPCs with the leader. Vote responses recorded
+    // during the election expire after 2 * election_timeout_max_ms (480 ms here),
+    // so wait well past that window: before the fix, each follower then reported
+    // the other follower as down.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    for n in &nodes {
+        let st = n.raft.status();
+        assert_eq!(st.peer_health.len(), 2, "node {} peers", st.node_id);
+        for (peer, up) in &st.peer_health {
+            assert!(
+                *up,
+                "node {} ({}) reports peer {peer} down: {}",
+                st.node_id,
+                st.role,
+                st.format_summary()
+            );
+        }
+    }
+    assert!(
+        nodes.iter().any(|n| n.raft.status().role == Role::Follower),
+        "expected followers in a 3-node cluster"
+    );
+
+    // A follower that really stops must still be reported down by the leader
+    // and by the other follower.
+    let stopped_idx = (0..3)
+        .find(|&i| i != leader_idx)
+        .expect("a follower exists");
+    let stopped_id = nodes[stopped_idx].raft.node_id();
+    let mut stopped = None;
+    let mut remaining = Vec::new();
+    for (i, n) in nodes.into_iter().enumerate() {
+        if i == stopped_idx {
+            stopped = Some(n);
+        } else {
+            remaining.push(n);
+        }
+    }
+    stopped.expect("stopped follower").shutdown().await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let reports: Vec<(u64, bool)> = remaining
+            .iter()
+            .map(|n| {
+                let st = n.raft.status();
+                let down = st
+                    .peer_health
+                    .iter()
+                    .any(|(id, up)| *id == stopped_id && !*up);
+                (st.node_id, down)
+            })
+            .collect();
+        if reports.iter().all(|(_, down)| *down) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stopped peer {stopped_id} not reported down by every remaining node: {reports:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    for n in remaining {
+        n.shutdown().await;
+    }
+}

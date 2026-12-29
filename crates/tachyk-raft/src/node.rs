@@ -78,6 +78,9 @@ struct RaftInner {
     next_index: HashMap<NodeId, u64>,
     match_index: HashMap<NodeId, u64>,
     peer_last_ack: HashMap<NodeId, Instant>,
+    /// Reachability observed by followers and candidates. Kept separate from
+    /// consensus acknowledgements so status probes cannot affect Raft leases.
+    peer_last_probe: HashMap<NodeId, Instant>,
     /// Tracks (revision, durable_revision) returned by Store::put/delete for each applied Raft index.
     applied_revs: HashMap<u64, (u64, u64)>,
 }
@@ -138,6 +141,7 @@ impl RaftNode {
             next_index: HashMap::new(),
             match_index: HashMap::new(),
             peer_last_ack: HashMap::new(),
+            peer_last_probe: HashMap::new(),
             applied_revs: HashMap::new(),
         };
 
@@ -318,18 +322,97 @@ impl RaftNode {
         let _ = self.store.set_replicator(rep);
     }
 
+    fn peer_healthy_window(&self) -> Duration {
+        Duration::from_millis(self.cfg.election_timeout_max_ms * 2)
+    }
+
+    /// Followers receive Raft messages only from the leader. Probe each peer
+    /// directly so that every node can report accurate reachability. Each peer
+    /// has at most one probe in flight, and an unresponsive peer does not delay
+    /// probes of the others.
+    async fn run_peer_probes(self: Arc<Self>, mut stop: tokio::sync::broadcast::Receiver<()>) {
+        let period = (self.peer_healthy_window() / 3).max(Duration::from_millis(20));
+        let timeout = self.peer_healthy_window().max(Duration::from_millis(20));
+        let mut ticker = tokio::time::interval(period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut probes = tokio::task::JoinSet::new();
+        let mut active = HashMap::<(NodeId, SocketAddr), tokio::task::Id>::new();
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.recv() => break,
+                Some(done) = probes.join_next_with_id(), if !probes.is_empty() => {
+                    let id = match done {
+                        Ok((id, ())) => id,
+                        Err(e) => e.id(),
+                    };
+                    active.retain(|_, task| *task != id);
+                }
+                _ = ticker.tick() => {
+                    if self.isolated.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    let (peers, term) = {
+                        let g = self.inner.lock();
+                        if g.role == Role::Leader {
+                            continue;
+                        }
+                        (g.peers.clone(), g.storage.hard_state.current_term)
+                    };
+                    for peer in peers {
+                        let key = (peer.id, peer.raft_addr);
+                        if active.contains_key(&key) {
+                            continue;
+                        }
+                        let node = Arc::clone(&self);
+                        let handle = probes.spawn(async move {
+                            // PreVote is read-only and understood by earlier
+                            // releases, including during rolling upgrades.
+                            // Using the current (not next) term means this
+                            // request cannot be granted as a vote.
+                            let req = RaftRpc::PreVoteReq {
+                                next_term: term,
+                                candidate_id: node.cfg.node_id,
+                                last_log_index: 0,
+                                last_log_term: 0,
+                            };
+                            let res = tokio::time::timeout(
+                                timeout,
+                                crate::rpc::send_one_shot_rpc(peer.raft_addr, &req, timeout),
+                            ).await;
+                            if !matches!(res, Ok(Ok(RaftRpc::PreVoteResp { .. }))) {
+                                return;
+                            }
+                            let mut g = node.inner.lock();
+                            if !node.isolated.load(Ordering::SeqCst)
+                                && g.peers.iter().any(|p| {
+                                    p.id == peer.id && p.raft_addr == peer.raft_addr
+                                })
+                            {
+                                g.peer_last_probe.insert(peer.id, Instant::now());
+                            }
+                        });
+                        active.insert(key, handle.id());
+                    }
+                }
+            }
+        }
+    }
+
     pub fn status(&self) -> ClusterStatus {
         let g = self.inner.lock();
         let now = Instant::now();
-        let healthy_window = Duration::from_millis(self.cfg.election_timeout_max_ms * 2);
+        let healthy_window = self.peer_healthy_window();
+        let recent =
+            |t: Option<&Instant>| t.is_some_and(|t| now.duration_since(*t) <= healthy_window);
+        let use_probes = g.role != Role::Leader && !self.isolated.load(Ordering::SeqCst);
         let peer_health = g
             .peers
             .iter()
             .map(|p| {
-                let ok = g
-                    .peer_last_ack
-                    .get(&p.id)
-                    .is_some_and(|t| now.duration_since(*t) <= healthy_window);
+                let ok = recent(g.peer_last_ack.get(&p.id))
+                    || (use_probes && recent(g.peer_last_probe.get(&p.id)));
                 (p.id, ok)
             })
             .collect();
@@ -502,6 +585,17 @@ impl RaftNode {
                 }
             }
         });
+
+        // Stop probing even if the caller drops the run future.
+        struct AbortProbeOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortProbeOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _probe_task = AbortProbeOnDrop(tokio::spawn(
+            Arc::clone(&self).run_peer_probes(stop_tx.subscribe()),
+        ));
 
         // 2. Election + Heartbeat + Proposal Batching loop
         let mut proposal_rx = self
@@ -1537,6 +1631,7 @@ impl RaftNode {
                     g.next_index.remove(&id);
                     g.match_index.remove(&id);
                     g.peer_last_ack.remove(&id);
+                    g.peer_last_probe.remove(&id);
                     self.transport.remove_peer(id);
                     let peers_copy = g.peers.clone();
                     let _ = g.storage.save_peers(&peers_copy);
