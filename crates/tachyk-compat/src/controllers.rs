@@ -239,6 +239,18 @@ fn is_owned_by(obj: &Value, owner_uid: &str) -> bool {
         })
 }
 
+fn is_controlled_by(obj: &Value, owner_uid: &str) -> bool {
+    obj.get("metadata")
+        .and_then(|m| m.get("ownerReferences"))
+        .and_then(Value::as_array)
+        .is_some_and(|refs| {
+            refs.iter().any(|r| {
+                r.get("uid").and_then(Value::as_str) == Some(owner_uid)
+                    && r.get("controller").and_then(Value::as_bool) == Some(true)
+            })
+        })
+}
+
 fn extract_controller_owner(obj: &Value) -> Option<(String, String, String)> {
     let refs = obj
         .get("metadata")
@@ -940,8 +952,9 @@ fn reconcile_replicaset_or_rc(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if is_owned_by(&p, &owner_uid) {
+        if is_controlled_by(&p, &owner_uid) {
             // Release pods whose labels no longer match the selector.
+            // Non-controller owner references are preserved for garbage collection.
             if owner.get("spec").and_then(|s| s.get("selector")).is_some()
                 && !pod_matches_workload_selector(&p, &owner, is_rc)
             {
@@ -951,7 +964,8 @@ fn reconcile_replicaset_or_rc(
                     .and_then(Value::as_array_mut)
                 {
                     refs.retain(|r| {
-                        r.get("uid").and_then(Value::as_str) != Some(owner_uid.as_str())
+                        !(r.get("uid").and_then(Value::as_str) == Some(owner_uid.as_str())
+                            && r.get("controller").and_then(Value::as_bool) == Some(true))
                     });
                 }
                 put_json(store, &k, &mut p);
@@ -3199,7 +3213,7 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
         if has_deletion_timestamp(&p) {
             continue;
         }
-        if is_owned_by(&p, &job_uid) {
+        if is_controlled_by(&p, &job_uid) {
             if job.get("spec").and_then(|s| s.get("selector")).is_some()
                 && !pod_matches_workload_selector(&p, &job, false)
             {
@@ -3208,7 +3222,10 @@ fn reconcile_job(store: &Store, registry: &EndpointRegistry, ns: &str, name: &st
                     .and_then(|m| m.get_mut("ownerReferences"))
                     .and_then(Value::as_array_mut)
                 {
-                    refs.retain(|r| r.get("uid").and_then(Value::as_str) != Some(job_uid.as_str()));
+                    refs.retain(|r| {
+                        !(r.get("uid").and_then(Value::as_str) == Some(job_uid.as_str())
+                            && r.get("controller").and_then(Value::as_bool) == Some(true))
+                    });
                 }
                 put_json(store, &pk, &mut p);
                 continue;
@@ -4488,6 +4505,79 @@ mod tests {
         // Spec replicas on the Deployment remains 1337 as mutated.
         let stored_dep = get_json(&store, &dep_key).unwrap();
         assert_eq!(stored_dep["spec"]["replicas"], json!(1337));
+    }
+
+    #[test]
+    fn replication_controller_preserves_noncontroller_owner_on_selector_mismatch() {
+        let dir = std::env::temp_dir().join(format!("tachyk-rc-owner-{}", next_ctrl_uid("t")));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir, tachyk_store::StoreConfig::default()).unwrap();
+        let registry = EndpointRegistry::new();
+        let ts = "2026-12-29T17:00:00Z";
+        let stay_ref = json!({
+            "apiVersion": "v1", "kind": "ReplicationController",
+            "name": "stay", "uid": "stay-uid", "blockOwnerDeletion": true
+        });
+        let delete_ref = json!({
+            "apiVersion": "v1", "kind": "ReplicationController",
+            "name": "delete", "uid": "delete-uid", "controller": true, "blockOwnerDeletion": true
+        });
+        let pod_key = "k8s/v1/pods/default/shared-pod";
+        let mut pod = json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {
+                "name": "shared-pod", "namespace": "default", "uid": "pod-shared",
+                "labels": { "name": "delete" },
+                "ownerReferences": [delete_ref.clone(), stay_ref.clone()]
+            },
+            "spec": { "containers": [{ "name": "c", "image": "busybox" }] },
+            "status": { "phase": "Running" }
+        });
+        put_json(&store, pod_key, &mut pod);
+        for name in ["stay", "delete"] {
+            let mut rc = json!({
+                "apiVersion": "v1", "kind": "ReplicationController",
+                "metadata": { "name": name, "namespace": "default", "uid": format!("{name}-uid") },
+                "spec": {
+                    "replicas": if name == "stay" { 0 } else { 1 },
+                    "selector": { "name": name },
+                    "template": {
+                        "metadata": { "labels": { "name": name } },
+                        "spec": { "containers": [{ "name": "c", "image": "busybox" }] }
+                    }
+                }
+            });
+            put_json(
+                &store,
+                &store_key("v1", "replicationcontrollers", Some("default"), name),
+                &mut rc,
+            );
+        }
+        let reconcile = |name: &str| {
+            reconcile_workload(
+                &store,
+                &registry,
+                "v1",
+                "replicationcontrollers",
+                "default",
+                name,
+                ts,
+            );
+        };
+        reconcile("stay");
+        let shared = get_json(&store, pod_key).unwrap();
+        assert_eq!(
+            shared["metadata"]["ownerReferences"],
+            json!([delete_ref, stay_ref.clone()])
+        );
+
+        let mut surviving = shared;
+        surviving["metadata"]["ownerReferences"] = json!([stay_ref.clone()]);
+        put_json(&store, pod_key, &mut surviving);
+        reconcile("stay");
+        let preserved = get_json(&store, pod_key).expect("non-controller owner preserves pod");
+        assert_eq!(preserved["metadata"]["ownerReferences"], json!([stay_ref]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
