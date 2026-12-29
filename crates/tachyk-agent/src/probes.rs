@@ -409,7 +409,8 @@ impl PodLifecycleConfig {
                 }
                 wrapped.push("exec".to_string());
                 wrapped.push(cid.to_string());
-                wrapped.push("--".to_string());
+                // crun treats a literal "--" as the executable name, so the
+                // container command follows the container id directly.
                 wrapped.append(command);
                 *command = wrapped;
                 *working_dir = None;
@@ -522,7 +523,8 @@ impl PodProbeConfig {
                 }
                 wrapped.push("exec".to_string());
                 wrapped.push(cid.to_string());
-                wrapped.push("--".to_string());
+                // crun treats a literal "--" as the executable name, so the
+                // container command follows the container id directly.
                 wrapped.append(command);
                 *command = wrapped;
                 *working_dir = None;
@@ -1548,7 +1550,6 @@ mod tests {
                         "/var/lib/tachyk/.oci-state".to_string(),
                         "exec".to_string(),
                         "ctr-123".to_string(),
-                        "--".to_string(),
                         "cat".to_string(),
                         "/tmp/healthy".to_string()
                     ]
@@ -1760,19 +1761,18 @@ mod tests {
                     ..
                 }) => {
                     assert_eq!(
-                        &command[..6],
+                        &command[..5],
                         &[
                             "/usr/local/bin/crun",
                             "--root",
                             "/var/lib/tachyk/.oci-state",
                             "exec",
                             "ctr-hook-1",
-                            "--",
                         ],
-                        "{name} must separate OCI exec flags from container command with --"
+                        "{name} must pass the container command directly to crun exec"
                     );
-                    assert_eq!(command[6], "sh");
-                    assert_eq!(command[7], "-c");
+                    assert_eq!(command[5], "sh");
+                    assert_eq!(command[6], "-c");
                     assert!(working_dir.is_none());
                 }
                 other => panic!("expected Exec action for {name}, got {other:?}"),
