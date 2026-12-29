@@ -16,6 +16,7 @@ pub mod registry;
 pub mod service_proxy;
 pub mod sockmap;
 pub mod wg_mesh;
+pub mod xdp_nodeport;
 
 pub use acme::{
     ACME_ACCOUNTS_PREFIX, ACME_CERTS_PREFIX, ACME_LEASES_PREFIX, ACME_TLS_ALPN_PROTOCOL,
@@ -115,4 +116,13 @@ pub use wg_mesh::{
     WgPeerRecord, WgPeerRegistration, WgPeerSetResponse, WgRelayClient, WgRelayFrame, WgUdpRelay,
     ensure_local_keypair, peer_id_from_pubkey, peer_id_from_pubkey_bytes, peers_from_wg_mesh_store,
     render_wg_mesh_plan, validate_wg_public_key, wg_mesh_peer_key, x25519,
+};
+pub use xdp_nodeport::{
+    XDP_ABORTED, XDP_DROP, XDP_FLAGS_DRV_MODE, XDP_FLAGS_SKB_MODE, XDP_PASS, XDP_REDIRECT,
+    XDP_SVC_FLAG_CLIENT_IP_AFFINITY, XDP_SVC_FLAG_CLUSTER_IP, XDP_SVC_FLAG_NODE_PORT, XDP_TX,
+    XdpAttachMode, XdpBackendKey, XdpBackendValue, XdpCtKey, XdpCtValue, XdpNodePortConfig,
+    XdpNodePortFastPath, XdpNodePortMetricsSnapshot, XdpServiceKey, XdpServiceValue, XdpStatsValue,
+    XdpSyncReport, build_tc_egress_revnat_program, build_xdp_nodeport_program,
+    detect_default_uplink_interface, rfc1624_csum_replace2, rfc1624_csum_replace4,
+    xdp_nodeport_global_metrics,
 };

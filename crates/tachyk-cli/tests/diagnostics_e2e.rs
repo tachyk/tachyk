@@ -338,6 +338,119 @@ fn support_bundle_creates_archive_with_valid_manifest() {
     assert_eq!(certs["certificates"].as_array().unwrap().len(), 4);
 }
 
+/// Parses and rewrites a JSON bundle member, then updates its manifest entry.
+fn rewrite_bundle_json(
+    files: &mut BTreeMap<String, Vec<u8>>,
+    name: &str,
+    edit: impl FnOnce(&mut Value),
+) {
+    let mut value: Value = serde_json::from_slice(&files[name]).expect("bundle member json");
+    edit(&mut value);
+    let mut data = serde_json::to_vec_pretty(&value).unwrap();
+    data.push(b'\n');
+    let mut manifest: Value =
+        serde_json::from_slice(&files["manifest.json"]).expect("manifest json");
+    let entry = manifest["files"]
+        .as_array_mut()
+        .expect("manifest files")
+        .iter_mut()
+        .find(|e| e["path"] == name)
+        .expect("manifest entry");
+    entry["size_bytes"] = Value::from(data.len());
+    entry["sha256"] = Value::from(sha256_hex(&data));
+    files.insert(name.to_string(), data);
+    files.insert(
+        "manifest.json".to_string(),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    );
+}
+
+/// Normalizes only the live memory and disk counters, which naturally vary
+/// between runs. Every manifest entry is first checked against its own bundle:
+/// sizes and checksums of files containing those counters vary with them, so
+/// only those derived fields are excluded from the comparison between bundles.
+fn normalized_support_bundle(files: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, String> {
+    let mut manifest: Value =
+        serde_json::from_slice(&files["manifest.json"]).expect("manifest json");
+    let entries = manifest["files"].as_array_mut().expect("manifest files");
+    let mut listed = Vec::new();
+    for entry in entries.iter_mut() {
+        let path = entry["path"].as_str().expect("manifest path").to_string();
+        let data = files
+            .get(&path)
+            .unwrap_or_else(|| panic!("manifest lists missing {path}"));
+        assert_eq!(
+            entry["size_bytes"].as_u64(),
+            Some(data.len() as u64),
+            "manifest size of {path}"
+        );
+        assert_eq!(
+            entry["sha256"].as_str(),
+            Some(sha256_hex(data).as_str()),
+            "manifest checksum of {path}"
+        );
+        let object = entry.as_object_mut().expect("manifest entry object");
+        object.remove("sha256");
+        if path == "doctor.json" || path == "host.json" {
+            object.remove("size_bytes");
+        }
+        listed.push(path);
+    }
+    let expected: Vec<String> = files
+        .keys()
+        .filter(|name| name.as_str() != "manifest.json")
+        .cloned()
+        .collect();
+    assert_eq!(
+        listed, expected,
+        "manifest must list every file in sorted order"
+    );
+
+    let mut normalized = BTreeMap::new();
+    for (name, data) in files {
+        let text = String::from_utf8(data.clone()).expect("utf-8 bundle member");
+        let text = match name.as_str() {
+            "manifest.json" => serde_json::to_string_pretty(&manifest).unwrap(),
+            "host.json" => {
+                let mut host: Value = serde_json::from_str(&text).expect("host json");
+                if let Some(available) = host.get_mut("memory_available_kib")
+                    && available.is_u64()
+                {
+                    *available = Value::from("<available>");
+                }
+                serde_json::to_string_pretty(&host).unwrap()
+            }
+            "doctor.json" => {
+                let mut doctor: Value = serde_json::from_str(&text).expect("doctor json");
+                for check in doctor["checks"].as_array_mut().expect("checks array") {
+                    let id = check["id"].as_str().unwrap_or("").to_string();
+                    let summary = check["summary"].as_str().unwrap_or("").to_string();
+                    let replacement = match id.as_str() {
+                        "host.disk" => summary
+                            .split_once(" GiB available on ")
+                            .filter(|(count, _)| count.parse::<f64>().is_ok())
+                            .map(|(_, location)| {
+                                format!("<available> GiB available on {location}")
+                            }),
+                        "host.memory" => summary
+                            .split_once(" MiB available of ")
+                            .filter(|(count, _)| count.parse::<u64>().is_ok())
+                            .map(|(_, total)| format!("<available> MiB available of {total}")),
+                        _ => None,
+                    };
+                    if let Some(replacement) = replacement {
+                        check["summary"] = Value::String(replacement);
+                    }
+                }
+                serde_json::to_string_pretty(&doctor).unwrap()
+            }
+            _ => text,
+        };
+        normalized.insert(name.clone(), text);
+    }
+    normalized
+}
+
 #[test]
 fn support_bundle_is_deterministic() {
     let dir = TempDir::new().unwrap();
@@ -362,29 +475,84 @@ fn support_bundle_is_deterministic() {
     let fb = extract(&b);
     assert_eq!(fa.keys().collect::<Vec<_>>(), fb.keys().collect::<Vec<_>>());
     // Archive metadata is fixed: entry mtimes are zero.
-    let file = fs::File::open(&a).unwrap();
-    let mut tar = tar::Archive::new(GzDecoder::new(file));
-    for entry in tar.entries().unwrap() {
-        let entry = entry.unwrap();
-        assert_eq!(entry.header().mtime().unwrap(), 0);
-        assert_eq!(entry.header().uid().unwrap(), 0);
+    for archive in [&a, &b] {
+        let file = fs::File::open(archive).unwrap();
+        let mut tar = tar::Archive::new(GzDecoder::new(file));
+        for entry in tar.entries().unwrap() {
+            let entry = entry.unwrap();
+            assert_eq!(entry.header().mtime().unwrap(), 0);
+            assert_eq!(entry.header().uid().unwrap(), 0);
+            assert_eq!(entry.header().gid().unwrap(), 0);
+        }
     }
-    // Content is stable apart from live resource counters (memory/disk availability).
-    let strip_volatile = |data: &[u8]| -> String {
-        String::from_utf8_lossy(data)
-            .lines()
-            .filter(|l| {
-                !l.contains("MiB available")
-                    && !l.contains("GiB available")
-                    && !l.contains("memory_available_kib")
-                    && !l.contains("\"sha256\"")
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+
+    let na = normalized_support_bundle(&fa);
+    let nb = normalized_support_bundle(&fb);
+    for (name, data) in &na {
+        assert_eq!(Some(data), nb.get(name), "{name}");
+    }
+
+    // Exercise digit-boundary changes deterministically instead of depending on
+    // the host's live resource counters crossing such a boundary during the test.
+    let with_counters = |source: &BTreeMap<String, Vec<u8>>, memory: u64, disk: &str| {
+        let mut changed = source.clone();
+        rewrite_bundle_json(&mut changed, "host.json", |host| {
+            host["memory_available_kib"] = Value::from(memory);
+        });
+        rewrite_bundle_json(&mut changed, "doctor.json", |doctor| {
+            for check in doctor["checks"].as_array_mut().unwrap() {
+                match check["id"].as_str().unwrap() {
+                    "host.memory" => {
+                        check["summary"] = Value::from(format!(
+                            "{} MiB available of 16384 MiB total",
+                            memory / 1024
+                        ));
+                    }
+                    "host.disk" => {
+                        check["summary"] = Value::from(format!("{disk} GiB available on /data"));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        changed
     };
-    for (name, data) in &fa {
-        assert_eq!(strip_volatile(data), strip_volatile(&fb[name]), "{name}");
+    let small = with_counters(&fa, 999_999, "9.9");
+    let large = with_counters(&fa, 10_240_000, "10.0");
+    for name in ["host.json", "doctor.json"] {
+        assert_ne!(small[name].len(), large[name].len(), "{name}");
     }
+    let small_manifest: Value = serde_json::from_slice(&small["manifest.json"]).unwrap();
+    let large_manifest: Value = serde_json::from_slice(&large["manifest.json"]).unwrap();
+    assert_ne!(small_manifest, large_manifest);
+    assert_eq!(
+        normalized_support_bundle(&small),
+        normalized_support_bundle(&large)
+    );
+
+    // Changes to stable content must still be detected, including its manifest size.
+    let mut stable_change = small.clone();
+    rewrite_bundle_json(&mut stable_change, "host.json", |host| {
+        host["cpu_count"] = Value::from(123456789u64);
+    });
+    let before = normalized_support_bundle(&small);
+    let after = normalized_support_bundle(&stable_change);
+    assert_ne!(before["host.json"], after["host.json"]);
+    let mut cluster_change = small.clone();
+    rewrite_bundle_json(&mut cluster_change, "cluster.json", |cluster| {
+        cluster["extra_field"] = Value::Bool(true);
+    });
+    assert_ne!(
+        before["manifest.json"],
+        normalized_support_bundle(&cluster_change)["manifest.json"]
+    );
+
+    let mut corrupt = small.clone();
+    corrupt.get_mut("host.json").unwrap().push(b' ');
+    assert!(
+        std::panic::catch_unwind(|| normalized_support_bundle(&corrupt)).is_err(),
+        "an incorrect manifest entry must fail"
+    );
 }
 
 #[test]
