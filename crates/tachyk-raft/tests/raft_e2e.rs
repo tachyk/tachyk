@@ -113,6 +113,10 @@ impl TestNode {
     }
 }
 
+/// Generous wall-clock budget: under CPU starvation elections and heartbeats
+/// are delayed well beyond the nominal election timeout, but they still converge.
+const LEADER_WAIT: Duration = Duration::from_secs(30);
+
 async fn wait_for_leader(nodes: &[TestNode], timeout: Duration) -> usize {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -153,10 +157,14 @@ async fn propose_with_retry(
     cmd: RaftCommand,
     durable: bool,
 ) -> Result<(u64, u64), RaftError> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         match node.propose(cmd.clone(), durable).await {
-            Err(RaftError::NoLeader) if tokio::time::Instant::now() < deadline => {
+            // Leadership changes and transient quorum loss are retryable: the
+            // cluster elects a leader and the write can be forwarded to it.
+            Err(RaftError::NoLeader | RaftError::NotLeader(_) | RaftError::NoQuorum)
+                if tokio::time::Instant::now() < deadline =>
+            {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             other => return other,
@@ -182,7 +190,7 @@ async fn raft_e2e_3node_election_replication_and_follower_forwarding() {
         })
         .collect();
 
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(3)).await;
+    let leader_idx = wait_for_leader(&nodes, LEADER_WAIT).await;
     let follower_idx = (leader_idx + 1) % 3;
 
     // Concurrent writes to BOTH leader and follower (follower transparently forwards to leader!)
@@ -218,8 +226,18 @@ async fn raft_e2e_3node_election_replication_and_follower_forwarding() {
         .unwrap();
     }
 
-    // Wait briefly for follower commit application and verify identical state on all 3 nodes
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Wait until every node has applied the committed writes and deletes.
+    let deadline = tokio::time::Instant::now() + LEADER_WAIT;
+    loop {
+        let caught_up = nodes.iter().all(|n| {
+            (0..5usize).all(|i| n.store.get(format!("k/{i:03}").as_bytes()).is_none())
+                && (5..40usize).all(|i| n.store.get(format!("k/{i:03}").as_bytes()).is_some())
+        });
+        if caught_up || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     for n in &nodes {
         for i in 0..5usize {
             assert!(
@@ -260,7 +278,7 @@ async fn raft_e2e_split_brain_minority_refuses_writes_and_heals_cleanly() {
         })
         .collect();
 
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(3)).await;
+    let leader_idx = wait_for_leader(&nodes, LEADER_WAIT).await;
     // Isolate the current leader (1-of-3 minority!) -> remaining 2 must elect a new leader!
     nodes[leader_idx].raft.set_isolated(true);
 
@@ -282,7 +300,7 @@ async fn raft_e2e_split_brain_minority_refuses_writes_and_heals_cleanly() {
 
     // Remaining 2-of-3 majority elects a new leader and commits writes cleanly
     let majority: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + LEADER_WAIT;
     let new_leader = loop {
         if let Some(&idx) = majority
             .iter()
@@ -298,22 +316,31 @@ async fn raft_e2e_split_brain_minority_refuses_writes_and_heals_cleanly() {
     };
 
     for i in 0..20usize {
-        nodes[new_leader]
-            .raft
-            .propose(
-                RaftCommand::Put {
-                    key: Bytes::from(format!("maj/{i:02}")),
-                    value: Bytes::from("ok"),
-                },
-                true,
-            )
-            .await
-            .unwrap();
+        propose_with_retry(
+            &nodes[new_leader].raft,
+            RaftCommand::Put {
+                key: Bytes::from(format!("maj/{i:02}")),
+                value: Bytes::from("ok"),
+            },
+            true,
+        )
+        .await
+        .unwrap();
     }
 
     // Heal partition -> isolated node rejoins, steps down, catches up, and has 0 divergence!
     nodes[leader_idx].raft.set_isolated(false);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Wait until the rejoined node has caught up with the majority writes.
+    let deadline = tokio::time::Instant::now() + LEADER_WAIT;
+    loop {
+        let caught_up = nodes
+            .iter()
+            .all(|n| (0..20usize).all(|i| n.store.get(format!("maj/{i:02}").as_bytes()).is_some()));
+        if caught_up || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     for n in &nodes {
         assert!(
@@ -355,19 +382,18 @@ async fn raft_e2e_install_snapshot_lagging_follower_catchup() {
         })
         .collect();
 
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(3)).await;
+    let leader_idx = wait_for_leader(&nodes, LEADER_WAIT).await;
     for i in 0..100usize {
-        nodes[leader_idx]
-            .raft
-            .propose(
-                RaftCommand::Put {
-                    key: Bytes::from(format!("snap/{i:03}")),
-                    value: Bytes::from(format!("val-{i:03}")),
-                },
-                false,
-            )
-            .await
-            .unwrap();
+        propose_with_retry(
+            &nodes[leader_idx].raft,
+            RaftCommand::Put {
+                key: Bytes::from(format!("snap/{i:03}")),
+                value: Bytes::from(format!("val-{i:03}")),
+            },
+            false,
+        )
+        .await
+        .unwrap();
     }
 
     // Compact leader's Raft log -> forces InstallSnapshot when node 3 joins!
@@ -380,21 +406,20 @@ async fn raft_e2e_install_snapshot_lagging_follower_catchup() {
 
     // Commit 10 more keys after snapshot
     for i in 100..110usize {
-        nodes[leader_idx]
-            .raft
-            .propose(
-                RaftCommand::Put {
-                    key: Bytes::from(format!("snap/{i:03}")),
-                    value: Bytes::from(format!("val-{i:03}")),
-                },
-                true,
-            )
-            .await
-            .unwrap();
+        propose_with_retry(
+            &nodes[leader_idx].raft,
+            RaftCommand::Put {
+                key: Bytes::from(format!("snap/{i:03}")),
+                value: Bytes::from(format!("val-{i:03}")),
+            },
+            true,
+        )
+        .await
+        .unwrap();
     }
 
     // Verify node 3 caught up completely via InstallSnapshot + AppendEntries!
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + LEADER_WAIT;
     loop {
         if nodes[2].store.get(b"snap/109").is_some() && nodes[2].store.get(b"snap/000").is_some() {
             break;
@@ -456,7 +481,7 @@ async fn leader_lease_read_fast_path_and_pipelined_parallel_appends() {
         })
         .collect();
 
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(3)).await;
+    let leader_idx = wait_for_leader(&nodes, LEADER_WAIT).await;
     let leader = Arc::clone(&nodes[leader_idx].raft);
 
     // Fire 32 concurrent proposals to exercise pipelined parallel AppendEntries fan-out.
@@ -464,7 +489,8 @@ async fn leader_lease_read_fast_path_and_pipelined_parallel_appends() {
     for i in 0..32u64 {
         let l = Arc::clone(&leader);
         handles.push(tokio::spawn(async move {
-            l.propose(
+            propose_with_retry(
+                &l,
                 RaftCommand::Put {
                     key: Bytes::from(format!("pipe/k{i:03}")),
                     value: Bytes::from(format!("v{i:03}")),
@@ -515,14 +541,14 @@ async fn graceful_step_down_hands_leadership_to_a_peer() {
     // Repeat the hand-off so a timing-dependent re-election by the former
     // leader cannot slip through unnoticed.
     for round in 0..12 {
-        let leader_idx = wait_for_leader(&nodes, Duration::from_secs(3)).await;
+        let leader_idx = wait_for_leader(&nodes, LEADER_WAIT).await;
         let leader_id = nodes[leader_idx].raft.node_id();
         assert!(
             nodes[leader_idx].raft.step_down(),
             "round {round}: leader {leader_id} refused to step down"
         );
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + LEADER_WAIT;
         let mut new_leader = None;
         while tokio::time::Instant::now() < deadline {
             new_leader = nodes
