@@ -1,7 +1,7 @@
 use crate::model::{
     ClusterStatus, LogEntry, NodeId, PeerConfig, RaftCommand, RaftError, RaftSnapshot, Role,
 };
-use crate::rpc::{PeerTransport, RaftRpc, read_rpc_frame, write_rpc_frame};
+use crate::rpc::{PeerTransport, RaftRpc, RaftTlsConfig, read_rpc_frame, write_rpc_frame};
 use crate::storage::{HardState, RaftStorage};
 use bytes::Bytes;
 use parking_lot::Mutex as SyncMutex;
@@ -106,6 +106,7 @@ pub struct RaftNode {
     proposal_rx: tokio::sync::Mutex<Option<mpsc::Receiver<PendingProposal>>>,
     /// Optional test hook: when true, drops all outgoing/incoming peer RPCs (simulates network partition).
     isolated: AtomicBool,
+    tls: Option<RaftTlsConfig>,
 }
 
 enum BatchFate {
@@ -116,6 +117,14 @@ enum BatchFate {
 
 impl RaftNode {
     pub fn open(cfg: RaftConfig, store: Arc<Store>) -> Result<Arc<Self>, RaftError> {
+        Self::open_with_tls(cfg, store, None)
+    }
+
+    pub fn open_with_tls(
+        cfg: RaftConfig,
+        store: Arc<Store>,
+        tls: Option<RaftTlsConfig>,
+    ) -> Result<Arc<Self>, RaftError> {
         let storage = RaftStorage::open(&cfg.data_dir)?;
         let initial_peers = storage
             .persisted_peers
@@ -123,7 +132,7 @@ impl RaftNode {
             .unwrap_or_else(|| cfg.peers.clone());
         let peer_pairs: Vec<(NodeId, SocketAddr)> =
             initial_peers.iter().map(|p| (p.id, p.raft_addr)).collect();
-        let transport = Arc::new(PeerTransport::new(&peer_pairs));
+        let transport = Arc::new(PeerTransport::new_with_tls(&peer_pairs, tls.clone()));
         let (proposal_tx, proposal_rx) = mpsc::channel(4096);
 
         let snap_idx = storage.snapshot_meta.last_included_index;
@@ -153,6 +162,7 @@ impl RaftNode {
             proposal_tx,
             proposal_rx: tokio::sync::Mutex::new(Some(proposal_rx)),
             isolated: AtomicBool::new(false),
+            tls,
         }))
     }
 
@@ -379,7 +389,14 @@ impl RaftNode {
                             };
                             let res = tokio::time::timeout(
                                 timeout,
-                                crate::rpc::send_one_shot_rpc(peer.raft_addr, &req, timeout),
+                                crate::rpc::send_one_shot_rpc_with_tls(
+                                    peer.raft_addr,
+                                    &req,
+                                    timeout,
+                                    node.tls
+                                        .as_ref()
+                                        .map(|t| (Arc::clone(&t.client_config), t.server_name.as_str())),
+                                ),
                             ).await;
                             if !matches!(res, Ok(Ok(RaftRpc::PreVoteResp { .. }))) {
                                 return;
@@ -546,6 +563,10 @@ impl RaftNode {
 
         // 1. Peer RPC server task
         let rpc_node = Arc::clone(&self);
+        let rpc_tls_acceptor = self
+            .tls
+            .as_ref()
+            .map(|t| tokio_rustls::TlsAcceptor::from(Arc::clone(&t.server_config)));
         let mut rpc_stop = stop_tx.subscribe();
         let conn_stop_tx = stop_tx.clone();
         let rpc_task = tokio::spawn(async move {
@@ -554,30 +575,20 @@ impl RaftNode {
                     biased;
                     _ = rpc_stop.recv() => break,
                     res = listener.accept() => {
-                        if let Ok((mut stream, _)) = res {
+                        if let Ok((stream, _)) = res {
                             kernel_tune::tune_tcp_stream(&stream);
                             let n = Arc::clone(&rpc_node);
-                            let mut conn_stop = conn_stop_tx.subscribe();
+                            let acceptor = rpc_tls_acceptor.clone();
+                            let conn_stop = conn_stop_tx.subscribe();
                             tokio::spawn(async move {
-                                loop {
-                                    tokio::select! {
-                                        biased;
-                                        _ = conn_stop.recv() => break,
-                                        req = read_rpc_frame(&mut stream) => {
-                                            match req {
-                                                Ok(msg) => {
-                                                    if n.isolated.load(Ordering::SeqCst) {
-                                                        break;
-                                                    }
-                                                    let resp = n.handle_rpc(msg).await;
-                                                    if write_rpc_frame(&mut stream, &resp).await.is_err() {
-                                                        break;
-                                                    }
-                                                }
-                                                Err(_) => break,
-                                            }
-                                        }
-                                    }
+                                if let Some(acc) = acceptor {
+                                    let Ok(mut tls_stream) = acc.accept(stream).await else {
+                                        return;
+                                    };
+                                    serve_peer_rpc_stream(n, &mut tls_stream, conn_stop).await;
+                                } else {
+                                    let mut plain = stream;
+                                    serve_peer_rpc_stream(n, &mut plain, conn_stop).await;
                                 }
                             });
                         }
@@ -1784,4 +1795,33 @@ where
         }
     }
     out
+}
+
+async fn serve_peer_rpc_stream<S>(
+    node: Arc<RaftNode>,
+    stream: &mut S,
+    mut conn_stop: tokio::sync::broadcast::Receiver<()>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    loop {
+        tokio::select! {
+            biased;
+            _ = conn_stop.recv() => break,
+            req = read_rpc_frame(stream) => {
+                match req {
+                    Ok(msg) => {
+                        if node.isolated.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let resp = node.handle_rpc(msg).await;
+                        if write_rpc_frame(stream, &resp).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
 }
