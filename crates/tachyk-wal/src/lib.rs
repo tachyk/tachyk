@@ -3,6 +3,7 @@ pub mod format;
 pub mod kms;
 pub mod pitr;
 pub mod replay;
+pub mod secret_memory;
 pub mod vault_kms;
 
 pub use kms::{KmsError, KmsProvider, LocalKekProvider, WrappedDek, ZeroizingKey};

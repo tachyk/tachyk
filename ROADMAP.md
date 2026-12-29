@@ -67,7 +67,7 @@ Started only when measurements show that the current path is the bottleneck.
 | 3.1 | kTLS offload for the API server, watch fan-out, and Raft mTLS in non-FIPS builds; FIPS builds keep TLS in userspace inside the validated module | Gated |
 | 3.2 | XDP fast path for NodePort and LoadBalancer traffic on supported network interfaces | Gated |
 | 3.3 | `io_uring` network receive with provided buffer rings for large watch fan-out | Gated |
-| 3.4 | `memfd_secret` storage for key material as optional hardening | Gated |
+| 3.4 | `memfd_secret` storage for key material as optional hardening, with fallback to `mlock`ed `MADV_DONTDUMP` memory and zeroization on drop (`--secret-memory auto\|memfd-secret\|mmap`, `tachyk_secret_memory_*` metrics) | Shipped |
 
 ### Out of scope
 

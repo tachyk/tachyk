@@ -116,10 +116,12 @@ pub fn generate_cluster_tls_bundle(
         PrivateKeyDer::try_from(srv_key.serialize_der()).map_err(|_| SecurityError::MissingKey)?;
 
     let provider = aws_lc_rs_provider();
-    let mut cfg = ServerConfig::builder_with_provider(provider)
+    let mut cfg = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(crate::fips::active_protocol_versions())?
         .with_no_client_auth()
-        .with_single_cert(cert_chain, key_der)?;
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
+            crate::secret_signing::certified_key(&provider, cert_chain, key_der)?,
+        )));
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
     let mut fp_params = CertificateParams::default();
@@ -152,7 +154,7 @@ pub fn build_ca_client_tls_config(ca_pem: &str) -> Result<Arc<ClientConfig>, Sec
         roots.add(c)?;
     }
     let provider = aws_lc_rs_provider();
-    let cfg = ClientConfig::builder_with_provider(provider)
+    let cfg = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(crate::fips::active_protocol_versions())?
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -190,10 +192,12 @@ pub fn build_ca_mtls_client_tls_config(
     };
 
     let provider = aws_lc_rs_provider();
-    let cfg = ClientConfig::builder_with_provider(provider)
+    let cfg = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(crate::fips::active_protocol_versions())?
         .with_root_certificates(roots)
-        .with_client_auth_cert(client_certs, client_key)?;
+        .with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
+            crate::secret_signing::certified_key(&provider, client_certs, client_key)?,
+        )));
     Ok(Arc::new(cfg))
 }
 
@@ -326,10 +330,12 @@ pub fn build_server_tls_config(
             .build()
             .map_err(|e| SecurityError::Verifier(e.to_string()))?;
 
-    let cfg = ServerConfig::builder_with_provider(provider)
+    let cfg = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
-        .with_single_cert(server_certs, server_key)?;
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
+            crate::secret_signing::certified_key(&provider, server_certs, server_key)?,
+        )));
     Ok(Arc::new(cfg))
 }
 
@@ -358,10 +364,12 @@ pub fn build_optional_mtls_server_tls_config(
             .build()
             .map_err(|e| SecurityError::Verifier(e.to_string()))?;
 
-    let mut cfg = ServerConfig::builder_with_provider(provider)
+    let mut cfg = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(crate::fips::active_protocol_versions())?
         .with_client_cert_verifier(verifier)
-        .with_single_cert(server_certs, server_key)?;
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
+            crate::secret_signing::certified_key(&provider, server_certs, server_key)?,
+        )));
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(Arc::new(cfg))
 }
@@ -382,10 +390,12 @@ pub fn build_client_tls_config(
     }
 
     let provider = aws_lc_rs_provider();
-    let cfg = ClientConfig::builder_with_provider(provider)
+    let cfg = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)
-        .with_client_auth_cert(client_certs, client_key)?;
+        .with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
+            crate::secret_signing::certified_key(&provider, client_certs, client_key)?,
+        )));
     Ok(Arc::new(cfg))
 }
 

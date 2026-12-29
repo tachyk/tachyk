@@ -1492,6 +1492,8 @@ impl ShimMetrics {
             u8::from(tachyk_agent::metrics::is_serve_seccomp_enforced())
         );
 
+        out.push_str(&tachyk_security::secret_signing::render_secret_memory_metrics());
+
         let self_m = tachyk_agent::metrics::sample_process_self_metrics();
         out.push_str(
             "# HELP tachyk_process_resident_memory_bytes Resident memory size (VmRSS) in bytes.\n",
