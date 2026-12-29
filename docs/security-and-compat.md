@@ -54,7 +54,7 @@
 ## 7. CLI Flags
 
 - `tachyk serve ... [--tls-cert <p> --tls-key <p> --tls-client-ca <p>] [--k8s-http <addr>] [--rbac] [--k8s-token <token=user>] [--audit-log <p>]`
-- `tachyk cert init|issue ...`, `tachyk apply -f <file.yaml> [--dry-run]`, `tachyk bench-security ...`
+- `tachyk cert init|issue|rotate-ca <start|status|complete> ...`, `tachyk kubeconfig ...`, `tachyk apply -f <file.yaml> [--dry-run]`, `tachyk bench-security ...`
 
 ### 2.3 Workload Sandbox Confinement & Process Hardening
 
@@ -64,3 +64,26 @@
 ## 8. Hardening and Compliance Report (`tachyk doctor --profile hardening`)
 
 `tachyk doctor --profile hardening [--format text|json|sarif] [--fail-on fail|warn|none]` evaluates the local control plane against a pluggable ruleset of hardening rules. Rules inspect file permissions, the running `tachyk serve` and `tachyk agent` processes, stored Secret records, and read-only API responses, and map to CIS Kubernetes Benchmark v2.0 control IDs where a control applies. Where CIS assumes kubeadm files, flags, or components that tachyk does not ship, the mapping is marked as a tachyk equivalent with a rationale. The command exits 1 when a rule fails (configurable with `--fail-on`), which makes it suitable as a CI gate. See [Diagnostics](diagnostics.md#hardening-profile).
+
+
+## 9. Two-Phase Cluster CA Rotation
+
+`tachyk` rotates both cluster Root CAs and per-Cell Root CAs in two phases so active mTLS connections between API servers, Raft peers, node agents, and admin clients do not drop:
+
+1. **Phase 1 (`start`)**: generates a fresh ECDSA P-256 Root CA, writes a combined trust bundle containing both the new and previous CAs to `ca.crt`, switches `ca.key` to the new CA, and reissues leaf certificates (`server.crt`, `admin.crt`, `viewer.crt`, and any node/Raft/agent leafs in the PKI directory). Live components hot-reload the dual-CA trust bundle and new leaf certificates automatically through `ReloadableCertResolver`, `ReloadableClientCertVerifier`, and `ReloadableServerCertVerifier`, and report their adoption state into the Raft-replicated store (`/tachyk/pki/ca-rotation/state` and `/tachyk/pki/ca-rotation/nodes/<node>/<component>`).
+2. **Kubeconfig refresh**: during phase 1, operators refresh admin kubeconfigs so clients trust both CAs before phase 2 removes the old CA:
+   ```bash
+   tachyk kubeconfig --ca-dir /etc/tachyk/pki --server https://127.0.0.1:6443 --out ~/.kube/config --merge
+   ```
+3. **Status & readiness check**:
+   ```bash
+   tachyk cert rotate-ca status --ca-dir /etc/tachyk/pki
+   ```
+   Lists the current phase (`idle`, `prepared`, `completed`), old and new CA SHA-256 fingerprints, active bundle fingerprints, local leaf issuers, and per-node/component adoption status.
+4. **Phase 2 (`complete`)**:
+   ```bash
+   tachyk cert rotate-ca complete --ca-dir /etc/tachyk/pki
+   ```
+   Refuses to remove the old CA while any reported node or local leaf certificate still depends on it (pass `--force` to override in emergencies). Once complete, `ca.crt` contains only the new CA, retired CA key material is removed, and certificates signed by the old CA are rejected.
+
+For isolated Cells, pass `--cell <name>` to `tachyk cert rotate-ca start|status|complete` and `tachyk kubeconfig --cell <name>`. `tachyk doctor` also runs a `cluster.ca_rotation` check that warns if a rotation remains in phase 1 for more than 24 hours.
