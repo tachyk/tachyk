@@ -625,7 +625,11 @@ pub(crate) fn reconcile_rc_and_rs_in_namespace(
     if !namespace_is_active(store, ns) {
         return;
     }
-    for (av, plural) in [("v1", "replicationcontrollers"), ("apps/v1", "replicasets")] {
+    for (av, plural) in [
+        ("v1", "replicationcontrollers"),
+        ("apps/v1", "replicasets"),
+        ("apps/v1", "statefulsets"),
+    ] {
         let prefix = store_prefix(av, plural, Some(ns));
         for (_k, owner) in list_json(store, &prefix) {
             if has_deletion_timestamp(&owner) {

@@ -4906,6 +4906,7 @@ pub(crate) fn spawn_native_pod_status_projector(
 ) -> oneshot::Sender<()> {
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
     let mut watch_pods = store.watch(PODS_PREFIX.to_vec());
+    let mut watch_k8s_pods = store.watch(b"k8s/v1/pods/".to_vec());
     let mut watch_containers = store.watch(POD_CONTAINERS_PREFIX.as_bytes().to_vec());
     tokio::spawn(async move {
         let mut deadline_tick = tokio::time::interval(std::time::Duration::from_millis(500));
@@ -4922,8 +4923,31 @@ pub(crate) fn spawn_native_pod_status_projector(
                         .as_secs() as i64;
                     enforce_pod_active_deadlines(&store, &endpoint_registry, now_secs);
                     stale_tick_count = stale_tick_count.wrapping_add(1);
+                    if stale_tick_count.is_multiple_of(2) {
+                        schedule_pending_pods(&store, &token_signer, api_port);
+                    }
                     if stale_tick_count.is_multiple_of(4) {
                         evict_pods_on_stale_nodes(&store, &endpoint_registry, &token_signer, api_port);
+                    }
+                }
+                res = watch_k8s_pods.recv() => {
+                    let Ok(ev) = res else {
+                        continue;
+                    };
+                    if ev.kind == WatchEventKind::Delete
+                        && let Ok(k) = std::str::from_utf8(&ev.key)
+                        && let Some(rest) = k.strip_prefix("k8s/v1/pods/")
+                        && let Some((ns, _name)) = rest.split_once('/')
+                    {
+                        let ts = now_rfc3339();
+                        crate::policy_resources::reconcile_pdbs_in_namespace(&store, ns);
+                        crate::controllers::reconcile_rc_and_rs_in_namespace(
+                            &store,
+                            &endpoint_registry,
+                            ns,
+                            &ts,
+                        );
+                        schedule_pending_pods(&store, &token_signer, api_port);
                     }
                 }
                 res = watch_pods.recv() => {
