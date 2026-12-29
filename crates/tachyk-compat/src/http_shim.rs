@@ -1577,6 +1577,84 @@ impl ShimMetrics {
             "tachyk_ebpf_lb_backends_active {}",
             lb_m.backends_active
         );
+        let xdp_m = tachyk_net::xdp_nodeport_global_metrics();
+        out.push_str(
+            "# HELP tachyk_xdp_nodeport_syncs_total Cumulative XDP NodePort map syncs by attachment mode.
+",
+        );
+        out.push_str(
+            "# TYPE tachyk_xdp_nodeport_syncs_total counter
+",
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_xdp_nodeport_syncs_total{{mode=\"native\"}} {}",
+            xdp_m.syncs_native
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_xdp_nodeport_syncs_total{{mode=\"generic\"}} {}",
+            xdp_m.syncs_generic
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_xdp_nodeport_syncs_total{{mode=\"fallback\"}} {}",
+            xdp_m.syncs_fallback
+        );
+        out.push_str("# HELP tachyk_xdp_nodeport_services_active Active NodePort/ClusterIP entries in the XDP service map.
+");
+        out.push_str(
+            "# TYPE tachyk_xdp_nodeport_services_active gauge
+",
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_xdp_nodeport_services_active {}",
+            xdp_m.services_active
+        );
+        out.push_str("# HELP tachyk_xdp_nodeport_backends_active Active healthy backend endpoints in the XDP backend map.
+");
+        out.push_str(
+            "# TYPE tachyk_xdp_nodeport_backends_active gauge
+",
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_xdp_nodeport_backends_active {}",
+            xdp_m.backends_active
+        );
+        out.push_str("# HELP tachyk_xdp_nodeport_packets_total Cumulative packets processed by the XDP NodePort fast path.
+");
+        out.push_str(
+            "# TYPE tachyk_xdp_nodeport_packets_total counter
+",
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_xdp_nodeport_packets_total{{action=\"dnat\"}} {}",
+            xdp_m.packets_dnat
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_xdp_nodeport_packets_total{{action=\"pass\"}} {}",
+            xdp_m.packets_pass
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_xdp_nodeport_packets_total{{action=\"rev_nat\"}} {}",
+            xdp_m.rev_nat_packets
+        );
+        out.push_str("# HELP tachyk_xdp_nodeport_bytes_dnat_total Cumulative bytes DNATed by the XDP NodePort fast path.
+");
+        out.push_str(
+            "# TYPE tachyk_xdp_nodeport_bytes_dnat_total counter
+",
+        );
+        let _ = writeln!(
+            out,
+            "tachyk_xdp_nodeport_bytes_dnat_total {}",
+            xdp_m.bytes_dnat
+        );
         let pol_m = tachyk_net::ebpf_policy_global_metrics();
         out.push_str("# HELP tachyk_ebpf_policy_packets_total Cumulative eBPF NetworkPolicy packet verdicts by direction and action.\n");
         out.push_str("# TYPE tachyk_ebpf_policy_packets_total counter\n");
