@@ -424,6 +424,44 @@ fn parse_posix_tz(s: &str) -> Result<PosixTz, String> {
     })
 }
 
+fn bundled_zones() -> Result<&'static BTreeMap<String, Vec<u8>>, String> {
+    static ZONES: std::sync::OnceLock<Result<BTreeMap<String, Vec<u8>>, String>> =
+        std::sync::OnceLock::new();
+    ZONES
+        .get_or_init(|| {
+            let compressed: &[u8] = include_bytes!("maintenance-zoneinfo.gz");
+            let mut data = Vec::new();
+            flate2::read::GzDecoder::new(compressed)
+                .read_to_end(&mut data)
+                .map_err(|e| format!("cannot read bundled time zones: {e}"))?;
+            let bad = || "invalid bundled time zone data".to_string();
+            let count = be_u32(&data, 0)? as usize;
+            let mut pos = 4usize;
+            let mut index = Vec::with_capacity(count);
+            for _ in 0..count {
+                let len = data.get(pos..pos + 2).ok_or_else(bad)?;
+                let len = u16::from_be_bytes([len[0], len[1]]) as usize;
+                pos += 2;
+                let name = data.get(pos..pos + len).ok_or_else(bad)?;
+                let name = std::str::from_utf8(name).map_err(|_| bad())?.to_string();
+                pos += len;
+                let offset = be_u32(&data, pos)? as usize;
+                let size = be_u32(&data, pos + 4)? as usize;
+                pos += 8;
+                index.push((name, offset, size));
+            }
+            let mut zones = BTreeMap::new();
+            for (name, offset, size) in index {
+                let start = pos + offset;
+                let zone = data.get(start..start + size).ok_or_else(bad)?;
+                zones.insert(name, zone.to_vec());
+            }
+            Ok(zones)
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
 impl TimeZone {
     pub fn load(name: &str) -> Result<TimeZone, String> {
         let name = name.trim();
@@ -441,12 +479,20 @@ impl TimeZone {
             PathBuf::from("/usr/share/lib/zoneinfo").join(name),
             PathBuf::from("/etc/zoneinfo").join(name),
         ];
-        let path = candidates
-            .iter()
-            .find(|p| p.is_file())
-            .ok_or_else(|| format!("unknown time zone '{name}' (no zoneinfo file found)"))?;
-        let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        Self::parse(name, &bytes)
+        if let Some(path) = candidates.iter().find(|p| p.is_file()) {
+            let bytes =
+                fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            return Self::parse(name, &bytes);
+        }
+        Self::load_bundled(name)
+    }
+
+    /// Loads a time zone from the public-domain IANA database embedded in the binary.
+    fn load_bundled(name: &str) -> Result<TimeZone, String> {
+        let unknown = || format!("unknown time zone '{name}'");
+        let bundle = bundled_zones()?;
+        let bytes = bundle.get(name).ok_or_else(unknown)?;
+        Self::parse(name, bytes)
     }
 
     pub fn parse(name: &str, b: &[u8]) -> Result<TimeZone, String> {
@@ -1793,6 +1839,28 @@ mod tests {
         }
         assert_eq!(weekday_from_days(days_from_civil(2026, 3, 29)), 0);
         assert_eq!(weekday_from_days(days_from_civil(2026, 12, 29)), 2);
+    }
+
+    #[test]
+    fn bundled_time_zones_cover_dst_and_aliases() {
+        let zones = bundled_zones().unwrap();
+        assert!(zones.len() > 500);
+        for name in zones.keys() {
+            TimeZone::load_bundled(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        let berlin = TimeZone::load_bundled("Europe/Berlin").unwrap();
+        assert_eq!(berlin.offset_at(utc(2026, 3, 29, 0, 59)).0, 3600);
+        assert_eq!(berlin.offset_at(utc(2026, 3, 29, 1, 0)).0, 7200);
+        assert_eq!(berlin.offset_at(utc(2026, 10, 25, 1, 0)).0, 3600);
+        assert_eq!(
+            TimeZone::load_bundled("US/Pacific")
+                .unwrap()
+                .offset_at(utc(2026, 7, 1, 0, 0))
+                .0,
+            -7 * 3600
+        );
+        assert_eq!(TimeZone::load_bundled("UTC").unwrap().offset_at(0).0, 0);
+        assert!(TimeZone::load_bundled("Mars/Base").is_err());
     }
 
     #[test]
