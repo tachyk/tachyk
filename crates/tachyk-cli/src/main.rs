@@ -8,6 +8,7 @@ mod cell_cli;
 mod dev_cli;
 mod doctor_baseline;
 mod doctor_cli;
+mod doctor_hardening;
 mod dr_cli;
 mod failure_domain;
 mod migrate_cli;
@@ -951,7 +952,7 @@ enum Commands {
     },
     /// Run host and cluster preflight and health diagnostics with remediation hints.
     Doctor {
-        /// Output format: text | json.
+        /// Output format: text | json (profiles also accept sarif).
         #[arg(long, default_value = "text")]
         format: String,
         /// Kubernetes-compatible API base URL for live cluster checks (e.g. https://127.0.0.1:6443).
@@ -960,6 +961,12 @@ enum Commands {
         /// Exit non-zero on warnings as well as failures.
         #[arg(long)]
         strict: bool,
+        /// Run a named diagnostic profile instead of the default checks (available: hardening).
+        #[arg(long, value_name = "PROFILE")]
+        profile: Option<String>,
+        /// With --profile: when to exit non-zero: fail (default), warn, or none.
+        #[arg(long, value_name = "LEVEL", requires = "profile")]
+        fail_on: Option<String>,
         /// Capture a JSON cluster health baseline snapshot and write it atomically to this path.
         #[arg(long, value_name = "PATH", conflicts_with = "compare")]
         baseline: Option<PathBuf>,
@@ -2554,11 +2561,27 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             format,
             api,
             strict,
+            profile,
+            fail_on,
             baseline,
             compare,
             allowlist,
             output,
         } => {
+            if let Some(profile) = profile {
+                if baseline.is_some() || compare.is_some() {
+                    return Err("--profile cannot be combined with --baseline or --compare".into());
+                }
+                doctor_hardening::run_profile(doctor_hardening::ProfileOptions {
+                    profile,
+                    format,
+                    fail_on: fail_on.unwrap_or_else(|| "fail".to_string()),
+                    data_dir: explicit_data_dir(&cli.data_dir),
+                    api,
+                })
+                .await?;
+                return Ok(());
+            }
             let opts = doctor_cli::DoctorOptions {
                 format,
                 data_dir: explicit_data_dir(&cli.data_dir),
