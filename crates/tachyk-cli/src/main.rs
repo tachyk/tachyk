@@ -141,6 +141,10 @@ enum Commands {
         /// Disable Linux io_uring WAL backend (forces pwrite+fdatasync for A/B testing).
         #[arg(long)]
         disable_io_uring: bool,
+        /// Linux io_uring network receive with provided buffer rings (auto, on, or off).
+        /// Default off: the dedicated-CPU A/B measurement did not show a receive-throughput gain.
+        #[arg(long, env = "TACHYK_IO_URING_NET", default_value = "off")]
+        io_uring_net: tachyk_api::IoUringNetMode,
         /// Raft node ID (enables multi-node HA Raft mode when set with --raft-addr).
         #[arg(long)]
         node_id: Option<u64>,
@@ -1166,6 +1170,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             seccomp,
             no_dumpable,
             disable_io_uring,
+            io_uring_net,
             node_id,
             raft_addr,
             peers,
@@ -1426,6 +1431,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 None
             };
+            let (io_uring_net_reactor, io_uring_net_probe) = tachyk_api::IoUringNetReactor::start(
+                io_uring_net,
+                tachyk_api::IoUringNetConfig::default(),
+            );
+            if io_uring_net != tachyk_api::IoUringNetMode::Off && io_uring_net_reactor.is_none() {
+                eprintln!(
+                    "tachyk: io_uring network receive unavailable ({}); falling back to tokio/epoll",
+                    io_uring_net_probe.reason
+                );
+            }
             let mut active_raft: Option<Arc<tachyk_raft::RaftNode>> = None;
             let server = if let (Some(nid), Some(raddr)) = (node_id, raft_addr) {
                 let peer_list = raft_cli::parse_peers(&peers, nid)?;
@@ -1443,6 +1458,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let raft =
                     tachyk_raft::RaftNode::open_with_tls(rcfg, Arc::clone(&store), raft_tls_cfg)?;
+                raft.set_io_uring_net(io_uring_net_reactor.clone());
                 raft.attach_store_replicator(false);
                 active_raft = Some(Arc::clone(&raft));
                 let (rtx, rrx) = tokio::sync::oneshot::channel::<()>();
@@ -1459,16 +1475,24 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 raft_for_brake = Some(Arc::clone(&raft));
                 Server::bind_with_options(&endpoint, Arc::clone(&store), Some(raft), security)
                     .await?
+                    .with_io_uring_net(io_uring_net_reactor.clone())
             } else {
-                Server::bind_with_options(&endpoint, Arc::clone(&store), None, security).await?
+                Server::bind_with_options(&endpoint, Arc::clone(&store), None, security)
+                    .await?
+                    .with_io_uring_net(io_uring_net_reactor.clone())
             };
             let bound = server.local_endpoint()?;
             let wr = store.wal_runtime();
             println!(
-                "tachyk serve listening on {bound} (data_dir={}, raft={:?}, scheduler={scheduler}, durable_bindings={durable_bindings}, wal={}, fallocate={}, reuseport={}, quickack={}, timerslack={}, mlock={}, fips={})",
+                "tachyk serve listening on {bound} (data_dir={}, raft={:?}, scheduler={scheduler}, durable_bindings={durable_bindings}, wal={}, io_uring_net={}, fallocate={}, reuseport={}, quickack={}, timerslack={}, mlock={}, fips={})",
                 cli.data_dir.display(),
                 node_id,
                 wr.backend,
+                if io_uring_net_reactor.is_some() {
+                    "active"
+                } else {
+                    "tokio_epoll"
+                },
                 wr.fallocate_prealloc,
                 caps.reuseport,
                 caps.quickack,
@@ -1888,6 +1912,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     spiffe_ca: Some(spiffe_ca),
                     enable_pod_mtls,
                     node_remediation: node_remediation_cfg.clone(),
+                    io_uring_net: io_uring_net_reactor.clone(),
                     ..tachyk_compat::http_shim::HttpShimConfig::default()
                 };
                 let advertised_ip = tachyk_agent::detect_node_ip();
