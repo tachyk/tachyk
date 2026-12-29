@@ -8,6 +8,8 @@
 //! ports and are directly routable across nodes over the VXLAN/WireGuard overlay.
 
 use std::net::Ipv4Addr;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 
 /// Internal environment variable carrying the pod's Linux network namespace path
 /// to all containers (init, main, sidecar, ephemeral) within the same Pod.
@@ -34,8 +36,59 @@ fn default_tcp_protocol() -> String {
 /// Host bridge device connecting all local built-in CNI pod veth pairs.
 pub const POD_BRIDGE_NAME: &str = "tachyk-br0";
 
-/// Default pod interface MTU (accounts for 50-byte VXLAN encapsulation overhead on 1500-byte NICs).
-pub const POD_INTERFACE_MTU: u16 = 1450;
+static POD_MTU: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// Records the pod interface MTU for subsequently created pod namespaces.
+pub fn set_pod_mtu(mtu: u16) {
+    POD_MTU.store(mtu, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns the pod interface MTU for pod `eth0`, veth pairs, and `tachyk-br0`.
+pub fn pod_mtu() -> u16 {
+    match POD_MTU.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {
+            let uplink = tachyk_net::mtu::detect_uplink_mtu(None, None);
+            uplink
+                .mtu
+                .saturating_sub(tachyk_net::mtu::VXLAN_OVERHEAD_IPV4)
+        }
+        mtu => mtu,
+    }
+}
+
+/// Applies `mtu` to the pod bridge, all host-side pod veths, and `eth0` in
+/// every existing `tachyk-*` pod network namespace, so pods created before a
+/// restart or MTU change use the current value.
+#[cfg(target_os = "linux")]
+pub fn apply_pod_mtu_to_existing(mtu: u16) {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let mtu_str = mtu.to_string();
+    if Path::new(&format!("/sys/class/net/{POD_BRIDGE_NAME}")).exists() {
+        let _ = run_cmd("ip", &["link", "set", POD_BRIDGE_NAME, "mtu", &mtu_str]);
+    }
+    // Only change veth pairs attached to the tachyk pod bridge.
+    if let Ok(entries) = std::fs::read_dir(format!("/sys/class/net/{POD_BRIDGE_NAME}/brif")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("vth") {
+                let _ = run_cmd("ip", &["link", "set", &name, "mtu", &mtu_str]);
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/var/run/netns") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("tachyk-") {
+                let _ = run_cmd("ip", &["-n", &name, "link", "set", "eth0", "mtu", &mtu_str]);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn apply_pod_mtu_to_existing(_mtu: u16) {}
 
 /// Deterministic Linux netns and veth names derived from a pod's store key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,7 +245,7 @@ pub fn setup_builtin_pod_netns(
     let (gw, prefix, canonical_cidr) = parse_pod_cidr(pod_cidr)?;
     let gw_cidr = format!("{gw}/{prefix}");
     let pod_ip_cidr = format!("{pod_ip}/{prefix}");
-    let mtu_str = POD_INTERFACE_MTU.to_string();
+    let mtu_str = pod_mtu().to_string();
     let names = pod_netns_names(pod_key);
 
     // 1. Ensure tachyk-br0 exists with ONLY the node's pod-CIDR gateway IP and is UP.
@@ -200,6 +253,7 @@ pub fn setup_builtin_pod_netns(
         .args(["link", "add", POD_BRIDGE_NAME, "type", "bridge"])
         .output();
     reconcile_bridge_ipv4_addrs(POD_BRIDGE_NAME, &gw_cidr)?;
+    run_cmd("ip", &["link", "set", POD_BRIDGE_NAME, "mtu", &mtu_str])?;
     run_cmd("ip", &["link", "set", POD_BRIDGE_NAME, "up"])?;
 
     // Enable IPv4 forwarding and route_localnet (for Cluster DNS 10.96.0.10 -> 127.0.0.1:5353).
@@ -291,7 +345,9 @@ pub fn setup_builtin_pod_netns(
             "ip",
             &["link", "set", &names.veth_host, "master", POD_BRIDGE_NAME],
         )?;
+        run_cmd("ip", &["link", "set", &names.veth_host, "mtu", &mtu_str])?;
         run_cmd("ip", &["link", "set", &names.veth_host, "up"])?;
+        run_cmd("ip", &["link", "set", POD_BRIDGE_NAME, "mtu", &mtu_str])?;
         // Enable bridge hairpin mode so a pod can reach its own Service ClusterIP.
         let _ = std::process::Command::new("ip")
             .args([

@@ -128,6 +128,10 @@ Images are signed with Cosign keyless OIDC. See
 provides modules for public clouds, private clouds, and bare metal. See
 [Terraform / OpenTofu Module Sync](terraform-sync.md).
 
+## OpenStack
+
+To run tachyk on OpenStack virtual machines, see [Deploying on OpenStack](openstack.md). The guide covers security groups, cloud-init workers, MTU, floating IPs, server groups, data volumes, and S3-compatible backups.
+
 ## Updating package metadata
 
 `cargo xtask render-packages` rewrites the Homebrew formula, the Nix flake

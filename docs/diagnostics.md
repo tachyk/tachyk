@@ -245,3 +245,11 @@ behavior, corrupt WAL detection, bundle creation, manifest SHA-256 integrity,
 deterministic archive metadata, and that private keys, Bearer tokens, and
 Kubernetes Secret payloads never appear in the generated archive, including
 Secrets collected from a live API shim.
+
+### Failure-domain placement of Raft voters
+
+With `--addr <endpoint>`, `tachyk doctor` adds the check
+`cluster.failure_domains`. It warns when all Raft voters share one failure
+domain, or when one failure domain holds enough voters that losing it loses the
+quorum. Declare domains with `tachyk serve --failure-domain <domain>`.
+See [Raft High Availability](raft-ha.md#7-failure-domains-and-voter-placement).

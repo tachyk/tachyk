@@ -102,6 +102,33 @@ tachyk join --url 10.0.0.10:7443 --cni=external \
   --cni-bin-dir /opt/cni/bin
 ```
 
+### Pod and Overlay MTU
+
+On startup, `tachyk agent` and `tachyk join` with the built-in CNI determine the uplink MTU:
+
+1. The interface set with `--overlay-interface`, if any.
+2. Otherwise, the route toward the control plane or the interface holding the node address, falling back to the default route.
+3. Once overlay peers are discovered, the routes toward those peers. If peers are reached through uplinks with different MTUs, the smallest resulting MTU is used.
+
+The encapsulation overhead is subtracted from that MTU:
+
+| Overlay | IPv4 underlay | IPv6 underlay |
+| --- | ---: | ---: |
+| VXLAN | 50 | 70 |
+| WireGuard | 60 | 80 |
+| none | 0 | 0 |
+
+These overheads follow the Linux kernel: [VXLAN](https://github.com/torvalds/linux/blob/master/include/net/vxlan.h) accounts for the outer IP header, UDP, VXLAN, and the inner Ethernet header, and the [WireGuard driver](https://github.com/torvalds/linux/blob/master/drivers/net/wireguard/device.c) accounts for 32 bytes of WireGuard data header and authentication tag plus UDP and IP headers. The WireGuard driver reserves space for IPv6 by default; tachyk uses the size of the underlay address family actually used.
+
+The result is applied to pod `eth0`, both ends of each pod veth pair, `tachyk-br0`, and `tachyk-vxlan0` or `tachyk-wg0`, including existing pods when the agent restarts. If no uplink can be detected, tachyk assumes 1500 bytes. The agent writes the decision to its log with the prefix `mtu:`.
+
+Overrides, available on `tachyk agent` and `tachyk join`:
+
+- `--pod-mtu <bytes>` (`TACHYK_POD_MTU`): sets the MTU of pod interfaces, veth pairs, and the pod bridge.
+- `--overlay-mtu <bytes>` (`TACHYK_OVERLAY_MTU`): sets the MTU of the overlay device. Unless `--pod-mtu` is also set, the pod MTU uses the same value.
+
+Both values must be between 68 and 65535. If an override is too large for the uplink, the agent logs a warning and `tachyk doctor` reports a warning for `network.pod_mtu`. External CNI plugins manage their own MTU.
+
 ## 8. Optional Node-to-Node WireGuard Auto-Mesh (`wg_mesh.rs`)
 
 WireGuard auto-mesh builds on the existing WireGuard pod-CIDR overlay (`--overlay-mode wireguard`). It is **opt-in and off by default** (`--wg-auto-mesh`, env `TACHYK_WG_AUTO_MESH`).
