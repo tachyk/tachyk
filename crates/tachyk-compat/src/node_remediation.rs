@@ -38,6 +38,17 @@ pub const REMEDIATION_STATE_PREFIX: &str = "tachyk/remediation/nodes/";
 pub const REMEDIATION_AUDIT_PREFIX: &str = "tachyk/remediation/audit/";
 /// Store prefix for self-heal signals consumed by Node-Agents.
 pub const REMEDIATION_SIGNAL_PREFIX: &str = "tachyk/remediation/signals/";
+/// Store key holding the persisted remediation safety-brake state.
+pub const REMEDIATION_BRAKE_KEY: &str = "tachyk/remediation/brake";
+/// Store key holding the Raft leader/quorum view published by `tachyk serve`.
+pub const REMEDIATION_RAFT_VIEW_KEY: &str = "tachyk/remediation/raft-view";
+/// Default `--remediation-max-unhealthy` value.
+pub const DEFAULT_MAX_UNHEALTHY: &str = "30%";
+/// Default absolute unhealthy-node count that engages the brake in percentage mode.
+pub const DEFAULT_UNHEALTHY_COUNT_FLOOR: usize = 3;
+/// Minimum number of unhealthy nodes before a percentage threshold can engage the brake,
+/// so that a single node failure is always remediated, even in small clusters.
+pub const MIN_UNHEALTHY_FOR_PERCENT_BRAKE: usize = 2;
 
 pub fn remediation_state_key(node_name: &str) -> String {
     format!("{REMEDIATION_STATE_PREFIX}{node_name}")
@@ -178,6 +189,7 @@ pub enum RemediationBlockReason {
     Cooldown,
     PodDisruptionBudget,
     ProviderNotConfigured,
+    SafetyBrake,
 }
 
 impl RemediationBlockReason {
@@ -188,6 +200,7 @@ impl RemediationBlockReason {
             Self::Cooldown => "cooldown",
             Self::PodDisruptionBudget => "pdb",
             Self::ProviderNotConfigured => "provider_not_configured",
+            Self::SafetyBrake => "safety_brake",
         }
     }
 }
@@ -215,6 +228,14 @@ pub struct NodeRemediationConfig {
     pub dry_run: bool,
     /// Automatically uncordon and clear unhealthy taint when node recovers.
     pub auto_uncordon_on_recovery: bool,
+    /// Safety-brake threshold for simultaneously unhealthy (NotReady or stale) nodes
+    /// (`--remediation-max-unhealthy`, count or percentage, default `30%`).
+    pub max_unhealthy: MaxUnavailable,
+    /// Optional `host:port` or URL that the control plane must be able to reach before
+    /// remediating nodes (`--remediation-probe-target`). `None` disables the probe.
+    pub probe_target: Option<String>,
+    /// Time the brake conditions must stay clear before remediation resumes (hysteresis).
+    pub brake_clear_hold: Duration,
 }
 
 impl Default for NodeRemediationConfig {
@@ -230,6 +251,9 @@ impl Default for NodeRemediationConfig {
             webhook_url: None,
             dry_run: false,
             auto_uncordon_on_recovery: true,
+            max_unhealthy: MaxUnavailable::Percent(30),
+            probe_target: None,
+            brake_clear_hold: Duration::from_secs(60),
         }
     }
 }
@@ -588,6 +612,46 @@ fn is_raft_voter_node(node_obj: &Value) -> bool {
         || labels.get("tachyk.dev/raft-voter").and_then(Value::as_str) == Some("true")
 }
 
+/// Returns true when a node is NotReady (`Ready` is `False` or `Unknown`) or its
+/// heartbeat is stale. Used by the safety brake, which reacts to lost nodes rather
+/// than to every node problem condition.
+pub fn node_not_ready_or_stale(
+    store: &Store,
+    node_name: &str,
+    node_obj: &Value,
+    heartbeat_timeout: Duration,
+    now_ms: u64,
+) -> bool {
+    let not_ready = node_obj
+        .pointer("/status/conditions")
+        .and_then(Value::as_array)
+        .is_some_and(|conds| {
+            conds.iter().any(|c| {
+                c.get("type").and_then(Value::as_str) == Some("Ready")
+                    && matches!(
+                        c.get("status").and_then(Value::as_str),
+                        Some("False") | Some("Unknown")
+                    )
+            })
+        });
+    if not_ready {
+        return true;
+    }
+    heartbeat_timeout > Duration::ZERO
+        && store
+            .get(node_key(node_name).as_bytes())
+            .and_then(|e| SchedNode::decode(&e.value).ok())
+            .and_then(|n| {
+                n.labels
+                    .get("tachyk.io/heartbeat-ms")
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+            .is_some_and(|hb_ms| {
+                now_ms > hb_ms
+                    && now_ms.saturating_sub(hb_ms) > heartbeat_timeout.as_millis() as u64
+            })
+}
+
 /// Extracts active unhealthy problem condition names from a K8s Node object and/or heartbeat staleness.
 pub fn active_node_problems(
     store: &Store,
@@ -878,6 +942,29 @@ impl NodeRemediationController {
                     prev_stage.as_str(),
                     cap_stage.as_str()
                 ),
+            });
+        }
+
+        // Safety brake: pause every disruptive stage while the cluster view is unreliable.
+        if let Some(brake) = load_brake_state(store)
+            && brake.paused
+        {
+            let reason = RemediationBlockReason::SafetyBrake;
+            let msg = format!(
+                "remediation for node '{node_name}' paused by safety brake ({}): {}",
+                brake.reason, brake.message
+            );
+            record_remediation_blocked_metric(node_name, reason);
+            return Some(RemediationOutcome {
+                node_name: node_name.to_string(),
+                previous_stage: prev_stage,
+                current_stage: prev_stage,
+                dry_run,
+                blocked_by: Some(reason),
+                evicted_pods: Vec::new(),
+                blocked_pods: Vec::new(),
+                actions_taken: Vec::new(),
+                message: msg,
             });
         }
 
@@ -1525,6 +1612,418 @@ fn uncordon_and_untaint_node(store: &Store, node_name: &str) {
     }
 }
 
+// Remediation safety brake
+
+/// Raft leader and quorum view published by `tachyk serve` for the remediation brake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaftHealthView {
+    /// `standalone` or `raft`.
+    pub mode: String,
+    /// Local Raft role (`leader`, `follower`, `candidate`) or `standalone`.
+    pub role: String,
+    /// Whether the cluster currently has a known leader.
+    pub has_leader: bool,
+    /// Whether this control-plane member can confirm a Raft quorum.
+    pub has_quorum: bool,
+    /// Publication time in Unix milliseconds.
+    pub updated_ms: u64,
+}
+
+/// Publishes the local Raft view for the remediation safety brake.
+pub fn publish_raft_health_view(store: &Store, view: &RaftHealthView) {
+    if let Ok(bytes) = serde_json::to_vec(view) {
+        let _ = store.put_local(REMEDIATION_RAFT_VIEW_KEY, bytes);
+    }
+}
+
+/// Result of the control plane's own reachability probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeResult {
+    pub target: String,
+    pub reachable: bool,
+    pub checked_ms: u64,
+    pub error: Option<String>,
+}
+
+/// Persisted safety-brake state, exposed as the `RemediationPaused` condition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemediationBrakeState {
+    /// Condition type, always `RemediationPaused`.
+    #[serde(rename = "type")]
+    pub condition_type: String,
+    /// `True` while remediation is paused, `False` otherwise.
+    pub status: String,
+    /// Machine-readable reason (`TooManyUnhealthyNodes`, `RaftLeaderMissing`,
+    /// `RaftQuorumLost`, `ControlPlaneProbeFailed`, `AwaitingStableRecovery`, `Healthy`).
+    pub reason: String,
+    pub message: String,
+    pub paused: bool,
+    pub unhealthy_nodes: usize,
+    pub total_nodes: usize,
+    pub unhealthy_node_names: Vec<String>,
+    /// Reasons currently tripping the brake (empty when conditions are clear).
+    pub active_reasons: Vec<String>,
+    /// Since when the brake conditions have been continuously clear (Unix ms).
+    pub clear_since_ms: Option<u64>,
+    pub last_transition_ms: u64,
+    pub updated_ms: u64,
+}
+
+impl Default for RemediationBrakeState {
+    fn default() -> Self {
+        Self {
+            condition_type: "RemediationPaused".to_string(),
+            status: "False".to_string(),
+            reason: "Healthy".to_string(),
+            message: "remediation safety brake is not engaged".to_string(),
+            paused: false,
+            unhealthy_nodes: 0,
+            total_nodes: 0,
+            unhealthy_node_names: Vec::new(),
+            active_reasons: Vec::new(),
+            clear_since_ms: None,
+            last_transition_ms: 0,
+            updated_ms: 0,
+        }
+    }
+}
+
+/// Loads the persisted safety-brake state, if the controller has evaluated it.
+pub fn load_brake_state(store: &Store) -> Option<RemediationBrakeState> {
+    store
+        .get(REMEDIATION_BRAKE_KEY.as_bytes())
+        .and_then(|e| serde_json::from_slice(&e.value).ok())
+}
+
+fn save_brake_state(store: &Store, state: &RemediationBrakeState) {
+    if let Ok(bytes) = serde_json::to_vec(state) {
+        let _ = store.put(REMEDIATION_BRAKE_KEY, bytes);
+    }
+}
+
+/// Observation used by the pure brake decision function.
+#[derive(Debug, Clone, Default)]
+pub struct BrakeObservation {
+    pub total_nodes: usize,
+    pub unhealthy_nodes: Vec<String>,
+    /// `None` when Raft health is unknown (standalone mode).
+    pub raft: Option<RaftHealthView>,
+    /// `None` when no probe target is configured or no probe has run yet.
+    pub probe: Option<ProbeResult>,
+}
+
+/// Returns the reasons that trip the brake for `obs` (empty when conditions are clear).
+pub fn brake_trip_reasons(max_unhealthy: &MaxUnavailable, obs: &BrakeObservation) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if let Some(raft) = &obs.raft
+        && raft.mode != "standalone"
+    {
+        if !raft.has_leader {
+            reasons.push("raft_leader_missing".to_string());
+        }
+        if !raft.has_quorum {
+            reasons.push("raft_quorum_lost".to_string());
+        }
+    }
+    let unhealthy = obs.unhealthy_nodes.len();
+    let too_many = match *max_unhealthy {
+        MaxUnavailable::Count(n) => n > 0 && unhealthy >= n,
+        MaxUnavailable::Percent(pct) => {
+            unhealthy >= MIN_UNHEALTHY_FOR_PERCENT_BRAKE
+                && obs.total_nodes > 0
+                && (unhealthy >= DEFAULT_UNHEALTHY_COUNT_FLOOR
+                    || unhealthy * 100 > obs.total_nodes * pct as usize)
+        }
+    };
+    if too_many {
+        reasons.push("too_many_unhealthy_nodes".to_string());
+    }
+    if let Some(probe) = &obs.probe
+        && !probe.reachable
+    {
+        reasons.push("control_plane_probe_failed".to_string());
+    }
+    reasons
+}
+
+fn brake_reason_name(reasons: &[String]) -> &'static str {
+    if reasons.iter().any(|r| r == "raft_leader_missing") {
+        "RaftLeaderMissing"
+    } else if reasons.iter().any(|r| r == "raft_quorum_lost") {
+        "RaftQuorumLost"
+    } else if reasons.iter().any(|r| r == "control_plane_probe_failed") {
+        "ControlPlaneProbeFailed"
+    } else if reasons.iter().any(|r| r == "too_many_unhealthy_nodes") {
+        "TooManyUnhealthyNodes"
+    } else {
+        "Healthy"
+    }
+}
+
+/// Pure hysteresis step: engages immediately when any reason trips, and releases only
+/// after conditions have stayed clear for `clear_hold`.
+pub fn next_brake_state(
+    prev: &RemediationBrakeState,
+    obs: &BrakeObservation,
+    trip_reasons: Vec<String>,
+    clear_hold: Duration,
+    now_ms: u64,
+) -> RemediationBrakeState {
+    let mut next = prev.clone();
+    next.condition_type = "RemediationPaused".to_string();
+    next.total_nodes = obs.total_nodes;
+    next.unhealthy_nodes = obs.unhealthy_nodes.len();
+    next.unhealthy_node_names = obs.unhealthy_nodes.clone();
+    next.updated_ms = now_ms;
+    let was_paused = prev.paused;
+    if !trip_reasons.is_empty() {
+        next.paused = true;
+        next.status = "True".to_string();
+        next.reason = brake_reason_name(&trip_reasons).to_string();
+        next.message = format!(
+            "automatic node remediation paused ({}): {} of {} node(s) unhealthy",
+            trip_reasons.join(", "),
+            obs.unhealthy_nodes.len(),
+            obs.total_nodes
+        );
+        next.active_reasons = trip_reasons;
+        next.clear_since_ms = None;
+    } else if prev.paused {
+        let since = prev.clear_since_ms.unwrap_or(now_ms);
+        let held = now_ms.saturating_sub(since);
+        next.active_reasons.clear();
+        if held >= clear_hold.as_millis() as u64 {
+            next.paused = false;
+            next.status = "False".to_string();
+            next.reason = "Healthy".to_string();
+            next.message =
+                "brake conditions stayed clear for the hysteresis period; remediation resumed"
+                    .to_string();
+            next.clear_since_ms = None;
+        } else {
+            next.paused = true;
+            next.status = "True".to_string();
+            next.reason = "AwaitingStableRecovery".to_string();
+            let remaining = (clear_hold.as_millis() as u64 - held).div_ceil(1000);
+            next.message = format!(
+                "brake conditions cleared; remediation resumes after {remaining}s of stable recovery"
+            );
+            next.clear_since_ms = Some(since);
+        }
+    } else {
+        next.paused = false;
+        next.status = "False".to_string();
+        next.reason = "Healthy".to_string();
+        next.message = "remediation safety brake is not engaged".to_string();
+        next.active_reasons.clear();
+        next.clear_since_ms = None;
+    }
+    if next.paused != was_paused {
+        next.last_transition_ms = now_ms;
+    }
+    next
+}
+
+/// Extracts `host:port` from `host:port`, `http://host:port/path`, or `https://host[:port]/path`.
+pub fn probe_socket_target(target: &str) -> Result<String, String> {
+    let t = target.trim();
+    if t.is_empty() {
+        return Err("empty probe target".to_string());
+    }
+    let (rest, default_port) = if let Some(r) = t.strip_prefix("http://") {
+        (r, Some("80"))
+    } else if let Some(r) = t.strip_prefix("https://") {
+        (r, Some("443"))
+    } else {
+        (t, None)
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(format!("invalid probe target '{target}'"));
+    }
+    let has_port = if authority.starts_with('[') {
+        authority
+            .rsplit_once(']')
+            .is_some_and(|(_, tail)| tail.starts_with(':'))
+    } else {
+        authority.matches(':').count() == 1
+    };
+    if has_port {
+        Ok(authority.to_string())
+    } else if let Some(port) = default_port {
+        Ok(format!("{authority}:{port}"))
+    } else {
+        Err(format!(
+            "invalid probe target '{target}' (expected host:port or http(s):// URL)"
+        ))
+    }
+}
+
+/// Checks whether the control plane itself can open a TCP connection to `target`.
+pub async fn probe_reachability(target: &str, timeout: Duration) -> ProbeResult {
+    let now = current_time_ms();
+    let addr = match probe_socket_target(target) {
+        Ok(a) => a,
+        Err(e) => {
+            return ProbeResult {
+                target: target.to_string(),
+                reachable: false,
+                checked_ms: now,
+                error: Some(e),
+            };
+        }
+    };
+    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr.as_str())).await {
+        Ok(Ok(_)) => ProbeResult {
+            target: target.to_string(),
+            reachable: true,
+            checked_ms: current_time_ms(),
+            error: None,
+        },
+        Ok(Err(e)) => ProbeResult {
+            target: target.to_string(),
+            reachable: false,
+            checked_ms: current_time_ms(),
+            error: Some(e.to_string()),
+        },
+        Err(_) => ProbeResult {
+            target: target.to_string(),
+            reachable: false,
+            checked_ms: current_time_ms(),
+            error: Some(format!("timed out after {}s", timeout.as_secs())),
+        },
+    }
+}
+
+static BRAKE_PAUSED_GAUGE: LazyLock<Mutex<(u8, String)>> =
+    LazyLock::new(|| Mutex::new((0, "none".to_string())));
+
+fn record_brake_metric(state: &RemediationBrakeState) {
+    let reason = if state.paused {
+        state
+            .active_reasons
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "awaiting_stable_recovery".to_string())
+    } else {
+        "none".to_string()
+    };
+    *BRAKE_PAUSED_GAUGE.lock() = (u8::from(state.paused), reason);
+}
+
+/// Emits a cluster-scoped Kubernetes `v1/Event` for brake transitions.
+fn emit_brake_event(store: &Store, event_type: &str, reason: &str, message: &str, ts: &str) {
+    let now_ms = current_time_ms();
+    let name = format!("tachyk-remediation-brake-{now_ms}");
+    let ev = json!({
+        "apiVersion": "v1",
+        "kind": "Event",
+        "metadata": {
+            "name": name,
+            "namespace": "default",
+            "creationTimestamp": ts,
+        },
+        "involvedObject": {
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "name": "kube-system",
+        },
+        "reason": reason,
+        "message": message,
+        "type": event_type,
+        "source": { "component": "tachyk-node-remediation" },
+        "firstTimestamp": ts,
+        "lastTimestamp": ts,
+        "count": 1,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&ev) {
+        let _ = store.put(format!("k8s/v1/events/default/{name}"), bytes);
+    }
+}
+
+impl NodeRemediationController {
+    /// Collects the current brake observation from the store.
+    pub fn observe_brake(
+        &self,
+        store: &Store,
+        now_ms: u64,
+        probe: Option<ProbeResult>,
+    ) -> BrakeObservation {
+        let mut total_nodes = 0;
+        let mut unhealthy = Vec::new();
+        for entry in store.list_prefix(b"k8s/v1/nodes/_cluster/") {
+            let key = String::from_utf8_lossy(&entry.key);
+            let Some(name) = key.strip_prefix("k8s/v1/nodes/_cluster/") else {
+                continue;
+            };
+            let Ok(obj) = serde_json::from_slice::<Value>(&entry.value) else {
+                continue;
+            };
+            total_nodes += 1;
+            if node_not_ready_or_stale(store, name, &obj, self.config.heartbeat_timeout, now_ms) {
+                unhealthy.push(name.to_string());
+            }
+        }
+        unhealthy.sort();
+        let raft = store
+            .get(REMEDIATION_RAFT_VIEW_KEY.as_bytes())
+            .and_then(|e| serde_json::from_slice::<RaftHealthView>(&e.value).ok());
+        BrakeObservation {
+            total_nodes,
+            unhealthy_nodes: unhealthy,
+            raft,
+            probe,
+        }
+    }
+
+    /// Evaluates the safety brake, persists its state, and emits transition events.
+    pub fn evaluate_brake_at(
+        &self,
+        store: &Store,
+        now_ms: u64,
+        ts_rfc3339: &str,
+        probe: Option<ProbeResult>,
+    ) -> RemediationBrakeState {
+        let obs = self.observe_brake(store, now_ms, probe);
+        let reasons = brake_trip_reasons(&self.config.max_unhealthy, &obs);
+        let prev = load_brake_state(store).unwrap_or_default();
+        let next = next_brake_state(&prev, &obs, reasons, self.config.brake_clear_hold, now_ms);
+        if next.paused != prev.paused {
+            if next.paused {
+                emit_brake_event(
+                    store,
+                    "Warning",
+                    "RemediationPaused",
+                    &next.message,
+                    ts_rfc3339,
+                );
+            } else {
+                emit_brake_event(
+                    store,
+                    "Normal",
+                    "RemediationResumed",
+                    &next.message,
+                    ts_rfc3339,
+                );
+            }
+        } else if next.paused
+            && next.reason != prev.reason
+            && next.reason != "AwaitingStableRecovery"
+        {
+            emit_brake_event(
+                store,
+                "Warning",
+                "RemediationPaused",
+                &next.message,
+                ts_rfc3339,
+            );
+        }
+        save_brake_state(store, &next);
+        record_brake_metric(&next);
+        next
+    }
+}
+
 /// Spawns the background Node Health Projector + Automatic Node Remediation controller loop.
 pub fn spawn_node_remediation_controller(
     store: Arc<Store>,
@@ -1553,6 +2052,15 @@ pub fn spawn_node_remediation_controller(
                     }
                     if controller.config().enabled {
                         let now_ms = current_time_ms();
+                        let probe = match controller.config().probe_target.as_deref() {
+                            Some(target) if !target.trim().is_empty() => {
+                                Some(probe_reachability(target, Duration::from_secs(3)).await)
+                            }
+                            _ => None,
+                        };
+                        // Always reconcile: while the brake is paused, reconcile_node_at blocks
+                        // every disruptive stage but still handles recovery of healthy nodes.
+                        let _ = controller.evaluate_brake_at(&store, now_ms, &ts, probe);
                         let _ = controller.reconcile_all_at(&store, now_ms, &ts);
                     }
                 }
@@ -1616,6 +2124,16 @@ pub fn render_prometheus_metrics() -> String {
             count
         );
     }
+
+    let (paused, reason) = BRAKE_PAUSED_GAUGE.lock().clone();
+    out.push_str("# HELP tachyk_remediation_paused 1 if automatic node remediation is paused by the safety brake, 0 otherwise.\n");
+    out.push_str("# TYPE tachyk_remediation_paused gauge\n");
+    let _ = writeln!(
+        out,
+        r#"tachyk_remediation_paused{{reason="{}"}} {}"#,
+        escape_label(&reason),
+        paused
+    );
 
     out
 }
@@ -1992,5 +2510,207 @@ mod tests {
         let prom = render_prometheus_metrics();
         assert!(prom.contains("tachyk_node_remediations_total"));
         assert!(prom.contains("tachyk_node_remediation_blocked_total"));
+    }
+
+    fn obs(total: usize, unhealthy: usize) -> BrakeObservation {
+        BrakeObservation {
+            total_nodes: total,
+            unhealthy_nodes: (0..unhealthy).map(|i| format!("n{i}")).collect(),
+            raft: None,
+            probe: None,
+        }
+    }
+
+    #[test]
+    fn brake_default_percent_threshold_and_count_floor() {
+        let d = MaxUnavailable::Percent(30);
+        // Single node failure never trips the brake, even in small clusters.
+        assert!(brake_trip_reasons(&d, &obs(1, 1)).is_empty());
+        assert!(brake_trip_reasons(&d, &obs(3, 1)).is_empty());
+        assert!(brake_trip_reasons(&d, &obs(10, 1)).is_empty());
+        // Two of three is more than 30%.
+        assert_eq!(
+            brake_trip_reasons(&d, &obs(3, 2)),
+            vec!["too_many_unhealthy_nodes".to_string()]
+        );
+        // Exactly 30% does not trip (threshold is "more than"), below the count floor.
+        assert!(brake_trip_reasons(&d, &obs(10, 2)).is_empty());
+        // Three or more at once always trips in percentage mode.
+        assert_eq!(brake_trip_reasons(&d, &obs(20, 3)).len(), 1);
+        assert_eq!(brake_trip_reasons(&d, &obs(10, 4)).len(), 1);
+    }
+
+    #[test]
+    fn brake_count_threshold() {
+        let c = MaxUnavailable::Count(2);
+        assert!(brake_trip_reasons(&c, &obs(5, 1)).is_empty());
+        assert_eq!(brake_trip_reasons(&c, &obs(5, 2)).len(), 1);
+        // Count 0 disables the unhealthy-fraction check.
+        assert!(brake_trip_reasons(&MaxUnavailable::Count(0), &obs(5, 5)).is_empty());
+    }
+
+    #[test]
+    fn brake_raft_and_probe_reasons() {
+        let d = MaxUnavailable::Percent(30);
+        let mut o = obs(3, 0);
+        o.raft = Some(RaftHealthView {
+            mode: "raft".into(),
+            role: "candidate".into(),
+            has_leader: false,
+            has_quorum: false,
+            updated_ms: 0,
+        });
+        assert_eq!(
+            brake_trip_reasons(&d, &o),
+            vec![
+                "raft_leader_missing".to_string(),
+                "raft_quorum_lost".to_string()
+            ]
+        );
+        o.raft = Some(RaftHealthView {
+            mode: "standalone".into(),
+            role: "standalone".into(),
+            has_leader: true,
+            has_quorum: true,
+            updated_ms: 0,
+        });
+        assert!(brake_trip_reasons(&d, &o).is_empty());
+        o.probe = Some(ProbeResult {
+            target: "probe.example:443".into(),
+            reachable: false,
+            checked_ms: 0,
+            error: Some("unreachable".into()),
+        });
+        assert_eq!(
+            brake_trip_reasons(&d, &o),
+            vec!["control_plane_probe_failed".to_string()]
+        );
+    }
+
+    #[test]
+    fn brake_hysteresis_engages_immediately_and_releases_after_hold() {
+        let hold = Duration::from_secs(60);
+        let clear = obs(4, 0);
+        let bad = obs(4, 3);
+        let trip = vec!["too_many_unhealthy_nodes".to_string()];
+        let s0 = RemediationBrakeState::default();
+        let s1 = next_brake_state(&s0, &bad, trip.clone(), hold, 1_000);
+        assert!(s1.paused);
+        assert_eq!(s1.status, "True");
+        assert_eq!(s1.reason, "TooManyUnhealthyNodes");
+        // Conditions clear, but hold not elapsed: stays paused.
+        let s2 = next_brake_state(&s1, &clear, vec![], hold, 2_000);
+        assert!(s2.paused);
+        assert_eq!(s2.reason, "AwaitingStableRecovery");
+        let s3 = next_brake_state(&s2, &clear, vec![], hold, 2_000 + 59_000);
+        assert!(s3.paused);
+        // Relapse during the hold restarts the hold timer.
+        let s4 = next_brake_state(&s3, &bad, trip.clone(), hold, 70_000);
+        assert!(s4.paused);
+        assert_eq!(s4.clear_since_ms, None);
+        let s5 = next_brake_state(&s4, &clear, vec![], hold, 80_000);
+        assert!(s5.paused);
+        let s6 = next_brake_state(&s5, &clear, vec![], hold, 140_000);
+        assert!(!s6.paused);
+        assert_eq!(s6.status, "False");
+        assert_eq!(s6.reason, "Healthy");
+    }
+
+    #[test]
+    fn probe_target_parsing() {
+        assert_eq!(probe_socket_target("10.0.0.1:443").unwrap(), "10.0.0.1:443");
+        assert_eq!(
+            probe_socket_target("https://probe.example/health").unwrap(),
+            "probe.example:443"
+        );
+        assert_eq!(
+            probe_socket_target("http://probe.example:8080/").unwrap(),
+            "probe.example:8080"
+        );
+        assert_eq!(probe_socket_target("[::1]:6443").unwrap(), "[::1]:6443");
+        assert!(probe_socket_target("probe.example").is_err());
+        assert!(probe_socket_target("").is_err());
+    }
+
+    fn node_unschedulable(store: &Store, name: &str) -> bool {
+        store
+            .get(format!("k8s/v1/nodes/_cluster/{name}").as_bytes())
+            .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+            .and_then(|v| v.pointer("/spec/unschedulable").and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn brake_blocks_remediation_when_many_nodes_fail_and_allows_single_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let cfg = NodeRemediationConfig {
+            enabled: true,
+            cooldown: Duration::ZERO,
+            max_unavailable: MaxUnavailable::Count(10),
+            brake_clear_hold: Duration::from_secs(30),
+            ..Default::default()
+        };
+        let ctrl = NodeRemediationController::new(cfg);
+
+        // Single failure in a four-node cluster: remediation proceeds.
+        for n in ["a", "b", "c"] {
+            seed_node(&store, n, false, true);
+        }
+        seed_node(&store, "d", false, false);
+        let b = ctrl.evaluate_brake_at(&store, 10_000, "2026-12-29T00:00:00Z", None);
+        assert!(!b.paused);
+        let out = ctrl.reconcile_all_at(&store, 10_000, "2026-12-29T00:00:00Z");
+        assert!(
+            out.iter()
+                .any(|o| o.node_name == "d" && o.current_stage == RemediationStage::Cordoned)
+        );
+        assert!(node_unschedulable(&store, "d"));
+
+        // Three of four nodes fail at once: brake engages, nothing is cordoned.
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = Store::open(dir2.path(), StoreConfig::default()).unwrap();
+        seed_node(&store2, "a", false, true);
+        for n in ["b", "c", "d"] {
+            seed_node(&store2, n, false, false);
+        }
+        let b = ctrl.evaluate_brake_at(&store2, 10_000, "2026-12-29T00:00:00Z", None);
+        assert!(b.paused);
+        assert_eq!(b.reason, "TooManyUnhealthyNodes");
+        assert_eq!(b.unhealthy_nodes, 3);
+        let out = ctrl.reconcile_all_at(&store2, 10_000, "2026-12-29T00:00:00Z");
+        assert_eq!(out.len(), 3);
+        assert!(
+            out.iter()
+                .all(|o| o.blocked_by == Some(RemediationBlockReason::SafetyBrake))
+        );
+        for n in ["b", "c", "d"] {
+            assert!(!node_unschedulable(&store2, n), "{n} must not be cordoned");
+        }
+        let events: Vec<Value> = store2
+            .list_prefix(b"k8s/v1/events/default/")
+            .iter()
+            .filter_map(|e| serde_json::from_slice(&e.value).ok())
+            .collect();
+        assert!(events.iter().any(|e| e["reason"] == "RemediationPaused"));
+        assert!(
+            render_prometheus_metrics()
+                .contains("tachyk_remediation_paused{reason=\"too_many_unhealthy_nodes\"} 1")
+        );
+
+        // Recovery: nodes healthy again, brake releases only after the hold.
+        for n in ["b", "c", "d"] {
+            seed_node(&store2, n, false, true);
+        }
+        let b = ctrl.evaluate_brake_at(&store2, 20_000, "2026-12-29T00:00:10Z", None);
+        assert!(b.paused);
+        let b = ctrl.evaluate_brake_at(&store2, 50_001, "2026-12-29T00:00:40Z", None);
+        assert!(!b.paused);
+        let events: Vec<Value> = store2
+            .list_prefix(b"k8s/v1/events/default/")
+            .iter()
+            .filter_map(|e| serde_json::from_slice(&e.value).ok())
+            .collect();
+        assert!(events.iter().any(|e| e["reason"] == "RemediationResumed"));
     }
 }

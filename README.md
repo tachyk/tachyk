@@ -322,7 +322,7 @@ cargo xtask docs-check  # documentation drift gate
 - [Gateway API L7 Ingress and ACME TLS](docs/gateway-api-acme.md) (built-in HTTP/1.1, HTTP/2, TLS SNI, WebSocket reverse proxy and automatic RFC 8555 ACME / Let's Encrypt TLS)
 - [Built-in Local-Path CSI and VolumeSnapshots](docs/storage.md)
 - [Node Agent and Runtime](docs/node-agent.md)
-- [Node Problem Detector and Automatic Node Remediation](docs/node-health-remediation.md) (built-in host/kernel/runtime/pressure monitoring, K8s `NodeCondition` + `Event` emission, PDB/Raft-quorum/max-unavailable/cooldown-guarded cordon -> drain -> self-heal -> cloud replacement)
+- [Node Problem Detector and Automatic Node Remediation](docs/node-health-remediation.md) (built-in host/kernel/runtime/pressure monitoring, K8s `NodeCondition` + `Event` emission, PDB/Raft-quorum/max-unavailable/cooldown-guarded cordon -> drain -> self-heal -> cloud replacement, safety brake that pauses remediation during mass node loss, Raft quorum loss, or control-plane partitions)
 - [OCI Registry Mirror and Air-Gap Image Bundles](docs/registry-mirror.md)
 - [Zero-Config NVIDIA CDI & GPU Scheduling](docs/gpu.md) (pure-Rust CDI spec parser, host GPU auto-detection, MIG profile discovery, time-slicing, OCI runtime injection, and Prometheus metrics)
 - [Autoscaling (Pod HPA and Cluster Node Autoscaler)](docs/autoscaling.md)
