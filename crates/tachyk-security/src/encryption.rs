@@ -113,12 +113,12 @@ impl CipherSuite {
 }
 
 /// 256-bit symmetric key material that is securely zeroized in memory on drop.
-pub struct SecretKeyBytes([u8; KEY_LEN]);
+pub struct SecretKeyBytes(tachyk_wal::secret_memory::SecretMemory);
 
 impl SecretKeyBytes {
     /// Creates a new zeroizing key wrapper and wipes the caller's stack copy.
     pub fn new(mut bytes: [u8; KEY_LEN]) -> Self {
-        let out = Self(bytes);
+        let out = Self(tachyk_wal::secret_memory::SecretMemory::from_slice(&bytes));
         zeroize_slice(&mut bytes);
         out
     }
@@ -164,30 +164,32 @@ impl SecretKeyBytes {
 
     #[inline]
     pub fn as_bytes(&self) -> &[u8; KEY_LEN] {
-        &self.0
+        self.0
+            .as_slice()
+            .try_into()
+            .expect("SecretKeyBytes storage always holds KEY_LEN bytes")
+    }
+
+    /// Backend that stores this key (`memfd-secret`, `mmap`, or `heap`).
+    pub fn backend(&self) -> tachyk_wal::secret_memory::SecretMemoryBackend {
+        self.0.backend()
     }
 
     /// Encodes the key as standard base64 for writing to a `0600` key file.
     pub fn to_base64(&self) -> String {
-        B64.encode(self.0)
+        B64.encode(self.as_bytes())
     }
 }
 
 impl Clone for SecretKeyBytes {
     fn clone(&self) -> Self {
-        Self(self.0)
+        Self(self.0.clone())
     }
 }
 
 impl fmt::Debug for SecretKeyBytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SecretKeyBytes([REDACTED])")
-    }
-}
-
-impl Drop for SecretKeyBytes {
-    fn drop(&mut self) {
-        zeroize_slice(&mut self.0);
     }
 }
 

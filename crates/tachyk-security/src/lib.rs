@@ -7,6 +7,7 @@ pub mod ktls;
 pub mod oidc;
 pub mod rbac;
 pub mod rotation;
+pub mod secret_signing;
 pub mod spiffe;
 
 pub use audit::AuditLogger;

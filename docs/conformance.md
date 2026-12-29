@@ -16,15 +16,23 @@ for `tachyk` and provides instructions for running the official CNCF
 
 ### Recorded full-cluster runs
 
-Both runs used `hydrophone` with `registry.k8s.io/conformance:v1.38.0`
+The recorded runs used `hydrophone` with `registry.k8s.io/conformance:v1.38.0`
 (`--conformance`, 467 `[Conformance]` specs out of 3,303 e2e specs).
 
-| Run | Date (UTC) | Cluster | tachyk build | Passed | Failed |
-| --- | --- | --- | --- | ---: | ---: |
-| Full suite | 2026-12-25 23:08 to 2026-12-26 00:30 | 3-node Scaleway `DEV1-L`, Ubuntu 24.04, VXLAN overlay | v0.4.0 | 467 | 0 |
-| Full suite | 2026-12-28 09:13 to 11:03 | 3-node Hetzner Cloud, Ubuntu 24.04, VXLAN overlay | development build with the fixes from [PR #80](https://github.com/tachyk/tachyk/pull/80) | 394 | 73 |
+<!-- conformance-history:start -->
+Recorded runs of `Kubernetes v1.38.0 [Conformance]` with `hydrophone` and `registry.k8s.io/conformance:v1.38.0`.
+This block is generated from [conformance-history.json](conformance-history.json) by
+`cargo xtask conformance-report`; do not edit it by hand.
 
-The 28 December 2026 run is the latest complete run on record. Conformance fixes
+| # | Date (UTC) | Commit | tachyk build | Cluster | Passed | Failed | Skipped | Total |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| 1 | 2026-12-25 23:08 to 2026-12-26 00:30 | not recorded | v0.4.0 | 3-node Scaleway `DEV1-L`, Ubuntu 24.04, VXLAN overlay | 467 | 0 | 0 | 467 |
+| 2 | 2026-12-28 09:13 to 11:03 | not recorded | development build with the fixes from [PR #80](https://github.com/tachyk/tachyk/pull/80) | 3-node Hetzner Cloud, Ubuntu 24.04, VXLAN overlay | 394 | 73 | 0 | 467 |
+<!-- conformance-history:end -->
+
+When this history was first published, the 28 December 2026 run was the
+latest complete run on record; the generated table above always ends with the
+latest recorded run. Conformance fixes
 merged later on 28 December 2026 ([PR #82](https://github.com/tachyk/tachyk/pull/82),
 [#85](https://github.com/tachyk/tachyk/pull/85), [#89](https://github.com/tachyk/tachyk/pull/89),
 [#91](https://github.com/tachyk/tachyk/pull/91), [#92](https://github.com/tachyk/tachyk/pull/92),
@@ -35,6 +43,81 @@ preemption groups. No later complete run has been recorded.
 
 Passing conformance specs is not CNCF certification; tachyk is not a
 CNCF-certified Kubernetes distribution.
+
+## Automated conformance history
+
+The full-cluster history above is maintained by repository tooling instead of
+manual edits.
+
+### Recording a run
+
+`cargo xtask conformance-report` reads the JUnit XML report written by
+`hydrophone` (or by sonobuoy, which stores the same e2e JUnit format) and
+records the result:
+
+```bash
+cargo xtask conformance-report \
+  --junit ./conformance-results/junit_01.xml \
+  --commit "$(git rev-parse HEAD)" \
+  --version "development build" \
+  --date "2026-12-29 10:00 to 12:00" \
+  --infra "3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay"
+```
+
+Only test cases whose name contains `[Conformance]` are counted. A spec is
+failed when it has a `<failure>` or `<error>` element, skipped when it has a
+`<skipped>` element, and passed otherwise. The command then:
+
+- appends one record (date, commit, tachyk build, cluster description, passed,
+  failed, skipped, total, and the failed and skipped spec names) to
+  [conformance-history.json](conformance-history.json);
+- regenerates the history block between the `conformance-history` markers and
+  the full-cluster rows of the verification summary in this document, with the
+  failed and skipped spec names of each run in collapsed `<details>` lists.
+
+Recording the same commit, date, and result twice does not add a duplicate.
+`--dry-run` writes previews to `target/conformance-report/` (or `--out-dir`)
+without touching the repository files. `--check` fails when this document and
+the history file disagree, and `cargo xtask check` runs it. `--render`
+regenerates this document from the history file.
+
+### Scheduled runs
+
+The `conformance-history` workflow
+([`.github/workflows/conformance-history.yml`](../.github/workflows/conformance-history.yml))
+runs the full suite once a week (Sunday 03:17 UTC), on every pushed release tag
+(`v*`), and on manual dispatch:
+
+1. It builds `tachyk` from the checked-out commit.
+2. `cargo xtask conformance-lab provision` creates a temporary SSH key and
+   three Hetzner Cloud servers (shared-CPU `cpx32`, Ubuntu 24.04), all labeled
+   `tachyk-conformance=<run id>`.
+3. `cargo xtask conformance-lab run` installs the build, starts one control
+   plane and two workers with the VXLAN overlay, waits for three Ready nodes,
+   checks DNS with a preflight pod, and runs `hydrophone --conformance` with
+   `registry.k8s.io/conformance:v1.38.0`.
+4. `cargo xtask conformance-lab collect` downloads `junit_01.xml`, `e2e.log`,
+   and the hydrophone log, which are uploaded as workflow artifacts.
+5. `cargo xtask conformance-report` records the result. When the result
+   (counts and failed or skipped spec names) differs from the latest recorded
+   run, the workflow pushes a `docs/conformance-history-*` branch and opens a
+   pull request against `main`. When the result is unchanged, no pull request
+   is opened.
+6. `cargo xtask conformance-lab cleanup` always runs, including after failures
+   or cancellation. It deletes every server and SSH key with this run's label
+   through the Hetzner API and fails if any remain.
+
+A manual dispatch with `dry_run` enabled (the default for manual runs) creates
+no servers. It feeds the committed fixture
+`xtask/fixtures/junit_conformance_fixture.xml` through the report command in
+`--dry-run` mode and never opens a pull request.
+
+Required configuration:
+
+| Name | Kind | Purpose |
+| --- | --- | --- |
+| `HCLOUD_TOKEN` | Repository secret | Hetzner Cloud API token with read and write access, used to create and delete the temporary cluster. |
+| `GITHUB_TOKEN` | Built-in token | Pushes the docs branch and opens the pull request. The repository setting "Allow GitHub Actions to create and approve pull requests" must be enabled. |
 
 ## Measured Test Categories
 

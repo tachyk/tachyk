@@ -1,3 +1,6 @@
+// The cluster tests use a multi-threaded runtime, as the server does. Raft nodes perform
+// synchronous disk writes, so on a single-threaded runtime a slow write by one node blocks
+// heartbeats and network traffic for every other node in the same test cluster.
 use bytes::Bytes;
 use std::collections::BTreeMap;
 use std::fs;
@@ -288,7 +291,7 @@ async fn propose_durable_put(node: &Arc<RaftNode>, key: &str, value: &str) {
     .unwrap_or_else(|e| panic!("durable propose for {key} failed: {e}"));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ha_3node_leader_kill_reelection_rpo_zero_and_rejoin() {
     let mut nodes = spawn_cluster(3, None);
     let all_idx = [0usize, 1, 2];
@@ -347,7 +350,7 @@ async fn ha_3node_leader_kill_reelection_rpo_zero_and_rejoin() {
     shutdown_all(nodes).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ha_5node_dual_node_failure_rpo_zero_and_catchup() {
     let mut nodes = spawn_cluster(5, None);
     let all_idx = [0usize, 1, 2, 3, 4];
@@ -412,7 +415,7 @@ async fn ha_5node_dual_node_failure_rpo_zero_and_catchup() {
     shutdown_all(nodes).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ha_5node_network_partition_split_brain_safety_and_convergence() {
     let nodes = spawn_cluster(5, None);
     let all_idx = [0usize, 1, 2, 3, 4];

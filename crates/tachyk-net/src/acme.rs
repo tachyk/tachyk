@@ -401,7 +401,8 @@ pub fn certified_key_from_pem(
     }
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
         .map_err(|e| AcmeError::Cert(format!("invalid private key PEM: {e}")))?;
-    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
+    let provider = tachyk_security::fips::active_crypto_provider();
+    let signing_key = tachyk_security::secret_signing::load_private_key(&provider, key)
         .map_err(|e| AcmeError::Crypto(format!("unsupported private key: {e}")))?;
     Ok(Arc::new(CertifiedKey::new(certs, signing_key)))
 }

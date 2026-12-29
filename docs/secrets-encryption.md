@@ -10,7 +10,7 @@
    ```text
    tachyk:enc:v1:<provider>:<key_id>:<cipher>:<b64_wrapped_dek>:<b64_nonce>:<b64_ciphertext>
    ```
-4. **Memory hygiene**: All 256-bit DEK and KEK buffers (`SecretKeyBytes`) are securely zeroized on drop using volatile writes and a `SeqCst` compiler fence.
+4. **Memory hygiene**: All 256-bit DEK and KEK buffers (`SecretKeyBytes`) are held in hardened secret memory (`memfd_secret(2)` pages when available, otherwise `mlock`ed `MADV_DONTDUMP` memory, which is weaker because it remains in the kernel direct map; the fallback is logged once and reported by `tachyk doctor`) and securely zeroized on drop (see [kernel tuning](kernel-tuning.md#10-memfd_secret-key-storage-roadmap-34)).
 5. **Pluggable `KmsProvider` backends**:
    - `LocalKekProvider`: Multi-key in-process KEK provider loaded from a standalone key file or a Kubernetes `EncryptionConfiguration` YAML/JSON file.
    - `KmsV2UnixSocketProvider`: Kubernetes KMS v2 compatible Unix domain socket provider with health checks (`status`) and a bounded zeroizing DEK cache.

@@ -74,6 +74,13 @@ struct Cli {
     #[arg(long, default_value = "localhost", global = true)]
     tls_server_name: String,
 
+    /// Storage for long-lived key material: auto, memfd-secret, or mmap (default: auto).
+    /// `auto` keeps keys in `memfd_secret(2)` pages removed from the kernel direct map when
+    /// the kernel supports it, and falls back to `mlock`ed anonymous memory excluded from
+    /// core dumps otherwise.
+    #[arg(long, global = true, value_name = "MODE")]
+    secret_memory: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -1143,6 +1150,12 @@ fn cni_settings_from_cli(
 fn main() {
     tachyk_security::install_default_crypto_provider();
     let cli = Cli::parse();
+    if let Some(mode) = cli.secret_memory.as_deref()
+        && let Err(err) = tachyk_wal::secret_memory::configure_secret_memory(mode)
+    {
+        eprintln!("error: {err}");
+        std::process::exit(2);
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

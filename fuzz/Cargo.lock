@@ -1629,9 +1629,11 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sha2",
+ "tachyk-wal",
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]
