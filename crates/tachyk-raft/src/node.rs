@@ -1,7 +1,7 @@
 use crate::model::{
     ClusterStatus, LogEntry, NodeId, PeerConfig, RaftCommand, RaftError, RaftSnapshot, Role,
 };
-use crate::rpc::{PeerTransport, RaftRpc, read_rpc_frame, write_rpc_frame};
+use crate::rpc::{PeerTransport, RaftRpc, read_rpc_frame_async, write_rpc_frame_async};
 use crate::storage::{HardState, RaftStorage};
 use bytes::Bytes;
 use parking_lot::Mutex as SyncMutex;
@@ -106,6 +106,8 @@ pub struct RaftNode {
     proposal_rx: tokio::sync::Mutex<Option<mpsc::Receiver<PendingProposal>>>,
     /// Optional test hook: when true, drops all outgoing/incoming peer RPCs (simulates network partition).
     isolated: AtomicBool,
+    /// Optional `io_uring` network receive reactor for incoming Raft peer connections.
+    io_uring_net: SyncMutex<Option<Arc<tachyk_api::IoUringNetReactor>>>,
 }
 
 enum BatchFate {
@@ -153,7 +155,13 @@ impl RaftNode {
             proposal_tx,
             proposal_rx: tokio::sync::Mutex::new(Some(proposal_rx)),
             isolated: AtomicBool::new(false),
+            io_uring_net: SyncMutex::new(None),
         }))
+    }
+
+    /// Attaches an optional `io_uring` network receive reactor for incoming peer RPC streams.
+    pub fn set_io_uring_net(&self, reactor: Option<Arc<tachyk_api::IoUringNetReactor>>) {
+        *self.io_uring_net.lock() = reactor;
     }
 
     pub fn node_id(&self) -> NodeId {
@@ -554,8 +562,13 @@ impl RaftNode {
                     biased;
                     _ = rpc_stop.recv() => break,
                     res = listener.accept() => {
-                        if let Ok((mut stream, _)) = res {
+                        if let Ok((stream, _)) = res {
                             kernel_tune::tune_tcp_stream(&stream);
+                            let uring = rpc_node.io_uring_net.lock().clone();
+                            let mut stream = tachyk_api::wrap_optional_tcp_stream(
+                                uring.as_deref(),
+                                stream,
+                            );
                             let n = Arc::clone(&rpc_node);
                             let mut conn_stop = conn_stop_tx.subscribe();
                             tokio::spawn(async move {
@@ -563,14 +576,15 @@ impl RaftNode {
                                     tokio::select! {
                                         biased;
                                         _ = conn_stop.recv() => break,
-                                        req = read_rpc_frame(&mut stream) => {
+                                        req = read_rpc_frame_async(&mut stream) => {
                                             match req {
                                                 Ok(msg) => {
+                                                    stream.rearm_quickack();
                                                     if n.isolated.load(Ordering::SeqCst) {
                                                         break;
                                                     }
                                                     let resp = n.handle_rpc(msg).await;
-                                                    if write_rpc_frame(&mut stream, &resp).await.is_err() {
+                                                    if write_rpc_frame_async(&mut stream, &resp).await.is_err() {
                                                         break;
                                                     }
                                                 }

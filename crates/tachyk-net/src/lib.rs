@@ -126,3 +126,5 @@ pub use xdp_nodeport::{
     detect_default_uplink_interface, rfc1624_csum_replace2, rfc1624_csum_replace4,
     xdp_nodeport_global_metrics,
 };
+
+pub use tachyk_api::io_uring_net;

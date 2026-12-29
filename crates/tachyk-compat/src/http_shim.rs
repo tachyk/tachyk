@@ -176,6 +176,8 @@ pub struct HttpShimConfig {
     pub enable_pod_mtls: bool,
     /// Built-in Automatic Node Remediation controller configuration.
     pub node_remediation: crate::node_remediation::NodeRemediationConfig,
+    /// Optional `io_uring` network receive reactor with provided buffer rings.
+    pub io_uring_net: Option<Arc<tachyk_net::io_uring_net::IoUringNetReactor>>,
 }
 
 impl Default for HttpShimConfig {
@@ -198,6 +200,7 @@ impl Default for HttpShimConfig {
             spiffe_ca: None,
             enable_pod_mtls: false,
             node_remediation: crate::node_remediation::NodeRemediationConfig::default(),
+            io_uring_net: None,
         }
     }
 }
@@ -1506,6 +1509,8 @@ impl ShimMetrics {
         out.push_str("# TYPE tachyk_process_open_fds gauge\n");
         let _ = writeln!(out, "tachyk_process_open_fds {}", self_m.open_fds);
 
+        out.push_str(&tachyk_net::io_uring_net::render_prometheus_metrics());
+
         let proxy_m = tachyk_net::proxy_forward_metrics();
         out.push_str("# HELP tachyk_proxy_forward_bytes_total Cumulative L4 proxy forwarded bytes by dataplane mode.\n");
         out.push_str("# TYPE tachyk_proxy_forward_bytes_total counter\n");
@@ -2139,6 +2144,7 @@ where
                     let st = Arc::clone(&state);
                     let explicit_acc = explicit_tls_acceptor.clone();
                     let auto_acc = auto_tls_acceptor.clone();
+                    let uring_net = st.config.io_uring_net.clone();
                     tokio::spawn(async move {
                         let mut builder = AutoConnBuilder::new(TokioExecutor::new());
                         builder
@@ -2149,7 +2155,11 @@ where
                             .max_concurrent_streams(1024)
                             .max_frame_size(64 * 1024);
                         if let Some(acc) = explicit_acc {
-                            if let Ok(tls_stream) = acc.accept(stream).await {
+                            let net_stream = tachyk_net::io_uring_net::wrap_optional_tcp_stream(
+                                uring_net.as_deref(),
+                                stream,
+                            );
+                            if let Ok(tls_stream) = acc.accept(net_stream).await {
                                 let peer_subject: Option<Arc<str>> = tls_stream
                                     .get_ref()
                                     .1
@@ -2177,8 +2187,12 @@ where
                                 stream.peek(&mut peek_buf).await,
                                 Ok(1) if peek_buf[0] == 0x16
                             );
+                            let net_stream = tachyk_net::io_uring_net::wrap_optional_tcp_stream(
+                                uring_net.as_deref(),
+                                stream,
+                            );
                             if is_tls {
-                                if let Ok(tls_stream) = auto_acc.accept(stream).await {
+                                if let Ok(tls_stream) = auto_acc.accept(net_stream).await {
                                     let peer_ip = peer_ip.clone();
                                     let svc = service_fn(move |req: Request<Incoming>| {
                                         let st = Arc::clone(&st);
@@ -2204,7 +2218,7 @@ where
                                     }
                                 });
                                 let _ = builder
-                                    .serve_connection_with_upgrades(TokioIo::new(stream), svc)
+                                    .serve_connection_with_upgrades(TokioIo::new(net_stream), svc)
                                     .await;
                             }
                         }

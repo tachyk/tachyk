@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tachyk_api::kernel_tune;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
@@ -406,7 +406,9 @@ pub fn decode_rpc(data: &[u8]) -> Result<RaftRpc, RaftError> {
     }
 }
 
-pub async fn read_rpc_frame(stream: &mut TcpStream) -> Result<RaftRpc, RaftError> {
+pub async fn read_rpc_frame_async<R: AsyncRead + Unpin>(
+    stream: &mut R,
+) -> Result<RaftRpc, RaftError> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_le_bytes(len_buf) as usize;
@@ -415,14 +417,26 @@ pub async fn read_rpc_frame(stream: &mut TcpStream) -> Result<RaftRpc, RaftError
     }
     let mut body = vec![0u8; len];
     stream.read_exact(&mut body).await?;
-    kernel_tune::set_tcp_quickack(stream);
     decode_rpc(&body)
 }
 
-pub async fn write_rpc_frame(stream: &mut TcpStream, msg: &RaftRpc) -> Result<(), RaftError> {
+pub async fn write_rpc_frame_async<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    msg: &RaftRpc,
+) -> Result<(), RaftError> {
     let raw = encode_rpc(msg);
     stream.write_all(&raw).await?;
     Ok(())
+}
+
+pub async fn read_rpc_frame(stream: &mut TcpStream) -> Result<RaftRpc, RaftError> {
+    let rpc = read_rpc_frame_async(stream).await?;
+    kernel_tune::set_tcp_quickack(stream);
+    Ok(rpc)
+}
+
+pub async fn write_rpc_frame(stream: &mut TcpStream, msg: &RaftRpc) -> Result<(), RaftError> {
+    write_rpc_frame_async(stream, msg).await
 }
 
 /// Sends a single RPC to an arbitrary Raft peer address (used by CLI membership commands).
