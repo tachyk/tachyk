@@ -42,6 +42,7 @@
   - `tachyk leave --node-id <u64> [--peer <existing-raft-addr>]`
 - Inspection and benchmarks:
   - `tachyk cluster status --addr <uds|tcp>`
+    - The leader reports a peer as `up` when it has recently received a response from that peer. Followers periodically probe their peers with read-only PreVote requests, which older releases also understand, so the status is accurate from any node. A peer is reported as `down` when no recent contact has been recorded (within `2 * election_timeout_max`, 600 ms by default). These probes do not affect elections, replication, or leader leases.
   - `tachyk bench-raft --addrs <addr1,addr2,addr3> [--write-ops 4000] [--read-ops 40000] [--threads 8]`
 
 ## 6. Verification
