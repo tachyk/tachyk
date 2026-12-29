@@ -90,7 +90,9 @@
         { "flag": "--cloud-provider", "doc": "Opt-in cloud provider integration (`none` or `openstack`; vendor-neutral default: `none`)." },
         { "flag": "--openstack-clouds-file", "doc": "Path to OpenStack `clouds.yaml` for Nova/Keystone lifecycle integration." },
         { "flag": "--openstack-cloud", "doc": "Cloud profile name inside OpenStack `clouds.yaml`." },
-        { "flag": "--openstack-region", "doc": "OpenStack region name override for Keystone service catalog discovery." }
+        { "flag": "--openstack-region", "doc": "OpenStack region name override for Keystone service catalog discovery." },
+        { "flag": "--remediation-max-unhealthy", "doc": "Safety brake: pause all automatic remediation when this many nodes (count or percentage, e.g. 3 or 30%) are simultaneously NotReady or stale; percentage mode also pauses at 3 or more nodes and never on a single node failure." },
+        { "flag": "--remediation-probe-target", "doc": "Safety brake: host:port or http(s) URL the control plane must be able to reach before remediating nodes (detects a partitioned control plane)." }
       ]
     },
     {
