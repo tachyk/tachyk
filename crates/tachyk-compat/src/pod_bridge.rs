@@ -4838,9 +4838,25 @@ pub(crate) fn enforce_pod_active_deadlines(
 /// from `pods/<ns>/<name>` and `pod_containers/<ns>/<name>` back into `k8s/v1/pods/<ns>/<name>`
 /// and triggers owning workload controllers (e.g. Jobs, ReplicaSets) to reconcile.
 fn mark_k8s_pod_failed_on_native_delete(store: &Store, ns: &str, name: &str) -> Option<Value> {
+    // If a replacement native pod already exists under the same key, this delete
+    // event belonged to an older incarnation and must not fail the new pod.
+    let native_key = format!("pods/{ns}/{name}");
+    if store.get(native_key.as_bytes()).is_some() {
+        return None;
+    }
     let k8s_key = format!("k8s/v1/pods/{ns}/{name}");
     let entry = store.get(k8s_key.as_bytes())?;
     let mut pod: Value = serde_json::from_slice(&entry.value).ok()?;
+    // An unbound Pending pod (e.g. freshly recreated by a ReplicaSet with the same
+    // deterministic name right before the old native pod key is deleted) has no
+    // backing native pod yet and must not be marked Failed.
+    let has_node = pod
+        .pointer("/spec/nodeName")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if !has_node {
+        return None;
+    }
     let phase = pod
         .pointer("/status/phase")
         .and_then(Value::as_str)
@@ -4906,7 +4922,6 @@ pub(crate) fn spawn_native_pod_status_projector(
 ) -> oneshot::Sender<()> {
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
     let mut watch_pods = store.watch(PODS_PREFIX.to_vec());
-    let mut watch_k8s_pods = store.watch(b"k8s/v1/pods/".to_vec());
     let mut watch_containers = store.watch(POD_CONTAINERS_PREFIX.as_bytes().to_vec());
     tokio::spawn(async move {
         let mut deadline_tick = tokio::time::interval(std::time::Duration::from_millis(500));
@@ -4928,26 +4943,6 @@ pub(crate) fn spawn_native_pod_status_projector(
                     }
                     if stale_tick_count.is_multiple_of(4) {
                         evict_pods_on_stale_nodes(&store, &endpoint_registry, &token_signer, api_port);
-                    }
-                }
-                res = watch_k8s_pods.recv() => {
-                    let Ok(ev) = res else {
-                        continue;
-                    };
-                    if ev.kind == WatchEventKind::Delete
-                        && let Ok(k) = std::str::from_utf8(&ev.key)
-                        && let Some(rest) = k.strip_prefix("k8s/v1/pods/")
-                        && let Some((ns, _name)) = rest.split_once('/')
-                    {
-                        let ts = now_rfc3339();
-                        crate::policy_resources::reconcile_pdbs_in_namespace(&store, ns);
-                        crate::controllers::reconcile_rc_and_rs_in_namespace(
-                            &store,
-                            &endpoint_registry,
-                            ns,
-                            &ts,
-                        );
-                        schedule_pending_pods(&store, &token_signer, api_port);
                     }
                 }
                 res = watch_pods.recv() => {
@@ -4980,26 +4975,40 @@ pub(crate) fn spawn_native_pod_status_projector(
                         && let Ok(k) = std::str::from_utf8(&ev.key)
                         && let Some(rest) = k.strip_prefix("pods/")
                         && let Some((ns, name)) = rest.split_once('/')
-                        && let Some(k8s_pod) =
-                            mark_k8s_pod_failed_on_native_delete(&store, ns, name)
                     {
                         let ts = now_rfc3339();
-                        crate::networking::on_pod_changed(
-                            &store,
-                            &endpoint_registry,
-                            ns,
-                            &k8s_pod,
-                            &ts,
-                        );
-                        crate::policy_resources::reconcile_pdbs_in_namespace(&store, ns);
-                        crate::controllers::reconcile_on_pod_event(
-                            &store,
-                            &endpoint_registry,
-                            ns,
-                            &k8s_pod,
-                            &ts,
-                        );
-                        schedule_pending_pods(&store, &token_signer, api_port);
+                        if let Some(k8s_pod) =
+                            mark_k8s_pod_failed_on_native_delete(&store, ns, name)
+                        {
+                            crate::networking::on_pod_changed(
+                                &store,
+                                &endpoint_registry,
+                                ns,
+                                &k8s_pod,
+                                &ts,
+                            );
+                            crate::policy_resources::reconcile_pdbs_in_namespace(&store, ns);
+                            crate::controllers::reconcile_on_pod_event(
+                                &store,
+                                &endpoint_registry,
+                                ns,
+                                &k8s_pod,
+                                &ts,
+                            );
+                            schedule_pending_pods(&store, &token_signer, api_port);
+                        } else if store
+                            .get(format!("k8s/v1/pods/{ns}/{name}").as_bytes())
+                            .is_none()
+                        {
+                            crate::policy_resources::reconcile_pdbs_in_namespace(&store, ns);
+                            crate::controllers::reconcile_rc_and_rs_in_namespace(
+                                &store,
+                                &endpoint_registry,
+                                ns,
+                                &ts,
+                            );
+                            schedule_pending_pods(&store, &token_signer, api_port);
+                        }
                     }
                 }
                 res = watch_containers.recv() => {
@@ -7699,5 +7708,63 @@ mod tests {
         assert_eq!(hp.kind, "hostPath");
         assert_eq!(hp.host_path.as_deref(), Some("/etc/hosts"));
         assert_eq!(hp.host_path_type.as_deref(), Some("FileOrCreate"));
+    }
+    #[test]
+    fn native_pod_delete_does_not_fail_unbound_or_rebound_replacement_k8s_pod() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+
+        // Case 1: Fresh unbound Pending replacement pod recreated with the same name
+        // after k8s/v1/pods/ was deleted and before pods/ delete event is processed.
+        let pending_replacement = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "web-0", "namespace": "default" },
+            "spec": { "containers": [{ "name": "web", "image": "busybox" }] },
+            "status": { "phase": "Pending" }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/default/web-0".to_vec(),
+                serde_json::to_vec(&pending_replacement).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            mark_k8s_pod_failed_on_native_delete(&store, "default", "web-0").is_none(),
+            "unbound Pending pod must not be marked Failed on stale native delete"
+        );
+        let stored: Value =
+            serde_json::from_slice(&store.get(b"k8s/v1/pods/default/web-0").unwrap().value)
+                .unwrap();
+        assert_eq!(stored["status"]["phase"], "Pending");
+
+        // Case 2: Replacement pod already bound and backed by a live native pod key.
+        let bound_replacement = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "web-1", "namespace": "default" },
+            "spec": { "nodeName": "node-2", "containers": [{ "name": "web", "image": "busybox" }] },
+            "status": { "phase": "Running" }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/default/web-1".to_vec(),
+                serde_json::to_vec(&bound_replacement).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(b"pods/default/web-1".to_vec(), b"live-native-pod".to_vec())
+            .unwrap();
+        assert!(
+            mark_k8s_pod_failed_on_native_delete(&store, "default", "web-1").is_none(),
+            "pod with a live native key must not be marked Failed on stale delete"
+        );
+
+        // Case 3: Genuine native pod removal while K8s pod is still bound -> Failed.
+        store.delete(b"pods/default/web-1").unwrap();
+        let failed = mark_k8s_pod_failed_on_native_delete(&store, "default", "web-1")
+            .expect("bound pod with missing native key should transition to Failed");
+        assert_eq!(failed["status"]["phase"], "Failed");
+        assert_eq!(failed["status"]["reason"], "NativePodDeleted");
     }
 }
