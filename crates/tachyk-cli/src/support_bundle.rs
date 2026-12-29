@@ -282,6 +282,7 @@ async fn build_bundle(opts: &SupportBundleOptions) -> Result<(Vec<u8>, Manifest)
     let doctor_opts = DoctorOptions {
         format: "json".to_string(),
         data_dir: opts.data_dir.clone(),
+        addr: None,
         api: opts.api.clone(),
         strict: false,
         tls_ca: opts.tls_ca.clone(),

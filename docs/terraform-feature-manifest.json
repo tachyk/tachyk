@@ -27,6 +27,7 @@
         { "flag": "--node-id", "doc": "Raft node ID (enables multi-node HA Raft mode when set with --raft-addr)." },
         { "flag": "--raft-addr", "doc": "TCP listen address for Raft peer-to-peer consensus RPCs (host:port)." },
         { "flag": "--peers", "doc": "Comma-separated Raft peers in id=host:port format (e.g. 1=127.0.0.1:7501,2=127.0.0.1:7502,3=127.0.0.1:7503)." },
+        { "flag": "--failure-domain", "doc": "Failure domain (zone, site, or rack) of this control-plane server, recorded in the Raft member metadata and as the node label topology.kubernetes.io/zone. Falls back to TACHYK_FAILURE_DOMAIN or <data-dir>/failure-domain; never queried from a cloud metadata service." },
         { "flag": "--tls-client-ca", "doc": "Client CA PEM file to verify mTLS client certificates." },
         { "flag": "--rbac", "doc": "Enable built-in in-memory RBAC enforcement (default admin + viewer roles)." },
         { "flag": "--audit-log", "doc": "Path to non-blocking JSONL security audit log." },
@@ -244,7 +245,8 @@
         { "flag": "--npd-disk-pressure-pct", "doc": "Disk usage percentage threshold triggering DiskPressure (0..=100)." },
         { "flag": "--npd-memory-pressure-pct", "doc": "Memory usage percentage threshold triggering MemoryPressure (0..=100)." },
         { "flag": "--npd-pid-pressure-pct", "doc": "PID usage percentage threshold triggering PIDPressure (0..=100)." },
-        { "flag": "--npd-oom-burst-threshold", "doc": "Number of OOM kills within the sliding window triggering FrequentOOM." }
+        { "flag": "--npd-oom-burst-threshold", "doc": "Number of OOM kills within the sliding window triggering FrequentOOM." },
+        { "flag": "--failure-domain", "doc": "Failure domain (zone, site, or rack) of this node, stored as the node label topology.kubernetes.io/zone. Falls back to TACHYK_FAILURE_DOMAIN; never queried from a cloud metadata service." }
       ]
     },
     {
@@ -327,7 +329,8 @@
         { "flag": "--npd-oom-burst-threshold", "doc": "Number of OOM kills within the sliding window triggering FrequentOOM." },
         { "flag": "--peer", "doc": "Existing Raft cluster peer address (host:port) to send the join RPC to." },
         { "flag": "--node-id", "doc": "Unique numeric Raft node ID for the joining node." },
-        { "flag": "--raft-addr", "doc": "Raft listen address of the joining node (defaults to <node-ip>:<7500+node_id>)." }
+        { "flag": "--raft-addr", "doc": "Raft listen address of the joining node (defaults to <node-ip>:<7500+node_id>)." },
+        { "flag": "--failure-domain", "doc": "Failure domain (zone, site, or rack) of this node, stored as the node label topology.kubernetes.io/zone and, for Raft voters, in the Raft member metadata. Falls back to TACHYK_FAILURE_DOMAIN or <data-dir>/failure-domain; never queried from a cloud metadata service." }
       ]
     },
     {
@@ -367,7 +370,9 @@
     {
       "name": "status",
       "doc": "Show store, WAL, snapshot, and recovery status.",
-      "flags": []
+      "flags": [
+        { "flag": "--format", "doc": "Output format: text | json. JSON adds named conditions (RaftQuorum, VotersSpreadAcrossFailureDomains, NodesReady, CertificatesValid)." }
+      ]
     },
     {
       "name": "snapshot",

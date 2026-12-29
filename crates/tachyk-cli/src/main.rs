@@ -9,6 +9,7 @@ mod dev_cli;
 mod doctor_baseline;
 mod doctor_cli;
 mod dr_cli;
+mod failure_domain;
 mod migrate_cli;
 mod net_cli;
 mod playground_cli;
@@ -147,6 +148,9 @@ enum Commands {
         /// Comma-separated Raft peers in id=host:port format (e.g. 1=127.0.0.1:7501,2=127.0.0.1:7502,3=127.0.0.1:7503).
         #[arg(long, default_value = "")]
         peers: String,
+        /// Failure domain (zone, site, or rack) of this control-plane server, recorded in the Raft member metadata and as the node label topology.kubernetes.io/zone. Falls back to TACHYK_FAILURE_DOMAIN or <data-dir>/failure-domain; never queried from a cloud metadata service.
+        #[arg(long, value_name = "DOMAIN")]
+        failure_domain: Option<String>,
 
         /// Client CA PEM file to verify mTLS client certificates.
         #[arg(long)]
@@ -548,6 +552,9 @@ enum Commands {
         /// Number of OOM kills within the sliding window triggering FrequentOOM.
         #[arg(long, env = "TACHYK_NPD_OOM_BURST_THRESHOLD", default_value_t = 3)]
         npd_oom_burst_threshold: u64,
+        /// Failure domain (zone, site, or rack) of this node, stored as the node label topology.kubernetes.io/zone. Falls back to TACHYK_FAILURE_DOMAIN; never queried from a cloud metadata service.
+        #[arg(long, value_name = "DOMAIN", env = "TACHYK_FAILURE_DOMAIN")]
+        failure_domain: Option<String>,
     },
     /// Benchmark end-to-end Pod cold-start (Put -> Scheduled -> Agent Spawn -> Running -> Succeeded).
     BenchAgent {
@@ -732,6 +739,9 @@ enum Commands {
         /// Raft listen address of the joining node (defaults to <node-ip>:<7500+node_id>).
         #[arg(long)]
         raft_addr: Option<std::net::SocketAddr>,
+        /// Failure domain (zone, site, or rack) of this node, stored as the node label topology.kubernetes.io/zone and, for Raft voters, in the Raft member metadata. Falls back to TACHYK_FAILURE_DOMAIN or <data-dir>/failure-domain; never queried from a cloud metadata service.
+        #[arg(long, value_name = "DOMAIN", env = "TACHYK_FAILURE_DOMAIN")]
+        failure_domain: Option<String>,
     },
     /// Dynamically remove a voting node from a Raft cluster.
     Leave {
@@ -775,7 +785,11 @@ enum Commands {
         value_size: usize,
     },
     /// Show store, WAL, snapshot, and recovery status.
-    Status,
+    Status {
+        /// Output format: text | json. JSON adds named conditions (RaftQuorum, VotersSpreadAcrossFailureDomains, NodesReady, CertificatesValid).
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
     /// Persist an atomic snapshot and compact the WAL.
     Snapshot,
     /// Create, list, prune, and manage encrypted local or S3-compatible cluster backups (or PITR archive via --dest).
@@ -1038,6 +1052,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             node_id,
             raft_addr,
             peers,
+            failure_domain,
             tls_client_ca,
             rbac,
             audit_log,
@@ -1290,6 +1305,51 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
             let _ = std::io::stdout().flush();
 
+            if let Some(nid) = node_id {
+                let domain = failure_domain::resolve_failure_domain(
+                    failure_domain.as_deref(),
+                    Some(&cli.data_dir),
+                )?;
+                if let Some(domain) = domain {
+                    failure_domain::persist_failure_domain(&cli.data_dir, &domain)?;
+                    // The node agent registers the control-plane node as `hostname -f`;
+                    // fall back to the kernel hostname when that lookup fails.
+                    let node_name = std::process::Command::new("hostname")
+                        .arg("-f")
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .filter(|h| !h.is_empty())
+                        .or_else(|| {
+                            std::fs::read_to_string("/proc/sys/kernel/hostname")
+                                .ok()
+                                .map(|h| h.trim().to_string())
+                                .filter(|h| !h.is_empty())
+                        });
+                    failure_domain::spawn_member_metadata_publisher(
+                        bound.clone(),
+                        failure_domain::MemberMetadata {
+                            node_id: nid,
+                            failure_domain: Some(domain.clone()),
+                            node_name: node_name.clone(),
+                        },
+                    );
+                    if let Some(name) = node_name {
+                        let ep = bound.clone();
+                        tokio::spawn(async move {
+                            for _ in 0..120 {
+                                if failure_domain::label_node_zone(&ep, &name, &domain).await {
+                                    return;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            }
+                        });
+                    }
+                }
+            } else {
+                let _ = failure_domain;
+            }
             let (stop_tx, _) = tokio::sync::broadcast::channel::<()>(1);
             let mut bg_tasks = Vec::new();
             if scheduler {
@@ -1859,6 +1919,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             npd_memory_pressure_pct,
             npd_pid_pressure_pct,
             npd_oom_burst_threshold,
+            failure_domain,
         } => {
             agent_cli::set_node_problem_detector_cli(
                 tachyk_agent::node_problem_detector::NodeProblemDetectorConfig {
@@ -1898,19 +1959,40 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let addr = cli
                 .addr
                 .ok_or("--addr <uds|tcp> is required for tachyk agent")?;
-            agent_cli::run_agent_command(
-                addr,
-                node,
-                cpu_m,
-                mem_mib,
-                runtime,
-                work_dir,
-                heartbeat_ms,
-                durable,
-                seccomp,
-                landlock,
-            )
-            .await?;
+            let domain = failure_domain::resolve_failure_domain(failure_domain.as_deref(), None)?;
+            if let Some(domain) = domain {
+                let mut labels = std::collections::BTreeMap::new();
+                labels.insert(failure_domain::ZONE_LABEL.to_string(), domain);
+                agent_cli::run_agent_command_with_ip(
+                    addr,
+                    node,
+                    None,
+                    cpu_m,
+                    mem_mib,
+                    runtime,
+                    work_dir,
+                    heartbeat_ms,
+                    durable,
+                    seccomp,
+                    landlock,
+                    labels,
+                )
+                .await?;
+            } else {
+                agent_cli::run_agent_command(
+                    addr,
+                    node,
+                    cpu_m,
+                    mem_mib,
+                    runtime,
+                    work_dir,
+                    heartbeat_ms,
+                    durable,
+                    seccomp,
+                    landlock,
+                )
+                .await?;
+            }
         }
         Commands::BenchAgent {
             pods,
@@ -2012,7 +2094,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             peer,
             node_id,
             raft_addr,
+            failure_domain,
         } => {
+            let failure_domain = failure_domain::resolve_failure_domain(
+                failure_domain.as_deref(),
+                Some(&cli.data_dir),
+            )?;
             agent_cli::set_node_problem_detector_cli(
                 tachyk_agent::node_problem_detector::NodeProblemDetectorConfig {
                     enabled: node_problem_detector,
@@ -2074,6 +2161,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         .ok_or_else(|| format!("invalid --label '{item}': expected KEY=VALUE"))?;
                     parsed_labels.insert(k.to_string(), v.to_string());
                 }
+                if let Some(domain) = &failure_domain {
+                    parsed_labels.insert(failure_domain::ZONE_LABEL.to_string(), domain.clone());
+                }
                 agent_cli::run_agent_command_with_ip(
                     clean_addr,
                     effective_name,
@@ -2112,6 +2202,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         println!(
                             "joined node_id={node_id} raft_addr={member_addr} via peer={peer}"
                         );
+                        if let Some(domain) = &failure_domain {
+                            failure_domain::persist_failure_domain(&cli.data_dir, domain)?;
+                            println!(
+                                "failure domain {domain} saved to {}; the server publishes it as Raft member metadata when started with the same --data-dir",
+                                cli.data_dir
+                                    .join(failure_domain::FAILURE_DOMAIN_FILE)
+                                    .display()
+                            );
+                        }
                     }
                     tachyk_raft::rpc::RaftRpc::MembershipChangeResp {
                         ok: false, error, ..
@@ -2305,6 +2404,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let opts = doctor_cli::DoctorOptions {
                 format,
                 data_dir: explicit_data_dir(&cli.data_dir),
+                addr: cli.addr.clone(),
                 api,
                 strict,
                 tls_ca: cli.tls_ca.clone(),
@@ -2354,7 +2454,20 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             })
             .await?;
         }
-        Commands::Status => {
+        Commands::Status { format } => {
+            if format == "json" {
+                failure_domain::run_status_json(
+                    cli.addr.as_deref(),
+                    &cli.data_dir,
+                    explicit_data_dir(&cli.data_dir).is_some() || cli.addr.is_none(),
+                )
+                .await?;
+                return Ok(());
+            } else if format != "text" {
+                return Err(
+                    format!("unsupported --format '{format}' (expected 'text' or 'json')").into(),
+                );
+            }
             let (label, st) = if let Some(addr) = &cli.addr {
                 let mut client = Client::connect(&Endpoint::parse(addr)?).await?;
                 (addr.clone(), client.status().await?)
