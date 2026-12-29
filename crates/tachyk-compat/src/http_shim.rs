@@ -642,6 +642,190 @@ fn list_apiservice_api_groups(store: &Store) -> Vec<Value> {
         .collect()
 }
 
+fn convert_apiservice_discovery_resources(
+    group: &str,
+    version: &str,
+    list: &Value,
+) -> Option<Vec<Value>> {
+    let entries = list.get("resources")?.as_array()?;
+    let kind = |entry: &Value| {
+        json!({
+            "group": entry.get("group").and_then(Value::as_str).unwrap_or(group),
+            "version": entry.get("version").and_then(Value::as_str).unwrap_or(version),
+            "kind": entry.get("kind").and_then(Value::as_str).unwrap_or(""),
+        })
+    };
+    let mut resources = Vec::new();
+    for entry in entries {
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if name.contains('/') {
+            continue;
+        }
+        let mut resource = json!({
+            "resource": name,
+            "responseKind": kind(entry),
+            "scope": if entry.get("namespaced").and_then(Value::as_bool) == Some(true) {
+                "Namespaced"
+            } else {
+                "Cluster"
+            },
+            "verbs": entry.get("verbs").cloned().unwrap_or_else(|| json!([])),
+        });
+        if let Some(singular) = entry
+            .get("singularName")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            resource["singularResource"] = json!(singular);
+        }
+        for field in ["shortNames", "categories"] {
+            if let Some(value) = entry.get(field) {
+                resource[field] = value.clone();
+            }
+        }
+        let mut subresources = Vec::new();
+        for sub in entries {
+            if let Some((parent, sub_name)) = sub
+                .get("name")
+                .and_then(Value::as_str)
+                .and_then(|n| n.split_once('/'))
+                && parent == name
+            {
+                subresources.push(json!({
+                    "subresource": sub_name,
+                    "responseKind": kind(sub),
+                    "verbs": sub.get("verbs").cloned().unwrap_or_else(|| json!([])),
+                }));
+            }
+        }
+        if !subresources.is_empty() {
+            resource["subresources"] = Value::Array(subresources);
+        }
+        resources.push(resource);
+    }
+    Some(resources)
+}
+
+async fn append_apiservice_aggregated_discovery(store: &Arc<Store>, doc: &mut Value) {
+    let groups = list_apiservice_api_groups(store);
+    if groups.is_empty() {
+        return;
+    }
+    let Some(items) = doc.get_mut("items").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    for group_entry in groups {
+        let Some(group) = group_entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(versions) = group_entry.get("versions").and_then(Value::as_array) else {
+            continue;
+        };
+        for version_entry in versions {
+            let Some(version) = version_entry.get("version").and_then(Value::as_str) else {
+                continue;
+            };
+            let gv = format!("{group}/{version}");
+            if builtin_resource_list(&gv).is_some() {
+                continue;
+            }
+            let existing = items.iter().any(|item| {
+                item["metadata"]["name"].as_str() == Some(group)
+                    && item["versions"]
+                        .as_array()
+                        .is_some_and(|vs| vs.iter().any(|v| v["version"].as_str() == Some(version)))
+            });
+            if existing {
+                continue;
+            }
+            let Some((ns, name, port, ca)) = lookup_apiservice_backend(store, group, version)
+            else {
+                continue;
+            };
+            let key =
+                format!("k8s/apiregistration.k8s.io/v1/apiservices/_cluster/{version}.{group}");
+            let priority = store
+                .get(key.as_bytes())
+                .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok())
+                .and_then(|o| o["spec"]["versionPriority"].as_i64())
+                .unwrap_or(0);
+            let store = Arc::clone(store);
+            let group = group.to_string();
+            let version = version.to_string();
+            tasks.spawn(async move {
+                let path = format!("/apis/{group}/{version}");
+                let response = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    proxy_apiservice_request(
+                        &store,
+                        &ns,
+                        &name,
+                        port,
+                        ca.as_deref(),
+                        "GET",
+                        &path,
+                        None,
+                        Some("application/json"),
+                        &[],
+                    ),
+                )
+                .await;
+                let resources =
+                    match response {
+                        Ok(Ok((200, _, body))) => serde_json::from_slice::<Value>(&body)
+                            .ok()
+                            .and_then(|list| {
+                                convert_apiservice_discovery_resources(&group, &version, &list)
+                            }),
+                        _ => None,
+                    };
+                (group, version, priority, resources)
+            });
+        }
+    }
+    let mut by_group: std::collections::BTreeMap<String, Vec<(i64, String, Value)>> =
+        std::collections::BTreeMap::new();
+    while let Some(result) = tasks.join_next().await {
+        let Ok((group, version, priority, resources)) = result else {
+            continue;
+        };
+        let freshness = if resources.is_some() {
+            "Current"
+        } else {
+            "Stale"
+        };
+        let entry = json!({
+            "version": version,
+            "freshness": freshness,
+            "resources": resources.unwrap_or_default(),
+        });
+        by_group
+            .entry(group)
+            .or_default()
+            .push((priority, version, entry));
+    }
+    for (group, mut versions) in by_group {
+        versions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let versions = versions.into_iter().map(|(_, _, entry)| entry);
+        if let Some(existing) = items
+            .iter_mut()
+            .find(|item| item["metadata"]["name"].as_str() == Some(group.as_str()))
+        {
+            if let Some(vs) = existing.get_mut("versions").and_then(Value::as_array_mut) {
+                vs.extend(versions);
+            }
+        } else {
+            items.push(json!({
+                "metadata": { "name": group },
+                "versions": versions.collect::<Vec<_>>(),
+            }));
+        }
+    }
+}
+
 fn lookup_apiservice_backend(
     store: &Store,
     group: &str,
@@ -3461,7 +3645,8 @@ async fn dispatch_request(
             }
             "/apis" => {
                 if let Some((ver, ct)) = negotiate_aggregated_discovery(accept_header.as_deref()) {
-                    let v = build_aggregated_discovery_apis(&state.crds, ver);
+                    let mut v = build_aggregated_discovery_apis(&state.crds, ver);
+                    append_apiservice_aggregated_discovery(&state.store, &mut v).await;
                     return json_value_response_with_content_type(
                         StatusCode::OK,
                         ct,
@@ -14959,6 +15144,159 @@ Connection: close
 
         let _ = tx.send(());
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn aggregated_discovery_includes_apiservice_backend_resources() {
+        use base64::Engine as _;
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let bundle = tachyk_security::generate_cluster_tls_bundle(&[]).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(bundle.server_config);
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = backend.local_addr().unwrap().port();
+        let backend_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = backend.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tls.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request);
+                    assert!(text.starts_with("GET /apis/wardle.example.com/v1alpha1 HTTP/1.1"));
+                    assert!(text.contains("Accept: application/json"));
+                    let body = json!({
+                        "kind": "APIResourceList",
+                        "apiVersion": "v1",
+                        "groupVersion": "wardle.example.com/v1alpha1",
+                        "resources": [
+                            {"name":"flunders","singularName":"flunder","namespaced":true,
+                             "kind":"Flunder","verbs":["get","list","create"],"shortNames":["fl"]},
+                            {"name":"flunders/status","namespaced":true,
+                             "kind":"Flunder","verbs":["get","update"]}
+                        ]
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = tls.write_all(response.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let server_store = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, server_store, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+        http_req(addr, "GET", "/version", None).await;
+        let ca = base64::engine::general_purpose::STANDARD.encode(bundle.ca_cert_pem.as_bytes());
+        let put = |key: &str, value: Value| {
+            store
+                .put(key.as_bytes().to_vec(), serde_json::to_vec(&value).unwrap())
+                .unwrap();
+        };
+        put(
+            "k8s/v1/services/default/kubernetes",
+            json!({
+                "apiVersion":"v1","kind":"Service",
+                "metadata":{"name":"kubernetes","namespace":"default"},
+                "spec":{"ports":[{"port":443,"targetPort":backend_port}]}
+            }),
+        );
+        put(
+            "k8s/v1/endpoints/default/kubernetes",
+            json!({
+                "apiVersion":"v1","kind":"Endpoints",
+                "metadata":{"name":"kubernetes","namespace":"default"},
+                "subsets":[{"addresses":[{"ip":"127.0.0.1"}],"ports":[{"port":backend_port}]}]
+            }),
+        );
+        put(
+            "k8s/apiregistration.k8s.io/v1/apiservices/_cluster/v1alpha1.wardle.example.com",
+            json!({
+                "apiVersion":"apiregistration.k8s.io/v1","kind":"APIService",
+                "metadata":{"name":"v1alpha1.wardle.example.com"},
+                "spec":{
+                    "group":"wardle.example.com","version":"v1alpha1","versionPriority":15,
+                    "service":{"namespace":"default","name":"kubernetes","port":443},
+                    "caBundle":ca
+                }
+            }),
+        );
+        put(
+            "k8s/apiregistration.k8s.io/v1/apiservices/_cluster/v1.unavailable.example.com",
+            json!({
+                "apiVersion":"apiregistration.k8s.io/v1","kind":"APIService",
+                "metadata":{"name":"v1.unavailable.example.com"},
+                "spec":{
+                    "group":"unavailable.example.com","version":"v1",
+                    "service":{"namespace":"default","name":"missing","port":443}
+                }
+            }),
+        );
+
+        for version in ["v2", "v2beta1"] {
+            let accept = format!(
+                "application/json;g=apidiscovery.k8s.io;v={version};as=APIGroupDiscoveryList"
+            );
+            let (code, body) =
+                http_req_with_headers(addr, "GET", "/apis", &[("Accept", &accept)], None).await;
+            assert_eq!(code, 200, "{body}");
+            let doc: Value = serde_json::from_str(&body).unwrap();
+            let items = doc["items"].as_array().unwrap();
+            let group = items
+                .iter()
+                .find(|g| g["metadata"]["name"] == "wardle.example.com")
+                .expect("aggregated APIService group must appear in discovery");
+            let v = &group["versions"][0];
+            assert_eq!(v["version"], "v1alpha1");
+            assert_eq!(v["freshness"], "Current");
+            let flunders = &v["resources"][0];
+            assert_eq!(flunders["resource"], "flunders");
+            assert_eq!(flunders["scope"], "Namespaced");
+            assert_eq!(flunders["responseKind"]["kind"], "Flunder");
+            assert_eq!(flunders["verbs"], json!(["get", "list", "create"]));
+            assert_eq!(flunders["subresources"][0]["subresource"], "status");
+            let unavailable = items
+                .iter()
+                .find(|g| g["metadata"]["name"] == "unavailable.example.com")
+                .unwrap();
+            assert_eq!(unavailable["versions"][0]["freshness"], "Stale");
+            assert!(items.iter().any(|g| g["metadata"]["name"] == "apps"));
+        }
+        store
+            .delete(
+                b"k8s/apiregistration.k8s.io/v1/apiservices/_cluster/v1alpha1.wardle.example.com",
+            )
+            .ok();
+        let accept = "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList";
+        let (_, body) =
+            http_req_with_headers(addr, "GET", "/apis", &[("Accept", accept)], None).await;
+        assert!(!body.contains("wardle.example.com"));
+
+        let _ = tx.send(());
+        let _ = srv.await;
+        backend_task.abort();
     }
 
     #[tokio::test]
