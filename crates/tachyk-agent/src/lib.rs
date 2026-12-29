@@ -756,6 +756,15 @@ impl NodeAgent {
             // shared pod_containers records for pods owned by peer nodes.
             let tracked_locally = self.running.lock().await.contains_key(&key);
             if tracked_locally {
+                // A watch event can be delivered after a reconcile has already
+                // observed a newer revision. The original Pending object has no
+                // node_name, so treating that stale event as an unassignment
+                // deletes the workdir and the pod logs of a pod that is still
+                // bound to this node. Re-read the store and stop only when the
+                // pod is gone or is no longer assigned here.
+                if self.pod_still_assigned_here(&key).await {
+                    return;
+                }
                 self.stop_pod(&key).await;
             }
             return;
@@ -1163,6 +1172,37 @@ impl NodeAgent {
         }
         for e in entries {
             let _ = e.handle.await;
+        }
+    }
+
+    /// Returns true when the stored pod is still assigned to this node.
+    async fn pod_still_assigned_here(&self, key: &str) -> bool {
+        // Some(None) means the pod is gone. A transport error is not treated as
+        // unassignment: deleting logs because the store could not be read would
+        // drop completed-pod logs, and reconcile still removes pods that left.
+        let mut current = None;
+        {
+            let mut guard = self.status_client.lock().await;
+            if let Some(cli) = guard.as_mut() {
+                match cli.get(key.as_bytes()).await {
+                    Ok(v) => current = Some(v.map(|e| e.value.to_vec())),
+                    Err(_) => *guard = None,
+                }
+            }
+            if current.is_none()
+                && let Ok(mut cli) = Client::connect(&self.cfg.endpoint).await
+                && let Ok(v) = cli.get(key.as_bytes()).await
+            {
+                *guard = Some(cli);
+                current = Some(v.map(|e| e.value.to_vec()));
+            }
+        }
+        match current {
+            None => true,
+            Some(None) => false,
+            Some(Some(raw)) => Pod::decode(&raw)
+                .ok()
+                .is_some_and(|pod| pod.node_name.as_deref() == Some(self.cfg.node_name.as_str())),
         }
     }
 
@@ -4749,5 +4789,124 @@ mod w7_node_tests {
                 .expect("sidecar handle must stop promptly on sidecar_cancel_tx")
                 .unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod stale_pending_put_tests {
+    use super::*;
+    use tachyk_api::Server;
+    use tachyk_scheduler::{PodRuntimeSpec, RestartPolicy};
+    use tachyk_store::{Store, StoreConfig};
+
+    async fn start_store() -> (tempfile::TempDir, Endpoint, tokio::task::JoinHandle<()>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let sock = dir.path().join("api.sock");
+        let server = Server::bind(&Endpoint::Unix(sock), store).await.unwrap();
+        let bound = server.local_endpoint().unwrap();
+        let handle = tokio::spawn(async move {
+            server.serve(std::future::pending::<()>()).await.unwrap();
+        });
+        (dir, bound, handle)
+    }
+
+    fn pod(phase: PodPhase, node: Option<&str>) -> Pod {
+        Pod {
+            namespace: "default".to_string(),
+            name: "echo-pod".to_string(),
+            phase,
+            node_name: node.map(str::to_string),
+            runtime_spec: PodRuntimeSpec {
+                command: vec!["/bin/true".to_string()],
+                args: vec![],
+                env: BTreeMap::new(),
+                restart_policy: RestartPolicy::Never,
+            },
+            ..Pod::default()
+        }
+    }
+
+    async fn track(agent: &NodeAgent, key: &str) {
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let handle = tokio::spawn(async move {
+            let _ = cancel_rx.changed().await;
+        });
+        agent
+            .running
+            .lock()
+            .await
+            .insert(key.to_string(), RunningPodEntry { cancel_tx, handle });
+    }
+
+    #[tokio::test]
+    async fn stale_pending_put_does_not_delete_logs_of_pod_still_bound_here() {
+        let (_dir, ep, _server) = start_store().await;
+        let work = tempfile::tempdir().unwrap();
+        let agent = NodeAgent::new(AgentConfig {
+            endpoint: ep.clone(),
+            node_name: "node-a".to_string(),
+            work_dir: work.path().to_path_buf(),
+            grace_period: Duration::from_millis(50),
+            ..AgentConfig::default()
+        })
+        .unwrap();
+
+        let current = pod(PodPhase::Succeeded, Some("node-a"));
+        let key = current.key();
+        let mut cli = Client::connect(&ep).await.unwrap();
+        cli.put(key.as_bytes(), &current.encode(), false)
+            .await
+            .unwrap();
+
+        let log =
+            crate::runtime::pod_workdir_path(work.path(), "default", "echo-pod").join("stdout.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, b"hello-tachyk:echo-pod:node-a\n").unwrap();
+        track(&agent, &key).await;
+
+        // The watch stream can still deliver the original Pending object after
+        // reconcile has already started the scheduled pod.
+        let stale = pod(PodPhase::Pending, None);
+        agent.handle_pod_put(key.clone(), stale).await;
+
+        assert!(
+            log.exists(),
+            "stale Pending event must not delete logs of a pod still bound to this node"
+        );
+        assert!(agent.running.lock().await.contains_key(&key));
+    }
+
+    #[tokio::test]
+    async fn unassigned_put_still_stops_pod_moved_to_another_node() {
+        let (_dir, ep, _server) = start_store().await;
+        let work = tempfile::tempdir().unwrap();
+        let agent = NodeAgent::new(AgentConfig {
+            endpoint: ep.clone(),
+            node_name: "node-a".to_string(),
+            work_dir: work.path().to_path_buf(),
+            grace_period: Duration::from_millis(50),
+            ..AgentConfig::default()
+        })
+        .unwrap();
+
+        let current = pod(PodPhase::Running, Some("node-b"));
+        let key = current.key();
+        let mut cli = Client::connect(&ep).await.unwrap();
+        cli.put(key.as_bytes(), &current.encode(), false)
+            .await
+            .unwrap();
+        let dir = crate::runtime::pod_workdir_path(work.path(), "default", "echo-pod");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("stdout.log"), b"old\n").unwrap();
+        track(&agent, &key).await;
+
+        agent.handle_pod_put(key.clone(), current).await;
+
+        assert!(
+            !dir.exists(),
+            "pod assigned to another node must be cleaned up"
+        );
+        assert!(!agent.running.lock().await.contains_key(&key));
     }
 }
