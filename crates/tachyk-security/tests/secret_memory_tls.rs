@@ -82,10 +82,52 @@ fn proc_mem_errno(addr: usize) -> Option<i32> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn assert_excluded_from_core_dumps(addr: usize) {
+    let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+    let mut found = false;
+    let mut current = false;
+    for line in smaps.lines() {
+        if let Some(flags) = line.strip_prefix("VmFlags:") {
+            if current {
+                assert!(flags.split_whitespace().any(|flag| flag == "dd"));
+                found = true;
+            }
+            current = false;
+        } else if let Some((range, _)) = line.split_once(' ')
+            && let Some((start, end)) = range.split_once('-')
+            && let (Ok(start), Ok(end)) = (
+                usize::from_str_radix(start, 16),
+                usize::from_str_radix(end, 16),
+            )
+        {
+            current = addr >= start && addr < end;
+        }
+    }
+    assert!(found, "mapping for {addr:#x} not found");
+}
+
 fn check_live_keys() {
     let live = live_secret_signing_keys();
     if !tachyk_wal::secret_memory::memfd_secret_available() {
-        assert!(live.is_empty());
+        // Automatic fallback still keeps every long-lived TLS key in protected storage.
+        assert!(
+            live.len() >= 3,
+            "expected serving, client, and reloadable keys in fallback storage, got {live:?}"
+        );
+        let expected = if cfg!(target_os = "linux") {
+            SecretMemoryBackend::Mmap
+        } else {
+            SecretMemoryBackend::Heap
+        };
+        for (backend, addr) in &live {
+            assert_eq!(*backend, expected);
+            assert!(!address_in_secretmem_mapping(*addr));
+            #[cfg(target_os = "linux")]
+            assert_excluded_from_core_dumps(*addr);
+            #[cfg(not(target_os = "linux"))]
+            let _ = addr;
+        }
         return;
     }
     assert!(
