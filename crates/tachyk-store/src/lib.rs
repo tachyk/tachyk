@@ -729,6 +729,16 @@ impl Store {
         key.starts_with(b"k8s/discovery.k8s.io/v1/endpointslices/")
             || key.starts_with(b"k8s/v1/endpoints/")
             || key.starts_with(b"k8s/networking.k8s.io/v1/ipaddresses/")
+            || (key.starts_with(b"k8s/v1/configmaps/") && key.ends_with(b"/kube-root-ca.crt"))
+            || (key.starts_with(b"k8s/v1/serviceaccounts/") && key.ends_with(b"/default"))
+            || key.starts_with(b"k8s/v1/events/")
+            || key.starts_with(b"k8s/events.k8s.io/v1/events/")
+            || key.starts_with(b"k8s/v1/nodes/")
+            || key.starts_with(b"k8s/v1/persistentvolumes/")
+            || key.starts_with(b"k8s/storage.k8s.io/v1/storageclasses/")
+            || key.starts_with(b"k8s/storage.k8s.io/v1/csidrivers/")
+            || key.starts_with(b"k8s/snapshot.storage.k8s.io/v1/volumesnapshotclasses/")
+            || key.starts_with(b"k8s/snapshot.storage.k8s.io/v1/volumesnapshotcontents/")
     }
 
     fn is_stale_resurrection(&self, key: &[u8], value: &[u8]) -> bool {
@@ -1415,6 +1425,29 @@ mod tests {
         assert!(
             store.get(&eps_key).is_some(),
             "EndpointSlice recreation was blocked"
+        );
+
+        // Namespace bootstrap resources (kube-root-ca.crt and default ServiceAccount)
+        // also use deterministic synthetic UIDs and must recreate cleanly after namespace
+        // deletion/recreation or explicit ConfigMap deletion.
+        let ca_key = b"k8s/v1/configmaps/conformance/kube-root-ca.crt".to_vec();
+        let ca = br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"kube-root-ca.crt","namespace":"conformance","uid":"cm-conformance-ca"}}"#.to_vec();
+        store.put(ca_key.clone(), ca.clone()).unwrap();
+        store.delete(&ca_key).unwrap();
+        store.put(ca_key.clone(), ca).unwrap();
+        assert!(
+            store.get(&ca_key).is_some(),
+            "kube-root-ca.crt recreation was blocked"
+        );
+
+        let sa_key = b"k8s/v1/serviceaccounts/conformance/default".to_vec();
+        let sa = br#"{"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"default","namespace":"conformance","uid":"sa-conformance-default"}}"#.to_vec();
+        store.put(sa_key.clone(), sa.clone()).unwrap();
+        store.delete(&sa_key).unwrap();
+        store.put(sa_key.clone(), sa).unwrap();
+        assert!(
+            store.get(&sa_key).is_some(),
+            "default ServiceAccount recreation was blocked"
         );
     }
 }
