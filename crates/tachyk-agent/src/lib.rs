@@ -307,6 +307,29 @@ impl NodeAgent {
         Arc::clone(&self.pod_ipam)
     }
 
+    /// Returns the control-plane endpoint configured for this node agent.
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.cfg.endpoint
+    }
+
+    /// Returns true when the agent should allocate from built-in IPAM and configure
+    /// per-pod Linux network namespaces attached to `tachyk-br0`.
+    fn use_builtin_pod_netns(&self) -> bool {
+        if self.overlay_mode.is_enabled() {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if self.external_cni.is_none()
+                && unsafe { libc::geteuid() } == 0
+                && std::env::var("TACHYK_AGENT_BUILTIN_NETNS").as_deref() != Ok("0")
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Starts overlay peer synchronization when overlay networking is enabled.
     /// Returns \`Ok(None)\` and spawns nothing when the overlay mode is \`none\`.
     /// Active CNI settings (`builtin` tachyk-net or `external` Bring-Your-Own-CNI).
@@ -806,8 +829,8 @@ impl NodeAgent {
                     }
                 }
             }
-        } else if self.overlay_mode.is_enabled() {
-            // Built-in tachyk-net mode with overlay enabled: allocate from this node's pod CIDR
+        } else if self.use_builtin_pod_netns() {
+            // Built-in tachyk-net mode: allocate from this node's pod CIDR
             // and create an isolated Linux network namespace + veth attached to tachyk-br0.
             let allocated_ip = if let Some(ref existing) = pod.pod_ip {
                 existing.parse::<std::net::Ipv4Addr>().ok()
@@ -1061,7 +1084,7 @@ impl NodeAgent {
                 })
                 .await;
             }
-        } else if self.overlay_mode.is_enabled() {
+        } else if self.use_builtin_pod_netns() {
             let key_net = key.to_string();
             let _ = tokio::task::spawn_blocking(move || {
                 crate::pod_netns::teardown_builtin_pod_netns(&key_net);

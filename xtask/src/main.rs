@@ -4,6 +4,8 @@
 //! - `cargo xtask check`: fmt, clippy, tests, hygiene, and docs-check.
 //! - `cargo xtask hygiene [dir]`: scan for terms that must not ship.
 //! - `cargo xtask docs-check`: documentation drift gate.
+//! - `cargo xtask changelog [--check | [--preview] [--release <version>]]`:
+//!   collect changelog.d fragments into CHANGELOG.md.
 //! - `cargo xtask ci-scope`: classify a pull request for the CI fast path.
 //! - `cargo xtask api-auth-check [--base-url <url>] [--token <token>]`:
 //!   verify a live `tachyk serve` rejects unauthenticated Kubernetes API requests.
@@ -18,6 +20,7 @@
 //! - `cargo xtask packages-check`: validate packaging files and the installer.
 
 mod apiauth;
+mod changelog;
 mod changes;
 mod dashboards;
 mod docs;
@@ -33,7 +36,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo xtask <check|hygiene [dir]|docs-check|ci-scope|api-auth-check|helm-matrix|terraform-manifest|dashboards-check|render-packages|packages-check>";
+const USAGE: &str = "usage: cargo xtask <check|hygiene [dir]|docs-check|changelog|ci-scope|api-auth-check|helm-matrix|terraform-manifest|dashboards-check|render-packages|packages-check>";
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -77,7 +80,7 @@ fn cargo(root: &Path, args: &[&str]) -> bool {
 }
 
 fn run_check(root: &Path) -> bool {
-    let mut ok = true;
+    let mut ok = changelog::check(root);
     ok &= cargo(root, &["fmt", "--all", "--", "--check"]);
     ok &= cargo(
         root,
@@ -226,6 +229,7 @@ fn main() -> ExitCode {
             run_hygiene(&dir)
         }
         Some("docs-check") => run_docs_check(&root),
+        Some("changelog") => changelog::run(&root, &args[1..]),
         Some("ci-scope") => run_ci_scope(&root),
         Some("terraform-manifest") => run_terraform_manifest(&root, &args[1..]),
         Some("dashboards-check") => dashboards::check(&root),

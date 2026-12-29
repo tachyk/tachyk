@@ -132,6 +132,10 @@ provides modules for public clouds, private clouds, and bare metal. See
 
 To run tachyk on OpenStack virtual machines, see [Deploying on OpenStack](openstack.md). The guide covers security groups, cloud-init workers, MTU, floating IPs, server groups, data volumes, and S3-compatible backups.
 
+## Preparing a release
+
+Before tagging a release, preview the collected [changelog fragments](../changelog.d/README.md) with `cargo xtask changelog --preview --release <version>`. Run `cargo xtask changelog --release <version>` to merge them into a dated version section in `CHANGELOG.md` and delete the consumed fragments. Land the updated changelog through a pull request before pushing the release tag. New changes should add fragments under `changelog.d/` rather than edit `CHANGELOG.md`.
+
 ## Updating package metadata
 
 `cargo xtask render-packages` rewrites the Homebrew formula, the Nix flake
