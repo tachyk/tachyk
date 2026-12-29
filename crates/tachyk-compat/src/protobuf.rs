@@ -2503,7 +2503,8 @@ fn decode_volume(buf: &[u8]) -> Result<Value, String> {
                             }
                             v.insert("projected".to_string(), Value::Object(pm));
                         }
-                        (31, 2) => {
+                        // Kubernetes VolumeSource.image is field 30.
+                        (30, 2) => {
                             let mut ir = PbReader::new(sr.read_bytes()?);
                             let mut im = Map::new();
                             while !ir.is_eof() {
@@ -9797,7 +9798,7 @@ mod tests {
         );
         write_bytes_field(&mut img_src, 2, b"Always");
         let mut vol_src = Vec::new();
-        write_bytes_field(&mut vol_src, 31, &img_src);
+        write_bytes_field(&mut vol_src, 30, &img_src);
         let mut vol = Vec::new();
         write_bytes_field(&mut vol, 1, b"volume");
         write_bytes_field(&mut vol, 2, &vol_src);
