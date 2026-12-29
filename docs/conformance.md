@@ -11,10 +11,12 @@ for `tachyk` and provides instructions for running the official CNCF
 | Rust API Conformance Suite | `cargo test -p tachyk-compat --test conformance_suite` | **18 / 18 passed** (0 failed) |
 | Live `tachyk serve` HTTP/1.1 + HTTP/2 Suite | `./scripts/k8s-conformance-live.sh target/debug/tachyk` | **58 / 58 passed** (0 failed) |
 | `tachyk-compat` Full Crate Suite | `cargo test -p tachyk-compat` | **46 / 46 passed** (0 failed) |
-| CNCF `hydrophone` Full Cluster E2E | `hydrophone --kubeconfig ... --conformance` | Not executed in unprivileged build container (no `docker`/`podman`/`kubectl`/`hydrophone`) |
+| Kubernetes Full Cluster E2E | `hydrophone --kubeconfig ... --conformance` | **467 / 467 passed**, maintainer-confirmed on 28 December 2026; public full-run report pending |
 
-No CNCF `hydrophone` score is claimed until a full multi-node Linux bare-metal
-or VM cluster run completes with container runtime, CNI, and DNS active.
+The 467/467 full-cluster result was confirmed by the maintainer outside the
+unprivileged build container. The report has not yet been attached to this
+repository. Publish the tested build, cluster setup, run date and raw report
+for independent verification. This result does not claim CNCF certification.
 
 ## Measured Test Categories
 
