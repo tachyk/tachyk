@@ -2,7 +2,7 @@
 
 ## 1. Overview & Target Metrics
 
-- **Binary protocol (`tachyk-api`):** Low-latency client/server wire protocol over Unix domain sockets (UDS) and TCP (`TCP_NODELAY`, `TCP_QUICKACK`), with optional mTLS TLS 1.3 (`rustls` + `aws-lc-rs`). Used by `tachyk` CLI, node agents, networking daemon, and internal benchmarks with no JSON or Protobuf overhead on the critical path.
+- **Binary protocol (`tachyk-api`):** Low-latency client/server wire protocol over Unix domain sockets (UDS) and TCP (`TCP_NODELAY`, `TCP_QUICKACK`), with optional mTLS TLS 1.3 (`rustls` + `aws-lc-rs`). Used by `tachyk` CLI, node agents, networking daemon, and internal benchmarks with no JSON or Protobuf overhead on the critical path. TLS connections use userspace `rustls` by default; optional `--ktls off|auto|on` is described in [Linux Kernel TLS (kTLS) Offload](ktls-offload.md).
 - **Kubernetes 1.38 HTTP shim (`tachyk-compat`):** Native HTTP/1.1 and HTTP/2 (`h2c` cleartext and TLS ALPN `h2` via `aws-lc-rs`) API server enabled via `--k8s-http <addr>`, allowing `kubectl`, Helm, and standard Kubernetes clients to talk directly to `tachyk`.
 - **Target latency (binary protocol, p50 / p99):**
   - UDS in-memory read (`Get`, 1T): p50 < 25 µs, p99 < 80 µs

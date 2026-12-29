@@ -99,6 +99,12 @@ Measured A/B comparison, Hetzner `ccx33` (AMD EPYC-Milan, 8 dedicated vCPUs), Ub
 
 Watch delivery was 1.2% lower and ping throughput was 12.1% lower with io_uring receive. Watch p95 was 21.7% lower and p99 was 13.4% lower. Server CPU ticks were 2.7% lower, and RSS was 8,872 KiB higher. Because receive throughput did not improve, the feature stays opt-in and the default remains the Tokio/epoll path.
 
+## Linux kernel TLS
+
+`tachyk serve --ktls off|auto|on` controls optional Linux kernel TLS for TLS connections. The default is `off`, which uses userspace `rustls`. `auto` uses kernel TLS when the kernel and cipher suite support it and otherwise falls back to userspace `rustls`. `on` requires kernel TLS support at startup. FIPS builds disable kernel TLS. When kernel TLS handles an incoming TLS connection, that connection bypasses `--io-uring-net`.
+
+In the measured loopback benchmark without NIC offload, software kernel TLS reduced userspace CPU usage, but total CPU usage increased and throughput was lower than with userspace `rustls`. See [Linux Kernel TLS (kTLS) Offload](ktls-offload.md) for requirements and measurements.
+
 <a id="10-memfd_secret-key-storage-roadmap-34"></a>
 
 ## 10. `memfd_secret` Key Storage (Roadmap 3.4)

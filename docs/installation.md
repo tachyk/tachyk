@@ -130,7 +130,7 @@ provides modules for public clouds, private clouds, and bare metal. See
 
 ## OpenStack
 
-To run tachyk on OpenStack virtual machines, see [Deploying on OpenStack](openstack.md). The guide covers security groups, cloud-init workers, MTU, floating IPs, server groups, data volumes, and S3-compatible backups.
+To run tachyk on OpenStack virtual machines, see [Deploying on OpenStack](openstack.md). The guide covers security groups, cloud-init workers, MTU, floating IPs, server groups, data volumes, and S3-compatible backups. For opt-in node metadata, node cleanup, and Nova autoscaling with `--cloud-provider openstack`, see [Native Nova and Keystone Integration](openstack.md#9-native-nova-and-keystone-integration).
 
 ## Preparing a release
 

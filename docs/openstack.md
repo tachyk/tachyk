@@ -316,6 +316,8 @@ The region must match the region configured on the object store. Keep the encryp
 
 The default cloud provider is `--cloud-provider none`, which keeps tachyk independent of the underlying infrastructure. Enable `--cloud-provider openstack` to add the following capabilities.
 
+This integration is available on main and in the next release. It is not included in v0.5.0.
+
 ### What Opt-In OpenStack Integration Provides
 
 1. **Kubernetes Node Identity, Topology, and Addresses (`tachyk agent` / `tachyk join --cloud-provider openstack`)**
@@ -392,6 +394,8 @@ pools:
     openstack_cloud: production
     openstack_region: RegionOne
 ```
+
+Set `tachyk_version` to the release that includes this integration, or build and install the current main branch on the workers; v0.5.0 does not support `--cloud-provider`.
 
 Run the autoscaler:
 
