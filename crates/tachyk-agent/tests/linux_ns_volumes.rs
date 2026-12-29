@@ -50,12 +50,38 @@ async fn run(work: &Path, pod: &Pod) -> (Option<i32>, String) {
     (status.code(), format!("{out}{err}"))
 }
 
+// Probe independently of the tachyk runtime. Containerized CI runners often
+// deny user namespaces or a fresh /proc mount. If the standard launcher works,
+// every assertion below must pass.
+fn linux_ns_available() -> bool {
+    match std::process::Command::new("unshare")
+        .args(["-r", "-p", "-f", "--mount-proc", "-u", "-i", "true"])
+        .output()
+    {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            eprintln!(
+                "skipping linux-ns mount test: host cannot create the required namespaces: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            false
+        }
+        Err(e) => {
+            eprintln!("skipping linux-ns mount test: cannot run unshare capability probe: {e}");
+            false
+        }
+    }
+}
+
 fn chmod_755(p: &Path) {
     fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[tokio::test]
 async fn linux_ns_mounts_pvc_backed_local_volume_and_persists_writes() {
+    if !linux_ns_available() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     chmod_755(tmp.path());
     let work = tmp.path().join("work");
@@ -68,6 +94,8 @@ async fn linux_ns_mounts_pvc_backed_local_volume_and_persists_writes() {
     fs::create_dir_all(&pv).unwrap();
     fs::write(pv.join("existing.txt"), "tachyk-local-pv").unwrap();
 
+    let destination = tmp.path().join("data");
+    let dest = destination.to_str().unwrap();
     let volumes = vec![PodVolumeSpec {
         name: "data".to_string(),
         kind: "persistentVolumeClaim".to_string(),
@@ -85,11 +113,13 @@ async fn linux_ns_mounts_pvc_backed_local_volume_and_persists_writes() {
     );
     env.insert(
         "TACHYK_MOUNTS_JSON".to_string(),
-        serde_json::json!([{"name": "data", "mount_path": "/data"}]).to_string(),
+        serde_json::json!([{"name": "data", "mount_path": dest}]).to_string(),
     );
     let p = pod(
         "pvc-writer",
-        "cat /data/existing.txt && echo written-in-linux-ns > /data/from-pod.txt && echo PID=$$",
+        &format!(
+            "cat '{dest}/existing.txt' && echo written-in-linux-ns > '{dest}/from-pod.txt' && echo PID=$$"
+        ),
         env,
     );
     let (code, out) = run(&work, &p).await;
@@ -101,12 +131,12 @@ async fn linux_ns_mounts_pvc_backed_local_volume_and_persists_writes() {
         "written-in-linux-ns"
     );
     // The bind mount must not leak into the host mount namespace.
-    assert!(!Path::new("/data/from-pod.txt").exists());
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
 
     // A second pod sees data written by the first one.
     let reader = pod(
         "pvc-writer",
-        "cat /data/from-pod.txt",
+        &format!("cat '{dest}/from-pod.txt'"),
         p.runtime_spec.env.clone(),
     );
     let (code, out) = run(&work, &reader).await;
@@ -116,6 +146,9 @@ async fn linux_ns_mounts_pvc_backed_local_volume_and_persists_writes() {
 
 #[tokio::test]
 async fn linux_ns_honors_read_only_and_sub_path_mounts() {
+    if !linux_ns_available() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     chmod_755(tmp.path());
     let work = tmp.path().join("work");
@@ -123,6 +156,8 @@ async fn linux_ns_honors_read_only_and_sub_path_mounts() {
     fs::create_dir_all(pv.join("sub")).unwrap();
     fs::write(pv.join("sub").join("cfg.txt"), "sub-path-data").unwrap();
 
+    let destination = tmp.path().join("cfg");
+    let dest = destination.to_str().unwrap();
     let volumes = vec![PodVolumeSpec {
         name: "cfg".to_string(),
         kind: "persistentVolumeClaim".to_string(),
@@ -140,12 +175,14 @@ async fn linux_ns_honors_read_only_and_sub_path_mounts() {
     );
     env.insert(
         "TACHYK_MOUNTS_JSON".to_string(),
-        serde_json::json!([{"name": "cfg", "mount_path": "/etc/cfg", "sub_path": "sub", "read_only": true}])
+        serde_json::json!([{"name": "cfg", "mount_path": dest, "sub_path": "sub", "read_only": true}])
             .to_string(),
     );
     let p = pod(
         "ro-pod",
-        "cat /etc/cfg/cfg.txt; if echo x > /etc/cfg/new.txt 2>/dev/null; then echo WRITABLE; else echo READONLY; fi",
+        &format!(
+            "cat '{dest}/cfg.txt'; if echo x > '{dest}/new.txt' 2>/dev/null; then echo WRITABLE; else echo READONLY; fi"
+        ),
         env,
     );
     let (code, out) = run(&work, &p).await;
@@ -157,6 +194,9 @@ async fn linux_ns_honors_read_only_and_sub_path_mounts() {
 
 #[tokio::test]
 async fn linux_ns_propagates_exit_code_and_child_signal() {
+    if !linux_ns_available() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     chmod_755(tmp.path());
     let work = tmp.path().join("work");

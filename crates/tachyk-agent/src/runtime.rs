@@ -4474,3 +4474,89 @@ mod kernel_phase1_runtime_tests {
         assert!(opts.iter().any(|o| o == "ro"), "image volume must be ro");
     }
 }
+
+#[cfg(test)]
+mod linux_ns_mount_plan_tests {
+    use super::*;
+
+    fn pod_with_env(mounts: serde_json::Value, volumes: &Path) -> Pod {
+        let mut pod = Pod::default();
+        pod.runtime_spec
+            .env
+            .insert("TACHYK_MOUNTS_JSON".into(), mounts.to_string());
+        pod.runtime_spec.env.insert(
+            "TACHYK_POD_VOLUMES_DIR".into(),
+            volumes.to_string_lossy().into_owned(),
+        );
+        pod
+    }
+
+    #[test]
+    fn plans_pvc_subpath_readonly_and_memory_mounts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pv = tmp.path().join("pv");
+        let volumes = tmp.path().join("volumes");
+        let mounts = tmp.path().join("mounts");
+        fs::create_dir_all(&pv).unwrap();
+        fs::create_dir_all(&volumes).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&pv, volumes.join("data")).unwrap();
+        #[cfg(not(unix))]
+        fs::create_dir_all(volumes.join("data")).unwrap();
+
+        let mut p = pod_with_env(
+            serde_json::json!([
+                {"name": "data", "mount_path": mounts.join("data")},
+                {"name": "data", "mount_path": mounts.join("sub"), "sub_path": "child", "read_only": true},
+                {"name": "memory", "mount_path": mounts.join("memory")}
+            ]),
+            &volumes,
+        );
+        p.runtime_spec.env.insert(
+            "TACHYK_VOLUMES_JSON".into(),
+            serde_json::json!([{"name": "memory", "kind": "emptyDir", "medium": "Memory"}])
+                .to_string(),
+        );
+        let plan = plan_linux_ns_mounts(tmp.path(), &p).unwrap();
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan[0].source, volumes.join("data"));
+        assert_eq!(plan[0].destination, mounts.join("data"));
+        assert!(!plan[0].read_only && !plan[0].tmpfs);
+        assert_eq!(plan[1].source, volumes.join("data").join("child"));
+        assert!(plan[1].read_only);
+        assert!(plan[2].tmpfs);
+        assert!(mounts.join("data").is_dir());
+    }
+
+    #[test]
+    fn rejects_invalid_mount_paths_and_subpaths() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(
+            plan_linux_ns_mounts(tmp.path(), &Pod::default())
+                .unwrap()
+                .is_empty()
+        );
+        for (mount_path, sub_path) in [
+            ("relative", ""),
+            ("/", ""),
+            ("/tmp/../escape", ""),
+            ("/tmp/data", "../escape"),
+            ("/tmp/data", "/absolute"),
+        ] {
+            let p = pod_with_env(
+                serde_json::json!([{"name": "data", "mount_path": mount_path, "sub_path": sub_path}]),
+                tmp.path(),
+            );
+            let err = plan_linux_ns_mounts(tmp.path(), &p).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        let mut p = Pod::default();
+        p.runtime_spec
+            .env
+            .insert("TACHYK_MOUNTS_JSON".into(), "not json".into());
+        assert_eq!(
+            plan_linux_ns_mounts(tmp.path(), &p).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}
