@@ -275,7 +275,9 @@
         { "flag": "--proxy-service", "doc": "Optional target service (<ns>/<name>) to route proxy traffic to." },
         { "flag": "--sockmap", "doc": "Enable opt-in eBPF SOCKMAP / SK_MSG socket redirection with splice(2) fallback." },
         { "flag": "--ebpf-lb", "doc": "Enable eBPF Service load balancing (cgroup/connect4, connect6, sockops) with automatic netlink nf_tables fallback." },
-        { "flag": "--ebpf-policy", "doc": "Enable eBPF NetworkPolicy enforcement on TCX/TC or cgroup hooks with automatic fallback." }
+        { "flag": "--ebpf-policy", "doc": "Enable eBPF NetworkPolicy enforcement on TCX/TC or cgroup hooks with automatic fallback." },
+        { "flag": "--xdp-nodeport", "doc": "Enable XDP NodePort and ClusterIP ingress fast path on the node uplink interface with automatic native/generic detection and proxy fallback." },
+        { "flag": "--xdp-iface", "doc": "Optional uplink network interface name for XDP NodePort attachment (auto-detects default route when omitted)." }
       ]
     },
     {
