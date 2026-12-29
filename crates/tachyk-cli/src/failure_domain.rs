@@ -470,122 +470,6 @@ pub fn voters_from_view(view: &ClusterView) -> Vec<VoterDomain> {
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn v(pairs: &[(u64, Option<&str>)]) -> Vec<VoterDomain> {
-        pairs
-            .iter()
-            .map(|(id, d)| VoterDomain {
-                node_id: *id,
-                failure_domain: d.map(str::to_string),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn spread_a_a_b_warns_majority() {
-        let e = evaluate_spread(&v(&[(1, Some("a")), (2, Some("a")), (3, Some("b"))]));
-        assert_eq!(e.state, SpreadState::DomainHoldsQuorum);
-        assert!(e.message.contains("holds 2 of 3"), "{}", e.message);
-        assert!(e.suggestion.is_some());
-    }
-
-    #[test]
-    fn spread_a_b_c_is_ok() {
-        let e = evaluate_spread(&v(&[(1, Some("a")), (2, Some("b")), (3, Some("c"))]));
-        assert_eq!(e.state, SpreadState::Spread);
-        assert!(e.suggestion.is_none());
-    }
-
-    #[test]
-    fn spread_all_same_warns() {
-        let e = evaluate_spread(&v(&[(1, Some("a")), (2, Some("a")), (3, Some("a"))]));
-        assert_eq!(e.state, SpreadState::AllInOneDomain);
-    }
-
-    #[test]
-    fn four_voters_two_in_one_domain_loses_quorum() {
-        // 4 voters need 3 for quorum; losing 2 leaves 2.
-        let e = evaluate_spread(&v(&[
-            (1, Some("a")),
-            (2, Some("a")),
-            (3, Some("b")),
-            (4, Some("c")),
-        ]));
-        assert_eq!(e.critical_count, 2);
-        assert_eq!(e.state, SpreadState::DomainHoldsQuorum);
-    }
-
-    #[test]
-    fn five_voters_two_per_domain_is_ok() {
-        let e = evaluate_spread(&v(&[
-            (1, Some("a")),
-            (2, Some("a")),
-            (3, Some("b")),
-            (4, Some("b")),
-            (5, Some("c")),
-        ]));
-        assert_eq!(e.critical_count, 3);
-        assert_eq!(e.state, SpreadState::Spread);
-    }
-
-    #[test]
-    fn unknown_domains_are_incomplete_unless_majority_proven() {
-        let e = evaluate_spread(&v(&[(1, Some("a")), (2, None), (3, Some("b"))]));
-        assert_eq!(e.state, SpreadState::Incomplete);
-        let e = evaluate_spread(&v(&[(1, Some("a")), (2, Some("a")), (3, None)]));
-        assert_eq!(e.state, SpreadState::DomainHoldsQuorum);
-        let e = evaluate_spread(&v(&[(1, None)]));
-        assert_eq!(e.state, SpreadState::NotApplicable);
-    }
-
-    #[test]
-    fn validates_label_values() {
-        assert_eq!(validate_failure_domain(" zone-a ").unwrap(), "zone-a");
-        assert!(validate_failure_domain("").is_err());
-        assert!(validate_failure_domain("-bad").is_err());
-        assert!(validate_failure_domain("bad domain").is_err());
-        assert!(validate_failure_domain(&"a".repeat(64)).is_err());
-    }
-
-    #[test]
-    fn parses_cluster_status_summary() {
-        let p = parse_cluster_status(
-            "mode=raft node_id=2 role=follower term=4 leader=1 commit=10 applied=10 last_log=10 snapshot=0 peers=[1:up,3:down]",
-        );
-        assert!(p.raft);
-        assert_eq!(p.node_id, Some(2));
-        assert_eq!(p.role.as_deref(), Some("follower"));
-        assert_eq!(p.leader_id, Some(1));
-        assert_eq!(p.peers, vec![(1, true), (3, false)]);
-        let p = parse_cluster_status(
-            "mode=raft node_id=1 role=leader term=1 leader=none commit=0 applied=0 last_log=0 snapshot=0 peers=[]",
-        );
-        assert_eq!(p.leader_id, None);
-        assert!(p.peers.is_empty());
-        assert!(!parse_cluster_status("mode=single-node").raft);
-    }
-
-    #[test]
-    fn resolves_from_data_dir_file() {
-        let dir = tempfile::tempdir().unwrap();
-        persist_failure_domain(dir.path(), "rack-7").unwrap();
-        // Only meaningful when the env var is unset in the test environment.
-        if std::env::var_os(FAILURE_DOMAIN_ENV).is_none() {
-            assert_eq!(
-                resolve_failure_domain(None, Some(dir.path())).unwrap(),
-                Some("rack-7".to_string())
-            );
-        }
-        assert_eq!(
-            resolve_failure_domain(Some("zone-b"), Some(dir.path())).unwrap(),
-            Some("zone-b".to_string())
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Named conditions for status JSON output
 // ---------------------------------------------------------------------------
@@ -867,4 +751,120 @@ pub async fn run_status_json(
     });
     println!("{}", serde_json::to_string_pretty(&doc)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(pairs: &[(u64, Option<&str>)]) -> Vec<VoterDomain> {
+        pairs
+            .iter()
+            .map(|(id, d)| VoterDomain {
+                node_id: *id,
+                failure_domain: d.map(str::to_string),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn spread_a_a_b_warns_majority() {
+        let e = evaluate_spread(&v(&[(1, Some("a")), (2, Some("a")), (3, Some("b"))]));
+        assert_eq!(e.state, SpreadState::DomainHoldsQuorum);
+        assert!(e.message.contains("holds 2 of 3"), "{}", e.message);
+        assert!(e.suggestion.is_some());
+    }
+
+    #[test]
+    fn spread_a_b_c_is_ok() {
+        let e = evaluate_spread(&v(&[(1, Some("a")), (2, Some("b")), (3, Some("c"))]));
+        assert_eq!(e.state, SpreadState::Spread);
+        assert!(e.suggestion.is_none());
+    }
+
+    #[test]
+    fn spread_all_same_warns() {
+        let e = evaluate_spread(&v(&[(1, Some("a")), (2, Some("a")), (3, Some("a"))]));
+        assert_eq!(e.state, SpreadState::AllInOneDomain);
+    }
+
+    #[test]
+    fn four_voters_two_in_one_domain_loses_quorum() {
+        // 4 voters need 3 for quorum; losing 2 leaves 2.
+        let e = evaluate_spread(&v(&[
+            (1, Some("a")),
+            (2, Some("a")),
+            (3, Some("b")),
+            (4, Some("c")),
+        ]));
+        assert_eq!(e.critical_count, 2);
+        assert_eq!(e.state, SpreadState::DomainHoldsQuorum);
+    }
+
+    #[test]
+    fn five_voters_two_per_domain_is_ok() {
+        let e = evaluate_spread(&v(&[
+            (1, Some("a")),
+            (2, Some("a")),
+            (3, Some("b")),
+            (4, Some("b")),
+            (5, Some("c")),
+        ]));
+        assert_eq!(e.critical_count, 3);
+        assert_eq!(e.state, SpreadState::Spread);
+    }
+
+    #[test]
+    fn unknown_domains_are_incomplete_unless_majority_proven() {
+        let e = evaluate_spread(&v(&[(1, Some("a")), (2, None), (3, Some("b"))]));
+        assert_eq!(e.state, SpreadState::Incomplete);
+        let e = evaluate_spread(&v(&[(1, Some("a")), (2, Some("a")), (3, None)]));
+        assert_eq!(e.state, SpreadState::DomainHoldsQuorum);
+        let e = evaluate_spread(&v(&[(1, None)]));
+        assert_eq!(e.state, SpreadState::NotApplicable);
+    }
+
+    #[test]
+    fn validates_label_values() {
+        assert_eq!(validate_failure_domain(" zone-a ").unwrap(), "zone-a");
+        assert!(validate_failure_domain("").is_err());
+        assert!(validate_failure_domain("-bad").is_err());
+        assert!(validate_failure_domain("bad domain").is_err());
+        assert!(validate_failure_domain(&"a".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn parses_cluster_status_summary() {
+        let p = parse_cluster_status(
+            "mode=raft node_id=2 role=follower term=4 leader=1 commit=10 applied=10 last_log=10 snapshot=0 peers=[1:up,3:down]",
+        );
+        assert!(p.raft);
+        assert_eq!(p.node_id, Some(2));
+        assert_eq!(p.role.as_deref(), Some("follower"));
+        assert_eq!(p.leader_id, Some(1));
+        assert_eq!(p.peers, vec![(1, true), (3, false)]);
+        let p = parse_cluster_status(
+            "mode=raft node_id=1 role=leader term=1 leader=none commit=0 applied=0 last_log=0 snapshot=0 peers=[]",
+        );
+        assert_eq!(p.leader_id, None);
+        assert!(p.peers.is_empty());
+        assert!(!parse_cluster_status("mode=single-node").raft);
+    }
+
+    #[test]
+    fn resolves_from_data_dir_file() {
+        let dir = tempfile::tempdir().unwrap();
+        persist_failure_domain(dir.path(), "rack-7").unwrap();
+        // Only meaningful when the env var is unset in the test environment.
+        if std::env::var_os(FAILURE_DOMAIN_ENV).is_none() {
+            assert_eq!(
+                resolve_failure_domain(None, Some(dir.path())).unwrap(),
+                Some("rack-7".to_string())
+            );
+        }
+        assert_eq!(
+            resolve_failure_domain(Some("zone-b"), Some(dir.path())).unwrap(),
+            Some("zone-b".to_string())
+        );
+    }
 }
