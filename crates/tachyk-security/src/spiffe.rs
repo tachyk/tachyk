@@ -358,8 +358,8 @@ pub struct SpiffeCa {
     default_ttl: Duration,
     trust_anchor_pem: String,
     trust_anchor_der: Vec<u8>,
-    ca_key_pem: String,
-    jwt_key_pair: EcdsaKeyPair,
+    ca_key_pem: tachyk_wal::secret_memory::SecretString,
+    jwt_pkcs8: tachyk_wal::secret_memory::SecretMemory,
     jwt_public_key_bytes: Vec<u8>,
     jwt_kid: String,
     x509_kid: String,
@@ -493,6 +493,8 @@ impl SpiffeCa {
         let jwt_key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, jwt_pkcs8)
             .map_err(|e| SpiffeError::Crypto(format!("invalid JWT-SVID PKCS#8 key: {e}")))?;
         let jwt_public_key_bytes = jwt_key_pair.public_key().as_ref().to_vec();
+        drop(jwt_key_pair);
+        let jwt_pkcs8 = tachyk_wal::secret_memory::SecretMemory::from_slice(jwt_pkcs8);
         let jwt_kid = URL_SAFE_NO_PAD.encode(digest(&SHA256, &jwt_public_key_bytes).as_ref());
         let x509_kid = URL_SAFE_NO_PAD.encode(digest(&SHA256, &trust_anchor_der).as_ref());
 
@@ -501,8 +503,8 @@ impl SpiffeCa {
             default_ttl,
             trust_anchor_pem,
             trust_anchor_der,
-            ca_key_pem,
-            jwt_key_pair,
+            ca_key_pem: tachyk_wal::secret_memory::SecretString::from(ca_key_pem),
+            jwt_pkcs8,
             jwt_public_key_bytes,
             jwt_kid,
             x509_kid,
@@ -665,8 +667,10 @@ impl SpiffeCa {
         let header_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header)?);
         let payload_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?);
         let signing_input = format!("{header_b64}.{payload_b64}");
-        let sig = self
-            .jwt_key_pair
+        let jwt_key_pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, self.jwt_pkcs8.as_slice())
+                .map_err(|e| SpiffeError::Crypto(format!("invalid JWT-SVID PKCS#8 key: {e}")))?;
+        let sig = jwt_key_pair
             .sign(&self.rng, signing_input.as_bytes())
             .map_err(|e| SpiffeError::Crypto(format!("JWT-SVID signing failed: {e}")))?;
         let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
@@ -1049,10 +1053,12 @@ pub fn build_spiffe_mtls_server_config(
         expected_peer_id,
     });
 
-    let cfg = ServerConfig::builder_with_provider(provider)
+    let cfg = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
-        .with_single_cert(certs, key)?;
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
+            crate::secret_signing::certified_key(&provider, certs, key)?,
+        )));
     Ok(Arc::new(cfg))
 }
 
@@ -1079,11 +1085,13 @@ pub fn build_spiffe_mtls_client_config(
         expected_peer_id,
     });
 
-    let cfg = ClientConfig::builder_with_provider(provider)
+    let cfg = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
-        .with_client_auth_cert(certs, key)?;
+        .with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
+            crate::secret_signing::certified_key(&provider, certs, key)?,
+        )));
     Ok(Arc::new(cfg))
 }
 

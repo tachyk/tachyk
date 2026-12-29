@@ -2255,6 +2255,24 @@ fn mtu_checks(checks: &mut Vec<Check>) {
     }
 }
 
+fn secret_memory_check(checks: &mut Vec<Check>) {
+    let status = tachyk_wal::secret_memory::secret_memory_status();
+    check(
+        checks,
+        "host",
+        "host.secret_memory",
+        if status.fallback {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Pass
+        },
+        status.detail,
+        Some(
+            "use Linux 5.14 or newer built with CONFIG_SECRETMEM=y, do not boot with secretmem.enable=0, allow memfd_secret in seccomp policies, and raise RLIMIT_MEMLOCK; to intentionally use the fallback, start with --secret-memory mmap",
+        ),
+    );
+}
+
 /// Runs all diagnostic checks and builds the report.
 pub async fn run_checks(opts: &DoctorOptions) -> DoctorReport {
     let mut checks = Vec::new();
@@ -2263,6 +2281,7 @@ pub async fn run_checks(opts: &DoctorOptions) -> DoctorReport {
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
     host_checks(&mut checks, &disk_probe);
+    secret_memory_check(&mut checks);
     mtu_checks(&mut checks);
     if let Some(dir) = &opts.data_dir {
         data_dir_checks(&mut checks, dir);

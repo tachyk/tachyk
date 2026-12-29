@@ -67,7 +67,7 @@ Started only when measurements show that the current path is the bottleneck.
 | 3.1 | kTLS offload for the API server, watch fan-out, and Raft mTLS in non-FIPS builds; FIPS builds keep TLS in userspace inside the validated module | Gated |
 | 3.2 | Pure-Rust XDP fast path for NodePort and ClusterIP/LoadBalancer IPv4 TCP/UDP ingress (`tachyk net --xdp-nodeport [--xdp-iface <iface>]`) with Native/Generic mode detection, paired TCX egress rev-NAT, `ClientIP` session affinity, healthy-endpoint map sync, and automatic proxy fallback | Shipped |
 | 3.3 | `io_uring` network receive with provided buffer rings for large watch fan-out | Shipped, opt-in (`--io-uring-net auto` or `on`, default `off`). Dedicated-CPU A/B on Hetzner ccx33, Linux 7.0.0-56, 1000 watchers: median watch delivery 152,363 events/s vs 154,252 events/s on Tokio/epoll (-1.2%), median ping throughput 159,408/s vs 181,344/s (-12.1%), median watch p95 3,743 us vs 4,780 us (-21.7%), median p99 4,972 us vs 5,743 us (-13.4%) |
-| 3.4 | `memfd_secret` storage for key material as optional hardening | Gated |
+| 3.4 | `memfd_secret` storage for key material as optional hardening, with fallback to `mlock`ed `MADV_DONTDUMP` memory and zeroization on drop (`--secret-memory auto\|memfd-secret\|mmap`, `tachyk_secret_memory_*` metrics, fallback warning and `host.secret_memory` doctor check) | Shipped |
 
 ### Out of scope
 

@@ -880,7 +880,7 @@ fn parse_cert_state(
         Err(e) => return Err(SecurityError::Pem(e.to_string())),
     };
 
-    let signing_key = provider.key_provider.load_private_key(key_der)?;
+    let signing_key = crate::secret_signing::load_private_key(provider, key_der)?;
     let leaf_der = certs[0].as_ref().to_vec();
     let expires_at = extract_not_after_from_der(&leaf_der);
     let ck = CertifiedKey::new(certs, signing_key);
