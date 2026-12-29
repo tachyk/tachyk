@@ -401,9 +401,8 @@ multi-node clusters:
 | --- | --- | --- |
 | 2026-12-25 23:08 to 2026-12-26 00:30 | 3-node Scaleway `DEV1-L`, tachyk v0.4.0 | **467 / 467 passed**, 0 failed |
 | 2026-12-28 09:13 to 11:03 | 3-node Hetzner Cloud | **394 / 467 passed**, 73 failed |
+| 2026-12-29 19:59 to 21:39 | 3-node Hetzner Cloud, commit `79d6b15` | **463 / 467 passed**, 4 failed |
 
-The 28 December 2026 run is the latest complete run on record. Later fixes for
-failing specs were merged on 28 December 2026 and checked with partial reruns,
-but no later complete run has been recorded. These results are separate from the
+The 29 December 2026 run is the latest complete run on record. These results are separate from the
 58/58 live API checks documented in [conformance](docs/conformance.md), which
 also lists the recorded runs and the machine-readable [conformance history](docs/conformance-history.json). A scheduled workflow reruns the full suite weekly and on release tags and proposes a documentation pull request when the result changes ([automated conformance history](docs/conformance.md#automated-conformance-history)). Passing conformance specs is not CNCF certification.
