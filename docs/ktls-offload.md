@@ -88,5 +88,6 @@ Each value is the median of 5 runs transferring 512 MiB over TLS 1.3 loopback (s
 
 ### Guidance
 
-- **Default remains `--ktls=off`:** On cloud VMs without NIC TLS hardware offload, `aws-lc-rs` SIMD-accelerated userspace AES-GCM delivers higher bulk throughput and lower total CPU than software kTLS.
-- **When to enable `--ktls=auto` or `--ktls=on`:** Bare-metal hosts with kTLS-capable NICs (`TlsTxDevice`/`TlsRxDevice` hardware crypto offload), or workloads where moving symmetric TLS crypto off Tokio userspace worker threads (-76% to -97.5% userspace CPU per GiB) improves scheduling headroom.
+- **Without NIC offload, software kTLS is slower than userspace rustls.** On this dedicated-CPU run, `TlsTxDevice` and `TlsRxDevice` stayed 0. At 64 KiB chunks, kTLS reached 1151.8 MiB/s versus 1324.0 MiB/s for userspace rustls, and total CPU was 1.644 s/GiB versus 1.399 s/GiB. At 16 KiB chunks, kTLS reached 987.9 MiB/s versus 1358.5 MiB/s, and total CPU was 2.077 s/GiB versus 1.498 s/GiB.
+- **Software kTLS still saves userspace CPU.** At 64 KiB chunks, userspace CPU fell from 0.758 s/GiB to 0.019 s/GiB (97.5%). At 16 KiB chunks, it fell from 0.776 s/GiB to 0.186 s/GiB (76.0%). The saved work moves into kernel system CPU.
+- **Default remains `--ktls=off`.** Enable `--ktls=auto` or `--ktls=on` when a kTLS-capable NIC can take the record crypto, or when reducing Tokio userspace worker CPU matters more than bulk throughput and total CPU.
