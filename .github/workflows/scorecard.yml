@@ -16,6 +16,13 @@ concurrency:
 
 permissions: read-all
 
+env:
+  # ossf/scorecard-action v2.6.0, commit 23f22cd43608bae7a1f1fa2603d7314dee9538a5.
+  SCORECARD_ACTION_COMMIT: 23f22cd43608bae7a1f1fa2603d7314dee9538a5
+  SCORECARD_ACTION_SHA256: 0c92c46e70a9ac025ca11e8f9a7318d99430470de9cbca8f4d6fb1723d1b01d5
+  GO_VERSION: 1.27.5
+  GO_SHA256: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+
 jobs:
   analysis:
     name: Scorecard analysis
@@ -33,12 +40,47 @@ jobs:
         with:
           persist-credentials: false
 
+      # ossf/scorecard-action is a Docker container action, and the self-hosted
+      # runners have no Docker daemon. Build the same action from its pinned
+      # source instead and run it directly. The action reads its default SARIF
+      # policy from /policy.yml inside the container image, so the source is
+      # pointed at the policy file from the same source tree.
+      - name: Build Scorecard action
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/scorecard-tools"
+          mkdir -p "$tools"
+          curl -fsSL --retry 5 -o "$tools/go.tar.gz" \
+            "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz"
+          echo "${GO_SHA256}  $tools/go.tar.gz" | sha256sum -c -
+          tar -xzf "$tools/go.tar.gz" -C "$tools"
+          curl -fsSL --retry 5 -o "$tools/scorecard-action.tar.gz" \
+            "https://github.com/ossf/scorecard-action/archive/${SCORECARD_ACTION_COMMIT}.tar.gz"
+          echo "${SCORECARD_ACTION_SHA256}  $tools/scorecard-action.tar.gz" | sha256sum -c -
+          tar -xzf "$tools/scorecard-action.tar.gz" -C "$tools"
+          src="$tools/scorecard-action-${SCORECARD_ACTION_COMMIT}"
+          policy="$tools/policy.yml"
+          cp "$src/policies/template.yml" "$policy"
+          grep -rlF '"/policy.yml"' "$src/options" "$src/internal" --include='*.go' \
+            | grep -v '_test\.go$' \
+            | xargs sed -i "s#\"/policy.yml\"#\"$policy\"#"
+          if grep -rnF '"/policy.yml"' "$src/options" "$src/internal" --include='*.go' | grep -v '_test\.go:'; then
+            echo "policy path replacement failed" >&2
+            exit 1
+          fi
+          cd "$src"
+          GOTOOLCHAIN=local CGO_ENABLED=0 "$tools/go/bin/go" build -o "$tools/scorecard-action" .
+          echo "$tools" >> "$GITHUB_PATH"
+
       - name: Run analysis
-        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
-        with:
-          results_file: results.sarif
-          results_format: sarif
-          publish_results: true
+        env:
+          INPUT_RESULTS_FILE: results.sarif
+          INPUT_RESULTS_FORMAT: sarif
+          INPUT_PUBLISH_RESULTS: 'true'
+          INPUT_REPO_TOKEN: ${{ github.token }}
+          INPUT_INTERNAL_DEFAULT_TOKEN: ${{ github.token }}
+          GITHUB_AUTH_TOKEN: ${{ github.token }}
+        run: scorecard-action
 
       - name: Upload artifact
         if: ${{ always() }}

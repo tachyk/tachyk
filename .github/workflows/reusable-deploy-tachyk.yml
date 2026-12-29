@@ -71,9 +71,25 @@ jobs:
       version: ${{ steps.install.outputs.version }}
       metrics-url: ${{ steps.smoke.outputs.metrics-url }}
     steps:
+      # sigstore/cosign-installer needs envsubst, which is not installed on the
+      # self-hosted runners, and a local composite action would resolve against
+      # the caller's workspace, so the pinned binary is installed directly.
       - name: Install Cosign
         if: inputs.verify-signature
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        shell: bash
+        env:
+          COSIGN_RELEASE: v3.1.5
+          COSIGN_SHA256: 912502def4baf810eaf36b210a4f51e1da214f9f6d664e2a9a2154cfc67ee0d6
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/cosign-$COSIGN_RELEASE"
+          mkdir -p "$dir"
+          curl -fsSL --retry 5 -o "$dir/cosign" \
+            "https://github.com/sigstore/cosign/releases/download/${COSIGN_RELEASE}/cosign-linux-amd64"
+          echo "$COSIGN_SHA256  $dir/cosign" | sha256sum -c -
+          chmod 0755 "$dir/cosign"
+          echo "$dir" >> "$GITHUB_PATH"
+          "$dir/cosign" version
 
       - name: Download and verify release
         id: install
