@@ -95,6 +95,9 @@ impl HaNode {
             max_batch_size: 128,
             lease_duration_ms: 60,
             max_in_flight_appends: 4,
+            tls_server_config: None,
+            tls_client_config: None,
+            ktls_mode: tachyk_security::KtlsMode::Off,
         };
         let raft = RaftNode::open(cfg, Arc::clone(&store)).unwrap();
         let (tx, rx) = oneshot::channel::<()>();
@@ -601,6 +604,9 @@ async fn dr_encrypted_snapshot_and_wal_cold_restore_key_rotation_and_tamper_dete
             max_batch_size: 128,
             lease_duration_ms: 60,
             max_in_flight_appends: 4,
+            tls_server_config: None,
+            tls_client_config: None,
+            ktls_mode: tachyk_security::KtlsMode::Off,
         },
         Arc::clone(&restored_store),
     )

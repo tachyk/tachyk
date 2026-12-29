@@ -1859,12 +1859,15 @@ dependencies = [
  "crc32fast",
  "libc",
  "parking_lot",
+ "rustls",
  "tachyk-api",
+ "tachyk-security",
  "tachyk-store",
  "tachyk-wal",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -1885,6 +1888,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
  "crossbeam-channel",
+ "libc",
  "parking_lot",
  "rcgen",
  "reqwest",
@@ -1896,6 +1900,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

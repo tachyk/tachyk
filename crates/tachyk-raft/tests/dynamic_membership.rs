@@ -31,6 +31,9 @@ async fn dynamic_membership_add_remove_voter_and_persist() {
         max_batch_size: 64,
         lease_duration_ms: 0,
         max_in_flight_appends: 4,
+        tls_server_config: None,
+        tls_client_config: None,
+        ktls_mode: tachyk_security::KtlsMode::Off,
     };
     let node1 = RaftNode::open(cfg1.clone(), Arc::clone(&store1)).unwrap();
     let (tx1, rx1) = tokio::sync::oneshot::channel::<()>();
@@ -68,6 +71,9 @@ async fn dynamic_membership_add_remove_voter_and_persist() {
         max_batch_size: 64,
         lease_duration_ms: 0,
         max_in_flight_appends: 4,
+        tls_server_config: None,
+        tls_client_config: None,
+        ktls_mode: tachyk_security::KtlsMode::Off,
     };
     let node2 = RaftNode::open(cfg2, Arc::clone(&store2)).unwrap();
     let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();

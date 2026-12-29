@@ -138,6 +138,9 @@ enum Commands {
         /// Disable Linux io_uring WAL backend (forces pwrite+fdatasync for A/B testing).
         #[arg(long)]
         disable_io_uring: bool,
+        /// Linux kernel TLS (kTLS) offload mode for API, watch fan-out, and Raft mTLS: off | auto | on (always off in FIPS builds).
+        #[arg(long, env = "TACHYK_KTLS", default_value = "off")]
+        ktls: String,
         /// Raft node ID (enables multi-node HA Raft mode when set with --raft-addr).
         #[arg(long)]
         node_id: Option<u64>,
@@ -1035,6 +1038,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             seccomp,
             no_dumpable,
             disable_io_uring,
+            ktls,
             node_id,
             raft_addr,
             peers,
@@ -1133,6 +1137,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             let fips = tachyk_security::validate_fips_startup()?;
+            let ktls_caps = tachyk_security::KtlsCapabilities::probe();
+            let requested_ktls: tachyk_security::KtlsMode = ktls.parse()?;
+            let effective_ktls = requested_ktls.validate_startup(ktls_caps)?;
             let node_cidr_cfg =
                 tachyk_compat::node_cidr::NodeCidrConfig::new(&cluster_cidr, node_cidr_mask_size)?;
             tachyk_compat::node_cidr::configure_node_cidrs(node_cidr_cfg);
@@ -1238,6 +1245,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     tls_config: tls_cfg,
                     rbac: rbac_eng,
                     audit,
+                    ktls_mode: effective_ktls,
                 })
             } else {
                 None
@@ -1255,6 +1263,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     max_batch_size: 256,
                     lease_duration_ms: 75,
                     max_in_flight_appends: 4,
+                    tls_server_config: None,
+                    tls_client_config: None,
+                    ktls_mode: effective_ktls,
                 };
                 let raft = tachyk_raft::RaftNode::open(rcfg, Arc::clone(&store))?;
                 raft.attach_store_replicator(false);
@@ -1277,7 +1288,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let bound = server.local_endpoint()?;
             let wr = store.wal_runtime();
             println!(
-                "tachyk serve listening on {bound} (data_dir={}, raft={:?}, scheduler={scheduler}, durable_bindings={durable_bindings}, wal={}, fallocate={}, reuseport={}, quickack={}, timerslack={}, mlock={}, fips={})",
+                "tachyk serve listening on {bound} (data_dir={}, raft={:?}, scheduler={scheduler}, durable_bindings={durable_bindings}, wal={}, fallocate={}, reuseport={}, quickack={}, timerslack={}, mlock={}, fips={}, ktls={effective_ktls})",
                 cli.data_dir.display(),
                 node_id,
                 wr.backend,
@@ -1478,6 +1489,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     None
                 };
                 let k8s_cfg = tachyk_compat::http_shim::HttpShimConfig {
+                    ktls_mode: effective_ktls,
                     auth: effective_k8s_auth,
                     wg_mesh: wg_mesh_registry.clone(),
                     multi_tenancy_isolation,

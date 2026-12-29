@@ -281,6 +281,39 @@ fn host_checks(checks: &mut Vec<Check>, disk_path: &Path) {
         );
     }
 
+    // kTLS.
+    let ktls_caps = tachyk_security::KtlsCapabilities::probe();
+    if ktls_caps.fips_blocked {
+        check(
+            checks,
+            CAT,
+            "host.ktls",
+            CheckStatus::Pass,
+            ktls_caps.summary(),
+            None,
+        );
+    } else if ktls_caps.any_supported() {
+        check(
+            checks,
+            CAT,
+            "host.ktls",
+            CheckStatus::Pass,
+            format!("Linux kTLS {}", ktls_caps.summary()),
+            None,
+        );
+    } else {
+        check(
+            checks,
+            CAT,
+            "host.ktls",
+            CheckStatus::Warn,
+            format!("Linux kTLS {}", ktls_caps.summary()),
+            Some(
+                "load the kernel tls module (modprobe tls) on Linux >= 5.2 to enable --ktls=auto|on",
+            ),
+        );
+    }
+
     // eBPF.
     if Path::new("/sys/fs/bpf").exists()
         || Path::new("/proc/sys/kernel/unprivileged_bpf_disabled").exists()

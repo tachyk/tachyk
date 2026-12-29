@@ -40,6 +40,7 @@ async fn mtls_tls13_handshake_accepts_valid_and_rejects_untrusted() {
             tls_config: Some(server_tls),
             rbac: None,
             audit: None,
+            ..ServerSecurity::default()
         }),
     )
     .await
@@ -140,6 +141,7 @@ async fn rbac_enforcement_matrix_and_audit_log() {
             tls_config: Some(server_tls),
             rbac: Some(rbac),
             audit: Some(Arc::clone(&audit)),
+            ..ServerSecurity::default()
         }),
     )
     .await
