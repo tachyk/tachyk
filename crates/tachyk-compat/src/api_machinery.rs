@@ -250,12 +250,1222 @@ pub(crate) fn build_aggregated_discovery_apis(crds: &CrdRegistry, ver: &str) -> 
     })
 }
 
-/// Renders one or more Kubernetes objects into a `meta.k8s.io/v1` `Table`.
+fn col_def(name: &str, col_type: &str, format: &str, description: &str, priority: i32) -> Value {
+    json!({
+        "name": name,
+        "type": col_type,
+        "format": format,
+        "description": description,
+        "priority": priority,
+    })
+}
+
+/// Parses an RFC3339 UTC timestamp (e.g. `2026-12-29T09:15:30Z` or with fractional seconds)
+/// into Unix epoch seconds.
+fn parse_rfc3339_secs(ts: &str) -> Option<i64> {
+    let s = ts.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[5..7].parse().ok()?;
+    let day: i64 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let minute: i64 = s[14..16].parse().ok()?;
+    let second: i64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    // Optional fractional seconds followed by Z or +/-HH:MM
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        rest = &after_dot[digits..];
+    }
+    let tz_offset_secs: i64 = if rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() == 6
+        && (rest.starts_with('+') || rest.starts_with('-'))
+        && rest.as_bytes()[3] == b':'
+    {
+        let sign = if rest.starts_with('-') { -1 } else { 1 };
+        let th: i64 = rest[1..3].parse().ok()?;
+        let tm: i64 = rest[4..6].parse().ok()?;
+        sign * (th * 3600 + tm * 60)
+    } else {
+        return None;
+    };
+
+    // Howard Hinnant's civil-from-days algorithm (inverse) for days since 1970-01-01.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - tz_offset_secs)
+}
+
+/// Formats an elapsed duration in seconds matching Kubernetes `duration.HumanDuration`.
+fn human_duration(secs: i64) -> String {
+    if secs < -1 {
+        return "<invalid>".to_string();
+    }
+    if secs < 0 {
+        return "0s".to_string();
+    }
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let mins = secs / 60;
+    let rem_s = secs % 60;
+    if mins < 10 {
+        if rem_s == 0 {
+            return format!("{mins}m");
+        }
+        return format!("{mins}m{rem_s}s");
+    }
+    if mins < 60 {
+        return format!("{mins}m");
+    }
+    let hours = secs / 3600;
+    let rem_m = (secs / 60) % 60;
+    if hours < 8 {
+        if rem_m == 0 {
+            return format!("{hours}h");
+        }
+        return format!("{hours}h{rem_m}m");
+    }
+    if hours < 48 {
+        return format!("{hours}h");
+    }
+    let days = secs / 86_400;
+    let rem_h = (secs / 3600) % 24;
+    if days < 8 {
+        if rem_h == 0 {
+            return format!("{days}d");
+        }
+        return format!("{days}d{rem_h}h");
+    }
+    if days < 365 * 2 {
+        return format!("{days}d");
+    }
+    let years = days / 365;
+    let rem_d = days % 365;
+    if years < 8 {
+        if rem_d == 0 {
+            return format!("{years}y");
+        }
+        return format!("{years}y{rem_d}d");
+    }
+    format!("{years}y")
+}
+
+fn translate_timestamp_since(ts: Option<&str>, now_secs: i64) -> String {
+    let Some(raw) = ts.filter(|s| !s.is_empty()) else {
+        return "<unknown>".to_string();
+    };
+    let Some(epoch) = parse_rfc3339_secs(raw) else {
+        return "<unknown>".to_string();
+    };
+    human_duration(now_secs.saturating_sub(epoch))
+}
+
+fn format_selector_map(map: Option<&Map<String, Value>>) -> String {
+    let Some(m) = map.filter(|m| !m.is_empty()) else {
+        return "<none>".to_string();
+    };
+    let mut pairs: Vec<String> = m
+        .iter()
+        .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
+        .collect();
+    pairs.sort();
+    pairs.join(",")
+}
+
+fn template_containers_and_images(obj: &Value) -> (String, String) {
+    let containers = obj
+        .pointer("/spec/template/spec/containers")
+        .and_then(Value::as_array);
+    let Some(list) = containers.filter(|c| !c.is_empty()) else {
+        return ("<none>".to_string(), "<none>".to_string());
+    };
+    let names: Vec<&str> = list
+        .iter()
+        .filter_map(|c| c.get("name").and_then(Value::as_str))
+        .collect();
+    let images: Vec<&str> = list
+        .iter()
+        .filter_map(|c| c.get("image").and_then(Value::as_str))
+        .collect();
+    (
+        if names.is_empty() {
+            "<none>".to_string()
+        } else {
+            names.join(",")
+        },
+        if images.is_empty() {
+            "<none>".to_string()
+        } else {
+            images.join(",")
+        },
+    )
+}
+
+fn pod_table_cells(obj: &Value, now_secs: i64) -> Vec<Value> {
+    let name = obj
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let total_containers = obj
+        .pointer("/spec/containers")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+
+    let mut ready_containers: usize = 0;
+    let mut restarts: i64 = 0;
+    let mut last_restart_secs: Option<i64> = None;
+
+    let status_obj = obj.get("status");
+    let phase = status_obj
+        .and_then(|s| s.get("phase"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut reason = status_obj
+        .and_then(|s| s.get("reason"))
+        .and_then(Value::as_str)
+        .filter(|r| !r.is_empty())
+        .unwrap_or(phase)
+        .to_string();
+
+    // Check initContainerStatuses (matches upstream printPod).
+    let mut initializing = false;
+    if let Some(init_statuses) = status_obj
+        .and_then(|s| s.get("initContainerStatuses"))
+        .and_then(Value::as_array)
+    {
+        let init_total = obj
+            .pointer("/spec/initContainers")
+            .and_then(Value::as_array)
+            .map_or(init_statuses.len(), Vec::len);
+        for (i, cs) in init_statuses.iter().enumerate() {
+            let rc = cs.get("restartCount").and_then(Value::as_i64).unwrap_or(0);
+            restarts += rc;
+            if let Some(finished) = cs
+                .pointer("/lastState/terminated/finishedAt")
+                .and_then(Value::as_str)
+                .and_then(parse_rfc3339_secs)
+            {
+                last_restart_secs =
+                    Some(last_restart_secs.map_or(finished, |cur| cur.max(finished)));
+            }
+            if let Some(term) = cs.pointer("/state/terminated") {
+                let code = term.get("exitCode").and_then(Value::as_i64).unwrap_or(0);
+                if code == 0 {
+                    continue;
+                }
+                if let Some(r) = term
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    reason = format!("Init:{r}");
+                } else if let Some(sig) = term
+                    .get("signal")
+                    .and_then(Value::as_i64)
+                    .filter(|&s| s != 0)
+                {
+                    reason = format!("Init:Signal:{sig}");
+                } else {
+                    reason = format!("Init:ExitCode:{code}");
+                }
+                initializing = true;
+                break;
+            }
+            if let Some(r) = cs
+                .pointer("/state/waiting/reason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && *s != "PodInitializing")
+            {
+                reason = format!("Init:{r}");
+                initializing = true;
+                break;
+            }
+            reason = format!("Init:{i}/{init_total}");
+            initializing = true;
+            break;
+        }
+    }
+
+    let container_statuses = status_obj
+        .and_then(|s| s.get("containerStatuses"))
+        .and_then(Value::as_array);
+    if !initializing {
+        let mut has_running = false;
+        if let Some(statuses) = container_statuses {
+            for cs in statuses.iter().rev() {
+                let rc = cs.get("restartCount").and_then(Value::as_i64).unwrap_or(0);
+                restarts += rc;
+                if let Some(finished) = cs
+                    .pointer("/lastState/terminated/finishedAt")
+                    .and_then(Value::as_str)
+                    .and_then(parse_rfc3339_secs)
+                {
+                    last_restart_secs =
+                        Some(last_restart_secs.map_or(finished, |cur| cur.max(finished)));
+                }
+                if let Some(wait_reason) = cs
+                    .pointer("/state/waiting/reason")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    reason = wait_reason.to_string();
+                } else if let Some(term) = cs.pointer("/state/terminated") {
+                    if let Some(r) = term
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        reason = r.to_string();
+                    } else if let Some(sig) = term
+                        .get("signal")
+                        .and_then(Value::as_i64)
+                        .filter(|&s| s != 0)
+                    {
+                        reason = format!("Signal:{sig}");
+                    } else {
+                        let code = term.get("exitCode").and_then(Value::as_i64).unwrap_or(0);
+                        reason = format!("ExitCode:{code}");
+                    }
+                } else if cs.get("ready").and_then(Value::as_bool).unwrap_or(false)
+                    && cs.pointer("/state/running").is_some()
+                {
+                    has_running = true;
+                    ready_containers += 1;
+                } else if cs.pointer("/state/running").is_some() {
+                    has_running = true;
+                }
+            }
+            if reason == "Completed" && has_running {
+                let pod_ready = status_obj
+                    .and_then(|s| s.get("conditions"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|conds| {
+                        conds.iter().any(|c| {
+                            c.get("type").and_then(Value::as_str) == Some("Ready")
+                                && c.get("status").and_then(Value::as_str) == Some("True")
+                        })
+                    });
+                reason = if pod_ready {
+                    "Running".to_string()
+                } else {
+                    "NotReady".to_string()
+                };
+            }
+        } else if phase == "Running" {
+            // Synthetic / controller-managed pods without containerStatuses: check Ready condition.
+            let pod_ready = status_obj
+                .and_then(|s| s.get("conditions"))
+                .and_then(Value::as_array)
+                .is_some_and(|conds| {
+                    conds.iter().any(|c| {
+                        c.get("type").and_then(Value::as_str) == Some("Ready")
+                            && c.get("status").and_then(Value::as_str) == Some("True")
+                    })
+                });
+            if pod_ready {
+                ready_containers = total_containers;
+            }
+        }
+    }
+
+    if obj
+        .pointer("/metadata/deletionTimestamp")
+        .and_then(Value::as_str)
+        .is_some()
+    {
+        if status_obj
+            .and_then(|s| s.get("reason"))
+            .and_then(Value::as_str)
+            == Some("NodeLost")
+        {
+            reason = "Unknown".to_string();
+        } else {
+            reason = "Terminating".to_string();
+        }
+    }
+
+    let restarts_str = if restarts > 0 {
+        if let Some(last) = last_restart_secs {
+            format!(
+                "{restarts} ({} ago)",
+                human_duration(now_secs.saturating_sub(last))
+            )
+        } else {
+            restarts.to_string()
+        }
+    } else {
+        "0".to_string()
+    };
+
+    let age = translate_timestamp_since(
+        obj.pointer("/metadata/creationTimestamp")
+            .and_then(Value::as_str),
+        now_secs,
+    );
+    let pod_ip = status_obj
+        .and_then(|s| s.get("podIP"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("<none>");
+    let node_name = obj
+        .pointer("/spec/nodeName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("<none>");
+    let nominated_node = status_obj
+        .and_then(|s| s.get("nominatedNodeName"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("<none>");
+    let readiness_gates = match obj
+        .pointer("/spec/readinessGates")
+        .and_then(Value::as_array)
+    {
+        Some(gates) if !gates.is_empty() => {
+            let conds = status_obj
+                .and_then(|s| s.get("conditions"))
+                .and_then(Value::as_array);
+            let true_gates = gates
+                .iter()
+                .filter(|g| {
+                    let gtype = g.get("conditionType").and_then(Value::as_str);
+                    gtype.is_some()
+                        && conds.is_some_and(|cs| {
+                            cs.iter().any(|c| {
+                                c.get("type").and_then(Value::as_str) == gtype
+                                    && c.get("status").and_then(Value::as_str) == Some("True")
+                            })
+                        })
+                })
+                .count();
+            format!("{true_gates}/{}", gates.len())
+        }
+        _ => "<none>".to_string(),
+    };
+
+    vec![
+        json!(name),
+        json!(format!("{ready_containers}/{total_containers}")),
+        json!(reason),
+        json!(restarts_str),
+        json!(age),
+        json!(pod_ip),
+        json!(node_name),
+        json!(nominated_node),
+        json!(readiness_gates),
+    ]
+}
+
+fn deployment_table_cells(obj: &Value, now_secs: i64) -> Vec<Value> {
+    let name = obj
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let desired = obj
+        .pointer("/spec/replicas")
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let ready = obj
+        .pointer("/status/readyReplicas")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let updated = obj
+        .pointer("/status/updatedReplicas")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let available = obj
+        .pointer("/status/availableReplicas")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let age = translate_timestamp_since(
+        obj.pointer("/metadata/creationTimestamp")
+            .and_then(Value::as_str),
+        now_secs,
+    );
+    let (containers, images) = template_containers_and_images(obj);
+    let selector = format_selector_map(
+        obj.pointer("/spec/selector/matchLabels")
+            .and_then(Value::as_object),
+    );
+    vec![
+        json!(name),
+        json!(format!("{ready}/{desired}")),
+        json!(updated.to_string()),
+        json!(available.to_string()),
+        json!(age),
+        json!(containers),
+        json!(images),
+        json!(selector),
+    ]
+}
+
+fn replicaset_table_cells(obj: &Value, now_secs: i64) -> Vec<Value> {
+    let name = obj
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let desired = obj
+        .pointer("/spec/replicas")
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let current = obj
+        .pointer("/status/replicas")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let ready = obj
+        .pointer("/status/readyReplicas")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let age = translate_timestamp_since(
+        obj.pointer("/metadata/creationTimestamp")
+            .and_then(Value::as_str),
+        now_secs,
+    );
+    let (containers, images) = template_containers_and_images(obj);
+    let selector = format_selector_map(
+        obj.pointer("/spec/selector/matchLabels")
+            .and_then(Value::as_object),
+    );
+    vec![
+        json!(name),
+        json!(desired),
+        json!(current),
+        json!(ready),
+        json!(age),
+        json!(containers),
+        json!(images),
+        json!(selector),
+    ]
+}
+
+fn service_table_cells(obj: &Value, now_secs: i64) -> Vec<Value> {
+    let name = obj
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let svc_type = obj
+        .pointer("/spec/type")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ClusterIP");
+    let cluster_ip = obj
+        .pointer("/spec/clusterIP")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("<none>");
+
+    let external_ip = match svc_type {
+        "ExternalName" => obj
+            .pointer("/spec/externalName")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("<none>")
+            .to_string(),
+        "LoadBalancer" => {
+            let mut ips: Vec<String> = obj
+                .pointer("/status/loadBalancer/ingress")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|ing| {
+                            ing.get("ip")
+                                .and_then(Value::as_str)
+                                .or_else(|| ing.get("hostname").and_then(Value::as_str))
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(ext) = obj.pointer("/spec/externalIPs").and_then(Value::as_array) {
+                for ip in ext.iter().filter_map(Value::as_str) {
+                    ips.push(ip.to_string());
+                }
+            }
+            if ips.is_empty() {
+                "<pending>".to_string()
+            } else {
+                ips.join(",")
+            }
+        }
+        _ => {
+            let ips: Vec<&str> = obj
+                .pointer("/spec/externalIPs")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            if ips.is_empty() {
+                "<none>".to_string()
+            } else {
+                ips.join(",")
+            }
+        }
+    };
+
+    let ports = match obj.pointer("/spec/ports").and_then(Value::as_array) {
+        Some(list) if !list.is_empty() => list
+            .iter()
+            .map(|p| {
+                let port = p.get("port").and_then(Value::as_i64).unwrap_or(0);
+                let proto = p.get("protocol").and_then(Value::as_str).unwrap_or("TCP");
+                if let Some(np) = p.get("nodePort").and_then(Value::as_i64).filter(|&n| n > 0) {
+                    format!("{port}:{np}/{proto}")
+                } else {
+                    format!("{port}/{proto}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        _ => "<none>".to_string(),
+    };
+
+    let age = translate_timestamp_since(
+        obj.pointer("/metadata/creationTimestamp")
+            .and_then(Value::as_str),
+        now_secs,
+    );
+    let selector = format_selector_map(obj.pointer("/spec/selector").and_then(Value::as_object));
+    vec![
+        json!(name),
+        json!(svc_type),
+        json!(cluster_ip),
+        json!(external_ip),
+        json!(ports),
+        json!(age),
+        json!(selector),
+    ]
+}
+
+fn node_table_cells(obj: &Value, now_secs: i64) -> Vec<Value> {
+    let name = obj
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let ready_cond = obj
+        .pointer("/status/conditions")
+        .and_then(Value::as_array)
+        .and_then(|conds| {
+            conds
+                .iter()
+                .find(|c| c.get("type").and_then(Value::as_str) == Some("Ready"))
+        });
+    let mut status = match ready_cond
+        .and_then(|c| c.get("status"))
+        .and_then(Value::as_str)
+    {
+        Some("True") => "Ready".to_string(),
+        Some("False") => "NotReady".to_string(),
+        _ => "Unknown".to_string(),
+    };
+    if obj
+        .pointer("/spec/unschedulable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        status.push_str(",SchedulingDisabled");
+    }
+
+    let mut roles: Vec<String> = obj
+        .pointer("/metadata/labels")
+        .and_then(Value::as_object)
+        .map(|labels| {
+            labels
+                .keys()
+                .filter_map(|k| k.strip_prefix("node-role.kubernetes.io/"))
+                .filter(|r| !r.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    roles.sort();
+    roles.dedup();
+    let roles_str = if roles.is_empty() {
+        "<none>".to_string()
+    } else {
+        roles.join(",")
+    };
+
+    let age = translate_timestamp_since(
+        obj.pointer("/metadata/creationTimestamp")
+            .and_then(Value::as_str),
+        now_secs,
+    );
+    let version = obj
+        .pointer("/status/nodeInfo/kubeletVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let find_addr = |addr_type: &str| -> &str {
+        obj.pointer("/status/addresses")
+            .and_then(Value::as_array)
+            .and_then(|addrs| {
+                addrs
+                    .iter()
+                    .find(|a| a.get("type").and_then(Value::as_str) == Some(addr_type))
+                    .and_then(|a| a.get("address").and_then(Value::as_str))
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or("<none>")
+    };
+    let internal_ip = find_addr("InternalIP");
+    let external_ip = find_addr("ExternalIP");
+    let os_image = obj
+        .pointer("/status/nodeInfo/osImage")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let kernel = obj
+        .pointer("/status/nodeInfo/kernelVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let runtime = obj
+        .pointer("/status/nodeInfo/containerRuntimeVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    vec![
+        json!(name),
+        json!(status),
+        json!(roles_str),
+        json!(age),
+        json!(version),
+        json!(internal_ip),
+        json!(external_ip),
+        json!(os_image),
+        json!(kernel),
+        json!(runtime),
+    ]
+}
+
+fn namespace_table_cells(obj: &Value, now_secs: i64) -> Vec<Value> {
+    let name = obj
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let status = obj
+        .pointer("/status/phase")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Active");
+    let age = translate_timestamp_since(
+        obj.pointer("/metadata/creationTimestamp")
+            .and_then(Value::as_str),
+        now_secs,
+    );
+    vec![json!(name), json!(status), json!(age)]
+}
+
+fn event_table_cells(obj: &Value, now_secs: i64) -> Vec<Value> {
+    let last_ts = obj
+        .get("lastTimestamp")
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("eventTime").and_then(Value::as_str))
+        .or_else(|| {
+            obj.pointer("/metadata/creationTimestamp")
+                .and_then(Value::as_str)
+        });
+    let first_ts = obj
+        .get("firstTimestamp")
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("eventTime").and_then(Value::as_str))
+        .or_else(|| {
+            obj.pointer("/metadata/creationTimestamp")
+                .and_then(Value::as_str)
+        });
+    let last_seen = translate_timestamp_since(last_ts, now_secs);
+    let first_seen = translate_timestamp_since(first_ts, now_secs);
+    let ev_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    let reason = obj.get("reason").and_then(Value::as_str).unwrap_or("");
+    let inv_kind = obj
+        .pointer("/involvedObject/kind")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let inv_name = obj
+        .pointer("/involvedObject/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let object = if inv_kind.is_empty() {
+        inv_name.to_string()
+    } else {
+        format!("{}/{inv_name}", inv_kind.to_ascii_lowercase())
+    };
+    let subobject = obj
+        .pointer("/involvedObject/fieldPath")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let source = obj
+        .pointer("/source/component")
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("reportingComponent").and_then(Value::as_str))
+        .unwrap_or("");
+    let message = obj.get("message").and_then(Value::as_str).unwrap_or("");
+    let count = obj
+        .get("count")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .to_string();
+    let name = obj
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    vec![
+        json!(last_seen),
+        json!(ev_type),
+        json!(reason),
+        json!(object),
+        json!(subobject),
+        json!(source),
+        json!(message),
+        json!(first_seen),
+        json!(count),
+        json!(name),
+    ]
+}
+
+fn table_column_definitions_for_kind(kind: Option<&str>) -> Vec<Value> {
+    match kind {
+        Some("Pod") => vec![
+            col_def(
+                "Name",
+                "string",
+                "name",
+                "Name must be unique within a namespace.",
+                0,
+            ),
+            col_def(
+                "Ready",
+                "string",
+                "",
+                "The aggregate readiness state of this pod for accepting traffic.",
+                0,
+            ),
+            col_def(
+                "Status",
+                "string",
+                "",
+                "The aggregate status of the containers in this pod.",
+                0,
+            ),
+            col_def(
+                "Restarts",
+                "string",
+                "",
+                "The number of times the containers in this pod have been restarted and when the last container in this pod has restarted.",
+                0,
+            ),
+            col_def(
+                "Age",
+                "string",
+                "",
+                "CreationTimestamp is a timestamp representing the server time when this object was created.",
+                0,
+            ),
+            col_def("IP", "string", "", "IP address allocated to the pod.", 1),
+            col_def(
+                "Node",
+                "string",
+                "",
+                "NodeName is a request to schedule this pod onto a specific node.",
+                1,
+            ),
+            col_def(
+                "Nominated Node",
+                "string",
+                "",
+                "nominatedNodeName is set only when this pod preempts other pods on the node.",
+                1,
+            ),
+            col_def(
+                "Readiness Gates",
+                "string",
+                "",
+                "If specified, all readiness gates will be evaluated for pod readiness.",
+                1,
+            ),
+        ],
+        Some("Deployment") => vec![
+            col_def(
+                "Name",
+                "string",
+                "name",
+                "Name must be unique within a namespace.",
+                0,
+            ),
+            col_def(
+                "Ready",
+                "string",
+                "",
+                "Number of the pod with ready state",
+                0,
+            ),
+            col_def(
+                "Up-to-date",
+                "string",
+                "",
+                "Total number of non-terminated pods targeted by this deployment that have the desired template spec.",
+                0,
+            ),
+            col_def(
+                "Available",
+                "string",
+                "",
+                "Total number of available pods targeted by this deployment.",
+                0,
+            ),
+            col_def(
+                "Age",
+                "string",
+                "",
+                "CreationTimestamp is a timestamp representing the server time when this object was created.",
+                0,
+            ),
+            col_def(
+                "Containers",
+                "string",
+                "",
+                "Names of each container in the template.",
+                1,
+            ),
+            col_def(
+                "Images",
+                "string",
+                "",
+                "Images referenced by each container in the template.",
+                1,
+            ),
+            col_def("Selector", "string", "", "Label selector for pods.", 1),
+        ],
+        Some("ReplicaSet") => vec![
+            col_def(
+                "Name",
+                "string",
+                "name",
+                "Name must be unique within a namespace.",
+                0,
+            ),
+            col_def(
+                "Desired",
+                "integer",
+                "",
+                "Replicas is the number of desired replicas.",
+                0,
+            ),
+            col_def(
+                "Current",
+                "integer",
+                "",
+                "Replicas is the most recently observed number of replicas.",
+                0,
+            ),
+            col_def(
+                "Ready",
+                "integer",
+                "",
+                "The number of ready replicas for this replica set.",
+                0,
+            ),
+            col_def(
+                "Age",
+                "string",
+                "",
+                "CreationTimestamp is a timestamp representing the server time when this object was created.",
+                0,
+            ),
+            col_def(
+                "Containers",
+                "string",
+                "",
+                "Names of each container in the template.",
+                1,
+            ),
+            col_def(
+                "Images",
+                "string",
+                "",
+                "Images referenced by each container in the template.",
+                1,
+            ),
+            col_def(
+                "Selector",
+                "string",
+                "",
+                "Selector is a label query over pods that should match the replica count.",
+                1,
+            ),
+        ],
+        Some("Service") => vec![
+            col_def(
+                "Name",
+                "string",
+                "name",
+                "Name must be unique within a namespace.",
+                0,
+            ),
+            col_def(
+                "Type",
+                "string",
+                "",
+                "type determines how the Service is exposed.",
+                0,
+            ),
+            col_def(
+                "Cluster-IP",
+                "string",
+                "",
+                "clusterIP is the IP address of the service.",
+                0,
+            ),
+            col_def(
+                "External-IP",
+                "string",
+                "",
+                "externalIPs is a list of IP addresses for which nodes in the cluster will also accept traffic for this service.",
+                0,
+            ),
+            col_def(
+                "Port(s)",
+                "string",
+                "",
+                "The list of ports that are exposed by this service.",
+                0,
+            ),
+            col_def(
+                "Age",
+                "string",
+                "",
+                "CreationTimestamp is a timestamp representing the server time when this object was created.",
+                0,
+            ),
+            col_def(
+                "Selector",
+                "string",
+                "",
+                "Route service traffic to pods with label keys and values matching this selector.",
+                1,
+            ),
+        ],
+        Some("Node") => vec![
+            col_def(
+                "Name",
+                "string",
+                "name",
+                "Name must be unique within a namespace.",
+                0,
+            ),
+            col_def("Status", "string", "", "The status of the node", 0),
+            col_def("Roles", "string", "", "The roles of the node", 0),
+            col_def(
+                "Age",
+                "string",
+                "",
+                "CreationTimestamp is a timestamp representing the server time when this object was created.",
+                0,
+            ),
+            col_def(
+                "Version",
+                "string",
+                "",
+                "Kubelet Version reported by the node.",
+                0,
+            ),
+            col_def(
+                "Internal-IP",
+                "string",
+                "",
+                "List of addresses reachable to the node.",
+                1,
+            ),
+            col_def(
+                "External-IP",
+                "string",
+                "",
+                "List of addresses reachable to the node.",
+                1,
+            ),
+            col_def(
+                "OS-Image",
+                "string",
+                "",
+                "OS Image reported by the node.",
+                1,
+            ),
+            col_def(
+                "Kernel-Version",
+                "string",
+                "",
+                "Kernel Version reported by the node.",
+                1,
+            ),
+            col_def(
+                "Container-Runtime",
+                "string",
+                "",
+                "ContainerRuntime Version reported by the node.",
+                1,
+            ),
+        ],
+        Some("Namespace") => vec![
+            col_def(
+                "Name",
+                "string",
+                "name",
+                "Name must be unique within a namespace.",
+                0,
+            ),
+            col_def("Status", "string", "", "The status of the namespace", 0),
+            col_def(
+                "Age",
+                "string",
+                "",
+                "CreationTimestamp is a timestamp representing the server time when this object was created.",
+                0,
+            ),
+        ],
+        Some("Event") => vec![
+            col_def(
+                "Last Seen",
+                "string",
+                "",
+                "The time at which the most recent occurrence of this event was recorded.",
+                0,
+            ),
+            col_def(
+                "Type",
+                "string",
+                "",
+                "Type of this event (Normal, Warning).",
+                0,
+            ),
+            col_def(
+                "Reason",
+                "string",
+                "",
+                "This should be a short, machine understandable string that gives the reason for the transition.",
+                0,
+            ),
+            col_def(
+                "Object",
+                "string",
+                "",
+                "The object that this event is about.",
+                0,
+            ),
+            col_def(
+                "Subobject",
+                "string",
+                "",
+                "If referring to a piece of an object instead of an entire object, this string should contain a valid JSON/Go field access statement.",
+                1,
+            ),
+            col_def(
+                "Source",
+                "string",
+                "",
+                "The component reporting this event.",
+                1,
+            ),
+            col_def(
+                "Message",
+                "string",
+                "",
+                "A human-readable description of the status of this operation.",
+                0,
+            ),
+            col_def(
+                "First Seen",
+                "string",
+                "",
+                "The time at which the event was first recorded.",
+                1,
+            ),
+            col_def(
+                "Count",
+                "string",
+                "",
+                "The number of times this event has occurred.",
+                1,
+            ),
+            col_def(
+                "Name",
+                "string",
+                "name",
+                "Name must be unique within a namespace.",
+                1,
+            ),
+        ],
+        _ => vec![
+            col_def(
+                "Name",
+                "string",
+                "name",
+                "Name must be unique within a namespace.",
+                0,
+            ),
+            col_def(
+                "Created At",
+                "date",
+                "",
+                "CreationTimestamp is a timestamp representing the server time when this object was created.",
+                0,
+            ),
+        ],
+    }
+}
+
+/// Renders one or more Kubernetes objects into a `meta.k8s.io/v1` `Table` using
+/// upstream Kubernetes `pkg/printers/internalversion/printers.go` column definitions.
 pub(crate) fn build_table_response(
+    kind_hint: Option<&str>,
     objects: &[Value],
     resource_version: u64,
     continue_token: Option<&str>,
     remaining_item_count: Option<usize>,
+) -> Value {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    build_table_response_at(
+        kind_hint,
+        objects,
+        resource_version,
+        continue_token,
+        remaining_item_count,
+        now_secs,
+    )
+}
+
+fn build_table_response_at(
+    kind_hint: Option<&str>,
+    objects: &[Value],
+    resource_version: u64,
+    continue_token: Option<&str>,
+    remaining_item_count: Option<usize>,
+    now_secs: i64,
 ) -> Value {
     let mut meta = Map::new();
     meta.insert(
@@ -269,21 +1479,40 @@ pub(crate) fn build_table_response(
         meta.insert("remainingItemCount".to_string(), json!(rem));
     }
 
+    let resolved_kind = kind_hint.or_else(|| {
+        objects
+            .first()
+            .and_then(|o| o.get("kind"))
+            .and_then(Value::as_str)
+    });
+
+    let column_definitions = table_column_definitions_for_kind(resolved_kind);
+
     let rows: Vec<Value> = objects
         .iter()
         .map(|obj| {
-            let name = obj
-                .get("metadata")
-                .and_then(|m| m.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let created = obj
-                .get("metadata")
-                .and_then(|m| m.get("creationTimestamp"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let cells = match resolved_kind {
+                Some("Pod") => pod_table_cells(obj, now_secs),
+                Some("Deployment") => deployment_table_cells(obj, now_secs),
+                Some("ReplicaSet") => replicaset_table_cells(obj, now_secs),
+                Some("Service") => service_table_cells(obj, now_secs),
+                Some("Node") => node_table_cells(obj, now_secs),
+                Some("Namespace") => namespace_table_cells(obj, now_secs),
+                Some("Event") => event_table_cells(obj, now_secs),
+                _ => {
+                    let name = obj
+                        .pointer("/metadata/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let created = obj
+                        .pointer("/metadata/creationTimestamp")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    vec![json!(name), json!(created)]
+                }
+            };
             json!({
-                "cells": [name, created],
+                "cells": cells,
                 "object": obj,
             })
         })
@@ -293,22 +1522,7 @@ pub(crate) fn build_table_response(
         "apiVersion": "meta.k8s.io/v1",
         "kind": "Table",
         "metadata": Value::Object(meta),
-        "columnDefinitions": [
-            {
-                "name": "Name",
-                "type": "string",
-                "format": "name",
-                "description": "Name must be unique within a namespace.",
-                "priority": 0,
-            },
-            {
-                "name": "Created At",
-                "type": "date",
-                "format": "",
-                "description": "CreationTimestamp is a timestamp representing the server time when this object was created.",
-                "priority": 0,
-            }
-        ],
+        "columnDefinitions": column_definitions,
         "rows": rows,
     })
 }
@@ -1334,6 +2548,297 @@ mod tests {
         assert!(
             err_dup.contains(r#"line 9: key "foo" already set in map"#),
             "got: {err_dup}"
+        );
+    }
+    #[test]
+    fn table_response_matches_upstream_columns_for_core_resources() {
+        let now = parse_rfc3339_secs("2026-12-29T10:00:00Z").unwrap();
+        let col_names = |tbl: &Value| -> Vec<(String, i64)> {
+            tbl["columnDefinitions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| {
+                    (
+                        c["name"].as_str().unwrap().to_string(),
+                        c["priority"].as_i64().unwrap(),
+                    )
+                })
+                .collect()
+        };
+
+        // 1. Pod (Running + CrashLoopBackOff + Terminating)
+        let running_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "web-0", "creationTimestamp": "2026-12-29T09:59:15Z" },
+            "spec": { "nodeName": "node-1", "containers": [{ "name": "web", "image": "nginx:1.27" }] },
+            "status": {
+                "phase": "Running",
+                "podIP": "10.244.0.2",
+                "containerStatuses": [{
+                    "name": "web",
+                    "ready": true,
+                    "restartCount": 0,
+                    "state": { "running": { "startedAt": "2026-12-29T09:59:16Z" } }
+                }]
+            }
+        });
+        let crash_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "bad-0", "creationTimestamp": "2026-12-29T09:50:00Z" },
+            "spec": { "nodeName": "node-1", "containers": [{ "name": "app", "image": "app:1" }] },
+            "status": {
+                "phase": "Running",
+                "podIP": "10.244.0.3",
+                "containerStatuses": [{
+                    "name": "app",
+                    "ready": false,
+                    "restartCount": 3,
+                    "state": { "waiting": { "reason": "CrashLoopBackOff" } },
+                    "lastState": { "terminated": { "finishedAt": "2026-12-29T09:58:00Z", "exitCode": 1 } }
+                }]
+            }
+        });
+        let term_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "old-0",
+                "creationTimestamp": "2026-12-29T09:00:00Z",
+                "deletionTimestamp": "2026-12-29T09:59:50Z"
+            },
+            "spec": { "nodeName": "node-1", "containers": [{ "name": "web", "image": "nginx:1.27" }] },
+            "status": { "phase": "Running" }
+        });
+        let pod_tbl = build_table_response_at(
+            Some("Pod"),
+            &[running_pod, crash_pod, term_pod],
+            10,
+            None,
+            None,
+            now,
+        );
+        assert_eq!(
+            col_names(&pod_tbl),
+            vec![
+                ("Name".into(), 0),
+                ("Ready".into(), 0),
+                ("Status".into(), 0),
+                ("Restarts".into(), 0),
+                ("Age".into(), 0),
+                ("IP".into(), 1),
+                ("Node".into(), 1),
+                ("Nominated Node".into(), 1),
+                ("Readiness Gates".into(), 1),
+            ]
+        );
+        assert_eq!(
+            pod_tbl["rows"][0]["cells"],
+            json!([
+                "web-0",
+                "1/1",
+                "Running",
+                "0",
+                "45s",
+                "10.244.0.2",
+                "node-1",
+                "<none>",
+                "<none>"
+            ])
+        );
+        assert_eq!(
+            pod_tbl["rows"][1]["cells"],
+            json!([
+                "bad-0",
+                "0/1",
+                "CrashLoopBackOff",
+                "3 (2m ago)",
+                "10m",
+                "10.244.0.3",
+                "node-1",
+                "<none>",
+                "<none>"
+            ])
+        );
+        assert_eq!(pod_tbl["rows"][2]["cells"][2], json!("Terminating"));
+
+        // 2. Deployment
+        let deploy = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": { "name": "web", "creationTimestamp": "2026-12-29T09:55:00Z" },
+            "spec": {
+                "replicas": 2,
+                "selector": { "matchLabels": { "app": "web" } },
+                "template": { "spec": { "containers": [{ "name": "nginx", "image": "nginx:1.27" }] } }
+            },
+            "status": { "readyReplicas": 2, "updatedReplicas": 2, "availableReplicas": 2 }
+        });
+        let dep_tbl = build_table_response_at(Some("Deployment"), &[deploy], 11, None, None, now);
+        assert_eq!(
+            col_names(&dep_tbl),
+            vec![
+                ("Name".into(), 0),
+                ("Ready".into(), 0),
+                ("Up-to-date".into(), 0),
+                ("Available".into(), 0),
+                ("Age".into(), 0),
+                ("Containers".into(), 1),
+                ("Images".into(), 1),
+                ("Selector".into(), 1),
+            ]
+        );
+        assert_eq!(
+            dep_tbl["rows"][0]["cells"],
+            json!([
+                "web",
+                "2/2",
+                "2",
+                "2",
+                "5m",
+                "nginx",
+                "nginx:1.27",
+                "app=web"
+            ])
+        );
+
+        // 3. ReplicaSet
+        let rs = json!({
+            "apiVersion": "apps/v1",
+            "kind": "ReplicaSet",
+            "metadata": { "name": "web-abc", "creationTimestamp": "2026-12-29T09:55:00Z" },
+            "spec": {
+                "replicas": 2,
+                "selector": { "matchLabels": { "app": "web" } },
+                "template": { "spec": { "containers": [{ "name": "nginx", "image": "nginx:1.27" }] } }
+            },
+            "status": { "replicas": 2, "readyReplicas": 1 }
+        });
+        let rs_tbl = build_table_response_at(Some("ReplicaSet"), &[rs], 12, None, None, now);
+        assert_eq!(
+            rs_tbl["rows"][0]["cells"],
+            json!(["web-abc", 2, 2, 1, "5m", "nginx", "nginx:1.27", "app=web"])
+        );
+
+        // 4. Service
+        let svc = json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "web", "creationTimestamp": "2026-12-29T09:58:00Z" },
+            "spec": {
+                "type": "ClusterIP",
+                "clusterIP": "10.96.0.2",
+                "ports": [{ "port": 80, "protocol": "TCP" }],
+                "selector": { "app": "web" }
+            }
+        });
+        let svc_tbl = build_table_response_at(Some("Service"), &[svc], 13, None, None, now);
+        assert_eq!(
+            col_names(&svc_tbl),
+            vec![
+                ("Name".into(), 0),
+                ("Type".into(), 0),
+                ("Cluster-IP".into(), 0),
+                ("External-IP".into(), 0),
+                ("Port(s)".into(), 0),
+                ("Age".into(), 0),
+                ("Selector".into(), 1),
+            ]
+        );
+        assert_eq!(
+            svc_tbl["rows"][0]["cells"],
+            json!([
+                "web",
+                "ClusterIP",
+                "10.96.0.2",
+                "<none>",
+                "80/TCP",
+                "2m",
+                "app=web"
+            ])
+        );
+
+        // 5. Node
+        let node = json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {
+                "name": "node-1",
+                "creationTimestamp": "2026-12-29T08:00:00Z",
+                "labels": { "node-role.kubernetes.io/control-plane": "" }
+            },
+            "status": {
+                "conditions": [{ "type": "Ready", "status": "True" }],
+                "addresses": [{ "type": "InternalIP", "address": "10.0.0.2" }],
+                "nodeInfo": {
+                    "kubeletVersion": "v1.38.0-tachyk",
+                    "osImage": "Ubuntu 24.04",
+                    "kernelVersion": "6.8.0",
+                    "containerRuntimeVersion": "oci://crun"
+                }
+            }
+        });
+        let node_tbl = build_table_response_at(Some("Node"), &[node], 14, None, None, now);
+        assert_eq!(
+            node_tbl["rows"][0]["cells"],
+            json!([
+                "node-1",
+                "Ready",
+                "control-plane",
+                "2h",
+                "v1.38.0-tachyk",
+                "10.0.0.2",
+                "<none>",
+                "Ubuntu 24.04",
+                "6.8.0",
+                "oci://crun"
+            ])
+        );
+
+        // 6. Namespace
+        let ns = json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": { "name": "default", "creationTimestamp": "2026-12-29T09:00:00Z" },
+            "status": { "phase": "Active" }
+        });
+        let ns_tbl = build_table_response_at(Some("Namespace"), &[ns], 15, None, None, now);
+        assert_eq!(
+            ns_tbl["rows"][0]["cells"],
+            json!(["default", "Active", "1h"])
+        );
+
+        // 7. Event
+        let ev = json!({
+            "apiVersion": "v1",
+            "kind": "Event",
+            "metadata": { "name": "web-0.1", "creationTimestamp": "2026-12-29T09:59:30Z" },
+            "type": "Normal",
+            "reason": "Started",
+            "involvedObject": { "kind": "Pod", "name": "web-0", "fieldPath": "spec.containers{web}" },
+            "source": { "component": "tachyk-agent" },
+            "message": "Started container web",
+            "firstTimestamp": "2026-12-29T09:59:30Z",
+            "lastTimestamp": "2026-12-29T09:59:30Z",
+            "count": 1
+        });
+        let ev_tbl = build_table_response_at(Some("Event"), &[ev], 16, None, None, now);
+        assert_eq!(
+            ev_tbl["rows"][0]["cells"],
+            json!([
+                "30s",
+                "Normal",
+                "Started",
+                "pod/web-0",
+                "spec.containers{web}",
+                "tachyk-agent",
+                "Started container web",
+                "30s",
+                "1",
+                "web-0.1"
+            ])
         );
     }
 }

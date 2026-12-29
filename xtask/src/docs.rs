@@ -19,6 +19,13 @@ pub fn check(root: &Path) -> Vec<String> {
     let mut problems = Vec::new();
     check_crates_listed(root, &mut problems);
     check_changelog(root, &mut problems);
+    let fragments = match crate::changelog::load(root) {
+        Ok(fragments) => fragments,
+        Err(e) => {
+            problems.push(e);
+            Vec::new()
+        }
+    };
 
     let mut files: Vec<PathBuf> = LINK_SOURCES.iter().map(|f| root.join(f)).collect();
     if let Ok(entries) = fs::read_dir(root.join("docs")) {
@@ -31,6 +38,15 @@ pub fn check(root: &Path) -> Vec<String> {
         files.extend(docs);
     }
     let mut anchors: HashMap<PathBuf, BTreeSet<String>> = HashMap::new();
+    for fragment in fragments {
+        check_links_from(
+            root,
+            &root.join("changelog.d").join(&fragment.name),
+            root,
+            &mut anchors,
+            &mut problems,
+        );
+    }
     for file in files {
         if !file.is_file() {
             problems.push(format!("{}: file is missing", rel(root, &file)));
@@ -310,8 +326,18 @@ fn check_links(
     anchors: &mut HashMap<PathBuf, BTreeSet<String>>,
     problems: &mut Vec<String>,
 ) {
+    check_links_from(root, file, file.parent().unwrap_or(root), anchors, problems);
+}
+
+fn check_links_from(
+    root: &Path,
+    file: &Path,
+    base: &Path,
+    anchors: &mut HashMap<PathBuf, BTreeSet<String>>,
+    problems: &mut Vec<String>,
+) {
     let text = fs::read_to_string(file).unwrap_or_default();
-    let dir = file.parent().unwrap_or(root).to_path_buf();
+    let dir = base.to_path_buf();
     for (lineno, line) in prose_lines(&text) {
         for target in link_targets(&line) {
             let lower = target.to_ascii_lowercase();
