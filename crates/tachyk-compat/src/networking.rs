@@ -137,8 +137,11 @@ impl ServiceNetworkAllocator {
                     port_obj
                         .entry("protocol".to_string())
                         .or_insert_with(|| Value::String("TCP".to_string()));
-                    if port_obj.get("targetPort").is_none()
-                        && let Some(port_num) = port_obj.get("port").cloned()
+                    let target_missing_or_zero = match port_obj.get("targetPort") {
+                        None => true,
+                        Some(tp) => tp.as_u64() == Some(0) || tp.as_str() == Some("0"),
+                    };
+                    if target_missing_or_zero && let Some(port_num) = port_obj.get("port").cloned()
                     {
                         port_obj.insert("targetPort".to_string(), port_num);
                     }
@@ -1016,7 +1019,8 @@ fn extract_service_ports(svc_obj: &Value) -> Vec<ServicePortSpec> {
             let mut target_port_name = None;
             let target_port = match p.get("targetPort") {
                 Some(tp) if tp.as_u64().is_some() => {
-                    u16::try_from(tp.as_u64().unwrap_or(u64::from(port))).unwrap_or(port)
+                    let n = u16::try_from(tp.as_u64().unwrap_or(u64::from(port))).unwrap_or(port);
+                    if n == 0 { port } else { n }
                 }
                 Some(tp) if tp.as_str().is_some() => {
                     let s = tp.as_str().unwrap_or("");
@@ -1330,6 +1334,26 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tachyk-net-test-{tag}-{}", now_ns()));
         let _ = std::fs::remove_dir_all(&dir);
         Store::open(&dir, StoreConfig::default()).expect("open temp store")
+    }
+
+    #[test]
+    fn service_target_port_zero_defaults_to_service_port() {
+        let alloc = ServiceNetworkAllocator::new(DEFAULT_SERVICE_CIDR);
+        let mut svc = json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "endpoint-test2", "namespace": "default" },
+            "spec": { "ports": [{ "port": 80, "targetPort": 0, "protocol": "TCP" }] }
+        });
+        alloc.allocate_for_service(&mut svc);
+        assert_eq!(svc["spec"]["ports"][0]["targetPort"], 80);
+
+        let stored = json!({
+            "spec": { "ports": [{ "port": 80, "targetPort": 0, "protocol": "TCP" }] }
+        });
+        let ports = extract_service_ports(&stored);
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].target_port, 80);
     }
 
     #[test]
