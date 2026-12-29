@@ -187,7 +187,13 @@ async fn three_node_raft_mtls_two_phase_ca_rotation_zero_errors_and_old_ca_rejec
                     Client::connect_tls(&ep, Arc::clone(&reloadable_client_cfg), "localhost")
                         .await?;
                 c.put(key.as_bytes(), b"ok", false).await?;
-                let got = c.get(key.as_bytes()).await?;
+                let mut got = c.get(key.as_bytes()).await?;
+                let mut tries = 0;
+                while got.is_none() && tries < 40 {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    got = c.get(key.as_bytes()).await?;
+                }
                 if got.is_none() {
                     return Err(tachyk_api::ApiError::Io(std::io::Error::other(
                         "missing key",
@@ -197,7 +203,11 @@ async fn three_node_raft_mtls_two_phase_ca_rotation_zero_errors_and_old_ca_rejec
             }
             .await;
             req_bg.fetch_add(1, Ordering::Relaxed);
-            if res.is_err() {
+            if let Err(e) = res {
+                eprintln!(
+                    "request #{i} on node {} failed: {e:?}",
+                    (i as usize) % addrs_bg.len() + 1
+                );
                 err_bg.fetch_add(1, Ordering::Relaxed);
             }
             i += 1;

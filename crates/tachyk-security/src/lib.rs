@@ -14,9 +14,10 @@ pub use ca_rotation::{
     CLUSTER_CA_ROTATION_STATE_KEY, CaCertSummary, CaRotationPhase, CaRotationState,
     CaRotationStatusReport, LocalLeafStatus, NodeCaStatus, cell_ca_rotation_nodes_prefix,
     cell_ca_rotation_state_key, cert_der_sha256_hex, combine_ca_bundles, complete_ca_rotation,
-    evaluate_node_ca_status, inspect_ca_rotation_status, load_local_rotation_state,
-    node_ca_status_key, parse_ca_bundle_pem, remove_ca_from_bundle, save_local_rotation_state,
-    start_ca_rotation, verify_leaf_signed_by_ca,
+    evaluate_loaded_node_ca_status, evaluate_node_ca_status, inspect_ca_rotation_status,
+    load_local_rotation_state, node_ca_status_key, parse_ca_bundle_pem, prepare_ca_rotation,
+    reissue_ca_rotation_leafs, remove_ca_from_bundle, save_local_rotation_state, start_ca_rotation,
+    verify_leaf_signed_by_ca,
 };
 pub use certs::{
     ClusterTlsBundle, GeneratedPodCertKeypair, IssuedPodCertificate, SecurityError,

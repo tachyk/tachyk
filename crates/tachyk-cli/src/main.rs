@@ -1300,23 +1300,27 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 .max(100);
             let cert_poll = std::time::Duration::from_millis(cert_poll_ms);
             let (ca_reload_tx, mut ca_reload_rx) = tokio::sync::watch::channel::<u64>(0);
+            let mut api_cert_resolver: Option<Arc<tachyk_security::ReloadableCertResolver>> = None;
+            let mut raft_cert_resolver: Option<Arc<tachyk_security::ReloadableCertResolver>> = None;
             let (tls_cfg, _cert_rotator, _raft_cert_rotator, raft_tls_cfg) =
                 match (&cli.tls_cert, &cli.tls_key, &tls_client_ca) {
                     (Some(c), Some(k), Some(ca)) => {
                         let (cfg, resolver) =
                             tachyk_security::build_reloadable_server_tls_config(c, k, ca)?;
+                        api_cert_resolver = Some(Arc::clone(&resolver));
                         let tx_cb = ca_reload_tx.clone();
                         let rotator = tachyk_security::CertRotator::spawn_with_callback(
                             resolver,
                             cert_poll,
                             None,
                             Some(Arc::new(move |_| {
-                                let _ = tx_cb.send_modify(|n| *n = n.wrapping_add(1));
+                                tx_cb.send_modify(|n| *n = n.wrapping_add(1));
                             })),
                         );
                         let (raft_tls, raft_rotator) = if node_id.is_some() && raft_addr.is_some() {
                             let (rcfg_client, r_resolver) =
                                 tachyk_security::build_reloadable_client_tls_config(ca, c, k)?;
+                            raft_cert_resolver = Some(Arc::clone(&r_resolver));
                             let r_rot =
                                 tachyk_security::CertRotator::spawn(r_resolver, cert_poll, None);
                             (
@@ -1453,6 +1457,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if let (Some(cert_p), Some(ca_p)) = (cli.tls_cert.clone(), tls_client_ca.clone()) {
                 let st_rep = Arc::clone(&store);
                 let raft_rep = active_raft.clone();
+                let api_report_resolver = api_cert_resolver.clone();
+                let raft_report_resolver = raft_cert_resolver.clone();
                 let mut rx_stop_rep = stop_tx.subscribe();
                 let node_label = node_id
                     .map(|id| format!("node-{id}"))
@@ -1473,13 +1479,27 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                                 serde_json::from_slice::<tachyk_security::CaRotationState>(&e.value)
                                     .ok()
                             });
-                        let Ok(status) = tachyk_security::evaluate_node_ca_status(
-                            &node_label,
-                            "apiserver",
-                            &ca_p,
-                            &cert_p,
-                            state.as_ref(),
-                        ) else {
+                        let report_ca_dir = ca_p
+                            .parent()
+                            .map_or_else(|| ca_p.clone(), |d| d.to_path_buf());
+                        let evaluated = match api_report_resolver.as_ref() {
+                            Some(res) => tachyk_security::evaluate_loaded_node_ca_status(
+                                &node_label,
+                                "apiserver",
+                                &report_ca_dir,
+                                res.ca_bundle_fingerprints(),
+                                &res.leaf_cert_der(),
+                                state.as_ref(),
+                            ),
+                            None => tachyk_security::evaluate_node_ca_status(
+                                &node_label,
+                                "apiserver",
+                                &ca_p,
+                                &cert_p,
+                                state.as_ref(),
+                            ),
+                        };
+                        let Ok(status) = evaluated else {
                             continue;
                         };
                         let Ok(bytes) = serde_json::to_vec(&status) else {
@@ -1513,7 +1533,23 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                                 published = true;
                             }
                             if has_raft {
-                                let mut raft_status = status.clone();
+                                let raft_eval = match raft_report_resolver.as_ref() {
+                                    Some(res) => tachyk_security::evaluate_loaded_node_ca_status(
+                                        &node_label,
+                                        "raft",
+                                        &report_ca_dir,
+                                        res.ca_bundle_fingerprints(),
+                                        &res.leaf_cert_der(),
+                                        state.as_ref(),
+                                    )
+                                    .unwrap_or_else(|_| status.clone()),
+                                    None => {
+                                        let mut rs = status.clone();
+                                        rs.component = "raft".to_string();
+                                        rs
+                                    }
+                                };
+                                let mut raft_status = raft_eval;
                                 raft_status.component = "raft".to_string();
                                 if let Ok(rbytes) = serde_json::to_vec(&raft_status) {
                                     let rkey = tachyk_security::node_ca_status_key(

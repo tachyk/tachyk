@@ -660,6 +660,9 @@ pub struct CertRotator {
     handle: Option<JoinHandle<()>>,
 }
 
+/// Callback invoked whenever [`CertRotator`] swaps a leaf certificate or CA trust bundle.
+pub type ReloadCallback = Arc<dyn Fn(&ReloadableCertResolver) + Send + Sync>;
+
 impl CertRotator {
     /// Spawns a lightweight background thread polling `resolver` every `poll_interval`.
     /// When `auto_renew` is provided, certificates approaching expiry are automatically
@@ -678,7 +681,7 @@ impl CertRotator {
         resolver: Arc<ReloadableCertResolver>,
         poll_interval: Duration,
         auto_renew: Option<AutoRenewConfig>,
-        on_reload: Option<Arc<dyn Fn(&ReloadableCertResolver) + Send + Sync>>,
+        on_reload: Option<ReloadCallback>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new((Mutex::new(false), Condvar::new()));

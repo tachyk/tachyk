@@ -371,11 +371,13 @@ pub fn save_local_rotation_state(
 
 /// Phase 1: generates a new Root CA, publishes `new + old` to `ca.crt`, updates `ca.key`,
 /// and reissues leaf certificates in `ca_dir` from the new CA.
-pub fn start_ca_rotation(
+/// Phase 1a: generates a new Root CA and publishes the `new + old` trust bundle to `ca.crt`,
+/// switches `ca.key` to the new CA, and records the prepared state. Leaf certificates are left
+/// unchanged until [`reissue_ca_rotation_leafs`] is called.
+pub fn prepare_ca_rotation(
     ca_dir: &Path,
     scope: &str,
     existing_state: Option<&CaRotationState>,
-    extra_server_ips: &[IpAddr],
 ) -> Result<CaRotationState, SecurityError> {
     if let Some(st) = existing_state
         && st.phase == CaRotationPhase::Prepared
@@ -419,7 +421,8 @@ pub fn start_ca_rotation(
     atomic_write_file(&ca_crt_path, combined_bundle.as_bytes(), false)?;
     atomic_write_file(&ca_key_path, new_ca_key_pem.as_bytes(), true)?;
 
-    reissue_pki_leafs(ca_dir, &new_ca_key, extra_server_ips)?;
+    // Leaf certificates are reissued separately (see `reissue_ca_rotation_leafs`) so live
+    // components can load the dual-CA trust bundle before any new-CA leaf is presented.
 
     let active_bundle_fingerprints = parse_ca_bundle_pem(&combined_bundle)?
         .into_iter()
@@ -440,6 +443,99 @@ pub fn start_ca_rotation(
     };
     save_local_rotation_state(ca_dir, &state)?;
     Ok(state)
+}
+
+/// Phase 1: generates a new Root CA, publishes the dual-CA trust bundle, and reissues all
+/// leaf certificates from the new CA in one step. Suitable for offline PKI directories; live
+/// clusters should publish the bundle first ([`prepare_ca_rotation`]), wait until every node
+/// trusts both CAs, and only then call [`reissue_ca_rotation_leafs`].
+pub fn start_ca_rotation(
+    ca_dir: &Path,
+    scope: &str,
+    existing_state: Option<&CaRotationState>,
+    extra_server_ips: &[IpAddr],
+) -> Result<CaRotationState, SecurityError> {
+    let state = prepare_ca_rotation(ca_dir, scope, existing_state)?;
+    reissue_ca_rotation_leafs(ca_dir, extra_server_ips)?;
+    Ok(state)
+}
+
+/// Reissues every leaf certificate in `ca_dir` (`server.crt` and all client certificates)
+/// from the new CA staged by [`prepare_ca_rotation`] (`ca-new.key`).
+pub fn reissue_ca_rotation_leafs(
+    ca_dir: &Path,
+    extra_server_ips: &[IpAddr],
+) -> Result<(), SecurityError> {
+    let key_path = ca_dir.join("ca-new.key");
+    if !key_path.is_file() {
+        return Err(SecurityError::CaRotation(format!(
+            "no staged new CA key at {}; run 'tachyk cert rotate-ca start' first",
+            key_path.display()
+        )));
+    }
+    let pem = fs::read_to_string(&key_path)?;
+    let key = KeyPair::from_pem(&pem)?;
+    reissue_pki_leafs(ca_dir, &key, extra_server_ips)
+}
+
+/// Evaluates a node's CA adoption from the trust bundle and leaf certificate the node has
+/// actually loaded into memory (not merely what is present on disk).
+pub fn evaluate_loaded_node_ca_status(
+    node_id: &str,
+    component: &str,
+    ca_dir: &Path,
+    loaded_bundle_fingerprints: Vec<String>,
+    loaded_leaf_der: &[u8],
+    state: Option<&CaRotationState>,
+) -> Result<NodeCaStatus, SecurityError> {
+    let loaded_leaf_pem = encode_cert_pem(loaded_leaf_der);
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    if let Some(st) = state {
+        for (file, summary) in [
+            ("ca-new.crt", st.new_ca.as_ref()),
+            ("ca-old.crt", st.old_ca.as_ref()),
+        ] {
+            if let Some(sum) = summary
+                && let Some(pem) = load_ca_pem_by_role(ca_dir, file, Some(sum))?
+            {
+                candidates.push((sum.fingerprint_sha256.clone(), pem));
+            }
+        }
+    }
+    let bundle_path = ca_dir.join("ca.crt");
+    if bundle_path.is_file() {
+        for (sum, pem) in parse_ca_bundle_pem(&fs::read_to_string(&bundle_path)?)? {
+            if !candidates
+                .iter()
+                .any(|(fp, _)| *fp == sum.fingerprint_sha256)
+            {
+                candidates.push((sum.fingerprint_sha256, pem));
+            }
+        }
+    }
+    let mut leaf_issuer_fingerprint = None;
+    for (fp, ca_pem) in &candidates {
+        if verify_leaf_signed_by_ca(&loaded_leaf_pem, ca_pem)? {
+            leaf_issuer_fingerprint = Some(fp.clone());
+            break;
+        }
+    }
+    let (trusts_new_ca, using_new_leaf) = match state.and_then(|s| s.new_ca.as_ref()) {
+        Some(new_ca) => (
+            loaded_bundle_fingerprints.contains(&new_ca.fingerprint_sha256),
+            leaf_issuer_fingerprint.as_deref() == Some(new_ca.fingerprint_sha256.as_str()),
+        ),
+        None => (true, leaf_issuer_fingerprint.is_some()),
+    };
+    Ok(NodeCaStatus {
+        node_id: node_id.to_string(),
+        component: component.to_string(),
+        trusts_new_ca,
+        using_new_leaf,
+        leaf_issuer_fingerprint,
+        bundle_fingerprints: loaded_bundle_fingerprints,
+        reported_at_unix: now_unix(),
+    })
 }
 
 /// Inspects on-disk bundle, local leaf certs, and reported node statuses to determine

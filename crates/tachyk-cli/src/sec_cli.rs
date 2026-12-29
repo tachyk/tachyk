@@ -13,7 +13,7 @@ use tachyk_security::{
     SecretsEncryptor, Verb, build_client_tls_config, build_server_tls_config,
     cell_ca_rotation_nodes_prefix, cell_ca_rotation_state_key, complete_ca_rotation,
     generate_random_key, init_cluster_certs, inspect_ca_rotation_status, issue_client_cert,
-    load_local_rotation_state, start_ca_rotation, write_key_file_0600,
+    load_local_rotation_state, prepare_ca_rotation, reissue_ca_rotation_leafs, write_key_file_0600,
 };
 use tachyk_store::{Store, StoreConfig};
 use tempfile::TempDir;
@@ -299,6 +299,90 @@ impl ClientTlsOpts {
     }
 }
 
+/// Blocks until every cluster member reports (from its in-memory TLS state) that it trusts the
+/// new CA published by phase 1a. Without a reachable API server, falls back to waiting three
+/// certificate poll intervals so file-watching components can pick up the dual-CA bundle.
+async fn wait_for_bundle_adoption(
+    client: Option<&mut Client>,
+    target: &RotationTarget,
+    state: &CaRotationState,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let poll_ms: u64 = std::env::var("TACHYK_CERT_POLL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(2_000)
+        .max(100);
+    let Some(cli) = client else {
+        tokio::time::sleep(std::time::Duration::from_millis(3 * poll_ms)).await;
+        return Ok(());
+    };
+    if target.cell_dir.is_some() {
+        // Cells do not publish per-node adoption reports; rely on the poll-interval grace period.
+        tokio::time::sleep(std::time::Duration::from_millis(3 * poll_ms)).await;
+        return Ok(());
+    }
+    let expected: Vec<String> = match cli.cluster_status().await {
+        Ok(txt) if txt.contains("mode=raft") => {
+            let mut ids: Vec<String> = Vec::new();
+            if let Some(rest) = txt.split("node_id=").nth(1)
+                && let Some(id) = rest.split_whitespace().next()
+            {
+                ids.push(format!("node-{id}"));
+            }
+            if let Some(rest) = txt.split("peers=[").nth(1)
+                && let Some(list) = rest.split(']').next()
+            {
+                for part in list.split(',').filter(|p| !p.is_empty()) {
+                    if let Some(id) = part.split(':').next() {
+                        ids.push(format!("node-{id}"));
+                    }
+                }
+            }
+            ids.sort();
+            ids.dedup();
+            ids
+        }
+        _ => vec!["standalone".to_string()],
+    };
+    let new_fp = state.new_ca.as_ref().map(|c| c.fingerprint_sha256.clone());
+    let deadline = Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let mut reports: Vec<NodeCaStatus> = Vec::new();
+        if let Ok(entries) = cli.list_prefix(target.nodes_prefix.as_bytes()).await {
+            for e in entries {
+                if let Ok(ns) = serde_json::from_slice::<NodeCaStatus>(&e.value) {
+                    reports.push(ns);
+                }
+            }
+        }
+        let pending: Vec<String> = expected
+            .iter()
+            .filter(|node| {
+                let mine: Vec<&NodeCaStatus> =
+                    reports.iter().filter(|r| &&r.node_id == node).collect();
+                mine.is_empty()
+                    || mine.iter().any(|r| {
+                        !new_fp
+                            .as_ref()
+                            .is_some_and(|fp| r.bundle_fingerprints.contains(fp))
+                    })
+            })
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for nodes to load the dual-CA trust bundle (pending: {}); leaf certificates were not reissued, rerun 'tachyk cert rotate-ca status' and retry",
+                pending.join(", ")
+            )
+            .into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 struct RotationTarget {
     ca_dir: PathBuf,
     scope: String,
@@ -465,9 +549,25 @@ pub async fn run_cert_cmd(
                     } else {
                         Some(&existing)
                     };
-                let state =
-                    start_ca_rotation(&target.ca_dir, &target.scope, existing_opt, &extra_san_ips)?;
+                // Resume a phase 1 that published the dual-CA bundle but stopped before leaf
+                // reissuance (for example after an adoption timeout) instead of failing.
+                let resuming = existing.phase == CaRotationPhase::Prepared
+                    && target.ca_dir.join("ca-new.key").is_file()
+                    && inspect_ca_rotation_status(&target.ca_dir, &existing)?
+                        .local_leafs
+                        .iter()
+                        .any(|l| !l.signed_by_new_ca);
+                let state = if resuming {
+                    existing.clone()
+                } else {
+                    prepare_ca_rotation(&target.ca_dir, &target.scope, existing_opt)?
+                };
                 persist_rotation_state_to_backend(client.as_mut(), data_dir, &target, &state).await;
+                // Wait until every live node has loaded the dual-CA bundle before any leaf
+                // certificate signed by the new CA is written; otherwise a node that already
+                // presents a new-CA leaf would be rejected by peers still trusting only the old CA.
+                wait_for_bundle_adoption(client.as_mut(), &target, &state).await?;
+                reissue_ca_rotation_leafs(&target.ca_dir, &extra_san_ips)?;
                 refresh_cell_kubeconfig_if_applicable(&target)?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&state)?);

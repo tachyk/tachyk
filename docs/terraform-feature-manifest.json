@@ -107,6 +107,18 @@
       "flags": []
     },
     {
+      "name": "kubeconfig",
+      "doc": "Render or refresh an admin kubeconfig using the active CA trust bundle (old+new during phase 1).",
+      "flags": [
+        { "flag": "--ca-dir", "doc": "PKI directory containing ca.crt, admin.crt, and admin.key (default: <data-dir>/pki)." },
+        { "flag": "--cell", "doc": "Refresh and print the standalone kubeconfig for a named Cell." },
+        { "flag": "--server", "doc": "Kubernetes API server URL to embed in the kubeconfig." },
+        { "flag": "--context", "doc": "Context and cluster name (default: tachyk)." },
+        { "flag": "--out", "doc": "Write the kubeconfig to a file instead of stdout." },
+        { "flag": "--merge", "doc": "Merge/update the context in-place inside --out instead of overwriting the whole file." }
+      ]
+    },
+    {
       "name": "spiffe",
       "doc": "Inspect SPIFFE workload identities and export the cluster SPIFFE trust bundle.",
       "flags": []
