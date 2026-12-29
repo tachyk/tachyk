@@ -247,8 +247,6 @@ pub fn encode_rpc(msg: &RaftRpc) -> Bytes {
             out.put_u32_le(error.len() as u32);
             out.put_slice(error.as_bytes());
         }
-    }
-    match msg {
         RaftRpc::ForwardReadReq { key } => {
             out.put_u8(13);
             out.put_u32_le(key.len() as u32);
@@ -272,7 +270,6 @@ pub fn encode_rpc(msg: &RaftRpc) -> Bytes {
             out.put_u32_le(error.len() as u32);
             out.put_slice(error.as_bytes());
         }
-        _ => {}
     }
     let body_len = (out.len() - 4) as u32;
     out[0..4].copy_from_slice(&body_len.to_le_bytes());
