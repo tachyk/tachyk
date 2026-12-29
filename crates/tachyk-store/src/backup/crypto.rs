@@ -79,16 +79,18 @@ pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
-/// 256-bit symmetric backup encryption key with automatic zeroization on drop.
-#[derive(Clone)]
+/// 256-bit symmetric backup encryption key held in hardened secret memory and zeroized on drop.
 pub struct BackupEncryptionKey {
     key_id: String,
-    bytes: [u8; BACKUP_KEY_LEN],
+    bytes: tachyk_wal::secret_memory::SecretMemory,
 }
 
-impl Drop for BackupEncryptionKey {
-    fn drop(&mut self) {
-        zeroize_bytes(&mut self.bytes);
+impl Clone for BackupEncryptionKey {
+    fn clone(&self) -> Self {
+        Self {
+            key_id: self.key_id.clone(),
+            bytes: self.bytes.clone(),
+        }
     }
 }
 
@@ -113,7 +115,13 @@ impl BackupEncryptionKey {
                 "key_id must be 1..=128 characters and must not contain ':'".into(),
             ));
         }
-        Ok(Self { key_id, bytes })
+        let mut bytes = bytes;
+        let stored = tachyk_wal::secret_memory::SecretMemory::from_slice(&bytes);
+        zeroize_bytes(&mut bytes);
+        Ok(Self {
+            key_id,
+            bytes: stored,
+        })
     }
 
     /// Generates a fresh random 256-bit key using the system CSPRNG.
@@ -165,7 +173,7 @@ impl BackupEncryptionKey {
         {
             fs::create_dir_all(parent)?;
         }
-        let mut encoded = format!("{}:{}\n", self.key_id, B64.encode(self.bytes));
+        let mut encoded = format!("{}:{}\n", self.key_id, B64.encode(self.key_bytes()));
         let write_res = write_secret_file(path, encoded.as_bytes());
         // SAFETY: zeroize the temporary encoded string buffer before dropping.
         zeroize_bytes(unsafe { encoded.as_bytes_mut() });
@@ -174,6 +182,15 @@ impl BackupEncryptionKey {
 
     pub fn key_id(&self) -> &str {
         &self.key_id
+    }
+
+    fn key_bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
+    /// Backend that stores this key (`memfd-secret`, `mmap`, or `heap`).
+    pub fn backend(&self) -> tachyk_wal::secret_memory::SecretMemoryBackend {
+        self.bytes.backend()
     }
 }
 
@@ -301,7 +318,7 @@ pub fn encrypt_backup_payload(
     out.extend_from_slice(&header_json);
 
     let aad_len = out.len();
-    let unbound = UnboundKey::new(cipher.algorithm(), &key.bytes)
+    let unbound = UnboundKey::new(cipher.algorithm(), key.key_bytes())
         .map_err(|_| BackupError::Crypto("failed to initialize AEAD key".into()))?;
     let less_safe = LessSafeKey::new(unbound);
     let nonce = Nonce::assume_unique_for_key(nonce_bytes);
@@ -360,7 +377,7 @@ pub fn decrypt_backup_payload(
     let mut nonce_bytes = [0u8; NONCE_LEN];
     nonce_bytes.copy_from_slice(&nonce_vec);
 
-    let unbound = UnboundKey::new(header.cipher.algorithm(), &key.bytes)
+    let unbound = UnboundKey::new(header.cipher.algorithm(), key.key_bytes())
         .map_err(|_| BackupError::Crypto("failed to initialize AEAD key".into()))?;
     let less_safe = LessSafeKey::new(unbound);
     let nonce = Nonce::assume_unique_for_key(nonce_bytes);

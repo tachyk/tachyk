@@ -7,7 +7,8 @@
     { "flag": "--tls-ca", "doc": "Cluster CA PEM file for client mTLS connections." },
     { "flag": "--tls-cert", "doc": "Certificate PEM file for mTLS (server cert on `serve`, client cert on client commands)." },
     { "flag": "--tls-key", "doc": "Private key PEM file for mTLS (server key on `serve`, client key on client commands)." },
-    { "flag": "--tls-server-name", "doc": "TLS SNI server name (default: localhost)." }
+    { "flag": "--tls-server-name", "doc": "TLS SNI server name (default: localhost)." },
+    { "flag": "--secret-memory", "doc": "Storage for long-lived key material: auto, memfd-secret, or mmap (default: auto). `auto` keeps keys in `memfd_secret(2)` pages removed from the kernel direct map when the kernel supports it, and falls back to `mlock`ed anonymous memory excluded from core dumps otherwise." }
   ],
   "commands": [
     {
