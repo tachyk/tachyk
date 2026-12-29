@@ -69,7 +69,7 @@ jobs:
           cargo generate-rpm --target ${{ matrix.target }} --payload-compress gzip --set-metadata "version = \"$version\"" -o ../..
           rm -f target
           ls -l ../../*.deb ../../*.rpm
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: ./.github/actions/install-cosign
       - name: sign
         run: |
           for f in tachyk-*.tar.gz tachyk*.deb tachyk*.rpm; do
@@ -113,7 +113,7 @@ jobs:
           upload-release-assets: false
       - name: cyclonedx sbom and slsa provenance
         run: ./scripts/generate-sbom-provenance.sh --out-dir dist-release --version "$GITHUB_REF_NAME" dist-release/*.tar.gz dist-release/SHA256SUMS
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: ./.github/actions/install-cosign
       - name: sign
         working-directory: dist-release
         run: |
@@ -222,7 +222,7 @@ jobs:
             cp "target/${target}/release/tachyk" LICENSE NOTICE README.md "$name"/
             tar -czf "${name}.tar.gz" "$name"
           done
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: ./.github/actions/install-cosign
       - name: sign
         run: |
           for f in tachyk-*.tar.gz; do
@@ -257,7 +257,7 @@ jobs:
           ./scripts/generate-sbom-provenance.sh --out-dir dist-darwin --version "$GITHUB_REF_NAME" dist-darwin/*.tar.gz dist-darwin/SHA256SUMS-darwin
           mv "dist-darwin/tachyk-${GITHUB_REF_NAME#v}.intoto.jsonl" "dist-darwin/tachyk-${GITHUB_REF_NAME#v}-darwin.intoto.jsonl"
           mv "dist-darwin/tachyk-${GITHUB_REF_NAME#v}.cdx.json" "dist-darwin/tachyk-${GITHUB_REF_NAME#v}-darwin.cdx.json"
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: ./.github/actions/install-cosign
       - name: sign
         working-directory: dist-darwin
         run: |
@@ -326,7 +326,7 @@ jobs:
           cp packaging/install.sh dist-packages/install.sh
           cp flake.nix dist-packages/flake.nix
           echo "skip=false" >> "$GITHUB_OUTPUT"
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: ./.github/actions/install-cosign
         if: steps.render.outputs.skip != 'true'
       - name: sign package metadata
         if: steps.render.outputs.skip != 'true'
