@@ -372,6 +372,11 @@
       "flags": []
     },
     {
+      "name": "maintenance",
+      "doc": "Maintenance windows and opt-in automatic upgrades (set, status, run-now, controller).",
+      "flags": []
+    },
+    {
       "name": "upgrade",
       "doc": "Zero-downtime rolling control-plane and worker upgrades (preflight, plan, apply, status, rollback).",
       "flags": []

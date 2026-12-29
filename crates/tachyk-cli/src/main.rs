@@ -11,6 +11,7 @@ mod doctor_cli;
 mod doctor_hardening;
 mod dr_cli;
 mod failure_domain;
+mod maintenance;
 mod migrate_cli;
 mod net_cli;
 mod playground_cli;
@@ -806,6 +807,11 @@ enum Commands {
     Cluster {
         #[command(subcommand)]
         cmd: raft_cli::ClusterCmd,
+    },
+    /// Maintenance windows and opt-in automatic upgrades (set, status, run-now, controller).
+    Maintenance {
+        #[command(subcommand)]
+        cmd: maintenance::MaintenanceCmd,
     },
     /// Zero-downtime rolling control-plane and worker upgrades (preflight, plan, apply, status, rollback).
     Upgrade {
@@ -2588,6 +2594,19 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Cluster { cmd } => {
             raft_cli::run_cluster_cmd(cli.addr.as_deref(), cmd).await?;
+        }
+        Commands::Maintenance { cmd } => {
+            let tls = upgrade::UpgradeTls {
+                ca: cli.tls_ca.clone(),
+                cert: cli.tls_cert.clone(),
+                key: cli.tls_key.clone(),
+                server_name: cli.tls_server_name.clone(),
+            };
+            upgrade::with_upgrade_tls(
+                tls,
+                maintenance::run_maintenance_cmd(&cli.data_dir, cli.addr.as_deref(), cmd),
+            )
+            .await?;
         }
         Commands::Upgrade { cmd } => {
             upgrade::run_upgrade_cmd(&cli.data_dir, cli.addr.as_deref(), cmd).await?;

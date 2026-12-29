@@ -459,6 +459,104 @@ impl RaftNode {
         }
     }
 
+    async fn leader_read(&self, key: &[u8]) -> Result<Option<tachyk_store::Entry>, String> {
+        let index = self.linearizable_read().await.map_err(|e| e.to_string())?;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1000);
+        while self.applied_index() < index {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("leader did not apply committed entries in time".to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        if !self.is_leader() {
+            return Err(RaftError::NotLeader(self.inner.lock().leader_id).to_string());
+        }
+        self.store.get_checked(key).map_err(|e| e.to_string())
+    }
+
+    /// Reads a key from the current leader after confirming its leadership.
+    async fn consistent_read(&self, key: Bytes) -> Result<Option<tachyk_store::Entry>, String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+        let mut last_err = RaftError::NoLeader.to_string();
+        let req = RaftRpc::ForwardReadReq { key: key.clone() };
+        loop {
+            if self.isolated.load(Ordering::SeqCst) {
+                return Err(RaftError::NoQuorum.to_string());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(last_err);
+            }
+            let (role, leader_id) = {
+                let g = self.inner.lock();
+                (g.role, g.leader_id)
+            };
+            if role == Role::Leader {
+                match self.leader_read(&key).await {
+                    Ok(entry) => return Ok(entry),
+                    Err(e) => last_err = e,
+                }
+            } else if let Some(lid) = leader_id.filter(|&id| id != self.cfg.node_id) {
+                let timeout = remaining.min(Duration::from_millis(700));
+                match self.transport.send_rpc(lid, &req, timeout).await {
+                    Ok(RaftRpc::ForwardReadResp {
+                        ok: true, entry, ..
+                    }) => return Ok(entry),
+                    Ok(RaftRpc::ForwardReadResp { error, .. }) => last_err = error,
+                    Ok(_) => last_err = "unexpected response to forwarded read".to_string(),
+                    Err(e) => {
+                        // Leaders running an older release do not support forwarded reads.
+                        // A committed barrier write establishes the same ordering.
+                        if self.inner.lock().role != Role::Leader {
+                            return self.barrier_read(&key).await;
+                        }
+                        last_err = e.to_string();
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn barrier_read(&self, key: &[u8]) -> Result<Option<tachyk_store::Entry>, String> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let barrier = Bytes::from(format!(
+            "tachyk/system/read-barrier/{}-{}-{}-{}",
+            self.cfg.node_id,
+            std::process::id(),
+            nonce,
+            seq
+        ));
+        self.propose(
+            RaftCommand::Put {
+                key: barrier.clone(),
+                value: Bytes::from_static(b"1"),
+            },
+            false,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2000);
+        let result = loop {
+            if self.store.get(&barrier).is_some() {
+                break self.store.get_checked(key).map_err(|e| e.to_string());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break Err("node did not apply the read barrier in time".to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        let _ = self
+            .propose(RaftCommand::Delete { key: barrier }, false)
+            .await;
+        result
+    }
+
     /// Proposes a Put or Delete command. If this node is the Leader, commits via Raft quorum;
     /// if Follower, forwards transparently to the current Leader; if no quorum/leader, returns error.
     pub async fn propose(&self, cmd: RaftCommand, durable: bool) -> Result<(u64, u64), RaftError> {
@@ -1534,6 +1632,18 @@ impl RaftNode {
                     success: true,
                 }
             }
+            RaftRpc::ForwardReadReq { key } => match self.leader_read(&key).await {
+                Ok(entry) => RaftRpc::ForwardReadResp {
+                    ok: true,
+                    entry,
+                    error: String::new(),
+                },
+                Err(error) => RaftRpc::ForwardReadResp {
+                    ok: false,
+                    entry: None,
+                    error,
+                },
+            },
             RaftRpc::ForwardWriteReq { durable, cmd } => match self.propose(cmd, durable).await {
                 Ok((rev, drev)) => RaftRpc::ForwardWriteResp {
                     ok: true,
@@ -1776,6 +1886,13 @@ impl WriteBackend for RaftNode {
 
     fn cluster_status(&self) -> Option<String> {
         Some(self.status().format_summary())
+    }
+
+    fn get_consistent(
+        &self,
+        key: Bytes,
+    ) -> BoxFuture<'_, Result<Option<tachyk_store::Entry>, String>> {
+        Box::pin(async move { self.consistent_read(key).await })
     }
 }
 
