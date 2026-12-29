@@ -254,14 +254,13 @@ mod linux {
             eprintln!("memfd_secret unavailable on this kernel; skipping");
             return;
         }
-        for _ in 0..8 {
+        for iteration in 0..8 {
             let secret = SecretMemory::from_slice(&PATTERN);
             assert_eq!(secret.backend(), SecretMemoryBackend::MemfdSecret);
-            let addr = secret.expose_addr();
             assert_eq!(
                 crate::secret_memory::drop_and_check_wiped(secret),
                 Some(true),
-                "arena slot at {addr:#x} was not wiped on drop"
+                "arena slot was not wiped on drop (iteration {iteration})"
             );
         }
         // A reused slot must not leak the previous secret into a new allocation.
