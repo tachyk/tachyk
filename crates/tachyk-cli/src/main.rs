@@ -8,6 +8,7 @@ mod cell_cli;
 mod dev_cli;
 mod doctor_baseline;
 mod doctor_cli;
+mod doctor_hardening;
 mod dr_cli;
 mod failure_domain;
 mod migrate_cli;
@@ -324,6 +325,12 @@ enum Commands {
         /// Run automatic node remediation in dry-run mode (plan and audit only, no mutations).
         #[arg(long, env = "TACHYK_REMEDIATION_DRY_RUN")]
         remediation_dry_run: bool,
+        /// Safety brake: pause all automatic remediation when this many nodes (count or percentage, e.g. 3 or 30%) are simultaneously NotReady or stale; percentage mode also pauses at 3 or more nodes and never on a single node failure.
+        #[arg(long, env = "TACHYK_REMEDIATION_MAX_UNHEALTHY", default_value = "30%")]
+        remediation_max_unhealthy: String,
+        /// Safety brake: host:port or http(s) URL the control plane must be able to reach before remediating nodes (detects a partitioned control plane).
+        #[arg(long, env = "TACHYK_REMEDIATION_PROBE_TARGET")]
+        remediation_probe_target: Option<String>,
     },
     /// Pull and unpack OCI container images into the local content-addressed rootfs cache.
     Image {
@@ -927,7 +934,7 @@ enum Commands {
     },
     /// Run host and cluster preflight and health diagnostics with remediation hints.
     Doctor {
-        /// Output format: text | json.
+        /// Output format: text | json (profiles also accept sarif).
         #[arg(long, default_value = "text")]
         format: String,
         /// Kubernetes-compatible API base URL for live cluster checks (e.g. https://127.0.0.1:6443).
@@ -936,6 +943,12 @@ enum Commands {
         /// Exit non-zero on warnings as well as failures.
         #[arg(long)]
         strict: bool,
+        /// Run a named diagnostic profile instead of the default checks (available: hardening).
+        #[arg(long, value_name = "PROFILE")]
+        profile: Option<String>,
+        /// With --profile: when to exit non-zero: fail (default), warn, or none.
+        #[arg(long, value_name = "LEVEL", requires = "profile")]
+        fail_on: Option<String>,
         /// Capture a JSON cluster health baseline snapshot and write it atomically to this path.
         #[arg(long, value_name = "PATH", conflicts_with = "compare")]
         baseline: Option<PathBuf>,
@@ -1131,6 +1144,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             remediation_provider,
             remediation_webhook,
             remediation_dry_run,
+            remediation_max_unhealthy,
+            remediation_probe_target,
         } => {
             let _ = node_problem_detector;
             let node_remediation_cfg = tachyk_compat::node_remediation::NodeRemediationConfig {
@@ -1150,6 +1165,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 )?,
                 webhook_url: remediation_webhook.clone(),
                 dry_run: remediation_dry_run,
+                max_unhealthy: tachyk_compat::node_remediation::MaxUnavailable::parse(
+                    &remediation_max_unhealthy,
+                )
+                .map_err(|e| e.replace("max-unavailable", "remediation-max-unhealthy"))?,
+                probe_target: match remediation_probe_target.clone() {
+                    Some(t) if !t.trim().is_empty() => {
+                        tachyk_compat::node_remediation::probe_socket_target(&t)?;
+                        Some(t)
+                    }
+                    _ => None,
+                },
                 ..Default::default()
             };
             let OidcServeArgs {
@@ -1244,6 +1270,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
             let store = Arc::new(Store::open(&cli.data_dir, cfg)?);
             let mut raft_shutdown_tx: Option<tokio::sync::oneshot::Sender<()>> = None;
+            let mut raft_for_brake: Option<Arc<tachyk_raft::RaftNode>> = None;
             let mut raft_handle: Option<tokio::task::JoinHandle<()>> = None;
             let (tls_cfg, _cert_rotator) = match (&cli.tls_cert, &cli.tls_key, &tls_client_ca) {
                 (Some(c), Some(k), Some(ca)) => {
@@ -1310,6 +1337,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 });
                 raft_shutdown_tx = Some(rtx);
                 raft_handle = Some(rh);
+                raft_for_brake = Some(Arc::clone(&raft));
                 Server::bind_with_options(&endpoint, Arc::clone(&store), Some(raft), security)
                     .await?
             } else {
@@ -1498,6 +1526,56 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(k8s_addr) = k8s_http {
                 let mut rx_k8s = stop_tx.subscribe();
                 let st_k8s = Arc::clone(&store);
+                {
+                    // Publish the local Raft leader/quorum view for the remediation safety brake.
+                    let brake_store = Arc::clone(&store);
+                    let brake_raft = raft_for_brake.clone();
+                    let mut rx_brake = stop_tx.subscribe();
+                    bg_tasks.push(tokio::spawn(async move {
+                        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = rx_brake.recv() => break,
+                                _ = ticker.tick() => {
+                                    let now_ms = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map_or(0, |d| d.as_millis() as u64);
+                                    let view = match &brake_raft {
+                                        Some(raft) => {
+                                            let st = raft.status();
+                                            let role = st.role.to_string();
+                                            let is_leader = role == "leader";
+                                            tachyk_compat::node_remediation::RaftHealthView {
+                                                mode: "raft".to_string(),
+                                                has_leader: st.leader_id.is_some() || is_leader,
+                                                has_quorum: if is_leader {
+                                                    raft.has_valid_lease()
+                                                } else {
+                                                    st.leader_id.is_some()
+                                                },
+                                                role,
+                                                updated_ms: now_ms,
+                                            }
+                                        }
+                                        None => tachyk_compat::node_remediation::RaftHealthView {
+                                            mode: "standalone".to_string(),
+                                            role: "standalone".to_string(),
+                                            has_leader: true,
+                                            has_quorum: true,
+                                            updated_ms: now_ms,
+                                        },
+                                    };
+                                    tachyk_compat::node_remediation::publish_raft_health_view(
+                                        &brake_store,
+                                        &view,
+                                    );
+                                }
+                            }
+                        }
+                    }));
+                }
                 let mut bearer_tokens = std::collections::HashMap::new();
                 for pair in &k8s_tokens {
                     if let Some((tok, subj)) = pair.split_once('=')
@@ -2426,11 +2504,27 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             format,
             api,
             strict,
+            profile,
+            fail_on,
             baseline,
             compare,
             allowlist,
             output,
         } => {
+            if let Some(profile) = profile {
+                if baseline.is_some() || compare.is_some() {
+                    return Err("--profile cannot be combined with --baseline or --compare".into());
+                }
+                doctor_hardening::run_profile(doctor_hardening::ProfileOptions {
+                    profile,
+                    format,
+                    fail_on: fail_on.unwrap_or_else(|| "fail".to_string()),
+                    data_dir: explicit_data_dir(&cli.data_dir),
+                    api,
+                })
+                .await?;
+                return Ok(());
+            }
             let opts = doctor_cli::DoctorOptions {
                 format,
                 data_dir: explicit_data_dir(&cli.data_dir),
@@ -2530,6 +2624,30 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("fallocate_prealloc:   {}", wr.fallocate_prealloc);
             }
             println!("allocator:            mimalloc");
+            if cli.addr.is_none()
+                && let Ok(store) = Store::open(&cli.data_dir, StoreConfig::default())
+            {
+                match tachyk_compat::node_remediation::load_brake_state(&store) {
+                    Some(brake) => {
+                        println!(
+                            "remediation_brake:    {} (RemediationPaused={}, reason={})",
+                            if brake.paused { "paused" } else { "active" },
+                            brake.status,
+                            brake.reason
+                        );
+                        println!(
+                            "remediation_unhealthy: {} of {} node(s)",
+                            brake.unhealthy_nodes, brake.total_nodes
+                        );
+                        if brake.paused {
+                            println!("remediation_brake_msg: {}", brake.message);
+                        }
+                    }
+                    None => println!(
+                        "remediation_brake:    not evaluated (automatic remediation disabled or not started)"
+                    ),
+                }
+            }
             println!(
                 "os_capabilities:      cpus={} reuseport={} quickack={} timerslack_1ns={} core_pinning={} thp_madvise={}",
                 caps.cpu_count,
