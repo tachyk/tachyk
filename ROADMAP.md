@@ -1,11 +1,12 @@
 # tachyk Roadmap
 
-This roadmap lists what the open-source `tachyk` project has shipped and what comes next. It covers three tracks:
+This roadmap lists what the open-source `tachyk` project has shipped and what comes next. It covers five tracks:
 
 1. [Linux kernel performance and security](#1-linux-kernel-performance-and-security)
 2. [Disaster recovery, backups, and state operations](#2-disaster-recovery-backups-and-state-operations)
 3. [Conformance, security, and ecosystem](#3-conformance-security-and-ecosystem)
 4. [Networking and node connectivity](#4-networking-and-node-connectivity)
+5. [Developer experience and CI](#5-developer-experience-and-ci)
 
 Status labels:
 
@@ -31,7 +32,7 @@ Small, low-risk changes with measurable results. Most of this phase shipped in [
 | 1.3 | Built-in Prometheus `/metrics` for the node agent and kernel series on the `tachyk serve` `/metrics` endpoint | Shipped (PR #29) |
 | 1.4 | `pidfd_open(2)` / `pidfd_send_signal(2)` container exit monitoring and signalling | Shipped (PR #29) |
 | 1.5 | Landlock LSM ABI version probe | Shipped (PR #29) |
-| 1.5 | Active Landlock self-sandboxing (`--landlock`) + `PR_SET_NO_NEW_PRIVS` for `tachyk serve` (and policy builder for `tachyk agent`), restricting filesystem access to the WAL directory, data directory, certificates, and sockets | Shipped |
+| 1.5b | Active Landlock self-sandboxing (`--landlock`) + `PR_SET_NO_NEW_PRIVS` for `tachyk serve` (and policy builder for `tachyk agent`), restricting filesystem access to the WAL directory, data directory, certificates, and sockets | Shipped |
 | 1.6 | `ZeroizingKey` backed by page-aligned anonymous `mmap` with `MADV_DONTDUMP` and best-effort `mlock` | Shipped (PR #29) |
 | 1.7 | `overlayfs` `metacopy=on` for pod root filesystems, with automatic fallback | Shipped (PR #29) |
 | 1.8 | `FICLONE` reflink, then `copy_file_range(2)`, then byte copy for layer and root filesystem duplication | Shipped (PR #29) |
@@ -48,7 +49,7 @@ Larger changes that remove userspace overhead and external command dependencies.
 | 2.2 | Pure-Rust eBPF Service load balancing for ClusterIP and NodePort (`cgroup/connect4`, `cgroup/connect6`, `sockops`) via `tachyk net --ebpf-lb`, with automatic fallback to netlink `nf_tables` and Prometheus metrics | Shipped |
 | 2.3 | Pure-Rust eBPF NetworkPolicy enforcement on TCX/TC or `cgroup_skb` hooks via `tachyk net --ebpf-policy`, driven by `NetworkPolicyEngine` verdicts with automatic fallback, Prometheus metrics, and NetworkPolicy conformance suite | Shipped |
 | 2.4 | Bring-Your-Own-CNI (`--cni=external`, `--cni-conf-dir`, `--cni-bin-dir`) with full CNI 1.0.0 `.conflist` chaining, reverse-order `DEL` rollback, dual-stack result parsing, Prometheus counters, and pure-Rust conformance suite | Shipped |
-| 2.4 | `composefs` / `EROFS` image store (`--image-store auto|composefs|overlayfs`) with `fs-verity`, pure-Rust EROFS v1 builder, shared SHA-256 content-addressed backing store, automatic `overlayfs` fallback, and Prometheus metrics | Shipped |
+| 2.4b | `composefs` / `EROFS` image store (`--image-store auto|composefs|overlayfs`) with `fs-verity`, pure-Rust EROFS v1 builder, shared SHA-256 content-addressed backing store, automatic `overlayfs` fallback, and Prometheus metrics | Shipped |
 | 2.5 | idmapped mounts (`open_tree` + `mount_setattr` + `MOUNT_ATTR_IDMAP`) for `fsGroup` volume ownership with automatic `chown` fallback and `tachyk_volume_idmap_total` metrics | Shipped |
 | 2.6 | PSI-triggered eviction (`PsiEvictionMonitor` with sustained-window hysteresis, QoS victim ordering, and Linux `POLLPRI` kernel triggers) plus PSI-aware node filtering and scoring in `tachyk-scheduler` | Shipped |
 
@@ -61,8 +62,8 @@ Started only when measurements show that the current path is the bottleneck.
 | 3.0a | Pure-Rust Linux Seccomp-BPF syscall filter profiles (`tachyk serve --seccomp`, `tachyk agent --seccomp` via async-signal-safe `pre_exec`, `tachyk_seccomp_enforced`) with live Linux `EPERM` verification | Shipped |
 | 3.0b | Pure-Rust cgroup v2 resource enforcement (`memory.high`, `memory.max`, `cpu.max`, `pids.max`) wired into `tachyk-agent` workload spawn/teardown and live usage reader with `tachyk_cgroup_enforcements_total` | Shipped |
 | 3.0c | `TCP_FASTOPEN`, multi-listener `SO_REUSEPORT` (`bind_multi_reuseport_listeners`), and configurable socket buffer tuning in `tachyk-api::kernel_tune` | Shipped |
-| 4.0a | Per-workload Linux Landlock LSM filesystem confinement (`tachyk agent --landlock`, async-signal-safe `pre_exec` ruleset enforcement, private per-pod `TMPDIR`, `tachyk_landlock_enforcements_total`) with live Linux `EACCES` verification | Shipped |
-| 4.0b | Process hardening via `PR_SET_DUMPABLE(0)` (`tachyk serve --no-dumpable`) and async-signal-safe `PR_CAPBSET_DROP` bounding-set drops for hardened workloads | Shipped |
+| 3.0d | Per-workload Linux Landlock LSM filesystem confinement (`tachyk agent --landlock`, async-signal-safe `pre_exec` ruleset enforcement, private per-pod `TMPDIR`, `tachyk_landlock_enforcements_total`) with live Linux `EACCES` verification | Shipped |
+| 3.0e | Process hardening via `PR_SET_DUMPABLE(0)` (`tachyk serve --no-dumpable`) and async-signal-safe `PR_CAPBSET_DROP` bounding-set drops for hardened workloads | Shipped |
 | 3.1 | kTLS offload for the API server, watch fan-out, and Raft mTLS in non-FIPS builds; FIPS builds keep TLS in userspace inside the validated module | Gated |
 | 3.2 | XDP fast path for NodePort and LoadBalancer traffic on supported network interfaces | Gated |
 | 3.3 | `io_uring` network receive with provided buffer rings for large watch fan-out | Gated |
@@ -70,7 +71,7 @@ Started only when measurements show that the current path is the bottleneck.
 
 ### Out of scope
 
-These kernel features were evaluated and are not planned, because they bring no demonstrated benefit for `tachyk` or add risk: `sched_ext`, `futex_waitv`, `MSG_ZEROCOPY` for watch fan-out, `TCP_FASTOPEN`, THP `always`, `mseal`, and XDP for the control plane. Metrics stay built into `tachyk serve` and `tachyk agent`; there is no separate exporter process.
+These kernel features were evaluated and are not planned, because they bring no demonstrated benefit for `tachyk` or add risk: `sched_ext`, `futex_waitv`, `MSG_ZEROCOPY` for watch fan-out, THP `always`, `mseal`, and XDP for the control plane. Metrics stay built into `tachyk serve` and `tachyk agent`; there is no separate exporter process.
 
 ## 2. Disaster recovery, backups, and state operations
 
@@ -99,7 +100,7 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 | Area | Details | Status |
 | --- | --- | --- |
 | Kubernetes 1.38 API compatibility | Live HTTP/1.1 and HTTP/2 API conformance checks, documented in [Kubernetes 1.38 API Conformance](docs/conformance.md). | Shipped |
-| Kubernetes 1.38 full-cluster conformance | 467/467 specs passed, maintainer-confirmed on 28 December 2026. Publish the full report and keep later releases passing; no CNCF certification claim. | Passed (maintainer-reported); report pending |
+| Kubernetes 1.38 full-cluster conformance | Official Kubernetes v1.38.0 `[Conformance]` suite (467 specs), run with `hydrophone`: 467/467 passed on 2026-12-26 (3-node Scaleway `DEV1-L`, tachyk v0.4.0); the latest complete run, on 2026-12-28 (3-node Hetzner Cloud), passed 394/467. Pass 467/467 again on the current release, publish the full report, and keep later releases passing. No CNCF certification claim. See [conformance](docs/conformance.md). | Target |
 | OpenSSF Scorecard | Scorecard workflow on `main` with results published to code scanning and api.scorecard.dev. | Shipped |
 | Cosign and SLSA release signing | Keyless Cosign signatures and SLSA provenance for release files. Releases `v0.1.0`, `v0.2.1`, and `v0.3.0` are signed retroactively by the `sign-existing-releases.yml` workflow. See [Verifying Release Signatures](README.md#verifying-release-signatures). | Shipped |
 | Package-manager distribution | Homebrew formula, Debian `.deb` and RPM `.rpm` packages in the release pipeline, Nix flake, systemd unit, and a Cosign-verified install script. See [Installation](docs/installation.md). | Shipped |
@@ -118,7 +119,7 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 
 ## 4. Networking and node connectivity
 
-`tachyk` already supports a WireGuard overlay for pod networking (`tachyk join --overlay-mode wireguard`), where peers and endpoints are configured per node. The planned item below builds on that overlay. It is optional and off by default.
+`tachyk` already supports a WireGuard overlay for pod networking (`tachyk join --overlay-mode wireguard`), where peers and endpoints are configured per node. The optional node-to-node WireGuard auto-mesh below builds on that overlay. It is optional and off by default.
 
 | Area | Details | Status |
 | --- | --- | --- |
