@@ -28,7 +28,7 @@ State lives in memory and is made durable by an async group-commit WAL on
 - Pod networking: built-in `tachyk-net` (`--cni=builtin`, default) with deterministic IPAM, pure-Rust `AF_NETLINK` VXLAN/WireGuard overlays (`--overlay-mode vxlan|wireguard`) with optional node-to-node WireGuard auto-mesh and NAT relay fallback (`--wg-auto-mesh`, `--wg-relay`), atomic `nf_tables` service proxy, eBPF `SOCKMAP`/`SK_MSG` (`--sockmap`), eBPF ClusterIP/NodePort LB (`--ebpf-lb`), automatic pod and overlay [MTU sizing](docs/networking.md#pod-and-overlay-mtu) from the uplink MTU (overrides: `--pod-mtu`, `--overlay-mtu`), opt-in XDP NodePort/ClusterIP ingress fast path (`tachyk net --xdp-nodeport [--xdp-iface <iface>]`, native/generic detection with proxy fallback), eBPF TCX/TC/cgroup `NetworkPolicy` (`--ebpf-policy`), Kubernetes DNS 1.1.0 / CoreDNS-compatible in-memory UDP+TCP DNS (EDNS0, dual-stack, stub domains, hot-reloaded ConfigMap, LRU+TTL cache), `NetworkPolicy`, and Gateway API, or Bring-Your-Own-CNI (`--cni=external`) with full CNI 1.0.0 `.conflist` chaining for Cilium, Calico (BGP), Flannel, and Multus/SR-IOV (see [Networking](docs/networking.md))
 - Encryption at rest: per-secret envelope encryption (AES-256-GCM / ChaCha20-Poly1305) for Kubernetes `Secret` objects with resource-bound AAD, Kubernetes `EncryptionConfiguration` YAML/JSON, KMS v2 Unix socket provider, zero-downtime `tachyk secrets rotate` CLI, plus WAL/snapshot KMS encryption (Vault Transit, cloud KMS, PKCS#11 HSM)
 - Storage and log limits (`/log` `limitBytes`, PV/PVC status, `fsGroup`, shared `emptyDir`), scheduling predicates, `LimitRange` defaulting and preemption, and `metrics.k8s.io/v1beta1` node and pod resource metrics
-- mTLS (TLS 1.3 via `aws-lc-rs`) with automatic certificate hot-rotation (`CertRotator`), optional FIPS 140-3 build profiles (`--features fips` / `--features fips-module`), K8s RBAC, Linux Landlock (`--landlock`) + Seccomp-BPF (`--seccomp`) self-sandboxing, pure-Rust cgroup v2 enforcement, Prometheus `/metrics`, Cosign/SLSA signed releases, and a read-only `tachyk OS` UKI + `composefs` appliance (`appliance/`)
+- mTLS (TLS 1.3 via `aws-lc-rs`) with automatic certificate hot-rotation (`CertRotator`) and two-phase CA rotation (`tachyk cert rotate-ca`), optional FIPS 140-3 build profiles (`--features fips` / `--features fips-module`), K8s RBAC, Linux Landlock (`--landlock`) + Seccomp-BPF (`--seccomp`) self-sandboxing, pure-Rust cgroup v2 enforcement, Prometheus `/metrics`, Cosign/SLSA signed releases, and a read-only `tachyk OS` UKI + `composefs` appliance (`appliance/`)
 
 > Status: v0.5.0. APIs and on-disk formats may change before 1.0.
 
@@ -322,6 +322,7 @@ Repository checks are collected in the `xtask` crate:
 cargo xtask check       # fmt, clippy, tests, hygiene, and docs-check
 cargo xtask hygiene     # scan tracked files and git history
 cargo xtask docs-check  # documentation drift gate
+cargo xtask changelog --check  # validate changelog fragments
 ```
 
 ## Documentation
@@ -334,6 +335,7 @@ cargo xtask docs-check  # documentation drift gate
 - [Raft High Availability](docs/raft-ha.md) (Raft clusters, failure-domain placement with `--failure-domain`, and `tachyk status --format json`)
 - [Multi-Cluster DR Federation](docs/dr-federation.md) (`tachyk dr init|replicate|status|failover|failback|fence` with monotonic split-brain fencing epochs, encrypted S3/direct replication, RPO lag tracking, and Prometheus metrics)
 - [Zero-Downtime Rolling Upgrades](docs/upgrades.md) (`tachyk upgrade plan`, `apply`, `status`, and `rollback` with automatic rollback)
+- [Maintenance Windows](docs/upgrades.md#maintenance-windows-and-opt-in-automatic-upgrades) (`tachyk maintenance set`, `status`, `run-now`, and `controller` for opt-in automatic upgrades inside a time zone aware window)
 - [GitOps Compatibility (Argo CD, Flux, and Helm)](docs/gitops.md)
 - [Helm Compatibility Matrix](docs/helm-compatibility.md) (Top-20 Helm charts installed, verified, and uninstalled with real Helm against live `tachyk` API servers by `cargo xtask helm-matrix`)
 - [Scheduler](docs/scheduler.md)
