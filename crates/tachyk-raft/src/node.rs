@@ -105,6 +105,12 @@ pub struct RaftNode {
     isolated: AtomicBool,
 }
 
+enum BatchFate {
+    Committed(Vec<(u64, u64)>),
+    LeadershipLost(Option<NodeId>),
+    Failed,
+}
+
 impl RaftNode {
     pub fn open(cfg: RaftConfig, store: Arc<Store>) -> Result<Arc<Self>, RaftError> {
         let storage = RaftStorage::open(&cfg.data_dir)?;
@@ -832,8 +838,30 @@ impl RaftNode {
         // Replicate to peers in parallel until majority ACKs >= end_idx (or quorum failure).
         let committed = self.replicate_to_quorum(term, end_idx, any_durable).await;
         if !committed {
-            for p in batch {
-                let _ = p.resp_tx.send(Err(RaftError::NoQuorum));
+            // A leadership change while this batch was replicating does not mean the
+            // entries were lost: the previous round may already have reached a quorum,
+            // or the next leader may commit them. Resolve that before reporting failure.
+            match self
+                .resolve_batch_after_leadership_loss(term, start_idx, end_idx, any_durable)
+                .await
+            {
+                BatchFate::Committed(results) => {
+                    for (p, rev_pair) in batch.into_iter().zip(results) {
+                        let _ = p.resp_tx.send(Ok(rev_pair));
+                    }
+                }
+                BatchFate::LeadershipLost(lid) => {
+                    // Let propose() retry or forward to the current leader instead of
+                    // reporting a quorum failure for a transient election.
+                    for p in batch {
+                        let _ = p.resp_tx.send(Err(RaftError::NotLeader(lid)));
+                    }
+                }
+                BatchFate::Failed => {
+                    for p in batch {
+                        let _ = p.resp_tx.send(Err(RaftError::NoQuorum));
+                    }
+                }
             }
             return;
         }
@@ -853,6 +881,60 @@ impl RaftNode {
         for (p, rev_pair) in batch.into_iter().zip(results) {
             let _ = p.resp_tx.send(Ok(rev_pair));
         }
+    }
+
+    /// Determines the outcome of a proposal batch whose replication round did not
+    /// confirm a quorum, when that happened because this node lost leadership.
+    async fn resolve_batch_after_leadership_loss(
+        &self,
+        term: u64,
+        start_idx: u64,
+        end_idx: u64,
+        any_durable: bool,
+    ) -> BatchFate {
+        if self.isolated.load(Ordering::SeqCst) {
+            return BatchFate::Failed;
+        }
+        let lost_leadership = {
+            let g = self.inner.lock();
+            g.role != Role::Leader || g.storage.hard_state.current_term != term
+        };
+        if !lost_leadership {
+            return BatchFate::Failed;
+        }
+        // Bounded by the propose() deadline so a caller never waits longer than
+        // it would for the original replication round.
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        loop {
+            {
+                let mut g = self.inner.lock();
+                let snap = g.storage.snapshot_meta.last_included_index;
+                let intact = (start_idx..=end_idx).all(|idx| {
+                    if idx < snap {
+                        // Compacted entries are committed and were applied before compaction.
+                        true
+                    } else {
+                        g.storage.term_at(idx) == Some(term)
+                    }
+                });
+                if !intact {
+                    // A later leader overwrote the uncommitted entries.
+                    break;
+                }
+                if g.commit_index >= end_idx || g.applied_index >= end_idx {
+                    self.apply_committed_locked(&mut g, any_durable);
+                    let results = (start_idx..=end_idx)
+                        .map(|idx| g.applied_revs.remove(&idx).unwrap_or((idx, idx)))
+                        .collect();
+                    return BatchFate::Committed(results);
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        BatchFate::LeadershipLost(self.inner.lock().leader_id)
     }
 
     async fn send_leader_heartbeats(self: &Arc<Self>) {
