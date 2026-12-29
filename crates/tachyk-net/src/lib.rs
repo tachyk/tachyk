@@ -7,6 +7,7 @@ pub mod ebpf_policy;
 pub mod gateway;
 pub mod gateway_proxy;
 pub mod model;
+pub mod mtu;
 pub mod netlink;
 pub mod overlay;
 pub mod policy;
