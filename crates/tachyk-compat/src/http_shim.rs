@@ -176,6 +176,8 @@ pub struct HttpShimConfig {
     pub enable_pod_mtls: bool,
     /// Built-in Automatic Node Remediation controller configuration.
     pub node_remediation: crate::node_remediation::NodeRemediationConfig,
+    /// Optional `io_uring` network receive reactor with provided buffer rings.
+    pub io_uring_net: Option<Arc<tachyk_net::io_uring_net::IoUringNetReactor>>,
 }
 
 impl Default for HttpShimConfig {
@@ -198,6 +200,7 @@ impl Default for HttpShimConfig {
             spiffe_ca: None,
             enable_pod_mtls: false,
             node_remediation: crate::node_remediation::NodeRemediationConfig::default(),
+            io_uring_net: None,
         }
     }
 }
@@ -1506,6 +1509,8 @@ impl ShimMetrics {
         out.push_str("# TYPE tachyk_process_open_fds gauge\n");
         let _ = writeln!(out, "tachyk_process_open_fds {}", self_m.open_fds);
 
+        out.push_str(&tachyk_net::io_uring_net::render_prometheus_metrics());
+
         let proxy_m = tachyk_net::proxy_forward_metrics();
         out.push_str("# HELP tachyk_proxy_forward_bytes_total Cumulative L4 proxy forwarded bytes by dataplane mode.\n");
         out.push_str("# TYPE tachyk_proxy_forward_bytes_total counter\n");
@@ -2139,6 +2144,7 @@ where
                     let st = Arc::clone(&state);
                     let explicit_acc = explicit_tls_acceptor.clone();
                     let auto_acc = auto_tls_acceptor.clone();
+                    let uring_net = st.config.io_uring_net.clone();
                     tokio::spawn(async move {
                         let mut builder = AutoConnBuilder::new(TokioExecutor::new());
                         builder
@@ -2149,7 +2155,11 @@ where
                             .max_concurrent_streams(1024)
                             .max_frame_size(64 * 1024);
                         if let Some(acc) = explicit_acc {
-                            if let Ok(tls_stream) = acc.accept(stream).await {
+                            let net_stream = tachyk_net::io_uring_net::wrap_optional_tcp_stream(
+                                uring_net.as_deref(),
+                                stream,
+                            );
+                            if let Ok(tls_stream) = acc.accept(net_stream).await {
                                 let peer_subject: Option<Arc<str>> = tls_stream
                                     .get_ref()
                                     .1
@@ -2177,8 +2187,12 @@ where
                                 stream.peek(&mut peek_buf).await,
                                 Ok(1) if peek_buf[0] == 0x16
                             );
+                            let net_stream = tachyk_net::io_uring_net::wrap_optional_tcp_stream(
+                                uring_net.as_deref(),
+                                stream,
+                            );
                             if is_tls {
-                                if let Ok(tls_stream) = auto_acc.accept(stream).await {
+                                if let Ok(tls_stream) = auto_acc.accept(net_stream).await {
                                     let peer_ip = peer_ip.clone();
                                     let svc = service_fn(move |req: Request<Incoming>| {
                                         let st = Arc::clone(&st);
@@ -2204,7 +2218,7 @@ where
                                     }
                                 });
                                 let _ = builder
-                                    .serve_connection_with_upgrades(TokioIo::new(stream), svc)
+                                    .serve_connection_with_upgrades(TokioIo::new(net_stream), svc)
                                     .await;
                             }
                         }
@@ -14008,6 +14022,155 @@ Connection: close
                         && c["reason"] == "PreemptionByScheduler"
                 }),
             "expected DisruptionTarget condition on victim: {v2}"
+        );
+
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn preemption_reprieves_lower_priority_pod_that_does_not_free_extended_resource() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let store_srv = Arc::clone(&store);
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener(listener, store_srv, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let node = r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"preempt-node-1"},"status":{"conditions":[{"type":"Ready","status":"True"}],"allocatable":{"cpu":"4","memory":"8Gi","pods":"110","scheduling.k8s.io/foo":"1"},"capacity":{"cpu":"4","memory":"8Gi","pods":"110","scheduling.k8s.io/foo":"1"}}}"#;
+        let (st_n, body_n) = http_req(addr, "POST", "/api/v1/nodes", Some(node)).await;
+        assert_eq!(st_n, 201, "{body_n}");
+
+        let pc_low = r#"{"apiVersion":"scheduling.k8s.io/v1","kind":"PriorityClass","metadata":{"name":"reprieve-low"},"value":1}"#;
+        let pc_high = r#"{"apiVersion":"scheduling.k8s.io/v1","kind":"PriorityClass","metadata":{"name":"reprieve-high"},"value":1000}"#;
+        let (st_pl, body_pl) = http_req(
+            addr,
+            "POST",
+            "/apis/scheduling.k8s.io/v1/priorityclasses",
+            Some(pc_low),
+        )
+        .await;
+        let (st_ph, body_ph) = http_req(
+            addr,
+            "POST",
+            "/apis/scheduling.k8s.io/v1/priorityclasses",
+            Some(pc_high),
+        )
+        .await;
+        assert_eq!(st_pl, 201, "{body_pl}");
+        assert_eq!(st_ph, 201, "{body_ph}");
+
+        let (st_ns, body_ns) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces",
+            Some(r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"outside-preemption"}}"#),
+        )
+        .await;
+        assert_eq!(st_ns, 201, "{body_ns}");
+
+        // Default priority 0, no extended resource. Lower than the victim (priority 1).
+        let bystander = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"bystander-pod"},"spec":{"containers":[{"name":"c","image":"busybox:1.36"}]}}"#;
+        let (st_b, body_b) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/outside-preemption/pods",
+            Some(bystander),
+        )
+        .await;
+        assert_eq!(st_b, 201, "{body_b}");
+        let (_, get_b) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/outside-preemption/pods/bystander-pod",
+            None,
+        )
+        .await;
+        let b_val: Value = serde_json::from_str(&get_b).unwrap();
+        assert_eq!(b_val["spec"]["nodeName"], "preempt-node-1", "{get_b}");
+
+        let victim = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"victim-pod","finalizers":["example.com/hold"]},"spec":{"priorityClassName":"reprieve-low","containers":[{"name":"c","image":"busybox:1.36","resources":{"requests":{"scheduling.k8s.io/foo":"1"},"limits":{"scheduling.k8s.io/foo":"1"}}}]}}"#;
+        let (st_v, body_v) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(victim),
+        )
+        .await;
+        assert_eq!(st_v, 201, "{body_v}");
+        let (_, get_v) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/victim-pod",
+            None,
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&get_v).unwrap()["spec"]["nodeName"],
+            "preempt-node-1",
+            "{get_v}"
+        );
+
+        let preemptor = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"preemptor-pod"},"spec":{"priorityClassName":"reprieve-high","containers":[{"name":"c","image":"busybox:1.36","resources":{"requests":{"scheduling.k8s.io/foo":"1"},"limits":{"scheduling.k8s.io/foo":"1"}}}]}}"#;
+        let (st_pr, body_pr) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            Some(preemptor),
+        )
+        .await;
+        assert_eq!(st_pr, 201, "{body_pr}");
+
+        let (st_b2, get_b2) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/outside-preemption/pods/bystander-pod",
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_b2, 200,
+            "bystander outside the test namespace was deleted: {get_b2}"
+        );
+        let b2: Value = serde_json::from_str(&get_b2).unwrap();
+        let disrupted = b2["status"]["conditions"]
+            .as_array()
+            .map(|conds| {
+                conds.iter().any(|c| {
+                    c["type"] == "DisruptionTarget" && c["reason"] == "PreemptionByScheduler"
+                })
+            })
+            .unwrap_or(false);
+        assert!(
+            !disrupted,
+            "bystander that does not hold the extended resource was preempted: {get_b2}"
+        );
+
+        let (_, get_v2) = http_req(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/pods/victim-pod",
+            None,
+        )
+        .await;
+        let v2: Value = serde_json::from_str(&get_v2).unwrap();
+        assert!(
+            v2["status"]["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| {
+                    c["type"] == "DisruptionTarget"
+                        && c["status"] == "True"
+                        && c["reason"] == "PreemptionByScheduler"
+                }),
+            "expected the extended-resource victim to be preempted: {v2}"
         );
 
         let _ = tx.send(());

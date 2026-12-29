@@ -1336,6 +1336,31 @@ fn evaluate_scheduling_for_pod(
                 && node_fits_dynamic(alloc, &remaining, req_cpu, req_mem, &req_ext, &req_ports)
                     .is_ok()
             {
+                // Reprieve victims whose removal is not required. Candidates are
+                // removed lowest priority first, so a lower-priority pod that does
+                // not release the contended resource can be selected before the pod
+                // that does. Put such pods back, highest priority first, whenever
+                // the preemptor still fits without them.
+                let mut reprieve_order: Vec<usize> = (0..victims.len()).collect();
+                reprieve_order.sort_by_key(|&i| std::cmp::Reverse(victims[i].priority));
+                let mut reprieved = vec![false; victims.len()];
+                for i in reprieve_order {
+                    remaining.push(victims[i].clone());
+                    if node_fits_dynamic(alloc, &remaining, req_cpu, req_mem, &req_ext, &req_ports)
+                        .is_ok()
+                    {
+                        reprieved[i] = true;
+                    } else {
+                        remaining.retain(|r| r.store_key != victims[i].store_key);
+                    }
+                }
+                if reprieved.iter().any(|r| *r) {
+                    victims = victims
+                        .into_iter()
+                        .zip(reprieved)
+                        .filter_map(|(v, dropped)| if dropped { None } else { Some(v) })
+                        .collect();
+                }
                 let max_prio = victims.iter().map(|v| v.priority).max().unwrap_or(i64::MIN);
                 let count = victims.len();
                 let replace = match &best {
@@ -2881,6 +2906,131 @@ fn mark_pod_config_error(
     }
 }
 
+fn container_cgroup_resources_json(container: &Value) -> Option<String> {
+    let res_obj = container.get("resources").and_then(Value::as_object)?;
+    let cpu_req = res_obj
+        .get("requests")
+        .and_then(|r| r.get("cpu"))
+        .and_then(Value::as_str)
+        .and_then(crate::policy_resources::parse_cpu_millicores);
+    let cpu_lim = res_obj
+        .get("limits")
+        .and_then(|r| r.get("cpu"))
+        .and_then(Value::as_str)
+        .and_then(crate::policy_resources::parse_cpu_millicores);
+    let mem_req = res_obj
+        .get("requests")
+        .and_then(|r| r.get("memory"))
+        .and_then(Value::as_str)
+        .and_then(crate::policy_resources::parse_memory_bytes);
+    let mem_lim = res_obj
+        .get("limits")
+        .and_then(|r| r.get("memory"))
+        .and_then(Value::as_str)
+        .and_then(crate::policy_resources::parse_memory_bytes);
+    if cpu_req.is_none() && cpu_lim.is_none() && mem_req.is_none() && mem_lim.is_none() {
+        return None;
+    }
+    serde_json::to_string(&json!({
+        "cpu_request_millis": cpu_req,
+        "cpu_limit_millis": cpu_lim,
+        "memory_request_bytes": mem_req,
+        "memory_limit_bytes": mem_lim,
+    }))
+    .ok()
+}
+
+/// Copies in-place pod resize resource changes onto the already bridged native pod
+/// so the node agent can update running container cgroups.
+fn propagate_resized_container_resources(native: &mut Pod, pod: &Value) -> bool {
+    let Some(containers) = pod
+        .get("spec")
+        .and_then(|s| s.get("containers"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let mut desired = BTreeMap::new();
+    for c in containers {
+        let Some(name) = c.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        desired.insert(name.to_string(), container_cgroup_resources_json(c));
+    }
+    let mut changed = false;
+    if let Some(raw) = native
+        .runtime_spec
+        .env
+        .get("TACHYK_CONTAINERS_JSON")
+        .cloned()
+        && let Ok(mut specs) = serde_json::from_str::<Vec<ResolvedContainerSpec>>(&raw)
+    {
+        for spec in &mut specs {
+            let Some(want) = desired.get(&spec.name) else {
+                continue;
+            };
+            let current = spec.env.get("TACHYK_CONTAINER_RESOURCES_JSON").cloned();
+            if current.as_ref() != want.as_ref() {
+                match want {
+                    Some(raw) => {
+                        spec.env
+                            .insert("TACHYK_CONTAINER_RESOURCES_JSON".to_string(), raw.clone());
+                    }
+                    None => {
+                        spec.env.remove("TACHYK_CONTAINER_RESOURCES_JSON");
+                    }
+                }
+                changed = true;
+            }
+        }
+        if changed && let Ok(encoded) = serde_json::to_string(&specs) {
+            native
+                .runtime_spec
+                .env
+                .insert("TACHYK_CONTAINERS_JSON".to_string(), encoded);
+        }
+    }
+    let first_name = native
+        .runtime_spec
+        .env
+        .get("TACHYK_CONTAINER_NAME")
+        .cloned()
+        .or_else(|| {
+            containers
+                .first()
+                .and_then(|c| c.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+    if let Some(first_name) = first_name
+        && let Some(want) = desired.get(&first_name)
+    {
+        let current = native
+            .runtime_spec
+            .env
+            .get("TACHYK_CONTAINER_RESOURCES_JSON")
+            .cloned();
+        if current.as_ref() != want.as_ref() {
+            match want {
+                Some(raw) => {
+                    native
+                        .runtime_spec
+                        .env
+                        .insert("TACHYK_CONTAINER_RESOURCES_JSON".to_string(), raw.clone());
+                }
+                None => {
+                    native
+                        .runtime_spec
+                        .env
+                        .remove("TACHYK_CONTAINER_RESOURCES_JSON");
+                }
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn project_k8s_pod_to_native(
     store: &Store,
     token_signer: &TokenSigner,
@@ -2897,7 +3047,8 @@ fn project_k8s_pod_to_native(
         && ex_pod.phase != PodPhase::Pending
     {
         // Pod is already running/scheduled on this node; propagate live secret, configMap,
-        // downwardAPI, and projected volume updates without restarting.
+        // downwardAPI, projected volume, and in-place resource updates without restarting.
+        let mut changed = false;
         if let Ok((mut volumes, _, _)) = resolve_pod_volumes(store, token_signer, ns, name, pod) {
             if let Some(prev_vols) = ex_pod
                 .runtime_spec
@@ -2925,8 +3076,14 @@ fn project_k8s_pod_to_native(
                     .runtime_spec
                     .env
                     .insert("TACHYK_VOLUMES_JSON".to_string(), vol_json);
-                let _ = store.put(nkey.into_bytes(), ex_pod.encode().to_vec());
+                changed = true;
             }
+        }
+        if propagate_resized_container_resources(&mut ex_pod, pod) {
+            changed = true;
+        }
+        if changed {
+            let _ = store.put(nkey.into_bytes(), ex_pod.encode().to_vec());
         }
         return;
     }
@@ -7766,5 +7923,83 @@ mod tests {
             .expect("bound pod with missing native key should transition to Failed");
         assert_eq!(failed["status"]["phase"], "Failed");
         assert_eq!(failed["status"]["reason"], "NativePodDeleted");
+    }
+    #[test]
+    fn in_place_resize_updates_native_container_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        seed_ready_node(&store, "node-1");
+        let signer = TokenSigner::new_random();
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "resize-live", "namespace": "default", "uid": "resize-live-uid" },
+            "spec": {
+                "nodeName": "node-1",
+                "containers": [
+                    {
+                        "name": "c1",
+                        "image": "busybox",
+                        "resources": { "requests": { "cpu": "20m" } }
+                    },
+                    {
+                        "name": "c2",
+                        "image": "busybox",
+                        "resources": { "requests": { "memory": "10Mi" } }
+                    }
+                ]
+            },
+            "status": { "phase": "Running" }
+        });
+        store
+            .put(
+                b"k8s/v1/pods/default/resize-live".to_vec(),
+                serde_json::to_vec(&pod).unwrap(),
+            )
+            .unwrap();
+        schedule_and_bridge_k8s_pod(&store, &signer, 6443, "default", "resize-live", &pod);
+        let native = Pod::decode(
+            &store
+                .get(pod_key("default", "resize-live").as_bytes())
+                .expect("native pod")
+                .value,
+        )
+        .unwrap();
+        assert_eq!(native.node_name.as_deref(), Some("node-1"));
+
+        let mut resized = pod.clone();
+        resized["spec"]["containers"][0]["resources"] = json!({
+            "requests": { "cpu": "35m" },
+            "limits": { "cpu": "35m", "memory": "50Mi" }
+        });
+        resized["spec"]["containers"][1]["resources"] = json!({
+            "requests": { "memory": "50Mi" },
+            "limits": { "memory": "50Mi" }
+        });
+        schedule_and_bridge_k8s_pod(&store, &signer, 6443, "default", "resize-live", &resized);
+        let native_after = Pod::decode(
+            &store
+                .get(pod_key("default", "resize-live").as_bytes())
+                .unwrap()
+                .value,
+        )
+        .unwrap();
+        let specs: Vec<ResolvedContainerSpec> = serde_json::from_str(
+            native_after
+                .runtime_spec
+                .env
+                .get("TACHYK_CONTAINERS_JSON")
+                .expect("containers json"),
+        )
+        .unwrap();
+        let c1 = specs.iter().find(|c| c.name == "c1").unwrap();
+        let c1_res: Value =
+            serde_json::from_str(c1.env.get("TACHYK_CONTAINER_RESOURCES_JSON").unwrap()).unwrap();
+        assert_eq!(c1_res["cpu_limit_millis"], 35, "{c1_res}");
+        assert_eq!(c1_res["memory_limit_bytes"], 50 * 1024 * 1024, "{c1_res}");
+        let c2 = specs.iter().find(|c| c.name == "c2").unwrap();
+        let c2_res: Value =
+            serde_json::from_str(c2.env.get("TACHYK_CONTAINER_RESOURCES_JSON").unwrap()).unwrap();
+        assert_eq!(c2_res["memory_limit_bytes"], 50 * 1024 * 1024, "{c2_res}");
     }
 }

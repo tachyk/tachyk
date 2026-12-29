@@ -106,6 +106,8 @@ pub struct RaftNode {
     proposal_rx: tokio::sync::Mutex<Option<mpsc::Receiver<PendingProposal>>>,
     /// Optional test hook: when true, drops all outgoing/incoming peer RPCs (simulates network partition).
     isolated: AtomicBool,
+    /// Optional `io_uring` network receive reactor for incoming Raft peer connections.
+    io_uring_net: SyncMutex<Option<Arc<tachyk_api::IoUringNetReactor>>>,
     tls: Option<RaftTlsConfig>,
 }
 
@@ -162,8 +164,14 @@ impl RaftNode {
             proposal_tx,
             proposal_rx: tokio::sync::Mutex::new(Some(proposal_rx)),
             isolated: AtomicBool::new(false),
+            io_uring_net: SyncMutex::new(None),
             tls,
         }))
+    }
+
+    /// Attaches an optional `io_uring` network receive reactor for incoming peer RPC streams.
+    pub fn set_io_uring_net(&self, reactor: Option<Arc<tachyk_api::IoUringNetReactor>>) {
+        *self.io_uring_net.lock() = reactor;
     }
 
     pub fn node_id(&self) -> NodeId {
@@ -675,6 +683,11 @@ impl RaftNode {
                     res = listener.accept() => {
                         if let Ok((stream, _)) = res {
                             kernel_tune::tune_tcp_stream(&stream);
+                            let uring = rpc_node.io_uring_net.lock().clone();
+                            let stream = tachyk_api::wrap_optional_tcp_stream(
+                                uring.as_deref(),
+                                stream,
+                            );
                             let n = Arc::clone(&rpc_node);
                             let acceptor = rpc_tls_acceptor.clone();
                             let conn_stop = conn_stop_tx.subscribe();
@@ -1918,19 +1931,19 @@ where
     out
 }
 
-trait PeerRpcStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
+trait PeerQuickAck {
     fn rearm_quickack(&self);
 }
 
-impl PeerRpcStream for tokio::net::TcpStream {
+impl PeerQuickAck for tachyk_api::NetStream {
     fn rearm_quickack(&self) {
-        kernel_tune::set_tcp_quickack(self);
+        tachyk_api::NetStream::rearm_quickack(self);
     }
 }
 
-impl PeerRpcStream for tokio_rustls::server::TlsStream<tokio::net::TcpStream> {
+impl PeerQuickAck for tokio_rustls::server::TlsStream<tachyk_api::NetStream> {
     fn rearm_quickack(&self) {
-        kernel_tune::set_tcp_quickack(self.get_ref().0);
+        self.get_ref().0.rearm_quickack();
     }
 }
 
@@ -1939,7 +1952,7 @@ async fn serve_peer_rpc_stream<S>(
     stream: &mut S,
     mut conn_stop: tokio::sync::broadcast::Receiver<()>,
 ) where
-    S: PeerRpcStream,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + PeerQuickAck + Unpin,
 {
     loop {
         tokio::select! {
@@ -1948,7 +1961,6 @@ async fn serve_peer_rpc_stream<S>(
             req = read_rpc_frame(stream) => {
                 match req {
                     Ok(msg) => {
-                        // Linux disables quick ACK mode after acknowledging data.
                         stream.rearm_quickack();
                         if node.isolated.load(Ordering::SeqCst) {
                             break;
@@ -2008,7 +2020,7 @@ mod peer_rpc_stream_tests {
         }
     }
 
-    impl PeerRpcStream for CountingStream {
+    impl PeerQuickAck for CountingStream {
         fn rearm_quickack(&self) {
             self.rearms.fetch_add(1, Ordering::SeqCst);
         }
@@ -2087,7 +2099,8 @@ mod peer_rpc_stream_tests {
             )
         };
         assert_eq!(rc, 0);
-        server.rearm_quickack();
+        let server = tachyk_api::NetStream::Tokio(server);
+        PeerQuickAck::rearm_quickack(&server);
         let mut value: libc::c_int = 0;
         let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
         let rc = unsafe {
