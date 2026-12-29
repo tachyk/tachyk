@@ -7952,7 +7952,7 @@ fn decode_pod_certificate_request(raw: &[u8], root: &mut Map<String, Value>) -> 
                 while !sr.is_eof() {
                     let (sf, swt) = sr.read_tag()?;
                     match (sf, swt) {
-                        (1, 2) => conditions.push(decode_workload_condition(sr.read_bytes()?)?),
+                        (1, 2) => conditions.push(decode_namespace_condition(sr.read_bytes()?)?),
                         (2, 2) => {
                             insert_non_empty(&mut status, "certificateChain", sr.read_string()?)
                         }
@@ -8041,6 +8041,11 @@ mod tests {
             let mut condition = Vec::new();
             write_bytes_field(&mut condition, 1, b"Issued");
             write_bytes_field(&mut condition, 2, b"True");
+            let mut transition = Vec::new();
+            write_varint_field(&mut transition, 1, 86_400);
+            write_bytes_field(&mut condition, 4, &transition);
+            write_bytes_field(&mut condition, 5, b"Reason");
+            write_bytes_field(&mut condition, 6, b"Issued");
             write_bytes_field(&mut status, 1, &condition);
             write_bytes_field(&mut status, 2, b"issued certificate chain");
             let times = [
@@ -8075,6 +8080,12 @@ mod tests {
                 "/custom-workload"
             );
             assert_eq!(decoded["status"]["conditions"][0]["type"], "Issued");
+            assert_eq!(
+                decoded["status"]["conditions"][0]["lastTransitionTime"],
+                "1970-01-02T00:00:00Z"
+            );
+            assert_eq!(decoded["status"]["conditions"][0]["reason"], "Reason");
+            assert_eq!(decoded["status"]["conditions"][0]["message"], "Issued");
             assert_eq!(
                 decoded["status"]["certificateChain"],
                 "issued certificate chain"
