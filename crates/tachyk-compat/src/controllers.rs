@@ -522,6 +522,34 @@ pub(crate) fn namespace_is_active(store: &Store, ns: &str) -> bool {
     store.list_prefix(b"k8s/v1/namespaces/_cluster/").is_empty()
 }
 
+/// Removes Pods left behind in namespaces that no longer exist.
+pub(crate) fn cleanup_pods_in_deleted_namespaces(
+    store: &Store,
+    registry: &EndpointRegistry,
+    ts: &str,
+) {
+    if store.list_prefix(b"k8s/v1/namespaces/_cluster/").is_empty() {
+        return;
+    }
+    for (key, pod) in list_json(store, "k8s/v1/pods/") {
+        let Some(ns) = pod.pointer("/metadata/namespace").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(name) = pod.pointer("/metadata/name").and_then(Value::as_str) else {
+            continue;
+        };
+        if crate::lifecycle::is_protected_namespace(ns) || crate::lifecycle::has_finalizers(&pod) {
+            continue;
+        }
+        let ns_key = format!("k8s/v1/namespaces/_cluster/{ns}");
+        if store.get(ns_key.as_bytes()).is_none() {
+            let _ = store.delete(key.as_bytes());
+            crate::pod_bridge::delete_bridged_native_pod(store, ns, name);
+            on_pod_deleted(store, registry, ns, name, ts);
+        }
+    }
+}
+
 /// Reconciles a workload object after a create or update.
 pub(crate) fn reconcile_workload(
     store: &Store,
@@ -1026,6 +1054,12 @@ fn reconcile_replicaset_or_rc(
                 break;
             }
             put_json(store, &pod_key, &mut pod);
+            if !namespace_is_active(store, ns) {
+                let _ = store.delete(pod_key.as_bytes());
+                crate::pod_bridge::delete_bridged_native_pod(store, ns, &cand);
+                on_pod_deleted(store, registry, ns, &cand, ts);
+                break;
+            }
             on_pod_changed(store, registry, ns, &pod, ts);
             existing_names.insert(cand.clone());
             owned_pods.push((cand, pod_key, pod));
@@ -4194,6 +4228,53 @@ mod tests {
         assert!(conds.iter().any(|c| {
             c["type"] == "Complete" && c["status"] == "True" && c["reason"] == "SuccessPolicy"
         }));
+    }
+
+    #[test]
+    fn cleanup_removes_pods_left_in_deleted_namespaces() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let registry = EndpointRegistry::new();
+        let ts = "2026-12-29T21:00:00Z";
+        let mut ns = json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": { "name": "live" },
+            "status": { "phase": "Active" }
+        });
+        put_json(&store, "k8s/v1/namespaces/_cluster/live", &mut ns);
+        for (namespace, name, finalizers) in [
+            ("live", "keep", vec![]),
+            ("deleted", "orphan", vec![]),
+            ("deleted", "finalized", vec!["example.com/hold"]),
+        ] {
+            let mut pod = json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": name,
+                    "namespace": namespace,
+                    "finalizers": finalizers
+                },
+                "spec": { "containers": [{ "name": "app", "image": "nginx:latest" }] },
+                "status": { "phase": "Pending" }
+            });
+            put_json(
+                &store,
+                &store_key("v1", "pods", Some(namespace), name),
+                &mut pod,
+            );
+        }
+        store
+            .put(b"pods/deleted/orphan".to_vec(), b"native".to_vec())
+            .unwrap();
+
+        cleanup_pods_in_deleted_namespaces(&store, &registry, ts);
+
+        assert!(get_json(&store, "k8s/v1/pods/live/keep").is_some());
+        assert!(get_json(&store, "k8s/v1/pods/deleted/orphan").is_none());
+        assert!(store.get(b"pods/deleted/orphan").is_none());
+        assert!(get_json(&store, "k8s/v1/pods/deleted/finalized").is_some());
     }
 
     #[test]

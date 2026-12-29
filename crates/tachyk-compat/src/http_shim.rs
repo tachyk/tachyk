@@ -2265,6 +2265,13 @@ where
                         {
                             schedule_pending_pods(&cron_store, &cron_signer, listen_port);
                         }
+                        if ticks.is_multiple_of(2) {
+                            crate::controllers::cleanup_pods_in_deleted_namespaces(
+                                &cron_store,
+                                &cron_reg,
+                                &ts,
+                            );
+                        }
                         if ticks.is_multiple_of(10) {
                             tick_cronjobs(&cron_store, &cron_reg, &ts);
                             schedule_pending_pods(&cron_store, &cron_signer, listen_port);
@@ -7625,6 +7632,10 @@ async fn dispatch_request(
             if route.group == "v1" && route.plural == "namespaces" {
                 set_deletion_timestamp(&mut obj, &ts);
                 set_namespace_phase(&mut obj, "Terminating");
+                let terminating = serde_json::to_vec(&obj).unwrap_or_default();
+                if let Err(err) = store.put(key.as_bytes().to_vec(), terminating) {
+                    return store_write_error_response(&err, version, keep_alive);
+                }
                 let remaining =
                     purge_namespace_resources(store, &state.crds, &state.admission, name, &ts);
                 if remaining == 0 {
@@ -7907,6 +7918,10 @@ async fn dispatch_request(
                 if route.group == "v1" && route.plural == "namespaces" {
                     set_deletion_timestamp(&mut obj, &ts);
                     set_namespace_phase(&mut obj, "Terminating");
+                    let terminating = serde_json::to_vec(&obj).unwrap_or_default();
+                    if let Err(err) = store.put(entry.key.clone(), terminating) {
+                        return store_write_error_response(&err, version, keep_alive);
+                    }
                     let remaining = purge_namespace_resources(
                         store,
                         &state.crds,
