@@ -100,6 +100,129 @@ fn build_registry(
     reg
 }
 
+#[cfg(target_os = "linux")]
+struct FreshPacketMeasurement {
+    ns_per_pkt: f64,
+    median_ns: u32,
+    packets_dnat: u64,
+    packets_pass: u64,
+}
+
+// The kernel reuses the same packet buffer for repeated executions within one
+// BPF_PROG_TEST_RUN call. After the first DNAT, the rewritten packet no longer
+// matches a service. Submit the original frame in a separate call per iteration.
+#[cfg(target_os = "linux")]
+fn measure_fresh_packets(
+    xdp: &XdpNodePortFastPath,
+    packet: &[u8],
+    iterations: u32,
+    expect_dnat: bool,
+) -> FreshPacketMeasurement {
+    assert!(iterations > 0, "iterations must be greater than zero");
+    for _ in 0..iterations.min(1_000) {
+        xdp.test_run_packet(packet).unwrap();
+    }
+    let mut durations = Vec::with_capacity(iterations as usize);
+    let before = xdp.refresh_stats();
+    let mut total_ns = 0u64;
+    for _ in 0..iterations {
+        let (action, ns, out) = xdp
+            .test_run_packet_repeat(std::hint::black_box(packet), 1)
+            .unwrap();
+        assert_eq!(action, tachyk_net::XDP_PASS);
+        assert!(out.len() >= 54, "truncated output frame");
+        if expect_dnat {
+            assert_eq!(&out[30..34], &[10, 244, 99, 10], "unexpected DNAT address");
+            assert_eq!(
+                u16::from_be_bytes([out[36], out[37]]),
+                18080,
+                "unexpected DNAT port"
+            );
+        } else {
+            assert_eq!(out, packet, "PASS packet was modified");
+        }
+        total_ns += u64::from(ns);
+        durations.push(ns);
+    }
+    let after = xdp.refresh_stats();
+    let packets_dnat = after.packets_dnat - before.packets_dnat;
+    let packets_pass = after.packets_pass - before.packets_pass;
+    if expect_dnat {
+        assert_eq!(
+            packets_dnat,
+            u64::from(iterations),
+            "every measured DNAT iteration must translate its packet; use an isolated interface"
+        );
+        assert_eq!(packets_pass, 0, "DNAT measurement included PASS packets");
+        assert_eq!(
+            after.bytes_dnat - before.bytes_dnat,
+            u64::from(iterations) * packet.len() as u64
+        );
+    } else {
+        assert_eq!(
+            packets_pass,
+            u64::from(iterations),
+            "every measured PASS iteration must pass its packet; use an isolated interface"
+        );
+        assert_eq!(packets_dnat, 0, "PASS measurement included DNAT packets");
+    }
+    durations.sort_unstable();
+    FreshPacketMeasurement {
+        ns_per_pkt: total_ns as f64 / f64::from(iterations),
+        median_ns: durations[durations.len() / 2],
+        packets_dnat,
+        packets_pass,
+    }
+}
+
+fn build_clusterip_tcp_frame() -> Vec<u8> {
+    let mut frame = build_sample_tcp_frame(80);
+    frame[30..34].copy_from_slice(&[10, 96, 50, 50]);
+    frame[24..26].fill(0);
+    let checksum = rfc1071_checksum(&frame[14..34]);
+    frame[24..26].copy_from_slice(&checksum.to_ne_bytes());
+    frame
+}
+
+#[cfg(target_os = "linux")]
+fn microbench_json(xdp: &XdpNodePortFastPath, iface: &str, repeat: u32) -> serde_json::Value {
+    let reg = build_registry(Ipv4Addr::new(10, 244, 99, 10), 18080, 18081, 31080, 31081);
+    let report = xdp.sync_snapshot(&reg.snapshot());
+    assert_eq!(report.clusterip_services, 2);
+    assert_eq!(report.total_backends, 2);
+
+    let dnat_pkt = build_clusterip_tcp_frame();
+    let pass_pkt = build_sample_tcp_frame(22);
+    let dnat = measure_fresh_packets(xdp, &dnat_pkt, repeat, true);
+    let pass = measure_fresh_packets(xdp, &pass_pkt, repeat, false);
+    let rate = |ns: f64| {
+        if ns > 0.0 {
+            (1000.0 / ns * 100.0).round() / 100.0
+        } else {
+            0.0
+        }
+    };
+    let round2 = |v: f64| (v * 100.0).round() / 100.0;
+    json!({
+        "mode": xdp.mode().as_str(),
+        "iface": iface,
+        "iterations_per_path": repeat,
+        "kernel_repeat_per_call": 1,
+        "dnat_destination": "10.96.50.50:80",
+        "pass_destination": "10.200.0.2:22",
+        "dnat_ns_per_pkt": round2(dnat.ns_per_pkt),
+        "dnat_median_ns_per_pkt": dnat.median_ns,
+        "dnat_single_core_mpps": rate(dnat.ns_per_pkt),
+        "dnat_packets_dnat": dnat.packets_dnat,
+        "dnat_packets_pass": dnat.packets_pass,
+        "pass_ns_per_pkt": round2(pass.ns_per_pkt),
+        "pass_median_ns_per_pkt": pass.median_ns,
+        "pass_single_core_mpps": rate(pass.ns_per_pkt),
+        "pass_packets_dnat": pass.packets_dnat,
+        "pass_packets_pass": pass.packets_pass,
+    })
+}
+
 fn run_microbench(iface: &str, repeat: u32) {
     #[cfg(target_os = "linux")]
     {
@@ -112,39 +235,7 @@ fn run_microbench(iface: &str, repeat: u32) {
             "XDP not active on {iface}: {:?}",
             xdp.fallback_reason()
         );
-        let reg = build_registry(Ipv4Addr::new(10, 244, 99, 10), 18080, 18081, 31080, 31081);
-        xdp.sync_snapshot(&reg.snapshot());
-
-        let dnat_pkt = build_sample_tcp_frame(31080);
-        let pass_pkt = build_sample_tcp_frame(22);
-
-        let (_, dnat_ns, _) = xdp.test_run_packet_repeat(&dnat_pkt, repeat).unwrap();
-        let (_, pass_ns, _) = xdp.test_run_packet_repeat(&pass_pkt, repeat).unwrap();
-        let dnat_mpps = if dnat_ns > 0 {
-            1000.0 / f64::from(dnat_ns)
-        } else {
-            0.0
-        };
-        let pass_mpps = if pass_ns > 0 {
-            1000.0 / f64::from(pass_ns)
-        } else {
-            0.0
-        };
-        let stats = xdp.refresh_stats();
-        println!(
-            "{}",
-            json!({
-                "mode": xdp.mode().as_str(),
-                "iface": iface,
-                "repeat": repeat,
-                "dnat_ns_per_pkt": dnat_ns,
-                "dnat_single_core_mpps": (dnat_mpps * 100.0).round() / 100.0,
-                "pass_ns_per_pkt": pass_ns,
-                "pass_single_core_mpps": (pass_mpps * 100.0).round() / 100.0,
-                "packets_dnat": stats.packets_dnat,
-                "packets_pass": stats.packets_pass,
-            })
-        );
+        println!("{}", microbench_json(&xdp, iface, repeat));
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -442,8 +533,8 @@ fn main() {
         "microbench" => {
             let iface = arg_val(&args, "--iface").unwrap_or_else(|| "eth0".to_string());
             let repeat: u32 = arg_val(&args, "--repeat")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1_000_000);
+                .map(|v| v.parse().expect("--repeat must be a positive integer"))
+                .unwrap_or(100_000);
             run_microbench(&iface, repeat);
         }
         "server" => {
@@ -468,5 +559,51 @@ fn main() {
             run_client(&target, threads, udp_iters, tcp_iters);
         }
         other => panic!("unknown --mode: {other}"),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod microbench_tests {
+    use super::*;
+
+    #[test]
+    fn every_microbench_iteration_uses_the_intended_path() {
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipping privileged XDP microbench test (not root)");
+            return;
+        }
+        let pid = std::process::id();
+        let a = format!("txbm{pid}a");
+        let b = format!("txbm{pid}b");
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = Command::new("ip").args(["link", "del", &self.0]).status();
+            }
+        }
+        let _cleanup = Cleanup(a.clone());
+        assert!(
+            Command::new("ip")
+                .args(["link", "add", &a, "type", "veth", "peer", "name", &b])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let xdp = XdpNodePortFastPath::new(XdpNodePortConfig {
+            interface: Some(a.clone()),
+            ..Default::default()
+        });
+        assert!(xdp.mode().is_active(), "{:?}", xdp.fallback_reason());
+
+        let result = microbench_json(&xdp, &a, 32);
+        assert_eq!(result["dnat_packets_dnat"], 32);
+        assert_eq!(result["dnat_packets_pass"], 0);
+        assert_eq!(result["pass_packets_pass"], 32);
+        assert_eq!(result["pass_packets_dnat"], 0);
+
+        let nodeport = build_sample_tcp_frame(31080);
+        let measured = measure_fresh_packets(&xdp, &nodeport, 32, true);
+        assert_eq!(measured.packets_dnat, 32);
+        assert_eq!(measured.packets_pass, 0);
     }
 }
