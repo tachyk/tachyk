@@ -352,6 +352,7 @@ cargo xtask changelog --check  # validate changelog fragments
 - [Autoscaling (Pod HPA and Cluster Node Autoscaler)](docs/autoscaling.md)
 - [OpenStack Nova & Keystone Integration](docs/openstack.md#9-native-nova-and-keystone-integration) (opt-in `--cloud-provider openstack` node metadata, lifecycle cleanup, and Nova autoscaler pools)
 - [Security and Kubernetes Compatibility](docs/security-and-compat.md)
+- [Linux Kernel TLS (kTLS) Offload](docs/ktls-offload.md) (opt-in `--ktls off|auto|on` kernel symmetric TLS offload for API, watch fan-out, and Raft mTLS in non-FIPS builds, with runtime fallback, `tachyk doctor` probe, and Prometheus metrics)
 - [Virtual Sub-Clusters (`tachyk cell` / Cells)](docs/cells.md) (sub-second isolated virtual Kubernetes control planes, auto-sleep with transparent wake-on-request proxy, instant hardlink snapshot/clone, and host-namespace workload syncing)
 - [Browser Playground (`tachyk playground serve`)](docs/playground.md) (ephemeral per-session Cells behind an embedded web UI, allowlisted kubectl-compatible commands, live cluster explorer, rate limits, and TTL cleanup)
 - [Strict Multi-Tenancy Enforcement](docs/multi-tenancy.md) (`ResourceQuota`, `LimitRange`, Pod Security Standards, `--multi-tenancy-isolation`, and `tachyk tenant create`)

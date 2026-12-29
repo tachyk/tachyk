@@ -1620,6 +1620,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
  "crossbeam-channel",
+ "libc",
  "parking_lot",
  "rcgen",
  "reqwest",
@@ -1631,6 +1632,7 @@ dependencies = [
  "tachyk-wal",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "zeroize",
 ]
 

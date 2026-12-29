@@ -10,12 +10,13 @@ crc32fast.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
 rustls.workspace = true
-tokio-rustls.workspace = true
 tachyk-api = { path = "../tachyk-api" }
+tachyk-security = { path = "../tachyk-security" }
 tachyk-store = { path = "../tachyk-store" }
 tachyk-wal = { path = "../tachyk-wal" }
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

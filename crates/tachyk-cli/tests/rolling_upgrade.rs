@@ -88,6 +88,7 @@ impl ManagedClusterNode {
             max_batch_size: 128,
             lease_duration_ms: 60,
             max_in_flight_appends: 4,
+            ktls_mode: tachyk_security::KtlsMode::Off,
         };
         let raft = RaftNode::open(rcfg, Arc::clone(&store)).unwrap();
         raft.attach_store_replicator(false);

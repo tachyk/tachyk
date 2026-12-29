@@ -25,6 +25,10 @@
         { "flag": "--seccomp", "doc": "Enable Linux Seccomp-BPF syscall filtering (default-allow / deny dangerous syscalls)." },
         { "flag": "--no-dumpable", "doc": "Mark the server process non-dumpable (PR_SET_DUMPABLE=0) to block ptrace and core dumps." },
         { "flag": "--disable-io-uring", "doc": "Disable Linux io_uring WAL backend (forces pwrite+fdatasync for A/B testing)." },
+        { "flag": "--ktls", "doc": "Linux kernel TLS (kTLS) offload mode for API, watch fan-out, and Raft mTLS: off | auto | on (always off in FIPS builds)." },
+        { "flag": "--raft-mtls", "doc": "Require mutual TLS on Raft peer connections (peers present --tls-cert/--tls-key, or --raft-mtls-client-cert/--raft-mtls-client-key, and verify peers against --tls-client-ca). Mutual TLS is also enabled automatically when these TLS options are set. Requires certificates whose SAN covers localhost and that allow both server and client authentication." },
+        { "flag": "--raft-mtls-client-cert", "doc": "Client certificate presented on outgoing Raft peer connections when --raft-mtls is set (defaults to --tls-cert)." },
+        { "flag": "--raft-mtls-client-key", "doc": "Private key for --raft-mtls-client-cert (defaults to --tls-key)." },
         { "flag": "--io-uring-net", "doc": "Linux io_uring network receive with provided buffer rings (auto, on, or off). Default off: the dedicated-CPU A/B measurement did not show a receive-throughput gain." },
         { "flag": "--node-id", "doc": "Raft node ID (enables multi-node HA Raft mode when set with --raft-addr)." },
         { "flag": "--raft-addr", "doc": "TCP listen address for Raft peer-to-peer consensus RPCs (host:port)." },
@@ -364,6 +368,8 @@
         { "flag": "--peer", "doc": "Existing Raft cluster peer address (host:port) to send the join RPC to." },
         { "flag": "--node-id", "doc": "Unique numeric Raft node ID for the joining node." },
         { "flag": "--raft-addr", "doc": "Raft listen address of the joining node (defaults to <node-ip>:<7500+node_id>)." },
+        { "flag": "--raft-mtls", "doc": "Send the Raft join RPC over mutual TLS using --tls-ca, --tls-cert, and --tls-key." },
+        { "flag": "--ktls", "doc": "Linux kernel TLS mode for the Raft join RPC when --raft-mtls is set: off | auto | on." },
         { "flag": "--failure-domain", "doc": "Failure domain (zone, site, or rack) of this node, stored as the node label topology.kubernetes.io/zone and, for Raft voters, in the Raft member metadata. Falls back to TACHYK_FAILURE_DOMAIN or <data-dir>/failure-domain; never queried from a cloud metadata service." }
       ]
     },
@@ -372,7 +378,9 @@
       "doc": "Dynamically remove a voting node from a Raft cluster.",
       "flags": [
         { "flag": "--node-id", "doc": "Numeric Raft node ID to remove from the cluster." },
-        { "flag": "--peer", "doc": "Existing Raft cluster peer address (host:port) to send the leave RPC to." }
+        { "flag": "--peer", "doc": "Existing Raft cluster peer address (host:port) to send the leave RPC to." },
+        { "flag": "--raft-mtls", "doc": "Send the Raft leave RPC over mutual TLS using --tls-ca, --tls-cert, and --tls-key." },
+        { "flag": "--ktls", "doc": "Linux kernel TLS mode for the Raft leave RPC when --raft-mtls is set: off | auto | on." }
       ]
     },
     {

@@ -10,6 +10,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tachyk_api::kernel_tune;
+use tachyk_security::{
+    KtlsComponent, KtlsMode, connect_maybe_ktls, prepare_client_config_for_ktls,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
@@ -477,6 +480,15 @@ pub struct RaftTlsConfig {
     pub server_name: String,
 }
 
+impl RaftTlsConfig {
+    pub fn with_ktls(mut self, mode: KtlsMode) -> Self {
+        self.server_config =
+            tachyk_security::prepare_server_config_for_ktls(&self.server_config, mode);
+        self.client_config = prepare_client_config_for_ktls(&self.client_config, mode);
+        self
+    }
+}
+
 impl std::fmt::Debug for RaftTlsConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RaftTlsConfig")
@@ -488,7 +500,7 @@ impl std::fmt::Debug for RaftTlsConfig {
 /// Outbound Raft peer stream (plain TCP or TLS 1.3 mTLS).
 pub enum PeerStream {
     Plain(TcpStream),
-    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Tls(Box<tachyk_security::MaybeKtlsClientStream>),
 }
 
 pub async fn read_rpc_frame<S: AsyncRead + Unpin>(stream: &mut S) -> Result<RaftRpc, RaftError> {
@@ -521,7 +533,7 @@ async fn read_peer_rpc_frame(stream: &mut PeerStream) -> Result<RaftRpc, RaftErr
         }
         PeerStream::Tls(tls) => {
             let msg = read_rpc_frame(tls.as_mut()).await?;
-            kernel_tune::set_tcp_quickack(tls.get_ref().0);
+            kernel_tune::set_tcp_quickack(tls.tcp_stream());
             Ok(msg)
         }
     }
@@ -537,6 +549,7 @@ async fn write_peer_rpc_frame(stream: &mut PeerStream, msg: &RaftRpc) -> Result<
 async fn connect_peer_stream(
     addr: SocketAddr,
     tls: Option<&RaftTlsConfig>,
+    ktls_mode: KtlsMode,
     deadline: tokio::time::Instant,
 ) -> Result<PeerStream, RaftError> {
     let tcp = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
@@ -548,9 +561,12 @@ async fn connect_peer_stream(
             let sni = ServerName::try_from(cfg.server_name.clone())
                 .map_err(|_| RaftError::Malformed("invalid raft TLS server name"))?;
             let connector = TlsConnector::from(Arc::clone(&cfg.client_config));
-            let tls_stream = tokio::time::timeout_at(deadline, connector.connect(sni, tcp))
-                .await
-                .map_err(|_| RaftError::NoQuorum)??;
+            let tls_stream = tokio::time::timeout_at(
+                deadline,
+                connect_maybe_ktls(&connector, sni, tcp, ktls_mode, KtlsComponent::RaftClient),
+            )
+            .await
+            .map_err(|_| RaftError::NoQuorum)??;
             Ok(PeerStream::Tls(Box::new(tls_stream)))
         }
         None => Ok(PeerStream::Plain(tcp)),
@@ -582,15 +598,59 @@ pub async fn send_one_shot_rpc_with_tls(
     timeout: Duration,
     tls: Option<(Arc<rustls::ClientConfig>, &str)>,
 ) -> Result<RaftRpc, RaftError> {
+    send_one_shot_rpc_with_ktls(addr, msg, timeout, tls, KtlsMode::Off).await
+}
+
+/// Sends a single RPC over optional mTLS, using the selected kernel TLS mode.
+pub async fn send_one_shot_rpc_with_ktls(
+    addr: SocketAddr,
+    msg: &RaftRpc,
+    timeout: Duration,
+    tls: Option<(Arc<rustls::ClientConfig>, &str)>,
+    ktls_mode: KtlsMode,
+) -> Result<RaftRpc, RaftError> {
     let Some((client_config, server_name)) = tls else {
         return send_one_shot_rpc(addr, msg, timeout).await;
     };
     let sni = ServerName::try_from(server_name.to_string())
         .map_err(|_| RaftError::Malformed("invalid raft TLS server name"))?;
+    send_tls_one_shot(addr, msg, timeout, client_config, sni, ktls_mode).await
+}
+
+/// Sends a single RPC over mTLS, verifying the peer by its IP address.
+pub async fn send_one_shot_rpc_tls(
+    addr: SocketAddr,
+    msg: &RaftRpc,
+    timeout: Duration,
+    tls_client_config: Arc<rustls::ClientConfig>,
+    ktls_mode: KtlsMode,
+) -> Result<RaftRpc, RaftError> {
+    send_tls_one_shot(
+        addr,
+        msg,
+        timeout,
+        tls_client_config,
+        ServerName::from(addr.ip()),
+        ktls_mode,
+    )
+    .await
+}
+
+async fn send_tls_one_shot(
+    addr: SocketAddr,
+    msg: &RaftRpc,
+    timeout: Duration,
+    client_config: Arc<rustls::ClientConfig>,
+    sni: ServerName<'static>,
+    ktls_mode: KtlsMode,
+) -> Result<RaftRpc, RaftError> {
     tokio::time::timeout(timeout, async {
         let tcp = TcpStream::connect(addr).await?;
         kernel_tune::tune_tcp_stream(&tcp);
-        let tls_stream = TlsConnector::from(client_config).connect(sni, tcp).await?;
+        let connector =
+            TlsConnector::from(prepare_client_config_for_ktls(&client_config, ktls_mode));
+        let tls_stream =
+            connect_maybe_ktls(&connector, sni, tcp, ktls_mode, KtlsComponent::RaftClient).await?;
         let mut stream = PeerStream::Tls(Box::new(tls_stream));
         write_peer_rpc_frame(&mut stream, msg).await?;
         read_peer_rpc_frame(&mut stream).await
@@ -605,16 +665,18 @@ const FORWARD_POOL_SIZE: usize = 8;
 struct PeerChannel {
     addr: SocketAddr,
     tls: Option<RaftTlsConfig>,
+    ktls_mode: KtlsMode,
     consensus: Arc<Mutex<Option<PeerStream>>>,
     forward_sem: Arc<tokio::sync::Semaphore>,
     forward_idle: Arc<parking_lot::Mutex<Vec<PeerStream>>>,
 }
 
 impl PeerChannel {
-    fn new(addr: SocketAddr, tls: Option<RaftTlsConfig>) -> Self {
+    fn new(addr: SocketAddr, tls: Option<RaftTlsConfig>, ktls_mode: KtlsMode) -> Self {
         Self {
             addr,
             tls,
+            ktls_mode,
             consensus: Arc::new(Mutex::new(None)),
             forward_sem: Arc::new(tokio::sync::Semaphore::new(FORWARD_POOL_SIZE)),
             forward_idle: Arc::new(parking_lot::Mutex::new(Vec::with_capacity(
@@ -629,6 +691,7 @@ impl PeerChannel {
 pub struct PeerTransport {
     conns: RwLock<HashMap<NodeId, PeerChannel>>,
     tls: Option<RaftTlsConfig>,
+    ktls_mode: KtlsMode,
 }
 
 impl PeerTransport {
@@ -637,19 +700,32 @@ impl PeerTransport {
     }
 
     pub fn new_with_tls(peers: &[(NodeId, SocketAddr)], tls: Option<RaftTlsConfig>) -> Self {
+        Self::new_with_ktls(peers, tls, KtlsMode::Off)
+    }
+
+    pub fn new_with_ktls(
+        peers: &[(NodeId, SocketAddr)],
+        tls: Option<RaftTlsConfig>,
+        ktls_mode: KtlsMode,
+    ) -> Self {
+        let tls = tls.map(|t| RaftTlsConfig {
+            client_config: prepare_client_config_for_ktls(&t.client_config, ktls_mode),
+            ..t
+        });
         let mut conns = HashMap::with_capacity(peers.len());
         for (id, addr) in peers {
-            conns.insert(*id, PeerChannel::new(*addr, tls.clone()));
+            conns.insert(*id, PeerChannel::new(*addr, tls.clone(), ktls_mode));
         }
         Self {
             conns: RwLock::new(conns),
             tls,
+            ktls_mode,
         }
     }
 
     pub fn upsert_peer(&self, id: NodeId, addr: SocketAddr) {
         let mut guard = self.conns.write();
-        guard.insert(id, PeerChannel::new(addr, self.tls.clone()));
+        guard.insert(id, PeerChannel::new(addr, self.tls.clone(), self.ktls_mode));
     }
 
     pub fn remove_peer(&self, id: NodeId) {
@@ -700,7 +776,8 @@ impl PeerTransport {
         }
 
         // Reconnect once within the same overall deadline.
-        let mut stream = connect_peer_stream(chan.addr, chan.tls.as_ref(), deadline).await?;
+        let mut stream =
+            connect_peer_stream(chan.addr, chan.tls.as_ref(), chan.ktls_mode, deadline).await?;
         let resp = tokio::time::timeout_at(deadline, async {
             write_peer_rpc_frame(&mut stream, msg).await?;
             read_peer_rpc_frame(&mut stream).await
@@ -737,7 +814,8 @@ impl PeerTransport {
             return Ok(resp);
         }
 
-        let mut stream = connect_peer_stream(chan.addr, chan.tls.as_ref(), deadline).await?;
+        let mut stream =
+            connect_peer_stream(chan.addr, chan.tls.as_ref(), chan.ktls_mode, deadline).await?;
         let resp = tokio::time::timeout_at(deadline, async {
             write_peer_rpc_frame(&mut stream, msg).await?;
             read_peer_rpc_frame(&mut stream).await

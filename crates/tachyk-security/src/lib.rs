@@ -3,6 +3,7 @@ pub mod ca_rotation;
 pub mod certs;
 pub mod encryption;
 pub mod fips;
+pub mod ktls;
 pub mod oidc;
 pub mod rbac;
 pub mod rotation;
@@ -38,6 +39,12 @@ pub use fips::{
     FIPS_COMPILED, FIPS_MODULE_COMPILED, FipsStatus, active_crypto_provider,
     active_protocol_versions, check_algorithm_allowed, check_algorithm_fips_strict,
     fips_crypto_provider, fips_status, validate_fips_startup,
+};
+pub use ktls::{
+    AcceptedTlsStream, CorkStream, KtlsCapabilities, KtlsComponent, KtlsMetricsSnapshot, KtlsMode,
+    MaybeKtlsClientStream, MaybeKtlsServerStream, accept_maybe_ktls, connect_maybe_ktls,
+    metrics_snapshot as ktls_metrics_snapshot, prepare_client_config_for_ktls,
+    prepare_server_config_for_ktls, render_prometheus_metrics as render_ktls_prometheus_metrics,
 };
 pub use oidc::{
     DEFAULT_CLOCK_SKEW_SECS, DEFAULT_JWKS_CACHE_TTL, DEFAULT_JWKS_MIN_REFRESH_INTERVAL,

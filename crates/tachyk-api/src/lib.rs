@@ -48,7 +48,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use tachyk_security::{AuditLogger, RbacEngine, Verb, extract_cn_from_der};
+use tachyk_security::{
+    AuditLogger, KtlsComponent, KtlsMode, MaybeKtlsClientStream, MaybeKtlsServerStream, RbacEngine,
+    Verb, accept_maybe_ktls, connect_maybe_ktls, prepare_client_config_for_ktls,
+    prepare_server_config_for_ktls,
+};
 use tachyk_store::{
     Entry, NamedSnapshotMeta, RollbackApplyOptions, RollbackApplyResult, RollbackDiff, Store,
     StoreStatus, WatchError, WatchEvent,
@@ -148,6 +152,7 @@ pub struct ServerSecurity {
     pub tls_config: Option<Arc<rustls::ServerConfig>>,
     pub rbac: Option<Arc<RbacEngine>>,
     pub audit: Option<Arc<AuditLogger>>,
+    pub ktls_mode: KtlsMode,
 }
 
 /// Async binary low-latency server supporting both Unix Domain Sockets and TCP (TCP_NODELAY),
@@ -252,11 +257,16 @@ impl Server {
             ListenerKind::Tcp(listeners) => {
                 let (stop_tx, _) = tokio::sync::broadcast::channel::<()>(1);
                 let mut accept_tasks = Vec::with_capacity(listeners.len());
+                let ktls_mode = self
+                    .security
+                    .as_ref()
+                    .map(|s| s.ktls_mode)
+                    .unwrap_or(KtlsMode::Off);
                 let tls_acceptor = self
                     .security
                     .as_ref()
                     .and_then(|s| s.tls_config.as_ref())
-                    .map(|cfg| TlsAcceptor::from(Arc::clone(cfg)));
+                    .map(|cfg| TlsAcceptor::from(prepare_server_config_for_ktls(cfg, ktls_mode)));
                 for listener in listeners {
                     let store = Arc::clone(&self.store);
                     let wb = self.write_backend.clone();
@@ -272,16 +282,19 @@ impl Server {
                                 res = listener.accept() => {
                                     if let Ok((stream, _)) = res {
                                         kernel_tune::tune_tcp_stream(&stream);
-                                        let net_stream = wrap_optional_tcp_stream(
-                                            uring_net.as_deref(),
-                                            stream,
-                                        );
+                                        let net_stream = if acceptor.is_some()
+                                            && ktls_mode.uses_direct_kernel_socket()
+                                        {
+                                            NetStream::Tokio(stream)
+                                        } else {
+                                            wrap_optional_tcp_stream(uring_net.as_deref(), stream)
+                                        };
                                         let s = Arc::clone(&store);
                                         let b = wb.clone();
                                         let sc = sec.clone();
                                         let acc = acceptor.clone();
                                         tokio::spawn(async move {
-                                            handle_tcp_connection(net_stream, s, b, sc, acc).await;
+                                            handle_tcp_connection(net_stream, s, b, sc, acc, ktls_mode).await;
                                         });
                                     }
                                 }
@@ -325,19 +338,34 @@ async fn handle_tcp_connection(
     write_backend: Option<Arc<dyn WriteBackend>>,
     security: Option<Arc<ServerSecurity>>,
     tls_acceptor: Option<TlsAcceptor>,
+    ktls_mode: KtlsMode,
 ) {
     if let Some(acceptor) = tls_acceptor {
-        let Ok(tls_stream) = acceptor.accept(stream).await else {
-            return;
-        };
-        let subject = tls_stream
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|certs| certs.first())
-            .and_then(|cert| extract_cn_from_der(cert.as_ref()))
-            .unwrap_or_else(|| "unknown".to_string());
-        handle_connection(tls_stream, store, write_backend, security, subject).await;
+        match stream {
+            NetStream::Tokio(tcp) => {
+                let Ok(accepted) =
+                    accept_maybe_ktls(&acceptor, tcp, ktls_mode, KtlsComponent::Api).await
+                else {
+                    return;
+                };
+                let subject = accepted.peer_cn.unwrap_or_else(|| "unknown".to_string());
+                handle_connection(accepted.stream, store, write_backend, security, subject).await;
+            }
+            #[cfg(target_os = "linux")]
+            stream @ NetStream::Uring(_) => {
+                let Ok(tls_stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let subject = tls_stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|certs| certs.first())
+                    .and_then(|cert| tachyk_security::extract_cn_from_der(cert.as_ref()))
+                    .unwrap_or_else(|| "unknown".to_string());
+                handle_connection(tls_stream, store, write_backend, security, subject).await;
+            }
+        }
     } else {
         handle_connection(
             stream,
@@ -365,10 +393,10 @@ impl StreamQuickAck for TcpStream {
     }
 }
 
-impl StreamQuickAck for tokio_rustls::server::TlsStream<TcpStream> {
+impl StreamQuickAck for MaybeKtlsServerStream {
     #[inline]
     fn rearm_quickack(&self) {
-        kernel_tune::set_tcp_quickack(self.get_ref().0);
+        kernel_tune::set_tcp_quickack(self.tcp_stream());
     }
 }
 
@@ -1420,7 +1448,7 @@ async fn handle_connection<S>(
 }
 enum ClientStream {
     Tcp(TcpStream),
-    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Tls(Box<MaybeKtlsClientStream>),
     Unix(UnixStream),
 }
 
@@ -1461,6 +1489,16 @@ impl Client {
         tls_config: Arc<rustls::ClientConfig>,
         server_name: &str,
     ) -> Result<Self, ApiError> {
+        Self::connect_tls_with_ktls(endpoint, tls_config, server_name, KtlsMode::Off).await
+    }
+
+    /// Connects to a TCP endpoint using strict TLS 1.3 mTLS with optional Linux kTLS offload.
+    pub async fn connect_tls_with_ktls(
+        endpoint: &Endpoint,
+        tls_config: Arc<rustls::ClientConfig>,
+        server_name: &str,
+        ktls_mode: KtlsMode,
+    ) -> Result<Self, ApiError> {
         let Endpoint::Tcp(addr) = endpoint else {
             return Err(ApiError::InvalidEndpoint(
                 "mTLS is only supported on TCP endpoints".to_string(),
@@ -1471,8 +1509,9 @@ impl Client {
         let sni = ServerName::try_from(server_name.to_string()).map_err(|_| {
             ApiError::InvalidEndpoint(format!("invalid TLS server name: {server_name}"))
         })?;
-        let connector = TlsConnector::from(tls_config);
-        let tls = connector.connect(sni, tcp).await?;
+        let prepared = prepare_client_config_for_ktls(&tls_config, ktls_mode);
+        let connector = TlsConnector::from(prepared);
+        let tls = connect_maybe_ktls(&connector, sni, tcp, ktls_mode, KtlsComponent::Api).await?;
         Ok(Self {
             stream: ClientStream::Tls(Box::new(tls)),
             next_id: 1,
@@ -1508,7 +1547,7 @@ impl Client {
                 )
                 .await?;
                 let f = read_frame_buffered(s.as_mut(), &mut self.read_buf).await?;
-                kernel_tune::set_tcp_quickack(s.get_ref().0);
+                kernel_tune::set_tcp_quickack(s.tcp_stream());
                 Ok(f)
             }
             ClientStream::Unix(s) => {

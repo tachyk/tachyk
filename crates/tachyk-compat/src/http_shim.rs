@@ -89,7 +89,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tachyk_agent::metrics::MetricsRegistry;
 use tachyk_agent::streams::PodLogRegistry;
 use tachyk_net::EndpointRegistry;
-use tachyk_security::{RbacEngine, Verb, extract_cn_from_der};
+use tachyk_security::{RbacEngine, Verb};
 use tachyk_store::{Store, WatchEventKind};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -145,6 +145,8 @@ pub struct HttpShimConfig {
     pub bookmark_interval: Duration,
     /// Optional rustls ServerConfig for HTTPS (h2 + http/1.1 via ALPN).
     pub tls_config: Option<Arc<rustls::ServerConfig>>,
+    /// Optional Linux kTLS offload mode for HTTPS/watch connections (always Off in FIPS builds).
+    pub ktls_mode: tachyk_security::KtlsMode,
     /// Optional AuthN + RBAC enforcement. `None` preserves open local dev mode.
     pub auth: Option<HttpAuthConfig>,
     /// Shared pod log ring-buffer registry for `/pods/{name}/log` and `/attach`.
@@ -185,6 +187,7 @@ impl Default for HttpShimConfig {
         Self {
             bookmark_interval: Duration::from_secs(5),
             tls_config: None,
+            ktls_mode: tachyk_security::KtlsMode::Off,
             auth: None,
             log_registry: PodLogRegistry::new(),
             service_cidr: DEFAULT_SERVICE_CIDR.to_string(),
@@ -1836,6 +1839,7 @@ impl ShimMetrics {
             out.push_str(&crate::audit_stream::render_empty_prometheus_metrics());
         }
         out.push_str(&crate::node_remediation::render_prometheus_metrics());
+        out.push_str(&tachyk_security::render_ktls_prometheus_metrics());
         out
     }
 }
@@ -2104,14 +2108,20 @@ where
     );
     let watch_hub = WatchHub::new();
     let pump_stop = watch_hub.spawn_pump(Arc::clone(&store), Arc::clone(&crds));
+    let ktls_mode = config.ktls_mode;
     let explicit_tls_acceptor = config.tls_config.as_ref().map(|cfg| {
         let mut srv_cfg = (**cfg).clone();
         if srv_cfg.alpn_protocols.is_empty() {
             srv_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         }
-        TlsAcceptor::from(Arc::new(srv_cfg))
+        let prepared =
+            tachyk_security::prepare_server_config_for_ktls(&Arc::new(srv_cfg), ktls_mode);
+        TlsAcceptor::from(prepared)
     });
-    let auto_tls_acceptor = TlsAcceptor::from(crate::bootstrap::cluster_tls_server_config());
+    let auto_tls_acceptor = TlsAcceptor::from(tachyk_security::prepare_server_config_for_ktls(
+        &crate::bootstrap::cluster_tls_server_config(),
+        ktls_mode,
+    ));
     let net_allocator = ServiceNetworkAllocator::new(&config.service_cidr);
     net_allocator.seed_from_store(&store);
     config
@@ -2157,30 +2167,45 @@ where
                             .max_concurrent_streams(1024)
                             .max_frame_size(64 * 1024);
                         if let Some(acc) = explicit_acc {
-                            let net_stream = tachyk_net::io_uring_net::wrap_optional_tcp_stream(
-                                uring_net.as_deref(),
-                                stream,
-                            );
-                            if let Ok(tls_stream) = acc.accept(net_stream).await {
-                                let peer_subject: Option<Arc<str>> = tls_stream
-                                    .get_ref()
-                                    .1
-                                    .peer_certificates()
-                                    .and_then(|certs| certs.first())
-                                    .and_then(|der| extract_cn_from_der(der.as_ref()))
-                                    .map(Arc::<str>::from);
-                                let peer_ip = peer_ip.clone();
-                                let svc = service_fn(move |req: Request<Incoming>| {
-                                    let st = Arc::clone(&st);
-                                    let peer = peer_subject.clone();
-                                    let ip = peer_ip.clone();
-                                    async move {
-                                        Ok::<_, Infallible>(handle_request(req, st, peer, ip).await)
-                                    }
-                                });
-                                let _ = builder
-                                    .serve_connection_with_upgrades(TokioIo::new(tls_stream), svc)
-                                    .await;
+                            if uring_net.is_none() || ktls_mode.uses_direct_kernel_socket() {
+                                if let Ok(accepted) = tachyk_security::accept_maybe_ktls(
+                                    &acc,
+                                    stream,
+                                    ktls_mode,
+                                    tachyk_security::KtlsComponent::K8sApi,
+                                ).await {
+                                    let peer_subject: Option<Arc<str>> = accepted.peer_cn.map(Arc::<str>::from);
+                                    let peer_ip = peer_ip.clone();
+                                    let svc = service_fn(move |req: Request<Incoming>| {
+                                        let st = Arc::clone(&st);
+                                        let peer = peer_subject.clone();
+                                        let ip = peer_ip.clone();
+                                        async move { Ok::<_, Infallible>(handle_request(req, st, peer, ip).await) }
+                                    });
+                                    let _ = builder
+                                        .serve_connection_with_upgrades(TokioIo::new(accepted.stream), svc)
+                                        .await;
+                                }
+                            } else {
+                                if let Ok(tls_stream) = acc.accept(tachyk_net::io_uring_net::wrap_optional_tcp_stream(uring_net.as_deref(), stream)).await {
+                                    let peer_subject: Option<Arc<str>> = tls_stream
+                                        .get_ref()
+                                        .1
+                                        .peer_certificates()
+                                        .and_then(|certs| certs.first())
+                                        .and_then(|der| tachyk_security::extract_cn_from_der(der.as_ref()))
+                                        .map(Arc::<str>::from);
+                                    let peer_ip = peer_ip.clone();
+                                    let svc = service_fn(move |req: Request<Incoming>| {
+                                        let st = Arc::clone(&st);
+                                        let peer = peer_subject.clone();
+                                        let ip = peer_ip.clone();
+                                        async move { Ok::<_, Infallible>(handle_request(req, st, peer, ip).await) }
+                                    });
+                                    let _ = builder
+                                        .serve_connection_with_upgrades(TokioIo::new(tls_stream), svc)
+                                        .await;
+                                }
                             }
                         } else {
                             // Peek the first byte: 0x16 indicates a TLS Handshake record (ClientHello).
@@ -2189,26 +2214,36 @@ where
                                 stream.peek(&mut peek_buf).await,
                                 Ok(1) if peek_buf[0] == 0x16
                             );
-                            let net_stream = tachyk_net::io_uring_net::wrap_optional_tcp_stream(
-                                uring_net.as_deref(),
-                                stream,
-                            );
                             if is_tls {
-                                if let Ok(tls_stream) = auto_acc.accept(net_stream).await {
-                                    let peer_ip = peer_ip.clone();
-                                    let svc = service_fn(move |req: Request<Incoming>| {
-                                        let st = Arc::clone(&st);
-                                        let ip = peer_ip.clone();
-                                        async move {
-                                            Ok::<_, Infallible>(handle_request(req, st, None, ip).await)
-                                        }
-                                    });
-                                    let _ = builder
-                                        .serve_connection_with_upgrades(
-                                            TokioIo::new(tls_stream),
-                                            svc,
-                                        )
-                                        .await;
+                                if uring_net.is_none() || ktls_mode.uses_direct_kernel_socket() {
+                                    if let Ok(accepted) = tachyk_security::accept_maybe_ktls(
+                                        &auto_acc,
+                                        stream,
+                                        ktls_mode,
+                                        tachyk_security::KtlsComponent::K8sApi,
+                                    ).await {
+                                        let peer_ip = peer_ip.clone();
+                                        let svc = service_fn(move |req: Request<Incoming>| {
+                                            let st = Arc::clone(&st);
+                                            let ip = peer_ip.clone();
+                                            async move { Ok::<_, Infallible>(handle_request(req, st, None, ip).await) }
+                                        });
+                                        let _ = builder
+                                            .serve_connection_with_upgrades(TokioIo::new(accepted.stream), svc)
+                                            .await;
+                                    }
+                                } else {
+                                    if let Ok(tls_stream) = auto_acc.accept(tachyk_net::io_uring_net::wrap_optional_tcp_stream(uring_net.as_deref(), stream)).await {
+                                        let peer_ip = peer_ip.clone();
+                                        let svc = service_fn(move |req: Request<Incoming>| {
+                                            let st = Arc::clone(&st);
+                                            let ip = peer_ip.clone();
+                                            async move { Ok::<_, Infallible>(handle_request(req, st, None, ip).await) }
+                                        });
+                                        let _ = builder
+                                            .serve_connection_with_upgrades(TokioIo::new(tls_stream), svc)
+                                            .await;
+                                    }
                                 }
                             } else {
                                 let peer_ip = peer_ip.clone();
@@ -2220,7 +2255,10 @@ where
                                     }
                                 });
                                 let _ = builder
-                                    .serve_connection_with_upgrades(TokioIo::new(net_stream), svc)
+                                    .serve_connection_with_upgrades(TokioIo::new(tachyk_net::io_uring_net::wrap_optional_tcp_stream(
+                                                uring_net.as_deref(),
+                                                stream,
+                                            )), svc)
                                     .await;
                             }
                         }

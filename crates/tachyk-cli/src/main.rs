@@ -148,6 +148,18 @@ enum Commands {
         /// Disable Linux io_uring WAL backend (forces pwrite+fdatasync for A/B testing).
         #[arg(long)]
         disable_io_uring: bool,
+        /// Linux kernel TLS (kTLS) offload mode for API, watch fan-out, and Raft mTLS: off | auto | on (always off in FIPS builds).
+        #[arg(long, env = "TACHYK_KTLS", default_value = "off")]
+        ktls: String,
+        /// Require mutual TLS on Raft peer connections (peers present --tls-cert/--tls-key, or --raft-mtls-client-cert/--raft-mtls-client-key, and verify peers against --tls-client-ca). Mutual TLS is also enabled automatically when these TLS options are set. Requires certificates whose SAN covers localhost and that allow both server and client authentication.
+        #[arg(long, env = "TACHYK_RAFT_MTLS")]
+        raft_mtls: bool,
+        /// Client certificate presented on outgoing Raft peer connections when --raft-mtls is set (defaults to --tls-cert).
+        #[arg(long, env = "TACHYK_RAFT_MTLS_CLIENT_CERT")]
+        raft_mtls_client_cert: Option<PathBuf>,
+        /// Private key for --raft-mtls-client-cert (defaults to --tls-key).
+        #[arg(long, env = "TACHYK_RAFT_MTLS_CLIENT_KEY")]
+        raft_mtls_client_key: Option<PathBuf>,
         /// Linux io_uring network receive with provided buffer rings (auto, on, or off).
         /// Default off: the dedicated-CPU A/B measurement did not show a receive-throughput gain.
         #[arg(long, env = "TACHYK_IO_URING_NET", default_value = "off")]
@@ -838,6 +850,12 @@ enum Commands {
         /// Raft listen address of the joining node (defaults to <node-ip>:<7500+node_id>).
         #[arg(long)]
         raft_addr: Option<std::net::SocketAddr>,
+        /// Send the Raft join RPC over mutual TLS using --tls-ca, --tls-cert, and --tls-key.
+        #[arg(long, env = "TACHYK_RAFT_MTLS")]
+        raft_mtls: bool,
+        /// Linux kernel TLS mode for the Raft join RPC when --raft-mtls is set: off | auto | on.
+        #[arg(long, env = "TACHYK_KTLS", default_value = "off")]
+        ktls: String,
         /// Failure domain (zone, site, or rack) of this node, stored as the node label topology.kubernetes.io/zone and, for Raft voters, in the Raft member metadata. Falls back to TACHYK_FAILURE_DOMAIN or <data-dir>/failure-domain; never queried from a cloud metadata service.
         #[arg(long, value_name = "DOMAIN", env = "TACHYK_FAILURE_DOMAIN")]
         failure_domain: Option<String>,
@@ -850,6 +868,12 @@ enum Commands {
         /// Existing Raft cluster peer address (host:port) to send the leave RPC to.
         #[arg(long, default_value = "127.0.0.1:7501")]
         peer: std::net::SocketAddr,
+        /// Send the Raft leave RPC over mutual TLS using --tls-ca, --tls-cert, and --tls-key.
+        #[arg(long, env = "TACHYK_RAFT_MTLS")]
+        raft_mtls: bool,
+        /// Linux kernel TLS mode for the Raft leave RPC when --raft-mtls is set: off | auto | on.
+        #[arg(long, env = "TACHYK_KTLS", default_value = "off")]
+        ktls: String,
     },
     /// Automatic cloud worker node provisioning and scale-down (Node Autoscaler).
     Autoscaler {
@@ -1160,24 +1184,40 @@ fn main() {
     }
 }
 
+struct MembershipTls<'a> {
+    tls_ca: Option<&'a std::path::Path>,
+    tls_cert: Option<&'a std::path::Path>,
+    tls_key: Option<&'a std::path::Path>,
+    server_name: &'a str,
+}
+
 async fn send_membership_rpc(
-    tls_ca: Option<&std::path::Path>,
-    tls_cert: Option<&std::path::Path>,
-    tls_key: Option<&std::path::Path>,
-    tls_server_name: &str,
+    tls_options: MembershipTls<'_>,
+    require_mtls: bool,
+    ktls: &str,
     peer: std::net::SocketAddr,
     req: tachyk_raft::rpc::RaftRpc,
 ) -> Result<tachyk_raft::rpc::RaftRpc, Box<dyn std::error::Error>> {
+    let tls_ca = tls_options.tls_ca;
+    let tls_cert = tls_options.tls_cert;
+    let tls_key = tls_options.tls_key;
+    let tls_server_name = tls_options.server_name;
     let timeout = std::time::Duration::from_secs(5);
+    let requested: tachyk_security::KtlsMode = ktls.parse()?;
+    let ktls_mode = requested.validate_startup(tachyk_security::KtlsCapabilities::probe())?;
+    if require_mtls && (tls_ca.is_none() || tls_cert.is_none() || tls_key.is_none()) {
+        return Err("--raft-mtls requires --tls-ca, --tls-cert, and --tls-key".into());
+    }
     match (tls_ca, tls_cert, tls_key) {
         (Some(ca), Some(cert), Some(key)) => {
             let (client_config, _) =
                 tachyk_security::build_reloadable_client_tls_config(ca, cert, key)?;
-            Ok(tachyk_raft::rpc::send_one_shot_rpc_with_tls(
+            Ok(tachyk_raft::rpc::send_one_shot_rpc_with_ktls(
                 peer,
                 &req,
                 timeout,
                 Some((client_config, tls_server_name)),
+                ktls_mode,
             )
             .await?)
         }
@@ -1201,6 +1241,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             seccomp,
             no_dumpable,
             disable_io_uring,
+            ktls,
+            raft_mtls,
+            raft_mtls_client_cert,
+            raft_mtls_client_key,
             io_uring_net,
             node_id,
             raft_addr,
@@ -1324,6 +1368,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             let fips = tachyk_security::validate_fips_startup()?;
+            let ktls_caps = tachyk_security::KtlsCapabilities::probe();
+            let requested_ktls: tachyk_security::KtlsMode = ktls.parse()?;
+            let effective_ktls = requested_ktls.validate_startup(ktls_caps)?;
             let node_cidr_cfg =
                 tachyk_compat::node_cidr::NodeCidrConfig::new(&cluster_cidr, node_cidr_mask_size)?;
             tachyk_compat::node_cidr::configure_node_cidrs(node_cidr_cfg);
@@ -1421,8 +1468,20 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                             })),
                         );
                         let (raft_tls, raft_rotator) = if node_id.is_some() && raft_addr.is_some() {
+                            let raft_cert = if raft_mtls {
+                                raft_mtls_client_cert.as_ref().unwrap_or(c)
+                            } else {
+                                c
+                            };
+                            let raft_key = if raft_mtls {
+                                raft_mtls_client_key.as_ref().unwrap_or(k)
+                            } else {
+                                k
+                            };
                             let (rcfg_client, r_resolver) =
-                                tachyk_security::build_reloadable_client_tls_config(ca, c, k)?;
+                                tachyk_security::build_reloadable_client_tls_config(
+                                    ca, raft_cert, raft_key,
+                                )?;
                             raft_cert_resolver = Some(Arc::clone(&r_resolver));
                             let r_rot =
                                 tachyk_security::CertRotator::spawn(r_resolver, cert_poll, None);
@@ -1447,6 +1506,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         );
                     }
                 };
+            if raft_mtls
+                && (cli.tls_cert.is_none() || cli.tls_key.is_none() || tls_client_ca.is_none())
+            {
+                return Err(
+                    "--raft-mtls requires --tls-client-ca, --tls-cert, and --tls-key".into(),
+                );
+            }
             let rbac_eng = if rbac {
                 Some(tachyk_security::RbacEngine::with_default_roles())
             } else {
@@ -1462,6 +1528,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     tls_config: tls_cfg,
                     rbac: rbac_eng,
                     audit,
+                    ktls_mode: effective_ktls,
                 })
             } else {
                 None
@@ -1490,6 +1557,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     max_batch_size: 256,
                     lease_duration_ms: 75,
                     max_in_flight_appends: 4,
+                    ktls_mode: effective_ktls,
                 };
                 let raft =
                     tachyk_raft::RaftNode::open_with_tls(rcfg, Arc::clone(&store), raft_tls_cfg)?;
@@ -1519,7 +1587,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let bound = server.local_endpoint()?;
             let wr = store.wal_runtime();
             println!(
-                "tachyk serve listening on {bound} (data_dir={}, raft={:?}, scheduler={scheduler}, durable_bindings={durable_bindings}, wal={}, io_uring_net={}, fallocate={}, reuseport={}, quickack={}, timerslack={}, mlock={}, fips={})",
+                "tachyk serve listening on {bound} (data_dir={}, raft={:?}, scheduler={scheduler}, durable_bindings={durable_bindings}, wal={}, io_uring_net={}, fallocate={}, reuseport={}, quickack={}, timerslack={}, mlock={}, fips={}, ktls={effective_ktls})",
                 cli.data_dir.display(),
                 node_id,
                 wr.backend,
@@ -1935,6 +2003,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     None
                 };
                 let k8s_cfg = tachyk_compat::http_shim::HttpShimConfig {
+                    ktls_mode: effective_ktls,
                     auth: effective_k8s_auth,
                     wg_mesh: wg_mesh_registry.clone(),
                     multi_tenancy_isolation,
@@ -2580,6 +2649,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             peer,
             node_id,
             raft_addr,
+            raft_mtls,
+            ktls,
             failure_domain,
         } => {
             let cp_mode: tachyk_agent::cloud_metadata::CloudProviderMode =
@@ -2681,10 +2752,14 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     std::net::SocketAddr::new(ip, port)
                 });
                 let resp = send_membership_rpc(
-                    cli.tls_ca.as_deref(),
-                    cli.tls_cert.as_deref(),
-                    cli.tls_key.as_deref(),
-                    cli.tls_server_name.as_str(),
+                    MembershipTls {
+                        tls_ca: cli.tls_ca.as_deref(),
+                        tls_cert: cli.tls_cert.as_deref(),
+                        tls_key: cli.tls_key.as_deref(),
+                        server_name: cli.tls_server_name.as_str(),
+                    },
+                    raft_mtls,
+                    &ktls,
                     peer,
                     tachyk_raft::rpc::RaftRpc::MembershipChangeReq {
                         add: true,
@@ -2719,12 +2794,21 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 return Err("specify either --url <control-plane:port> for worker join or --peer <addr> --node-id <id> for Raft join".into());
             }
         }
-        Commands::Leave { node_id, peer } => {
+        Commands::Leave {
+            node_id,
+            peer,
+            raft_mtls,
+            ktls,
+        } => {
             let resp = send_membership_rpc(
-                cli.tls_ca.as_deref(),
-                cli.tls_cert.as_deref(),
-                cli.tls_key.as_deref(),
-                cli.tls_server_name.as_str(),
+                MembershipTls {
+                    tls_ca: cli.tls_ca.as_deref(),
+                    tls_cert: cli.tls_cert.as_deref(),
+                    tls_key: cli.tls_key.as_deref(),
+                    server_name: cli.tls_server_name.as_str(),
+                },
+                raft_mtls,
+                &ktls,
                 peer,
                 tachyk_raft::rpc::RaftRpc::MembershipChangeReq {
                     add: false,

@@ -1016,6 +1016,7 @@ async fn bench_endpoint_mode(
             tls_config,
             rbac,
             audit: None,
+            ..ServerSecurity::default()
         })
     } else {
         None
