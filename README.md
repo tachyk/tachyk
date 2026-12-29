@@ -322,6 +322,7 @@ Repository checks are collected in the `xtask` crate:
 cargo xtask check       # fmt, clippy, tests, hygiene, and docs-check
 cargo xtask hygiene     # scan tracked files and git history
 cargo xtask docs-check  # documentation drift gate
+cargo xtask changelog --check  # validate changelog fragments
 ```
 
 ## Documentation
