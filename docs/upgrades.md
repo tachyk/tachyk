@@ -96,6 +96,51 @@ tachyk upgrade rollback \
   --reload-cmd "systemctl restart tachyk"
 ```
 
+## Maintenance Windows and Opt-In Automatic Upgrades
+
+`tachyk maintenance` schedules rolling upgrades inside a recurring maintenance window. Automatic upgrades are disabled by default and only run after an operator opts in with `--auto-upgrade patch` or `--auto-upgrade minor`.
+
+### `tachyk maintenance set`
+
+Stores the maintenance configuration in the cluster store (key `tachyk/system/maintenance/config`). Use `--addr` to write to a running cluster; without `--addr` the local `--data-dir` store is used.
+
+```sh
+tachyk --addr 127.0.0.1:7443 maintenance set \
+  --window "Sun 02:00-04:00 Europe/Berlin" \
+  --auto-upgrade patch \
+  --channel stable
+```
+
+- `--window "<Day> <HH:MM>-<HH:MM> <IANA time zone>"` accepts `Mon`..`Sun` or `Daily`. When the end time is not later than the start time, the window crosses midnight into the next day, for example `Sat 23:00-01:30 Europe/Berlin`.
+- Windows are evaluated in the named time zone, including daylight saving time. A start time that falls into a spring-forward gap moves to the transition instant. On a fall-back day the window starts at the first occurrence of an ambiguous start time and ends at the last occurrence of an ambiguous end time.
+- `--auto-upgrade none|patch|minor`: `patch` applies newer patch releases of the current minor version, `minor` also applies newer minor releases of the current major version. Major version upgrades are never automatic. With `patch`, a newer minor release is reported as a pending upgrade but not installed.
+- `--channel stable` follows published, non-prerelease releases. It is the only supported channel.
+- `--release-source <source>` overrides where releases are discovered. The default is the GitHub Releases of `tachyk/tachyk`. A local directory, a `file://` directory, or an HTTP base URL that provides `releases.json` and `<tag>/SHA256SUMS` plus `<tag>/<archive>` can be used for mirrors and air-gapped environments.
+- Options omitted on a later `set` keep their stored values.
+
+### `tachyk maintenance status`
+
+Shows the window, whether it is currently open, the next window start in the window's time zone and in UTC, the installed version, the pending upgrade, the last run result, and the `MaintenanceCompleted` condition. `--output json` prints the same data as JSON.
+
+### `tachyk maintenance run-now`
+
+Runs one maintenance pass immediately, regardless of the window. It still honors the automatic upgrade policy, so with `auto-upgrade none` it records `skipped` and changes nothing.
+
+### `tachyk maintenance controller`
+
+Runs the controller loop (`--interval-secs`, default 30; `--once` evaluates a single time). On every tick it checks the stored window. Outside the window it does nothing. Inside the window it:
+
+1. Lists releases from the release source and selects the newest release allowed by the policy.
+2. Downloads the platform archive and the release `SHA256SUMS` file and rejects the release if the archive digest does not match, the same SHA-256 verification used by the installer and by `tachyk upgrade apply --sha256`.
+3. Runs the existing staged rolling upgrade (`tachyk upgrade apply` logic): fail-closed operational pre-flight, snapshot, binary backup, control-plane followers first, leader step-down, workers one at a time with cordon, drain, and uncordon, and automatic rollback when a node fails its health or quorum check.
+4. Records the result (`succeeded`, `rolled_back`, `blocked`, `failed`, or `up_to_date`) in the cluster store and writes a Kubernetes Event in `kube-system` with reason `MaintenanceSucceeded`, `MaintenanceRolledBack`, `MaintenanceBlocked`, or `MaintenanceFailed`.
+
+A target version that failed, was blocked by pre-flight, or was rolled back is not retried automatically; run `tachyk maintenance run-now` after fixing the cause, or upgrade manually.
+
+Execution flags: `--endpoints` (defaults to `--addr`), `--install-path` (defaults to the running executable), `--reload-cmd` (executed after each binary swap with `TACHYK_UPGRADE_TARGET` set to the node being upgraded), `--health-timeout-secs`, and `--drain-timeout-secs`. As with `tachyk upgrade apply`, the reload command is responsible for restarting the target node, so multi-node clusters need a reload command that restarts the node named in `TACHYK_UPGRADE_TARGET`.
+
+The Terraform module `tachyk/terraform-null-tachyk` exposes `maintenance_window` and `auto_upgrade` and runs the controller as `tachyk-maintenance.service` on the first control-plane node.
+
 ## HA Quorum Guarantees and Automatic Rollback
 
 - **Pre-flight fail-closed**: `tachyk upgrade apply` aborts before mutating any binary or node if Raft quorum is degraded, no leader is elected, or operational pre-flight reports any critical finding (unless `--force` or `--skip-preflight` is passed).
