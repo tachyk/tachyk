@@ -215,6 +215,7 @@ tachyk doctor --profile hardening --data-dir /var/lib/tachyk --fail-on warn
 | `--fail-on fail\|warn\|none` | Exit threshold (default `fail`): `fail` exits 1 when any rule fails, `warn` also exits 2 when any rule warns, `none` always exits 0. |
 | `--data-dir <path>` | Data directory of the `tachyk serve` process to inspect. The local serve process that uses this directory is selected automatically. |
 | `--api <url>` | Kubernetes API endpoint to probe. Defaults to the `--k8s-http` address of the selected serve process. |
+| `--tls-ca <file>` | CA bundle used to verify the API serving certificate. Defaults to `<data-dir>/pki/ca.crt`; the system roots are always trusted. |
 
 Run the profile on the control-plane host as the user that runs `tachyk serve`
 (or as root), because process settings are read from `/proc`. Hardened serve
@@ -222,6 +223,12 @@ processes (`--no-dumpable`, `--landlock`) hide `/proc/<pid>/cwd`; if such a
 process was started with a relative `--data-dir`, it is matched by directory
 name or by the `--api` port. Starting `tachyk serve` with an absolute
 `--data-dir`, as the systemd unit does, avoids this ambiguity.
+
+HTTPS probes always verify the API serving certificate. If the certificate is
+not signed by the cluster CA or a system root, the HTTPS checks are reported as
+not applicable and the report notes the verification error; pass `--tls-ca`
+with the CA that signed the certificate. The static token used for read-only
+list requests is only sent over a verified connection.
 
 Each finding has an `id`, `title`, `status` (`pass`, `fail`, `warn`, or
 `not-applicable`), `critical` flag, `evidence`, `remediation`, and the CIS

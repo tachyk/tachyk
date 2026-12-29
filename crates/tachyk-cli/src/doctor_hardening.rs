@@ -318,8 +318,11 @@ pub struct ApiObservation {
     pub port: u16,
     /// Plain HTTP `GET /version`.
     pub plaintext_version: Option<Probe>,
-    /// Unauthenticated `GET /api/v1/namespaces` over HTTPS (certificate not verified).
+    /// Unauthenticated `GET /api/v1/namespaces` over HTTPS (certificate verified).
     pub anonymous_https: Option<Probe>,
+    /// Set when the endpoint completed a TLS handshake but its certificate is not trusted by
+    /// the cluster CA or the system roots; holds the verification error.
+    pub untrusted_tls: Option<String>,
     /// Unauthenticated `GET /api/v1/namespaces` over plain HTTP.
     pub anonymous_http: Option<Probe>,
     /// `/metrics` body, if readable.
@@ -550,11 +553,52 @@ async fn list_items(
         .unwrap_or_default())
 }
 
+/// HTTPS client that verifies the API certificate against the system roots and, when
+/// available, the cluster CA. Certificate verification is never disabled, so the static
+/// token used for read-only lists is only sent to an authenticated endpoint.
+fn verified_client(ca: Option<&Path>) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .use_rustls_tls()
+        .timeout(Duration::from_secs(5));
+    if let Some(ca) = ca {
+        let pem = fs::read(ca).map_err(|e| format!("read {}: {e}", ca.display()))?;
+        for cert in reqwest::Certificate::from_pem_bundle(&pem)
+            .map_err(|e| format!("parse {}: {e}", ca.display()))?
+        {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+/// True when the error chain of a failed request reports an untrusted server certificate.
+fn is_certificate_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        let text = e.to_string().to_ascii_lowercase();
+        if text.contains("certificate") || text.contains("unknownissuer") {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+/// Innermost error message of a failed request (for example "invalid peer certificate: UnknownIssuer").
+fn root_cause(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut cur = err;
+    while let Some(next) = cur.source() {
+        cur = next;
+    }
+    cur.to_string()
+}
+
 async fn observe_api(
     host: &str,
     port: u16,
     explicit: Option<&str>,
     token: Option<&str>,
+    ca: Option<&Path>,
 ) -> ApiObservation {
     let ph = probe_host(host);
     let host_hdr = if ph.contains(':') {
@@ -570,16 +614,24 @@ async fn observe_api(
     obs.plaintext_version = Some(plain_get(&ph, port, "/version"));
     obs.anonymous_http = Some(plain_get(&ph, port, "/api/v1/namespaces"));
 
-    let insecure = reqwest::Client::builder()
-        .use_rustls_tls()
-        .danger_accept_invalid_certs(true)
-        .timeout(Duration::from_secs(5))
-        .build();
+    let tls_client = verified_client(ca);
     let https_base = format!("https://{host_hdr}:{port}");
     let http_base = format!("http://{host_hdr}:{port}");
     let mut list_base: Option<(String, bool)> = None;
-    if let Ok(client) = &insecure {
-        let (probe, _) = https_get(client, &https_base, "/api/v1/namespaces").await;
+    if let Ok(client) = &tls_client {
+        let probe = match client
+            .get(format!("{https_base}/api/v1/namespaces"))
+            .send()
+            .await
+        {
+            Ok(resp) => Probe::Status(resp.status().as_u16()),
+            Err(e) => {
+                if is_certificate_error(&e) {
+                    obs.untrusted_tls = Some(root_cause(&e));
+                }
+                Probe::Unreachable(e.to_string())
+            }
+        };
         if matches!(probe, Probe::Status(_)) {
             list_base = Some((https_base.clone(), true));
         }
@@ -595,7 +647,7 @@ async fn observe_api(
             None => https_base.clone(),
         });
 
-    if let Ok(client) = &insecure {
+    if let Ok(client) = &tls_client {
         let (p, body) = https_get(client, &https_base, "/metrics").await;
         if p == Probe::Status(200) {
             obs.metrics = body;
@@ -616,7 +668,7 @@ async fn observe_api(
             .build();
         for path in LIST_PATHS {
             let result = if tls {
-                match &insecure {
+                match &tls_client {
                     Ok(c) => list_items(c, &base, path, token).await,
                     Err(e) => Err(e.to_string()),
                 }
@@ -637,6 +689,8 @@ async fn observe_api(
 pub struct CollectOptions {
     pub data_dir: Option<PathBuf>,
     pub api: Option<String>,
+    /// CA bundle that signs the API serving certificate (defaults to `<pki>/ca.crt`).
+    pub tls_ca: Option<PathBuf>,
 }
 
 /// Discovers the local tachyk processes, data directory, and API endpoint and probes them.
@@ -764,7 +818,25 @@ pub async fn collect(opts: &CollectOptions) -> Context {
         // When the API requires authentication, use the first static token from the local
         // serve command line (readable only by the same user or root) for read-only lists.
         let token = ctx.serve.as_ref().and_then(first_static_token);
-        ctx.api = Some(observe_api(&host, port, opts.api.as_deref(), token.as_deref()).await);
+        let ca = opts.tls_ca.clone().or_else(|| {
+            pki_dir(&ctx)
+                .map(|p| p.join("ca.crt"))
+                .filter(|p| p.is_file())
+        });
+        let api = observe_api(
+            &host,
+            port,
+            opts.api.as_deref(),
+            token.as_deref(),
+            ca.as_deref(),
+        )
+        .await;
+        if let Some(err) = &api.untrusted_tls {
+            ctx.notes.push(format!(
+                "the API serving certificate on port {port} is not trusted ({err}); pass --tls-ca <file> with the CA that signed it to run the HTTPS checks"
+            ));
+        }
+        ctx.api = Some(api);
     } else if ctx.serve.is_some() {
         ctx.notes.push(
             "the tachyk serve process has no --k8s-http listener and no --api was given"
@@ -1500,7 +1572,8 @@ impl Rule for StrongCiphers {
             return Outcome::na("no Kubernetes API endpoint known; pass --api <url>");
         };
         let ph = probe_host(&api.host);
-        let tls_available = matches!(api.anonymous_https, Some(Probe::Status(_)));
+        let tls_available =
+            matches!(api.anonymous_https, Some(Probe::Status(_))) || api.untrusted_tls.is_some();
         if !tls_available {
             return Outcome::na(format!(
                 "TLS handshake with port {} did not succeed",
@@ -3018,6 +3091,7 @@ pub struct ProfileOptions {
     pub fail_on: String,
     pub data_dir: Option<PathBuf>,
     pub api: Option<String>,
+    pub tls_ca: Option<PathBuf>,
 }
 
 /// Entry point for `tachyk doctor --profile <name>`.
@@ -3045,6 +3119,7 @@ pub async fn run_profile(opts: ProfileOptions) -> Result<(), Box<dyn std::error:
     let ctx = collect(&CollectOptions {
         data_dir: opts.data_dir,
         api: opts.api,
+        tls_ca: opts.tls_ca,
     })
     .await;
     let report = evaluate(ruleset.as_ref(), &ctx, fail_on);
@@ -3529,6 +3604,51 @@ mod tests {
             Some(1.0)
         );
         assert_eq!(metric_value(m, "tachyk_landlock_enforced", "serve"), None);
+    }
+
+    #[test]
+    fn verified_client_reports_unreadable_ca() {
+        let err = verified_client(Some(Path::new("/nonexistent/tachyk-ca.crt"))).unwrap_err();
+        assert!(err.contains("/nonexistent/tachyk-ca.crt"));
+        assert!(verified_client(None).is_ok());
+    }
+
+    #[test]
+    fn verified_client_rejects_non_pem_ca() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.crt");
+        fs::write(
+            &ca,
+            b"-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert!(verified_client(Some(&ca)).is_err());
+    }
+
+    #[test]
+    fn certificate_errors_are_detected_through_the_source_chain() {
+        #[derive(Debug)]
+        struct Outer(std::io::Error);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("error sending request")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let untrusted = Outer(std::io::Error::other(
+            "invalid peer certificate: UnknownIssuer",
+        ));
+        assert!(is_certificate_error(&untrusted));
+        assert_eq!(
+            root_cause(&untrusted),
+            "invalid peer certificate: UnknownIssuer"
+        );
+        let refused = Outer(std::io::Error::other("connection refused"));
+        assert!(!is_certificate_error(&refused));
     }
 
     #[test]
