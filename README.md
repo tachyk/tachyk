@@ -335,7 +335,7 @@ cargo xtask docs-check  # documentation drift gate
 - [Named Snapshots, Diff, and Atomic Rollback (`tachyk rollback`)](docs/rollback.md) (point-in-time named snapshots with CRC32 + SHA-256 integrity verification, `--prefix`/`--namespace` scoping, live diff, monotonic-revision atomic restore with watch events, automatic safety backups, and Prometheus metrics)
 - [SIEM Audit Log Streaming](docs/audit-streaming.md) (Kubernetes `audit.k8s.io/v1` policy engine, automatic Secret/token redaction, and pure-Rust Webhook, OpenTelemetry OTLP/HTTP, and S3 SigV4 JSONL sinks)
 - [OIDC / SSO Authentication and RBAC Mapping](docs/oidc-sso.md) (`kubelogin`, Entra ID, Okta, Keycloak, GitHub OIDC, JWKS key rotation, and RBAC group bindings)
-- [Diagnostics (`tachyk doctor`, `tachyk support-bundle`)](docs/diagnostics.md) (host and cluster preflight checks with remediation hints, anonymized deterministic support bundles with secret redaction)
+- [Diagnostics (`tachyk doctor`, `tachyk support-bundle`)](docs/diagnostics.md) (host and cluster preflight checks with remediation hints, hardening and compliance profile `--profile hardening` with CIS Kubernetes Benchmark mappings and SARIF output, anonymized deterministic support bundles with secret redaction)
 - [Observability](docs/observability.md) (Prometheus `/metrics` reference, Grafana dashboards in [`dashboards/`](dashboards/README.md), and CI/CD templates)
 - [Defensive Security CI](docs/defensive-security-ci.md) (dependency audit, fuzz smoke, API auth and contract fuzzing, hardening regression tests, Kubescape, and kube-bench on every product change)
 - [Linux Kernel Tuning](docs/kernel-tuning.md)

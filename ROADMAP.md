@@ -131,7 +131,7 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 | Area | Details | Status |
 | --- | --- | --- |
 | Local development and CI cluster mode (`tachyk dev`) | Zero-config single-node local Kubernetes cluster (`tachyk dev [up\|down\|status\|kubeconfig\|reset]`) with auto-generated PKI and kubeconfig, optional `~/.kube/config` merge/restore, automatic port selection, `--detach`, `--ephemeral`, `--apply`, `--wait-ready`, and multi-cluster `--name` isolation. See [Local Development and CI](docs/local-dev.md). | Shipped |
-| Diagnostics (`tachyk doctor`, `tachyk support-bundle`) | Host and cluster preflight and health checks with remediation hints (`--format text\|json`, `--strict`), and anonymized deterministic support bundles with default-on secret redaction, optional IPv4 masking, and SHA-256 manifest. See [Diagnostics](docs/diagnostics.md). | Shipped |
+| Diagnostics (`tachyk doctor`, `tachyk support-bundle`) | Host and cluster preflight and health checks with remediation hints (`--format text\|json`, `--strict`), hardening and compliance profile (`--profile hardening`, `--format text\|json\|sarif`, CIS Kubernetes Benchmark v2.0 mappings), and anonymized deterministic support bundles with default-on secret redaction, optional IPv4 masking, and SHA-256 manifest. See [Diagnostics](docs/diagnostics.md). | Shipped |
 
 ## Contributing
 
