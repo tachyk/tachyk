@@ -514,6 +514,30 @@ pub async fn send_one_shot_rpc(
     .map_err(|_| RaftError::NoQuorum)?
 }
 
+/// Sends a single RPC, optionally over mTLS. A TLS failure never falls back to plain TCP.
+pub async fn send_one_shot_rpc_with_tls(
+    addr: SocketAddr,
+    msg: &RaftRpc,
+    timeout: Duration,
+    tls: Option<(Arc<rustls::ClientConfig>, &str)>,
+) -> Result<RaftRpc, RaftError> {
+    let Some((client_config, server_name)) = tls else {
+        return send_one_shot_rpc(addr, msg, timeout).await;
+    };
+    let sni = ServerName::try_from(server_name.to_string())
+        .map_err(|_| RaftError::Malformed("invalid raft TLS server name"))?;
+    tokio::time::timeout(timeout, async {
+        let tcp = TcpStream::connect(addr).await?;
+        kernel_tune::tune_tcp_stream(&tcp);
+        let tls_stream = TlsConnector::from(client_config).connect(sni, tcp).await?;
+        let mut stream = PeerStream::Tls(Box::new(tls_stream));
+        write_peer_rpc_frame(&mut stream, msg).await?;
+        read_peer_rpc_frame(&mut stream).await
+    })
+    .await
+    .map_err(|_| RaftError::NoQuorum)?
+}
+
 const FORWARD_POOL_SIZE: usize = 8;
 
 #[derive(Clone)]

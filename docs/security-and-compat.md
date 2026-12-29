@@ -86,4 +86,8 @@
    ```
    Refuses to remove the old CA while any reported node or local leaf certificate still depends on it (pass `--force` to override in emergencies). Once complete, `ca.crt` contains only the new CA, retired CA key material is removed, and certificates signed by the old CA are rejected.
 
+Reissued leaf certificates keep their original subjects, roles, subject alternative names and usages. `--extra-san-ip` adds further IP addresses to server certificates. If `--addr` is given and the connection fails, the command exits with an error instead of falling back to local operation.
+
+When control-plane servers run with mTLS, Raft peer traffic also uses mTLS. For Raft membership changes in such a cluster, pass `--tls-ca`, `--tls-cert` and `--tls-key` to `tachyk join` or `tachyk leave`.
+
 For isolated Cells, pass `--cell <name>` to `tachyk cert rotate-ca start|status|complete` and `tachyk kubeconfig --cell <name>`. `tachyk doctor` also runs a `cluster.ca_rotation` check that warns if a rotation remains in phase 1 for more than 24 hours.

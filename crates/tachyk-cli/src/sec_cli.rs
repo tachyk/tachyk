@@ -418,10 +418,19 @@ fn resolve_rotation_target(
     }
 }
 
-async fn try_connect_api_client(addr: Option<&str>, tls_opts: &ClientTlsOpts) -> Option<Client> {
-    let raw = addr?;
-    let ep = Endpoint::parse(raw).ok()?;
-    tls_opts.connect(&ep).await.ok()
+async fn try_connect_api_client(
+    addr: Option<&str>,
+    tls_opts: &ClientTlsOpts,
+) -> Result<Option<Client>, Box<dyn std::error::Error>> {
+    let Some(raw) = addr else {
+        return Ok(None);
+    };
+    let ep = Endpoint::parse(raw)?;
+    let client = tls_opts
+        .connect(&ep)
+        .await
+        .map_err(|e| format!("cannot connect to {raw} for CA rotation: {e}"))?;
+    Ok(Some(client))
 }
 
 async fn load_rotation_state_from_backend(
@@ -477,20 +486,19 @@ async fn persist_rotation_state_to_backend(
     data_dir: &Path,
     target: &RotationTarget,
     state: &CaRotationState,
-) {
-    let Ok(bytes) = serde_json::to_vec(state) else {
-        return;
-    };
+) -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = serde_json::to_vec(state)?;
     if let Some(cli) = client {
-        let _ = cli.put(target.state_key.as_bytes(), &bytes, true).await;
-        return;
+        cli.put(target.state_key.as_bytes(), &bytes, true).await?;
+        return Ok(());
     }
     if target.cell_dir.is_none()
         && data_dir.is_dir()
         && let Ok(store) = Store::open(data_dir, StoreConfig::default())
     {
-        let _ = store.put(target.state_key.as_bytes().to_vec(), bytes);
+        store.put(target.state_key.as_bytes().to_vec(), bytes)?;
     }
+    Ok(())
 }
 
 fn refresh_cell_kubeconfig_if_applicable(
@@ -538,9 +546,12 @@ pub async fn run_cert_cmd(
                 extra_san_ips,
                 json,
             } => {
+                if let Some(name) = cell.as_deref() {
+                    tachyk_compat::cell::validate_cell_name(name)?;
+                }
                 let target = resolve_rotation_target(data_dir, ca_dir, cell.as_deref());
                 // Connect before mutating ca_dir so we can replicate state over the established session.
-                let mut client = try_connect_api_client(addr, tls_opts).await;
+                let mut client = try_connect_api_client(addr, tls_opts).await?;
                 let existing =
                     load_rotation_state_from_backend(client.as_mut(), data_dir, &target).await?;
                 let existing_opt =
@@ -562,7 +573,8 @@ pub async fn run_cert_cmd(
                 } else {
                     prepare_ca_rotation(&target.ca_dir, &target.scope, existing_opt)?
                 };
-                persist_rotation_state_to_backend(client.as_mut(), data_dir, &target, &state).await;
+                persist_rotation_state_to_backend(client.as_mut(), data_dir, &target, &state)
+                    .await?;
                 // Wait until every live node has loaded the dual-CA bundle before any leaf
                 // certificate signed by the new CA is written; otherwise a node that already
                 // presents a new-CA leaf would be rejected by peers still trusting only the old CA.
@@ -593,8 +605,11 @@ pub async fn run_cert_cmd(
                 }
             }
             RotateCaCmd::Status { ca_dir, cell, json } => {
+                if let Some(name) = cell.as_deref() {
+                    tachyk_compat::cell::validate_cell_name(name)?;
+                }
                 let target = resolve_rotation_target(data_dir, ca_dir, cell.as_deref());
-                let mut client = try_connect_api_client(addr, tls_opts).await;
+                let mut client = try_connect_api_client(addr, tls_opts).await?;
                 let state =
                     load_rotation_state_from_backend(client.as_mut(), data_dir, &target).await?;
                 let report = inspect_ca_rotation_status(&target.ca_dir, &state)?;
@@ -648,13 +663,16 @@ pub async fn run_cert_cmd(
                 force,
                 json,
             } => {
+                if let Some(name) = cell.as_deref() {
+                    tachyk_compat::cell::validate_cell_name(name)?;
+                }
                 let target = resolve_rotation_target(data_dir, ca_dir, cell.as_deref());
-                let mut client = try_connect_api_client(addr, tls_opts).await;
+                let mut client = try_connect_api_client(addr, tls_opts).await?;
                 let state =
                     load_rotation_state_from_backend(client.as_mut(), data_dir, &target).await?;
                 let completed = complete_ca_rotation(&target.ca_dir, &state, force)?;
                 persist_rotation_state_to_backend(client.as_mut(), data_dir, &target, &completed)
-                    .await;
+                    .await?;
                 refresh_cell_kubeconfig_if_applicable(&target)?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&completed)?);

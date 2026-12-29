@@ -704,150 +704,297 @@ fn reissue_pki_leafs(
     new_ca_key: &KeyPair,
     extra_server_ips: &[IpAddr],
 ) -> Result<(), SecurityError> {
-    let ca_params = build_ca_params();
-    let issuer = Issuer::from_params(&ca_params, new_ca_key);
-
-    if ca_dir.join("server.crt").is_file() {
-        reissue_server_leaf(ca_dir, &issuer, extra_server_ips)?;
-    }
-
-    let mut entries: Vec<_> = fs::read_dir(ca_dir)?
+    let mut names: Vec<String> = fs::read_dir(ca_dir)?
         .filter_map(|e| e.ok())
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            name.ends_with(".crt") && !name.starts_with("ca") && name != "server.crt"
-        })
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| name.ends_with(".crt") && !name.starts_with("ca"))
         .collect();
-    entries.sort_by_key(|e| e.file_name());
+    names.sort();
 
-    for entry in entries {
-        let file = entry.file_name().to_string_lossy().to_string();
-        let stem = file.trim_end_matches(".crt");
-        let existing_pem = fs::read_to_string(entry.path())?;
-        let cn = CertificateDer::pem_slice_iter(existing_pem.as_bytes())
-            .next()
-            .and_then(|r| r.ok())
-            .and_then(|der| extract_cn_from_der(der.as_ref()))
-            .unwrap_or_else(|| stem.to_string());
-        let role = match stem {
-            "admin" => Some("admin"),
-            "viewer" => Some("viewer"),
-            _ => None,
-        };
-        let dual_eku =
-            stem.starts_with("raft") || stem.starts_with("node") || stem.starts_with("peer");
-        reissue_client_leaf(ca_dir, &issuer, stem, &cn, role, dual_eku, extra_server_ips)?;
-    }
-
-    Ok(())
-}
-
-fn reissue_server_leaf(
-    ca_dir: &Path,
-    issuer: &Issuer<'_, &KeyPair>,
-    extra_server_ips: &[IpAddr],
-) -> Result<(), SecurityError> {
-    let mut params = CertificateParams::default();
-    let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, "tachyk-server");
-    params.distinguished_name = dn;
-
-    let mut sans = vec![
-        SanType::DnsName("localhost".try_into()?),
-        SanType::DnsName("tachyk.local".try_into()?),
-        SanType::DnsName("kubernetes".try_into()?),
-        SanType::DnsName("kubernetes.default".try_into()?),
-        SanType::DnsName("kubernetes.default.svc".try_into()?),
-        SanType::DnsName("kubernetes.default.svc.cluster.local".try_into()?),
-    ];
-    let mut ips = vec![
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(Ipv6Addr::LOCALHOST),
-        IpAddr::V4(Ipv4Addr::new(10, 96, 0, 1)),
-    ];
-    for &ip in extra_server_ips {
-        if !ip.is_unspecified() && !ips.contains(&ip) {
-            ips.push(ip);
-        }
-    }
-    for ip in ips {
-        sans.push(SanType::IpAddress(ip));
-    }
-    params.subject_alt_names = sans;
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyEncipherment,
-    ];
-    params.extended_key_usages = vec![
-        ExtendedKeyUsagePurpose::ServerAuth,
-        ExtendedKeyUsagePurpose::ClientAuth,
-    ];
-
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-    let cert = params.signed_by(&key, issuer)?;
-    atomic_write_file(&ca_dir.join("server.crt"), cert.pem().as_bytes(), false)?;
-    atomic_write_file(
-        &ca_dir.join("server.key"),
-        key.serialize_pem().as_bytes(),
-        true,
-    )?;
-    Ok(())
-}
-
-fn reissue_client_leaf(
-    ca_dir: &Path,
-    issuer: &Issuer<'_, &KeyPair>,
-    stem: &str,
-    cn: &str,
-    role: Option<&str>,
-    dual_eku: bool,
-    extra_ips: &[IpAddr],
-) -> Result<(), SecurityError> {
-    let mut params = CertificateParams::default();
-    let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, cn);
-    if let Some(r) = role {
-        dn.push(DnType::OrganizationalUnitName, r);
-    }
-    params.distinguished_name = dn;
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyEncipherment,
-    ];
-    params.extended_key_usages = if dual_eku {
-        let mut sans = vec![
-            SanType::DnsName("localhost".try_into()?),
-            SanType::DnsName("tachyk.local".try_into()?),
-            SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            SanType::IpAddress(IpAddr::V6(Ipv6Addr::LOCALHOST)),
-        ];
-        for &ip in extra_ips {
-            if !ip.is_unspecified() {
-                sans.push(SanType::IpAddress(ip));
+    // Parse every existing certificate before changing any file, so an unsupported
+    // certificate cannot leave the directory only partially reissued.
+    let mut pending = Vec::new();
+    for name in names {
+        let pem = fs::read_to_string(ca_dir.join(&name))?;
+        let mut params = leaf_params_from_pem(&pem)
+            .map_err(|e| SecurityError::CaRotation(format!("cannot reissue {name}: {e}")))?;
+        for &ip in extra_server_ips {
+            let san = SanType::IpAddress(ip);
+            if !ip.is_unspecified()
+                && (name == "server.crt"
+                    || params
+                        .extended_key_usages
+                        .contains(&ExtendedKeyUsagePurpose::ServerAuth))
+                && !params.subject_alt_names.contains(&san)
+            {
+                params.subject_alt_names.push(san);
             }
         }
-        params.subject_alt_names = sans;
-        vec![
-            ExtendedKeyUsagePurpose::ServerAuth,
-            ExtendedKeyUsagePurpose::ClientAuth,
-        ]
-    } else {
-        vec![ExtendedKeyUsagePurpose::ClientAuth]
-    };
+        if name == "server.crt" {
+            // The server certificate also authenticates outbound Raft peer connections.
+            if !params.extended_key_usages.is_empty()
+                && !params
+                    .extended_key_usages
+                    .contains(&ExtendedKeyUsagePurpose::ClientAuth)
+            {
+                params
+                    .extended_key_usages
+                    .push(ExtendedKeyUsagePurpose::ClientAuth);
+            }
+            if !params.key_usages.is_empty()
+                && !params
+                    .key_usages
+                    .contains(&KeyUsagePurpose::DigitalSignature)
+            {
+                params.key_usages.push(KeyUsagePurpose::DigitalSignature);
+            }
+        }
+        pending.push((name, params));
+    }
 
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-    let cert = params.signed_by(&key, issuer)?;
-    atomic_write_file(
-        &ca_dir.join(format!("{stem}.crt")),
-        cert.pem().as_bytes(),
-        false,
-    )?;
-    atomic_write_file(
-        &ca_dir.join(format!("{stem}.key")),
-        key.serialize_pem().as_bytes(),
-        true,
-    )?;
+    let ca_params = build_ca_params();
+    let issuer = Issuer::from_params(&ca_params, new_ca_key);
+    let mut issued = Vec::new();
+    for (name, params) in pending {
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+        let cert = params.signed_by(&key, &issuer)?;
+        issued.push((name, cert.pem(), key.serialize_pem()));
+    }
+    for (name, cert, key) in issued {
+        let stem = name.trim_end_matches(".crt");
+        atomic_write_file(&ca_dir.join(&name), cert.as_bytes(), false)?;
+        atomic_write_file(&ca_dir.join(format!("{stem}.key")), key.as_bytes(), true)?;
+    }
     Ok(())
+}
+
+fn der_error(msg: &str) -> SecurityError {
+    SecurityError::CaRotation(format!("invalid certificate encoding: {msg}"))
+}
+
+/// Reads one DER element and returns its tag and content, advancing the input.
+fn der_next<'a>(input: &mut &'a [u8]) -> Result<(u8, &'a [u8]), SecurityError> {
+    let data = *input;
+    if data.len() < 2 {
+        return Err(der_error("truncated element"));
+    }
+    let tag = data[0];
+    let mut pos = 2usize;
+    let mut len = data[1] as usize;
+    if len & 0x80 != 0 {
+        let count = len & 0x7f;
+        if count == 0 || count > 4 || data.len() < 2 + count {
+            return Err(der_error("invalid length"));
+        }
+        len = 0;
+        for byte in &data[2..2 + count] {
+            len = (len << 8) | *byte as usize;
+        }
+        pos += count;
+    }
+    if data.len() - pos < len {
+        return Err(der_error("truncated content"));
+    }
+    *input = &data[pos + len..];
+    Ok((tag, &data[pos..pos + len]))
+}
+
+fn der_expect<'a>(input: &mut &'a [u8], tag: u8) -> Result<&'a [u8], SecurityError> {
+    let (actual, value) = der_next(input)?;
+    if actual != tag {
+        return Err(der_error("unexpected element"));
+    }
+    Ok(value)
+}
+
+fn decode_oid(bytes: &[u8]) -> Result<Vec<u64>, SecurityError> {
+    if bytes.is_empty() {
+        return Err(der_error("empty object identifier"));
+    }
+    let mut arcs = Vec::new();
+    let mut value = 0u64;
+    for &byte in bytes {
+        if value > (u64::MAX >> 7) {
+            return Err(der_error("object identifier too large"));
+        }
+        value = (value << 7) | u64::from(byte & 0x7f);
+        if byte & 0x80 == 0 {
+            if arcs.is_empty() {
+                let first = (value / 40).min(2);
+                arcs.push(first);
+                arcs.push(value - first * 40);
+            } else {
+                arcs.push(value);
+            }
+            value = 0;
+        }
+    }
+    if bytes[bytes.len() - 1] & 0x80 != 0 {
+        return Err(der_error("unterminated object identifier"));
+    }
+    Ok(arcs)
+}
+
+fn der_text(tag: u8, value: &[u8]) -> Result<String, SecurityError> {
+    match tag {
+        0x0c | 0x12 | 0x13 | 0x14 | 0x16 => std::str::from_utf8(value)
+            .map(str::to_string)
+            .map_err(|_| der_error("name is not valid text")),
+        0x1e => {
+            if !value.len().is_multiple_of(2) {
+                return Err(der_error("invalid BMP string"));
+            }
+            let units: Vec<u16> = value
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
+                .collect();
+            String::from_utf16(&units).map_err(|_| der_error("invalid BMP string"))
+        }
+        _ => Err(der_error("unsupported subject attribute encoding")),
+    }
+}
+
+/// Builds certificate parameters that preserve the identity, subject alternative names and
+/// permitted usages of an existing leaf certificate.
+fn leaf_params_from_pem(pem: &str) -> Result<CertificateParams, SecurityError> {
+    let der = CertificateDer::from_pem_slice(pem.as_bytes())
+        .map_err(|e| SecurityError::Pem(e.to_string()))?;
+    let mut outer = der.as_ref();
+    let mut cert = der_expect(&mut outer, 0x30)?;
+    let mut tbs = der_expect(&mut cert, 0x30)?;
+    if tbs.first() == Some(&0xa0) {
+        der_next(&mut tbs)?;
+    }
+    // serial number, signature algorithm, issuer, validity
+    for _ in 0..4 {
+        der_next(&mut tbs)?;
+    }
+    let mut subject = der_expect(&mut tbs, 0x30)?;
+    der_expect(&mut tbs, 0x30)?;
+
+    let mut params = CertificateParams::default();
+    let mut dn = DistinguishedName::new();
+    while !subject.is_empty() {
+        let mut set = der_expect(&mut subject, 0x31)?;
+        while !set.is_empty() {
+            let mut attr = der_expect(&mut set, 0x30)?;
+            let oid = decode_oid(der_expect(&mut attr, 0x06)?)?;
+            let (tag, value) = der_next(&mut attr)?;
+            let kind = match oid.as_slice() {
+                [2, 5, 4, 6] => DnType::CountryName,
+                [2, 5, 4, 7] => DnType::LocalityName,
+                [2, 5, 4, 8] => DnType::StateOrProvinceName,
+                [2, 5, 4, 10] => DnType::OrganizationName,
+                [2, 5, 4, 11] => DnType::OrganizationalUnitName,
+                [2, 5, 4, 3] => DnType::CommonName,
+                _ => DnType::CustomDnType(oid),
+            };
+            if dn.get(&kind).is_some() {
+                return Err(der_error("duplicate subject attribute cannot be preserved"));
+            }
+            dn.push(kind, der_text(tag, value)?);
+        }
+    }
+    params.distinguished_name = dn;
+
+    while !tbs.is_empty() {
+        let (tag, mut content) = der_next(&mut tbs)?;
+        if tag != 0xa3 {
+            continue;
+        }
+        let mut extensions = der_expect(&mut content, 0x30)?;
+        while !extensions.is_empty() {
+            let mut ext = der_expect(&mut extensions, 0x30)?;
+            let oid = decode_oid(der_expect(&mut ext, 0x06)?)?;
+            let (mut tag, mut value) = der_next(&mut ext)?;
+            if tag == 0x01 {
+                (tag, value) = der_next(&mut ext)?;
+            }
+            if tag != 0x04 {
+                return Err(der_error("invalid extension"));
+            }
+            let mut inner = value;
+            match oid.as_slice() {
+                [2, 5, 29, 15] => {
+                    let bits = der_expect(&mut inner, 0x03)?;
+                    let usages = [
+                        KeyUsagePurpose::DigitalSignature,
+                        KeyUsagePurpose::ContentCommitment,
+                        KeyUsagePurpose::KeyEncipherment,
+                        KeyUsagePurpose::DataEncipherment,
+                        KeyUsagePurpose::KeyAgreement,
+                        KeyUsagePurpose::KeyCertSign,
+                        KeyUsagePurpose::CrlSign,
+                        KeyUsagePurpose::EncipherOnly,
+                        KeyUsagePurpose::DecipherOnly,
+                    ];
+                    for (i, usage) in usages.iter().enumerate() {
+                        if bits
+                            .get(1 + i / 8)
+                            .is_some_and(|byte| byte & (0x80 >> (i % 8)) != 0)
+                        {
+                            params.key_usages.push(*usage);
+                        }
+                    }
+                }
+                [2, 5, 29, 17] => {
+                    let mut names = der_expect(&mut inner, 0x30)?;
+                    while !names.is_empty() {
+                        let (tag, name) = der_next(&mut names)?;
+                        let san = match tag {
+                            0x81 => SanType::Rfc822Name(der_text(0x16, name)?.try_into()?),
+                            0x82 => SanType::DnsName(der_text(0x16, name)?.try_into()?),
+                            0x86 => SanType::URI(der_text(0x16, name)?.try_into()?),
+                            0x87 => {
+                                let ip = match name.len() {
+                                    4 => {
+                                        let mut octets = [0u8; 4];
+                                        octets.copy_from_slice(name);
+                                        IpAddr::V4(Ipv4Addr::from(octets))
+                                    }
+                                    16 => {
+                                        let mut octets = [0u8; 16];
+                                        octets.copy_from_slice(name);
+                                        IpAddr::V6(Ipv6Addr::from(octets))
+                                    }
+                                    _ => {
+                                        return Err(der_error(
+                                            "invalid IP subject alternative name",
+                                        ));
+                                    }
+                                };
+                                SanType::IpAddress(ip)
+                            }
+                            _ => {
+                                return Err(der_error("unsupported subject alternative name type"));
+                            }
+                        };
+                        params.subject_alt_names.push(san);
+                    }
+                }
+                [2, 5, 29, 37] => {
+                    let mut purposes = der_expect(&mut inner, 0x30)?;
+                    while !purposes.is_empty() {
+                        let purpose = decode_oid(der_expect(&mut purposes, 0x06)?)?;
+                        params.extended_key_usages.push(match purpose.as_slice() {
+                            [2, 5, 29, 37, 0] => ExtendedKeyUsagePurpose::Any,
+                            [1, 3, 6, 1, 5, 5, 7, 3, 1] => ExtendedKeyUsagePurpose::ServerAuth,
+                            [1, 3, 6, 1, 5, 5, 7, 3, 2] => ExtendedKeyUsagePurpose::ClientAuth,
+                            [1, 3, 6, 1, 5, 5, 7, 3, 3] => ExtendedKeyUsagePurpose::CodeSigning,
+                            [1, 3, 6, 1, 5, 5, 7, 3, 4] => ExtendedKeyUsagePurpose::EmailProtection,
+                            [1, 3, 6, 1, 5, 5, 7, 3, 8] => ExtendedKeyUsagePurpose::TimeStamping,
+                            [1, 3, 6, 1, 5, 5, 7, 3, 9] => ExtendedKeyUsagePurpose::OcspSigning,
+                            _ => ExtendedKeyUsagePurpose::Other(purpose),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(params)
 }
 
 fn encode_cert_pem(der: &[u8]) -> String {
@@ -866,6 +1013,22 @@ fn encode_cert_pem(der: &[u8]) -> String {
 
 fn atomic_write_file(path: &Path, data: &[u8], secret: bool) -> Result<(), SecurityError> {
     let tmp = path.with_extension(format!("tmp.ca-rot.{}", std::process::id()));
+    #[cfg(unix)]
+    if secret {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(data)?;
+    } else {
+        fs::write(&tmp, data)?;
+    }
+    #[cfg(not(unix))]
     fs::write(&tmp, data)?;
     #[cfg(unix)]
     if secret {
@@ -1030,5 +1193,77 @@ mod tests {
         assert_eq!(client_v.bundle_fingerprints().len(), 1);
         assert_eq!(server_v.generation(), 3);
         assert_eq!(server_v.bundle_fingerprints().len(), 1);
+    }
+    #[test]
+    fn reissued_leafs_preserve_identity_roles_names_and_usages() {
+        let dir = TempDir::new().unwrap();
+        init_cluster_certs(dir.path()).unwrap();
+        crate::certs::issue_client_cert(dir.path(), "alice", Some("editor"), dir.path()).unwrap();
+
+        let old_key =
+            KeyPair::from_pem(&fs::read_to_string(dir.path().join("ca.key")).unwrap()).unwrap();
+        let old_ca = build_ca_params();
+        let mut custom = CertificateParams::default();
+        custom.distinguished_name = DistinguishedName::new();
+        custom
+            .distinguished_name
+            .push(DnType::CommonName, "custom-server");
+        custom.subject_alt_names = vec![
+            SanType::DnsName("api.example.test".try_into().unwrap()),
+            SanType::IpAddress("192.0.2.10".parse().unwrap()),
+            SanType::IpAddress("2001:db8::10".parse().unwrap()),
+        ];
+        custom.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        custom.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = custom
+            .signed_by(&leaf_key, &Issuer::from_params(&old_ca, &old_key))
+            .unwrap();
+        fs::write(dir.path().join("server.crt"), cert.pem()).unwrap();
+        fs::write(dir.path().join("server.key"), leaf_key.serialize_pem()).unwrap();
+
+        let alice_before =
+            leaf_params_from_pem(&fs::read_to_string(dir.path().join("alice.crt")).unwrap())
+                .unwrap();
+        let extra: IpAddr = "198.51.100.7".parse().unwrap();
+        let state = start_ca_rotation(dir.path(), "cluster", None, &[extra]).unwrap();
+
+        let server =
+            leaf_params_from_pem(&fs::read_to_string(dir.path().join("server.crt")).unwrap())
+                .unwrap();
+        assert_eq!(server.distinguished_name, custom.distinguished_name);
+        let mut expected = custom.subject_alt_names.clone();
+        expected.push(SanType::IpAddress(extra));
+        assert_eq!(server.subject_alt_names, expected);
+        assert!(
+            server
+                .extended_key_usages
+                .contains(&ExtendedKeyUsagePurpose::ServerAuth)
+        );
+        assert!(
+            server
+                .extended_key_usages
+                .contains(&ExtendedKeyUsagePurpose::ClientAuth)
+        );
+
+        let alice_pem = fs::read_to_string(dir.path().join("alice.crt")).unwrap();
+        let alice_after = leaf_params_from_pem(&alice_pem).unwrap();
+        assert_eq!(
+            alice_after.distinguished_name,
+            alice_before.distinguished_name
+        );
+        assert_eq!(
+            alice_after
+                .distinguished_name
+                .get(&DnType::OrganizationalUnitName),
+            Some(&rcgen::DnValue::Utf8String("editor".to_string()))
+        );
+        assert_eq!(
+            alice_after.extended_key_usages,
+            vec![ExtendedKeyUsagePurpose::ClientAuth]
+        );
+        let new_ca = fs::read_to_string(dir.path().join("ca-new.crt")).unwrap();
+        assert!(verify_leaf_signed_by_ca(&alice_pem, &new_ca).unwrap());
+        assert_eq!(state.phase, CaRotationPhase::Prepared);
     }
 }

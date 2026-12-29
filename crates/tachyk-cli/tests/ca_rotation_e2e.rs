@@ -386,6 +386,67 @@ async fn three_node_raft_mtls_two_phase_ca_rotation_zero_errors_and_old_ca_rejec
         );
     }
 
+    // Raft peers must accept only mTLS, and only the current CA after completion.
+    let raft_probe = tachyk_raft::rpc::RaftRpc::PreVoteReq {
+        next_term: 0,
+        candidate_id: 1,
+        last_log_index: 0,
+        last_log_term: 0,
+    };
+    let current_client_cfg = build_client_tls_config(
+        &pki.join("ca.crt"),
+        &pki.join("admin.crt"),
+        &pki.join("admin.key"),
+    )
+    .unwrap();
+    for addr in &raft_addrs {
+        let rpc = &tachyk_raft::rpc::send_one_shot_rpc_with_tls;
+        let ok = rpc(
+            *addr,
+            &raft_probe,
+            Duration::from_secs(3),
+            Some((Arc::clone(&current_client_cfg), "localhost")),
+        )
+        .await;
+        assert!(
+            matches!(ok, Ok(tachyk_raft::rpc::RaftRpc::PreVoteResp { .. })),
+            "Raft peer {addr} must accept a current-CA client: {ok:?}"
+        );
+        let old = rpc(
+            *addr,
+            &raft_probe,
+            Duration::from_secs(3),
+            Some((Arc::clone(&rejected_client_cfg), "localhost")),
+        )
+        .await;
+        assert!(old.is_err(), "Raft peer {addr} must reject the old CA");
+        let plain =
+            tachyk_raft::rpc::send_one_shot_rpc(*addr, &raft_probe, Duration::from_secs(1)).await;
+        assert!(plain.is_err(), "Raft peer {addr} must reject plain TCP");
+    }
+
+    // The nodes' own peer-health probes must also use mTLS.
+    let mut monitor = Client::connect_tls(
+        &Endpoint::Tcp(api_addrs[0]),
+        Arc::clone(&current_client_cfg),
+        "localhost",
+    )
+    .await
+    .unwrap();
+    let health_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let summary = monitor.cluster_status().await.unwrap();
+        if summary.contains("peers=[") && !summary.contains(":down") && summary.contains(":up") {
+            break;
+        }
+        assert!(
+            Instant::now() < health_deadline,
+            "Raft peers were not reported healthy over mTLS: {summary}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    drop(monitor);
+
     // 8. Stop processes and verify rotation state persisted in Raft store across restarts.
     drop(guards);
     let store = Store::open(&node_dirs[0], StoreConfig::default()).unwrap();

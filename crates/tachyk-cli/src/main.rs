@@ -1096,6 +1096,34 @@ fn main() {
     }
 }
 
+async fn send_membership_rpc(
+    tls_ca: Option<&std::path::Path>,
+    tls_cert: Option<&std::path::Path>,
+    tls_key: Option<&std::path::Path>,
+    tls_server_name: &str,
+    peer: std::net::SocketAddr,
+    req: tachyk_raft::rpc::RaftRpc,
+) -> Result<tachyk_raft::rpc::RaftRpc, Box<dyn std::error::Error>> {
+    let timeout = std::time::Duration::from_secs(5);
+    match (tls_ca, tls_cert, tls_key) {
+        (Some(ca), Some(cert), Some(key)) => {
+            let (client_config, _) =
+                tachyk_security::build_reloadable_client_tls_config(ca, cert, key)?;
+            Ok(tachyk_raft::rpc::send_one_shot_rpc_with_tls(
+                peer,
+                &req,
+                timeout,
+                Some((client_config, tls_server_name)),
+            )
+            .await?)
+        }
+        (None, None, None) => Ok(tachyk_raft::rpc::send_one_shot_rpc(peer, &req, timeout).await?),
+        _ => Err(
+            "Raft membership commands with mTLS require --tls-ca, --tls-cert, and --tls-key".into(),
+        ),
+    }
+}
+
 async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Serve {
@@ -2490,14 +2518,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
                     std::net::SocketAddr::new(ip, port)
                 });
-                let resp = tachyk_raft::rpc::send_one_shot_rpc(
+                let resp = send_membership_rpc(
+                    cli.tls_ca.as_deref(),
+                    cli.tls_cert.as_deref(),
+                    cli.tls_key.as_deref(),
+                    cli.tls_server_name.as_str(),
                     peer,
-                    &tachyk_raft::rpc::RaftRpc::MembershipChangeReq {
+                    tachyk_raft::rpc::RaftRpc::MembershipChangeReq {
                         add: true,
                         node_id,
                         raft_addr: Some(member_addr),
                     },
-                    std::time::Duration::from_secs(5),
                 )
                 .await?;
                 match resp {
@@ -2527,14 +2558,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Leave { node_id, peer } => {
-            let resp = tachyk_raft::rpc::send_one_shot_rpc(
+            let resp = send_membership_rpc(
+                cli.tls_ca.as_deref(),
+                cli.tls_cert.as_deref(),
+                cli.tls_key.as_deref(),
+                cli.tls_server_name.as_str(),
                 peer,
-                &tachyk_raft::rpc::RaftRpc::MembershipChangeReq {
+                tachyk_raft::rpc::RaftRpc::MembershipChangeReq {
                     add: false,
                     node_id,
                     raft_addr: None,
                 },
-                std::time::Duration::from_secs(5),
             )
             .await?;
             match resp {

@@ -389,7 +389,14 @@ impl RaftNode {
                             };
                             let res = tokio::time::timeout(
                                 timeout,
-                                crate::rpc::send_one_shot_rpc(peer.raft_addr, &req, timeout),
+                                crate::rpc::send_one_shot_rpc_with_tls(
+                                    peer.raft_addr,
+                                    &req,
+                                    timeout,
+                                    node.tls
+                                        .as_ref()
+                                        .map(|t| (Arc::clone(&t.client_config), t.server_name.as_str())),
+                                ),
                             ).await;
                             if !matches!(res, Ok(Ok(RaftRpc::PreVoteResp { .. }))) {
                                 return;
