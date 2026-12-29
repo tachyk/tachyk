@@ -1,6 +1,13 @@
+pub mod io_uring_net;
 pub mod kernel_tune;
 pub mod protocol;
 pub mod seccomp;
+
+pub use io_uring_net::{
+    IoUringNetConfig, IoUringNetMetricsSnapshot, IoUringNetMode, IoUringNetProbe,
+    IoUringNetReactor, NetStream, io_uring_net_metrics, probe_io_uring_net,
+    wrap_optional_tcp_stream,
+};
 
 pub use kernel_tune::{
     KernelCapabilities, LandlockEnforcementReport, LandlockPolicy, PreparedLandlockRuleset,
@@ -150,6 +157,7 @@ pub struct Server {
     store: Arc<Store>,
     write_backend: Option<Arc<dyn WriteBackend>>,
     security: Option<Arc<ServerSecurity>>,
+    io_uring_net: Option<Arc<IoUringNetReactor>>,
 }
 
 impl Server {
@@ -219,7 +227,14 @@ impl Server {
             store,
             write_backend,
             security,
+            io_uring_net: None,
         })
+    }
+
+    /// Attaches an optional `io_uring` network receive reactor to accepted TCP connections.
+    pub fn with_io_uring_net(mut self, reactor: Option<Arc<IoUringNetReactor>>) -> Self {
+        self.io_uring_net = reactor;
+        self
     }
 
     pub fn local_endpoint(&self) -> io::Result<Endpoint> {
@@ -247,6 +262,7 @@ impl Server {
                     let wb = self.write_backend.clone();
                     let sec = self.security.clone();
                     let acceptor = tls_acceptor.clone();
+                    let uring_net = self.io_uring_net.clone();
                     let mut stop_rx = stop_tx.subscribe();
                     accept_tasks.push(tokio::spawn(async move {
                         loop {
@@ -256,12 +272,16 @@ impl Server {
                                 res = listener.accept() => {
                                     if let Ok((stream, _)) = res {
                                         kernel_tune::tune_tcp_stream(&stream);
+                                        let net_stream = wrap_optional_tcp_stream(
+                                            uring_net.as_deref(),
+                                            stream,
+                                        );
                                         let s = Arc::clone(&store);
                                         let b = wb.clone();
                                         let sc = sec.clone();
                                         let acc = acceptor.clone();
                                         tokio::spawn(async move {
-                                            handle_tcp_connection(stream, s, b, sc, acc).await;
+                                            handle_tcp_connection(net_stream, s, b, sc, acc).await;
                                         });
                                     }
                                 }
@@ -300,13 +320,12 @@ impl Server {
 }
 
 async fn handle_tcp_connection(
-    stream: TcpStream,
+    stream: NetStream,
     store: Arc<Store>,
     write_backend: Option<Arc<dyn WriteBackend>>,
     security: Option<Arc<ServerSecurity>>,
     tls_acceptor: Option<TlsAcceptor>,
 ) {
-    kernel_tune::tune_tcp_stream(&stream);
     if let Some(acceptor) = tls_acceptor {
         let Ok(tls_stream) = acceptor.accept(stream).await else {
             return;
@@ -350,6 +369,20 @@ impl StreamQuickAck for tokio_rustls::server::TlsStream<TcpStream> {
     #[inline]
     fn rearm_quickack(&self) {
         kernel_tune::set_tcp_quickack(self.get_ref().0);
+    }
+}
+
+impl StreamQuickAck for NetStream {
+    #[inline]
+    fn rearm_quickack(&self) {
+        NetStream::rearm_quickack(self);
+    }
+}
+
+impl StreamQuickAck for tokio_rustls::server::TlsStream<NetStream> {
+    #[inline]
+    fn rearm_quickack(&self) {
+        self.get_ref().0.rearm_quickack();
     }
 }
 
@@ -800,9 +833,21 @@ async fn handle_connection<S>(
                     if !flush_wire(&mut stream, &mut wire_buf).await {
                         return;
                     }
-                    // Stream events until client disconnects.
+                    // Stream events until client disconnects (also monitor incoming EOF/close
+                    // so idle watch disconnects are detected promptly via io_uring/epoll).
+                    let mut eof_probe = [0u8; 64];
                     loop {
-                        match watch.recv().await {
+                        let ev_res = tokio::select! {
+                            biased;
+                            ev = watch.recv() => ev,
+                            read_res = stream.read(&mut eof_probe) => {
+                                match read_res {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(_) => continue,
+                                }
+                            }
+                        };
+                        match ev_res {
                             Ok(ev) => {
                                 if encode_frame_into(
                                     &mut wire_buf,

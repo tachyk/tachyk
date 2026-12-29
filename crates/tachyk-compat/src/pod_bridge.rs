@@ -1336,6 +1336,31 @@ fn evaluate_scheduling_for_pod(
                 && node_fits_dynamic(alloc, &remaining, req_cpu, req_mem, &req_ext, &req_ports)
                     .is_ok()
             {
+                // Reprieve victims whose removal is not required. Candidates are
+                // removed lowest priority first, so a lower-priority pod that does
+                // not release the contended resource can be selected before the pod
+                // that does. Put such pods back, highest priority first, whenever
+                // the preemptor still fits without them.
+                let mut reprieve_order: Vec<usize> = (0..victims.len()).collect();
+                reprieve_order.sort_by_key(|&i| std::cmp::Reverse(victims[i].priority));
+                let mut reprieved = vec![false; victims.len()];
+                for i in reprieve_order {
+                    remaining.push(victims[i].clone());
+                    if node_fits_dynamic(alloc, &remaining, req_cpu, req_mem, &req_ext, &req_ports)
+                        .is_ok()
+                    {
+                        reprieved[i] = true;
+                    } else {
+                        remaining.retain(|r| r.store_key != victims[i].store_key);
+                    }
+                }
+                if reprieved.iter().any(|r| *r) {
+                    victims = victims
+                        .into_iter()
+                        .zip(reprieved)
+                        .filter_map(|(v, dropped)| if dropped { None } else { Some(v) })
+                        .collect();
+                }
                 let max_prio = victims.iter().map(|v| v.priority).max().unwrap_or(i64::MIN);
                 let count = victims.len();
                 let replace = match &best {

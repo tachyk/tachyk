@@ -1740,7 +1740,9 @@ name = "tachyk-api"
 version = "0.5.0"
 dependencies = [
  "bytes",
+ "io-uring",
  "libc",
+ "parking_lot",
  "rustls",
  "serde",
  "serde_json",
