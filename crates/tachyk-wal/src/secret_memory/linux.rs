@@ -35,31 +35,75 @@ fn page_size() -> usize {
     if ps > 0 { ps as usize } else { 4096 }
 }
 
+fn os_error(operation: &str) -> String {
+    format!("{operation} failed: {}", std::io::Error::last_os_error())
+}
+
 fn memfd_secret_fd() -> Option<libc::c_int> {
     // SAFETY: plain syscall with scalar arguments.
     let rc = unsafe { libc::syscall(libc::SYS_memfd_secret, libc::O_CLOEXEC as libc::c_uint) };
     if rc < 0 {
+        super::record_fallback_reason(os_error("memfd_secret(2)"));
         None
     } else {
         Some(rc as libc::c_int)
     }
 }
 
-/// Faults in `[ptr, ptr+len)` inside a child so a `SIGBUS` caused by an exhausted
-/// `RLIMIT_MEMLOCK` budget kills only the child. Returns `true` when every page is resident.
-fn fault_in_child(ptr: *mut u8, len: usize) -> bool {
+const PROBE_SIGNAL_BASE: libc::c_int = 128;
+
+extern "C" fn stop_probe_child(sig: libc::c_int) {
+    // SAFETY: _exit is async-signal-safe and only terminates the probe child.
+    unsafe { libc::_exit(PROBE_SIGNAL_BASE + sig) };
+}
+
+fn signal_name(sig: libc::c_int) -> String {
+    match sig {
+        libc::SIGBUS => "SIGBUS".to_string(),
+        libc::SIGSEGV => "SIGSEGV".to_string(),
+        libc::SIGSYS => "SIGSYS".to_string(),
+        other => format!("signal {other}"),
+    }
+}
+
+/// Faults in `[ptr, ptr+len)` inside a child so that a fatal signal on first access
+/// (for example `SIGBUS` when RLIMIT_MEMLOCK is exhausted or the kernel cannot provide
+/// a secret page) terminates only the child. Returns `true` when every page is resident.
+pub(super) fn fault_in_child(ptr: *mut u8, len: usize) -> bool {
     let addr = ptr as usize;
-    // SAFETY: the child only touches its own mapping with volatile accesses and
-    // exits via `_exit`, taking no locks and allocating nothing.
+    let ps = page_size();
+    // Prepare the signal dispositions before forking; the child only inherits them
+    // and installs them below.
+    // SAFETY: an all-zero sigaction is valid storage and is filled in before use.
+    let (action, set) = unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = stop_probe_child as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut action.sa_mask);
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGBUS, libc::SIGSEGV] {
+            libc::sigaddset(&mut set, sig);
+        }
+        (action, set)
+    };
+    // SAFETY: the child only installs signal handlers, touches its own mapping with
+    // volatile accesses, and exits via _exit, taking no locks and allocating nothing.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
+        super::record_fallback_reason(os_error("forking the memfd_secret probe process"));
         return false;
     }
     if pid == 0 {
-        let ps = page_size();
+        // SAFETY: async-signal-safe calls on local, initialized signal structures.
+        // Replacing inherited handlers keeps a fault from running application code.
+        unsafe {
+            libc::sigaction(libc::SIGBUS, &action, std::ptr::null_mut());
+            libc::sigaction(libc::SIGSEGV, &action, std::ptr::null_mut());
+            libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        }
         let mut off = 0usize;
         while off < len {
-            // SAFETY: `addr + off` lies inside the child's mapping of `len` bytes.
+            // SAFETY: addr + off lies inside the child's mapping of len bytes.
             unsafe {
                 let p = (addr + off) as *mut u8;
                 let v = std::ptr::read_volatile(p);
@@ -72,7 +116,7 @@ fn fault_in_child(ptr: *mut u8, len: usize) -> bool {
     }
     let mut status: libc::c_int = 0;
     loop {
-        // SAFETY: `status` is a valid out pointer.
+        // SAFETY: status is a valid out pointer.
         let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
         if rc == pid {
             break;
@@ -80,9 +124,32 @@ fn fault_in_child(ptr: *mut u8, len: usize) -> bool {
         if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
             continue;
         }
+        super::record_fallback_reason(os_error("waiting for the memfd_secret probe process"));
         return false;
     }
-    libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+    if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+        return true;
+    }
+    let signal = if libc::WIFSIGNALED(status) {
+        Some(libc::WTERMSIG(status))
+    } else if libc::WIFEXITED(status)
+        && [libc::SIGBUS, libc::SIGSEGV]
+            .iter()
+            .any(|sig| libc::WEXITSTATUS(status) == PROBE_SIGNAL_BASE + sig)
+    {
+        Some(libc::WEXITSTATUS(status) - PROBE_SIGNAL_BASE)
+    } else {
+        None
+    };
+    let reason = match signal {
+        Some(sig) => format!(
+            "first access to a memfd_secret mapping raised {} in the probe process (check RLIMIT_MEMLOCK and kernel support)",
+            signal_name(sig)
+        ),
+        None => "the memfd_secret probe process exited abnormally".to_string(),
+    };
+    super::record_fallback_reason(reason);
+    false
 }
 
 /// Returns `true` when `/proc/self/maps` labels the mapping containing `addr` as `secretmem`.
@@ -140,6 +207,9 @@ impl Arena {
         }
         let reserved_pages = limit / page;
         if reserved_pages == 0 {
+            super::record_fallback_reason(
+                "RLIMIT_MEMLOCK does not allow even one locked memory page".to_string(),
+            );
             // SAFETY: closing our own descriptor.
             unsafe { libc::close(fd) };
             return None;
@@ -147,6 +217,9 @@ impl Arena {
         let size = reserved_pages * page;
         // SAFETY: fd is a valid memfd_secret descriptor.
         let trunc = unsafe { libc::ftruncate(fd, size as libc::off_t) };
+        if trunc != 0 {
+            super::record_fallback_reason(os_error("sizing the memfd_secret file"));
+        }
         let raw = if trunc == 0 {
             // SAFETY: shared mapping of the secretmem file.
             unsafe {
@@ -162,13 +235,22 @@ impl Arena {
         } else {
             libc::MAP_FAILED
         };
+        if trunc == 0 && raw == libc::MAP_FAILED {
+            super::record_fallback_reason(os_error("mapping the memfd_secret file"));
+        }
         // SAFETY: the mapping keeps the file alive; closing the descriptor is safe.
         unsafe { libc::close(fd) };
         if raw == libc::MAP_FAILED || raw.is_null() {
             return None;
         }
         let ptr = raw.cast::<u8>();
-        if !fault_in_child(ptr, page) || !mapping_is_secretmem(ptr as usize) {
+        let probed = fault_in_child(ptr, page);
+        if !probed || !mapping_is_secretmem(ptr as usize) {
+            if probed {
+                super::record_fallback_reason(
+                    "the mapping could not be verified as secretmem in /proc/self/maps".to_string(),
+                );
+            }
             // SAFETY: unmapping the reservation created above.
             unsafe { libc::munmap(raw, size) };
             return None;
@@ -255,6 +337,9 @@ fn alloc_dedicated_secretmem(len: usize) -> Option<Inner> {
     let map_len = len.div_ceil(page).max(1) * page;
     // SAFETY: fd is valid.
     let trunc = unsafe { libc::ftruncate(fd, map_len as libc::off_t) };
+    if trunc != 0 {
+        super::record_fallback_reason(os_error("sizing the memfd_secret file"));
+    }
     let raw = if trunc == 0 {
         // SAFETY: shared mapping of the secretmem file.
         unsafe {
@@ -270,6 +355,9 @@ fn alloc_dedicated_secretmem(len: usize) -> Option<Inner> {
     } else {
         libc::MAP_FAILED
     };
+    if trunc == 0 && raw == libc::MAP_FAILED {
+        super::record_fallback_reason(os_error("mapping the memfd_secret file"));
+    }
     // SAFETY: close our descriptor; the mapping holds the reference.
     unsafe { libc::close(fd) };
     if raw == libc::MAP_FAILED || raw.is_null() {
@@ -303,13 +391,34 @@ pub(super) fn allocate(len: usize) -> (Inner, SecretMemoryBackend) {
             return (inner, SecretMemoryBackend::MemfdSecret);
         }
         FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        super::record_fallback_reason(
+            "the memfd_secret arena reached its locked-memory budget".to_string(),
+        );
     }
     let inner = alloc_mmap(len);
     let backend = match inner {
         Inner::Mmap { .. } => SecretMemoryBackend::Mmap,
         _ => SecretMemoryBackend::Heap,
     };
+    if wants_memfd {
+        super::log_fallback_once(backend);
+    }
     (inner, backend)
+}
+
+pub(super) fn fallback_status() -> Option<String> {
+    if secret_memory_mode() == SecretMemoryMode::Mmap {
+        return None;
+    }
+    if let Some(a) = arena()
+        && !a.lock().exhausted
+    {
+        return super::recorded_fallback_reason();
+    }
+    Some(
+        super::recorded_fallback_reason()
+            .unwrap_or_else(|| "memfd_secret is unavailable".to_string()),
+    )
 }
 
 pub(super) fn ptr(inner: &Inner) -> *const u8 {

@@ -12,7 +12,15 @@ pub(super) fn mapping_is_secretmem(_addr: usize) -> bool {
     false
 }
 
+pub(super) fn fallback_status() -> Option<String> {
+    Some("memfd_secret is only supported on Linux".to_string())
+}
+
 pub(super) fn allocate(len: usize) -> (Inner, SecretMemoryBackend) {
+    if super::secret_memory_mode() != super::SecretMemoryMode::Mmap {
+        let _ = super::FALLBACK_REASON.set("memfd_secret is only supported on Linux".to_string());
+        super::log_fallback_once(SecretMemoryBackend::Heap);
+    }
     (
         Inner(vec![0u8; len].into_boxed_slice()),
         SecretMemoryBackend::Heap,

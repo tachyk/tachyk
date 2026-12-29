@@ -277,6 +277,95 @@ pub fn render_prometheus_metrics() -> String {
     out
 }
 
+static FALLBACK_REASON: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static FALLBACK_LOGGED: std::sync::Once = std::sync::Once::new();
+
+#[cfg(target_os = "linux")]
+fn record_fallback_reason(reason: String) {
+    let _ = FALLBACK_REASON.set(reason);
+}
+
+fn recorded_fallback_reason() -> Option<String> {
+    FALLBACK_REASON.get().cloned()
+}
+
+fn log_fallback_once(backend: SecretMemoryBackend) {
+    FALLBACK_LOGGED.call_once(|| {
+        use std::io::Write;
+        let reason = recorded_fallback_reason()
+            .unwrap_or_else(|| "memfd_secret is unavailable".to_string());
+        let storage = match backend {
+            SecretMemoryBackend::Mmap => {
+                "protected anonymous mmap memory (MADV_DONTDUMP and best-effort mlock)"
+            }
+            _ => "heap memory (zeroized on drop)",
+        };
+        // Ignore write errors: a closed stderr must not prevent key storage.
+        let _ = writeln!(
+            std::io::stderr(),
+            "warning: memfd_secret key storage unavailable ({reason}); falling back to {storage}. Run tachyk doctor for details."
+        );
+    });
+}
+
+/// Key storage backend selected for this process, with a diagnostic description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretMemoryStatus {
+    /// Backend used for new key allocations.
+    pub backend: SecretMemoryBackend,
+    /// True when memfd_secret was requested but another backend is used.
+    pub fallback: bool,
+    /// Human-readable explanation.
+    pub detail: String,
+}
+
+/// Probes key storage and reports the selected backend. The probe faults secret
+/// pages only in a short-lived child process and never touches a new secret page
+/// in the calling process before that child succeeds.
+pub fn secret_memory_status() -> SecretMemoryStatus {
+    if secret_memory_mode() == SecretMemoryMode::Mmap {
+        #[cfg(target_os = "linux")]
+        let backend = SecretMemoryBackend::Mmap;
+        #[cfg(not(target_os = "linux"))]
+        let backend = SecretMemoryBackend::Heap;
+        return SecretMemoryStatus {
+            backend,
+            fallback: false,
+            detail: format!(
+                "{} storage selected explicitly; it is weaker than memfd_secret because pages remain in the kernel direct map",
+                backend.as_str()
+            ),
+        };
+    }
+    match imp::fallback_status() {
+        None => SecretMemoryStatus {
+            backend: SecretMemoryBackend::MemfdSecret,
+            fallback: false,
+            detail: "memfd_secret is usable; the forked probe accessed a secret page successfully"
+                .to_string(),
+        },
+        Some(reason) => {
+            #[cfg(target_os = "linux")]
+            let (backend, storage) = (
+                SecretMemoryBackend::Mmap,
+                "protected anonymous mmap memory (MADV_DONTDUMP and best-effort mlock), which remains in the kernel direct map",
+            );
+            #[cfg(not(target_os = "linux"))]
+            let (backend, storage) = (
+                SecretMemoryBackend::Heap,
+                "heap memory, which is zeroized on drop but is neither locked nor removed from the kernel direct map",
+            );
+            SecretMemoryStatus {
+                backend,
+                fallback: true,
+                detail: format!(
+                    "memfd_secret key storage unavailable ({reason}); falling back to {storage}"
+                ),
+            }
+        }
+    }
+}
+
 /// Overwrites `slice` with zeros using volatile writes and a compiler fence.
 pub fn zeroize_slice(slice: &mut [u8]) {
     for b in slice {

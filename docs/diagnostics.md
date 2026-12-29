@@ -49,6 +49,7 @@ configured.
 | `host.cgroups_v2` | Unified hierarchy via `/sys/fs/cgroup/cgroup.controllers`, including the `cpu`, `memory`, and `pids` controllers. |
 | `host.landlock` | Landlock listed in `/sys/kernel/security/lsm`. |
 | `host.seccomp` | Seccomp availability via `/proc/sys/kernel/seccomp/actions_avail` or `/proc/self/status`. |
+| `host.secret_memory` | Probes `memfd_secret(2)` key storage for the doctor process. Warns with the reason when tachyk would automatically fall back to anonymous `mmap` memory; see [kernel tuning](kernel-tuning.md#10-memfd_secret-key-storage-roadmap-34). |
 | `host.ebpf` | bpffs mounted at `/sys/fs/bpf` or the BPF sysctl present. |
 | `host.overlay`, `host.erofs` | Filesystems registered in `/proc/filesystems` or loaded as modules. |
 | `host.ip_forward` | `net.ipv4.ip_forward=1`. |

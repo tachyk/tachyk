@@ -196,6 +196,15 @@ mod linux {
                 Some("auto"),
             );
             assert_child_ok(&out);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr
+                    .matches("warning: memfd_secret key storage unavailable")
+                    .count(),
+                1,
+                "fallback must be logged exactly once: {stderr}"
+            );
+            assert!(stderr.contains("RLIMIT_MEMLOCK"), "{stderr}");
             return;
         }
         for _ in 0..4 {
@@ -286,5 +295,196 @@ mod linux {
         assert!(rendered.contains("tachyk_secret_memory_memfd_secret_available "));
         assert!(rendered.contains("tachyk_secret_memory_keys{backend=\"mmap\"}"));
         assert!(rendered.contains("tachyk_secret_memory_mode{mode=\"auto\"} 1"));
+    }
+
+    #[test]
+    fn child_probe_detects_faulting_mapping_without_crashing_parent() {
+        if !in_child() {
+            let out = run_child(
+                "secret_memory::tests::linux::child_probe_detects_faulting_mapping_without_crashing_parent",
+                None,
+                Some("auto"),
+            );
+            assert_child_ok(&out);
+            return;
+        }
+        // SAFETY: sysconf has no memory-safety preconditions.
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        // SAFETY: requests a new anonymous mapping.
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                ps * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(map, libc::MAP_FAILED);
+        // SAFETY: the mapping contains two pages.
+        let second = unsafe { map.cast::<u8>().add(ps) };
+        extern "C" fn parent_handler(_: libc::c_int) {
+            // SAFETY: terminates only if the parent itself faults.
+            unsafe { libc::_exit(99) };
+        }
+        // SAFETY: installs a signal handler with the required C ABI.
+        let previous = unsafe {
+            libc::signal(
+                libc::SIGSEGV,
+                parent_handler as *const () as libc::sighandler_t,
+            )
+        };
+        // SAFETY: the second page belongs to the mapping created above.
+        assert_eq!(
+            unsafe { libc::mprotect(second.cast(), ps, libc::PROT_NONE) },
+            0
+        );
+        assert!(crate::secret_memory::linux::fault_in_child(map.cast(), ps));
+        assert!(!crate::secret_memory::linux::fault_in_child(
+            map.cast(),
+            ps * 2
+        ));
+        // SAFETY: restores the previous handler and releases the mapping.
+        unsafe {
+            libc::signal(libc::SIGSEGV, previous);
+            libc::munmap(map, ps * 2);
+        }
+        let reason = crate::secret_memory::recorded_fallback_reason().unwrap();
+        assert!(reason.contains("SIGSEGV"), "{reason}");
+    }
+
+    #[test]
+    fn child_explicit_mmap_mode_does_not_log_fallback() {
+        if !in_child() {
+            let out = run_child(
+                "secret_memory::tests::linux::child_explicit_mmap_mode_does_not_log_fallback",
+                None,
+                Some("mmap"),
+            );
+            assert_child_ok(&out);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !stderr.contains("warning: memfd_secret key storage unavailable"),
+                "{stderr}"
+            );
+            return;
+        }
+        let secret = SecretMemory::from_slice(&PATTERN);
+        assert_eq!(secret.backend(), SecretMemoryBackend::Mmap);
+        let status = crate::secret_memory::secret_memory_status();
+        assert!(!status.fallback);
+        assert_eq!(status.backend, SecretMemoryBackend::Mmap);
+    }
+
+    fn deny_memfd_secret(errno: u32) -> bool {
+        let insn = |code: u32, jt: u8, jf: u8, k: u32| libc::sock_filter {
+            code: code as u16,
+            jt,
+            jf,
+            k,
+        };
+        let filter = [
+            insn(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+            insn(
+                libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                0,
+                1,
+                libc::SYS_memfd_secret as u32,
+            ),
+            insn(
+                libc::BPF_RET | libc::BPF_K,
+                0,
+                0,
+                libc::SECCOMP_RET_ERRNO | errno,
+            ),
+            insn(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+        ];
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr() as *mut libc::sock_filter,
+        };
+        // SAFETY: prctl arguments are integers or a pointer to a live, valid filter.
+        unsafe {
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+                && libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER,
+                    &program as *const libc::sock_fprog,
+                ) == 0
+        }
+    }
+
+    #[test]
+    fn child_enosys_syscall_falls_back_and_reports_errno() {
+        blocked_syscall(
+            "secret_memory::tests::linux::child_enosys_syscall_falls_back_and_reports_errno",
+            libc::ENOSYS,
+        );
+    }
+
+    #[test]
+    fn child_eperm_syscall_falls_back_and_reports_errno() {
+        blocked_syscall(
+            "secret_memory::tests::linux::child_eperm_syscall_falls_back_and_reports_errno",
+            libc::EPERM,
+        );
+    }
+
+    fn blocked_syscall(name: &str, errno: libc::c_int) {
+        if !in_child() {
+            let out = run_child(name, None, Some("auto"));
+            assert_child_ok(&out);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !stderr.contains("seccomp unavailable; skipping") {
+                assert_eq!(
+                    stderr
+                        .matches("warning: memfd_secret key storage unavailable")
+                        .count(),
+                    1,
+                    "{stderr}"
+                );
+                assert!(stderr.contains("memfd_secret(2) failed"), "{stderr}");
+                assert!(stderr.contains(&format!("os error {errno}")), "{stderr}");
+            }
+            return;
+        }
+        if !deny_memfd_secret(errno as u32) {
+            eprintln!("seccomp unavailable; skipping");
+            return;
+        }
+        for len in [32, 32, 10_000] {
+            let secret = SecretMemory::from_slice(&vec![9u8; len]);
+            assert_eq!(secret.backend(), SecretMemoryBackend::Mmap);
+            assert!(secret.is_dontdump());
+        }
+        assert!(!memfd_secret_available());
+        let status = crate::secret_memory::secret_memory_status();
+        assert!(status.fallback);
+        assert!(status.detail.contains(&format!("os error {errno}")));
+    }
+
+    #[test]
+    fn child_status_reports_runtime_backend() {
+        if !in_child() {
+            let out = run_child(
+                "secret_memory::tests::linux::child_status_reports_runtime_backend",
+                None,
+                Some("memfd-secret"),
+            );
+            assert_child_ok(&out);
+            return;
+        }
+        let status = crate::secret_memory::secret_memory_status();
+        let secret = SecretMemory::from_slice(&PATTERN);
+        assert_eq!(status.backend, secret.backend());
+        assert_eq!(
+            status.fallback,
+            secret.backend() != SecretMemoryBackend::MemfdSecret
+        );
+        if status.fallback {
+            assert!(secret.is_dontdump());
+            assert!(status.detail.contains("falling back"));
+        }
     }
 }
