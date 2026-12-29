@@ -5,6 +5,7 @@ use crate::netlink::{
     NF_IP_PRI_NAT_SRC, NFPROTO_IPV4, NftBatchBuilder, NftNetlinkClient,
 };
 use crate::registry::{EndpointRegistry, RegistrySnapshot, ServiceEndpoints, ServicePortEntry};
+use crate::xdp_nodeport::{XdpNodePortConfig, XdpNodePortFastPath};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::io::Write as _;
@@ -26,6 +27,11 @@ pub struct ServiceProxyConfig {
     /// Enable eBPF Service load balancing (`cgroup/connect4`, `connect6`, `sockops`)
     /// with automatic fallback to netlink `nf_tables` and `iptables`.
     pub enable_ebpf_lb: bool,
+    /// Enable XDP NodePort/ClusterIP ingress fast path on the node uplink interface
+    /// with automatic native/generic detection and fallback to the existing proxy path.
+    pub enable_xdp_nodeport: bool,
+    /// Optional uplink interface name for XDP attachment (auto-detects default route when None).
+    pub xdp_iface: Option<String>,
 }
 
 impl Default for ServiceProxyConfig {
@@ -35,6 +41,8 @@ impl Default for ServiceProxyConfig {
             dns_target: None,
             masquerade_mark: 0x4000,
             enable_ebpf_lb: false,
+            enable_xdp_nodeport: false,
+            xdp_iface: None,
         }
     }
 }
@@ -735,6 +743,14 @@ impl ServiceProxyReconciler {
         } else {
             None
         };
+        let xdp_fast_path = if self.config.enable_xdp_nodeport {
+            Some(XdpNodePortFastPath::new(XdpNodePortConfig {
+                interface: self.config.xdp_iface.clone(),
+                ..XdpNodePortConfig::default()
+            }))
+        } else {
+            None
+        };
         let mut nft_client = NftNetlinkClient::open().ok();
         let mut last_err: Option<String> = None;
         let mut dns_hooks_installed = false;
@@ -742,6 +758,13 @@ impl ServiceProxyReconciler {
         loop {
             let snap = self.registry.snapshot();
             let mut committed = false;
+
+            // 0. Optional XDP NodePort/ClusterIP ingress fast path on the node uplink.
+            // Syncs alongside the existing proxy path so local/pod-originated traffic and
+            // fallback environments always have complete service routing.
+            if let Some(ref xdp) = xdp_fast_path {
+                let _ = xdp.sync_snapshot(&snap);
+            }
 
             // 1. Primary eBPF Service LB path (when enabled and attached to cgroup v2)
             if let Some(ref lb) = ebpf_lb {
@@ -994,6 +1017,8 @@ mod tests {
             dns_target: Some("127.0.0.1:5353".parse().unwrap()),
             masquerade_mark: 0x4000,
             enable_ebpf_lb: false,
+            enable_xdp_nodeport: false,
+            xdp_iface: None,
         };
         let rules = render_iptables_restore(&reg.snapshot(), &cfg);
         assert!(rules.contains(
@@ -1043,6 +1068,8 @@ mod tests {
             dns_target: Some("0.0.0.0:5353".parse().unwrap()),
             masquerade_mark: 0x4000,
             enable_ebpf_lb: false,
+            enable_xdp_nodeport: false,
+            xdp_iface: None,
         };
         let rules = render_iptables_restore(&reg.snapshot(), &cfg);
         assert!(
@@ -1087,6 +1114,8 @@ mod tests {
             dns_target: Some("127.0.0.1:5353".parse().unwrap()),
             masquerade_mark: 0x4000,
             enable_ebpf_lb: true,
+            enable_xdp_nodeport: false,
+            xdp_iface: None,
         };
         let batch = render_nftables_batch(&reg.snapshot(), &cfg);
         assert_eq!(batch.len() % 4, 0);

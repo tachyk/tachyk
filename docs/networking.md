@@ -136,3 +136,17 @@ tachyk join --url 10.0.0.10:7443 --wg-auto-mesh --wg-relay --wg-relay-addr 203.0
 - `tachyk net --addr <uds|tcp> --dns-bind <ip:port> [--proxy-bind <ip:port>] [--proxy-service <ns/name>] [--sockmap] [--ebpf-lb] [--ebpf-policy]`
 - `tachyk bench-net --addr <uds|tcp> --dns-addr <ip:port> --proxy-addr <ip:port> ...`
 - Verified by unit, E2E, CNI 1.0.0 conformance, WireGuard auto-mesh, and NetworkPolicy conformance tests in `crates/tachyk-net/src/`, `crates/tachyk-net/tests/net_e2e.rs`, `crates/tachyk-net/tests/cni_conformance.rs`, `crates/tachyk-net/tests/wg_mesh_e2e.rs`, `crates/tachyk-compat/tests/wg_mesh_http.rs`, and `crates/tachyk-net/tests/network_policy_conformance.rs`.
+
+## XDP NodePort & ClusterIP Fast Path (`xdp_nodeport.rs`)
+
+Opt-in with `tachyk net --xdp-nodeport [--xdp-iface <iface>]` (defaults to the default-route uplink interface from `/proc/net/route`).
+
+- **Pure-Rust eBPF dataplane:** `XdpNodePortFastPath` compiles and loads a verifier-safe `BPF_PROG_TYPE_XDP` ingress DNAT program paired with a `BPF_PROG_TYPE_SCHED_CLS` (`BPF_TCX_EGRESS`) reverse-NAT program via direct `bpf(2)` syscalls and `BPF_LINK_CREATE` (automatic kernel detachment on process exit).
+- **Mode detection and fallback:** Probes native driver XDP (`XDP_FLAGS_DRV_MODE`) first, then generic SKB XDP (`XDP_FLAGS_SKB_MODE`), and falls back transparently to the existing `ServiceProxyReconciler` path (`ebpf_lb` / netlink `nf_tables` / `iptables`) when privileges, kernel support, or the uplink interface are unavailable.
+- **Kernel requirements:** Linux >= 5.9 for `BPF_LINK_CREATE` (`BPF_XDP`) and Linux >= 6.6 for `BPF_TCX_EGRESS` (see Linux kernel `Documentation/networking/xdp` and `include/uapi/linux/bpf.h`), plus `CAP_BPF` and `CAP_NET_ADMIN`.
+- **Service semantics:** Populates `xdp_svc_map` (exact IPv4 ClusterIP/VIP + wildcard `dst_ip=0` NodePort for TCP/UDP) and `xdp_backend_map` with ready endpoints only (pruning unhealthy/deleted endpoints atomically), honors `sessionAffinity: ClientIP` via deterministic source-IP hashing, updates IPv4/TCP/UDP checksums incrementally per RFC 1624, and tracks per-CPU counters exported at `/metrics` (`tachyk_xdp_nodeport_syncs_total`, `tachyk_xdp_nodeport_services_active`, `tachyk_xdp_nodeport_backends_active`, `tachyk_xdp_nodeport_packets_total`, `tachyk_xdp_nodeport_bytes_dnat_total`).
+- **Scope:** Handles untagged IPv4 TCP/UDP non-fragmented packets arriving on the node uplink; IPv6, VLAN-tagged, fragmented, and non-TCP/UDP frames pass untouched (`XDP_PASS`) to the existing kernel/proxy path.
+- **Measured A/B benchmark (2026-12-29, two dedicated-CPU Hetzner `ccx23` servers, AMD EPYC-Milan, Linux 6.8.0-163-generic, `virtio_net` Native XDP, 4 client threads, 40,000 UDP + 40,000 TCP ops, 0% packet loss):**
+  - `iptables` NodePort NAT: UDP 16,768 pps (p50 225.2 µs / p99 342.4 µs), TCP 17,737 rps (p50 218.2 µs / p99 330.1 µs).
+  - `nf_tables` NodePort NAT: UDP 18,832 pps (p50 206.2 µs / p99 306.0 µs), TCP 19,929 rps (p50 194.2 µs / p99 274.2 µs).
+  - Native XDP + TCX rev-NAT: UDP 17,726 pps (+5.7% vs `iptables`, p50 217.5 µs / p99 298.2 µs, -12.9% p99 vs `iptables` and -2.5% vs `nf_tables`), TCP 18,179 rps (+2.5% vs `iptables`, p50 211.3 µs / p99 314.8 µs); 80,020 packets DNATed and 80,012 packets rev-NATed in kernel; in-kernel `BPF_PROG_TEST_RUN` execution cost 110 ns/packet (9.09 Mpps single-core).
