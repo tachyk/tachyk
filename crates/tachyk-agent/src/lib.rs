@@ -2002,7 +2002,8 @@ impl NodeAgent {
         }
         std::fs::create_dir_all(volumes_dir)
             .map_err(|e| format!("create volumes dir {}: {e}", volumes_dir.display()))?;
-        let cache_dir = self.cfg.work_dir.join("images");
+        // Share the node image cache, which orphan sweeps preserve.
+        let cache_dir = self.cfg.work_dir.join("oci-cache");
         for vol in image_vols {
             let img_ref = vol
                 .image_reference
@@ -4543,6 +4544,123 @@ mod image_pull_backoff_tests {
             .expect("backoff did not cancel promptly")
             .unwrap();
         assert!(cancelled);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn image_volume_uses_shared_cache_and_survives_orphan_sweeps() {
+        use std::io::{Read as _, Write as _};
+
+        let mut builder = tar::Builder::new(Vec::new());
+        let content = b"image volume content";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "data.txt", &content[..])
+            .unwrap();
+        let layer = builder.into_inner().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let pod_dir = crate::runtime::pod_workdir_path(dir.path(), "default", "image-pod");
+        let volumes_dir = pod_dir.join("volumes");
+        let live = std::collections::HashSet::from([pod_dir
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let work_dir = dir.path().to_path_buf();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let server_live = live.clone();
+        let server = std::thread::spawn(move || {
+            while !server_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(conn) => conn,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("registry accept failed: {e}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                }
+                // Reconcile sweeps can run while a registry request is in flight.
+                cleanup_orphaned_pod_workdirs_sync(
+                    &RuntimeBackendKind::Sandbox,
+                    &work_dir,
+                    &server_live,
+                );
+                let digest = "a".repeat(64);
+                let layer_digest = "b".repeat(64);
+                let is_blob = String::from_utf8_lossy(&request).contains("/blobs/");
+                let body = if is_blob {
+                    layer.clone()
+                } else {
+                    serde_json::to_vec(&serde_json::json!({
+                        "schemaVersion": 2,
+                        "layers": [{
+                            "digest": format!("sha256:{layer_digest}"),
+                            "mediaType": "application/vnd.oci.image.layer.v1.tar"
+                        }]
+                    }))
+                    .unwrap()
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nDocker-Content-Digest: sha256:{digest}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+
+        let agent = NodeAgent::new(AgentConfig {
+            work_dir: dir.path().to_path_buf(),
+            ..AgentConfig::default()
+        })
+        .unwrap();
+        let image = format!("{addr}/test/image:1");
+        let mut env = BTreeMap::new();
+        env.insert(
+            "TACHYK_VOLUMES_JSON".to_string(),
+            serde_json::json!([{
+                "name": "volume",
+                "kind": "image",
+                "image_reference": image,
+                "image_pull_policy": "Always"
+            }])
+            .to_string(),
+        );
+        let result = agent.prepare_image_volumes(&volumes_dir, &env).await;
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().unwrap();
+        result.unwrap();
+
+        agent.sweep_orphaned_pod_workdirs(&live).await;
+        let target = std::fs::read_link(volumes_dir.join("volume")).unwrap();
+        assert_eq!(
+            target,
+            dir.path().join("oci-cache/rootfs").join("a".repeat(64))
+        );
+        assert_eq!(
+            std::fs::read(volumes_dir.join("volume/data.txt")).unwrap(),
+            content
+        );
+        assert!(!dir.path().join("images").exists());
     }
 
     #[test]
