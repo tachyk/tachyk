@@ -21,6 +21,10 @@ The following flags are available on `tachyk serve`, `tachyk agent`, and `tachyk
 | `--local-storage-path <PATH>` | `TACHYK_LOCAL_STORAGE_PATH` | `/var/lib/tachyk/local-path-provisioner` | Root directory on local disk containing `volumes/` and `snapshots/`. |
 | `--enable-local-csi[=<BOOL>]` | `TACHYK_ENABLE_LOCAL_CSI` | `true` | Enable or disable the built-in local-path CSI driver, default `StorageClass`, and `VolumeSnapshot` controller. Set `--enable-local-csi=false` to rely exclusively on external CSI drivers. |
 
+**Where the path takes effect:** the built-in provisioner and snapshot controller run inside the control plane (`tachyk serve --k8s-http`). They create `<local-storage-path>/volumes/<volume-handle>` and record that absolute path in each `PersistentVolume`. Node agents mount the path stored in the `PersistentVolume`. On `tachyk agent` and `tachyk join`, `--local-storage-path` only creates the `volumes/` and `snapshots/` directories; it does not change where volumes are provisioned. To place local persistent volumes on a specific disk, pass `--local-storage-path` to `tachyk serve` (or set `TACHYK_LOCAL_STORAGE_PATH` for the control-plane process). On multi-node clusters, the recorded path must exist, or be creatable, on the node that runs the Pod.
+
+**Runtime support:** both the OCI runtime and the linux-ns runtime bind-mount PVC-backed local volumes into containers, including `subPath` and read-only mounts.
+
 ## Dynamic PersistentVolume Provisioning
 
 - **Volume binding modes:** Supports both `WaitForFirstConsumer` (default on `tachyk-local-path`, deferring PV creation until a Pod references the PVC and binding `nodeAffinity` to the consumer's node) and `Immediate` (provisioning immediately on PVC creation).
@@ -29,7 +33,7 @@ The following flags are available on `tachyk serve`, `tachyk agent`, and `tachyk
   - `Delete` (default): deleting the `PersistentVolumeClaim` removes the backing directory under `<local-storage-path>/volumes/<volume-handle>` and deletes the `PersistentVolume` object.
   - `Retain`: deleting the `PersistentVolumeClaim` transitions the `PersistentVolume` to `Released` while preserving all data on disk.
 - **Online volume expansion:** When `StorageClass.allowVolumeExpansion` is `true`, increasing `PVC.spec.resources.requests.storage` updates both the bound `PersistentVolume` and `PVC.status.capacity.storage` while enforcing configured storage quotas.
-- **Pod mounting:** Pods referencing a bound `persistentVolumeClaim` volume have the PV's local backing directory automatically materialized into the Pod's volume mount tree (`tachyk-agent::runtime::materialize_pod_volumes`).
+- **Pod mounting:** Pods referencing a bound `persistentVolumeClaim` volume have the PV's local backing directory automatically materialized into the Pod's volume mount tree (`tachyk-agent::runtime::materialize_pod_volumes`) and bind-mounted into the container by the OCI and linux-ns runtimes.
 
 ### Example: Dynamic PVC and Pod
 
