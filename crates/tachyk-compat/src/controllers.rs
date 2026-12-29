@@ -2559,7 +2559,21 @@ fn pod_revision_hash(pod: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+/// Serializes DaemonSet reconciliation.
+///
+/// Pod status projection runs on a background task and reconciles the owning
+/// DaemonSet when a pod changes. Without this lock, that reconcile can overlap
+/// the reconcile triggered by a DaemonSet update. Both can observe the same
+/// node without a pod, for example right after a rollback deletes the pod that
+/// was updated, and each creates a replacement. The duplicate pending pods are
+/// counted as unavailable, which breaks a rollback that must keep at most
+/// maxUnavailable pods unavailable.
+static DAEMONSET_RECONCILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn reconcile_daemonset(store: &Store, registry: &EndpointRegistry, ns: &str, name: &str, ts: &str) {
+    let _guard = DAEMONSET_RECONCILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let key = store_key("apps/v1", "daemonsets", Some(ns), name);
     let Some(mut ds) = get_json(store, &key) else {
         return;
@@ -5355,5 +5369,108 @@ mod tests {
         );
         let pods_rb2 = list_json(&store, &store_prefix("v1", "pods", Some("default")));
         assert_eq!(pods_rb2[0].1["metadata"]["name"], rb_pod_name);
+    }
+
+    #[test]
+    fn concurrent_daemonset_reconciles_do_not_duplicate_pods_on_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let registry = EndpointRegistry::new();
+        let ts = "2026-12-29T12:00:00Z";
+
+        for nname in ["n1", "n2", "n3"] {
+            let mut node = json!({
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": { "name": nname },
+                "spec": {},
+                "status": { "conditions": [{ "type": "Ready", "status": "True" }] }
+            });
+            put_json(&store, &format!("k8s/v1/nodes/_cluster/{nname}"), &mut node);
+        }
+
+        let ds_key = store_key("apps/v1", "daemonsets", Some("default"), "ds-race");
+        let mut ds = json!({
+            "apiVersion": "apps/v1",
+            "kind": "DaemonSet",
+            "metadata": { "name": "ds-race", "namespace": "default", "uid": "ds-uid-race", "generation": 1 },
+            "spec": {
+                "selector": { "matchLabels": { "app": "ds-race" } },
+                "updateStrategy": { "type": "RollingUpdate", "rollingUpdate": { "maxUnavailable": 1 } },
+                "template": {
+                    "metadata": { "labels": { "app": "ds-race" } },
+                    "spec": { "containers": [{ "name": "c", "image": "app:v1" }] }
+                }
+            }
+        });
+        put_json(&store, &ds_key, &mut ds);
+        let reconcile = || {
+            reconcile_workload(
+                &store,
+                &registry,
+                "apps/v1",
+                "daemonsets",
+                "default",
+                "ds-race",
+                ts,
+            );
+        };
+        let mark_ready = || {
+            for (key, mut pod) in list_json(&store, &store_prefix("v1", "pods", Some("default"))) {
+                pod["status"] = json!({
+                    "phase": "Running",
+                    "conditions": [{ "type": "Ready", "status": "True" }]
+                });
+                put_json(&store, &key, &mut pod);
+            }
+        };
+        let pods_per_node = || {
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for (_, pod) in list_json(&store, &store_prefix("v1", "pods", Some("default"))) {
+                let node = pod["spec"]["nodeName"].as_str().unwrap_or("").to_string();
+                *counts.entry(node).or_default() += 1;
+            }
+            counts
+        };
+
+        reconcile();
+        mark_ready();
+        assert_eq!(pods_per_node().len(), 3);
+
+        for round in 0..40 {
+            let mut updated = get_json(&store, &ds_key).unwrap();
+            updated["spec"]["template"]["spec"]["containers"][0]["image"] =
+                json!("foo:non-existent");
+            put_json(&store, &ds_key, &mut updated);
+            reconcile();
+
+            let mut rolled_back = get_json(&store, &ds_key).unwrap();
+            rolled_back["spec"]["template"]["spec"]["containers"][0]["image"] = json!("app:v1");
+            put_json(&store, &ds_key, &mut rolled_back);
+
+            // The rollback request and pod-status projection reconcile concurrently.
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(reconcile);
+                }
+            });
+
+            let counts = pods_per_node();
+            assert!(
+                counts.values().all(|count| *count <= 1),
+                "round {round}: duplicate DaemonSet pods on one node: {counts:?}"
+            );
+            let unavailable = list_json(&store, &store_prefix("v1", "pods", Some("default")))
+                .iter()
+                .filter(|(_, pod)| !pod_is_ready(pod))
+                .count();
+            assert!(
+                unavailable <= 1,
+                "round {round}: {unavailable} unavailable pods after rollback, maxUnavailable is 1"
+            );
+
+            reconcile();
+            mark_ready();
+        }
     }
 }
