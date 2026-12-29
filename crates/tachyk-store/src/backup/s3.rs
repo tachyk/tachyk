@@ -383,25 +383,6 @@ fn md5(data: &[u8]) -> [u8; 16] {
     out
 }
 
-#[cfg(test)]
-mod md5_tests {
-    use super::content_md5_base64;
-
-    #[test]
-    fn content_md5_matches_rfc_1321_vectors() {
-        assert_eq!(content_md5_base64(b""), "1B2M2Y8AsgTpgAmY7PhCfg==");
-        assert_eq!(content_md5_base64(b"abc"), "kAFQmDzST7DWlj99KOF/cg==");
-        assert_eq!(
-            content_md5_base64(b"The quick brown fox jumps over the lazy dog"),
-            "nhB9nTcrtoJr2B01QqQZ1g=="
-        );
-        assert_eq!(
-            content_md5_base64(&[b'x'; 1000]),
-            "OYUz1IER6fZksfZMsQxLYw=="
-        );
-    }
-}
-
 /// Metadata returned by S3 `ListObjectsV2`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct S3Object {
@@ -1101,4 +1082,23 @@ fn xml_unescape(s: &str) -> String {
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+}
+
+#[cfg(test)]
+mod md5_tests {
+    use super::content_md5_base64;
+
+    #[test]
+    fn content_md5_matches_rfc_1321_vectors() {
+        assert_eq!(content_md5_base64(b""), "1B2M2Y8AsgTpgAmY7PhCfg==");
+        assert_eq!(content_md5_base64(b"abc"), "kAFQmDzST7DWlj99KOF/cg==");
+        assert_eq!(
+            content_md5_base64(b"The quick brown fox jumps over the lazy dog"),
+            "nhB9nTcrtoJr2B01QqQZ1g=="
+        );
+        assert_eq!(
+            content_md5_base64(&[b'x'; 1000]),
+            "OYUz1IER6fZksfZMsQxLYw=="
+        );
+    }
 }
