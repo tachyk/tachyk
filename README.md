@@ -321,6 +321,7 @@ cargo xtask docs-check  # documentation drift gate
 - [Helm Compatibility Matrix](docs/helm-compatibility.md) (Top-20 Helm charts installed, verified, and uninstalled with real Helm against live `tachyk` API servers by `cargo xtask helm-matrix`)
 - [Scheduler](docs/scheduler.md)
 - [Networking](docs/networking.md)
+- [Running tachyk on Cozystack](docs/cozystack.md) (tenant VMs, storage, networking, backups, and the tested feature matrix)
 - [Deploying on OpenStack](docs/openstack.md) (virtual machines, security groups, cloud-init, MTU, backups, and volumes)
 - [Pod-to-Pod mTLS and SPIFFE Workload Identity](docs/spiffe-mtls.md) (built-in SPIFFE CA, automatic `/var/run/secrets/spiffe.io` X.509-SVID & JWT-SVID projection, atomic pre-half-TTL rotation, and TLS 1.3 mTLS verifiers)
 - [Gateway API L7 Ingress and ACME TLS](docs/gateway-api-acme.md) (built-in HTTP/1.1, HTTP/2, TLS SNI, WebSocket reverse proxy and automatic RFC 8555 ACME / Let's Encrypt TLS)
