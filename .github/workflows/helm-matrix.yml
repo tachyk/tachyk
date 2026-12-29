@@ -21,6 +21,10 @@ env:
   HELM_VERSION: v3.19.4
   KUBECTL_VERSION: v1.38.0
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   helm-matrix:
     name: Top-20 Helm compatibility matrix
