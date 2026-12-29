@@ -3108,6 +3108,7 @@ async fn handle_node_health_and_remediation_request(
             "config": state.config.node_remediation,
             "nodes": states,
             "audit": audit,
+            "brake": crate::node_remediation::load_brake_state(&state.store),
         });
         return json_value_response(StatusCode::OK, &body, version, keep_alive);
     }

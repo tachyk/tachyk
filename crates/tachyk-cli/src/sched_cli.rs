@@ -454,15 +454,28 @@ pub async fn run_node_cmd(
                 let states = tachyk_compat::node_remediation::list_remediation_states(&store);
                 let audit =
                     tachyk_compat::node_remediation::list_remediation_audit(&store, audit_limit);
+                let brake = tachyk_compat::node_remediation::load_brake_state(&store);
                 if json {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "nodes": states,
                             "audit": audit,
+                            "brake": brake,
                         }))?
                     );
                 } else {
+                    match &brake {
+                        Some(b) => println!(
+                            "safety brake: {} (RemediationPaused={}, reason={}, unhealthy={}/{})",
+                            if b.paused { "paused" } else { "active" },
+                            b.status,
+                            b.reason,
+                            b.unhealthy_nodes,
+                            b.total_nodes
+                        ),
+                        None => println!("safety brake: not evaluated"),
+                    }
                     if states.is_empty() {
                         println!("No active node remediation states.");
                     } else {
