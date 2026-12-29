@@ -1126,17 +1126,24 @@ fn main() {
     }
 }
 
+struct MembershipTls<'a> {
+    tls_ca: Option<&'a std::path::Path>,
+    tls_cert: Option<&'a std::path::Path>,
+    tls_key: Option<&'a std::path::Path>,
+    server_name: &'a str,
+}
+
 async fn send_membership_rpc(
-    cli: &Cli,
+    tls_options: MembershipTls<'_>,
     require_mtls: bool,
     ktls: &str,
     peer: std::net::SocketAddr,
     req: tachyk_raft::rpc::RaftRpc,
 ) -> Result<tachyk_raft::rpc::RaftRpc, Box<dyn std::error::Error>> {
-    let tls_ca = cli.tls_ca.as_deref();
-    let tls_cert = cli.tls_cert.as_deref();
-    let tls_key = cli.tls_key.as_deref();
-    let tls_server_name = cli.tls_server_name.as_str();
+    let tls_ca = tls_options.tls_ca;
+    let tls_cert = tls_options.tls_cert;
+    let tls_key = tls_options.tls_key;
+    let tls_server_name = tls_options.server_name;
     let timeout = std::time::Duration::from_secs(5);
     let requested: tachyk_security::KtlsMode = ktls.parse()?;
     let ktls_mode = requested.validate_startup(tachyk_security::KtlsCapabilities::probe())?;
@@ -2589,7 +2596,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     std::net::SocketAddr::new(ip, port)
                 });
                 let resp = send_membership_rpc(
-                    &cli,
+                    MembershipTls {
+                        tls_ca: cli.tls_ca.as_deref(),
+                        tls_cert: cli.tls_cert.as_deref(),
+                        tls_key: cli.tls_key.as_deref(),
+                        server_name: cli.tls_server_name.as_str(),
+                    },
                     raft_mtls,
                     &ktls,
                     peer,
@@ -2633,7 +2645,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             ktls,
         } => {
             let resp = send_membership_rpc(
-                &cli,
+                MembershipTls {
+                    tls_ca: cli.tls_ca.as_deref(),
+                    tls_cert: cli.tls_cert.as_deref(),
+                    tls_key: cli.tls_key.as_deref(),
+                    server_name: cli.tls_server_name.as_str(),
+                },
                 raft_mtls,
                 &ktls,
                 peer,
