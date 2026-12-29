@@ -8,6 +8,8 @@ All notable changes are documented here. Format follows
 
 ### Fixed
 
+- **In-place pod resize reaches running containers**: Updating a pod through the `pods/resize` subresource changed the Kubernetes pod spec and status, but an already bridged native pod only received live volume updates. The node agent therefore never saw the new container resources, and cgroup limits stayed at their original values. The conformance resize test timed out because `cpu.max` stayed `max 100000` and `memory.max` stayed `max`. Resource changes are now copied onto the native pod so the agent can apply them to running containers.
+
 - **Automatic pod MTU for overlay networks**: Pod interfaces, veth pairs, and `tachyk-br0` now use the MTU of the uplink toward overlay peers minus the VXLAN or WireGuard encapsulation overhead for IPv4 or IPv6, instead of a fixed pod MTU. The agent logs its decision. Override it with `tachyk agent` / `tachyk join` `--pod-mtu` and `--overlay-mtu`. `tachyk doctor` warns when the pod or overlay MTU plus overhead exceeds the uplink MTU. The Terraform/OpenTofu modules expose the same overrides as `pod_mtu` and `overlay_mtu`. See [Networking](docs/networking.md#pod-and-overlay-mtu) and [Deploying on OpenStack](docs/openstack.md).
 
 ### Added
