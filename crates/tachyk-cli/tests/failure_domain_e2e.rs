@@ -30,7 +30,30 @@ struct Cluster {
     api: Vec<SocketAddr>,
 }
 
+fn clean_command() -> Command {
+    let mut c = Command::new(bin());
+    for name in [
+        "TACHYK_DATA_DIR",
+        "TACHYK_ADDR",
+        "TACHYK_FAILURE_DOMAIN",
+        "TACHYK_TLS_CA",
+        "TACHYK_TLS_CERT",
+        "TACHYK_TLS_KEY",
+    ] {
+        c.env_remove(name);
+    }
+    c
+}
+
 fn start_cluster(domains: [&str; 3]) -> Cluster {
+    start_cluster_with_pki(domains, None)
+}
+
+fn pki_arg(pki: &std::path::Path, name: &str) -> String {
+    pki.join(name).to_str().unwrap().to_string()
+}
+
+fn start_cluster_with_pki(domains: [&str; 3], pki: Option<&std::path::Path>) -> Cluster {
     let api: Vec<SocketAddr> = (0..3).map(|_| free_addr()).collect();
     let raft: Vec<SocketAddr> = (0..3).map(|_| free_addr()).collect();
     let peers = (0..3)
@@ -41,24 +64,34 @@ fn start_cluster(domains: [&str; 3]) -> Cluster {
     let mut dirs = Vec::new();
     for i in 0..3 {
         let dir = tempfile::tempdir().unwrap();
-        let child = Command::new(bin())
-            .env_remove("TACHYK_DATA_DIR")
-            .env_remove("TACHYK_FAILURE_DOMAIN")
-            .args([
-                "--data-dir",
-                dir.path().to_str().unwrap(),
-                "serve",
-                "--listen",
-                &api[i].to_string(),
-                "--node-id",
-                &(i + 1).to_string(),
-                "--raft-addr",
-                &raft[i].to_string(),
-                "--peers",
-                &peers,
-                "--failure-domain",
-                domains[i],
-            ])
+        let mut cmd = clean_command();
+        if let Some(pki) = pki {
+            cmd.args([
+                "--tls-cert",
+                &pki_arg(pki, "server.crt"),
+                "--tls-key",
+                &pki_arg(pki, "server.key"),
+            ]);
+        }
+        cmd.args([
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "serve",
+            "--listen",
+            &api[i].to_string(),
+            "--node-id",
+            &(i + 1).to_string(),
+            "--raft-addr",
+            &raft[i].to_string(),
+            "--peers",
+            &peers,
+            "--failure-domain",
+            domains[i],
+        ]);
+        if let Some(pki) = pki {
+            cmd.args(["--tls-client-ca", &pki_arg(pki, "ca.crt"), "--rbac"]);
+        }
+        let child = cmd
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -74,12 +107,7 @@ fn start_cluster(domains: [&str; 3]) -> Cluster {
 }
 
 fn run(args: &[&str]) -> (bool, String, String) {
-    let out = Command::new(bin())
-        .env_remove("TACHYK_DATA_DIR")
-        .env_remove("TACHYK_FAILURE_DOMAIN")
-        .args(args)
-        .output()
-        .expect("run tachyk");
+    let out = clean_command().args(args).output().expect("run tachyk");
     (
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).to_string(),
@@ -246,4 +274,69 @@ fn join_rejects_invalid_failure_domain_and_persists_valid_one() {
         "yaml",
     ]);
     assert!(err.contains("unsupported --format"), "{err}");
+}
+
+#[test]
+fn secured_cluster_records_failure_domains_and_reports_them_over_mtls() {
+    let pki = tempfile::tempdir().unwrap();
+    let out = pki.path().to_str().unwrap();
+    let (ok, _, err) = run(&["cert", "init", "--out", out]);
+    assert!(ok, "{err}");
+    let cluster = start_cluster_with_pki(["a", "a", "b"], Some(pki.path()));
+    let ca = pki_arg(pki.path(), "ca.crt");
+    let cert = pki_arg(pki.path(), "admin.crt");
+    let key = pki_arg(pki.path(), "admin.key");
+
+    for api in &cluster.api {
+        let addr = api.to_string();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let (ok, stdout, stderr) = run(&[
+                "--addr",
+                &addr,
+                "--tls-ca",
+                &ca,
+                "--tls-cert",
+                &cert,
+                "--tls-key",
+                &key,
+                "status",
+                "--format",
+                "json",
+            ]);
+            if ok && let Ok(doc) = serde_json::from_str::<Value>(&stdout) {
+                let spread = condition(&doc, "VotersSpreadAcrossFailureDomains");
+                if spread["reason"] == "FailureDomainHoldsQuorum" {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "secured cluster did not report failure domains: {stdout}{stderr}"
+            );
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let (_, stdout, stderr) = run(&[
+            "--addr",
+            &addr,
+            "--tls-ca",
+            &ca,
+            "--tls-cert",
+            &cert,
+            "--tls-key",
+            &key,
+            "doctor",
+            "--format",
+            "json",
+        ]);
+        let doc: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("doctor json: {e}\nstdout: {stdout}\nstderr: {stderr}"));
+        let check = doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "cluster.failure_domains")
+            .unwrap_or_else(|| panic!("cluster.failure_domains missing: {doc}"));
+        assert_eq!(check["status"], "warn", "{check}");
+    }
 }

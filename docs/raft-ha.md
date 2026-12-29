@@ -61,6 +61,7 @@ domain of each node and checks the placement of Raft voters.
 | Command | Effect |
 | --- | --- |
 | `tachyk serve --node-id <id> --raft-addr <addr> --failure-domain <domain>` | Records the domain of this control-plane voter in the replicated Raft member metadata (`tachyk/raft/members/<node-id>`). |
+| `tachyk serve --failure-domain <domain>` (without `--node-id`) | Saves the domain and labels the node registered under this host's name. |
 | `tachyk join --url <control-plane> --failure-domain <domain>` | Stores the domain as the node label `topology.kubernetes.io/zone` on the joining worker. |
 | `tachyk agent --node <name> --failure-domain <domain>` | Stores the domain as the node label `topology.kubernetes.io/zone`. |
 | `tachyk join --peer <addr> --node-id <id> --failure-domain <domain>` | Saves the domain to `<data-dir>/failure-domain`; the server started later with the same `--data-dir` publishes it as member metadata. |
@@ -163,6 +164,11 @@ Schema stability (`schemaVersion` 1):
 | `VotersSpreadAcrossFailureDomains` | `VotersSpread`, `SingleVoter`, `SingleNode` | `AllVotersInOneFailureDomain`, `FailureDomainHoldsQuorum` | `FailureDomainsIncomplete`, `VotersUnknown` |
 | `NodesReady` | `AllNodesReady` | `NodesNotReady` | `NoNodesRegistered` |
 | `CertificatesValid` | `CertificatesValid`, `CertificateExpiringSoon` | `CertificateExpired`, `CertificateUnreadable` | `CertificateDirectoryUnavailable` |
+
+`tachyk doctor` and `tachyk status --format json` use mTLS when the global
+`--tls-ca`, `--tls-cert`, and `--tls-key` options are given (optionally with
+`--tls-server-name`). Servers publish failure-domain metadata directly to their
+replicated store, including when the native API requires mTLS or RBAC.
 
 `CertificatesValid` inspects `<data-dir>/pki` of the local data directory. When
 `--addr` is used without an explicit `--data-dir`, it reports `Unknown`.

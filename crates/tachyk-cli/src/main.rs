@@ -1305,7 +1305,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
             let _ = std::io::stdout().flush();
 
-            if let Some(nid) = node_id {
+            {
                 let domain = failure_domain::resolve_failure_domain(
                     failure_domain.as_deref(),
                     Some(&cli.data_dir),
@@ -1327,28 +1327,20 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                                 .map(|h| h.trim().to_string())
                                 .filter(|h| !h.is_empty())
                         });
-                    failure_domain::spawn_member_metadata_publisher(
-                        bound.clone(),
-                        failure_domain::MemberMetadata {
-                            node_id: nid,
-                            failure_domain: Some(domain.clone()),
-                            node_name: node_name.clone(),
-                        },
-                    );
+                    if let Some(nid) = node_id {
+                        failure_domain::spawn_member_metadata_publisher(
+                            Arc::clone(&store),
+                            failure_domain::MemberMetadata {
+                                node_id: nid,
+                                failure_domain: Some(domain.clone()),
+                                node_name: node_name.clone(),
+                            },
+                        );
+                    }
                     if let Some(name) = node_name {
-                        let ep = bound.clone();
-                        tokio::spawn(async move {
-                            for _ in 0..120 {
-                                if failure_domain::label_node_zone(&ep, &name, &domain).await {
-                                    return;
-                                }
-                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                            }
-                        });
+                        failure_domain::spawn_node_zone_labeler(Arc::clone(&store), name, domain);
                     }
                 }
-            } else {
-                let _ = failure_domain;
             }
             let (stop_tx, _) = tokio::sync::broadcast::channel::<()>(1);
             let mut bg_tasks = Vec::new();
@@ -2410,6 +2402,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 tls_ca: cli.tls_ca.clone(),
                 tls_cert: cli.tls_cert.clone(),
                 tls_key: cli.tls_key.clone(),
+                tls_server_name: Some(cli.tls_server_name.clone()),
             };
             if baseline.is_some() || compare.is_some() {
                 let code = doctor_baseline::run(
@@ -2456,10 +2449,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Status { format } => {
             if format == "json" {
+                let tls = sec_cli::ClientTlsOpts {
+                    ca: cli.tls_ca.clone(),
+                    cert: cli.tls_cert.clone(),
+                    key: cli.tls_key.clone(),
+                    server_name: cli.tls_server_name.clone(),
+                };
                 failure_domain::run_status_json(
                     cli.addr.as_deref(),
                     &cli.data_dir,
                     explicit_data_dir(&cli.data_dir).is_some() || cli.addr.is_none(),
+                    &tls,
                 )
                 .await?;
                 return Ok(());

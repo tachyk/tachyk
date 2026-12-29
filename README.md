@@ -231,6 +231,9 @@ tachyk serve --node-id 2 --raft-addr 10.0.0.2:7400 --peers 1=10.0.0.1:7400,2=10.
 tachyk serve --node-id 3 --raft-addr 10.0.0.3:7400 --peers 1=10.0.0.1:7400,2=10.0.0.2:7400,3=10.0.0.3:7400
 ```
 
+Add `--failure-domain <domain>` to each server and joining node to record its zone.
+See [failure domains and voter placement](docs/raft-ha.md#7-failure-domains-and-voter-placement).
+
 Deploy with Terraform or OpenTofu:
 
 [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk) provides modules for 18 targets across public clouds, private clouds, and bare metal.
@@ -311,7 +314,7 @@ cargo xtask docs-check  # documentation drift gate
 - [Local Development and CI (`tachyk dev`)](docs/local-dev.md) (zero-config local cluster lifecycle, `--apply`, `--detach`, `--ephemeral`, and GitHub Actions usage)
 - [Kubernetes 1.38 API Conformance](docs/conformance.md) (58/58 live HTTP/1.1 + HTTP/2 API checks, `hydrophone` runner instructions)
 - [Store and WAL](docs/store-and-wal.md)
-- [Raft High Availability](docs/raft-ha.md)
+- [Raft High Availability](docs/raft-ha.md) (Raft clusters, failure-domain placement with `--failure-domain`, and `tachyk status --format json`)
 - [Multi-Cluster DR Federation](docs/dr-federation.md) (`tachyk dr init|replicate|status|failover|failback|fence` with monotonic split-brain fencing epochs, encrypted S3/direct replication, RPO lag tracking, and Prometheus metrics)
 - [Zero-Downtime Rolling Upgrades](docs/upgrades.md) (`tachyk upgrade plan`, `apply`, `status`, and `rollback` with automatic rollback)
 - [GitOps Compatibility (Argo CD, Flux, and Helm)](docs/gitops.md)

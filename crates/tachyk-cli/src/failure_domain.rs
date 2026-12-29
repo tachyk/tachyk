@@ -10,9 +10,11 @@
 //! `tachyk status --format json` evaluate whether the voters are spread so
 //! that losing one failure domain cannot remove the Raft quorum.
 
+use crate::sec_cli::ClientTlsOpts;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tachyk_api::{Client, Endpoint};
 use tachyk_scheduler::Node;
 use tachyk_store::{Store, StoreConfig};
@@ -99,25 +101,34 @@ pub fn member_meta_key(node_id: u64) -> String {
     format!("{MEMBER_META_PREFIX}{node_id}")
 }
 
-/// Writes this member's metadata through the store (replicated by Raft when
-/// the store has a replicator). Returns an error while no leader is available.
-async fn publish_member_metadata(endpoint: &Endpoint, meta: &MemberMetadata) -> Result<(), String> {
-    let mut cli = Client::connect(endpoint).await.map_err(|e| e.to_string())?;
-    let value = serde_json::to_vec(meta).map_err(|e| e.to_string())?;
-    cli.put(member_meta_key(meta.node_id).as_bytes(), &value, true)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-/// Starts a background task that publishes the member metadata of this Raft
-/// voter, retrying until the cluster accepts the write (for example while a
-/// leader is still being elected).
-pub fn spawn_member_metadata_publisher(endpoint: Endpoint, meta: MemberMetadata) {
+/// Starts a background task that writes this member's metadata directly to the
+/// local store, which replicates it through Raft. Using the store avoids the
+/// native API, so publication also works when that API requires mTLS or RBAC.
+/// Retries until the cluster accepts the write (for example while a leader is
+/// still being elected).
+pub fn spawn_member_metadata_publisher(store: Arc<Store>, meta: MemberMetadata) {
     tokio::spawn(async move {
+        let key = member_meta_key(meta.node_id).into_bytes();
+        let value = match serde_json::to_vec(&meta) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("warning: cannot encode failure-domain metadata: {e}");
+                return;
+            }
+        };
         let mut delay = std::time::Duration::from_millis(200);
-        for _ in 0..600 {
-            if publish_member_metadata(&endpoint, &meta).await.is_ok() {
+        loop {
+            let st = Arc::clone(&store);
+            let k = key.clone();
+            let v = value.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                if st.get(&k).is_some_and(|e| e.value.as_ref() == v.as_slice()) {
+                    return Ok(());
+                }
+                st.put(k, v).map(|_| ())
+            })
+            .await;
+            if matches!(result, Ok(Ok(()))) {
                 return;
             }
             tokio::time::sleep(delay).await;
@@ -128,12 +139,9 @@ pub fn spawn_member_metadata_publisher(endpoint: Endpoint, meta: MemberMetadata)
 
 /// Records `topology.kubernetes.io/zone=<domain>` on the native node object of
 /// `node_name` when it exists. The Kubernetes projection copies native labels.
-pub async fn label_node_zone(endpoint: &Endpoint, node_name: &str, domain: &str) -> bool {
-    let Ok(mut cli) = Client::connect(endpoint).await else {
-        return false;
-    };
+pub fn label_node_zone(store: &Store, node_name: &str, domain: &str) -> bool {
     let key = tachyk_scheduler::node_key(node_name);
-    let Ok(Some(entry)) = cli.get(key.as_bytes()).await else {
+    let Some(entry) = store.get(key.as_bytes()) else {
         return false;
     };
     let Ok(mut node) = Node::decode(&entry.value) else {
@@ -144,7 +152,30 @@ pub async fn label_node_zone(endpoint: &Endpoint, node_name: &str, domain: &str)
     }
     node.labels
         .insert(ZONE_LABEL.to_string(), domain.to_string());
-    cli.put(key.as_bytes(), &node.encode(), true).await.is_ok()
+    // Do not resurrect a deleted node or overwrite a concurrent heartbeat.
+    store
+        .put_if(key.into_bytes(), node.encode(), |current| {
+            current == entry.value.as_ref()
+        })
+        .unwrap_or(false)
+}
+
+/// Waits in the background for the node agent to register, then labels it.
+pub fn spawn_node_zone_labeler(store: Arc<Store>, node_name: String, domain: String) {
+    tokio::spawn(async move {
+        for _ in 0..120 {
+            let st = Arc::clone(&store);
+            let n = node_name.clone();
+            let d = domain.clone();
+            if tokio::task::spawn_blocking(move || label_node_zone(&st, &n, &d))
+                .await
+                .unwrap_or(false)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    });
 }
 
 /// One Raft voter and its declared failure domain.
@@ -386,10 +417,21 @@ fn node_view(value: &[u8]) -> Option<NodeView> {
     })
 }
 
-/// Collects cluster status, member metadata, and nodes from a live server.
-pub async fn collect_remote(addr: &str) -> Result<ClusterView, String> {
+/// Opens a connection to the native API, using mTLS when credentials are given.
+async fn connect(addr: &str, tls: Option<&ClientTlsOpts>) -> Result<Client, String> {
     let ep = Endpoint::parse(addr).map_err(|e| e.to_string())?;
-    let mut cli = Client::connect(&ep).await.map_err(|e| e.to_string())?;
+    match tls {
+        Some(t) => t.connect(&ep).await.map_err(|e| e.to_string()),
+        None => Client::connect(&ep).await.map_err(|e| e.to_string()),
+    }
+}
+
+/// Collects cluster status, member metadata, and nodes from a live server.
+pub async fn collect_remote(
+    addr: &str,
+    tls: Option<&ClientTlsOpts>,
+) -> Result<ClusterView, String> {
+    let mut cli = connect(addr, tls).await?;
     let cluster_status = cli.cluster_status().await.map_err(|e| e.to_string())?;
     let members = cli
         .list_prefix(MEMBER_META_PREFIX.as_bytes())
@@ -695,11 +737,12 @@ pub async fn run_status_json(
     addr: Option<&str>,
     data_dir: &Path,
     read_local_data_dir: bool,
+    tls: &ClientTlsOpts,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (label, store_status, view) = if let Some(addr) = addr {
-        let mut client = Client::connect(&Endpoint::parse(addr)?).await?;
+        let mut client = connect(addr, Some(tls)).await?;
         let st = client.status().await?;
-        let view = collect_remote(addr).await?;
+        let view = collect_remote(addr, Some(tls)).await?;
         (addr.to_string(), st, view)
     } else {
         let store = Store::open(data_dir, StoreConfig::default())?;

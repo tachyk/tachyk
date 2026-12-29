@@ -21,6 +21,8 @@ pub struct DoctorOptions {
     pub tls_ca: Option<PathBuf>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    /// TLS server name for the native API; defaults to localhost.
+    pub tls_server_name: Option<String>,
 }
 
 /// Result status of a single diagnostic check.
@@ -1923,7 +1925,16 @@ async fn failure_domain_check(checks: &mut Vec<Check>, opts: &DoctorOptions) {
     const CAT: &str = "cluster";
     const ID: &str = "cluster.failure_domains";
     let view = if let Some(addr) = &opts.addr {
-        match fd::collect_remote(addr).await {
+        let tls = crate::sec_cli::ClientTlsOpts {
+            ca: opts.tls_ca.clone(),
+            cert: opts.tls_cert.clone(),
+            key: opts.tls_key.clone(),
+            server_name: opts
+                .tls_server_name
+                .clone()
+                .unwrap_or_else(|| "localhost".to_string()),
+        };
+        match fd::collect_remote(addr, Some(&tls)).await {
             Ok(v) => v,
             Err(e) => {
                 check(

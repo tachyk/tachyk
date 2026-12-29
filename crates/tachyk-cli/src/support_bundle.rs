@@ -288,6 +288,7 @@ async fn build_bundle(opts: &SupportBundleOptions) -> Result<(Vec<u8>, Manifest)
         tls_ca: opts.tls_ca.clone(),
         tls_cert: opts.tls_cert.clone(),
         tls_key: opts.tls_key.clone(),
+        tls_server_name: None,
     };
     let report = run_checks(&doctor_opts).await;
     let report_value = serde_json::to_value(&report).map_err(|e| e.to_string())?;
