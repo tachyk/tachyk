@@ -1140,6 +1140,79 @@ fn data_dir_checks(checks: &mut Vec<Check>, data_dir: &Path) {
         }
     }
 
+    // Two-phase CA rotation state check.
+    if pki.is_dir() {
+        match tachyk_security::load_local_rotation_state(&pki) {
+            Ok(Some(st)) if st.phase == tachyk_security::CaRotationPhase::Prepared => {
+                let elapsed = st
+                    .started_at_unix
+                    .map(|ts| (now_unix().max(0) as u64).saturating_sub(ts))
+                    .unwrap_or(0);
+                if elapsed > tachyk_security::CA_ROTATION_STALE_SECS {
+                    check(
+                        checks,
+                        CAT,
+                        "cluster.ca_rotation",
+                        CheckStatus::Warn,
+                        format!(
+                            "CA rotation generation {} has been in phase 1 (prepared) for {}h",
+                            st.generation,
+                            elapsed / 3600
+                        ),
+                        Some(
+                            "verify all nodes trust the new CA with 'tachyk cert rotate-ca status' and finalize with 'tachyk cert rotate-ca complete'",
+                        ),
+                    );
+                } else {
+                    check(
+                        checks,
+                        CAT,
+                        "cluster.ca_rotation",
+                        CheckStatus::Pass,
+                        format!(
+                            "CA rotation generation {} in progress (phase 1 prepared, {}s elapsed)",
+                            st.generation, elapsed
+                        ),
+                        None,
+                    );
+                }
+            }
+            Ok(Some(st)) => {
+                check(
+                    checks,
+                    CAT,
+                    "cluster.ca_rotation",
+                    CheckStatus::Pass,
+                    format!(
+                        "CA rotation state is {} (generation {})",
+                        st.phase, st.generation
+                    ),
+                    None,
+                );
+            }
+            Ok(None) => {
+                check(
+                    checks,
+                    CAT,
+                    "cluster.ca_rotation",
+                    CheckStatus::Pass,
+                    "no CA rotation in progress".to_string(),
+                    None,
+                );
+            }
+            Err(e) => {
+                check(
+                    checks,
+                    CAT,
+                    "cluster.ca_rotation",
+                    CheckStatus::Warn,
+                    format!("cannot parse CA rotation state: {e}"),
+                    Some("inspect <data-dir>/pki/ca-rotation-state.json"),
+                );
+            }
+        }
+    }
+
     // WAL integrity (read-only replay).
     let store_dir = storage_dir(data_dir);
     let wal = store_dir.join(tachyk_wal::WAL_FILENAME);

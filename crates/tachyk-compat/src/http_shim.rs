@@ -5645,8 +5645,13 @@ async fn dispatch_request(
             };
 
             if wants_table {
-                let table =
-                    build_table_response(page, list_rv, next_continue.as_deref(), remaining_count);
+                let table = build_table_response(
+                    Some(&meta.kind),
+                    page,
+                    list_rv,
+                    next_continue.as_deref(),
+                    remaining_count,
+                );
                 return json_value_response(StatusCode::OK, &table, version, keep_alive);
             }
 
@@ -5734,8 +5739,13 @@ async fn dispatch_request(
                             apply_schema_defaults(&mut obj, schema);
                         }
                         if accepts_table(accept_header.as_deref()) {
-                            let table =
-                                build_table_response(&[obj], store.status().revision, None, None);
+                            let table = build_table_response(
+                                Some(&meta.kind),
+                                &[obj],
+                                store.status().revision,
+                                None,
+                                None,
+                            );
                             return json_value_response(
                                 StatusCode::OK,
                                 &table,
@@ -5751,8 +5761,13 @@ async fn dispatch_request(
                         if let Some(ref schema) = crd_read_schema {
                             apply_schema_defaults(&mut obj, schema);
                         }
-                        let table =
-                            build_table_response(&[obj], store.status().revision, None, None);
+                        let table = build_table_response(
+                            Some(&meta.kind),
+                            &[obj],
+                            store.status().revision,
+                            None,
+                            None,
+                        );
                         return json_value_response(StatusCode::OK, &table, version, keep_alive);
                     }
                     if (crd_read_schema.is_some() || crd_version_override.is_some())
@@ -8914,6 +8929,12 @@ fn start_watch_stream(
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
+                // The client went away. Without this branch a watch that filters
+                // out every event (and did not ask for bookmarks) never tries to
+                // send, so its task and subscription stay alive forever.
+                () = tx.closed() => {
+                    break;
+                }
                 _ = ticker.tick(), if allow_bookmarks => {
                     if last_sent_rev > 0 {
                         let bm = build_bookmark_frame(&meta, last_sent_rev);
@@ -9453,6 +9474,70 @@ mod tests {
                 .any(|i| i["metadata"]["name"] == "kube-root-ca.crt")
         );
 
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn watch_task_ends_when_client_disconnects_without_bookmarks() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener_with_config(
+                listener,
+                store,
+                HttpShimConfig::default(),
+                async {
+                    let _ = rx.await;
+                },
+            )
+            .await;
+        });
+
+        // Watch pods without bookmarks, then disconnect before any pod event.
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        client
+            .write_all(
+                b"GET /api/v1/pods?watch=true HTTP/1.1
+Host: localhost
+
+",
+            )
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 1024];
+        let _ = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf)).await;
+        let (_, metrics) = http_req(addr, "GET", "/metrics", None).await;
+        assert!(
+            metrics.contains("tachyk_watch_active_streams 1"),
+            "{metrics}"
+        );
+        drop(client);
+
+        // Only unrelated writes happen afterwards, so the watch never sends a frame.
+        let (c, _) = http_req(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some(r#"{"metadata":{"name":"unrelated"},"data":{"k":"1"}}"#),
+        )
+        .await;
+        assert_eq!(c, 201);
+
+        let mut released = false;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let (_, metrics) = http_req(addr, "GET", "/metrics", None).await;
+            if metrics.contains("tachyk_watch_active_streams 0") {
+                released = true;
+                break;
+            }
+        }
+        assert!(released, "disconnected watch stream was not released");
         let _ = tx.send(());
         let _ = srv.await;
     }

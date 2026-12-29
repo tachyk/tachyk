@@ -26,6 +26,7 @@
   - `add_voter(node_id, raft_addr)`: commits a membership entry adding a voting peer, updates the active peer set and quorum calculation, and replicates log/snapshot state to the new node.
   - `remove_voter(node_id)`: commits a membership entry removing a voting peer (stepping down cleanly if the leader removes itself).
 - Updated peer lists are persisted durably in `RaftStorage` so restarted nodes rejoin with the latest cluster configuration.
+- When `tachyk serve` runs with `--tls-cert`, `--tls-key` and `--tls-client-ca`, all Raft connections (replication, forwarding, peer health probes and membership changes) require mTLS. Use global `--tls-ca`, `--tls-cert` and `--tls-key` with `tachyk join` and `tachyk leave` for such a cluster.
 
 ## 4. Durability & `InstallSnapshot` (`storage.rs`)
 
@@ -82,6 +83,14 @@ tachyk serve --listen 10.0.0.11:7443 --node-id 1 --raft-addr 10.0.0.11:7501 --pe
 tachyk serve --listen 10.0.0.12:7443 --node-id 2 --raft-addr 10.0.0.12:7501 --peers 1=10.0.0.11:7501,2=10.0.0.12:7501,3=10.0.0.13:7501 --failure-domain zone-b
 tachyk serve --listen 10.0.0.13:7443 --node-id 3 --raft-addr 10.0.0.13:7501 --peers 1=10.0.0.11:7501,2=10.0.0.12:7501,3=10.0.0.13:7501 --failure-domain zone-c
 ```
+
+### Terraform and OpenTofu
+
+The root module and provider modules in [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk)
+accept `control_plane_failure_domains`, a list with one domain per control-plane
+server, and `worker_failure_domain` for the worker pool. The
+`cloud-init-worker-join` module accepts `failure_domain`, which it passes to
+`tachyk join --failure-domain`.
 
 ### Placement rule
 

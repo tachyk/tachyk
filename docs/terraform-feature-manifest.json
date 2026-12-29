@@ -108,6 +108,18 @@
       "flags": []
     },
     {
+      "name": "kubeconfig",
+      "doc": "Render or refresh an admin kubeconfig using the active CA trust bundle (old+new during phase 1).",
+      "flags": [
+        { "flag": "--ca-dir", "doc": "PKI directory containing ca.crt, admin.crt, and admin.key (default: <data-dir>/pki)." },
+        { "flag": "--cell", "doc": "Refresh and print the standalone kubeconfig for a named Cell." },
+        { "flag": "--server", "doc": "Kubernetes API server URL to embed in the kubeconfig." },
+        { "flag": "--context", "doc": "Context and cluster name (default: tachyk)." },
+        { "flag": "--out", "doc": "Write the kubeconfig to a file instead of stdout." },
+        { "flag": "--merge", "doc": "Merge/update the context in-place inside --out instead of overwriting the whole file." }
+      ]
+    },
+    {
       "name": "spiffe",
       "doc": "Inspect SPIFFE workload identities and export the cluster SPIFFE trust bundle.",
       "flags": []
@@ -361,6 +373,11 @@
       "flags": []
     },
     {
+      "name": "maintenance",
+      "doc": "Maintenance windows and opt-in automatic upgrades (set, status, run-now, controller).",
+      "flags": []
+    },
+    {
       "name": "upgrade",
       "doc": "Zero-downtime rolling control-plane and worker upgrades (preflight, plan, apply, status, rollback).",
       "flags": []
@@ -458,9 +475,11 @@
       "name": "doctor",
       "doc": "Run host and cluster preflight and health diagnostics with remediation hints.",
       "flags": [
-        { "flag": "--format", "doc": "Output format: text | json." },
+        { "flag": "--format", "doc": "Output format: text | json (profiles also accept sarif)." },
         { "flag": "--api", "doc": "Kubernetes-compatible API base URL for live cluster checks (e.g. https://127.0.0.1:6443)." },
         { "flag": "--strict", "doc": "Exit non-zero on warnings as well as failures." },
+        { "flag": "--profile", "doc": "Run a named diagnostic profile instead of the default checks (available: hardening)." },
+        { "flag": "--fail-on", "doc": "With --profile: when to exit non-zero: fail (default), warn, or none." },
         { "flag": "--baseline", "doc": "Capture a JSON cluster health baseline snapshot and write it atomically to this path." },
         { "flag": "--compare", "doc": "Compare the live cluster against a baseline snapshot written by --baseline." },
         { "flag": "--allowlist", "doc": "With --compare: file with one regular expression per line matching finding IDs of known pre-existing failures." },

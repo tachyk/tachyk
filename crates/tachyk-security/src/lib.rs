@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod ca_rotation;
 pub mod certs;
 pub mod encryption;
 pub mod fips;
@@ -9,6 +10,16 @@ pub mod secret_signing;
 pub mod spiffe;
 
 pub use audit::AuditLogger;
+pub use ca_rotation::{
+    CA_ROTATION_STALE_SECS, CA_ROTATION_STATE_FILE, CLUSTER_CA_ROTATION_NODES_PREFIX,
+    CLUSTER_CA_ROTATION_STATE_KEY, CaCertSummary, CaRotationPhase, CaRotationState,
+    CaRotationStatusReport, LocalLeafStatus, NodeCaStatus, cell_ca_rotation_nodes_prefix,
+    cell_ca_rotation_state_key, cert_der_sha256_hex, combine_ca_bundles, complete_ca_rotation,
+    evaluate_loaded_node_ca_status, evaluate_node_ca_status, inspect_ca_rotation_status,
+    load_local_rotation_state, node_ca_status_key, parse_ca_bundle_pem, prepare_ca_rotation,
+    reissue_ca_rotation_leafs, remove_ca_from_bundle, save_local_rotation_state, start_ca_rotation,
+    verify_leaf_signed_by_ca,
+};
 pub use certs::{
     ClusterTlsBundle, GeneratedPodCertKeypair, IssuedPodCertificate, SecurityError,
     build_ca_client_tls_config, build_ca_mtls_client_tls_config, build_client_tls_config,
@@ -34,8 +45,9 @@ pub use oidc::{
 };
 pub use rbac::{PolicyRule, RbacEngine, Role, RoleBinding, Verb};
 pub use rotation::{
-    AutoRenewConfig, CertRotator, ReloadableCertResolver, build_reloadable_client_tls_config,
-    build_reloadable_server_tls_config,
+    AutoRenewConfig, CertRotator, ReloadableCertResolver, ReloadableClientCertVerifier,
+    ReloadableServerCertVerifier, build_reloadable_client_tls_config,
+    build_reloadable_optional_mtls_server_tls_config, build_reloadable_server_tls_config,
 };
 
 pub use spiffe::{
