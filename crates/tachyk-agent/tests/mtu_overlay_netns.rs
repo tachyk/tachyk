@@ -377,6 +377,17 @@ impl tachyk_net::overlay::OverlayExecutor for NamespaceExecutor {
     }
 }
 
+fn set_pod_mtu_all(mtu: u16) {
+    let m = mtu.to_string();
+    let (ka, kb) = pod_keys("test");
+    for (node, key) in [(NODE_A, ka), (NODE_B, kb)] {
+        let n = tachyk_agent::pod_netns::pod_netns_names(&key);
+        run_in(node, &["ip", "link", "set", &n.veth_host, "mtu", &m]).unwrap();
+        run_in(node, &["ip", "link", "set", "tachyk-br0", "mtu", &m]).unwrap();
+        run_in(&n.ns_name, &["ip", "link", "set", "eth0", "mtu", &m]).unwrap();
+    }
+}
+
 /// DF ping from pod-a to pod-b with an IP packet of exactly `packet_len` bytes.
 fn df_ping(packet_len: u16) -> bool {
     let payload = (packet_len - 28).to_string();
@@ -704,6 +715,74 @@ fn check_overlay(mode: MtuOverlayMode, dev: &str, port: &str, expected: u16) {
         assert_eq!(fragments, 0, "outer overlay packets were fragmented");
     }
     let _ = std::fs::remove_file(&capture_path);
+
+    // Regression: the previous fixed pod MTU of 1450 on a 1450-byte uplink.
+    // VXLAN refuses an overlay MTU above the parent MTU minus overhead, so the
+    // full-size DF packet is dropped. WireGuard accepts overlay MTU 1450 and
+    // fragments the encapsulated packet on the uplink instead.
+    set_pod_mtu_all(1450);
+    for ns in [NODE_A, NODE_B] {
+        let _ = run_in(ns, &["ip", "link", "set", dev, "mtu", "1450"]);
+    }
+    assert!(df_ping(84), "small packets still pass with pod MTU 1450");
+    let reg_path = std::env::temp_dir().join(format!("tkmtu-fixed-{}.txt", std::process::id()));
+    let reg_cap = if have("tcpdump") {
+        let file = std::fs::File::create(&reg_path).unwrap();
+        Command::new("ip")
+            .args([
+                "netns",
+                "exec",
+                NODE_A,
+                "tcpdump",
+                "--immediate-mode",
+                "-l",
+                "-n",
+                "-i",
+                "uplink0",
+                "ip",
+            ])
+            .stdout(file)
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+    } else {
+        None
+    };
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let passed = df_ping(1450);
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let mut fragments = 0usize;
+    if let Some(mut cap) = reg_cap {
+        let _ = cap.kill();
+        let _ = cap.wait();
+        let text = std::fs::read_to_string(&reg_path).unwrap_or_default();
+        // tcpdump prints a non-initial fragment without the UDP header as
+        // "ip-proto-17"; initial fragments are printed with "frag".
+        fragments = text
+            .lines()
+            .filter(|l| l.contains("frag ") || l.contains("ip-proto-17"))
+            .count();
+    }
+    let _ = std::fs::remove_file(&reg_path);
+    println!(
+        "{}: fixed pod MTU 1450 on 1450 uplink: full-size DF ping passed={passed}, outer fragments={fragments}",
+        mode.as_str()
+    );
+    assert!(
+        !passed || fragments > 0,
+        "with pod MTU 1450 a full-size packet must be dropped or fragmented on the uplink"
+    );
+    if mode == MtuOverlayMode::Wireguard {
+        assert!(
+            fragments > 0,
+            "WireGuard with overlay MTU 1450 must fragment the encapsulated packet"
+        );
+    } else {
+        assert!(
+            !passed,
+            "VXLAN with the fixed pod MTU 1450 must drop a full-size DF packet"
+        );
+    }
 
     drop(topo);
 }
