@@ -1,7 +1,7 @@
 use crate::model::{
     ClusterStatus, LogEntry, NodeId, PeerConfig, RaftCommand, RaftError, RaftSnapshot, Role,
 };
-use crate::rpc::{PeerTransport, RaftRpc, read_rpc_frame, write_rpc_frame};
+use crate::rpc::{PeerTransport, RaftRpc, RaftTlsConfig, read_rpc_frame, write_rpc_frame};
 use crate::storage::{HardState, RaftStorage};
 use bytes::Bytes;
 use parking_lot::Mutex as SyncMutex;
@@ -13,10 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tachyk_api::{BoxFuture, WriteBackend, kernel_tune};
-use tachyk_security::{KtlsComponent, KtlsMode, accept_maybe_ktls, prepare_server_config_for_ktls};
 use tachyk_store::Store;
 use tokio::sync::{mpsc, oneshot};
-use tokio_rustls::TlsAcceptor;
 
 #[derive(Debug, Clone)]
 pub struct RaftConfig {
@@ -33,12 +31,8 @@ pub struct RaftConfig {
     pub lease_duration_ms: u64,
     /// Maximum concurrent pipelined AppendEntries batches in flight from the leader.
     pub max_in_flight_appends: usize,
-    /// Optional server-side mTLS configuration for incoming Raft peer connections.
-    pub tls_server_config: Option<Arc<rustls::ServerConfig>>,
-    /// Optional client-side mTLS configuration for outgoing Raft peer connections.
-    pub tls_client_config: Option<Arc<rustls::ClientConfig>>,
     /// Linux kTLS offload mode for Raft mTLS peer connections (always Off in FIPS builds).
-    pub ktls_mode: KtlsMode,
+    pub ktls_mode: tachyk_security::KtlsMode,
 }
 
 impl RaftConfig {
@@ -114,6 +108,7 @@ pub struct RaftNode {
     proposal_rx: tokio::sync::Mutex<Option<mpsc::Receiver<PendingProposal>>>,
     /// Optional test hook: when true, drops all outgoing/incoming peer RPCs (simulates network partition).
     isolated: AtomicBool,
+    tls: Option<RaftTlsConfig>,
 }
 
 enum BatchFate {
@@ -124,6 +119,14 @@ enum BatchFate {
 
 impl RaftNode {
     pub fn open(cfg: RaftConfig, store: Arc<Store>) -> Result<Arc<Self>, RaftError> {
+        Self::open_with_tls(cfg, store, None)
+    }
+
+    pub fn open_with_tls(
+        cfg: RaftConfig,
+        store: Arc<Store>,
+        tls: Option<RaftTlsConfig>,
+    ) -> Result<Arc<Self>, RaftError> {
         let storage = RaftStorage::open(&cfg.data_dir)?;
         let initial_peers = storage
             .persisted_peers
@@ -131,9 +134,10 @@ impl RaftNode {
             .unwrap_or_else(|| cfg.peers.clone());
         let peer_pairs: Vec<(NodeId, SocketAddr)> =
             initial_peers.iter().map(|p| (p.id, p.raft_addr)).collect();
-        let transport = Arc::new(PeerTransport::new_with_tls(
+        let tls = tls.map(|t| t.with_ktls(cfg.ktls_mode));
+        let transport = Arc::new(PeerTransport::new_with_ktls(
             &peer_pairs,
-            cfg.tls_client_config.clone(),
+            tls.clone(),
             cfg.ktls_mode,
         ));
         let (proposal_tx, proposal_rx) = mpsc::channel(4096);
@@ -165,6 +169,7 @@ impl RaftNode {
             proposal_tx,
             proposal_rx: tokio::sync::Mutex::new(Some(proposal_rx)),
             isolated: AtomicBool::new(false),
+            tls,
         }))
     }
 
@@ -391,7 +396,14 @@ impl RaftNode {
                             };
                             let res = tokio::time::timeout(
                                 timeout,
-                                crate::rpc::send_one_shot_rpc(peer.raft_addr, &req, timeout),
+                                crate::rpc::send_one_shot_rpc_with_tls(
+                                    peer.raft_addr,
+                                    &req,
+                                    timeout,
+                                    node.tls
+                                        .as_ref()
+                                        .map(|t| (Arc::clone(&t.client_config), t.server_name.as_str())),
+                                ),
                             ).await;
                             if !matches!(res, Ok(Ok(RaftRpc::PreVoteResp { .. }))) {
                                 return;
@@ -452,6 +464,104 @@ impl RaftNode {
         } else {
             Ok(g.storage.snapshot_meta.last_included_index)
         }
+    }
+
+    async fn leader_read(&self, key: &[u8]) -> Result<Option<tachyk_store::Entry>, String> {
+        let index = self.linearizable_read().await.map_err(|e| e.to_string())?;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1000);
+        while self.applied_index() < index {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("leader did not apply committed entries in time".to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        if !self.is_leader() {
+            return Err(RaftError::NotLeader(self.inner.lock().leader_id).to_string());
+        }
+        self.store.get_checked(key).map_err(|e| e.to_string())
+    }
+
+    /// Reads a key from the current leader after confirming its leadership.
+    async fn consistent_read(&self, key: Bytes) -> Result<Option<tachyk_store::Entry>, String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+        let mut last_err = RaftError::NoLeader.to_string();
+        let req = RaftRpc::ForwardReadReq { key: key.clone() };
+        loop {
+            if self.isolated.load(Ordering::SeqCst) {
+                return Err(RaftError::NoQuorum.to_string());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(last_err);
+            }
+            let (role, leader_id) = {
+                let g = self.inner.lock();
+                (g.role, g.leader_id)
+            };
+            if role == Role::Leader {
+                match self.leader_read(&key).await {
+                    Ok(entry) => return Ok(entry),
+                    Err(e) => last_err = e,
+                }
+            } else if let Some(lid) = leader_id.filter(|&id| id != self.cfg.node_id) {
+                let timeout = remaining.min(Duration::from_millis(700));
+                match self.transport.send_rpc(lid, &req, timeout).await {
+                    Ok(RaftRpc::ForwardReadResp {
+                        ok: true, entry, ..
+                    }) => return Ok(entry),
+                    Ok(RaftRpc::ForwardReadResp { error, .. }) => last_err = error,
+                    Ok(_) => last_err = "unexpected response to forwarded read".to_string(),
+                    Err(e) => {
+                        // Leaders running an older release do not support forwarded reads.
+                        // A committed barrier write establishes the same ordering.
+                        if self.inner.lock().role != Role::Leader {
+                            return self.barrier_read(&key).await;
+                        }
+                        last_err = e.to_string();
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn barrier_read(&self, key: &[u8]) -> Result<Option<tachyk_store::Entry>, String> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let barrier = Bytes::from(format!(
+            "tachyk/system/read-barrier/{}-{}-{}-{}",
+            self.cfg.node_id,
+            std::process::id(),
+            nonce,
+            seq
+        ));
+        self.propose(
+            RaftCommand::Put {
+                key: barrier.clone(),
+                value: Bytes::from_static(b"1"),
+            },
+            false,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2000);
+        let result = loop {
+            if self.store.get(&barrier).is_some() {
+                break self.store.get_checked(key).map_err(|e| e.to_string());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break Err("node did not apply the read barrier in time".to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        let _ = self
+            .propose(RaftCommand::Delete { key: barrier }, false)
+            .await;
+        result
     }
 
     /// Proposes a Put or Delete command. If this node is the Leader, commits via Raft quorum;
@@ -558,79 +668,40 @@ impl RaftNode {
 
         // 1. Peer RPC server task
         let rpc_node = Arc::clone(&self);
+        let rpc_tls_acceptor = self
+            .tls
+            .as_ref()
+            .map(|t| tokio_rustls::TlsAcceptor::from(Arc::clone(&t.server_config)));
         let mut rpc_stop = stop_tx.subscribe();
         let conn_stop_tx = stop_tx.clone();
-        let ktls_mode = self.cfg.ktls_mode;
-        let tls_acceptor = self
-            .cfg
-            .tls_server_config
-            .as_ref()
-            .map(|cfg| TlsAcceptor::from(prepare_server_config_for_ktls(cfg, ktls_mode)));
         let rpc_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     biased;
                     _ = rpc_stop.recv() => break,
                     res = listener.accept() => {
-                        if let Ok((mut stream, _)) = res {
+                        if let Ok((stream, _)) = res {
                             kernel_tune::tune_tcp_stream(&stream);
                             let n = Arc::clone(&rpc_node);
-                            let mut conn_stop = conn_stop_tx.subscribe();
-                            let acc = tls_acceptor.clone();
+                            let acceptor = rpc_tls_acceptor.clone();
+                            let conn_stop = conn_stop_tx.subscribe();
                             tokio::spawn(async move {
-                                if let Some(acceptor) = acc {
-                                    let Ok(accepted) = accept_maybe_ktls(
-                                        &acceptor,
+                                if let Some(acc) = acceptor {
+                                    let Ok(accepted) = tachyk_security::accept_maybe_ktls(
+                                        &acc,
                                         stream,
-                                        ktls_mode,
-                                        KtlsComponent::RaftServer,
+                                        n.cfg.ktls_mode,
+                                        tachyk_security::KtlsComponent::RaftServer,
                                     )
                                     .await
                                     else {
                                         return;
                                     };
                                     let mut tls_stream = accepted.stream;
-                                    loop {
-                                        tokio::select! {
-                                            biased;
-                                            _ = conn_stop.recv() => break,
-                                            req = read_rpc_frame(&mut tls_stream) => {
-                                                match req {
-                                                    Ok(msg) => {
-                                                        if n.isolated.load(Ordering::SeqCst) {
-                                                            break;
-                                                        }
-                                                        let resp = n.handle_rpc(msg).await;
-                                                        if write_rpc_frame(&mut tls_stream, &resp).await.is_err() {
-                                                            break;
-                                                        }
-                                                    }
-                                                    Err(_) => break,
-                                                }
-                                            }
-                                        }
-                                    }
+                                    serve_peer_rpc_stream(n, &mut tls_stream, conn_stop).await;
                                 } else {
-                                    loop {
-                                        tokio::select! {
-                                            biased;
-                                            _ = conn_stop.recv() => break,
-                                            req = read_rpc_frame(&mut stream) => {
-                                                match req {
-                                                    Ok(msg) => {
-                                                        if n.isolated.load(Ordering::SeqCst) {
-                                                            break;
-                                                        }
-                                                        let resp = n.handle_rpc(msg).await;
-                                                        if write_rpc_frame(&mut stream, &resp).await.is_err() {
-                                                            break;
-                                                        }
-                                                    }
-                                                    Err(_) => break,
-                                                }
-                                            }
-                                        }
-                                    }
+                                    let mut plain = stream;
+                                    serve_peer_rpc_stream(n, &mut plain, conn_stop).await;
                                 }
                             });
                         }
@@ -1576,6 +1647,18 @@ impl RaftNode {
                     success: true,
                 }
             }
+            RaftRpc::ForwardReadReq { key } => match self.leader_read(&key).await {
+                Ok(entry) => RaftRpc::ForwardReadResp {
+                    ok: true,
+                    entry,
+                    error: String::new(),
+                },
+                Err(error) => RaftRpc::ForwardReadResp {
+                    ok: false,
+                    entry: None,
+                    error,
+                },
+            },
             RaftRpc::ForwardWriteReq { durable, cmd } => match self.propose(cmd, durable).await {
                 Ok((rev, drev)) => RaftRpc::ForwardWriteResp {
                     ok: true,
@@ -1819,6 +1902,13 @@ impl WriteBackend for RaftNode {
     fn cluster_status(&self) -> Option<String> {
         Some(self.status().format_summary())
     }
+
+    fn get_consistent(
+        &self,
+        key: Bytes,
+    ) -> BoxFuture<'_, Result<Option<tachyk_store::Entry>, String>> {
+        Box::pin(async move { self.consistent_read(key).await })
+    }
 }
 
 async fn futures_util_join_all<F, T>(futs: Vec<F>) -> Vec<T>
@@ -1837,4 +1927,33 @@ where
         }
     }
     out
+}
+
+async fn serve_peer_rpc_stream<S>(
+    node: Arc<RaftNode>,
+    stream: &mut S,
+    mut conn_stop: tokio::sync::broadcast::Receiver<()>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    loop {
+        tokio::select! {
+            biased;
+            _ = conn_stop.recv() => break,
+            req = read_rpc_frame(stream) => {
+                match req {
+                    Ok(msg) => {
+                        if node.isolated.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let resp = node.handle_rpc(msg).await;
+                        if write_rpc_frame(stream, &resp).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
 }

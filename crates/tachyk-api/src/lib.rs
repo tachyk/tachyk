@@ -24,11 +24,11 @@ pub use seccomp::{
 
 use bytes::{Buf, BytesMut};
 use protocol::{
-    FLAG_AT_REVISION, FLAG_DURABLE, FRAME_HEADER_LEN, Opcode, ProtocolError, RollbackApplyReq,
-    RollbackDeleteResp, RollbackNameReq, RollbackSaveReq, decode_entry_at, decode_get_at_rev_slice,
-    decode_list_resp, decode_put_payload, decode_snapshot_stats, decode_status, decode_watch_event,
-    decode_write_resp, encode_entry_into, encode_frame_bytes, encode_frame_into,
-    encode_get_at_rev_payload, encode_list_resp_into, encode_put_payload,
+    FLAG_AT_REVISION, FLAG_CONSISTENT, FLAG_DURABLE, FRAME_HEADER_LEN, Opcode, ProtocolError,
+    RollbackApplyReq, RollbackDeleteResp, RollbackNameReq, RollbackSaveReq, decode_entry_at,
+    decode_get_at_rev_slice, decode_list_resp, decode_put_payload, decode_snapshot_stats,
+    decode_status, decode_watch_event, decode_write_resp, encode_entry_into, encode_frame_bytes,
+    encode_frame_into, encode_get_at_rev_payload, encode_list_resp_into, encode_put_payload,
     encode_snapshot_stats_into, encode_status_into, encode_watch_event_into,
     encode_write_resp_into, read_frame_buffered, try_peek_frame, write_frame,
 };
@@ -132,6 +132,10 @@ pub trait WriteBackend: Send + Sync {
 
     fn cluster_status(&self) -> Option<String> {
         None
+    }
+
+    fn get_consistent(&self, _key: bytes::Bytes) -> BoxFuture<'_, Result<Option<Entry>, String>> {
+        Box::pin(async { Err("consistent reads are not supported by this backend".to_string()) })
     }
 }
 
@@ -477,6 +481,17 @@ async fn handle_connection<S>(
                                 }
                             }
                             Err(e) => Err(e.to_string()),
+                        }
+                    } else if (flags & FLAG_CONSISTENT) != 0 {
+                        match check_auth_bytes(security.as_ref(), &subject, Verb::Get, payload) {
+                            Ok(()) => match &write_backend {
+                                Some(wb) => {
+                                    wb.get_consistent(bytes::Bytes::copy_from_slice(payload))
+                                        .await
+                                }
+                                None => Ok(store.get(payload)),
+                            },
+                            Err(msg) => Err(msg),
                         }
                     } else {
                         match check_auth_bytes(security.as_ref(), &subject, Verb::Get, payload) {
@@ -1489,6 +1504,22 @@ impl Client {
 
     pub async fn get(&mut self, key: &[u8]) -> Result<Option<Entry>, ApiError> {
         let resp = self.roundtrip(Opcode::Get, 0, key).await?;
+        match resp.opcode {
+            Opcode::Ok => {
+                let mut pos = 0;
+                Ok(Some(decode_entry_at(&resp.payload, &mut pos)?))
+            }
+            Opcode::NotFound => Ok(None),
+            Opcode::Error => Err(ApiError::Server(
+                String::from_utf8_lossy(&resp.payload).into_owned(),
+            )),
+            other => Err(ApiError::UnexpectedOpcode(other)),
+        }
+    }
+
+    /// Reads a key with linearizable consistency from a replicated cluster.
+    pub async fn get_consistent(&mut self, key: &[u8]) -> Result<Option<Entry>, ApiError> {
+        let resp = self.roundtrip(Opcode::Get, FLAG_CONSISTENT, key).await?;
         match resp.opcode {
             Opcode::Ok => {
                 let mut pos = 0;

@@ -82,8 +82,6 @@ impl TestNode {
             max_batch_size: 128,
             lease_duration_ms: 60,
             max_in_flight_appends: 4,
-            tls_server_config: None,
-            tls_client_config: None,
             ktls_mode: tachyk_security::KtlsMode::Off,
         };
         let raft = RaftNode::open(cfg, Arc::clone(&store)).unwrap();
@@ -460,8 +458,6 @@ async fn leader_lease_read_fast_path_and_pipelined_parallel_appends() {
         max_batch_size: 64,
         lease_duration_ms: 500, // intentionally exceeds election_timeout_min_ms
         max_in_flight_appends: 4,
-        tls_server_config: None,
-        tls_client_config: None,
         ktls_mode: tachyk_security::KtlsMode::Off,
     };
     assert!(probe_cfg.effective_lease_duration() < Duration::from_millis(120));

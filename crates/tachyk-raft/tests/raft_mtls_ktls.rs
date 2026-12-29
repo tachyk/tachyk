@@ -63,11 +63,18 @@ async fn three_node_raft_mtls_with_ktls_auto_replicates() {
             max_batch_size: 64,
             lease_duration_ms: 75,
             max_in_flight_appends: 4,
-            tls_server_config: Some(Arc::clone(&server_tls)),
-            tls_client_config: Some(Arc::clone(&client_tls)),
             ktls_mode: KtlsMode::Auto,
         };
-        let node = RaftNode::open(cfg, Arc::clone(&store)).unwrap();
+        let node = RaftNode::open_with_tls(
+            cfg,
+            Arc::clone(&store),
+            Some(tachyk_raft::RaftTlsConfig {
+                server_config: Arc::clone(&server_tls),
+                client_config: Arc::clone(&client_tls),
+                server_name: "localhost".to_string(),
+            }),
+        )
+        .unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let bg = Arc::clone(&node);
         let handle = tokio::spawn(async move {
