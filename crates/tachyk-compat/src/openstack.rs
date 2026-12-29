@@ -537,7 +537,9 @@ impl KeystoneClient {
             builder = builder.add_root_certificate(cert);
         }
         if !config.verify {
-            builder = builder.danger_accept_invalid_certs(true);
+            return Err(OpenStackError::InvalidConfig(
+                "disabling TLS certificate verification (verify: false or OS_INSECURE) is not supported; configure a custom CA bundle with cacert or OS_CACERT instead".to_string(),
+            ));
         }
         let http = builder.build()?;
         Ok(Self {

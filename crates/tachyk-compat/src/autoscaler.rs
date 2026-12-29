@@ -720,6 +720,22 @@ systemctl enable --now tachyk-agent.service
     } else {
         ""
     };
+    // Nova metadata does not carry the Keystone region, so pass the pool region to the
+    // worker agent for the topology.kubernetes.io/region label.
+    let region_env_line = match pool
+        .openstack_region
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        Some(region) if pool.provider == CloudProviderKind::OpenStack => {
+            format!(
+                "Environment=TACHYK_OPENSTACK_REGION={}\n",
+                systemd_quote(region)?
+            )
+        }
+        _ => String::new(),
+    };
 
     let systemd_unit = format!(
         "[Unit]\n\
@@ -730,6 +746,7 @@ systemctl enable --now tachyk-agent.service
          [Service]\n\
          Type=simple\n\
          {env_file_line}\
+         {region_env_line}\
          ExecStart={exec_start}\n\
          Restart=always\n\
          RestartSec=3\n\

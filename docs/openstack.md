@@ -5,7 +5,7 @@ tachyk runs anywhere — any cloud, on-premises, bare metal, edge, or air-gapped
 ## What Opt-In OpenStack Integration Provides
 
 1. **Kubernetes Node Identity, Topology, and Addresses (`tachyk agent` / `tachyk join --cloud-provider openstack`)**
-   - Discovers instance metadata from OpenStack **config-drive** (preferred, mounted or local directory containing `openstack/latest/meta_data.json`) with automatic fallback to the OpenStack **metadata service** (`http://169.254.169.254/openstack/latest/meta_data.json` and EC2-compatible `local-ipv4` / `public-ipv4` endpoints).
+   - Discovers instance metadata from OpenStack **config-drive** (preferred, mounted or local directory containing `openstack/latest/meta_data.json`) with automatic fallback to the OpenStack **metadata service** (`http://169.254.169.254/openstack/latest/meta_data.json`). The flavor name and the local/public IPv4 addresses are read from the EC2-compatible `ec2/latest/meta-data.json` document (or the `local-ipv4` / `public-ipv4` endpoints), because Nova's `meta_data.json` does not include the flavor. Nova metadata does not carry the Keystone region either: set `TACHYK_OPENSTACK_REGION` or `OS_REGION_NAME` on the node, which autoscaler-provisioned OpenStack workers receive automatically from the pool's `openstack_region`.
    - Populates and preserves Kubernetes Node fields across node refreshes:
      - `spec.providerID`: `openstack:///<instance-uuid>` (matching the standard Kubernetes OpenStack cloud-provider triple-slash format)
      - `metadata.labels["topology.kubernetes.io/region"]` (when region metadata or `OS_REGION_NAME` is present)

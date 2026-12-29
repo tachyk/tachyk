@@ -7,6 +7,7 @@
 //! metadata service (`http://169.254.169.254/openstack/latest/meta_data.json`).
 
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -231,6 +232,43 @@ fn parse_valid_ip(raw: &str) -> Option<String> {
         .map(|ip| ip.to_string())
 }
 
+/// Reads the EC2-compatible `ec2/latest/meta-data.json` document that Nova writes to the
+/// config-drive (and serves from the metadata service). Unlike `openstack/latest/meta_data.json`,
+/// this document carries the flavor name (`instance-type`) and the local/public IPv4 addresses.
+fn apply_ec2_metadata_json(meta: &mut CloudNodeMetadata, raw: &str) {
+    let Ok(doc) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    if meta.instance_type.is_none()
+        && let Some(t) = doc.get("instance-type").and_then(Value::as_str)
+    {
+        let t = t.trim();
+        if !t.is_empty() {
+            meta.instance_type = Some(t.to_string());
+        }
+    }
+    if meta.zone.is_none()
+        && let Some(z) = doc
+            .pointer("/placement/availability-zone")
+            .and_then(Value::as_str)
+    {
+        let z = z.trim();
+        if !z.is_empty() {
+            meta.zone = Some(z.to_string());
+        }
+    }
+    if meta.internal_ip.is_none()
+        && let Some(ip) = doc.get("local-ipv4").and_then(Value::as_str)
+    {
+        meta.internal_ip = parse_valid_ip(ip);
+    }
+    if meta.external_ip.is_none()
+        && let Some(ip) = doc.get("public-ipv4").and_then(Value::as_str)
+    {
+        meta.external_ip = parse_valid_ip(ip);
+    }
+}
+
 /// Scans `/proc/mounts` for any mounted config-drive filesystem labeled `config-2` or `CONFIG-2`.
 fn mounted_config_drive_paths() -> Vec<PathBuf> {
     let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
@@ -276,7 +314,74 @@ fn read_config_drive_dir(
     {
         meta.internal_ip = parse_valid_ip(&raw_ip);
     }
+    if let Ok(raw_ec2) = std::fs::read_to_string(root.join("ec2/latest/meta-data.json")) {
+        apply_ec2_metadata_json(&mut meta, &raw_ec2);
+    }
     Some(Ok(meta))
+}
+
+/// Mount point used when tachyk mounts an unmounted OpenStack config-drive itself.
+const CONFIG_DRIVE_MOUNT_POINT: &str = "/run/tachyk/config-drive";
+
+/// Returns the config-drive block device exposed by udev, if present.
+fn config_drive_device() -> Option<PathBuf> {
+    for label in ["config-2", "CONFIG-2"] {
+        let p = PathBuf::from(format!("/dev/disk/by-label/{label}"));
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Locates the OpenStack config-drive: prefers an existing mount that contains
+/// `openstack/latest/meta_data.json`, otherwise mounts the `config-2` device read-only
+/// (cloud-init unmounts the config-drive after reading it, so it is usually not mounted
+/// by the time the node agent registers).
+fn locate_config_drive() -> Option<PathBuf> {
+    let own = PathBuf::from(CONFIG_DRIVE_MOUNT_POINT);
+    if own.join("openstack/latest/meta_data.json").is_file() {
+        return Some(own);
+    }
+    let device = config_drive_device()?;
+    let real_device = std::fs::canonicalize(&device).unwrap_or_else(|_| device.clone());
+    if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
+        for line in mounts.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(dev), Some(mnt)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if Path::new(dev) == real_device {
+                let mnt = PathBuf::from(mnt);
+                if mnt.join("openstack/latest/meta_data.json").is_file() {
+                    return Some(mnt);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::fs::create_dir_all(&own).is_err() {
+            return None;
+        }
+        let src = std::ffi::CString::new(real_device.to_string_lossy().as_bytes()).ok()?;
+        let dst = std::ffi::CString::new(CONFIG_DRIVE_MOUNT_POINT).ok()?;
+        let fstype = c"iso9660";
+        // SAFETY: all pointers are valid NUL-terminated C strings that live for the call.
+        let rc = unsafe {
+            libc::mount(
+                src.as_ptr(),
+                dst.as_ptr(),
+                fstype.as_ptr(),
+                libc::MS_RDONLY,
+                std::ptr::null(),
+            )
+        };
+        if rc == 0 && own.join("openstack/latest/meta_data.json").is_file() {
+            return Some(own);
+        }
+    }
+    None
 }
 
 /// Discovers OpenStack instance metadata: checks config-drive first, then falls back to
@@ -295,6 +400,11 @@ pub async fn discover_openstack_metadata(
         if let Some(res) = read_config_drive_dir(dir, opts.region_override.as_deref()) {
             return res;
         }
+    }
+    if let Some(dir) = locate_config_drive()
+        && let Some(res) = read_config_drive_dir(&dir, opts.region_override.as_deref())
+    {
+        return res;
     }
 
     // Fallback: Nova HTTP metadata service.
@@ -341,6 +451,16 @@ pub async fn discover_openstack_metadata(
         && let Ok(t) = r.text().await
     {
         meta.internal_ip = parse_valid_ip(&t);
+    }
+    if (meta.instance_type.is_none() || meta.internal_ip.is_none() || meta.external_ip.is_none())
+        && let Ok(r) = client
+            .get(format!("{base}/latest/meta-data.json"))
+            .send()
+            .await
+        && r.status().is_success()
+        && let Ok(t) = r.text().await
+    {
+        apply_ec2_metadata_json(&mut meta, &t);
     }
 
     Ok(meta)
@@ -577,5 +697,50 @@ mod tests {
         assert_eq!(meta.internal_ip.as_deref(), Some("10.0.0.42"));
         assert!(hits.load(Ordering::SeqCst) >= 1);
         srv.abort();
+    }
+    #[tokio::test]
+    async fn config_drive_ec2_meta_data_json_supplies_instance_type_and_addresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_dir = dir.path().join("openstack/latest");
+        std::fs::create_dir_all(&meta_dir).unwrap();
+        // Shape observed on a real Nova 2026.2 config-drive: no flavor or region fields.
+        std::fs::write(
+            meta_dir.join("meta_data.json"),
+            r#"{"uuid":"89f1df18-f23d-4f4f-b696-b7afe1682dbe","meta":{},"hostname":"w.novalocal","name":"w","availability_zone":"nova"}"#,
+        )
+        .unwrap();
+        let ec2_dir = dir.path().join("ec2/latest");
+        std::fs::create_dir_all(&ec2_dir).unwrap();
+        std::fs::write(
+            ec2_dir.join("meta-data.json"),
+            r#"{"local-ipv4":"10.0.0.3","public-ipv4":"","instance-type":"tachyk.small","placement":{"availability-zone":"nova"}}"#,
+        )
+        .unwrap();
+
+        let opts = OpenStackMetadataOptions {
+            config_drive_dirs: vec![dir.path().to_path_buf()],
+            metadata_base_url: "http://127.0.0.1:1".to_string(),
+            region_override: Some("RegionOne".to_string()),
+            http_timeout: Duration::from_millis(200),
+        };
+        let meta = discover_openstack_metadata(&opts).await.unwrap();
+        assert_eq!(
+            meta.provider_id.as_deref(),
+            Some("openstack:///89f1df18-f23d-4f4f-b696-b7afe1682dbe")
+        );
+        assert_eq!(meta.instance_type.as_deref(), Some("tachyk.small"));
+        assert_eq!(meta.internal_ip.as_deref(), Some("10.0.0.3"));
+        assert_eq!(meta.external_ip, None);
+        assert_eq!(meta.zone.as_deref(), Some("nova"));
+        assert_eq!(meta.region.as_deref(), Some("RegionOne"));
+
+        let mut labels = BTreeMap::new();
+        apply_cloud_metadata_to_labels(&meta, &mut labels);
+        assert_eq!(
+            labels
+                .get("node.kubernetes.io/instance-type")
+                .map(String::as_str),
+            Some("tachyk.small")
+        );
     }
 }
