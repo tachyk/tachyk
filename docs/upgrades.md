@@ -49,7 +49,7 @@ Plan ordering guarantees continuous availability:
 2. **Cell suspension (optional)**: when `--suspend-cell <name>` is passed (repeatable), puts each listed Cell to sleep via Auto-Sleep before mutating nodes.
 3. **Control-plane followers**: upgraded one at a time in ascending `node_id` order, waiting for API readiness and Raft log catch-up after each node.
 4. **Control-plane leader**: gracefully steps down leadership (`RaftNode::step_down()`) so an already-upgraded follower assumes leadership, then swaps, reloads, and probes the former leader.
-5. **Worker nodes**: upgraded one at a time in sorted name order — cordoned with `node.tachyk.dev/unschedulable=true:NoSchedule`, drained of scheduled pods, swapped and reloaded, probed for readiness, and uncordoned.
+5. **Worker nodes**: upgraded one at a time in sorted name order — cordoned (marking both native and Kubernetes Node `spec.unschedulable=true` + taints), drained of non-DaemonSet scheduled pods across both Kubernetes (`k8s/v1/pods/`) and native (`pods/`) stores so controllers reschedule them onto healthy nodes, swapped and reloaded, probed for readiness, and uncordoned.
 6. **Cell resume (optional)**: wakes all Cells suspended in step 2 once node rollout finishes (or automatically during rollback).
 
 Scope flags `--control-plane-only` and `--workers-only` restrict the plan or execution to one tier when desired.
