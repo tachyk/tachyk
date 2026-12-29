@@ -17,6 +17,19 @@ fn sh(cmd: &str) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
+fn sh_ok(cmd: &str) {
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .output()
+        .expect("run sh");
+    assert!(
+        out.status.success(),
+        "setup command failed: {cmd}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn stale_vxlan_state_from_previous_pod_cidr_is_removed() {
     if unsafe { libc::geteuid() } != 0 {
@@ -56,16 +69,26 @@ fn stale_vxlan_state_from_previous_pod_cidr_is_removed() {
         eprintln!("skipping: VXLAN devices are not supported by this kernel");
         return;
     }
-    sh(
+    // Previous life: this node owned 10.244.2.0/24. The bridge did not yet
+    // carry 10.244.1.1, so the peer route via 10.244.1.1 could be installed.
+    sh_ok("ip link add tachyk-vxlan0 type vxlan id 1 dstport 4789 nolearning");
+    sh_ok("ip link set tachyk-vxlan0 address 6e:74:0a:f4:02:00");
+    sh_ok("ip addr add 10.244.2.1/32 dev tachyk-vxlan0");
+    sh_ok("ip link set tachyk-vxlan0 up");
+    sh_ok("ip route replace 10.244.1.0/24 via 10.244.1.1 dev tachyk-vxlan0 onlink");
+    sh_ok("bridge fdb replace 6e:74:0a:f4:01:00 dev tachyk-vxlan0 dst 10.0.0.2 self");
+    // The node is later assigned 10.244.1.0/24, so the bridge gets 10.244.1.1
+    // and the old peer route now shadows the local pod bridge.
+    sh_ok(
         "ip link add tachyk-br0 type bridge && ip addr add 10.244.1.1/24 dev tachyk-br0 && ip link set tachyk-br0 up",
     );
-    // Previous life: this node owned 10.244.2.0/24 and reached 10.244.1.0/24 through a peer.
-    sh("ip link add tachyk-vxlan0 type vxlan id 1 dstport 4789 nolearning");
-    sh("ip link set tachyk-vxlan0 address 6e:74:0a:f4:02:00");
-    sh("ip addr add 10.244.2.1/32 dev tachyk-vxlan0");
-    sh("ip link set tachyk-vxlan0 up");
-    sh("ip route replace 10.244.1.0/24 via 10.244.1.1 dev tachyk-vxlan0 onlink");
-    sh("bridge fdb replace 6e:74:0a:f4:01:00 dev tachyk-vxlan0 dst 10.0.0.2 self");
+    let before = sh("ip route show");
+    assert!(
+        before
+            .lines()
+            .any(|l| l.starts_with("10.244.1.0/24") && l.contains("tachyk-vxlan0")),
+        "stale VXLAN route for the future local CIDR was not installed: {before}"
+    );
 
     let mut cfg = OverlayConfig::vxlan("gb296-w1", "10.0.0.3".parse().unwrap(), 1500);
     cfg.local_pod_cidr = Some("10.244.1.0/24".into());
