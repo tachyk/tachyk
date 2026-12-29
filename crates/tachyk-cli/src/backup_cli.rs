@@ -36,6 +36,9 @@ pub enum BackupCmd {
         /// Force S3 path-style addressing (default: enabled for custom endpoints, virtual-hosted for AWS).
         #[arg(long)]
         s3_path_style: bool,
+        /// PEM bundle with additional CA certificates trusted for HTTPS S3 endpoints (for example a private CA). Also honored from TACHYK_S3_CA_FILE.
+        #[arg(long, env = "TACHYK_S3_CA_FILE", value_name = "PEM")]
+        s3_ca_file: Option<PathBuf>,
         /// Protect the uploaded S3 object with Object Lock retention for this many days (requires a bucket created with Object Lock enabled).
         #[arg(long, value_name = "DAYS")]
         object_lock_days: Option<u32>,
@@ -62,6 +65,9 @@ pub enum BackupCmd {
         /// Force S3 path-style addressing.
         #[arg(long)]
         s3_path_style: bool,
+        /// PEM bundle with additional CA certificates trusted for HTTPS S3 endpoints (for example a private CA). Also honored from TACHYK_S3_CA_FILE.
+        #[arg(long, env = "TACHYK_S3_CA_FILE", value_name = "PEM")]
+        s3_ca_file: Option<PathBuf>,
         /// Output machine-readable JSON list.
         #[arg(long)]
         json: bool,
@@ -100,6 +106,9 @@ pub enum BackupCmd {
         /// Force S3 path-style addressing.
         #[arg(long)]
         s3_path_style: bool,
+        /// PEM bundle with additional CA certificates trusted for HTTPS S3 endpoints (for example a private CA). Also honored from TACHYK_S3_CA_FILE.
+        #[arg(long, env = "TACHYK_S3_CA_FILE", value_name = "PEM")]
+        s3_ca_file: Option<PathBuf>,
         /// Output machine-readable JSON summary.
         #[arg(long)]
         json: bool,
@@ -121,6 +130,7 @@ fn build_optional_s3_client(
     region: String,
     credentials_file: Option<&Path>,
     force_path_style: bool,
+    ca_file: Option<PathBuf>,
 ) -> Result<Option<S3Client>, Box<dyn std::error::Error>> {
     if !matches!(target, BackupTarget::S3(_)) {
         return Ok(None);
@@ -130,6 +140,7 @@ fn build_optional_s3_client(
         endpoint,
         region,
         force_path_style: if force_path_style { Some(true) } else { None },
+        ca_file,
         ..S3ClientConfig::default()
     };
     Ok(Some(S3Client::new(cfg, creds)?))
@@ -149,6 +160,7 @@ pub async fn run_backup_cmd(
             s3_region,
             s3_credentials_file,
             s3_path_style,
+            s3_ca_file,
             object_lock_days,
             object_lock_mode,
             json,
@@ -177,6 +189,7 @@ pub async fn run_backup_cmd(
                 s3_region,
                 s3_credentials_file.as_deref(),
                 s3_path_style,
+                s3_ca_file,
             )?;
             let encryption_key = match encrypt_key_file {
                 Some(p) => Some(BackupEncryptionKey::from_file(&p)?),
@@ -217,6 +230,7 @@ pub async fn run_backup_cmd(
             s3_region,
             s3_credentials_file,
             s3_path_style,
+            s3_ca_file,
             json,
         } => {
             let target = BackupTarget::parse(&location)?;
@@ -226,6 +240,7 @@ pub async fn run_backup_cmd(
                 s3_region,
                 s3_credentials_file.as_deref(),
                 s3_path_style,
+                s3_ca_file,
             )?;
             let items = list_backups(&target, s3_client.as_ref()).await?;
             if json {
@@ -261,6 +276,7 @@ pub async fn run_backup_cmd(
             s3_region,
             s3_credentials_file,
             s3_path_style,
+            s3_ca_file,
             json,
         } => {
             let target = BackupTarget::parse(&location)?;
@@ -270,6 +286,7 @@ pub async fn run_backup_cmd(
                 s3_region,
                 s3_credentials_file.as_deref(),
                 s3_path_style,
+                s3_ca_file,
             )?;
             let tiered = keep_last.is_some()
                 || keep_hourly.is_some()
@@ -333,6 +350,7 @@ pub async fn run_restore_cmd(
     s3_region: String,
     s3_credentials_file: Option<PathBuf>,
     s3_path_style: bool,
+    s3_ca_file: Option<PathBuf>,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let target = BackupTarget::parse(&source)?;
@@ -342,6 +360,7 @@ pub async fn run_restore_cmd(
         s3_region,
         s3_credentials_file.as_deref(),
         s3_path_style,
+        s3_ca_file,
     )?;
     let encryption_key = match encrypt_key_file {
         Some(p) => Some(BackupEncryptionKey::from_file(&p)?),

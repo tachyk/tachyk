@@ -293,6 +293,7 @@ async fn s3_encrypted_backup_list_prune_and_byte_for_byte_restore() {
         region: "eu-central-1".into(),
         force_path_style: Some(true),
         timeout: Duration::from_secs(10),
+        ..S3ClientConfig::default()
     };
     let s3 = S3Client::new(s3_cfg, creds).unwrap();
 
@@ -512,6 +513,7 @@ async fn s3_encrypted_backup_rejects_wrong_key_missing_key_and_tampered_cipherte
             region: "us-east-1".into(),
             force_path_style: Some(true),
             timeout: Duration::from_secs(10),
+            ..S3ClientConfig::default()
         },
         creds,
     )
@@ -592,6 +594,7 @@ async fn scheduled_backup_controller_updates_prometheus_metrics_and_enforces_ret
             region: "auto".into(),
             force_path_style: Some(true),
             timeout: Duration::from_secs(10),
+            ..S3ClientConfig::default()
         },
         bucket: "r2-dr".into(),
         prefix: "scheduled".into(),

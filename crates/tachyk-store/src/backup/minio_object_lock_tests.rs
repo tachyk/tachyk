@@ -90,6 +90,7 @@ fn client(endpoint: &str) -> S3Client {
             region: "us-east-1".into(),
             force_path_style: Some(true),
             timeout: Duration::from_secs(10),
+            ..S3ClientConfig::default()
         },
         S3Credentials::new(ACCESS_KEY, SECRET_KEY, None).unwrap(),
     )
@@ -426,6 +427,7 @@ async fn minio_scheduled_backups_apply_tiered_retention_and_object_lock() {
             region: "us-east-1".into(),
             force_path_style: Some(true),
             timeout: Duration::from_secs(10),
+            ..S3ClientConfig::default()
         },
         bucket: "sched".into(),
         prefix: "scheduled".into(),

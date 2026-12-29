@@ -294,6 +294,9 @@ enum Commands {
         /// Optional path to an S3 credentials file (JSON or INI/env KEY=VALUE format) for scheduled S3 backups.
         #[arg(long, env = "TACHYK_S3_CREDENTIALS_FILE")]
         s3_credentials_file: Option<PathBuf>,
+        /// PEM bundle with additional CA certificates trusted for the scheduled S3 backup endpoint over HTTPS (for example a private CA).
+        #[arg(long, env = "TACHYK_S3_BACKUP_CA_FILE", value_name = "PEM")]
+        s3_backup_ca_file: Option<PathBuf>,
         /// Enable cluster-wide strict multi-tenancy namespace isolation (blocks cross-namespace Service/DNS discovery and traffic by default and enforces baseline Pod Security Standards on tenant namespaces).
         #[arg(long, env = "TACHYK_MULTI_TENANCY_ISOLATION")]
         multi_tenancy_isolation: bool,
@@ -959,6 +962,9 @@ enum Commands {
         /// Force S3 path-style addressing.
         #[arg(long)]
         s3_path_style: bool,
+        /// PEM bundle with additional CA certificates trusted for HTTPS S3 endpoints (for example a private CA).
+        #[arg(long, env = "TACHYK_S3_CA_FILE", value_name = "PEM")]
+        s3_ca_file: Option<PathBuf>,
         /// Output machine-readable JSON summary.
         #[arg(long)]
         json: bool,
@@ -1287,6 +1293,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             s3_backup_object_lock_mode,
             s3_credentials_file,
             multi_tenancy_isolation,
+            s3_backup_ca_file,
             local_storage_path,
             enable_local_csi,
             audit_webhook_url,
@@ -2117,6 +2124,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                             endpoint: s3_backup_endpoint.clone(),
                             region: s3_backup_region.clone(),
                             force_path_style: None,
+                            ca_file: s3_backup_ca_file.clone(),
                             ..tachyk_store::backup::S3ClientConfig::default()
                         },
                         bucket: bucket.clone(),
@@ -3177,6 +3185,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             s3_region,
             s3_credentials_file,
             s3_path_style,
+            s3_ca_file,
             json,
         } => {
             if let Some(source) = source {
@@ -3189,6 +3198,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     s3_region,
                     s3_credentials_file,
                     s3_path_style,
+                    s3_ca_file,
                     json,
                 )
                 .await?;
