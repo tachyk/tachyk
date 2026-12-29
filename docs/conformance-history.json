@@ -27,6 +27,24 @@
       "total": 467,
       "failedTests": [],
       "skippedTests": []
+    },
+    {
+      "date": "2026-12-29 19:59 to 21:39",
+      "commit": "79d6b15625d29da7c3ca42aff97b956141b92da4",
+      "version": "development build (0.5.0)",
+      "infra": "3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay",
+      "passed": 463,
+      "failed": 4,
+      "skipped": 0,
+      "total": 467,
+      "failedTests": [
+        "[It] [sig-apps] Daemon set should rollback without unnecessary restarts [Conformance] [Serial]",
+        "[It] [sig-auth] Projected PodCertificate [FeatureGate:PodCertificateRequest] [FeatureGate:ClusterTrustBundle] [FeatureGate:ClusterTrustBundleProjection] should allow server and client pods to establish an mTLS connection [MinimumKubeletVersion:1.37] [Conformance]",
+        "[It] [sig-node] ImageVolume should succeed with pod and pull policy of Always [LinuxOnly] [MinimumKubeletVersion:1.35] [Conformance]",
+        "[It] [sig-scheduling] SchedulerPredicates validates that NodeSelector is respected if not matching [Conformance] [Serial]"
+      ],
+      "skippedTests": [],
+      "trigger": "manual"
     }
   ]
 }
