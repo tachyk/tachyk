@@ -845,6 +845,14 @@ async fn run_up(opts: DevTopFlags) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let t0 = Instant::now();
+
+    // Register the SIGTERM/Ctrl+C handlers before the API server starts and before the
+    // state file is written. `tachyk dev status` reports ready as soon as the state file
+    // exists and /readyz succeeds, which happens before this function reaches the point
+    // where it publishes ready=true. A SIGTERM sent in that window used to hit the default
+    // signal action, killing the process and skipping ephemeral cleanup.
+    let shutdown_signals = ShutdownSignals::install();
+
     let registry_dir = resolve_registry_dir(&opts.name, opts.explicit_data_dir.as_deref());
 
     if let Some(existing) = read_state(&registry_dir) {
@@ -1034,11 +1042,6 @@ async fn run_up(opts: DevTopFlags) -> Result<(), Box<dyn std::error::Error>> {
         0
     };
 
-    // Register the SIGTERM/Ctrl+C handlers before publishing readiness, so a
-    // SIGTERM sent as soon as `dev status` reports ready is handled gracefully
-    // instead of terminating the process with the default signal action.
-    let shutdown_signals = ShutdownSignals::install();
-
     state.ready = true;
     write_state(&state)?;
 
@@ -1105,6 +1108,8 @@ fn cleanup_on_exit(state: &DevState) {
 struct ShutdownSignals {
     #[cfg(unix)]
     sigterm: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigint: Option<tokio::signal::unix::Signal>,
 }
 
 impl ShutdownSignals {
@@ -1114,6 +1119,7 @@ impl ShutdownSignals {
             use tokio::signal::unix::{SignalKind, signal};
             Self {
                 sigterm: signal(SignalKind::terminate()).ok(),
+                sigint: signal(SignalKind::interrupt()).ok(),
             }
         }
         #[cfg(not(unix))]
@@ -1126,16 +1132,25 @@ impl ShutdownSignals {
         #[cfg(unix)]
         {
             let mut sigterm = self.sigterm;
+            let mut sigint = self.sigint;
+            let interrupt = async {
+                match sigint.as_mut() {
+                    Some(int) => {
+                        let _ = int.recv().await;
+                    }
+                    None => {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
+                }
+            };
             match sigterm.as_mut() {
                 Some(term) => {
                     tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {}
+                        () = interrupt => {}
                         _ = term.recv() => {}
                     }
                 }
-                None => {
-                    let _ = tokio::signal::ctrl_c().await;
-                }
+                None => interrupt.await,
             }
         }
         #[cfg(not(unix))]
