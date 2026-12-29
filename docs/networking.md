@@ -129,6 +129,8 @@ Overrides, available on `tachyk agent` and `tachyk join`:
 
 Both values must be between 68 and 65535. If an override is too large for the uplink, the agent logs a warning and `tachyk doctor` reports a warning for `network.pod_mtu`. External CNI plugins manage their own MTU.
 
+Measured on a live three-node OpenStack cluster with a 1442-byte uplink: tachyk selected 1392 bytes for VXLAN and 1382 bytes for WireGuard. In each mode, all six pod-to-pod paths passed full-size DF pings and 16 MiB transfers without fragmentation (see [OpenStack MTU verification](openstack.md#6-mtu)).
+
 Terraform and OpenTofu: the [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk) root module, provider modules, and cloud-init worker join module accept the optional variables `pod_mtu` and `overlay_mtu`. Both default to `null`, which keeps automatic detection.
 
 ## 8. Optional Node-to-Node WireGuard Auto-Mesh (`wg_mesh.rs`)

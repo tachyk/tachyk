@@ -210,7 +210,7 @@ On every tick, the controller:
 4. Uploads the ciphertext to S3 via SigV4 `PUT`.
 5. Prunes archives exceeding `--s3-backup-retention`.
 
-Scheduled backups accept the same tiered policy through `--s3-backup-keep-last`, `--s3-backup-keep-hourly`, `--s3-backup-keep-daily`, and `--s3-backup-keep-weekly`. When any of these is set, it replaces the count-based `--s3-backup-retention`. `--s3-backup-object-lock-days N` with `--s3-backup-object-lock-mode GOVERNANCE|COMPLIANCE` protects every scheduled upload with Object Lock retention, and the scheduled prune skips locked objects. All of these flags can also be set through the matching `TACHYK_S3_BACKUP_*` environment variables, and the Terraform module exposes them as variables.
+Scheduled backups accept the same tiered policy through `--s3-backup-keep-last`, `--s3-backup-keep-hourly`, `--s3-backup-keep-daily`, and `--s3-backup-keep-weekly`. When any of these is set, it replaces the count-based `--s3-backup-retention`. `--s3-backup-object-lock-days N` with `--s3-backup-object-lock-mode GOVERNANCE|COMPLIANCE` protects every scheduled upload with Object Lock retention, and the scheduled prune skips locked objects. All of these flags can also be set through the matching `TACHYK_S3_BACKUP_*` environment variables. The root module and all 18 provider modules in [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk) expose `s3_backup_keep_last`, `s3_backup_keep_hourly`, `s3_backup_keep_daily`, `s3_backup_keep_weekly`, `s3_backup_object_lock_days`, `s3_backup_object_lock_mode`, and `s3_backup_ca_file`.
 
 ### Prometheus Metrics
 
