@@ -1861,12 +1861,14 @@ dependencies = [
  "crc32fast",
  "libc",
  "parking_lot",
+ "rustls",
  "tachyk-api",
  "tachyk-store",
  "tachyk-wal",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
