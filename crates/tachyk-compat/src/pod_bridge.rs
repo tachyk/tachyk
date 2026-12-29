@@ -4922,7 +4922,6 @@ pub(crate) fn spawn_native_pod_status_projector(
 ) -> oneshot::Sender<()> {
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
     let mut watch_pods = store.watch(PODS_PREFIX.to_vec());
-    let mut watch_k8s_pods = store.watch(b"k8s/v1/pods/".to_vec());
     let mut watch_containers = store.watch(POD_CONTAINERS_PREFIX.as_bytes().to_vec());
     tokio::spawn(async move {
         let mut deadline_tick = tokio::time::interval(std::time::Duration::from_millis(500));
@@ -4944,26 +4943,6 @@ pub(crate) fn spawn_native_pod_status_projector(
                     }
                     if stale_tick_count.is_multiple_of(4) {
                         evict_pods_on_stale_nodes(&store, &endpoint_registry, &token_signer, api_port);
-                    }
-                }
-                res = watch_k8s_pods.recv() => {
-                    let Ok(ev) = res else {
-                        continue;
-                    };
-                    if ev.kind == WatchEventKind::Delete
-                        && let Ok(k) = std::str::from_utf8(&ev.key)
-                        && let Some(rest) = k.strip_prefix("k8s/v1/pods/")
-                        && let Some((ns, _name)) = rest.split_once('/')
-                    {
-                        let ts = now_rfc3339();
-                        crate::policy_resources::reconcile_pdbs_in_namespace(&store, ns);
-                        crate::controllers::reconcile_rc_and_rs_in_namespace(
-                            &store,
-                            &endpoint_registry,
-                            ns,
-                            &ts,
-                        );
-                        schedule_pending_pods(&store, &token_signer, api_port);
                     }
                 }
                 res = watch_pods.recv() => {
@@ -4996,26 +4975,40 @@ pub(crate) fn spawn_native_pod_status_projector(
                         && let Ok(k) = std::str::from_utf8(&ev.key)
                         && let Some(rest) = k.strip_prefix("pods/")
                         && let Some((ns, name)) = rest.split_once('/')
-                        && let Some(k8s_pod) =
-                            mark_k8s_pod_failed_on_native_delete(&store, ns, name)
                     {
                         let ts = now_rfc3339();
-                        crate::networking::on_pod_changed(
-                            &store,
-                            &endpoint_registry,
-                            ns,
-                            &k8s_pod,
-                            &ts,
-                        );
-                        crate::policy_resources::reconcile_pdbs_in_namespace(&store, ns);
-                        crate::controllers::reconcile_on_pod_event(
-                            &store,
-                            &endpoint_registry,
-                            ns,
-                            &k8s_pod,
-                            &ts,
-                        );
-                        schedule_pending_pods(&store, &token_signer, api_port);
+                        if let Some(k8s_pod) =
+                            mark_k8s_pod_failed_on_native_delete(&store, ns, name)
+                        {
+                            crate::networking::on_pod_changed(
+                                &store,
+                                &endpoint_registry,
+                                ns,
+                                &k8s_pod,
+                                &ts,
+                            );
+                            crate::policy_resources::reconcile_pdbs_in_namespace(&store, ns);
+                            crate::controllers::reconcile_on_pod_event(
+                                &store,
+                                &endpoint_registry,
+                                ns,
+                                &k8s_pod,
+                                &ts,
+                            );
+                            schedule_pending_pods(&store, &token_signer, api_port);
+                        } else if store
+                            .get(format!("k8s/v1/pods/{ns}/{name}").as_bytes())
+                            .is_none()
+                        {
+                            crate::policy_resources::reconcile_pdbs_in_namespace(&store, ns);
+                            crate::controllers::reconcile_rc_and_rs_in_namespace(
+                                &store,
+                                &endpoint_registry,
+                                ns,
+                                &ts,
+                            );
+                            schedule_pending_pods(&store, &token_signer, api_port);
+                        }
                     }
                 }
                 res = watch_containers.recv() => {
