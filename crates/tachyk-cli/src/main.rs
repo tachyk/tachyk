@@ -3009,6 +3009,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     fail_on: fail_on.unwrap_or_else(|| "fail".to_string()),
                     data_dir: explicit_data_dir(&cli.data_dir),
                     api,
+                    tls_ca: cli.tls_ca.clone(),
                 })
                 .await?;
                 return Ok(());
