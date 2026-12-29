@@ -245,6 +245,29 @@ enum Commands {
         /// Path to a 256-bit encryption key file for client-side AEAD encryption of scheduled S3 backups.
         #[arg(long, env = "TACHYK_S3_BACKUP_ENCRYPTION_KEY_FILE")]
         s3_backup_encryption_key_file: Option<PathBuf>,
+        /// Tiered retention for scheduled S3 backups: always keep the N newest backups (replaces --s3-backup-retention when any tiered flag is set).
+        #[arg(long, env = "TACHYK_S3_BACKUP_KEEP_LAST")]
+        s3_backup_keep_last: Option<usize>,
+        /// Tiered retention for scheduled S3 backups: keep the newest backup in each of the N most recent UTC hours that have a backup.
+        #[arg(long, env = "TACHYK_S3_BACKUP_KEEP_HOURLY")]
+        s3_backup_keep_hourly: Option<usize>,
+        /// Tiered retention for scheduled S3 backups: keep the newest backup in each of the N most recent UTC days that have a backup.
+        #[arg(long, env = "TACHYK_S3_BACKUP_KEEP_DAILY")]
+        s3_backup_keep_daily: Option<usize>,
+        /// Tiered retention for scheduled S3 backups: keep the newest backup in each of the N most recent ISO weeks (Monday 00:00 UTC) that have a backup.
+        #[arg(long, env = "TACHYK_S3_BACKUP_KEEP_WEEKLY")]
+        s3_backup_keep_weekly: Option<usize>,
+        /// Protect each scheduled S3 backup with Object Lock retention for this many days (requires a bucket created with Object Lock enabled).
+        #[arg(long, env = "TACHYK_S3_BACKUP_OBJECT_LOCK_DAYS", value_name = "DAYS")]
+        s3_backup_object_lock_days: Option<u32>,
+        /// Object Lock retention mode for scheduled S3 backups: GOVERNANCE or COMPLIANCE.
+        #[arg(
+            long,
+            env = "TACHYK_S3_BACKUP_OBJECT_LOCK_MODE",
+            default_value = "GOVERNANCE",
+            requires = "s3_backup_object_lock_days"
+        )]
+        s3_backup_object_lock_mode: String,
         /// Optional path to an S3 credentials file (JSON or INI/env KEY=VALUE format) for scheduled S3 backups.
         #[arg(long, env = "TACHYK_S3_CREDENTIALS_FILE")]
         s3_credentials_file: Option<PathBuf>,
@@ -1176,6 +1199,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             s3_backup_interval,
             s3_backup_retention,
             s3_backup_encryption_key_file,
+            s3_backup_keep_last,
+            s3_backup_keep_hourly,
+            s3_backup_keep_daily,
+            s3_backup_keep_weekly,
+            s3_backup_object_lock_days,
+            s3_backup_object_lock_mode,
             s3_credentials_file,
             multi_tenancy_isolation,
             local_storage_path,
@@ -1901,6 +1930,36 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         Some(p) => Some(tachyk_store::backup::BackupEncryptionKey::from_file(p)?),
                         None => None,
                     };
+                    let tiered = s3_backup_keep_last.is_some()
+                        || s3_backup_keep_hourly.is_some()
+                        || s3_backup_keep_daily.is_some()
+                        || s3_backup_keep_weekly.is_some();
+                    let s3_backup_retention_policy = if tiered {
+                        let policy = tachyk_store::backup::RetentionPolicy {
+                            keep_last: s3_backup_keep_last,
+                            keep_hourly: s3_backup_keep_hourly,
+                            keep_daily: s3_backup_keep_daily,
+                            keep_weekly: s3_backup_keep_weekly,
+                        };
+                        policy.validate()?;
+                        Some(policy)
+                    } else {
+                        None
+                    };
+                    let s3_backup_object_lock = match s3_backup_object_lock_days {
+                        Some(days) if days > 0 => Some((
+                            tachyk_store::backup::ObjectLockMode::parse(
+                                &s3_backup_object_lock_mode,
+                            )?,
+                            days,
+                        )),
+                        Some(_) => {
+                            return Err(
+                                "--s3-backup-object-lock-days must be greater than zero".into()
+                            );
+                        }
+                        None => None,
+                    };
                     let schedule_cfg = tachyk_store::backup::BackupScheduleConfig {
                         s3: tachyk_store::backup::S3ClientConfig {
                             endpoint: s3_backup_endpoint.clone(),
@@ -1912,6 +1971,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         prefix: s3_backup_prefix.clone(),
                         interval,
                         retention: s3_backup_retention,
+                        retention_policy: s3_backup_retention_policy,
+                        object_lock: s3_backup_object_lock,
                         encryption_key,
                         cipher: tachyk_store::backup::BackupCipher::Aes256Gcm,
                         credentials,
