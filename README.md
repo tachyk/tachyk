@@ -25,7 +25,7 @@ State lives in memory and is made durable by an async group-commit WAL on
 - OCI runtime support (`crun`, `runc`) with a pure-Rust `composefs`/`EROFS` content-addressed image store (`--image-store auto|composefs|overlayfs`, SHA-256 deduplication, `fs-verity`, automatic `overlayfs` fallback), built-in OCI Distribution v2 pull-through registry mirror (`tachyk registry serve`, `--registry-mirror`, `--offline`, and air-gapped `tachyk image export`/`import` bundles), standard volumes, CSI lifecycle, `initContainers`, probes, `logs`/`exec`/`port-forward`, `NetworkPolicy`, Gateway API, and eBPF `SOCKMAP` dataplane
 - Advanced scheduler constraints: node/pod affinities, `PreferNoSchedule` taints, topology spread, and GPU resource accounting (`nvidia.com/gpu`, `amd.com/gpu`)
 - Horizontal Pod Autoscaling & Cluster Node Autoscaler: active `HorizontalPodAutoscaler` reconciler (`autoscaling/v1`/`v2`, `metrics.k8s.io/v1beta1`) plus a pure-Rust cloud Node Autoscaler (`tachyk autoscaler`) with blank-OS Cloud-Init bootstrapping, Hetzner Cloud provisioning, and cooldown-based cordon/drain/scale-down
-- Pod networking: built-in `tachyk-net` (`--cni=builtin`, default) with deterministic IPAM, pure-Rust `AF_NETLINK` VXLAN/WireGuard overlays (`--overlay-mode vxlan|wireguard`) with optional node-to-node WireGuard auto-mesh and NAT relay fallback (`--wg-auto-mesh`, `--wg-relay`), atomic `nf_tables` service proxy, eBPF `SOCKMAP`/`SK_MSG` (`--sockmap`), eBPF ClusterIP/NodePort LB (`--ebpf-lb`), opt-in XDP NodePort/ClusterIP ingress fast path (`tachyk net --xdp-nodeport [--xdp-iface <iface>]`, native/generic detection with proxy fallback), eBPF TCX/TC/cgroup `NetworkPolicy` (`--ebpf-policy`), Kubernetes DNS 1.1.0 / CoreDNS-compatible in-memory UDP+TCP DNS (EDNS0, dual-stack, stub domains, hot-reloaded ConfigMap, LRU+TTL cache), `NetworkPolicy`, and Gateway API, or Bring-Your-Own-CNI (`--cni=external`) with full CNI 1.0.0 `.conflist` chaining for Cilium, Calico (BGP), Flannel, and Multus/SR-IOV (see [Networking](docs/networking.md))
+- Pod networking: built-in `tachyk-net` (`--cni=builtin`, default) with deterministic IPAM, pure-Rust `AF_NETLINK` VXLAN/WireGuard overlays (`--overlay-mode vxlan|wireguard`) with optional node-to-node WireGuard auto-mesh and NAT relay fallback (`--wg-auto-mesh`, `--wg-relay`), atomic `nf_tables` service proxy, eBPF `SOCKMAP`/`SK_MSG` (`--sockmap`), eBPF ClusterIP/NodePort LB (`--ebpf-lb`), automatic pod and overlay [MTU sizing](docs/networking.md#pod-and-overlay-mtu) from the uplink MTU (overrides: `--pod-mtu`, `--overlay-mtu`), opt-in XDP NodePort/ClusterIP ingress fast path (`tachyk net --xdp-nodeport [--xdp-iface <iface>]`, native/generic detection with proxy fallback), eBPF TCX/TC/cgroup `NetworkPolicy` (`--ebpf-policy`), Kubernetes DNS 1.1.0 / CoreDNS-compatible in-memory UDP+TCP DNS (EDNS0, dual-stack, stub domains, hot-reloaded ConfigMap, LRU+TTL cache), `NetworkPolicy`, and Gateway API, or Bring-Your-Own-CNI (`--cni=external`) with full CNI 1.0.0 `.conflist` chaining for Cilium, Calico (BGP), Flannel, and Multus/SR-IOV (see [Networking](docs/networking.md))
 - Encryption at rest: per-secret envelope encryption (AES-256-GCM / ChaCha20-Poly1305) for Kubernetes `Secret` objects with resource-bound AAD, Kubernetes `EncryptionConfiguration` YAML/JSON, KMS v2 Unix socket provider, zero-downtime `tachyk secrets rotate` CLI, plus WAL/snapshot KMS encryption (Vault Transit, cloud KMS, PKCS#11 HSM)
 - Storage and log limits (`/log` `limitBytes`, PV/PVC status, `fsGroup`, shared `emptyDir`), scheduling predicates, `LimitRange` defaulting and preemption, and `metrics.k8s.io/v1beta1` node and pod resource metrics
 - mTLS (TLS 1.3 via `aws-lc-rs`) with automatic certificate hot-rotation (`CertRotator`), optional FIPS 140-3 build profiles (`--features fips` / `--features fips-module`), K8s RBAC, Linux Landlock (`--landlock`) + Seccomp-BPF (`--seccomp`) self-sandboxing, pure-Rust cgroup v2 enforcement, Prometheus `/metrics`, Cosign/SLSA signed releases, and a read-only `tachyk OS` UKI + `composefs` appliance (`appliance/`)
@@ -186,6 +186,20 @@ Notes on Batch 1:
 - The k0s bootstrap times were reconstructed from server logs. The Talos timer excludes writing the Talos image to disk. KubeOne bootstrap includes package installation, kubeadm init and Canal.
 - All results are single-node and do not describe multi-node scheduling or control plane high availability.
 
+### Service networking: iptables, nf_tables, and XDP + TCX
+
+End-to-end measurement on two dedicated-CPU `ccx23` servers running Linux 6.8, with 0% packet loss:
+
+| Datapath | UDP packets/s | UDP p99 | TCP requests/s |
+| --- | ---: | ---: | ---: |
+| `iptables` | 16,768 | 342.4 µs | 17,737 |
+| `nf_tables` | 18,832 | 306.0 µs | 19,929 |
+| XDP + TCX | 17,726 | 298.2 µs | 18,179 |
+
+XDP + TCX forwarded 5.7% more UDP packets per second than `iptables` and had the lowest UDP p99 latency of the three. `nf_tables` had the highest UDP and TCP throughput. XDP + TCX is opt-in with `tachyk net --xdp-nodeport`.
+
+In a separate single-core `BPF_PROG_TEST_RUN` microbenchmark on a dedicated-CPU Hetzner `ccx23` (Linux 6.8.0-163-generic), with one fresh packet per call, IPv4 TCP ClusterIP DNAT took 572.49 ns/packet and passing an unmatched IPv4 TCP packet took 184.30 ns/packet (median of five runs of 100,000 iterations per path; excludes syscall overhead). See [Networking](docs/networking.md) for details.
+
 ## Quickstart
 
 ```sh
@@ -230,6 +244,9 @@ tachyk serve --node-id 1 --raft-addr 10.0.0.1:7400 --peers 1=10.0.0.1:7400,2=10.
 tachyk serve --node-id 2 --raft-addr 10.0.0.2:7400 --peers 1=10.0.0.1:7400,2=10.0.0.2:7400,3=10.0.0.3:7400
 tachyk serve --node-id 3 --raft-addr 10.0.0.3:7400 --peers 1=10.0.0.1:7400,2=10.0.0.2:7400,3=10.0.0.3:7400
 ```
+
+Add `--failure-domain <domain>` to each server and joining node to record its zone.
+See [failure domains and voter placement](docs/raft-ha.md#7-failure-domains-and-voter-placement).
 
 Deploy with Terraform or OpenTofu:
 
@@ -311,18 +328,19 @@ cargo xtask docs-check  # documentation drift gate
 - [Local Development and CI (`tachyk dev`)](docs/local-dev.md) (zero-config local cluster lifecycle, `--apply`, `--detach`, `--ephemeral`, and GitHub Actions usage)
 - [Kubernetes 1.38 API Conformance](docs/conformance.md) (58/58 live HTTP/1.1 + HTTP/2 API checks, `hydrophone` runner instructions)
 - [Store and WAL](docs/store-and-wal.md)
-- [Raft High Availability](docs/raft-ha.md)
+- [Raft High Availability](docs/raft-ha.md) (Raft clusters, failure-domain placement with `--failure-domain`, and `tachyk status --format json`)
 - [Multi-Cluster DR Federation](docs/dr-federation.md) (`tachyk dr init|replicate|status|failover|failback|fence` with monotonic split-brain fencing epochs, encrypted S3/direct replication, RPO lag tracking, and Prometheus metrics)
 - [Zero-Downtime Rolling Upgrades](docs/upgrades.md) (`tachyk upgrade plan`, `apply`, `status`, and `rollback` with automatic rollback)
 - [GitOps Compatibility (Argo CD, Flux, and Helm)](docs/gitops.md)
 - [Helm Compatibility Matrix](docs/helm-compatibility.md) (Top-20 Helm charts installed, verified, and uninstalled with real Helm against live `tachyk` API servers by `cargo xtask helm-matrix`)
 - [Scheduler](docs/scheduler.md)
-- [Networking](docs/networking.md)
+- [Networking](docs/networking.md) (automatic pod and overlay MTU, VXLAN and WireGuard, XDP + TCX service fast path)
+- [Deploying on OpenStack](docs/openstack.md) (virtual machines, security groups, cloud-init, MTU, backups, and volumes)
 - [Pod-to-Pod mTLS and SPIFFE Workload Identity](docs/spiffe-mtls.md) (built-in SPIFFE CA, automatic `/var/run/secrets/spiffe.io` X.509-SVID & JWT-SVID projection, atomic pre-half-TTL rotation, and TLS 1.3 mTLS verifiers)
 - [Gateway API L7 Ingress and ACME TLS](docs/gateway-api-acme.md) (built-in HTTP/1.1, HTTP/2, TLS SNI, WebSocket reverse proxy and automatic RFC 8555 ACME / Let's Encrypt TLS)
 - [Built-in Local-Path CSI and VolumeSnapshots](docs/storage.md)
 - [Node Agent and Runtime](docs/node-agent.md)
-- [Node Problem Detector and Automatic Node Remediation](docs/node-health-remediation.md) (built-in host/kernel/runtime/pressure monitoring, K8s `NodeCondition` + `Event` emission, PDB/Raft-quorum/max-unavailable/cooldown-guarded cordon -> drain -> self-heal -> cloud replacement)
+- [Node Problem Detector and Automatic Node Remediation](docs/node-health-remediation.md) (built-in host/kernel/runtime/pressure monitoring, K8s `NodeCondition` + `Event` emission, PDB/Raft-quorum/max-unavailable/cooldown-guarded cordon -> drain -> self-heal -> cloud replacement, safety brake that pauses remediation during mass node loss, Raft quorum loss, or control-plane partitions)
 - [OCI Registry Mirror and Air-Gap Image Bundles](docs/registry-mirror.md)
 - [Zero-Config NVIDIA CDI & GPU Scheduling](docs/gpu.md) (pure-Rust CDI spec parser, host GPU auto-detection, MIG profile discovery, time-slicing, OCI runtime injection, and Prometheus metrics)
 - [Autoscaling (Pod HPA and Cluster Node Autoscaler)](docs/autoscaling.md)
@@ -335,7 +353,7 @@ cargo xtask docs-check  # documentation drift gate
 - [Named Snapshots, Diff, and Atomic Rollback (`tachyk rollback`)](docs/rollback.md) (point-in-time named snapshots with CRC32 + SHA-256 integrity verification, `--prefix`/`--namespace` scoping, live diff, monotonic-revision atomic restore with watch events, automatic safety backups, and Prometheus metrics)
 - [SIEM Audit Log Streaming](docs/audit-streaming.md) (Kubernetes `audit.k8s.io/v1` policy engine, automatic Secret/token redaction, and pure-Rust Webhook, OpenTelemetry OTLP/HTTP, and S3 SigV4 JSONL sinks)
 - [OIDC / SSO Authentication and RBAC Mapping](docs/oidc-sso.md) (`kubelogin`, Entra ID, Okta, Keycloak, GitHub OIDC, JWKS key rotation, and RBAC group bindings)
-- [Diagnostics (`tachyk doctor`, `tachyk support-bundle`)](docs/diagnostics.md) (host and cluster preflight checks with remediation hints, anonymized deterministic support bundles with secret redaction)
+- [Diagnostics (`tachyk doctor`, `tachyk support-bundle`)](docs/diagnostics.md) (host and cluster preflight checks with remediation hints, hardening and compliance profile `--profile hardening` with CIS Kubernetes Benchmark mappings and SARIF output, anonymized deterministic support bundles with secret redaction)
 - [Observability](docs/observability.md) (Prometheus `/metrics` reference, Grafana dashboards in [`dashboards/`](dashboards/README.md), and CI/CD templates)
 - [Defensive Security CI](docs/defensive-security-ci.md) (dependency audit, fuzz smoke, API auth and contract fuzzing, hardening regression tests, Kubescape, and kube-bench on every product change)
 - [Linux Kernel Tuning](docs/kernel-tuning.md)

@@ -102,6 +102,35 @@ tachyk join --url 10.0.0.10:7443 --cni=external \
   --cni-bin-dir /opt/cni/bin
 ```
 
+### Pod and Overlay MTU
+
+On startup, `tachyk agent` and `tachyk join` with the built-in CNI determine the uplink MTU:
+
+1. The interface set with `--overlay-interface`, if any.
+2. Otherwise, the route toward the control plane or the interface holding the node address, falling back to the default route.
+3. Once overlay peers are discovered, the routes toward those peers. If peers are reached through uplinks with different MTUs, the smallest resulting MTU is used.
+
+The encapsulation overhead is subtracted from that MTU:
+
+| Overlay | IPv4 underlay | IPv6 underlay |
+| --- | ---: | ---: |
+| VXLAN | 50 | 70 |
+| WireGuard | 60 | 80 |
+| none | 0 | 0 |
+
+These overheads follow the Linux kernel: [VXLAN](https://github.com/torvalds/linux/blob/master/include/net/vxlan.h) accounts for the outer IP header, UDP, VXLAN, and the inner Ethernet header, and the [WireGuard driver](https://github.com/torvalds/linux/blob/master/drivers/net/wireguard/device.c) accounts for 32 bytes of WireGuard data header and authentication tag plus UDP and IP headers. The WireGuard driver reserves space for IPv6 by default; tachyk uses the size of the underlay address family actually used.
+
+The result is applied to pod `eth0`, both ends of each pod veth pair, `tachyk-br0`, and `tachyk-vxlan0` or `tachyk-wg0`, including existing pods when the agent restarts. If no uplink can be detected, tachyk assumes 1500 bytes. The agent writes the decision to its log with the prefix `mtu:`.
+
+Overrides, available on `tachyk agent` and `tachyk join`:
+
+- `--pod-mtu <bytes>` (`TACHYK_POD_MTU`): sets the MTU of pod interfaces, veth pairs, and the pod bridge.
+- `--overlay-mtu <bytes>` (`TACHYK_OVERLAY_MTU`): sets the MTU of the overlay device. Unless `--pod-mtu` is also set, the pod MTU uses the same value.
+
+Both values must be between 68 and 65535. If an override is too large for the uplink, the agent logs a warning and `tachyk doctor` reports a warning for `network.pod_mtu`. External CNI plugins manage their own MTU.
+
+Terraform and OpenTofu: the [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk) root module, provider modules, and cloud-init worker join module accept the optional variables `pod_mtu` and `overlay_mtu`. Both default to `null`, which keeps automatic detection.
+
 ## 8. Optional Node-to-Node WireGuard Auto-Mesh (`wg_mesh.rs`)
 
 WireGuard auto-mesh builds on the existing WireGuard pod-CIDR overlay (`--overlay-mode wireguard`). It is **opt-in and off by default** (`--wg-auto-mesh`, env `TACHYK_WG_AUTO_MESH`).
@@ -149,6 +178,7 @@ Opt-in with `tachyk net --xdp-nodeport [--xdp-iface <iface>]` (defaults to the d
 - **Measured A/B benchmark (2026-12-29, two dedicated-CPU Hetzner `ccx23` servers, AMD EPYC-Milan, Linux 6.8.0-163-generic, `virtio_net` Native XDP, 4 client threads, 40,000 UDP + 40,000 TCP ops, 0% packet loss):**
   - `iptables` NodePort NAT: UDP 16,768 pps (p50 225.2 µs / p99 342.4 µs), TCP 17,737 rps (p50 218.2 µs / p99 330.1 µs).
   - `nf_tables` NodePort NAT: UDP 18,832 pps (p50 206.2 µs / p99 306.0 µs), TCP 19,929 rps (p50 194.2 µs / p99 274.2 µs).
-  - Native XDP + TCX rev-NAT: UDP 17,726 pps (p50 217.5 µs / p99 298.2 µs), TCP 18,179 rps (p50 211.3 µs / p99 314.8 µs); 80,020 packets DNATed and 80,012 packets rev-NATed in kernel; in-kernel `BPF_PROG_TEST_RUN` execution cost 110 ns/packet (9.09 Mpps single-core).
+  - Native XDP + TCX rev-NAT: UDP 17,726 pps (p50 217.5 µs / p99 298.2 µs), TCP 18,179 rps (p50 211.3 µs / p99 314.8 µs); 80,020 packets DNATed and 80,012 packets rev-NATed in kernel.
   - Result: Native XDP beat `iptables` in this test (+5.7% UDP pps, +2.5% TCP rps, UDP p99 298.2 µs vs 342.4 µs) but `nf_tables` had higher throughput than Native XDP (UDP 18,832 vs 17,726 pps, TCP 19,929 vs 18,179 rps). UDP p99 was slightly lower on Native XDP (298.2 µs vs 306.0 µs); TCP p99 was lower on `nf_tables` (274.2 µs vs 314.8 µs). The XDP path is opt-in and is not a replacement for the default `nf_tables` service proxy on this workload.
   - Scope notes: `ClientIP` session affinity is a deterministic hash of the client IPv4 address over the current ready-backend set (it stays sticky while that set is unchanged; it is not a timed affinity table). Only ready endpoints are programmed. Untagged IPv4 TCP/UDP only.
+- **Separate XDP DNAT and PASS microbenchmark (2026-12-29, one dedicated-CPU `ccx23`, Linux 6.8.0-163-generic):** Each iteration submitted a fresh packet in a separate `BPF_PROG_TEST_RUN` call. The median over five runs was 572.49 ns/packet for IPv4 TCP ClusterIP DNAT and 184.30 ns/packet for passing an unmatched packet. These kernel-reported durations exclude syscall overhead, NIC processing, and TCX reverse NAT; they are not end-to-end network throughput.

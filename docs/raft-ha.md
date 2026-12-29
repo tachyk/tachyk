@@ -48,3 +48,136 @@
 ## 6. Verification
 
 - Multi-node E2E and hardening tests in `crates/tachyk-raft/tests/raft_e2e.rs` and `crates/tachyk-cli/tests/cli_e2e.rs`: 3-node election/replication, leader `SIGKILL` failover under active load, `InstallSnapshot` catch-up, minority partition rejection and heal convergence, and live `add_voter`/`remove_voter` membership changes.
+
+## 7. Failure Domains and Voter Placement
+
+A Raft cluster keeps quorum while a majority of its voters are reachable. If
+several voters share one failure domain (a zone, site, rack, power feed, or any
+other boundary that can fail as a unit), losing that domain can remove the
+quorum even though the cluster has multiple nodes. tachyk records the failure
+domain of each node and checks the placement of Raft voters.
+
+### Declaring a failure domain
+
+| Command | Effect |
+| --- | --- |
+| `tachyk serve --node-id <id> --raft-addr <addr> --failure-domain <domain>` | Records the domain of this control-plane voter in the replicated Raft member metadata (`tachyk/raft/members/<node-id>`). |
+| `tachyk serve --failure-domain <domain>` (without `--node-id`) | Saves the domain and labels the node registered under this host's name. |
+| `tachyk join --url <control-plane> --failure-domain <domain>` | Stores the domain as the node label `topology.kubernetes.io/zone` on the joining worker. |
+| `tachyk agent --node <name> --failure-domain <domain>` | Stores the domain as the node label `topology.kubernetes.io/zone`. |
+| `tachyk join --peer <addr> --node-id <id> --failure-domain <domain>` | Saves the domain to `<data-dir>/failure-domain`; the server started later with the same `--data-dir` publishes it as member metadata. |
+
+When `--failure-domain` is omitted, tachyk reads `TACHYK_FAILURE_DOMAIN`, then
+`<data-dir>/failure-domain` written by an earlier start. tachyk never queries a
+cloud metadata service to discover the domain, so the same configuration works
+on any cloud, on-premises, bare metal, edge, or air-gapped infrastructure.
+
+A domain must be a valid Kubernetes label value: at most 63 characters, letters,
+digits, `-`, `_` and `.`, starting and ending with a letter or digit.
+
+Example for a 3-voter cluster:
+
+```bash
+tachyk serve --listen 10.0.0.11:7443 --node-id 1 --raft-addr 10.0.0.11:7501 --peers 1=10.0.0.11:7501,2=10.0.0.12:7501,3=10.0.0.13:7501 --failure-domain zone-a
+tachyk serve --listen 10.0.0.12:7443 --node-id 2 --raft-addr 10.0.0.12:7501 --peers 1=10.0.0.11:7501,2=10.0.0.12:7501,3=10.0.0.13:7501 --failure-domain zone-b
+tachyk serve --listen 10.0.0.13:7443 --node-id 3 --raft-addr 10.0.0.13:7501 --peers 1=10.0.0.11:7501,2=10.0.0.12:7501,3=10.0.0.13:7501 --failure-domain zone-c
+```
+
+### Terraform and OpenTofu
+
+The root module and provider modules in [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk)
+accept `control_plane_failure_domains`, a list with one domain per control-plane
+server, and `worker_failure_domain` for the worker pool. The
+`cloud-init-worker-join` module accepts `failure_domain`, which it passes to
+`tachyk join --failure-domain`.
+
+### Placement rule
+
+With `n` voters, the quorum is `floor(n / 2) + 1`. Losing `k` voters removes the
+quorum when `k >= n - quorum + 1`. tachyk warns when any single failure domain
+contains at least that many voters:
+
+| Voters | Quorum | Voters in one domain that put quorum at risk |
+| --- | --- | --- |
+| 3 | 2 | 2 |
+| 4 | 3 | 2 |
+| 5 | 3 | 3 |
+
+For 3 or 5 voters, place each voter in its own failure domain. Recommended
+placement for any infrastructure: one voter per zone, site, or rack, with an odd
+voter count.
+
+### `tachyk doctor`
+
+`tachyk doctor --addr <endpoint>` reports the check `cluster.failure_domains`:
+
+| Result | Meaning |
+| --- | --- |
+| `PASS` | No failure domain holds enough voters to remove the quorum, or the server has a single voter. |
+| `WARN` | All voters share one failure domain, or one domain holds enough voters that losing it loses quorum. The remediation names the recommended placement. |
+| `SKIP` | At least one voter has not declared a domain and no domain is known to hold a quorum-critical share, or the server runs in single-node mode. |
+
+### `tachyk status --format json`
+
+`tachyk status --format json [--addr <endpoint>]` prints a JSON document with
+named conditions. Without `--format json`, the text output is unchanged.
+
+```json
+{
+  "schemaVersion": 1,
+  "kind": "TachykStatus",
+  "tachykVersion": "0.5.0",
+  "target": "127.0.0.1:7443",
+  "store": {
+    "revision": 42,
+    "durableRevision": 42,
+    "liveKeys": 17,
+    "shards": 64,
+    "walBytes": 8192,
+    "snapshotRevision": 0
+  },
+  "raft": { "mode": "raft", "nodeId": 1, "role": "leader", "leaderId": 1 },
+  "voters": [
+    { "node_id": 1, "failure_domain": "zone-a" },
+    { "node_id": 2, "failure_domain": "zone-b" },
+    { "node_id": 3, "failure_domain": "zone-c" }
+  ],
+  "nodes": [
+    { "name": "worker-1", "ready": true, "failureDomain": "zone-a" }
+  ],
+  "conditions": [
+    { "type": "RaftQuorum", "status": "True", "reason": "LeaderElected", "message": "leader 1 elected; 3 voter(s), quorum 2" },
+    { "type": "VotersSpreadAcrossFailureDomains", "status": "True", "reason": "VotersSpread", "message": "Raft voters are spread across 3 failure domains; losing any one domain keeps the quorum of 2 (zone-a=[1] zone-b=[2] zone-c=[3])" },
+    { "type": "NodesReady", "status": "True", "reason": "AllNodesReady", "message": "1 node(s) ready" },
+    { "type": "CertificatesValid", "status": "Unknown", "reason": "CertificateDirectoryUnavailable", "message": "no certificate directory found (pass --data-dir <dir> with a pki/ subdirectory)" }
+  ]
+}
+```
+
+Schema stability (`schemaVersion` 1):
+
+- Top-level fields: `schemaVersion`, `kind`, `tachykVersion`, `target`, `store`,
+  `raft` (null when read from a local data directory), `voters`, `nodes`,
+  `conditions`.
+- Every condition has `type`, `status` (`True`, `False`, or `Unknown`),
+  `reason` (CamelCase, stable identifier), and `message` (human-readable, not
+  stable).
+- Conditions are emitted in this order: `RaftQuorum`,
+  `VotersSpreadAcrossFailureDomains`, `NodesReady`, `CertificatesValid`.
+- Future versions may add fields, conditions, and reasons. Existing field names
+  and condition types stay stable within a schema version.
+
+| Condition | `True` reasons | `False` reasons | `Unknown` reasons |
+| --- | --- | --- | --- |
+| `RaftQuorum` | `LeaderElected`, `SingleNode` | `NoLeader` | `ClusterStatusUnavailable` |
+| `VotersSpreadAcrossFailureDomains` | `VotersSpread`, `SingleVoter`, `SingleNode` | `AllVotersInOneFailureDomain`, `FailureDomainHoldsQuorum` | `FailureDomainsIncomplete`, `VotersUnknown` |
+| `NodesReady` | `AllNodesReady` | `NodesNotReady` | `NoNodesRegistered` |
+| `CertificatesValid` | `CertificatesValid`, `CertificateExpiringSoon` | `CertificateExpired`, `CertificateUnreadable` | `CertificateDirectoryUnavailable` |
+
+`tachyk doctor` and `tachyk status --format json` use mTLS when the global
+`--tls-ca`, `--tls-cert`, and `--tls-key` options are given (optionally with
+`--tls-server-name`). Servers publish failure-domain metadata directly to their
+replicated store, including when the native API requires mTLS or RBAC.
+
+`CertificatesValid` inspects `<data-dir>/pki` of the local data directory. When
+`--addr` is used without an explicit `--data-dir`, it reports `Unknown`.

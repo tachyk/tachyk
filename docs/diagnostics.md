@@ -23,7 +23,7 @@ tachyk doctor --data-dir /var/lib/tachyk --strict
 
 | Flag | Description |
 | --- | --- |
-| `--format text\|json` | Output format (default `text`). Piped text output is never colorized; set `NO_COLOR` to disable colors on a terminal. |
+| `--format text\|json` | Output format (default `text`). Profiles also accept `sarif`. Piped text output is never colorized; set `NO_COLOR` to disable colors on a terminal. |
 | `--data-dir <path>` | Data directory used by `tachyk serve` (or `tachyk dev`). Cluster checks run only when `--data-dir` or `TACHYK_DATA_DIR` is set explicitly. The `store/` subdirectory used by `tachyk dev` is detected automatically. |
 | `--api <url>` | Kubernetes-compatible API base URL (the HTTP shim, default port 6443) for live checks. A bare `host:port` is treated as `https://`. Use the global `--tls-ca`, `--tls-cert`, and `--tls-key` flags for TLS and mTLS. |
 | `--strict` | Treat warnings as failures. |
@@ -185,6 +185,109 @@ breakdown, and the current snapshot.
 }
 ```
 
+### Hardening profile
+
+`tachyk doctor --profile hardening` produces a distribution-aware hardening and
+compliance report for a local control plane. It inspects real state: permissions
+and ownership of the data directory, PKI keys, kubeconfig, encryption keys, and
+audit log; the command line, environment, and `/proc/<pid>/status` of the local
+`tachyk serve` and `tachyk agent` processes; Secret records in the WAL and
+snapshot; and read-only requests to the Kubernetes-compatible API (an
+unauthenticated request, a plain HTTP request, TLS 1.0 and TLS 1.1 handshakes,
+`/metrics`, and lists of namespaces, NetworkPolicies, RBAC bindings, and
+admission configuration). When the API requires authentication, the read-only
+lists use the first static token from the local `tachyk serve` command line;
+tokens are never printed.
+
+```sh
+tachyk doctor --profile hardening --data-dir /var/lib/tachyk
+tachyk doctor --profile hardening --data-dir /var/lib/tachyk --format json
+tachyk doctor --profile hardening --data-dir /var/lib/tachyk --format sarif > hardening.sarif
+tachyk doctor --profile hardening --data-dir /var/lib/tachyk --api https://127.0.0.1:6443
+tachyk doctor --profile hardening --data-dir /var/lib/tachyk --fail-on warn
+```
+
+| Flag | Description |
+| --- | --- |
+| `--profile hardening` | Runs the hardening ruleset instead of the default checks. Cannot be combined with `--baseline` or `--compare`. |
+| `--format text\|json\|sarif` | Text table (default), JSON report, or SARIF 2.1.0 for code scanning and CI dashboards. `sarif` is only accepted with `--profile`. |
+| `--fail-on fail\|warn\|none` | Exit threshold (default `fail`): `fail` exits 1 when any rule fails, `warn` also exits 2 when any rule warns, `none` always exits 0. |
+| `--data-dir <path>` | Data directory of the `tachyk serve` process to inspect. The local serve process that uses this directory is selected automatically. |
+| `--api <url>` | Kubernetes API endpoint to probe. Defaults to the `--k8s-http` address of the selected serve process. |
+
+Run the profile on the control-plane host as the user that runs `tachyk serve`
+(or as root), because process settings are read from `/proc`. Hardened serve
+processes (`--no-dumpable`, `--landlock`) hide `/proc/<pid>/cwd`; if such a
+process was started with a relative `--data-dir`, it is matched by directory
+name or by the `--api` port. Starting `tachyk serve` with an absolute
+`--data-dir`, as the systemd unit does, avoids this ambiguity.
+
+Each finding has an `id`, `title`, `status` (`pass`, `fail`, `warn`, or
+`not-applicable`), `critical` flag, `evidence`, `remediation`, and the CIS
+controls it maps to. A mapping is `direct` when the CIS control applies to
+tachyk as written, or `tachyk-equivalent` when CIS audits kubeadm files, flags,
+or components that tachyk does not ship; equivalent mappings include a
+rationale. Control IDs and titles refer to the CIS Kubernetes Benchmark v2.0.
+`not-applicable` means the rule could not be evaluated (for example, no local
+serve process was found, or the API requires credentials that are not
+available) or the control targets a component tachyk does not have (etcd, the
+kubelet API).
+
+| Rule | Critical | CIS v2.0 mapping |
+| --- | --- | --- |
+| `hardening.network.api-exposure` | yes | tachyk-specific |
+| `hardening.auth.anonymous-requests` | yes | 1.2.1 (direct) |
+| `hardening.auth.rbac` | yes | 1.2.8, 1.2.6 (tachyk equivalent) |
+| `hardening.auth.remote-user-header` | yes | tachyk-specific |
+| `hardening.auth.static-tokens` | no | 1.2.2 (tachyk equivalent) |
+| `hardening.rbac.cluster-admin-bindings` | yes | 5.1.1 (direct) |
+| `hardening.rbac.anonymous-bindings` | yes | tachyk-specific |
+| `hardening.rbac.wildcard-roles` | no | 5.1.3 (direct) |
+| `hardening.files.data-dir-permissions` | yes | 1.1.11 (tachyk equivalent) |
+| `hardening.files.pki-key-permissions` | yes | 1.1.21 (tachyk equivalent) |
+| `hardening.files.pki-cert-permissions` | no | 1.1.20 (tachyk equivalent) |
+| `hardening.files.key-ownership` | no | 1.1.19 (tachyk equivalent) |
+| `hardening.files.kubeconfig-permissions` | yes | 1.1.13 (tachyk equivalent) |
+| `hardening.files.encryption-key-permissions` | yes | 1.1.21 (tachyk equivalent) |
+| `hardening.encryption.secrets-at-rest` | yes | 1.2.27 (direct) |
+| `hardening.encryption.providers` | yes | 1.2.28 (direct) |
+| `hardening.tls.api-transport` | no | 1.2.24 (tachyk equivalent) |
+| `hardening.tls.native-mtls` | no | 1.2.25 (tachyk equivalent) |
+| `hardening.tls.strong-ciphers` | no | 1.2.29 (direct) |
+| `hardening.audit.enabled` | no | 1.2.16 (tachyk equivalent) |
+| `hardening.audit.policy` | no | 3.2.1 (direct) |
+| `hardening.files.audit-log-permissions` | no | tachyk-specific |
+| `hardening.admission.pod-security` | no | 5.2.1 (direct) |
+| `hardening.admission.policy-webhooks` | no | tachyk-specific |
+| `hardening.network.namespace-policies` | no | 5.3.2 (direct) |
+| `hardening.sandbox.serve-seccomp`, `hardening.sandbox.serve-landlock`, `hardening.sandbox.serve-non-dumpable` | no | tachyk-specific |
+| `hardening.sandbox.agent-seccomp` | no | 4.2.14 (tachyk equivalent) |
+| `hardening.sandbox.agent-landlock` | no | tachyk-specific |
+| `hardening.certs.lifetime` | no | tachyk-specific |
+| `hardening.backup.encryption` | no | tachyk-specific |
+| `hardening.datastore.etcd` | no | 2.1 (not applicable: tachyk does not run etcd) |
+| `hardening.node.kubelet-endpoint` | no | 4.2.1, 4.2.4 (not applicable: no kubelet API) |
+
+Profiles are pluggable: each profile is a ruleset (`Ruleset` trait) registered
+in `crates/tachyk-cli/src/doctor_hardening.rs`, and each rule implements the
+`Rule` trait, so additional profiles can be added without changing the command.
+
+A default local `tachyk serve` (loopback listeners, no extra flags) fails the
+critical rules for anonymous access, RBAC, data directory permissions, PKI key
+permissions, and Secrets encryption at rest, because those protections are
+opt-in. A hardened configuration passes them:
+
+```sh
+chmod 0700 /var/lib/tachyk /var/lib/tachyk/pki
+chmod 0600 /var/lib/tachyk/pki/*.key
+tachyk secrets keygen --out /etc/tachyk/secrets-kek.key
+tachyk serve --data-dir /var/lib/tachyk --k8s-http 127.0.0.1:6443 \
+  --rbac --k8s-token "$TACHYK_ADMIN_TOKEN=admin" \
+  --secrets-encryption-key-file /etc/tachyk/secrets-kek.key \
+  --audit-log /var/log/tachyk/audit.jsonl \
+  --seccomp --landlock --no-dumpable
+```
+
 ## `tachyk support-bundle`
 
 ```sh
@@ -245,3 +348,11 @@ behavior, corrupt WAL detection, bundle creation, manifest SHA-256 integrity,
 deterministic archive metadata, and that private keys, Bearer tokens, and
 Kubernetes Secret payloads never appear in the generated archive, including
 Secrets collected from a live API shim.
+
+### Failure-domain placement of Raft voters
+
+With `--addr <endpoint>`, `tachyk doctor` adds the check
+`cluster.failure_domains`. It warns when all Raft voters share one failure
+domain, or when one failure domain holds enough voters that losing it loses the
+quorum. Declare domains with `tachyk serve --failure-domain <domain>`.
+See [Raft High Availability](raft-ha.md#7-failure-domains-and-voter-placement).

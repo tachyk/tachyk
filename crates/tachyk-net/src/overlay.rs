@@ -89,6 +89,12 @@ pub struct OverlayConfig {
     pub vxlan_parent: Option<String>,
     /// Optional local node pod CIDR used to derive deterministic VTEP MAC and gateway IP.
     pub local_pod_cidr: Option<String>,
+    /// Explicit overlay device MTU (`--overlay-mtu`); derived from the underlay when unset.
+    pub mtu_override: Option<u16>,
+    /// Whether the underlay toward peers uses IPv6 (larger encapsulation overhead).
+    pub underlay_ipv6: bool,
+    /// Optional agent callback adapting the MTU to the routes toward discovered peers.
+    pub track_peer_mtu: bool,
 }
 
 impl OverlayConfig {
@@ -104,6 +110,9 @@ impl OverlayConfig {
             wg_private_key_file: None,
             vxlan_parent: None,
             local_pod_cidr: None,
+            mtu_override: None,
+            underlay_ipv6: local_ip.is_ipv6(),
+            track_peer_mtu: false,
         }
     }
 
@@ -114,13 +123,17 @@ impl OverlayConfig {
         }
     }
 
-    /// Overlay MTU derived from the underlay MTU and the backend encapsulation overhead.
+    /// Encapsulation overhead of this backend on its underlay address family.
+    pub fn overhead(&self) -> u16 {
+        crate::mtu::MtuOverlayMode::from(self.backend).overhead(self.underlay_ipv6)
+    }
+
+    /// Overlay MTU: the explicit override when set, otherwise the underlay MTU
+    /// minus the backend encapsulation overhead. The result is never raised
+    /// above what fits into the underlay.
     pub fn overlay_mtu(&self) -> u16 {
-        let overhead = match self.backend {
-            OverlayBackend::Vxlan => VXLAN_OVERHEAD,
-            OverlayBackend::WireGuard => WIREGUARD_OVERHEAD,
-        };
-        self.host_mtu.saturating_sub(overhead).max(1280)
+        self.mtu_override
+            .unwrap_or_else(|| self.host_mtu.saturating_sub(self.overhead()))
     }
 
     pub fn device(&self) -> &'static str {
@@ -131,10 +144,7 @@ impl OverlayConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), OverlayError> {
-        let overhead = match self.backend {
-            OverlayBackend::Vxlan => VXLAN_OVERHEAD,
-            OverlayBackend::WireGuard => WIREGUARD_OVERHEAD,
-        };
+        let overhead = self.overhead();
         if self.host_mtu <= overhead {
             return Err(OverlayError::InvalidConfig(format!(
                 "host MTU {} is too small for overlay overhead {overhead}",
@@ -1134,6 +1144,17 @@ impl OverlayReconciler {
         peers: &[OverlayPeer],
         exec: &mut dyn OverlayExecutor,
     ) -> Result<OverlayDiff, OverlayError> {
+        if self.cfg.track_peer_mtu
+            && let Some(hook) = crate::mtu::peer_mtu_hook()
+        {
+            let ips: Vec<IpAddr> = peers
+                .iter()
+                .filter(|p| p.node_name != self.cfg.local_node)
+                .filter(|p| self.cfg.backend != OverlayBackend::Vxlan || p.endpoint_ip.is_ipv4())
+                .map(|p| p.endpoint_ip)
+                .collect();
+            hook(&mut self.cfg, &ips);
+        }
         let desired = self.render(peers)?;
         let diff = diff_plans(self.applied.as_ref(), &desired);
         if diff.is_empty() {

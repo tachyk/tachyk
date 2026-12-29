@@ -234,6 +234,21 @@ struct VersionEntry {
     entry: Option<Entry>,
 }
 
+/// Keys whose values are rewritten wholesale on a short interval (container log
+/// snapshots synced by the agent). Retaining every previous version of these
+/// keys makes resident memory grow with the total number of bytes ever written,
+/// so only the newest version is kept in MVCC history.
+fn retains_single_version(key: &[u8]) -> bool {
+    key.starts_with(b"pod_logs/")
+}
+
+fn push_history(slot: &mut KeySlot, key: &[u8], version: VersionEntry) {
+    if retains_single_version(key) {
+        slot.history.clear();
+    }
+    slot.history.push(version);
+}
+
 #[derive(Debug, Default)]
 struct KeySlot {
     current: Option<Entry>,
@@ -529,10 +544,14 @@ impl Store {
                     store.live_keys.0.fetch_add(1, Ordering::Relaxed);
                 }
                 if store.keep_history {
-                    slot.history.push(VersionEntry {
-                        revision: entry.mod_revision,
-                        entry: Some(entry.clone()),
-                    });
+                    push_history(
+                        slot,
+                        &se.key,
+                        VersionEntry {
+                            revision: entry.mod_revision,
+                            entry: Some(entry.clone()),
+                        },
+                    );
                 }
                 slot.current = Some(entry);
                 drop(shard);
@@ -576,10 +595,14 @@ impl Store {
                         version,
                     };
                     if store.keep_history {
-                        slot.history.push(VersionEntry {
-                            revision: rec.revision,
-                            entry: Some(entry.clone()),
-                        });
+                        push_history(
+                            slot,
+                            &entry.key,
+                            VersionEntry {
+                                revision: rec.revision,
+                                entry: Some(entry.clone()),
+                            },
+                        );
                     }
                     slot.current = Some(entry);
                     drop(shard);
@@ -592,10 +615,14 @@ impl Store {
                         store.live_keys.0.fetch_sub(1, Ordering::Relaxed);
                         slot.current = None;
                         if store.keep_history {
-                            slot.history.push(VersionEntry {
-                                revision: rec.revision,
-                                entry: None,
-                            });
+                            push_history(
+                                slot,
+                                &rec.key,
+                                VersionEntry {
+                                    revision: rec.revision,
+                                    entry: None,
+                                },
+                            );
                         }
                         drop(shard);
                         store.prefix_index.remove(&rec.key);
@@ -729,6 +756,16 @@ impl Store {
         key.starts_with(b"k8s/discovery.k8s.io/v1/endpointslices/")
             || key.starts_with(b"k8s/v1/endpoints/")
             || key.starts_with(b"k8s/networking.k8s.io/v1/ipaddresses/")
+            || (key.starts_with(b"k8s/v1/configmaps/") && key.ends_with(b"/kube-root-ca.crt"))
+            || (key.starts_with(b"k8s/v1/serviceaccounts/") && key.ends_with(b"/default"))
+            || key.starts_with(b"k8s/v1/events/")
+            || key.starts_with(b"k8s/events.k8s.io/v1/events/")
+            || key.starts_with(b"k8s/v1/nodes/")
+            || key.starts_with(b"k8s/v1/persistentvolumes/")
+            || key.starts_with(b"k8s/storage.k8s.io/v1/storageclasses/")
+            || key.starts_with(b"k8s/storage.k8s.io/v1/csidrivers/")
+            || key.starts_with(b"k8s/snapshot.storage.k8s.io/v1/volumesnapshotclasses/")
+            || key.starts_with(b"k8s/snapshot.storage.k8s.io/v1/volumesnapshotcontents/")
     }
 
     fn is_stale_resurrection(&self, key: &[u8], value: &[u8]) -> bool {
@@ -797,10 +834,14 @@ impl Store {
                     version: ver,
                 };
                 if self.keep_history {
-                    slot.history.push(VersionEntry {
-                        revision: rev,
-                        entry: Some(entry.clone()),
-                    });
+                    push_history(
+                        slot,
+                        &key,
+                        VersionEntry {
+                            revision: rev,
+                            entry: Some(entry.clone()),
+                        },
+                    );
                 }
                 slot.current = Some(entry);
                 (cr, ver, live)
@@ -931,10 +972,14 @@ impl Store {
             slot.current = None;
             self.live_keys.0.fetch_sub(1, Ordering::Relaxed);
             if self.keep_history {
-                slot.history.push(VersionEntry {
-                    revision: rev,
-                    entry: None,
-                });
+                push_history(
+                    slot,
+                    &key_bytes,
+                    VersionEntry {
+                        revision: rev,
+                        entry: None,
+                    },
+                );
             }
             let token = self.wal.append_delete(rev, key_bytes.clone())?;
             WriteReceipt {
@@ -1216,6 +1261,65 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn pod_log_snapshots_keep_only_the_newest_history_version() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let key: &[u8] = b"pod_logs/default/e2e/conformance";
+        let mut first = 0;
+        let mut last = 0;
+        for i in 0..200u32 {
+            let value = format!("snapshot-{i}-{}", "x".repeat(4096));
+            let receipt = store.put(key, value.clone().into_bytes()).unwrap();
+            if i == 0 {
+                first = receipt.revision;
+            }
+            last = receipt.revision;
+        }
+        // The current log snapshot stays readable.
+        let current = store.get(key).unwrap();
+        assert!(current.value.starts_with(b"snapshot-199-"));
+        assert_eq!(current.mod_revision, last);
+        // Superseded snapshots are not retained, so memory does not grow with
+        // the total number of log syncs.
+        assert!(
+            store.get_at_revision(key, first).is_none(),
+            "old pod log snapshots must not be retained"
+        );
+        assert!(store.get_at_revision(key, last).is_some());
+
+        // Ordinary keys keep their MVCC history.
+        let a = store.put("pods/default/web-1", "v1").unwrap();
+        store.put("pods/default/web-1", "v2").unwrap();
+        assert_eq!(
+            store
+                .get_at_revision(b"pods/default/web-1", a.revision)
+                .unwrap()
+                .value,
+            Bytes::from_static(b"v1")
+        );
+
+        // Recovery from the WAL applies the same bound.
+        store.flush().unwrap();
+        drop(store);
+        let reopened = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        assert!(
+            reopened
+                .get(key)
+                .unwrap()
+                .value
+                .starts_with(b"snapshot-199-")
+        );
+        assert!(reopened.get_at_revision(key, first).is_none());
+        assert_eq!(
+            reopened
+                .get_at_revision(b"pods/default/web-1", a.revision)
+                .unwrap()
+                .value,
+            Bytes::from_static(b"v1")
+        );
+    }
+
+    #[test]
     fn crud_prefix_and_mvcc_history() {
         let dir = TempDir::new().unwrap();
         let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
@@ -1415,6 +1519,29 @@ mod tests {
         assert!(
             store.get(&eps_key).is_some(),
             "EndpointSlice recreation was blocked"
+        );
+
+        // Namespace bootstrap resources (kube-root-ca.crt and default ServiceAccount)
+        // also use deterministic synthetic UIDs and must recreate cleanly after namespace
+        // deletion/recreation or explicit ConfigMap deletion.
+        let ca_key = b"k8s/v1/configmaps/conformance/kube-root-ca.crt".to_vec();
+        let ca = br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"kube-root-ca.crt","namespace":"conformance","uid":"cm-conformance-ca"}}"#.to_vec();
+        store.put(ca_key.clone(), ca.clone()).unwrap();
+        store.delete(&ca_key).unwrap();
+        store.put(ca_key.clone(), ca).unwrap();
+        assert!(
+            store.get(&ca_key).is_some(),
+            "kube-root-ca.crt recreation was blocked"
+        );
+
+        let sa_key = b"k8s/v1/serviceaccounts/conformance/default".to_vec();
+        let sa = br#"{"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"default","namespace":"conformance","uid":"sa-conformance-default"}}"#.to_vec();
+        store.put(sa_key.clone(), sa.clone()).unwrap();
+        store.delete(&sa_key).unwrap();
+        store.put(sa_key.clone(), sa).unwrap();
+        assert!(
+            store.get(&sa_key).is_some(),
+            "default ServiceAccount recreation was blocked"
         );
     }
 }
