@@ -492,7 +492,7 @@ async fn agent_e2e_multi_container_shared_emptydir_and_per_container_status() {
             "name": "writer",
             "image": "",
             "command": ["/bin/sh"],
-            "args": ["-c", format!("echo from-writer > {shared_path}/msg.txt && echo writer-done")],
+            "args": ["-c", format!("echo from-writer > {shared_path}/msg.tmp && mv {shared_path}/msg.tmp {shared_path}/msg.txt && echo writer-done")],
             "env": {},
             "volume_mounts": []
         },
@@ -500,7 +500,9 @@ async fn agent_e2e_multi_container_shared_emptydir_and_per_container_status() {
             "name": "reader",
             "image": "",
             "command": ["/bin/sh"],
-            "args": ["-c", format!("for i in 1 2 3 4 5 6 7 8 9 10; do [ -f {shared_path}/msg.txt ] && break; sleep 0.05; done; cat {shared_path}/msg.txt; exit 7")],
+            // The reader polls until the writer atomically publishes the file. The bound
+            // only matters if the writer never does; the test itself times out after 5 s.
+            "args": ["-c", format!("i=0; while [ ! -f {shared_path}/msg.txt ] && [ $i -lt 200 ]; do i=$((i+1)); sleep 0.05; done; cat {shared_path}/msg.txt; exit 7")],
             "env": {},
             "volume_mounts": []
         }
