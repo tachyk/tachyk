@@ -78,6 +78,9 @@ pub enum DrCmd {
         /// Force S3 path-style addressing.
         #[arg(long)]
         s3_path_style: bool,
+        /// PEM bundle with additional CA certificates trusted for HTTPS S3 endpoints (for example a private CA).
+        #[arg(long, env = "TACHYK_S3_CA_FILE", value_name = "PEM")]
+        s3_ca_file: Option<PathBuf>,
         /// Output format: table | json.
         #[arg(long, default_value = "table")]
         format: String,
@@ -102,6 +105,9 @@ pub enum DrCmd {
         /// Force S3 path-style addressing.
         #[arg(long)]
         s3_path_style: bool,
+        /// PEM bundle with additional CA certificates trusted for HTTPS S3 endpoints (for example a private CA).
+        #[arg(long, env = "TACHYK_S3_CA_FILE", value_name = "PEM")]
+        s3_ca_file: Option<PathBuf>,
         /// Output format: table | json.
         #[arg(long, default_value = "table")]
         format: String,
@@ -132,6 +138,9 @@ pub enum DrCmd {
         /// Force S3 path-style addressing.
         #[arg(long)]
         s3_path_style: bool,
+        /// PEM bundle with additional CA certificates trusted for HTTPS S3 endpoints (for example a private CA).
+        #[arg(long, env = "TACHYK_S3_CA_FILE", value_name = "PEM")]
+        s3_ca_file: Option<PathBuf>,
         /// Output format: table | json.
         #[arg(long, default_value = "table")]
         format: String,
@@ -165,6 +174,9 @@ pub enum DrCmd {
         /// Force S3 path-style addressing.
         #[arg(long)]
         s3_path_style: bool,
+        /// PEM bundle with additional CA certificates trusted for HTTPS S3 endpoints (for example a private CA).
+        #[arg(long, env = "TACHYK_S3_CA_FILE", value_name = "PEM")]
+        s3_ca_file: Option<PathBuf>,
         /// Output format: table | json.
         #[arg(long, default_value = "table")]
         format: String,
@@ -199,6 +211,7 @@ fn build_optional_s3_client(
     s3_region: String,
     s3_credentials_file: Option<&Path>,
     s3_path_style: bool,
+    s3_ca_file: Option<&Path>,
 ) -> Result<Option<S3Client>, Box<dyn std::error::Error>> {
     if matches!(target, DrStreamTarget::S3(_)) {
         let creds = S3Credentials::resolve(s3_credentials_file)?;
@@ -207,6 +220,7 @@ fn build_optional_s3_client(
             region: s3_region,
             force_path_style: if s3_path_style { Some(true) } else { None },
             timeout: Duration::from_secs(60),
+            ca_file: s3_ca_file.map(Path::to_path_buf),
         };
         Ok(Some(S3Client::new(cfg, creds)?))
     } else {
@@ -364,6 +378,7 @@ pub async fn run_dr_cmd(
             s3_region,
             s3_credentials_file,
             s3_path_style,
+            s3_ca_file,
             format,
         } => {
             let state = load_dr_state(&store, data_dir)?.ok_or(DrError::NotInitialized)?;
@@ -404,6 +419,7 @@ pub async fn run_dr_cmd(
                             s3_region.clone(),
                             s3_credentials_file.as_deref(),
                             s3_path_style,
+                            s3_ca_file.as_deref(),
                         )?;
                         let rep = publish_batch_to_stream(
                             &store,
@@ -472,6 +488,7 @@ pub async fn run_dr_cmd(
                                 s3_region.clone(),
                                 s3_credentials_file.as_deref(),
                                 s3_path_style,
+                                s3_ca_file.as_deref(),
                             )?;
                             let rep = pull_batches_from_stream(
                                 &store,
@@ -513,6 +530,7 @@ pub async fn run_dr_cmd(
             s3_region,
             s3_credentials_file,
             s3_path_style,
+            s3_ca_file,
             format,
         } => {
             let state = load_dr_state(&store, data_dir)?.ok_or(DrError::NotInitialized)?;
@@ -533,6 +551,7 @@ pub async fn run_dr_cmd(
                         s3_region,
                         s3_credentials_file.as_deref(),
                         s3_path_style,
+                        s3_ca_file.as_deref(),
                     )
                     && let Ok(Some(m)) = read_stream_manifest(&stream_target, s3.as_ref()).await
                 {
@@ -594,6 +613,7 @@ pub async fn run_dr_cmd(
             s3_region,
             s3_credentials_file,
             s3_path_style,
+            s3_ca_file,
             format,
         } => {
             let state = load_dr_state(&store, data_dir)?.ok_or(DrError::NotInitialized)?;
@@ -613,6 +633,7 @@ pub async fn run_dr_cmd(
                         s3_region,
                         s3_credentials_file.as_deref(),
                         s3_path_style,
+                        s3_ca_file.as_deref(),
                     )?;
                     stream_bundle = Some((target, s3));
                 }
@@ -668,6 +689,7 @@ pub async fn run_dr_cmd(
             s3_region,
             s3_credentials_file,
             s3_path_style,
+            s3_ca_file,
             format,
         } => {
             let target = DrStreamTarget::parse(&primary)?;
@@ -677,6 +699,7 @@ pub async fn run_dr_cmd(
                 s3_region,
                 s3_credentials_file.as_deref(),
                 s3_path_style,
+                s3_ca_file.as_deref(),
             )?;
             let key = match encrypt_key_file {
                 Some(p) => Some(BackupEncryptionKey::from_file(&p)?),

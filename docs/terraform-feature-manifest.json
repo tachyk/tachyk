@@ -77,6 +77,7 @@
         { "flag": "--s3-backup-object-lock-days", "doc": "Protect each scheduled S3 backup with Object Lock retention for this many days (requires a bucket created with Object Lock enabled)." },
         { "flag": "--s3-backup-object-lock-mode", "doc": "Object Lock retention mode for scheduled S3 backups: GOVERNANCE or COMPLIANCE." },
         { "flag": "--s3-credentials-file", "doc": "Optional path to an S3 credentials file (JSON or INI/env KEY=VALUE format) for scheduled S3 backups." },
+        { "flag": "--s3-backup-ca-file", "doc": "PEM bundle with additional CA certificates trusted for the scheduled S3 backup endpoint over HTTPS (for example a private CA)." },
         { "flag": "--multi-tenancy-isolation", "doc": "Enable cluster-wide strict multi-tenancy namespace isolation (blocks cross-namespace Service/DNS discovery and traffic by default and enforces baseline Pod Security Standards on tenant namespaces)." },
         { "flag": "--local-storage-path", "doc": "Root directory for built-in local-path CSI persistent volumes and snapshots." },
         { "flag": "--enable-local-csi", "doc": "Enable built-in local-path CSI driver and default StorageClass/VolumeSnapshotClass (enabled by default)." },
@@ -446,6 +447,7 @@
         { "flag": "--s3-region", "doc": "S3 region name." },
         { "flag": "--s3-credentials-file", "doc": "Optional path to an S3 credentials file." },
         { "flag": "--s3-path-style", "doc": "Force S3 path-style addressing." },
+        { "flag": "--s3-ca-file", "doc": "PEM bundle with additional CA certificates trusted for HTTPS S3 endpoints (for example a private CA)." },
         { "flag": "--json", "doc": "Output machine-readable JSON summary." }
       ]
     },

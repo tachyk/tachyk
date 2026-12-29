@@ -1923,7 +1923,9 @@ dependencies = [
  "hyper-util",
  "libc",
  "parking_lot",
+ "rcgen",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -1933,6 +1935,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

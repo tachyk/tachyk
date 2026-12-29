@@ -8,7 +8,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::BackupError;
@@ -215,6 +215,11 @@ pub struct S3ClientConfig {
     pub force_path_style: Option<bool>,
     /// Request timeout.
     pub timeout: Duration,
+    /// Optional PEM bundle with additional CA certificates trusted for HTTPS S3
+    /// endpoints, for example a private or self-signed CA. The certificates are
+    /// trusted in addition to the built-in webpki roots and the operating system
+    /// trust store. Certificate and hostname verification always stay enabled.
+    pub ca_file: Option<PathBuf>,
 }
 
 impl Default for S3ClientConfig {
@@ -224,6 +229,7 @@ impl Default for S3ClientConfig {
             region: "us-east-1".to_string(),
             force_path_style: None,
             timeout: Duration::from_secs(120),
+            ca_file: None,
         }
     }
 }
@@ -392,6 +398,65 @@ pub struct S3Object {
     pub etag: Option<String>,
 }
 
+/// Operating system CA bundle locations, checked in order when `SSL_CERT_FILE`
+/// is not set.
+const SYSTEM_CA_BUNDLES: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+
+/// Reads a PEM bundle and returns every certificate in it.
+fn load_ca_bundle(path: &Path) -> Result<Vec<reqwest::Certificate>, BackupError> {
+    let pem = fs::read(path).map_err(|e| {
+        BackupError::S3(format!("failed to read S3 CA file {}: {e}", path.display()))
+    })?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
+        BackupError::S3(format!(
+            "failed to parse S3 CA file {} as PEM certificates: {e}",
+            path.display()
+        ))
+    })?;
+    if certs.is_empty() {
+        return Err(BackupError::S3(format!(
+            "S3 CA file {} contains no PEM certificates",
+            path.display()
+        )));
+    }
+    Ok(certs)
+}
+
+/// Loads CA certificates from the operating system trust store so that private
+/// CAs installed by the administrator are honored. Missing or unreadable stores
+/// are ignored; the built-in webpki roots remain trusted either way.
+fn system_root_certificates() -> Vec<reqwest::Certificate> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Some(file) = std::env::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty()) {
+        paths.push(PathBuf::from(file));
+    }
+    if let Some(dir) = std::env::var_os("SSL_CERT_DIR").filter(|v| !v.is_empty())
+        && let Ok(entries) = fs::read_dir(PathBuf::from(dir))
+    {
+        paths.extend(entries.flatten().map(|e| e.path()));
+    }
+    if paths.is_empty()
+        && let Some(bundle) = SYSTEM_CA_BUNDLES.iter().find(|p| Path::new(p).is_file())
+    {
+        paths.push(PathBuf::from(bundle));
+    }
+    let mut certs = Vec::new();
+    for path in paths {
+        if let Ok(pem) = fs::read(&path)
+            && let Ok(mut parsed) = reqwest::Certificate::from_pem_bundle(&pem)
+        {
+            certs.append(&mut parsed);
+        }
+    }
+    certs
+}
+
 /// Pure-Rust S3-compatible SigV4 client.
 #[derive(Clone)]
 pub struct S3Client {
@@ -413,8 +478,16 @@ impl fmt::Debug for S3Client {
 
 impl S3Client {
     pub fn new(config: S3ClientConfig, credentials: S3Credentials) -> Result<Self, BackupError> {
-        let http = reqwest::Client::builder()
-            .timeout(config.timeout)
+        let mut builder = reqwest::Client::builder().timeout(config.timeout);
+        for cert in system_root_certificates() {
+            builder = builder.add_root_certificate(cert);
+        }
+        if let Some(ca_file) = config.ca_file.as_deref() {
+            for cert in load_ca_bundle(ca_file)? {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let http = builder
             .build()
             .map_err(|e| BackupError::S3(format!("failed to build HTTP client: {e}")))?;
         Ok(Self {

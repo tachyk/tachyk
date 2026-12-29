@@ -43,6 +43,28 @@ S3 credentials are resolved in the following order:
 2. `TACHYK_S3_ACCESS_KEY_ID` / `TACHYK_S3_SECRET_ACCESS_KEY` (optional `TACHYK_S3_SESSION_TOKEN`).
 3. `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (optional `AWS_SESSION_TOKEN`).
 
+## TLS and Private Certificate Authorities
+
+HTTPS connections to S3 endpoints always verify the server certificate and host name. There is no option to skip verification.
+
+The client trusts three sources of CA certificates:
+
+1. The built-in Mozilla webpki root certificates.
+2. The operating system trust store: `SSL_CERT_FILE` (a PEM bundle) and `SSL_CERT_DIR` when set, otherwise the first existing bundle from `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/ca-bundle.pem`, `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, or `/etc/ssl/cert.pem`. A private CA installed with the system tools (for example `update-ca-certificates`) is therefore trusted automatically.
+3. An explicit PEM bundle passed with `--s3-ca-file <PEM>` (or `TACHYK_S3_CA_FILE`) on `tachyk backup create`, `tachyk backup list`, `tachyk backup prune`, `tachyk restore`, and the `tachyk dr` commands. Scheduled backups in `tachyk serve` use `--s3-backup-ca-file <PEM>` (or `TACHYK_S3_BACKUP_CA_FILE`).
+
+A missing CA file, or a file without any PEM certificate, is rejected before any request is sent.
+
+```sh
+tachyk backup create s3://tenant-backups/cluster-a/ \
+  --s3-endpoint https://seaweedfs-s3.example.internal \
+  --s3-ca-file /etc/tachyk/s3-private-ca.pem
+
+tachyk restore s3://tenant-backups/cluster-a/backup.tar.gz \
+  --s3-endpoint https://seaweedfs-s3.example.internal \
+  --s3-ca-file /etc/tachyk/s3-private-ca.pem
+```
+
 ## Provider Examples
 
 ### AWS S3
