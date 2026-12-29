@@ -231,6 +231,9 @@ tachyk serve --node-id 2 --raft-addr 10.0.0.2:7400 --peers 1=10.0.0.1:7400,2=10.
 tachyk serve --node-id 3 --raft-addr 10.0.0.3:7400 --peers 1=10.0.0.1:7400,2=10.0.0.2:7400,3=10.0.0.3:7400
 ```
 
+Add `--failure-domain <domain>` to each server and joining node to record its zone.
+See [failure domains and voter placement](docs/raft-ha.md#7-failure-domains-and-voter-placement).
+
 Deploy with Terraform or OpenTofu:
 
 [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk) provides modules for 18 targets across public clouds, private clouds, and bare metal.
@@ -311,7 +314,7 @@ cargo xtask docs-check  # documentation drift gate
 - [Local Development and CI (`tachyk dev`)](docs/local-dev.md) (zero-config local cluster lifecycle, `--apply`, `--detach`, `--ephemeral`, and GitHub Actions usage)
 - [Kubernetes 1.38 API Conformance](docs/conformance.md) (58/58 live HTTP/1.1 + HTTP/2 API checks, `hydrophone` runner instructions)
 - [Store and WAL](docs/store-and-wal.md)
-- [Raft High Availability](docs/raft-ha.md)
+- [Raft High Availability](docs/raft-ha.md) (Raft clusters, failure-domain placement with `--failure-domain`, and `tachyk status --format json`)
 - [Multi-Cluster DR Federation](docs/dr-federation.md) (`tachyk dr init|replicate|status|failover|failback|fence` with monotonic split-brain fencing epochs, encrypted S3/direct replication, RPO lag tracking, and Prometheus metrics)
 - [Zero-Downtime Rolling Upgrades](docs/upgrades.md) (`tachyk upgrade plan`, `apply`, `status`, and `rollback` with automatic rollback)
 - [Maintenance Windows](docs/upgrades.md#maintenance-windows-and-opt-in-automatic-upgrades) (`tachyk maintenance set`, `status`, `run-now`, and `controller` for opt-in automatic upgrades inside a time zone aware window)
@@ -319,6 +322,7 @@ cargo xtask docs-check  # documentation drift gate
 - [Helm Compatibility Matrix](docs/helm-compatibility.md) (Top-20 Helm charts installed, verified, and uninstalled with real Helm against live `tachyk` API servers by `cargo xtask helm-matrix`)
 - [Scheduler](docs/scheduler.md)
 - [Networking](docs/networking.md)
+- [Deploying on OpenStack](docs/openstack.md) (virtual machines, security groups, cloud-init, MTU, backups, and volumes)
 - [Pod-to-Pod mTLS and SPIFFE Workload Identity](docs/spiffe-mtls.md) (built-in SPIFFE CA, automatic `/var/run/secrets/spiffe.io` X.509-SVID & JWT-SVID projection, atomic pre-half-TTL rotation, and TLS 1.3 mTLS verifiers)
 - [Gateway API L7 Ingress and ACME TLS](docs/gateway-api-acme.md) (built-in HTTP/1.1, HTTP/2, TLS SNI, WebSocket reverse proxy and automatic RFC 8555 ACME / Let's Encrypt TLS)
 - [Built-in Local-Path CSI and VolumeSnapshots](docs/storage.md)
