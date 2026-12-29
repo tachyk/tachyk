@@ -24,6 +24,7 @@
         { "flag": "--seccomp", "doc": "Enable Linux Seccomp-BPF syscall filtering (default-allow / deny dangerous syscalls)." },
         { "flag": "--no-dumpable", "doc": "Mark the server process non-dumpable (PR_SET_DUMPABLE=0) to block ptrace and core dumps." },
         { "flag": "--disable-io-uring", "doc": "Disable Linux io_uring WAL backend (forces pwrite+fdatasync for A/B testing)." },
+        { "flag": "--ktls", "doc": "Linux kernel TLS (kTLS) offload mode for API, watch fan-out, and Raft mTLS: off | auto | on (always off in FIPS builds)." },
         { "flag": "--node-id", "doc": "Raft node ID (enables multi-node HA Raft mode when set with --raft-addr)." },
         { "flag": "--raft-addr", "doc": "TCP listen address for Raft peer-to-peer consensus RPCs (host:port)." },
         { "flag": "--peers", "doc": "Comma-separated Raft peers in id=host:port format (e.g. 1=127.0.0.1:7501,2=127.0.0.1:7502,3=127.0.0.1:7503)." },
