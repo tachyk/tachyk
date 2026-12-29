@@ -1914,12 +1914,28 @@ where
     out
 }
 
+trait PeerRpcStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
+    fn rearm_quickack(&self);
+}
+
+impl PeerRpcStream for tokio::net::TcpStream {
+    fn rearm_quickack(&self) {
+        kernel_tune::set_tcp_quickack(self);
+    }
+}
+
+impl PeerRpcStream for tokio_rustls::server::TlsStream<tokio::net::TcpStream> {
+    fn rearm_quickack(&self) {
+        kernel_tune::set_tcp_quickack(self.get_ref().0);
+    }
+}
+
 async fn serve_peer_rpc_stream<S>(
     node: Arc<RaftNode>,
     stream: &mut S,
     mut conn_stop: tokio::sync::broadcast::Receiver<()>,
 ) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: PeerRpcStream,
 {
     loop {
         tokio::select! {
@@ -1928,6 +1944,8 @@ async fn serve_peer_rpc_stream<S>(
             req = read_rpc_frame(stream) => {
                 match req {
                     Ok(msg) => {
+                        // Linux disables quick ACK mode after acknowledging data.
+                        stream.rearm_quickack();
                         if node.isolated.load(Ordering::SeqCst) {
                             break;
                         }
@@ -1940,5 +1958,144 @@ async fn serve_peer_rpc_stream<S>(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod peer_rpc_stream_tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Poll};
+
+    struct CountingStream {
+        inner: tokio::io::DuplexStream,
+        rearms: Arc<AtomicUsize>,
+    }
+
+    impl tokio::io::AsyncRead for CountingStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for CountingStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    impl PeerRpcStream for CountingStream {
+        fn rearm_quickack(&self) {
+            self.rearms.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn server_rearms_quickack_after_each_received_frame() {
+        let raft_dir = tempfile::TempDir::new().unwrap();
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let store =
+            Arc::new(Store::open(store_dir.path(), tachyk_store::StoreConfig::default()).unwrap());
+        let cfg = RaftConfig {
+            node_id: 1,
+            data_dir: raft_dir.path().to_path_buf(),
+            raft_addr: "127.0.0.1:0".parse().unwrap(),
+            peers: Vec::new(),
+            heartbeat_interval_ms: 30,
+            election_timeout_min_ms: 120,
+            election_timeout_max_ms: 240,
+            max_batch_size: 128,
+            lease_duration_ms: 60,
+            max_in_flight_appends: 4,
+        };
+        let node = RaftNode::open(cfg, store).unwrap();
+        let (mut client, server) = tokio::io::duplex(4096);
+        let rearms = Arc::new(AtomicUsize::new(0));
+        let mut stream = CountingStream {
+            inner: server,
+            rearms: Arc::clone(&rearms),
+        };
+        let (_stop_tx, stop_rx) = tokio::sync::broadcast::channel(1);
+        let task = tokio::spawn(async move {
+            serve_peer_rpc_stream(node, &mut stream, stop_rx).await;
+        });
+
+        for expected in 1..=3 {
+            let req = RaftRpc::PreVoteReq {
+                next_term: 1,
+                candidate_id: 2,
+                last_log_index: 0,
+                last_log_term: 0,
+            };
+            write_rpc_frame(&mut client, &req).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), read_rpc_frame(&mut client))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(rearms.load(Ordering::SeqCst), expected);
+        }
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tcp_peer_stream_rearms_socket_quickack() {
+        use std::os::fd::AsRawFd;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let fd = server.as_raw_fd();
+        let disabled: libc::c_int = 0;
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_QUICKACK,
+                (&raw const disabled).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0);
+        server.rearm_quickack();
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_QUICKACK,
+                (&raw mut value).cast(),
+                &raw mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_ne!(value, 0);
     }
 }
