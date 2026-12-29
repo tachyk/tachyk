@@ -1618,6 +1618,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
  "crossbeam-channel",
+ "libc",
  "parking_lot",
  "rcgen",
  "reqwest",
@@ -1628,6 +1629,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
