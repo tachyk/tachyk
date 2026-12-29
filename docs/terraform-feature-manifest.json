@@ -457,9 +457,11 @@
       "name": "doctor",
       "doc": "Run host and cluster preflight and health diagnostics with remediation hints.",
       "flags": [
-        { "flag": "--format", "doc": "Output format: text | json." },
+        { "flag": "--format", "doc": "Output format: text | json (profiles also accept sarif)." },
         { "flag": "--api", "doc": "Kubernetes-compatible API base URL for live cluster checks (e.g. https://127.0.0.1:6443)." },
         { "flag": "--strict", "doc": "Exit non-zero on warnings as well as failures." },
+        { "flag": "--profile", "doc": "Run a named diagnostic profile instead of the default checks (available: hardening)." },
+        { "flag": "--fail-on", "doc": "With --profile: when to exit non-zero: fail (default), warn, or none." },
         { "flag": "--baseline", "doc": "Capture a JSON cluster health baseline snapshot and write it atomically to this path." },
         { "flag": "--compare", "doc": "Compare the live cluster against a baseline snapshot written by --baseline." },
         { "flag": "--allowlist", "doc": "With --compare: file with one regular expression per line matching finding IDs of known pre-existing failures." },
