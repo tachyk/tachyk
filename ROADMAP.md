@@ -99,7 +99,7 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 | Area | Details | Status |
 | --- | --- | --- |
 | Kubernetes 1.38 API compatibility | Live HTTP/1.1 and HTTP/2 API conformance checks, documented in [Kubernetes 1.38 API Conformance](docs/conformance.md). | Shipped |
-| CNCF Kubernetes 1.38 conformance | Pass and publish the official CNCF conformance suite (467 `[Conformance]` specs) run with `hydrophone` on a multi-node cluster, and keep it passing on later releases. | Target |
+| Kubernetes 1.38 full-cluster conformance | 467/467 specs passed, maintainer-confirmed on 28 December 2026. Publish the full report and keep later releases passing; no CNCF certification claim. | Passed (maintainer-reported); report pending |
 | OpenSSF Scorecard | Scorecard workflow on `main` with results published to code scanning and api.scorecard.dev. | Shipped |
 | Cosign and SLSA release signing | Keyless Cosign signatures and SLSA provenance for release files. Releases `v0.1.0`, `v0.2.1`, and `v0.3.0` are signed retroactively by the `sign-existing-releases.yml` workflow. See [Verifying Release Signatures](README.md#verifying-release-signatures). | Shipped |
 | Package-manager distribution | Homebrew formula, Debian `.deb` and RPM `.rpm` packages in the release pipeline, Nix flake, systemd unit, and a Cosign-verified install script. See [Installation](docs/installation.md). | Shipped |

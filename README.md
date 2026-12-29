@@ -9,8 +9,11 @@
 
 RAM-first, Kubernetes-compatible container orchestrator in Rust.
 
-A single ~7 MiB static binary (6.7 MiB measured, release + LTO) that contains the
+A single static binary that contains the
 control plane, scheduler, node agent, service networking and Raft replication.
+The published v0.5.0 Linux x86_64 executable is 22,370,960 bytes (21.33 MiB);
+its tar.gz download is 8,995,719 bytes (8.58 MiB). The earlier 6.7 MiB release +
+LTO measurement describes a different build, not this published artifact.
 State lives in memory and is made durable by an async group-commit WAL on
 `io_uring`. No etcd, no external database.
 
@@ -76,6 +79,11 @@ Linux 6.8.0, 279 GiB local virtio volume (ext4). `fio` 4K write +
 instance and volume: `tachyk 0.1.0`, `etcd v3.7.5`, and
 `kube-apiserver v1.38.0` backed by local `etcd v3.7.5`.
 8 client threads, 256 B values.
+
+The 17.8 MiB single-node idle RSS and the 69.43 MB bare-metal Batch 2 idle
+RSS are different test setups, not interchangeable values. Batch 2 used build
+`v0.4.0-prep f0f46ab` (the executable reported 0.3.0). See the tables and
+methodology below before comparing results.
 
 ### Single node
 
@@ -353,3 +361,11 @@ Optional commercial enterprise modules (multi-cluster federation, tamper-evident
 audit log, commercial SLA) are distributed separately and are not part of this
 repository; their terms are described in the
 [Enterprise Addendum](LICENSE-ENTERPRISE.md). The core never requires a license key.
+
+## Conformance reporting
+
+The maintainer confirmed 467/467 Kubernetes conformance specs passed on
+28 December 2026. This is a maintainer-reported result, separate from the
+58/58 live API checks documented in [conformance](docs/conformance.md).
+A public full-run report with build, environment and date is still needed
+to independently verify the 467/467 result. Passing tests is not CNCF certification.
