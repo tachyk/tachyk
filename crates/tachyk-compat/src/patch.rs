@@ -67,6 +67,7 @@ fn strategic_merge_key(field: &str, existing: &[Value], patch: &[Value]) -> Opti
         "volumeMounts" => Some("mountPath"),
         "conditions" => Some("type"),
         "tolerations" | "taints" => Some("key"),
+        "ownerReferences" => Some("uid"),
         "topologySpreadConstraints" => Some("topologyKey"),
         "ports" => {
             let has_container_port = existing
@@ -722,6 +723,41 @@ mod tests {
         assert_eq!(c[0]["name"], "test-ss");
         assert_eq!(c[0]["image"], "pause:3.10.2");
         assert_eq!(c[1]["name"], "webserver");
+    }
+
+    #[test]
+    fn strategic_merge_patch_merges_owner_references_by_uid() {
+        let mut pod = json!({
+            "metadata": {
+                "ownerReferences": [{
+                    "apiVersion": "v1",
+                    "kind": "ReplicationController",
+                    "name": "simpletest-rc-to-be-deleted",
+                    "uid": "uid-rc1",
+                    "controller": true
+                }]
+            }
+        });
+        let patch = json!({
+            "metadata": {
+                "ownerReferences": [{
+                    "apiVersion": "v1",
+                    "kind": "ReplicationController",
+                    "name": "simpletest-rc-to-stay",
+                    "uid": "uid-rc2"
+                }]
+            }
+        });
+        apply_strategic_merge_patch(&mut pod, &patch);
+        let owners = pod["metadata"]["ownerReferences"].as_array().unwrap();
+        let names: Vec<&str> = owners.iter().filter_map(|o| o["name"].as_str()).collect();
+        assert_eq!(
+            owners.len(),
+            2,
+            "ownerReferences should merge by uid, got {owners:?}"
+        );
+        assert!(names.contains(&"simpletest-rc-to-be-deleted"), "{names:?}");
+        assert!(names.contains(&"simpletest-rc-to-stay"), "{names:?}");
     }
 
     #[test]
