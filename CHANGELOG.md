@@ -8,6 +8,8 @@ All notable changes are documented here. Format follows
 
 ### Fixed
 
+- **Strategic merge patch merges ownerReferences by uid**: A strategic merge patch that added an owner reference replaced the whole ownerReferences list, because ownerReferences had no merge key. The garbage collector conformance test patches half of a ReplicationController's pods to add a second owner. Those pods lost their original controller owner, were later released by the second owner because their labels did not match its selector, and were then deleted with the first controller, so the test saw 0 pods instead of 50. Strategic merge now merges ownerReferences by uid.
+
 - **Automatic pod MTU for overlay networks**: Pod interfaces, veth pairs, and `tachyk-br0` now use the MTU of the uplink toward overlay peers minus the VXLAN or WireGuard encapsulation overhead for IPv4 or IPv6, instead of a fixed 1450 bytes. The agent logs its decision. Override it with `tachyk agent` / `tachyk join` `--pod-mtu` and `--overlay-mtu`. `tachyk doctor` warns when the pod or overlay MTU plus overhead exceeds the uplink MTU. See [Networking](docs/networking.md#pod-and-overlay-mtu) and [Deploying on OpenStack](docs/openstack.md).
 
 ### Added
