@@ -681,10 +681,10 @@ pub fn run(root: &Path, args: &[String]) -> bool {
     }
     let lab = Lab {
         state_dir: state_dir
-            .map(&abs)
+            .map(abs)
             .unwrap_or_else(|| root.join("target/conformance-lab")),
         out_dir: out_dir
-            .map(&abs)
+            .map(abs)
             .unwrap_or_else(|| root.join("target/conformance-results")),
         binary: binary
             .map(abs)
