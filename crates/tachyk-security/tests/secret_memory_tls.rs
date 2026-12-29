@@ -104,7 +104,7 @@ fn assert_excluded_from_core_dumps(addr: usize) {
             current = addr >= start && addr < end;
         }
     }
-    assert!(found, "mapping for {addr:#x} not found");
+    assert!(found, "mapping for protected memory not found");
 }
 
 fn check_live_keys() {
@@ -113,7 +113,7 @@ fn check_live_keys() {
         // Automatic fallback still keeps every long-lived TLS key in protected storage.
         assert!(
             live.len() >= 3,
-            "expected serving, client, and reloadable keys in fallback storage, got {live:?}"
+            "expected serving, client, and reloadable keys in fallback storage"
         );
         let expected = if cfg!(target_os = "linux") {
             SecretMemoryBackend::Mmap
@@ -132,7 +132,7 @@ fn check_live_keys() {
     }
     assert!(
         live.len() >= 3,
-        "expected serving, client, and reloadable keys in secret memory, got {live:?}"
+        "expected serving, client, and reloadable keys in secret memory"
     );
     for (backend, addr) in &live {
         assert_eq!(*backend, SecretMemoryBackend::MemfdSecret);
@@ -158,7 +158,6 @@ fn exercise_handshakes() -> tempfile::TempDir {
         tachyk_security::build_client_tls_config(&p("ca.crt"), &p("admin.crt"), &p("admin.key"))
             .unwrap();
     handshake(Arc::clone(&server), Arc::clone(&client));
-    eprintln!("after reloadable: {:?}", live_secret_signing_keys());
     // The rotation reload path must keep working with secret-memory keys.
     assert!(!resolver.reload_now().unwrap());
     handshake(server, client);
@@ -172,7 +171,7 @@ fn exercise_handshakes() -> tempfile::TempDir {
     handshake(Arc::clone(&server), Arc::clone(&client));
     if std::env::var("TACHYK_SECRET_MEMORY").as_deref() == Ok("mmap") {
         let live = live_secret_signing_keys();
-        assert!(live.len() >= 3, "expected fallback keys, got {live:?}");
+        assert!(live.len() >= 3, "expected fallback keys");
         for (backend, addr) in &live {
             assert_eq!(*backend, SecretMemoryBackend::Mmap);
             assert!(!address_in_secretmem_mapping(*addr));
@@ -260,11 +259,9 @@ fn bench_handshake_overhead() {
         samples.push(t.elapsed().as_nanos() as u64);
     }
     samples.sort_unstable();
-    let live = live_secret_signing_keys();
     println!(
-        "mode={mode} memfd_available={} live_secret_signing_keys={} handshakes={n} median_us={:.1} p90_us={:.1} min_us={:.1}",
+        "mode={mode} memfd_available={} handshakes={n} median_us={:.1} p90_us={:.1} min_us={:.1}",
         tachyk_wal::secret_memory::memfd_secret_available(),
-        live.len(),
         samples[n / 2] as f64 / 1000.0,
         samples[n * 9 / 10] as f64 / 1000.0,
         samples[0] as f64 / 1000.0
