@@ -3,16 +3,11 @@
 
 use serde_json::Value;
 use std::net::{SocketAddr, TcpListener};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_tachyk")
-}
-
-fn free_addr() -> SocketAddr {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap()
 }
 
 struct Proc(Child);
@@ -28,6 +23,18 @@ struct Cluster {
     _procs: Vec<Proc>,
     _dirs: Vec<tempfile::TempDir>,
     api: Vec<SocketAddr>,
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            for (i, dir) in self._dirs.iter().enumerate() {
+                let log =
+                    std::fs::read_to_string(dir.path().join("server-test.log")).unwrap_or_default();
+                eprintln!("server {} output:\n{log}", i + 1);
+            }
+        }
+    }
 }
 
 fn clean_command() -> Command {
@@ -54,8 +61,14 @@ fn pki_arg(pki: &std::path::Path, name: &str) -> String {
 }
 
 fn start_cluster_with_pki(domains: [&str; 3], pki: Option<&std::path::Path>) -> Cluster {
-    let api: Vec<SocketAddr> = (0..3).map(|_| free_addr()).collect();
-    let raft: Vec<SocketAddr> = (0..3).map(|_| free_addr()).collect();
+    // Hold all listeners until every address is chosen so the ports are distinct.
+    let listeners: Vec<TcpListener> = (0..6)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let addrs: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+    drop(listeners);
+    let api = addrs[..3].to_vec();
+    let raft = addrs[3..].to_vec();
     let peers = (0..3)
         .map(|i| format!("{}={}", i + 1, raft[i]))
         .collect::<Vec<_>>()
@@ -91,9 +104,10 @@ fn start_cluster_with_pki(domains: [&str; 3], pki: Option<&std::path::Path>) -> 
         if let Some(pki) = pki {
             cmd.args(["--tls-client-ca", &pki_arg(pki, "ca.crt"), "--rbac"]);
         }
+        let log = std::fs::File::create(dir.path().join("server-test.log")).unwrap();
         let child = cmd
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
             .spawn()
             .expect("spawn tachyk serve");
         procs.push(Proc(child));
