@@ -239,6 +239,10 @@ tachyk detects the uplink from the route to its peers and subtracts the overhead
 
 If part of the path between nodes has a smaller MTU that the VMs cannot see, set the same `--overlay-mtu` on every node to a value small enough for that path. The pod MTU follows it automatically.
 
+### Live test
+
+On a three-node OpenStack cluster with a 1442-byte uplink, tachyk selected 1392 bytes for VXLAN and 1382 bytes for WireGuard on every pod interface, veth pair, bridge, and overlay device. In each mode, all six directed pod-to-pod paths passed full-size pings with the Don't Fragment (DF) flag and 16 MiB TCP transfers with matching checksums, without fragmentation. Setting the pod MTU manually above the calculated value caused `tachyk doctor` to report a warning.
+
 Check the result on each node:
 
 ```bash
@@ -308,4 +312,4 @@ The region must match the region configured on the object store. Keep the encryp
 
 ## 9. Terraform / OpenTofu
 
-The OpenStack module in [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk/tree/main/modules/openstack) can provision these nodes. Leave `pod_mtu` unset to use automatic detection, or set it to override the pod MTU.
+The OpenStack module in [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk/tree/main/modules/openstack) can provision these nodes. Leave `pod_mtu` and `overlay_mtu` unset to use automatic detection. Set `pod_mtu` to override the MTU of pod interfaces, veth pairs, and the pod bridge, or `overlay_mtu` to override the MTU of the overlay device.
