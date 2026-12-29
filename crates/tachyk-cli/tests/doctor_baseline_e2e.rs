@@ -209,6 +209,30 @@ async fn baseline_capture_writes_deterministic_snapshot_atomically() {
     assert_eq!(report["schema_version"], 1);
 }
 
+// These comparison tests cover cluster state, pod continuity, and allowlists.
+// Host checks and the local DNS probe observe the shared machine, whose ports,
+// resources, and DNS can change between two captures. Only those environment
+// findings are allowed here; cluster, pod, API, and query findings remain strict.
+const ENVIRONMENT_RULES: [&str; 2] = [
+    r"^check/host\.[^:]+:(Warn|Fail)$",
+    r"^check/network\.cluster_dns:(Warn|Fail)$",
+];
+
+fn is_environment_finding(id: &str) -> bool {
+    id.starts_with("check/host.") || id.starts_with("check/network.cluster_dns:")
+}
+
+fn environment_allowlist(dir: &Path, name: &str, additional: &[&str]) -> String {
+    let path = dir.join(name);
+    let mut content = String::new();
+    for rule in ENVIRONMENT_RULES.iter().chain(additional.iter()) {
+        content.push_str(rule);
+        content.push('\n');
+    }
+    fs::write(&path, content).unwrap();
+    s(&path)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compare_without_changes_reports_ok_and_kept_pods() {
     let (base, _dir) = spawn_api().await;
@@ -225,12 +249,15 @@ async fn compare_without_changes_reports_ok_and_kept_pods() {
     .await;
     assert_eq!(code(&out), 0, "{}", stderr(&out));
 
+    let environment = environment_allowlist(tmp.path(), "environment-allowlist.txt", &[]);
     let out = doctor(vec![
         "doctor".into(),
         "--api".into(),
         base.clone(),
         "--compare".into(),
         s(&path),
+        "--allowlist".into(),
+        environment.clone(),
     ])
     .await;
     let text = stdout(&out);
@@ -248,11 +275,13 @@ async fn compare_without_changes_reports_ok_and_kept_pods() {
         base.clone(),
         "--compare".into(),
         s(&path),
+        "--allowlist".into(),
+        environment,
         "--output".into(),
         "json".into(),
     ])
     .await;
-    assert_eq!(code(&out), 0);
+    assert_eq!(code(&out), 0, "{} {}", stdout(&out), stderr(&out));
     let report: Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(report["ok"], true);
     assert!(
@@ -261,6 +290,26 @@ async fn compare_without_changes_reports_ok_and_kept_pods() {
             .unwrap()
             .is_empty()
     );
+    assert!(
+        report["current"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "host.port_6443_tcp"),
+        "the comparison must still collect host checks: {report}"
+    );
+    for allowed in report["findings"]["allowed_preexisting"]
+        .as_array()
+        .unwrap()
+    {
+        if allowed["allowed_by"] == "allowlist" {
+            let id = allowed["id"].as_str().unwrap();
+            assert!(
+                is_environment_finding(id),
+                "unexpected allowed finding: {allowed}"
+            );
+        }
+    }
     assert_eq!(continuity_status(&report, "default/web-0"), "kept");
 }
 
@@ -298,6 +347,7 @@ async fn new_regression_fails_unless_allowlisted_and_invalid_regex_is_rejected()
     .await;
     let report: Value =
         serde_json::from_str(&stdout(&out)).unwrap_or_else(|e| panic!("{e}: {}", stdout(&out)));
+    let initial_exit = code(&out);
     let regressions = report["findings"]["new_regression"].as_array().unwrap();
     assert!(
         regressions.iter().any(|f| f["id"]
@@ -308,16 +358,44 @@ async fn new_regression_fails_unless_allowlisted_and_invalid_regex_is_rejected()
     );
     let new_id = regressions
         .iter()
-        .find_map(|f| f["id"].as_str())
-        .filter(|id| id.starts_with("pod/default/web-1:"))
+        .filter_map(|f| f["id"].as_str())
+        .find(|id| id.starts_with("pod/default/web-1:"))
         .unwrap()
         .to_string();
+
+    // Allowing environment findings must not hide a new pod regression.
+    let out = doctor(vec![
+        "doctor".into(),
+        "--api".into(),
+        base.clone(),
+        "--compare".into(),
+        s(&path),
+        "--allowlist".into(),
+        environment_allowlist(tmp.path(), "environment-allowlist.txt", &[]),
+        "--output".into(),
+        "json".into(),
+    ])
+    .await;
+    assert_ne!(code(&out), 0, "{}", stdout(&out));
+    let environment_only: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let remaining: Vec<&str> = environment_only["findings"]["new_regression"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(remaining, vec![new_id.as_str()]);
     {
-        assert_ne!(code(&out), 0, "new regression must exit non-zero");
+        assert_ne!(initial_exit, 0, "new regression must exit non-zero");
         assert_eq!(report["ok"], false);
 
         let allow = tmp.path().join("allow.txt");
-        fs::write(&allow, format!("# known\n\n^{}$\n", new_id)).unwrap();
+        let pod_rule = format!("# known\n\n^{}$\n", new_id);
+        fs::write(
+            &allow,
+            format!("{pod_rule}{}\n", ENVIRONMENT_RULES.join("\n")),
+        )
+        .unwrap();
         let out = doctor(vec![
             "doctor".into(),
             "--api".into(),
@@ -514,6 +592,8 @@ async fn compare_fails_when_kept_pod_port_becomes_unreachable() {
         base.clone(),
         "--compare".into(),
         s(&baseline),
+        "--allowlist".into(),
+        environment_allowlist(tmp.path(), "environment-allowlist.txt", &[]),
         "--output".into(),
         "json".into(),
     ])
@@ -526,7 +606,107 @@ async fn compare_fails_when_kept_pod_port_becomes_unreachable() {
     );
     let report: Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(report["ok"], false);
+    let remaining: Vec<&str> = report["findings"]["new_regression"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(remaining, vec!["pod/default/web-0:Unreachable"]);
     assert_eq!(continuity_status(&report, "default/web-0"), "unreachable");
     assert_eq!(report["pod_continuity"]["summary"]["kept"], 0);
     assert_eq!(report["pod_continuity"]["summary"]["unreachable"], 1);
+}
+
+// Default comparisons, without an allowlist, still report new host regressions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compare_reports_new_host_port_warning_unless_host_checks_are_allowed() {
+    let (base, _dir) = spawn_api().await;
+    create_pod(&base, "default", "web-0").await;
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("baseline.json");
+    let out = doctor(vec![
+        "doctor".into(),
+        "--api".into(),
+        base.clone(),
+        "--baseline".into(),
+        s(&path),
+    ])
+    .await;
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+
+    // A bound TCP socket that is not listening is absent from the listener list,
+    // but makes the subsequent bind probe fail with AddrInUse. This reproduces
+    // the warning deterministically. Prefer the reserved port to limit
+    // interference with processes that use the Kubernetes API port.
+    let mut reserved = None;
+    for port in [2379u16, 6443u16] {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        if socket
+            .bind(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            .is_ok()
+        {
+            reserved = Some((socket, port));
+            break;
+        }
+    }
+    let (_socket, port) = reserved.expect("reserve a host port checked by doctor");
+    let id = format!("check/host.port_{port}_tcp:Warn");
+
+    // Make the starting point independent of any earlier host warning.
+    let mut baseline: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    baseline["findings"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|f| f["id"] != id.as_str());
+    fs::write(&path, serde_json::to_vec_pretty(&baseline).unwrap()).unwrap();
+
+    let compare = |allow: Option<String>| {
+        let mut args: Vec<String> = vec![
+            "doctor".into(),
+            "--api".into(),
+            base.clone(),
+            "--compare".into(),
+            s(&path),
+            "--output".into(),
+            "json".into(),
+        ];
+        if let Some(allow) = allow {
+            args.extend(["--allowlist".into(), allow]);
+        }
+        doctor(args)
+    };
+
+    let out = compare(None).await;
+    let report: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(code(&out), 1, "{report}");
+    assert_eq!(report["ok"], false);
+    let warning = report["findings"]["new_regression"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == id.as_str())
+        .unwrap_or_else(|| panic!("missing host port regression: {report}"));
+    assert!(
+        warning["message"]
+            .as_str()
+            .unwrap()
+            .contains("is in use on a specific address"),
+        "{warning}"
+    );
+
+    let allow = environment_allowlist(tmp.path(), "environment-allowlist.txt", &[]);
+    let out = compare(Some(allow)).await;
+    let report: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(code(&out), 0, "{report}");
+    assert_eq!(report["ok"], true);
+    assert!(
+        report["findings"]["allowed_preexisting"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"] == id.as_str() && f["allowed_by"] == "allowlist"),
+        "{report}"
+    );
+    assert_eq!(continuity_status(&report, "default/web-0"), "kept");
 }
