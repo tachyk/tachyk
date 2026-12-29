@@ -146,7 +146,7 @@ jobs:
           PY
           cat new/*.intoto.jsonl
 
-      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+      - uses: ./.github/actions/install-cosign
 
       - name: sign files that have no Cosign bundle yet
         run: |

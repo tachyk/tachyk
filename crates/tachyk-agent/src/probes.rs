@@ -849,7 +849,16 @@ async fn grpc_health_check(
         let mut hdr = [0u8; 9];
         for _ in 0..64 {
             if let Err(e) = stream.read_exact(&mut hdr).await {
-                if e.kind() == std::io::ErrorKind::UnexpectedEof && !grpc_data.is_empty() {
+                // A peer that closes with a TCP RST (for example because it
+                // dropped the connection while a SETTINGS ACK was still
+                // unread) surfaces as ConnectionReset instead of EOF. Once a
+                // complete response payload has arrived, both endings mean
+                // the same thing: the server finished sending.
+                let peer_closed = matches!(
+                    e.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                );
+                if peer_closed && !grpc_data.is_empty() {
                     break;
                 }
                 return Err(format!("grpc read header failed: {e}"));
@@ -1892,6 +1901,103 @@ mod tests {
 
         let _ = cancel_tx.send(true);
         let _ = runner.await;
+        srv.abort();
+    }
+
+    /// Closes the socket with a TCP RST instead of a FIN by enabling
+    /// SO_LINGER with a zero timeout before the socket is dropped.
+    #[cfg(unix)]
+    fn reset_on_close(sock: &tokio::net::TcpStream) {
+        use std::os::fd::AsRawFd;
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: sock owns a valid socket descriptor, and linger is a
+        // properly initialized libc::linger whose size is passed along.
+        let rc = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                std::ptr::from_ref(&linger).cast(),
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "setsockopt(SO_LINGER) failed");
+    }
+
+    #[tokio::test]
+    async fn grpc_probe_accepts_serving_response_before_connection_reset() {
+        // The server answers SERVING and then closes with SO_LINGER=0, which
+        // sends a TCP RST instead of a FIN. The reset is deterministic here,
+        // unlike the timing-dependent reset a server can cause by closing
+        // while request bytes or a SETTINGS ACK are still unread.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let mut resp = Vec::new();
+                write_h2_frame(&mut resp, 0x4, 0, 0, &[]); // server SETTINGS
+                let grpc_frame = [0u8, 0, 0, 0, 2, 0x08, 1]; // SERVING
+                write_h2_frame(&mut resp, 0x0, 0x0, 1, &grpc_frame);
+                sock.write_all(&resp).await.unwrap();
+                // Give the client time to consume the response and block
+                // while waiting for the next frame before the reset.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                reset_on_close(&sock);
+                drop(sock);
+            }
+        });
+
+        for _ in 0..4 {
+            let result = execute_probe(
+                &ProbeAction::Grpc {
+                    host: "127.0.0.1".to_string(),
+                    port,
+                    service: String::new(),
+                },
+                Duration::from_secs(2),
+            )
+            .await;
+            assert!(
+                result.success,
+                "SERVING response followed by a connection reset must pass: {result:?}"
+            );
+        }
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn grpc_probe_fails_when_connection_resets_before_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            reset_on_close(&sock);
+            drop(sock);
+        });
+
+        let result = execute_probe(
+            &ProbeAction::Grpc {
+                host: "127.0.0.1".to_string(),
+                port,
+                service: String::new(),
+            },
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            !result.success,
+            "connection reset without a response must fail: {result:?}"
+        );
         srv.abort();
     }
 }
