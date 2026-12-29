@@ -7893,23 +7893,23 @@ fn decode_pod_certificate_request(raw: &[u8], root: &mut Map<String, Value>) -> 
                 while !sr.is_eof() {
                     let (sf, swt) = sr.read_tag()?;
                     match (sf, swt) {
-                        (1, 2) => insert_non_empty(&mut spec, "podName", sr.read_string()?),
-                        (2, 2) => insert_non_empty(&mut spec, "podUID", sr.read_string()?),
-                        (3, 2) => {
+                        (2, 2) => insert_non_empty(&mut spec, "podName", sr.read_string()?),
+                        (3, 2) => insert_non_empty(&mut spec, "podUID", sr.read_string()?),
+                        (4, 2) => {
                             insert_non_empty(&mut spec, "serviceAccountName", sr.read_string()?)
                         }
-                        (4, 2) => {
+                        (5, 2) => {
                             insert_non_empty(&mut spec, "serviceAccountUID", sr.read_string()?)
                         }
-                        (5, 2) => insert_non_empty(&mut spec, "nodeName", sr.read_string()?),
-                        (6, 2) => insert_non_empty(&mut spec, "nodeUID", sr.read_string()?),
-                        (7, 0) => {
+                        (6, 2) => insert_non_empty(&mut spec, "nodeName", sr.read_string()?),
+                        (7, 2) => insert_non_empty(&mut spec, "nodeUID", sr.read_string()?),
+                        (8, 0) => {
                             spec.insert(
                                 "maxExpirationSeconds".to_string(),
                                 json!(sr.read_varint()? as i32),
                             );
                         }
-                        (8, 2) => insert_non_empty(&mut spec, "signerName", sr.read_string()?),
+                        (1, 2) => insert_non_empty(&mut spec, "signerName", sr.read_string()?),
                         (9, 2) => {
                             spec.insert(
                                 "pkixPublicKey".to_string(),
@@ -7956,17 +7956,17 @@ fn decode_pod_certificate_request(raw: &[u8], root: &mut Map<String, Value>) -> 
                         (2, 2) => {
                             insert_non_empty(&mut status, "certificateChain", sr.read_string()?)
                         }
-                        (3, 2) => {
+                        (4, 2) => {
                             if let Some(ts) = decode_time_rfc3339(sr.read_bytes()?)? {
                                 status.insert("notBefore".to_string(), Value::String(ts));
                             }
                         }
-                        (4, 2) => {
+                        (5, 2) => {
                             if let Some(ts) = decode_time_rfc3339(sr.read_bytes()?)? {
                                 status.insert("beginRefreshAt".to_string(), Value::String(ts));
                             }
                         }
-                        (5, 2) => {
+                        (6, 2) => {
                             if let Some(ts) = decode_time_rfc3339(sr.read_bytes()?)? {
                                 status.insert("notAfter".to_string(), Value::String(ts));
                             }
@@ -8011,6 +8011,78 @@ mod tests {
             write_bytes_field(&mut md, 3, namespace.as_bytes());
         }
         md
+    }
+
+    #[test]
+    fn decodes_pod_certificate_request_kubernetes_wire_numbers() {
+        for api_version in ["certificates.k8s.io/v1", "certificates.k8s.io/v1beta1"] {
+            let mut spec = Vec::new();
+            let strings = [
+                (1, "signerName", "e2e.example.com/signer"),
+                (2, "podName", "server-pod"),
+                (3, "podUID", "pod-uid"),
+                (4, "serviceAccountName", "default"),
+                (5, "serviceAccountUID", "sa-uid"),
+                (6, "nodeName", "worker-1"),
+                (7, "nodeUID", "node-uid"),
+            ];
+            for (field, _, value) in strings {
+                write_bytes_field(&mut spec, field, value.as_bytes());
+            }
+            write_varint_field(&mut spec, 8, 86_400);
+            let csr = [0x30, 0x81, 0xff, 0x00];
+            write_bytes_field(&mut spec, 12, &csr);
+            let mut annotation = Vec::new();
+            write_bytes_field(&mut annotation, 1, b"spiffe/path-overriding");
+            write_bytes_field(&mut annotation, 2, b"/custom-workload");
+            write_bytes_field(&mut spec, 11, &annotation);
+
+            let mut status = Vec::new();
+            let mut condition = Vec::new();
+            write_bytes_field(&mut condition, 1, b"Issued");
+            write_bytes_field(&mut condition, 2, b"True");
+            write_bytes_field(&mut status, 1, &condition);
+            write_bytes_field(&mut status, 2, b"issued certificate chain");
+            let times = [
+                (4, "notBefore", 86_400, "1970-01-02T00:00:00Z"),
+                (5, "beginRefreshAt", 172_800, "1970-01-03T00:00:00Z"),
+                (6, "notAfter", 259_200, "1970-01-04T00:00:00Z"),
+            ];
+            for (field, _, seconds, _) in times {
+                let mut time = Vec::new();
+                write_varint_field(&mut time, 1, seconds);
+                write_bytes_field(&mut status, field, &time);
+            }
+
+            let mut request = Vec::new();
+            write_bytes_field(&mut request, 1, &pb_object_meta("pcr-server", "default"));
+            write_bytes_field(&mut request, 2, &spec);
+            write_bytes_field(&mut request, 3, &status);
+            let decoded = decode_k8s_protobuf(
+                &wrap_unknown(api_version, "PodCertificateRequest", &request),
+                api_version,
+                "PodCertificateRequest",
+            )
+            .unwrap();
+            assert_eq!(decoded["metadata"]["name"], "pcr-server");
+            for (_, name, value) in strings {
+                assert_eq!(decoded["spec"][name], value, "{name}");
+            }
+            assert_eq!(decoded["spec"]["maxExpirationSeconds"], 86_400);
+            assert_eq!(decoded["spec"]["stubPKCS10Request"], BASE64_STD.encode(csr));
+            assert_eq!(
+                decoded["spec"]["unverifiedUserAnnotations"]["spiffe/path-overriding"],
+                "/custom-workload"
+            );
+            assert_eq!(decoded["status"]["conditions"][0]["type"], "Issued");
+            assert_eq!(
+                decoded["status"]["certificateChain"],
+                "issued certificate chain"
+            );
+            for (_, name, _, expected) in times {
+                assert_eq!(decoded["status"][name], expected, "{name}");
+            }
+        }
     }
 
     #[test]
