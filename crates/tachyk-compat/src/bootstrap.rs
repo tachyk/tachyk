@@ -550,9 +550,27 @@ pub(crate) fn project_native_node(
     let cpu_alloc = format_cpu_quantity(node.cpu_allocatable_millis);
     let mem_alloc = format_mem_quantity(node.mem_allocatable_mib);
 
+    let incoming_provider_id = node
+        .labels
+        .get(tachyk_agent::cloud_metadata::INTERNAL_PROVIDER_ID_LABEL)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let incoming_external_ip = node
+        .labels
+        .get(tachyk_agent::cloud_metadata::INTERNAL_EXTERNAL_IP_LABEL)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
     let mut projected_labels = Map::new();
     for (k, v) in &node.labels {
-        if k == "tachyk.io/heartbeat-ms" {
+        if matches!(
+            k.as_str(),
+            "tachyk.io/heartbeat-ms"
+                | tachyk_agent::cloud_metadata::INTERNAL_PROVIDER_ID_LABEL
+                | tachyk_agent::cloud_metadata::INTERNAL_EXTERNAL_IP_LABEL
+        ) {
             continue;
         }
         projected_labels.insert(k.clone(), Value::String(v.clone()));
@@ -570,6 +588,30 @@ pub(crate) fn project_native_node(
     let existing: Option<Value> = store
         .get(key.as_bytes())
         .and_then(|e| serde_json::from_slice(&e.value).ok());
+
+    let effective_provider_id = incoming_provider_id.or_else(|| {
+        existing
+            .as_ref()
+            .and_then(|e| e.pointer("/spec/providerID"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    });
+    let effective_external_ip = incoming_external_ip.or_else(|| {
+        existing
+            .as_ref()
+            .and_then(|e| e.pointer("/status/addresses"))
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|a| a.get("type").and_then(Value::as_str) == Some("ExternalIP"))
+                    .and_then(|a| a.get("address").and_then(Value::as_str))
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    });
 
     if let Some(ref ex) = existing {
         let same_ready = ex
@@ -604,7 +646,18 @@ pub(crate) fn project_native_node(
                     .iter()
                     .all(|(k, v)| ex_lbls.get(k) == Some(v))
             });
-        if same_ready && same_cap && same_labels {
+        let same_provider_id = ex.pointer("/spec/providerID").and_then(Value::as_str)
+            == effective_provider_id.as_deref();
+        let existing_ext_ip = ex
+            .pointer("/status/addresses")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|a| a.get("type").and_then(Value::as_str) == Some("ExternalIP"))
+                    .and_then(|a| a.get("address").and_then(Value::as_str))
+            });
+        let same_external_ip = existing_ext_ip == effective_external_ip.as_deref();
+        if same_ready && same_cap && same_labels && same_provider_id && same_external_ip {
             return;
         }
     }
@@ -665,6 +718,9 @@ pub(crate) fn project_native_node(
 
     let mut spec = Map::new();
     spec.insert("unschedulable".to_string(), Value::Bool(unschedulable));
+    if let Some(pid) = &effective_provider_id {
+        spec.insert("providerID".to_string(), Value::String(pid.clone()));
+    }
     // Keep pod CIDRs assigned by the node CIDR allocator or set manually.
     for field in ["podCIDR", "podCIDRs"] {
         if let Some(v) = existing
@@ -735,6 +791,12 @@ pub(crate) fn project_native_node(
         }
     }
 
+    let mut node_addresses = vec![json!({ "type": "InternalIP", "address": node_ip })];
+    if let Some(ext_ip) = &effective_external_ip {
+        node_addresses.push(json!({ "type": "ExternalIP", "address": ext_ip }));
+    }
+    node_addresses.push(json!({ "type": "Hostname", "address": node.name }));
+
     let obj = json!({
         "apiVersion": "v1",
         "kind": "Node",
@@ -781,10 +843,7 @@ pub(crate) fn project_native_node(
                     "lastTransitionTime": ts,
                 }
             ],
-            "addresses": [
-                { "type": "InternalIP", "address": node_ip },
-                { "type": "Hostname", "address": node.name },
-            ],
+            "addresses": Value::Array(node_addresses),
             "nodeInfo": {
                 "kubeletVersion": "v1.38.0-tachyk",
                 "operatingSystem": "linux",

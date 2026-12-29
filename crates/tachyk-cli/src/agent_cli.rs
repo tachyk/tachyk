@@ -71,6 +71,25 @@ fn node_problem_detector_config() -> tachyk_agent::node_problem_detector::NodePr
     NODE_PROBLEM_DETECTOR_CLI.get().cloned().unwrap_or_default()
 }
 
+/// Opt-in cloud provider mode set from CLI flags (defaults to None).
+static CLOUD_PROVIDER_CLI: std::sync::OnceLock<tachyk_agent::cloud_metadata::CloudProviderMode> =
+    std::sync::OnceLock::new();
+
+/// Records `--cloud-provider` parsed by the CLI before the agent starts.
+pub fn set_cloud_provider_cli(mode: tachyk_agent::cloud_metadata::CloudProviderMode) {
+    let _ = CLOUD_PROVIDER_CLI.set(mode);
+}
+
+fn cloud_provider_mode() -> tachyk_agent::cloud_metadata::CloudProviderMode {
+    if let Some(&mode) = CLOUD_PROVIDER_CLI.get() {
+        return mode;
+    }
+    std::env::var("TACHYK_CLOUD_PROVIDER")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(tachyk_agent::cloud_metadata::CloudProviderMode::None)
+}
+
 fn registry_mirror_url() -> Option<String> {
     if let Some(v) = REGISTRY_MIRROR_CLI.get() {
         return v.clone();
@@ -260,6 +279,7 @@ pub async fn run_agent_command_with_ip(
         registry_mirror: registry_mirror_url(),
         gpu: gpu_settings(),
         node_problem_detector: node_problem_detector_config(),
+        cloud_provider: cloud_provider_mode(),
     };
 
     let agent = NodeAgent::new(cfg)?;
@@ -315,6 +335,7 @@ pub async fn run_agent_command(
         registry_mirror: registry_mirror_url(),
         gpu: gpu_settings(),
         node_problem_detector: node_problem_detector_config(),
+        cloud_provider: cloud_provider_mode(),
     };
 
     {

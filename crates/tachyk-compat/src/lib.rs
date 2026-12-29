@@ -15,6 +15,7 @@ mod networking;
 pub mod node_cidr;
 pub mod node_remediation;
 mod openapi;
+pub mod openstack;
 mod patch;
 mod pod_bridge;
 mod policy_resources;

@@ -1,4 +1,5 @@
 pub mod cgroup;
+pub mod cloud_metadata;
 pub mod composefs;
 pub mod csi;
 pub mod env;
@@ -105,6 +106,8 @@ pub struct AgentConfig {
     pub gpu: gpu::GpuConfig,
     /// Built-in Node Problem Detector configuration.
     pub node_problem_detector: node_problem_detector::NodeProblemDetectorConfig,
+    /// Opt-in cloud provider metadata discovery mode (`none` by default).
+    pub cloud_provider: cloud_metadata::CloudProviderMode,
 }
 
 impl Default for AgentConfig {
@@ -130,6 +133,7 @@ impl Default for AgentConfig {
             registry_mirror: None,
             gpu: gpu::GpuConfig::default(),
             node_problem_detector: node_problem_detector::NodeProblemDetectorConfig::default(),
+            cloud_provider: cloud_metadata::CloudProviderMode::None,
         }
     }
 }
@@ -220,6 +224,7 @@ pub struct NodeAgent {
     external_cni_results:
         Mutex<HashMap<String, (tachyk_net::cni::CniInvocation, tachyk_net::cni::CniResult)>>,
     gpu_manager: Arc<gpu::GpuDeviceManager>,
+    cloud_metadata: Mutex<Option<cloud_metadata::CloudNodeMetadata>>,
 }
 
 impl NodeAgent {
@@ -272,6 +277,7 @@ impl NodeAgent {
             external_cni,
             external_cni_results: Mutex::new(HashMap::new()),
             gpu_manager,
+            cloud_metadata: Mutex::new(None),
         }))
     }
 
@@ -397,6 +403,9 @@ impl NodeAgent {
         for (k, v) in self.gpu_manager.node_labels() {
             labels.entry(k).or_insert(v);
         }
+        if let Some(meta) = self.cloud_metadata.try_lock().ok().and_then(|g| g.clone()) {
+            cloud_metadata::apply_cloud_metadata_to_labels(&meta, &mut labels);
+        }
 
         Node {
             name: self.cfg.node_name.clone(),
@@ -411,8 +420,33 @@ impl NodeAgent {
         }
     }
 
+    /// Discovers cloud provider metadata once when an opt-in cloud provider is configured.
+    async fn ensure_cloud_metadata(&self) {
+        if self.cfg.cloud_provider == cloud_metadata::CloudProviderMode::None {
+            return;
+        }
+        if self.cloud_metadata.lock().await.is_some() {
+            return;
+        }
+        match self.cfg.cloud_provider {
+            cloud_metadata::CloudProviderMode::None => {}
+            cloud_metadata::CloudProviderMode::OpenStack => {
+                let opts = cloud_metadata::OpenStackMetadataOptions::default();
+                match cloud_metadata::discover_openstack_metadata(&opts).await {
+                    Ok(meta) => {
+                        *self.cloud_metadata.lock().await = Some(meta);
+                    }
+                    Err(err) => {
+                        eprintln!("openstack metadata discovery warning: {err}");
+                    }
+                }
+            }
+        }
+    }
+
     /// Registers or refreshes this Node in `tachyk serve`.
     pub async fn register_node(&self) -> Result<(), AgentError> {
+        self.ensure_cloud_metadata().await;
         let mut cli = Client::connect(&self.cfg.endpoint).await?;
         let mut node = self.build_node_object();
         let key = node_key(&node.name);
