@@ -320,6 +320,18 @@ enum Commands {
         /// Run automatic node remediation in dry-run mode (plan and audit only, no mutations).
         #[arg(long, env = "TACHYK_REMEDIATION_DRY_RUN")]
         remediation_dry_run: bool,
+        /// Opt-in cloud provider integration (`none` or `openstack`; vendor-neutral default: `none`).
+        #[arg(long, env = "TACHYK_CLOUD_PROVIDER", default_value = "none")]
+        cloud_provider: String,
+        /// Path to OpenStack `clouds.yaml` for Nova/Keystone lifecycle integration.
+        #[arg(long, env = "OS_CLIENT_CONFIG_FILE")]
+        openstack_clouds_file: Option<PathBuf>,
+        /// Cloud profile name inside OpenStack `clouds.yaml`.
+        #[arg(long, env = "OS_CLOUD")]
+        openstack_cloud: Option<String>,
+        /// OpenStack region name override for Keystone service catalog discovery.
+        #[arg(long, env = "OS_REGION_NAME")]
+        openstack_region: Option<String>,
     },
     /// Pull and unpack OCI container images into the local content-addressed rootfs cache.
     Image {
@@ -548,6 +560,9 @@ enum Commands {
         /// Number of OOM kills within the sliding window triggering FrequentOOM.
         #[arg(long, env = "TACHYK_NPD_OOM_BURST_THRESHOLD", default_value_t = 3)]
         npd_oom_burst_threshold: u64,
+        /// Opt-in cloud provider metadata discovery (`none` or `openstack`; default: `none`).
+        #[arg(long, env = "TACHYK_CLOUD_PROVIDER", default_value = "none")]
+        cloud_provider: String,
     },
     /// Benchmark end-to-end Pod cold-start (Put -> Scheduled -> Agent Spawn -> Running -> Succeeded).
     BenchAgent {
@@ -723,6 +738,9 @@ enum Commands {
         /// Number of OOM kills within the sliding window triggering FrequentOOM.
         #[arg(long, env = "TACHYK_NPD_OOM_BURST_THRESHOLD", default_value_t = 3)]
         npd_oom_burst_threshold: u64,
+        /// Opt-in cloud provider metadata discovery (`none` or `openstack`; default: `none`).
+        #[arg(long, env = "TACHYK_CLOUD_PROVIDER", default_value = "none")]
+        cloud_provider: String,
         /// Existing Raft cluster peer address (host:port) to send the join RPC to.
         #[arg(long)]
         peer: Option<std::net::SocketAddr>,
@@ -1090,6 +1108,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             remediation_provider,
             remediation_webhook,
             remediation_dry_run,
+            cloud_provider,
+            openstack_clouds_file,
+            openstack_cloud,
+            openstack_region,
         } => {
             let _ = node_problem_detector;
             let node_remediation_cfg = tachyk_compat::node_remediation::NodeRemediationConfig {
@@ -1507,6 +1529,29 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     println!("Join worker node: tachyk join --url {advertised_ip}:{join_port}");
                 }
+                let cp_mode: tachyk_agent::cloud_metadata::CloudProviderMode =
+                    cloud_provider.parse().map_err(|e: String| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+                    })?;
+                if cp_mode == tachyk_agent::cloud_metadata::CloudProviderMode::OpenStack {
+                    let os_cfg = tachyk_compat::openstack::OpenStackConfig::load(
+                        openstack_clouds_file.as_deref(),
+                        openstack_cloud.as_deref(),
+                        openstack_region.as_deref(),
+                    )?;
+                    let keystone =
+                        std::sync::Arc::new(tachyk_compat::openstack::KeystoneClient::new(os_cfg)?);
+                    let nova =
+                        std::sync::Arc::new(tachyk_compat::openstack::NovaClient::new(keystone));
+                    println!("openstack Nova node lifecycle controller enabled");
+                    bg_tasks.push(
+                        tachyk_compat::openstack::spawn_openstack_node_lifecycle_controller(
+                            std::sync::Arc::clone(&st_k8s),
+                            nova,
+                            std::time::Duration::from_secs(15),
+                        ),
+                    );
+                }
                 bg_tasks.push(tokio::spawn(async move {
                     if let Err(e) = tachyk_compat::http_shim::serve_k8s_http_shim_with_config(
                         k8s_addr,
@@ -1859,7 +1904,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             npd_memory_pressure_pct,
             npd_pid_pressure_pct,
             npd_oom_burst_threshold,
+            cloud_provider,
         } => {
+            let cp_mode: tachyk_agent::cloud_metadata::CloudProviderMode =
+                cloud_provider.parse().map_err(|e: String| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+                })?;
+            agent_cli::set_cloud_provider_cli(cp_mode);
             agent_cli::set_node_problem_detector_cli(
                 tachyk_agent::node_problem_detector::NodeProblemDetectorConfig {
                     enabled: node_problem_detector,
@@ -2009,10 +2060,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             npd_memory_pressure_pct,
             npd_pid_pressure_pct,
             npd_oom_burst_threshold,
+            cloud_provider,
             peer,
             node_id,
             raft_addr,
         } => {
+            let cp_mode: tachyk_agent::cloud_metadata::CloudProviderMode =
+                cloud_provider.parse().map_err(|e: String| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+                })?;
+            agent_cli::set_cloud_provider_cli(cp_mode);
             agent_cli::set_node_problem_detector_cli(
                 tachyk_agent::node_problem_detector::NodeProblemDetectorConfig {
                     enabled: node_problem_detector,

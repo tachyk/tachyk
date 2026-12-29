@@ -326,6 +326,7 @@ cargo xtask docs-check  # documentation drift gate
 - [OCI Registry Mirror and Air-Gap Image Bundles](docs/registry-mirror.md)
 - [Zero-Config NVIDIA CDI & GPU Scheduling](docs/gpu.md) (pure-Rust CDI spec parser, host GPU auto-detection, MIG profile discovery, time-slicing, OCI runtime injection, and Prometheus metrics)
 - [Autoscaling (Pod HPA and Cluster Node Autoscaler)](docs/autoscaling.md)
+- [OpenStack Nova & Keystone Integration](docs/openstack.md) (opt-in `--cloud-provider openstack` node metadata, lifecycle cleanup, and Nova autoscaler pools)
 - [Security and Kubernetes Compatibility](docs/security-and-compat.md)
 - [Virtual Sub-Clusters (`tachyk cell` / Cells)](docs/cells.md) (sub-second isolated virtual Kubernetes control planes, auto-sleep with transparent wake-on-request proxy, instant hardlink snapshot/clone, and host-namespace workload syncing)
 - [Browser Playground (`tachyk playground serve`)](docs/playground.md) (ephemeral per-session Cells behind an embedded web UI, allowlisted kubectl-compatible commands, live cluster explorer, rate limits, and TTL cleanup)

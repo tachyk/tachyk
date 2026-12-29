@@ -81,6 +81,7 @@ pub enum AutoscalerError {
 pub enum CloudProviderKind {
     #[default]
     Hetzner,
+    OpenStack,
     Mock,
 }
 
@@ -88,9 +89,45 @@ impl CloudProviderKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Hetzner => "hetzner",
+            Self::OpenStack => "openstack",
             Self::Mock => "mock",
         }
     }
+}
+
+/// Accepts either an integer (e.g. Hetzner `12345`) or a string/UUID (e.g. OpenStack Neutron UUID).
+fn deserialize_opt_string_or_u64<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Value>::deserialize(deserializer)?;
+    match opt {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim().to_string();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed))
+            }
+        }
+        Some(Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                Ok(Some(u.to_string()))
+            } else {
+                Err(serde::de::Error::custom(
+                    "network_id must be a non-negative integer or string/UUID",
+                ))
+            }
+        }
+        Some(_) => Err(serde::de::Error::custom(
+            "network_id must be a string/UUID or non-negative integer",
+        )),
+    }
+}
+
+fn default_config_drive() -> bool {
+    true
 }
 
 fn default_max_nodes() -> u32 {
@@ -145,9 +182,25 @@ pub struct NodePoolConfig {
     /// Optional SSH key names or IDs to attach to provisioned VMs.
     #[serde(default)]
     pub ssh_keys: Vec<String>,
-    /// Optional cloud private network ID to attach to provisioned VMs.
+    /// Optional cloud private network ID or UUID to attach to provisioned VMs.
+    /// Accepts numeric IDs (Hetzner) as well as string/UUID IDs (OpenStack Neutron).
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_u64")]
+    pub network_id: Option<String>,
+    /// Optional list of Neutron network UUIDs (OpenStack). Falls back to `network_id` if empty.
     #[serde(default)]
-    pub network_id: Option<u64>,
+    pub network_ids: Vec<String>,
+    /// Optional list of Neutron port UUIDs to attach directly (OpenStack).
+    #[serde(default)]
+    pub port_ids: Vec<String>,
+    /// Optional cloud security group names (OpenStack).
+    #[serde(default)]
+    pub security_groups: Vec<String>,
+    /// Optional Nova server group UUID for anti-affinity scheduling (OpenStack).
+    #[serde(default)]
+    pub server_group_id: Option<String>,
+    /// Attach an OpenStack config-drive when provisioning Nova VMs (default true).
+    #[serde(default = "default_config_drive")]
+    pub config_drive: bool,
     /// Control-plane join address (`host:port`, e.g. `10.0.0.10:7443`).
     pub join_url: String,
     /// Optional literal cluster join token (prefer `join_token_env` in production).
@@ -204,6 +257,15 @@ pub struct NodePoolConfig {
     /// Optional override for the Hetzner Cloud token env var (defaults to `HCLOUD_TOKEN`).
     #[serde(default)]
     pub hetzner_token_env: Option<String>,
+    /// Optional path to OpenStack `clouds.yaml` (falls back to `OS_CLIENT_CONFIG_FILE` / standard paths).
+    #[serde(default)]
+    pub openstack_clouds_file: Option<String>,
+    /// Optional cloud profile name inside `clouds.yaml` (falls back to `OS_CLOUD`).
+    #[serde(default)]
+    pub openstack_cloud: Option<String>,
+    /// Optional OpenStack region name override (falls back to `OS_REGION_NAME`).
+    #[serde(default)]
+    pub openstack_region: Option<String>,
 }
 
 impl fmt::Debug for NodePoolConfig {
@@ -643,6 +705,10 @@ systemctl enable --now tachyk-agent.service
     if pool.enable_landlock {
         exec_args.push("--landlock".to_string());
     }
+    if pool.provider == CloudProviderKind::OpenStack {
+        exec_args.push("--cloud-provider".to_string());
+        exec_args.push("openstack".to_string());
+    }
     for (k, v) in pool.effective_labels() {
         exec_args.push("--label".to_string());
         exec_args.push(systemd_quote(&format!("{k}={v}"))?);
@@ -731,7 +797,12 @@ pub struct ProvisionNodeRequest {
     pub user_data: String,
     pub labels: BTreeMap<String, String>,
     pub ssh_keys: Vec<String>,
-    pub network_id: Option<u64>,
+    pub network_id: Option<String>,
+    pub network_ids: Vec<String>,
+    pub port_ids: Vec<String>,
+    pub security_groups: Vec<String>,
+    pub server_group_id: Option<String>,
+    pub config_drive: bool,
 }
 
 impl fmt::Debug for ProvisionNodeRequest {
@@ -948,10 +1019,15 @@ impl CloudNodeProvider for HetznerCloudProvider {
             {
                 obj.insert("ssh_keys".to_string(), json!(req.ssh_keys));
             }
-            if let Some(net_id) = req.network_id
+            if let Some(net_id) = req.network_id.as_deref()
                 && let Some(obj) = payload.as_object_mut()
             {
-                obj.insert("networks".to_string(), json!([net_id]));
+                let parsed: u64 = net_id.parse().map_err(|_| {
+                    AutoscalerError::InvalidConfig(format!(
+                        "Hetzner network_id must be a numeric ID, got '{net_id}'"
+                    ))
+                })?;
+                obj.insert("networks".to_string(), json!([parsed]));
             }
             let resp = self
                 .client
@@ -1015,6 +1091,153 @@ impl CloudNodeProvider for HetznerCloudProvider {
                     text
                 },
             })
+        })
+    }
+}
+
+/// OpenStack Nova v2.1 compute provider authenticated via Keystone v3.
+#[derive(Debug)]
+pub struct OpenStackNovaProvider {
+    nova: Arc<crate::openstack::NovaClient>,
+}
+
+impl OpenStackNovaProvider {
+    pub fn new(nova: Arc<crate::openstack::NovaClient>) -> Self {
+        Self { nova }
+    }
+
+    pub fn from_pool_config(pool: &NodePoolConfig) -> Result<Self, AutoscalerError> {
+        let cfg = crate::openstack::OpenStackConfig::load(
+            pool.openstack_clouds_file.as_deref().map(Path::new),
+            pool.openstack_cloud.as_deref(),
+            pool.openstack_region.as_deref(),
+        )
+        .map_err(|e| AutoscalerError::Provider {
+            provider: "openstack".to_string(),
+            status: None,
+            message: e.to_string(),
+        })?;
+        let keystone = Arc::new(crate::openstack::KeystoneClient::new(cfg).map_err(|e| {
+            AutoscalerError::Provider {
+                provider: "openstack".to_string(),
+                status: None,
+                message: e.to_string(),
+            }
+        })?);
+        Ok(Self {
+            nova: Arc::new(crate::openstack::NovaClient::new(keystone)),
+        })
+    }
+
+    fn map_err(err: crate::openstack::OpenStackError) -> AutoscalerError {
+        let status = match &err {
+            crate::openstack::OpenStackError::Auth { status, .. } => *status,
+            crate::openstack::OpenStackError::QuotaExceeded { status, .. } => Some(*status),
+            crate::openstack::OpenStackError::Nova { status, .. } => *status,
+            _ => None,
+        };
+        AutoscalerError::Provider {
+            provider: "openstack".to_string(),
+            status,
+            message: err.to_string(),
+        }
+    }
+
+    fn to_cloud_instance(
+        srv: crate::openstack::NovaServer,
+        default_pool: &str,
+    ) -> CloudNodeInstance {
+        let nova_pool_key = crate::openstack::sanitize_nova_metadata_key(NODE_POOL_LABEL);
+        let pool_name = srv
+            .metadata
+            .get(&nova_pool_key)
+            .or_else(|| srv.metadata.get(NODE_POOL_LABEL))
+            .cloned()
+            .unwrap_or_else(|| default_pool.to_string());
+        CloudNodeInstance {
+            provider_id: format!("openstack:///{}", srv.id),
+            name: srv.name,
+            pool_name,
+            status: srv.status.to_ascii_lowercase(),
+            public_ipv4: srv.public_ipv4,
+            private_ipv4: srv.private_ipv4,
+            labels: srv.metadata,
+            created_at_unix: now_unix_secs(),
+        }
+    }
+}
+
+impl CloudNodeProvider for OpenStackNovaProvider {
+    fn provider_name(&self) -> &'static str {
+        "openstack"
+    }
+
+    fn list_nodes<'a>(
+        &'a self,
+        pool_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<CloudNodeInstance>, AutoscalerError>> {
+        Box::pin(async move {
+            let servers = self.nova.list_servers().await.map_err(Self::map_err)?;
+            let nova_pool_key = crate::openstack::sanitize_nova_metadata_key(NODE_POOL_LABEL);
+            let out = servers
+                .into_iter()
+                .filter(|s| {
+                    s.metadata
+                        .get(&nova_pool_key)
+                        .or_else(|| s.metadata.get(NODE_POOL_LABEL))
+                        .map(String::as_str)
+                        == Some(pool_name)
+                        && !matches!(s.status.as_str(), "DELETED" | "SOFT_DELETED")
+                })
+                .map(|s| Self::to_cloud_instance(s, pool_name))
+                .collect();
+            Ok(out)
+        })
+    }
+
+    fn create_node<'a>(
+        &'a self,
+        req: ProvisionNodeRequest,
+    ) -> BoxFuture<'a, Result<CloudNodeInstance, AutoscalerError>> {
+        Box::pin(async move {
+            let mut network_ids = req.network_ids.clone();
+            if network_ids.is_empty()
+                && let Some(nid) = req.network_id.as_ref()
+            {
+                network_ids.push(nid.clone());
+            }
+            let nova_req = crate::openstack::CreateNovaServerRequest {
+                name: req.node_name.clone(),
+                flavor: req.server_type.clone(),
+                image: req.image.clone(),
+                network_ids,
+                port_ids: req.port_ids.clone(),
+                security_groups: req.security_groups.clone(),
+                server_group_id: req.server_group_id.clone(),
+                key_name: req.ssh_keys.first().cloned(),
+                availability_zone: (!req.location.trim().is_empty()).then(|| req.location.clone()),
+                user_data: req.user_data,
+                metadata: req.labels,
+                config_drive: req.config_drive,
+            };
+            let created = self
+                .nova
+                .create_server(nova_req)
+                .await
+                .map_err(Self::map_err)?;
+            Ok(Self::to_cloud_instance(created, &req.pool_name))
+        })
+    }
+
+    fn delete_node<'a>(
+        &'a self,
+        provider_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), AutoscalerError>> {
+        Box::pin(async move {
+            self.nova
+                .delete_server(provider_id)
+                .await
+                .map_err(Self::map_err)
         })
     }
 }
@@ -1702,7 +1925,12 @@ impl NodeAutoscaler {
                     user_data,
                     labels: pool.effective_labels(),
                     ssh_keys: pool.ssh_keys.clone(),
-                    network_id: pool.network_id,
+                    network_id: pool.network_id.clone(),
+                    network_ids: pool.network_ids.clone(),
+                    port_ids: pool.port_ids.clone(),
+                    security_groups: pool.security_groups.clone(),
+                    server_group_id: pool.server_group_id.clone(),
+                    config_drive: pool.config_drive,
                 };
                 match provider.create_node(req).await {
                     Ok(inst) => {
@@ -1848,6 +2076,9 @@ pub fn build_providers_from_config(
                 pool.hetzner_token_env.as_deref(),
                 pool.hetzner_api_base_url.clone(),
             )?),
+            CloudProviderKind::OpenStack => {
+                Arc::new(OpenStackNovaProvider::from_pool_config(pool)?)
+            }
             CloudProviderKind::Mock => Arc::new(MockCloudProvider::new()),
         };
         map.insert(pool.name.clone(), provider);
@@ -1878,7 +2109,12 @@ mod tests {
             location: "fsn1".to_string(),
             image: "ubuntu-24.04".to_string(),
             ssh_keys: vec!["ops-key".to_string()],
-            network_id: Some(42),
+            network_id: Some("42".to_string()),
+            network_ids: vec![],
+            port_ids: vec![],
+            security_groups: vec![],
+            server_group_id: None,
+            config_drive: true,
             join_url: "10.0.0.10:7443".to_string(),
             join_token: Some("tok-secret-123".to_string()),
             join_token_env: None,
@@ -1898,6 +2134,9 @@ mod tests {
             node_memory_mib: 4_096,
             hetzner_api_base_url: None,
             hetzner_token_env: None,
+            openstack_clouds_file: None,
+            openstack_cloud: None,
+            openstack_region: None,
         }
     }
 
@@ -2261,7 +2500,12 @@ mod tests {
                 user_data: ud,
                 labels: pool.effective_labels(),
                 ssh_keys: pool.ssh_keys.clone(),
-                network_id: pool.network_id,
+                network_id: pool.network_id.clone(),
+                network_ids: pool.network_ids.clone(),
+                port_ids: pool.port_ids.clone(),
+                security_groups: pool.security_groups.clone(),
+                server_group_id: pool.server_group_id.clone(),
+                config_drive: pool.config_drive,
             })
             .await
             .expect("POST /v1/servers should succeed");
