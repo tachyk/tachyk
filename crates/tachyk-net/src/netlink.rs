@@ -478,6 +478,7 @@ const WIRE_RT_TABLE_MAIN: u8 = 254;
 const WIRE_RTPROT_BOOT: u8 = 3;
 const WIRE_RT_SCOPE_UNIVERSE: u8 = 0;
 const WIRE_RT_SCOPE_LINK: u8 = 253;
+const WIRE_RT_SCOPE_NOWHERE: u8 = 255;
 const WIRE_RTN_UNICAST: u8 = 1;
 const WIRE_RTNH_F_ONLINK: u32 = 4;
 
@@ -626,7 +627,13 @@ pub fn encode_route_v4(
     msg[NLMSG_HDRLEN + 1] = prefix_len;
     msg[NLMSG_HDRLEN + 4] = WIRE_RT_TABLE_MAIN;
     msg[NLMSG_HDRLEN + 5] = if delete { 0 } else { WIRE_RTPROT_BOOT };
-    msg[NLMSG_HDRLEN + 6] = if gateway.is_some() {
+    // A delete must match the route regardless of its scope. Routes installed
+    // with a gateway (`via <gw> onlink`) have scope universe, so a delete that
+    // asks for scope link silently fails with ESRCH and leaves the route in
+    // place. RT_SCOPE_NOWHERE is the kernel wildcard for "any scope".
+    msg[NLMSG_HDRLEN + 6] = if delete {
+        WIRE_RT_SCOPE_NOWHERE
+    } else if gateway.is_some() {
         WIRE_RT_SCOPE_UNIVERSE
     } else {
         WIRE_RT_SCOPE_LINK

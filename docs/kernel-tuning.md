@@ -75,3 +75,26 @@ For dedicated bare-metal or VM nodes, `tachyk OS` (`appliance/`) pairs these per
 - **eBPF Service Load Balancing & NetworkPolicy (`tachyk-net/src/ebpf_lb.rs`, `ebpf_policy.rs`):** Pure-Rust `cgroup/connect4`, `cgroup/connect6`, `sockops`, and TCX/TC/`cgroup_skb` eBPF programs loaded via `bpf(2)` (`tachyk net --ebpf-lb --ebpf-policy`) with automatic kernel capability probing, seamless fallback, and Prometheus metrics on `/metrics`.
 
 - **XDP NodePort/ClusterIP fast path (`tachyk net --xdp-nodeport [--xdp-iface <iface>]`):** Pure-Rust `BPF_PROG_TYPE_XDP` ingress DNAT + `BPF_TCX_EGRESS` reverse-NAT (`crates/tachyk-net/src/xdp_nodeport.rs`), probing `XDP_FLAGS_DRV_MODE` (Native) -> `XDP_FLAGS_SKB_MODE` (Generic) -> existing proxy fallback. Requires Linux >= 6.6 with `CAP_BPF` and `CAP_NET_ADMIN`.
+## io_uring network receive with provided buffer rings
+
+Roadmap item 3.3 adds an optional receive path in `crates/tachyk-api/src/io_uring_net.rs`. Accepted TCP connections of the native API server, the Kubernetes HTTP compatibility shim, and incoming Raft peer RPCs can be read by a small set of reactor threads. Each reactor registers one provided buffer ring and keeps one multishot receive request armed per connection, so idle connections do not each hold a dedicated receive buffer. Per-connection queues apply high-water and low-water backpressure, and buffers return to the ring after the reader consumes them.
+
+`tachyk serve --io-uring-net <auto|on|off>` (environment `TACHYK_IO_URING_NET`) selects the path. The default is `off`. `auto` and `on` both probe at startup and fall back to the existing Tokio/epoll reads when the probe fails; `on` differs only in that it is an explicit request. The startup line reports `io_uring_net=active` or `io_uring_net=tokio_epoll`.
+
+Requirements and detection:
+
+- Linux 5.19 or later for provided buffer rings, and Linux 6.0 or later for multishot receive. Sources: [io_uring_register_buf_ring(3)](https://man7.org/linux/man-pages/man3/io_uring_register_buf_ring.3.html) and [io_uring_prep_recv_multishot(3)](https://man7.org/linux/man-pages/man3/io_uring_prep_recv_multishot.3.html).
+- `kernel.io_uring_disabled=2` disables io_uring for all tasks, and `kernel.io_uring_disabled=1` disables it for tasks without `CAP_SYS_ADMIN`. The probe reads this sysctl and also performs a real registration, so a seccomp filter that blocks `io_uring_setup` or `io_uring_register` is detected the same way. See the kernel documentation for [io_uring](https://docs.kernel.org/io_uring/io_uring.html).
+- Ubuntu 24.04 kernels `6.8.0-136-generic` and later in that series carried a regression that makes `IORING_REGISTER_PBUF_RING` return `EINVAL` for valid registrations ([Launchpad bug 2162843](https://bugs.launchpad.net/ubuntu/+source/linux/+bug/2162843)). On Hetzner `ccx33` with `6.8.0-163-generic`, `tachyk serve --io-uring-net on` logged `IORING_REGISTER_PBUF_RING failed: Invalid argument (os error 22)` and continued on Tokio/epoll. The same binary enabled the reactor on Linux 6.12 and on Ubuntu 26.04 with `7.0.0-56-generic`.
+- With `kernel.io_uring_disabled=2`, `tachyk serve --io-uring-net auto` logged `io_uring network receive unavailable (disabled by sysctl kernel.io_uring_disabled=2); falling back to tokio/epoll`, and `/metrics` reported `tachyk_io_uring_net_active 0` and `tachyk_io_uring_net_fallbacks_total 1`.
+
+Metrics on the Kubernetes shim `/metrics` endpoint: `tachyk_io_uring_net_active`, `tachyk_io_uring_net_connections_total`, `tachyk_io_uring_net_connections_active`, `tachyk_io_uring_net_fallbacks_total`, `tachyk_io_uring_net_recv_cqes_total`, `tachyk_io_uring_net_recv_bytes_total`, `tachyk_io_uring_net_buf_recycled_total`, `tachyk_io_uring_net_enobufs_total`, `tachyk_io_uring_net_rearms_total`, `tachyk_io_uring_net_backpressure_pauses_total`, `tachyk_io_uring_net_submit_calls_total`.
+
+Measured A/B comparison, Hetzner `ccx33` (AMD EPYC-Milan, 8 dedicated vCPUs), Ubuntu 26.04, kernel `7.0.0-56-generic`, release build, server pinned to CPUs 0-3 and the driver pinned to CPUs 4-7. Workload: 1000 watch clients, 100 updates, 200 concurrent ping clients, three alternating rounds after warmup. The `on` rounds reported `tachyk_io_uring_net_active 1`.
+
+| Mode | Median watch events/s | Median ping/s | Median p50 us | Median p95 us | Median p99 us | Median server CPU ticks | Median RSS KiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `off` (Tokio/epoll) | 154,252.4 | 181,344.2 | 2,338 | 4,780 | 5,743 | 259 | 87,032 |
+| `on` (io_uring) | 152,363.3 | 159,408.0 | 2,288 | 3,743 | 4,972 | 252 | 95,904 |
+
+Watch delivery was 1.2% lower and ping throughput was 12.1% lower with io_uring receive. Watch p95 was 21.7% lower and p99 was 13.4% lower. Server CPU ticks were 2.7% lower, and RSS was 8,872 KiB higher. Because receive throughput did not improve, the feature stays opt-in and the default remains the Tokio/epoll path.

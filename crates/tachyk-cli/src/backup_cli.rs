@@ -4,8 +4,9 @@ use clap::Subcommand;
 use std::path::{Path, PathBuf};
 use tachyk_store::backup::{
     BackupCipher, BackupEncryptionKey, BackupOptions, BackupTarget, DEFAULT_BACKUP_KEY_ID,
+    ObjectLockMode, ObjectLockRetention, PolicyPruneSummary, PruneOptions, RetentionPolicy,
     S3Client, S3ClientConfig, S3Credentials, create_backup, list_backups, prune_backups,
-    restore_backup,
+    prune_backups_with_policy, restore_backup,
 };
 
 #[derive(Subcommand, Debug)]
@@ -35,6 +36,12 @@ pub enum BackupCmd {
         /// Force S3 path-style addressing (default: enabled for custom endpoints, virtual-hosted for AWS).
         #[arg(long)]
         s3_path_style: bool,
+        /// Protect the uploaded S3 object with Object Lock retention for this many days (requires a bucket created with Object Lock enabled).
+        #[arg(long, value_name = "DAYS")]
+        object_lock_days: Option<u32>,
+        /// Object Lock retention mode: GOVERNANCE or COMPLIANCE (used with --object-lock-days).
+        #[arg(long, default_value = "GOVERNANCE", requires = "object_lock_days")]
+        object_lock_mode: String,
         /// Output machine-readable JSON summary.
         #[arg(long)]
         json: bool,
@@ -59,13 +66,28 @@ pub enum BackupCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Prune old backups in a local directory or S3 bucket/prefix, retaining the newest N archives.
+    /// Prune old backups in a local directory or S3 bucket/prefix by count or by tiered hourly/daily/weekly retention.
     Prune {
-        /// Local directory or S3 URI (e.g. ./backups or s3://my-bucket/cluster-a/).
+        /// Local directory or S3 URI (e.g. ./backups or s3://my-bucket/cluster-a/). PITR archives (manifest.json with snapshots/ and segments/) are pruned as PITR catalogs.
         location: String,
-        /// Number of most recent backups to retain.
+        /// Number of most recent backups to retain (count-based pruning).
+        #[arg(long, conflicts_with = "keep_last")]
+        keep: Option<usize>,
+        /// Tiered retention: always keep the N newest backups.
         #[arg(long)]
-        keep: usize,
+        keep_last: Option<usize>,
+        /// Tiered retention: keep the newest backup in each of the N most recent UTC hours that have a backup.
+        #[arg(long)]
+        keep_hourly: Option<usize>,
+        /// Tiered retention: keep the newest backup in each of the N most recent UTC days that have a backup.
+        #[arg(long)]
+        keep_daily: Option<usize>,
+        /// Tiered retention: keep the newest backup in each of the N most recent ISO weeks (Monday 00:00 UTC) that have a backup.
+        #[arg(long)]
+        keep_weekly: Option<usize>,
+        /// Show which backups would be kept or deleted without deleting anything.
+        #[arg(long)]
+        dry_run: bool,
         /// Custom S3-compatible endpoint URL.
         #[arg(long, env = "TACHYK_S3_ENDPOINT")]
         s3_endpoint: Option<String>,
@@ -127,9 +149,28 @@ pub async fn run_backup_cmd(
             s3_region,
             s3_credentials_file,
             s3_path_style,
+            object_lock_days,
+            object_lock_mode,
             json,
         } => {
             let target = BackupTarget::parse(&destination)?;
+            let object_lock = match object_lock_days {
+                Some(days) => {
+                    if days == 0 {
+                        return Err("--object-lock-days must be greater than zero".into());
+                    }
+                    if !matches!(target, BackupTarget::S3(_)) {
+                        return Err("--object-lock-days requires an s3:// destination".into());
+                    }
+                    let mode = ObjectLockMode::parse(&object_lock_mode)?;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    Some(ObjectLockRetention::for_days(mode, days, now))
+                }
+                None => None,
+            };
             let s3_client = build_optional_s3_client(
                 &target,
                 s3_endpoint,
@@ -146,6 +187,7 @@ pub async fn run_backup_cmd(
                 encryption_key,
                 cipher,
                 extra_paths: include_paths,
+                object_lock,
             };
             let summary = create_backup(data_dir, &target, &opts, s3_client.as_ref()).await?;
             if json {
@@ -159,6 +201,13 @@ pub async fn run_backup_cmd(
                     summary.encrypted,
                     summary.plaintext_sha256,
                 );
+                if let Some(lock) = object_lock {
+                    println!(
+                        "Object Lock: mode={} retain_until={}",
+                        lock.mode,
+                        lock.retain_until_rfc3339()
+                    );
+                }
             }
             Ok(())
         }
@@ -203,6 +252,11 @@ pub async fn run_backup_cmd(
         BackupCmd::Prune {
             location,
             keep,
+            keep_last,
+            keep_hourly,
+            keep_daily,
+            keep_weekly,
+            dry_run,
             s3_endpoint,
             s3_region,
             s3_credentials_file,
@@ -217,14 +271,42 @@ pub async fn run_backup_cmd(
                 s3_credentials_file.as_deref(),
                 s3_path_style,
             )?;
-            let summary = prune_backups(&target, keep, s3_client.as_ref()).await?;
+            let tiered = keep_last.is_some()
+                || keep_hourly.is_some()
+                || keep_daily.is_some()
+                || keep_weekly.is_some();
+            if !tiered && !dry_run {
+                let keep = keep.ok_or(
+                    "specify --keep <N> or a tiered policy (--keep-last, --keep-hourly, --keep-daily, --keep-weekly)",
+                )?;
+                let summary = prune_backups(&target, keep, s3_client.as_ref()).await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&summary)?);
+                } else {
+                    println!(
+                        "Pruned backups at {location}: kept={}, deleted={}",
+                        summary.kept, summary.deleted
+                    );
+                }
+                return Ok(());
+            }
+            let policy = RetentionPolicy {
+                keep_last: keep_last.or(keep),
+                keep_hourly,
+                keep_daily,
+                keep_weekly,
+            };
+            policy.validate()?;
+            let summary = prune_backups_with_policy(
+                &target,
+                &PruneOptions { policy, dry_run },
+                s3_client.as_ref(),
+            )
+            .await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
             } else {
-                println!(
-                    "Pruned backups at {location}: kept={}, deleted={}",
-                    summary.kept, summary.deleted
-                );
+                print_policy_prune_summary(&location, &summary);
             }
             Ok(())
         }
@@ -285,4 +367,58 @@ pub async fn run_restore_cmd(
         );
     }
     Ok(())
+}
+
+fn print_policy_prune_summary(location: &str, s: &PolicyPruneSummary) {
+    let verb = if s.dry_run { "Would prune" } else { "Pruned" };
+    println!(
+        "{verb} {} backups at {location} ({}): kept={}, deleted={}{}{}",
+        s.kind,
+        s.policy.describe(),
+        s.kept,
+        s.deleted,
+        if s.dry_run {
+            " (dry-run, nothing deleted)"
+        } else {
+            ""
+        },
+        if s.skipped_locked.is_empty() {
+            String::new()
+        } else {
+            format!(", skipped_locked={}", s.skipped_locked.len())
+        }
+    );
+    for k in &s.kept_backups {
+        let reasons: Vec<String> = k
+            .reasons
+            .iter()
+            .map(|r| format!("{r:?}").to_lowercase())
+            .collect();
+        let why = if reasons.is_empty() {
+            "object-lock".to_string()
+        } else {
+            reasons.join(",")
+        };
+        println!("  keep    {} ({why})", k.location);
+    }
+    for d in &s.deleted_locations {
+        println!("  delete  {d}");
+    }
+    if s.kind == "pitr" {
+        for seg in &s.kept_segments {
+            println!("  keep    {seg} (wal segment needed by a retained snapshot)");
+        }
+        for seg in &s.deleted_segments {
+            println!("  delete  {seg} (wal segment)");
+        }
+    }
+    for l in &s.skipped_locked {
+        println!(
+            "  locked  {} (mode={}, retain_until={}, legal_hold={})",
+            l.location,
+            l.mode.as_deref().unwrap_or("-"),
+            l.retain_until.as_deref().unwrap_or("-"),
+            l.legal_hold
+        );
+    }
 }

@@ -153,6 +153,10 @@ enum Commands {
         /// Private key for --raft-mtls-client-cert (defaults to --tls-key).
         #[arg(long, env = "TACHYK_RAFT_MTLS_CLIENT_KEY")]
         raft_mtls_client_key: Option<PathBuf>,
+        /// Linux io_uring network receive with provided buffer rings (auto, on, or off).
+        /// Default off: the dedicated-CPU A/B measurement did not show a receive-throughput gain.
+        #[arg(long, env = "TACHYK_IO_URING_NET", default_value = "off")]
+        io_uring_net: tachyk_api::IoUringNetMode,
         /// Raft node ID (enables multi-node HA Raft mode when set with --raft-addr).
         #[arg(long)]
         node_id: Option<u64>,
@@ -257,6 +261,29 @@ enum Commands {
         /// Path to a 256-bit encryption key file for client-side AEAD encryption of scheduled S3 backups.
         #[arg(long, env = "TACHYK_S3_BACKUP_ENCRYPTION_KEY_FILE")]
         s3_backup_encryption_key_file: Option<PathBuf>,
+        /// Tiered retention for scheduled S3 backups: always keep the N newest backups (replaces --s3-backup-retention when any tiered flag is set).
+        #[arg(long, env = "TACHYK_S3_BACKUP_KEEP_LAST")]
+        s3_backup_keep_last: Option<usize>,
+        /// Tiered retention for scheduled S3 backups: keep the newest backup in each of the N most recent UTC hours that have a backup.
+        #[arg(long, env = "TACHYK_S3_BACKUP_KEEP_HOURLY")]
+        s3_backup_keep_hourly: Option<usize>,
+        /// Tiered retention for scheduled S3 backups: keep the newest backup in each of the N most recent UTC days that have a backup.
+        #[arg(long, env = "TACHYK_S3_BACKUP_KEEP_DAILY")]
+        s3_backup_keep_daily: Option<usize>,
+        /// Tiered retention for scheduled S3 backups: keep the newest backup in each of the N most recent ISO weeks (Monday 00:00 UTC) that have a backup.
+        #[arg(long, env = "TACHYK_S3_BACKUP_KEEP_WEEKLY")]
+        s3_backup_keep_weekly: Option<usize>,
+        /// Protect each scheduled S3 backup with Object Lock retention for this many days (requires a bucket created with Object Lock enabled).
+        #[arg(long, env = "TACHYK_S3_BACKUP_OBJECT_LOCK_DAYS", value_name = "DAYS")]
+        s3_backup_object_lock_days: Option<u32>,
+        /// Object Lock retention mode for scheduled S3 backups: GOVERNANCE or COMPLIANCE.
+        #[arg(
+            long,
+            env = "TACHYK_S3_BACKUP_OBJECT_LOCK_MODE",
+            default_value = "GOVERNANCE",
+            requires = "s3_backup_object_lock_days"
+        )]
+        s3_backup_object_lock_mode: String,
         /// Optional path to an S3 credentials file (JSON or INI/env KEY=VALUE format) for scheduled S3 backups.
         #[arg(long, env = "TACHYK_S3_CREDENTIALS_FILE")]
         s3_credentials_file: Option<PathBuf>,
@@ -1187,6 +1214,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             raft_mtls,
             raft_mtls_client_cert,
             raft_mtls_client_key,
+            io_uring_net,
             node_id,
             raft_addr,
             peers,
@@ -1220,6 +1248,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             s3_backup_interval,
             s3_backup_retention,
             s3_backup_encryption_key_file,
+            s3_backup_keep_last,
+            s3_backup_keep_hourly,
+            s3_backup_keep_daily,
+            s3_backup_keep_weekly,
+            s3_backup_object_lock_days,
+            s3_backup_object_lock_mode,
             s3_credentials_file,
             multi_tenancy_isolation,
             local_storage_path,
@@ -1464,6 +1498,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 None
             };
+            let (io_uring_net_reactor, io_uring_net_probe) = tachyk_api::IoUringNetReactor::start(
+                io_uring_net,
+                tachyk_api::IoUringNetConfig::default(),
+            );
+            if io_uring_net != tachyk_api::IoUringNetMode::Off && io_uring_net_reactor.is_none() {
+                eprintln!(
+                    "tachyk: io_uring network receive unavailable ({}); falling back to tokio/epoll",
+                    io_uring_net_probe.reason
+                );
+            }
             let mut active_raft: Option<Arc<tachyk_raft::RaftNode>> = None;
             let server = if let (Some(nid), Some(raddr)) = (node_id, raft_addr) {
                 let peer_list = raft_cli::parse_peers(&peers, nid)?;
@@ -1482,6 +1526,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let raft =
                     tachyk_raft::RaftNode::open_with_tls(rcfg, Arc::clone(&store), raft_tls_cfg)?;
+                raft.set_io_uring_net(io_uring_net_reactor.clone());
                 raft.attach_store_replicator(false);
                 active_raft = Some(Arc::clone(&raft));
                 let (rtx, rrx) = tokio::sync::oneshot::channel::<()>();
@@ -1498,16 +1543,24 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 raft_for_brake = Some(Arc::clone(&raft));
                 Server::bind_with_options(&endpoint, Arc::clone(&store), Some(raft), security)
                     .await?
+                    .with_io_uring_net(io_uring_net_reactor.clone())
             } else {
-                Server::bind_with_options(&endpoint, Arc::clone(&store), None, security).await?
+                Server::bind_with_options(&endpoint, Arc::clone(&store), None, security)
+                    .await?
+                    .with_io_uring_net(io_uring_net_reactor.clone())
             };
             let bound = server.local_endpoint()?;
             let wr = store.wal_runtime();
             println!(
-                "tachyk serve listening on {bound} (data_dir={}, raft={:?}, scheduler={scheduler}, durable_bindings={durable_bindings}, wal={}, fallocate={}, reuseport={}, quickack={}, timerslack={}, mlock={}, fips={}, ktls={effective_ktls})",
+                "tachyk serve listening on {bound} (data_dir={}, raft={:?}, scheduler={scheduler}, durable_bindings={durable_bindings}, wal={}, io_uring_net={}, fallocate={}, reuseport={}, quickack={}, timerslack={}, mlock={}, fips={}, ktls={effective_ktls})",
                 cli.data_dir.display(),
                 node_id,
                 wr.backend,
+                if io_uring_net_reactor.is_some() {
+                    "active"
+                } else {
+                    "tokio_epoll"
+                },
                 wr.fallocate_prealloc,
                 caps.reuseport,
                 caps.quickack,
@@ -1928,6 +1981,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     spiffe_ca: Some(spiffe_ca),
                     enable_pod_mtls,
                     node_remediation: node_remediation_cfg.clone(),
+                    io_uring_net: io_uring_net_reactor.clone(),
                     ..tachyk_compat::http_shim::HttpShimConfig::default()
                 };
                 let advertised_ip = tachyk_agent::detect_node_ip();
@@ -1970,6 +2024,36 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         Some(p) => Some(tachyk_store::backup::BackupEncryptionKey::from_file(p)?),
                         None => None,
                     };
+                    let tiered = s3_backup_keep_last.is_some()
+                        || s3_backup_keep_hourly.is_some()
+                        || s3_backup_keep_daily.is_some()
+                        || s3_backup_keep_weekly.is_some();
+                    let s3_backup_retention_policy = if tiered {
+                        let policy = tachyk_store::backup::RetentionPolicy {
+                            keep_last: s3_backup_keep_last,
+                            keep_hourly: s3_backup_keep_hourly,
+                            keep_daily: s3_backup_keep_daily,
+                            keep_weekly: s3_backup_keep_weekly,
+                        };
+                        policy.validate()?;
+                        Some(policy)
+                    } else {
+                        None
+                    };
+                    let s3_backup_object_lock = match s3_backup_object_lock_days {
+                        Some(days) if days > 0 => Some((
+                            tachyk_store::backup::ObjectLockMode::parse(
+                                &s3_backup_object_lock_mode,
+                            )?,
+                            days,
+                        )),
+                        Some(_) => {
+                            return Err(
+                                "--s3-backup-object-lock-days must be greater than zero".into()
+                            );
+                        }
+                        None => None,
+                    };
                     let schedule_cfg = tachyk_store::backup::BackupScheduleConfig {
                         s3: tachyk_store::backup::S3ClientConfig {
                             endpoint: s3_backup_endpoint.clone(),
@@ -1981,6 +2065,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         prefix: s3_backup_prefix.clone(),
                         interval,
                         retention: s3_backup_retention,
+                        retention_policy: s3_backup_retention_policy,
+                        object_lock: s3_backup_object_lock,
                         encryption_key,
                         cipher: tachyk_store::backup::BackupCipher::Aes256Gcm,
                         credentials,

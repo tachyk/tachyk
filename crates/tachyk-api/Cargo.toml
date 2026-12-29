@@ -12,6 +12,7 @@ fips-module = ["fips", "tachyk-security/fips-module", "tachyk-store/fips-module"
 [dependencies]
 bytes.workspace = true
 libc.workspace = true
+parking_lot.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -22,6 +23,9 @@ tachyk-wal = { path = "../tachyk-wal" }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring.workspace = true
 
 [dev-dependencies]
 tachyk-compat = { path = "../tachyk-compat" }

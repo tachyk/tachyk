@@ -68,6 +68,10 @@ Requirements:
 - **Interoperability with non-kTLS peers:** kTLS is wire-identical to standard TLS 1.3 / TLS 1.2 (RFC 8446). During the handshake, `CorkStream` frames incoming TLS records by their 5-byte record header so `rustls` never over-reads a partial post-handshake application-data record into its internal deframer before `SOL_TLS` is installed. This ensures clean interop even when a non-kTLS client immediately pipelines application data behind TLS 1.3 `Finished`.
 - **TLS 1.3 `KeyUpdate` limitation:** Linux kernels earlier than 6.13 do not support rekeying an existing kTLS socket via repeated `setsockopt(SOL_TLS, TLS_RX/TLS_TX)` calls. If a peer sends a TLS 1.3 `KeyUpdate` handshake control record (RFC 8446 section 4.6.3, handshake type `24`), `KtlsStream` sends a TLS `close_notify` alert and closes the connection with `ConnectionReset` so the client reconnects cleanly rather than failing subsequent records with `EBADMSG`. Non-rekey post-handshake messages such as `NewSessionTicket` are ignored transparently.
 
+## Interaction with io_uring Network Receive
+
+When kTLS is enabled and supported by the host, incoming TLS connections use the raw TCP socket for kernel TLS and bypass `--io-uring-net`. Plaintext connections, and TLS connections when kTLS is off or unavailable, use `io_uring` receive when it is enabled.
+
 ## Measured Dedicated-CPU Benchmark (Software kTLS vs. Userspace rustls)
 
 Measured on a dedicated-CPU server (4 dedicated AMD EPYC-Milan vCPUs, Debian 13, Linux `6.12.122+deb13-cloud-amd64`, `modprobe tls`, software kTLS with `TlsTxDevice=0` / `TlsRxDevice=0`, no hardware NIC crypto offload). Reproducible via:

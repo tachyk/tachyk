@@ -108,6 +108,8 @@ pub struct RaftNode {
     proposal_rx: tokio::sync::Mutex<Option<mpsc::Receiver<PendingProposal>>>,
     /// Optional test hook: when true, drops all outgoing/incoming peer RPCs (simulates network partition).
     isolated: AtomicBool,
+    /// Optional `io_uring` network receive reactor for incoming Raft peer connections.
+    io_uring_net: SyncMutex<Option<Arc<tachyk_api::IoUringNetReactor>>>,
     tls: Option<RaftTlsConfig>,
 }
 
@@ -169,8 +171,14 @@ impl RaftNode {
             proposal_tx,
             proposal_rx: tokio::sync::Mutex::new(Some(proposal_rx)),
             isolated: AtomicBool::new(false),
+            io_uring_net: SyncMutex::new(None),
             tls,
         }))
+    }
+
+    /// Attaches an optional `io_uring` network receive reactor for incoming peer RPC streams.
+    pub fn set_io_uring_net(&self, reactor: Option<Arc<tachyk_api::IoUringNetReactor>>) {
+        *self.io_uring_net.lock() = reactor;
     }
 
     pub fn node_id(&self) -> NodeId {
@@ -682,23 +690,44 @@ impl RaftNode {
                     res = listener.accept() => {
                         if let Ok((stream, _)) = res {
                             kernel_tune::tune_tcp_stream(&stream);
+                            let uring = rpc_node.io_uring_net.lock().clone();
+                            let stream = if rpc_tls_acceptor.is_some()
+                                && rpc_node.cfg.ktls_mode.uses_direct_kernel_socket()
+                            {
+                                tachyk_api::NetStream::Tokio(stream)
+                            } else {
+                                tachyk_api::wrap_optional_tcp_stream(uring.as_deref(), stream)
+                            };
                             let n = Arc::clone(&rpc_node);
                             let acceptor = rpc_tls_acceptor.clone();
                             let conn_stop = conn_stop_tx.subscribe();
                             tokio::spawn(async move {
                                 if let Some(acc) = acceptor {
-                                    let Ok(accepted) = tachyk_security::accept_maybe_ktls(
-                                        &acc,
-                                        stream,
-                                        n.cfg.ktls_mode,
-                                        tachyk_security::KtlsComponent::RaftServer,
-                                    )
-                                    .await
-                                    else {
-                                        return;
-                                    };
-                                    let mut tls_stream = accepted.stream;
-                                    serve_peer_rpc_stream(n, &mut tls_stream, conn_stop).await;
+                                    match stream {
+                                        tachyk_api::NetStream::Tokio(tcp) => {
+                                            let Ok(accepted) = tachyk_security::accept_maybe_ktls(
+                                                &acc,
+                                                tcp,
+                                                n.cfg.ktls_mode,
+                                                tachyk_security::KtlsComponent::RaftServer,
+                                            )
+                                            .await
+                                            else {
+                                                return;
+                                            };
+                                            let mut tls_stream = accepted.stream;
+                                            serve_peer_rpc_stream(n, &mut tls_stream, conn_stop)
+                                                .await;
+                                        }
+                                        #[cfg(target_os = "linux")]
+                                        stream @ tachyk_api::NetStream::Uring(_) => {
+                                            let Ok(mut tls_stream) = acc.accept(stream).await else {
+                                                return;
+                                            };
+                                            serve_peer_rpc_stream(n, &mut tls_stream, conn_stop)
+                                                .await;
+                                        }
+                                    }
                                 } else {
                                     let mut plain = stream;
                                     serve_peer_rpc_stream(n, &mut plain, conn_stop).await;
@@ -1929,12 +1958,34 @@ where
     out
 }
 
+trait PeerQuickAck {
+    fn rearm_quickack(&self);
+}
+
+impl PeerQuickAck for tachyk_api::NetStream {
+    fn rearm_quickack(&self) {
+        tachyk_api::NetStream::rearm_quickack(self);
+    }
+}
+
+impl PeerQuickAck for tokio_rustls::server::TlsStream<tachyk_api::NetStream> {
+    fn rearm_quickack(&self) {
+        self.get_ref().0.rearm_quickack();
+    }
+}
+
+impl PeerQuickAck for tachyk_security::MaybeKtlsServerStream {
+    fn rearm_quickack(&self) {
+        kernel_tune::set_tcp_quickack(self.tcp_stream());
+    }
+}
+
 async fn serve_peer_rpc_stream<S>(
     node: Arc<RaftNode>,
     stream: &mut S,
     mut conn_stop: tokio::sync::broadcast::Receiver<()>,
 ) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + PeerQuickAck + Unpin,
 {
     loop {
         tokio::select! {
@@ -1943,6 +1994,7 @@ async fn serve_peer_rpc_stream<S>(
             req = read_rpc_frame(stream) => {
                 match req {
                     Ok(msg) => {
+                        stream.rearm_quickack();
                         if node.isolated.load(Ordering::SeqCst) {
                             break;
                         }

@@ -9,8 +9,13 @@
 
 pub mod archive;
 pub mod crypto;
+pub mod prune;
+pub mod retention;
 pub mod s3;
 pub mod scheduler;
+
+#[cfg(test)]
+mod minio_object_lock_tests;
 
 pub use archive::{BackupFileEntry, BackupManifest, MANIFEST_FILENAME};
 pub use crypto::{
@@ -18,7 +23,15 @@ pub use crypto::{
     ENCRYPTED_BACKUP_MAGIC, EncryptedBackupHeader, decrypt_backup_payload, encrypt_backup_payload,
     is_encrypted_backup, sha256_hex,
 };
-pub use s3::{S3Client, S3ClientConfig, S3Credentials, S3Location, S3Object};
+pub use prune::{
+    KeptBackup, LockedBackup, PruneOptions, PruneSummary as PolicyPruneSummary,
+    plan_pitr_retention, prune_backups_with_policy,
+};
+pub use retention::{KeepReason, RetentionCandidate, RetentionPolicy, evaluate_retention};
+pub use s3::{
+    ObjectLockMode, ObjectLockRetention, ObjectLockStatus, S3Client, S3ClientConfig, S3Credentials,
+    S3Location, S3Object,
+};
 pub use scheduler::{
     BackupScheduleConfig, parse_duration_str, run_scheduled_backup_once,
     spawn_scheduled_backup_loop,
@@ -60,6 +73,12 @@ pub enum BackupError {
     Credentials(String),
     #[error("S3 error: {0}")]
     S3(String),
+    #[error("invalid backup retention: {0}")]
+    InvalidRetention(String),
+    #[error(
+        "bucket '{0}' does not have S3 Object Lock enabled; create the bucket with Object Lock enabled (Object Lock cannot be enabled on an existing bucket on most S3-compatible stores) or omit --object-lock-days"
+    )]
+    ObjectLockNotEnabled(String),
     #[error("cryptographic error: {0}")]
     Crypto(String),
     #[error("serialization error: {0}")]
@@ -99,6 +118,8 @@ pub struct BackupOptions {
     pub encryption_key: Option<BackupEncryptionKey>,
     pub cipher: BackupCipher,
     pub extra_paths: Vec<PathBuf>,
+    /// Apply S3 Object Lock retention to the uploaded object (S3 targets only).
+    pub object_lock: Option<s3::ObjectLockRetention>,
 }
 
 /// Result summary returned after creating a backup.
@@ -131,6 +152,9 @@ pub struct PruneSummary {
     pub kept: usize,
     pub deleted: usize,
     pub deleted_locations: Vec<String>,
+    /// Backups that exceeded retention but were kept because Object Lock protects them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_locked: Vec<prune::LockedBackup>,
 }
 
 /// Result summary returned after restoring a backup.
@@ -306,9 +330,19 @@ pub async fn create_backup_with_store(
             } else {
                 "application/gzip"
             };
-            client
-                .put_object(&loc.bucket, &final_key, payload, content_type)
-                .await?;
+            match opts.object_lock {
+                Some(lock) => {
+                    client.ensure_bucket_object_lock(&loc.bucket).await?;
+                    client
+                        .put_object_with_lock(&loc.bucket, &final_key, payload, content_type, &lock)
+                        .await?;
+                }
+                None => {
+                    client
+                        .put_object(&loc.bucket, &final_key, payload, content_type)
+                        .await?;
+                }
+            }
             format!("s3://{}/{final_key}", loc.bucket)
         }
     };
@@ -413,6 +447,7 @@ pub async fn prune_backups(
                 kept,
                 deleted: deleted_locations.len(),
                 deleted_locations,
+                skipped_locked: Vec::new(),
             })
         }
         BackupTarget::S3(loc) => {
@@ -432,20 +467,41 @@ pub(crate) async fn prune_backups_with_client(
     let target = BackupTarget::S3(loc.clone());
     let items = list_backups(&target, Some(client)).await?;
     let mut deleted_locations = Vec::new();
+    let mut skipped_locked = Vec::new();
     let bucket_prefix = format!("s3://{}/", loc.bucket);
+    // On Object Lock buckets a plain DELETE would place a delete marker that hides
+    // a locked backup, so locked objects are detected first and skipped.
+    let lock_aware = client.bucket_object_lock_enabled(&loc.bucket).await?;
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
     for item in items.iter().skip(keep) {
         let key = item
             .location
             .strip_prefix(&bucket_prefix)
             .unwrap_or(&item.name);
+        if lock_aware {
+            let status = client.object_lock_status(&loc.bucket, key).await?;
+            if status.is_locked_at(now) {
+                skipped_locked.push(prune::LockedBackup {
+                    location: item.location.clone(),
+                    mode: status.mode,
+                    retain_until: status.retain_until,
+                    legal_hold: status.legal_hold,
+                });
+                continue;
+            }
+        }
         client.delete_object(&loc.bucket, key).await?;
         deleted_locations.push(item.location.clone());
     }
-    let kept = items.len().min(keep);
+    let kept = items.len() - deleted_locations.len();
     Ok(PruneSummary {
         kept,
         deleted: deleted_locations.len(),
         deleted_locations,
+        skipped_locked,
     })
 }
 

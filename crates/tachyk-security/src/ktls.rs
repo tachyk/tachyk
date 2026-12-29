@@ -46,6 +46,12 @@ pub enum KtlsMode {
 }
 
 impl KtlsMode {
+    /// Returns true when TLS connections should use the raw TCP socket for kernel TLS.
+    /// Kernel TLS owns the socket reads, so these connections bypass io_uring receive.
+    pub fn uses_direct_kernel_socket(self) -> bool {
+        self != Self::Off && KtlsCapabilities::probe().any_supported()
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",

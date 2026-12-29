@@ -932,7 +932,20 @@ pub fn spawn_pod_process_in_workdir_with_isolation(
             c
         }
         RuntimeBackendKind::LinuxNs { uts_ipc } => {
-            let mut c = Command::new("unshare");
+            // The built-in overlay creates a per-pod network namespace, but
+            // `unshare` does not join an existing namespace. Enter it with
+            // nsenter before the user/pid namespaces are created so the
+            // workload keeps the pod IP instead of the host network.
+            let mut c = match linux_ns_join_netns(pod) {
+                Some(netns_path) => {
+                    let mut c = Command::new("nsenter");
+                    c.arg(format!("--net={netns_path}"));
+                    c.arg("--");
+                    c.arg("unshare");
+                    c
+                }
+                None => Command::new("unshare"),
+            };
             c.args(["-r", "-p", "-f", "--mount-proc"]);
             if *uts_ipc {
                 c.args(["-u", "-i"]);
@@ -2789,6 +2802,27 @@ mod oci_tests {
     }
 
     #[test]
+    fn linux_ns_joins_prepared_pod_netns_unless_host_network() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            crate::pod_netns::POD_NETNS_ENV.to_string(),
+            "/var/run/netns/tachyk-abcd1234".to_string(),
+        );
+        let pod = sample_pod(env.clone());
+        assert_eq!(
+            linux_ns_join_netns(&pod).as_deref(),
+            Some("/var/run/netns/tachyk-abcd1234")
+        );
+
+        env.insert("TACHYK_HOST_NETWORK".to_string(), "true".to_string());
+        let host = sample_pod(env);
+        assert_eq!(linux_ns_join_netns(&host), None);
+
+        let plain = sample_pod(BTreeMap::new());
+        assert_eq!(linux_ns_join_netns(&plain), None);
+    }
+
+    #[test]
     fn oci_config_root_has_mounts_and_no_userns() {
         let pod = sample_pod(BTreeMap::new());
         let binds = vec!["/usr".to_string(), "/etc".to_string()];
@@ -3921,6 +3955,26 @@ pub fn signal_pid_race_free(pid: u32, signal: i32) -> io::Result<()> {
             "pidfd signalling requires Linux",
         ))
     }
+}
+
+/// Network namespace the linux-ns backend must join for an isolated pod.
+///
+/// Returns `None` for host-network pods and when no pod netns was prepared,
+/// so those workloads keep the host network namespace.
+fn linux_ns_join_netns(pod: &Pod) -> Option<String> {
+    let host_network = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_HOST_NETWORK")
+        .is_some_and(|v| v == "true");
+    if host_network {
+        return None;
+    }
+    pod.runtime_spec
+        .env
+        .get(crate::pod_netns::POD_NETNS_ENV)
+        .filter(|path| !path.is_empty())
+        .cloned()
 }
 
 #[cfg(test)]
