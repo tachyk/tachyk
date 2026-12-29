@@ -487,6 +487,12 @@ enum Commands {
         /// File holding the local WireGuard private key (required for --overlay-mode wireguard).
         #[arg(long, env = "TACHYK_OVERLAY_WG_KEY_FILE")]
         overlay_wg_key_file: Option<PathBuf>,
+        /// Pod interface MTU for pod eth0, veth pairs, and the pod bridge (default: uplink MTU minus the overlay encapsulation overhead).
+        #[arg(long, env = "TACHYK_POD_MTU", value_name = "BYTES", value_parser = clap::value_parser!(u16).range(68..=65535))]
+        pod_mtu: Option<u16>,
+        /// MTU of the VXLAN or WireGuard overlay device (default: uplink MTU minus the encapsulation overhead).
+        #[arg(long, env = "TACHYK_OVERLAY_MTU", value_name = "BYTES", value_parser = clap::value_parser!(u16).range(68..=65535))]
+        overlay_mtu: Option<u16>,
         /// Enable optional automatic WireGuard key exchange and peer discovery (off by default).
         #[arg(long, env = "TACHYK_WG_AUTO_MESH")]
         wg_auto_mesh: bool,
@@ -668,6 +674,12 @@ enum Commands {
         /// File holding the local WireGuard private key (required for --overlay-mode wireguard).
         #[arg(long, env = "TACHYK_OVERLAY_WG_KEY_FILE")]
         overlay_wg_key_file: Option<PathBuf>,
+        /// Pod interface MTU for pod eth0, veth pairs, and the pod bridge (default: uplink MTU minus the overlay encapsulation overhead).
+        #[arg(long, env = "TACHYK_POD_MTU", value_name = "BYTES", value_parser = clap::value_parser!(u16).range(68..=65535))]
+        pod_mtu: Option<u16>,
+        /// MTU of the VXLAN or WireGuard overlay device (default: uplink MTU minus the encapsulation overhead).
+        #[arg(long, env = "TACHYK_OVERLAY_MTU", value_name = "BYTES", value_parser = clap::value_parser!(u16).range(68..=65535))]
+        overlay_mtu: Option<u16>,
         /// Enable optional automatic WireGuard key exchange and peer discovery (off by default).
         #[arg(long, env = "TACHYK_WG_AUTO_MESH")]
         wg_auto_mesh: bool,
@@ -971,6 +983,8 @@ fn overlay_settings_from_cli(
     interface: Option<String>,
     port: Option<u16>,
     wg_key_file: Option<PathBuf>,
+    pod_mtu: Option<u16>,
+    overlay_mtu: Option<u16>,
     node_ip: Option<&str>,
     wg_auto_mesh: bool,
     wg_relay: bool,
@@ -988,6 +1002,12 @@ fn overlay_settings_from_cli(
     }
     if wg_key_file.is_some() {
         settings.wg_private_key_file = wg_key_file;
+    }
+    if pod_mtu.is_some() {
+        settings.pod_mtu = pod_mtu;
+    }
+    if overlay_mtu.is_some() {
+        settings.overlay_mtu = overlay_mtu;
     }
     if wg_auto_mesh {
         settings.wg_auto_mesh = true;
@@ -1846,6 +1866,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             overlay_interface,
             overlay_port,
             overlay_wg_key_file,
+            pod_mtu,
+            overlay_mtu,
             wg_auto_mesh,
             wg_relay,
             wg_relay_addr,
@@ -1896,6 +1918,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 overlay_interface,
                 overlay_port,
                 overlay_wg_key_file,
+                pod_mtu,
+                overlay_mtu,
                 None,
                 wg_auto_mesh,
                 wg_relay,
@@ -2000,6 +2024,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             overlay_interface,
             overlay_port,
             overlay_wg_key_file,
+            pod_mtu,
+            overlay_mtu,
             wg_auto_mesh,
             wg_relay,
             wg_relay_addr,
@@ -2053,6 +2079,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 overlay_interface,
                 overlay_port,
                 overlay_wg_key_file,
+                pod_mtu,
+                overlay_mtu,
                 node_ip.as_deref(),
                 wg_auto_mesh,
                 wg_relay,
