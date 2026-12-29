@@ -6,6 +6,10 @@ All notable changes are documented here. Format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Automatic pod MTU for overlay networks**: Pod interfaces, veth pairs, and `tachyk-br0` now use the MTU of the uplink toward overlay peers minus the VXLAN or WireGuard encapsulation overhead for IPv4 or IPv6, instead of a fixed 1450 bytes. The agent logs its decision. Override it with `tachyk agent` / `tachyk join` `--pod-mtu` and `--overlay-mtu`. `tachyk doctor` warns when the pod or overlay MTU plus overhead exceeds the uplink MTU. See [Networking](docs/networking.md#pod-and-overlay-mtu) and [Deploying on OpenStack](docs/openstack.md).
+
 ### Added
 - **Doctor baseline and comparison (`tachyk doctor --baseline`, `tachyk doctor --compare`)**: `tachyk doctor --baseline <path>` writes an atomic, deterministic JSON snapshot of cluster health (capture time, version, control-plane and Raft health, nodes, pods with UID, start time and restart count, PersistentVolumeClaims and PersistentVolumes, Cells, doctor checks, and findings with stable IDs such as `pod/default/web-0:NotReady`). `tachyk doctor --compare <baseline-path> [--allowlist <path>] [--output text|json]` classifies current findings as allowed pre-existing (present in the baseline or matched by the allowlist), new regressions (non-zero exit), or resolved, never lets an allowlist excuse a failed cluster query or probe, and prints a Pod Continuity Report (`kept`, `replaced`, `added`, `removed`) with a per-namespace breakdown. Allowlist files hold one regular expression per line and are rejected on any invalid pattern. See [Diagnostics](docs/diagnostics.md#before-and-after-comparison-with---baseline-and---compare).
 - **Upgrade pre-flight, Cell-aware rollout controls, and explicit single-node mode (`tachyk upgrade`)**:
