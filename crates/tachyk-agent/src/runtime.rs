@@ -1171,6 +1171,97 @@ fn current_euid_egid() -> (u32, u32) {
     (0, 0)
 }
 
+/// A subordinate UID or GID allocation from `/etc/subuid` or `/etc/subgid`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubordinateIdRange {
+    pub host_start: u32,
+    pub count: u32,
+}
+
+/// Looks up the username associated with `uid` in an `/etc/passwd`-formatted table.
+pub fn lookup_username_from_passwd(contents: &str, uid: u32) -> Option<String> {
+    let uid_str = uid.to_string();
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split(':');
+        let name = fields.next()?;
+        let _pw = fields.next()?;
+        let field_uid = fields.next()?;
+        if field_uid == uid_str && !name.is_empty() {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// Parses the first valid subordinate ID range matching `username` or `numeric_id`
+/// from an `/etc/subuid` or `/etc/subgid`-formatted table.
+pub fn parse_subordinate_id_range(
+    contents: &str,
+    username: Option<&str>,
+    numeric_id: u32,
+) -> Option<SubordinateIdRange> {
+    let id_str = numeric_id.to_string();
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split(':');
+        let Some(owner) = parts.next() else { continue };
+        let Some(start_s) = parts.next() else {
+            continue;
+        };
+        let Some(count_s) = parts.next() else {
+            continue;
+        };
+        if username != Some(owner) && owner != id_str {
+            continue;
+        }
+        let Ok(host_start) = start_s.parse::<u32>() else {
+            continue;
+        };
+        let Ok(count) = count_s.parse::<u32>() else {
+            continue;
+        };
+        if count > 0 {
+            return Some(SubordinateIdRange { host_start, count });
+        }
+    }
+    None
+}
+
+/// Detects subordinate UID/GID ranges for rootless OCI containers when `newuidmap` and
+/// `newgidmap` are installed and both `/etc/subuid` and `/etc/subgid` grant ranges
+/// to the current user.
+pub fn detect_rootless_subordinate_ranges(
+    euid: u32,
+    egid: u32,
+) -> (Option<SubordinateIdRange>, Option<SubordinateIdRange>) {
+    if euid == 0 {
+        return (None, None);
+    }
+    if find_in_path("newuidmap").is_none() || find_in_path("newgidmap").is_none() {
+        return (None, None);
+    }
+    let username = fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|c| lookup_username_from_passwd(&c, euid));
+    let sub_uid = fs::read_to_string("/etc/subuid")
+        .ok()
+        .and_then(|c| parse_subordinate_id_range(&c, username.as_deref(), euid));
+    let sub_gid = fs::read_to_string("/etc/subgid")
+        .ok()
+        .and_then(|c| parse_subordinate_id_range(&c, username.as_deref(), egid));
+    match (sub_uid, sub_gid) {
+        (Some(u), Some(g)) => (Some(u), Some(g)),
+        _ => (None, None),
+    }
+}
+
 /// Probes whether the Linux kernel exposes the `overlay` filesystem driver.
 pub fn probe_overlayfs_supported() -> bool {
     #[cfg(target_os = "linux")]
@@ -1546,6 +1637,36 @@ pub fn build_oci_config_json(
     pod: &Pod,
     euid: u32,
     egid: u32,
+) -> String {
+    let (sub_uid, sub_gid) = detect_rootless_subordinate_ranges(euid, egid);
+    build_oci_config_json_with_subid(
+        root_path,
+        work_mount_src,
+        host_bind_mounts,
+        program,
+        args,
+        node_name,
+        pod,
+        euid,
+        egid,
+        sub_uid,
+        sub_gid,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_oci_config_json_with_subid(
+    root_path: &str,
+    work_mount_src: &Path,
+    host_bind_mounts: &[String],
+    program: &str,
+    args: &[String],
+    node_name: &str,
+    pod: &Pod,
+    euid: u32,
+    egid: u32,
+    sub_uid: Option<SubordinateIdRange>,
+    sub_gid: Option<SubordinateIdRange>,
 ) -> String {
     let mut argv = Vec::with_capacity(1 + args.len());
     argv.push(json_escape(program));
@@ -2144,17 +2265,37 @@ pub fn build_oci_config_json(
     } else {
         String::new()
     };
+    let subid_ranges = if euid != 0 {
+        sub_uid.zip(sub_gid)
+    } else {
+        None
+    };
     let mappings_block = if euid != 0 {
         namespaces.push(r#"      { "type": "user" }"#.to_string());
-        format!(
-            r#",
+        if let Some((su, sg)) = subid_ranges {
+            format!(
+                r#",
+    "uidMappings": [
+      {{ "containerID": 0, "hostID": {euid}, "size": 1 }},
+      {{ "containerID": 1, "hostID": {}, "size": {} }}
+    ],
+    "gidMappings": [
+      {{ "containerID": 0, "hostID": {egid}, "size": 1 }},
+      {{ "containerID": 1, "hostID": {}, "size": {} }}
+    ]"#,
+                su.host_start, su.count, sg.host_start, sg.count
+            )
+        } else {
+            format!(
+                r#",
     "uidMappings": [
       {{ "containerID": 0, "hostID": {euid}, "size": 1 }}
     ],
     "gidMappings": [
       {{ "containerID": 0, "hostID": {egid}, "size": 1 }}
     ]"#
-        )
+            )
+        }
     } else {
         String::new()
     };
@@ -2170,6 +2311,27 @@ pub fn build_oci_config_json(
             .or_else(|| sec_ctx.fs_group.and_then(|g| u32::try_from(g).ok()))
             .unwrap_or(0);
         if let Some(fsg) = sec_ctx.fs_group.and_then(|g| u32::try_from(g).ok()) {
+            format!(r#"{{ "uid": {uid}, "gid": {gid}, "additionalGids": [{fsg}] }}"#)
+        } else {
+            format!(r#"{{ "uid": {uid}, "gid": {gid} }}"#)
+        }
+    } else if let Some((su, sg)) = subid_ranges {
+        let uid = sec_ctx
+            .run_as_user
+            .and_then(|u| u32::try_from(u).ok())
+            .filter(|&u| u <= su.count)
+            .unwrap_or(0);
+        let gid = sec_ctx
+            .run_as_group
+            .and_then(|g| u32::try_from(g).ok())
+            .or_else(|| sec_ctx.fs_group.and_then(|g| u32::try_from(g).ok()))
+            .filter(|&g| g <= sg.count)
+            .unwrap_or(0);
+        if let Some(fsg) = sec_ctx
+            .fs_group
+            .and_then(|g| u32::try_from(g).ok())
+            .filter(|&g| g <= sg.count)
+        {
             format!(r#"{{ "uid": {uid}, "gid": {gid}, "additionalGids": [{fsg}] }}"#)
         } else {
             format!(r#"{{ "uid": {uid}, "gid": {gid} }}"#)
@@ -2677,6 +2839,101 @@ mod oci_tests {
         assert!(json.contains(r#""uidMappings""#));
         assert!(json.contains(r#""gidMappings""#));
         assert!(json.contains(r#""args": ["/bin/sh", "-c", "echo ok"]"#));
+    }
+
+    #[test]
+    fn parse_subordinate_id_range_matches_username_and_numeric_uid() {
+        let table = "# comment\nalice:100000:65536\n1001:165536:65536\n";
+        assert_eq!(
+            parse_subordinate_id_range(table, Some("alice"), 1000),
+            Some(SubordinateIdRange {
+                host_start: 100000,
+                count: 65536,
+            })
+        );
+        assert_eq!(
+            parse_subordinate_id_range(table, Some("bob"), 1001),
+            Some(SubordinateIdRange {
+                host_start: 165536,
+                count: 65536,
+            })
+        );
+        assert_eq!(
+            parse_subordinate_id_range(table, Some("nobody"), 9999),
+            None
+        );
+    }
+
+    #[test]
+    fn lookup_username_from_passwd_finds_matching_uid() {
+        let passwd = "root:x:0:0:root:/root:/bin/bash\ndemo:x:1000:1000::/home/demo:/bin/bash\n";
+        assert_eq!(
+            lookup_username_from_passwd(passwd, 1000).as_deref(),
+            Some("demo")
+        );
+        assert_eq!(lookup_username_from_passwd(passwd, 4242), None);
+    }
+
+    #[test]
+    fn oci_config_rootless_with_subordinate_ranges_emits_multi_uid_mappings_and_honors_run_as_user()
+    {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "TACHYK_SECURITY_CONTEXT_JSON".to_string(),
+            r#"{"run_as_user":101,"run_as_group":101,"fs_group":101}"#.to_string(),
+        );
+        let pod = sample_pod(env);
+        let su = Some(SubordinateIdRange {
+            host_start: 100000,
+            count: 65536,
+        });
+        let sg = Some(SubordinateIdRange {
+            host_start: 100000,
+            count: 65536,
+        });
+        let json = build_oci_config_json_with_subid(
+            "rootfs",
+            Path::new("/tmp/pod/work"),
+            &[],
+            "/usr/sbin/nginx",
+            &["-g".to_string(), "daemon off;".to_string()],
+            "node-rootless",
+            &pod,
+            1000,
+            1000,
+            su,
+            sg,
+        );
+        assert!(json.contains(r#""type": "user""#));
+        assert!(json.contains(r#"{ "containerID": 0, "hostID": 1000, "size": 1 }"#));
+        assert!(json.contains(r#"{ "containerID": 1, "hostID": 100000, "size": 65536 }"#));
+        assert!(json.contains(r#""uid": 101, "gid": 101, "additionalGids": [101]"#));
+    }
+
+    #[test]
+    fn oci_config_rootless_without_subordinate_ranges_falls_back_to_single_uid() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "TACHYK_SECURITY_CONTEXT_JSON".to_string(),
+            r#"{"run_as_user":101,"run_as_group":101}"#.to_string(),
+        );
+        let pod = sample_pod(env);
+        let json = build_oci_config_json_with_subid(
+            "rootfs",
+            Path::new("/tmp/pod/work"),
+            &[],
+            "/bin/sh",
+            &[],
+            "node-rootless",
+            &pod,
+            1000,
+            1000,
+            None,
+            None,
+        );
+        assert!(json.contains(r#"{ "containerID": 0, "hostID": 1000, "size": 1 }"#));
+        assert!(!json.contains(r#""containerID": 1"#));
+        assert!(json.contains(r#""user": { "uid": 0, "gid": 0 }"#));
     }
 
     #[test]
