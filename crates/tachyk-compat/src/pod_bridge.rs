@@ -5850,6 +5850,12 @@ fn load_pod_certificate_entries(
             "proofOfPossession".to_string(),
             Value::String(BASE64_STD.encode(&kp.proof_of_possession)),
         );
+        if let Ok(csr) = tachyk_security::pod_certificate_stub_pkcs10(&kp.private_key_pem) {
+            spec_obj.insert(
+                "stubPKCS10Request".to_string(),
+                Value::String(BASE64_STD.encode(&csr)),
+            );
+        }
         if !user_ann.is_empty() {
             let mut ann_map = serde_json::Map::new();
             for (k, v) in &user_ann {
@@ -6664,6 +6670,13 @@ mod tests {
                 .as_str()
                 .unwrap_or("")
                 .is_empty()
+        );
+        assert!(
+            !pcr_obj["spec"]["stubPKCS10Request"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty(),
+            "PodCertificateRequest must include stubPKCS10Request for Kubernetes 1.38 signers"
         );
         let signed_chain =
             "-----BEGIN CERTIFICATE-----\nSIGNED-BY-EXTERNAL-CA\n-----END CERTIFICATE-----\n";

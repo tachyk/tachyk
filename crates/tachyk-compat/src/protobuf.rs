@@ -7921,6 +7921,12 @@ fn decode_pod_certificate_request(raw: &[u8], root: &mut Map<String, Value>) -> 
                                 Value::String(BASE64_STD.encode(sr.read_bytes()?)),
                             );
                         }
+                        (12, 2) => {
+                            spec.insert(
+                                "stubPKCS10Request".to_string(),
+                                Value::String(BASE64_STD.encode(sr.read_bytes()?)),
+                            );
+                        }
                         (11, 2) => {
                             let (k, v) = read_map_string_string(sr.read_bytes()?)?;
                             user_ann.insert(k, Value::String(v));
