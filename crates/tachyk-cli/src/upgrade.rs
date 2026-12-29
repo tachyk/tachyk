@@ -33,6 +33,43 @@ const K8S_NODES_PREFIX: &str = "k8s/v1/nodes/_cluster/";
 const K8S_PODS_PREFIX: &[u8] = b"k8s/v1/pods/";
 pub const UPGRADE_STATE_FILE: &str = "upgrade-state.json";
 
+/// Client certificate files used by maintenance commands on mTLS clusters.
+#[derive(Clone, Debug, Default)]
+pub struct UpgradeTls {
+    pub ca: Option<PathBuf>,
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+    pub server_name: String,
+}
+
+tokio::task_local! {
+    static UPGRADE_TLS: UpgradeTls;
+}
+
+/// Runs an upgrade or maintenance operation with mTLS for every native API connection.
+pub async fn with_upgrade_tls<F: Future>(tls: UpgradeTls, f: F) -> F::Output {
+    UPGRADE_TLS.scope(tls, f).await
+}
+
+pub(crate) async fn connect_upgrade_client(ep: &Endpoint) -> Result<Client, tachyk_api::ApiError> {
+    let tls = UPGRADE_TLS.try_with(|t| t.clone()).ok();
+    if let Some(t) = tls
+        && matches!(ep, Endpoint::Tcp(_))
+        && (t.ca.is_some() || t.cert.is_some() || t.key.is_some())
+    {
+        let (Some(ca), Some(cert), Some(key)) = (&t.ca, &t.cert, &t.key) else {
+            return Err(tachyk_api::ApiError::InvalidEndpoint(
+                "mTLS requires --tls-ca, --tls-cert, and --tls-key".to_string(),
+            ));
+        };
+        let cfg = tachyk_security::build_client_tls_config(ca, cert, key).map_err(|e| {
+            tachyk_api::ApiError::InvalidEndpoint(format!("mTLS configuration: {e}"))
+        })?;
+        return Client::connect_tls(ep, cfg, &t.server_name).await;
+    }
+    Client::connect(ep).await
+}
+
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputFormat {
     Text,
@@ -512,7 +549,7 @@ pub async fn probe_cluster_nodes(endpoints: &[String]) -> Vec<NodeProbe> {
                 continue;
             }
         };
-        match Client::connect(&ep).await {
+        match connect_upgrade_client(&ep).await {
             Ok(mut cli) => match cli.cluster_status().await {
                 Ok(summary) => {
                     probes.push(NodeProbe {
@@ -551,7 +588,7 @@ async fn find_current_leader_endpoint(endpoints: &[String]) -> Option<String> {
         let Ok(ep) = Endpoint::parse(ep_str) else {
             continue;
         };
-        let Ok(mut cli) = Client::connect(&ep).await else {
+        let Ok(mut cli) = connect_upgrade_client(&ep).await else {
             continue;
         };
         if let Ok(summary) = cli.cluster_status().await {
@@ -573,7 +610,7 @@ pub async fn list_cluster_workers(endpoints: &[String]) -> Vec<String> {
         let Ok(ep) = Endpoint::parse(ep_str) else {
             continue;
         };
-        let Ok(mut cli) = Client::connect(&ep).await else {
+        let Ok(mut cli) = connect_upgrade_client(&ep).await else {
             continue;
         };
         if let Ok(entries) = cli.list_prefix(NODES_PREFIX).await {
@@ -1064,7 +1101,7 @@ pub async fn wait_for_node_health(endpoint: &str, timeout: Duration) -> Result<N
     let mut last_err = "timed out waiting for node health".to_string();
 
     while Instant::now() < deadline {
-        match Client::connect(&ep).await {
+        match connect_upgrade_client(&ep).await {
             Ok(mut cli) => {
                 if let Err(e) = cli.ping().await {
                     last_err = format!("ping failed: {e}");
@@ -1270,7 +1307,7 @@ where
     // Snapshot leader before mutating anything
     if let Some(ref leader_ep) = plan.leader_endpoint
         && let Ok(ep) = Endpoint::parse(leader_ep)
-        && let Ok(mut cli) = Client::connect(&ep).await
+        && let Ok(mut cli) = connect_upgrade_client(&ep).await
     {
         let _ = cli.snapshot().await;
     }
@@ -1356,7 +1393,7 @@ where
                             })?;
                         let ep = Endpoint::parse(&api_ep)
                             .map_err(|e| format!("invalid control-plane endpoint {api_ep}: {e}"))?;
-                        let mut cli = Client::connect(&ep)
+                        let mut cli = connect_upgrade_client(&ep)
                             .await
                             .map_err(|e| format!("connect {api_ep}: {e}"))?;
                         cordon_node(&mut cli, &step.target)
@@ -1421,7 +1458,7 @@ where
                     if let Some(ref worker) = cordoned_worker
                         && let Some(ep_s) = find_current_leader_endpoint(&cfg.endpoints).await
                         && let Ok(ep) = Endpoint::parse(&ep_s)
-                        && let Ok(mut cli) = Client::connect(&ep).await
+                        && let Ok(mut cli) = connect_upgrade_client(&ep).await
                     {
                         let _ = uncordon_node(&mut cli, worker).await;
                     }

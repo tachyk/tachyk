@@ -1,14 +1,19 @@
+use base64::Engine as _;
 use clap::Subcommand;
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tachyk_api::{Client, Endpoint, Server, ServerSecurity};
 use tachyk_compat::{K8sResource, parse_k8s_yaml};
 use tachyk_security::{
-    CipherSuite, PolicyRule, RbacEngine, Role, RoleBinding, SecretsEncryptor, Verb,
-    build_client_tls_config, build_server_tls_config, generate_random_key, init_cluster_certs,
-    issue_client_cert, write_key_file_0600,
+    CLUSTER_CA_ROTATION_NODES_PREFIX, CLUSTER_CA_ROTATION_STATE_KEY, CaRotationPhase,
+    CaRotationState, CipherSuite, NodeCaStatus, PolicyRule, RbacEngine, Role, RoleBinding,
+    SecretsEncryptor, Verb, build_client_tls_config, build_server_tls_config,
+    cell_ca_rotation_nodes_prefix, cell_ca_rotation_state_key, complete_ca_rotation,
+    generate_random_key, init_cluster_certs, inspect_ca_rotation_status, issue_client_cert,
+    load_local_rotation_state, prepare_ca_rotation, reissue_ca_rotation_leafs, write_key_file_0600,
 };
 use tachyk_store::{Store, StoreConfig};
 use tempfile::TempDir;
@@ -36,6 +41,57 @@ pub enum CertCmd {
         /// Output directory for <cn>.crt and <cn>.key.
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Two-phase zero-downtime rotation of the cluster or per-Cell Root CA.
+    RotateCa {
+        #[command(subcommand)]
+        cmd: RotateCaCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RotateCaCmd {
+    /// Phase 1: generate a new CA, publish old+new trust bundle, reissue leaf certs, and hot-reload.
+    Start {
+        /// PKI directory containing ca.crt and ca.key (default: <data-dir>/pki or Cell PKI).
+        #[arg(long)]
+        ca_dir: Option<PathBuf>,
+        /// Rotate the dedicated CA of a named Cell instead of the cluster CA.
+        #[arg(long)]
+        cell: Option<String>,
+        /// Extra IP SAN(s) to include when reissuing server.crt.
+        #[arg(long = "extra-san-ip")]
+        extra_san_ips: Vec<IpAddr>,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show current CA rotation phase, active bundle fingerprints, and node/component adoption status.
+    Status {
+        /// PKI directory containing ca.crt and ca.key (default: <data-dir>/pki or Cell PKI).
+        #[arg(long)]
+        ca_dir: Option<PathBuf>,
+        /// Inspect the CA rotation status of a named Cell.
+        #[arg(long)]
+        cell: Option<String>,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Phase 2: remove the retired CA from the trust bundle once all nodes use new-CA leafs.
+    Complete {
+        /// PKI directory containing ca.crt and ca.key (default: <data-dir>/pki or Cell PKI).
+        #[arg(long)]
+        ca_dir: Option<PathBuf>,
+        /// Complete CA rotation for a named Cell.
+        #[arg(long)]
+        cell: Option<String>,
+        /// Force removal of the old CA even if some nodes or leafs have not reported readiness.
+        #[arg(long)]
+        force: bool,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -243,7 +299,226 @@ impl ClientTlsOpts {
     }
 }
 
-pub fn run_cert_cmd(cmd: CertCmd) -> Result<(), Box<dyn std::error::Error>> {
+/// Blocks until every cluster member reports (from its in-memory TLS state) that it trusts the
+/// new CA published by phase 1a. Without a reachable API server, falls back to waiting three
+/// certificate poll intervals so file-watching components can pick up the dual-CA bundle.
+async fn wait_for_bundle_adoption(
+    client: Option<&mut Client>,
+    target: &RotationTarget,
+    state: &CaRotationState,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let poll_ms: u64 = std::env::var("TACHYK_CERT_POLL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(2_000)
+        .max(100);
+    let Some(cli) = client else {
+        tokio::time::sleep(std::time::Duration::from_millis(3 * poll_ms)).await;
+        return Ok(());
+    };
+    if target.cell_dir.is_some() {
+        // Cells do not publish per-node adoption reports; rely on the poll-interval grace period.
+        tokio::time::sleep(std::time::Duration::from_millis(3 * poll_ms)).await;
+        return Ok(());
+    }
+    let expected: Vec<String> = match cli.cluster_status().await {
+        Ok(txt) if txt.contains("mode=raft") => {
+            let mut ids: Vec<String> = Vec::new();
+            if let Some(rest) = txt.split("node_id=").nth(1)
+                && let Some(id) = rest.split_whitespace().next()
+            {
+                ids.push(format!("node-{id}"));
+            }
+            if let Some(rest) = txt.split("peers=[").nth(1)
+                && let Some(list) = rest.split(']').next()
+            {
+                for part in list.split(',').filter(|p| !p.is_empty()) {
+                    if let Some(id) = part.split(':').next() {
+                        ids.push(format!("node-{id}"));
+                    }
+                }
+            }
+            ids.sort();
+            ids.dedup();
+            ids
+        }
+        _ => vec!["standalone".to_string()],
+    };
+    let new_fp = state.new_ca.as_ref().map(|c| c.fingerprint_sha256.clone());
+    let deadline = Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let mut reports: Vec<NodeCaStatus> = Vec::new();
+        if let Ok(entries) = cli.list_prefix(target.nodes_prefix.as_bytes()).await {
+            for e in entries {
+                if let Ok(ns) = serde_json::from_slice::<NodeCaStatus>(&e.value) {
+                    reports.push(ns);
+                }
+            }
+        }
+        let pending: Vec<String> = expected
+            .iter()
+            .filter(|node| {
+                let mine: Vec<&NodeCaStatus> =
+                    reports.iter().filter(|r| &&r.node_id == node).collect();
+                mine.is_empty()
+                    || mine.iter().any(|r| {
+                        !new_fp
+                            .as_ref()
+                            .is_some_and(|fp| r.bundle_fingerprints.contains(fp))
+                    })
+            })
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for nodes to load the dual-CA trust bundle (pending: {}); leaf certificates were not reissued, rerun 'tachyk cert rotate-ca status' and retry",
+                pending.join(", ")
+            )
+            .into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+struct RotationTarget {
+    ca_dir: PathBuf,
+    scope: String,
+    state_key: String,
+    nodes_prefix: String,
+    cell_dir: Option<PathBuf>,
+}
+
+fn resolve_rotation_target(
+    data_dir: &Path,
+    ca_dir: Option<PathBuf>,
+    cell: Option<&str>,
+) -> RotationTarget {
+    if let Some(cell_name) = cell {
+        let cell_dir = data_dir.join("cells").join(cell_name);
+        let dir = ca_dir.unwrap_or_else(|| cell_dir.join("pki"));
+        RotationTarget {
+            ca_dir: dir,
+            scope: format!("cell:{cell_name}"),
+            state_key: cell_ca_rotation_state_key(cell_name),
+            nodes_prefix: cell_ca_rotation_nodes_prefix(cell_name),
+            cell_dir: Some(cell_dir),
+        }
+    } else {
+        let dir = ca_dir.unwrap_or_else(|| data_dir.join("pki"));
+        RotationTarget {
+            ca_dir: dir,
+            scope: "cluster".to_string(),
+            state_key: CLUSTER_CA_ROTATION_STATE_KEY.to_string(),
+            nodes_prefix: CLUSTER_CA_ROTATION_NODES_PREFIX.to_string(),
+            cell_dir: None,
+        }
+    }
+}
+
+async fn try_connect_api_client(
+    addr: Option<&str>,
+    tls_opts: &ClientTlsOpts,
+) -> Result<Option<Client>, Box<dyn std::error::Error>> {
+    let Some(raw) = addr else {
+        return Ok(None);
+    };
+    let ep = Endpoint::parse(raw)?;
+    let client = tls_opts
+        .connect(&ep)
+        .await
+        .map_err(|e| format!("cannot connect to {raw} for CA rotation: {e}"))?;
+    Ok(Some(client))
+}
+
+async fn load_rotation_state_from_backend(
+    client: Option<&mut Client>,
+    data_dir: &Path,
+    target: &RotationTarget,
+) -> Result<CaRotationState, Box<dyn std::error::Error>> {
+    let mut state: Option<CaRotationState> = None;
+    let mut node_statuses: Vec<NodeCaStatus> = Vec::new();
+
+    if let Some(cli) = client {
+        if let Ok(Some(entry)) = cli.get(target.state_key.as_bytes()).await
+            && let Ok(parsed) = serde_json::from_slice::<CaRotationState>(&entry.value)
+        {
+            state = Some(parsed);
+        }
+        if let Ok(entries) = cli.list_prefix(target.nodes_prefix.as_bytes()).await {
+            for e in entries {
+                if let Ok(ns) = serde_json::from_slice::<NodeCaStatus>(&e.value) {
+                    node_statuses.push(ns);
+                }
+            }
+        }
+    } else if target.cell_dir.is_none()
+        && data_dir.is_dir()
+        && let Ok(store) = Store::open(data_dir, StoreConfig::default())
+    {
+        if let Some(entry) = store.get(target.state_key.as_bytes())
+            && let Ok(parsed) = serde_json::from_slice::<CaRotationState>(&entry.value)
+        {
+            state = Some(parsed);
+        }
+        for e in store.list_prefix(target.nodes_prefix.as_bytes()) {
+            if let Ok(ns) = serde_json::from_slice::<NodeCaStatus>(&e.value) {
+                node_statuses.push(ns);
+            }
+        }
+    }
+
+    let mut resolved = match state {
+        Some(s) => s,
+        None => load_local_rotation_state(&target.ca_dir)?
+            .unwrap_or_else(|| CaRotationState::idle(&target.scope)),
+    };
+    if !node_statuses.is_empty() {
+        resolved.merge_node_statuses(node_statuses);
+    }
+    Ok(resolved)
+}
+
+async fn persist_rotation_state_to_backend(
+    client: Option<&mut Client>,
+    data_dir: &Path,
+    target: &RotationTarget,
+    state: &CaRotationState,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = serde_json::to_vec(state)?;
+    if let Some(cli) = client {
+        cli.put(target.state_key.as_bytes(), &bytes, true).await?;
+        return Ok(());
+    }
+    if target.cell_dir.is_none()
+        && data_dir.is_dir()
+        && let Ok(store) = Store::open(data_dir, StoreConfig::default())
+    {
+        store.put(target.state_key.as_bytes().to_vec(), bytes)?;
+    }
+    Ok(())
+}
+
+fn refresh_cell_kubeconfig_if_applicable(
+    target: &RotationTarget,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(ref cell_dir) = target.cell_dir
+        && cell_dir.is_dir()
+    {
+        let meta = tachyk_compat::cell::read_cell_metadata(cell_dir)?;
+        tachyk_compat::cell::write_cell_kubeconfig_from_disk(cell_dir, &meta)?;
+    }
+    Ok(())
+}
+
+pub async fn run_cert_cmd(
+    cmd: CertCmd,
+    data_dir: &Path,
+    addr: Option<&str>,
+    tls_opts: &ClientTlsOpts,
+) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
         CertCmd::Init { out } => {
             init_cluster_certs(&out)?;
@@ -264,7 +539,338 @@ pub fn run_cert_cmd(cmd: CertCmd) -> Result<(), Box<dyn std::error::Error>> {
                 out.display()
             );
         }
+        CertCmd::RotateCa { cmd } => match cmd {
+            RotateCaCmd::Start {
+                ca_dir,
+                cell,
+                extra_san_ips,
+                json,
+            } => {
+                if let Some(name) = cell.as_deref() {
+                    tachyk_compat::cell::validate_cell_name(name)?;
+                }
+                let target = resolve_rotation_target(data_dir, ca_dir, cell.as_deref());
+                // Connect before mutating ca_dir so we can replicate state over the established session.
+                let mut client = try_connect_api_client(addr, tls_opts).await?;
+                let existing =
+                    load_rotation_state_from_backend(client.as_mut(), data_dir, &target).await?;
+                let existing_opt =
+                    if existing.phase == CaRotationPhase::Idle && existing.generation == 0 {
+                        None
+                    } else {
+                        Some(&existing)
+                    };
+                // Resume a phase 1 that published the dual-CA bundle but stopped before leaf
+                // reissuance (for example after an adoption timeout) instead of failing.
+                let resuming = existing.phase == CaRotationPhase::Prepared
+                    && target.ca_dir.join("ca-new.key").is_file()
+                    && inspect_ca_rotation_status(&target.ca_dir, &existing)?
+                        .local_leafs
+                        .iter()
+                        .any(|l| !l.signed_by_new_ca);
+                let state = if resuming {
+                    existing.clone()
+                } else {
+                    prepare_ca_rotation(&target.ca_dir, &target.scope, existing_opt)?
+                };
+                persist_rotation_state_to_backend(client.as_mut(), data_dir, &target, &state)
+                    .await?;
+                // Wait until every live node has loaded the dual-CA bundle before any leaf
+                // certificate signed by the new CA is written; otherwise a node that already
+                // presents a new-CA leaf would be rejected by peers still trusting only the old CA.
+                wait_for_bundle_adoption(client.as_mut(), &target, &state).await?;
+                reissue_ca_rotation_leafs(&target.ca_dir, &extra_san_ips)?;
+                refresh_cell_kubeconfig_if_applicable(&target)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&state)?);
+                } else {
+                    println!(
+                        "CA rotation phase 1 (prepared) started for scope={} generation={}",
+                        state.scope, state.generation
+                    );
+                    if let Some(ref old_ca) = state.old_ca {
+                        println!("  old_ca: {}", old_ca.fingerprint_sha256);
+                    }
+                    if let Some(ref new_ca) = state.new_ca {
+                        println!("  new_ca: {}", new_ca.fingerprint_sha256);
+                    }
+                    println!(
+                        "  trust_bundle: {} CA certificate(s) active in {}",
+                        state.active_bundle_fingerprints.len(),
+                        target.ca_dir.join("ca.crt").display()
+                    );
+                    println!(
+                        "  next: refresh admin kubeconfigs with 'tachyk kubeconfig' and run 'tachyk cert rotate-ca status' before 'complete'"
+                    );
+                }
+            }
+            RotateCaCmd::Status { ca_dir, cell, json } => {
+                if let Some(name) = cell.as_deref() {
+                    tachyk_compat::cell::validate_cell_name(name)?;
+                }
+                let target = resolve_rotation_target(data_dir, ca_dir, cell.as_deref());
+                let mut client = try_connect_api_client(addr, tls_opts).await?;
+                let state =
+                    load_rotation_state_from_backend(client.as_mut(), data_dir, &target).await?;
+                let report = inspect_ca_rotation_status(&target.ca_dir, &state)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "ca_rotation scope={} phase={} generation={} ready_to_complete={}",
+                        report.state.scope,
+                        report.state.phase,
+                        report.state.generation,
+                        report.ready_to_complete
+                    );
+                    if let Some(ref old_ca) = report.state.old_ca {
+                        println!("  old_ca: {}", old_ca.fingerprint_sha256);
+                    }
+                    if let Some(ref new_ca) = report.state.new_ca {
+                        println!("  new_ca: {}", new_ca.fingerprint_sha256);
+                    }
+                    println!(
+                        "  bundle_fingerprints ({}): {}",
+                        report.on_disk_bundle_fingerprints.len(),
+                        report.on_disk_bundle_fingerprints.join(", ")
+                    );
+                    for leaf in &report.local_leafs {
+                        println!(
+                            "  leaf {}: new_ca={} old_ca={}",
+                            leaf.file, leaf.signed_by_new_ca, leaf.signed_by_old_ca
+                        );
+                    }
+                    if report.state.nodes.is_empty() {
+                        println!("  nodes: (no live node status reports recorded)");
+                    } else {
+                        for (k, n) in &report.state.nodes {
+                            println!(
+                                "  node {k}: trusts_new_ca={} using_new_leaf={} bundle_cas={}",
+                                n.trusts_new_ca,
+                                n.using_new_leaf,
+                                n.bundle_fingerprints.len()
+                            );
+                        }
+                    }
+                    for reason in &report.blocking_reasons {
+                        println!("  blocking: {reason}");
+                    }
+                }
+            }
+            RotateCaCmd::Complete {
+                ca_dir,
+                cell,
+                force,
+                json,
+            } => {
+                if let Some(name) = cell.as_deref() {
+                    tachyk_compat::cell::validate_cell_name(name)?;
+                }
+                let target = resolve_rotation_target(data_dir, ca_dir, cell.as_deref());
+                let mut client = try_connect_api_client(addr, tls_opts).await?;
+                let state =
+                    load_rotation_state_from_backend(client.as_mut(), data_dir, &target).await?;
+                let completed = complete_ca_rotation(&target.ca_dir, &state, force)?;
+                persist_rotation_state_to_backend(client.as_mut(), data_dir, &target, &completed)
+                    .await?;
+                refresh_cell_kubeconfig_if_applicable(&target)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&completed)?);
+                } else {
+                    println!(
+                        "CA rotation phase 2 (completed) for scope={} generation={}",
+                        completed.scope, completed.generation
+                    );
+                    println!(
+                        "  active_bundle: {} CA certificate(s) in {}",
+                        completed.active_bundle_fingerprints.len(),
+                        target.ca_dir.join("ca.crt").display()
+                    );
+                    println!("  retired old CA removed from trust bundle");
+                }
+            }
+        },
     }
+    Ok(())
+}
+
+/// Renders or refreshes an admin kubeconfig using the active CA trust bundle and admin credentials.
+pub fn run_kubeconfig_cmd(
+    data_dir: &Path,
+    ca_dir: Option<PathBuf>,
+    cell: Option<String>,
+    server: String,
+    context: Option<String>,
+    out: Option<PathBuf>,
+    merge: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(cell_name) = cell {
+        let cell_dir = data_dir.join("cells").join(&cell_name);
+        let meta = tachyk_compat::cell::read_cell_metadata(&cell_dir)?;
+        tachyk_compat::cell::write_cell_kubeconfig_from_disk(&cell_dir, &meta)?;
+        let yaml = fs::read_to_string(&meta.kubeconfig_path)?;
+        if let Some(out_path) = out {
+            write_kubeconfig_file(&out_path, &yaml)?;
+            println!("wrote refreshed Cell kubeconfig to {}", out_path.display());
+        } else {
+            print!("{yaml}");
+        }
+        return Ok(());
+    }
+
+    let pki_dir = ca_dir.unwrap_or_else(|| data_dir.join("pki"));
+    let ca_pem = fs::read_to_string(pki_dir.join("ca.crt"))?;
+    let cert_pem = fs::read_to_string(pki_dir.join("admin.crt"))?;
+    let key_pem = fs::read_to_string(pki_dir.join("admin.key"))?;
+
+    let ctx_name = context.unwrap_or_else(|| "tachyk".to_string());
+    let user_name = format!("{ctx_name}-admin");
+    let ca_b64 = base64::engine::general_purpose::STANDARD.encode(ca_pem.as_bytes());
+    let cert_b64 = base64::engine::general_purpose::STANDARD.encode(cert_pem.as_bytes());
+    let key_b64 = base64::engine::general_purpose::STANDARD.encode(key_pem.as_bytes());
+
+    if merge {
+        let target = out.ok_or("--merge requires --out <path>")?;
+        let mut root = if target.is_file() {
+            let raw = fs::read_to_string(&target)?;
+            if raw.trim().is_empty() {
+                serde_json::Map::new()
+            } else {
+                match serde_saphyr::from_str::<serde_json::Value>(&raw)? {
+                    serde_json::Value::Object(m) => m,
+                    _ => serde_json::Map::new(),
+                }
+            }
+        } else {
+            serde_json::Map::new()
+        };
+        root.entry("apiVersion".to_string())
+            .or_insert_with(|| serde_json::json!("v1"));
+        root.entry("kind".to_string())
+            .or_insert_with(|| serde_json::json!("Config"));
+
+        let upsert = |arr: &mut Vec<serde_json::Value>, name: &str, val: serde_json::Value| {
+            if let Some(pos) = arr
+                .iter()
+                .position(|v| v.get("name").and_then(serde_json::Value::as_str) == Some(name))
+            {
+                arr[pos] = val;
+            } else {
+                arr.push(val);
+            }
+        };
+
+        let mut clusters = match root.remove("clusters") {
+            Some(serde_json::Value::Array(a)) => a,
+            _ => Vec::new(),
+        };
+        upsert(
+            &mut clusters,
+            &ctx_name,
+            serde_json::json!({
+                "name": ctx_name,
+                "cluster": {
+                    "server": server,
+                    "certificate-authority-data": ca_b64,
+                }
+            }),
+        );
+        root.insert("clusters".to_string(), serde_json::Value::Array(clusters));
+
+        let mut users = match root.remove("users") {
+            Some(serde_json::Value::Array(a)) => a,
+            _ => Vec::new(),
+        };
+        upsert(
+            &mut users,
+            &user_name,
+            serde_json::json!({
+                "name": user_name,
+                "user": {
+                    "client-certificate-data": cert_b64,
+                    "client-key-data": key_b64,
+                }
+            }),
+        );
+        root.insert("users".to_string(), serde_json::Value::Array(users));
+
+        let mut contexts = match root.remove("contexts") {
+            Some(serde_json::Value::Array(a)) => a,
+            _ => Vec::new(),
+        };
+        upsert(
+            &mut contexts,
+            &ctx_name,
+            serde_json::json!({
+                "name": ctx_name,
+                "context": {
+                    "cluster": ctx_name,
+                    "user": user_name,
+                }
+            }),
+        );
+        root.insert("contexts".to_string(), serde_json::Value::Array(contexts));
+        root.insert(
+            "current-context".to_string(),
+            serde_json::Value::String(ctx_name),
+        );
+
+        let yaml = serde_saphyr::to_string(&serde_json::Value::Object(root))?;
+        write_kubeconfig_file(&target, &yaml)?;
+        println!("updated kubeconfig context in {}", target.display());
+        return Ok(());
+    }
+
+    let doc = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Config",
+        "clusters": [{
+            "name": ctx_name,
+            "cluster": {
+                "server": server,
+                "certificate-authority-data": ca_b64,
+            }
+        }],
+        "users": [{
+            "name": user_name,
+            "user": {
+                "client-certificate-data": cert_b64,
+                "client-key-data": key_b64,
+            }
+        }],
+        "contexts": [{
+            "name": ctx_name,
+            "context": {
+                "cluster": ctx_name,
+                "user": user_name,
+            }
+        }],
+        "current-context": ctx_name,
+    });
+    let yaml = serde_saphyr::to_string(&doc)?;
+    if let Some(out_path) = out {
+        write_kubeconfig_file(&out_path, &yaml)?;
+        println!("wrote kubeconfig to {}", out_path.display());
+    } else {
+        print!("{yaml}");
+    }
+    Ok(())
+}
+
+fn write_kubeconfig_file(path: &Path, yaml: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp.kc.{}", std::process::id()));
+    fs::write(&tmp, yaml)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, path)?;
     Ok(())
 }
 

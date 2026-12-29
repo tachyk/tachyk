@@ -726,8 +726,9 @@ impl ServiceProxyReconciler {
 
         // Ensure IPv4 forwarding is enabled for Service ClusterIP/NodePort NAT.
         let _ = std::fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n");
-        // Enable route_localnet on all interfaces when DNATing Cluster DNS to 127.0.0.1
-        if self.config.dns_target.is_some() {
+        // Enable route_localnet on all interfaces so DNAT to loopback endpoints
+        // (Cluster DNS on 127.0.0.1 or hostNetwork pods) is not dropped as martian.
+        {
             let _ = std::fs::write("/proc/sys/net/ipv4/conf/all/route_localnet", b"1\n");
             let _ = std::fs::write("/proc/sys/net/ipv4/conf/default/route_localnet", b"1\n");
             if let Ok(entries) = std::fs::read_dir("/proc/sys/net/ipv4/conf") {
@@ -776,10 +777,9 @@ impl ServiceProxyReconciler {
                 }
             }
 
-            // Ensure Cluster DNS port-53 -> dns_target NAT redirect is programmed even when
-            // eBPF cgroup LB handles ClusterIP/NodePort traffic (eBPF LB does not rewrite
-            // pod/host port-53 DNS traffic destined for 10.96.0.10 or tachyk-br0).
-            if committed && let Some(dns_target) = self.config.dns_target {
+            // Keep Cluster DNS port-53 -> dns_target NAT redirect in its own TACHYK-DNS chain
+            // so eBPF LB and agent-side ServiceProxyReconciler (dns_target=None) never clobber it.
+            if let Some(dns_target) = self.config.dns_target {
                 let bridge_ip = discover_interface_ipv4(POD_BRIDGE_IFACE);
                 let dns_ips = collect_dns_redirect_ips(self.config.cluster_dns_ip, bridge_ip);
                 if !dns_ips.is_empty() && (!dns_hooks_installed || dns_ips != last_dns_ips) {

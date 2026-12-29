@@ -9,6 +9,8 @@ bytes.workspace = true
 crc32fast.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
 tachyk-api = { path = "../tachyk-api" }
 tachyk-store = { path = "../tachyk-store" }
 tachyk-wal = { path = "../tachyk-wal" }
