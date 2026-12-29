@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "suite": "Kubernetes v1.38.0 [Conformance]",
+  "runner": "hydrophone",
+  "conformanceImage": "registry.k8s.io/conformance:v1.38.0",
+  "runs": [
+    {
+      "date": "2026-12-25 23:08 to 2026-12-26 00:30",
+      "commit": null,
+      "version": "v0.4.0",
+      "infra": "3-node Scaleway `DEV1-L`, Ubuntu 24.04, VXLAN overlay",
+      "passed": 467,
+      "failed": 0,
+      "skipped": 0,
+      "total": 467,
+      "failedTests": [],
+      "skippedTests": []
+    },
+    {
+      "date": "2026-12-28 09:13 to 11:03",
+      "commit": null,
+      "version": "development build with the fixes from [PR #80](https://github.com/tachyk/tachyk/pull/80)",
+      "infra": "3-node Hetzner Cloud, Ubuntu 24.04, VXLAN overlay",
+      "passed": 394,
+      "failed": 73,
+      "skipped": 0,
+      "total": 467,
+      "failedTests": [],
+      "skippedTests": []
+    }
+  ]
+}

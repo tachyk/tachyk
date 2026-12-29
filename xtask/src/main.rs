@@ -15,10 +15,15 @@
 //!   that every referenced `tachyk_*` metric is declared in `crates/`.
 //! - `cargo xtask render-packages --version <v> --checksums <file>`:
 //!   update Homebrew, Nix, Debian, and RPM metadata from `SHA256SUMS`.
+//! - `cargo xtask conformance-report`: record a hydrophone JUnit result in
+//!   `docs/conformance-history.json` and `docs/conformance.md`.
+//! - `cargo xtask conformance-lab`: temporary cloud cluster for scheduled
+//!   conformance runs.
 //! - `cargo xtask packages-check`: validate packaging files and the installer.
 
 mod apiauth;
 mod changes;
+mod conformance;
 mod dashboards;
 mod docs;
 mod helm_matrix;
@@ -33,7 +38,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo xtask <check|hygiene [dir]|docs-check|ci-scope|api-auth-check|helm-matrix|terraform-manifest|dashboards-check|render-packages|packages-check>";
+const USAGE: &str = "usage: cargo xtask <check|hygiene [dir]|docs-check|ci-scope|api-auth-check|helm-matrix|terraform-manifest|dashboards-check|render-packages|packages-check|conformance-report|conformance-lab>";
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -96,6 +101,7 @@ fn run_check(root: &Path) -> bool {
     ok &= run_docs_check(root);
     ok &= dashboards::check(root);
     ok &= packages::check(root);
+    ok &= conformance::run(root, &["--check".to_string()]);
     println!("check: {}", if ok { "passed" } else { "FAILED" });
     ok
 }
@@ -228,6 +234,8 @@ fn main() -> ExitCode {
         Some("docs-check") => run_docs_check(&root),
         Some("ci-scope") => run_ci_scope(&root),
         Some("terraform-manifest") => run_terraform_manifest(&root, &args[1..]),
+        Some("conformance-report") => conformance::run(&root, &args[1..]),
+        Some("conformance-lab") => conformance::run_lab(&root, &args[1..]),
         Some("dashboards-check") => dashboards::check(&root),
         Some("packages-check") => packages::check(&root),
         Some("render-packages") => packages::render_packages(&root, &args[1..]),

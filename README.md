@@ -378,4 +378,4 @@ The 28 December 2026 run is the latest complete run on record. Later fixes for
 failing specs were merged on 28 December 2026 and checked with partial reruns,
 but no later complete run has been recorded. These results are separate from the
 58/58 live API checks documented in [conformance](docs/conformance.md), which
-also lists the recorded runs. Passing conformance specs is not CNCF certification.
+also lists the recorded runs and the machine-readable [conformance history](docs/conformance-history.json). A scheduled workflow reruns the full suite weekly and on release tags and proposes a documentation pull request when the result changes ([automated conformance history](docs/conformance.md#automated-conformance-history)). Passing conformance specs is not CNCF certification.
