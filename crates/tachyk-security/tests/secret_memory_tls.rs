@@ -35,14 +35,14 @@ fn assert_child_ok(out: &std::process::Output) {
 fn transfer(client: &mut ClientConnection, server: &mut ServerConnection) {
     let mut buf = Vec::new();
     client.write_tls(&mut buf).unwrap();
-    let mut cursor = std::io::Cursor::new(buf);
-    while server.read_tls(&mut cursor).unwrap() > 0 {
+    let mut stream = buf.as_slice();
+    while server.read_tls(&mut stream).unwrap() > 0 {
         server.process_new_packets().unwrap();
     }
     let mut buf = Vec::new();
     server.write_tls(&mut buf).unwrap();
-    let mut cursor = std::io::Cursor::new(buf);
-    while client.read_tls(&mut cursor).unwrap() > 0 {
+    let mut stream = buf.as_slice();
+    while client.read_tls(&mut stream).unwrap() > 0 {
         client.process_new_packets().unwrap();
     }
 }
@@ -62,8 +62,8 @@ fn handshake(server: Arc<rustls::ServerConfig>, client: Arc<rustls::ClientConfig
     c.writer().write_all(b"ping").unwrap();
     let mut buf = Vec::new();
     c.write_tls(&mut buf).unwrap();
-    let mut cursor = std::io::Cursor::new(buf);
-    while s.read_tls(&mut cursor).unwrap() > 0 {
+    let mut stream = buf.as_slice();
+    while s.read_tls(&mut stream).unwrap() > 0 {
         s.process_new_packets().unwrap();
     }
     let mut got = [0u8; 4];
