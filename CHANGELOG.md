@@ -8,6 +8,8 @@ All notable changes are documented here. Format follows
 
 ### Fixed
 
+- **Scheduler preemption keeps pods that do not free the contended resource**: When a higher-priority pod could not fit, preemption removed lower-priority pods in priority order and stopped only once the node fit, without putting back pods whose removal was unnecessary. A default-priority pod (priority 0) outside the test namespace could therefore be preempted before a priority 1 pod that held the requested extended resource, which deleted the conformance runner pod. Preemption now reprieves victims, highest priority first, whenever the preemptor still fits without them.
+
 - **Automatic pod MTU for overlay networks**: Pod interfaces, veth pairs, and `tachyk-br0` now use the MTU of the uplink toward overlay peers minus the VXLAN or WireGuard encapsulation overhead for IPv4 or IPv6, instead of a fixed 1450 bytes. The agent logs its decision. Override it with `tachyk agent` / `tachyk join` `--pod-mtu` and `--overlay-mtu`. `tachyk doctor` warns when the pod or overlay MTU plus overhead exceeds the uplink MTU. See [Networking](docs/networking.md#pod-and-overlay-mtu) and [Deploying on OpenStack](docs/openstack.md).
 
 ### Added
