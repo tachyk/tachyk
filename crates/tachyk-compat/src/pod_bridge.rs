@@ -4837,6 +4837,67 @@ pub(crate) fn enforce_pod_active_deadlines(
 /// Spawns a background watcher that projects native `tachyk-agent` Pod status updates
 /// from `pods/<ns>/<name>` and `pod_containers/<ns>/<name>` back into `k8s/v1/pods/<ns>/<name>`
 /// and triggers owning workload controllers (e.g. Jobs, ReplicaSets) to reconcile.
+fn mark_k8s_pod_failed_on_native_delete(store: &Store, ns: &str, name: &str) -> Option<Value> {
+    let k8s_key = format!("k8s/v1/pods/{ns}/{name}");
+    let entry = store.get(k8s_key.as_bytes())?;
+    let mut pod: Value = serde_json::from_slice(&entry.value).ok()?;
+    let phase = pod
+        .pointer("/status/phase")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if phase == "Succeeded" || phase == "Failed" {
+        return None;
+    }
+    let ts = now_rfc3339();
+    let status = pod
+        .as_object_mut()?
+        .entry("status")
+        .or_insert_with(|| json!({}));
+    if let Some(st) = status.as_object_mut() {
+        st.insert("phase".to_string(), json!("Failed"));
+        st.insert("reason".to_string(), json!("NativePodDeleted"));
+        st.insert(
+            "message".to_string(),
+            json!("backing native pod was removed"),
+        );
+        let conds = st.entry("conditions").or_insert_with(|| json!([]));
+        if let Some(arr) = conds.as_array_mut() {
+            let mut updated_ready = false;
+            for c in arr.iter_mut() {
+                if c.get("type").and_then(Value::as_str) == Some("Ready")
+                    && let Some(co) = c.as_object_mut()
+                {
+                    co.insert("status".to_string(), json!("False"));
+                    co.insert("reason".to_string(), json!("NativePodDeleted"));
+                    co.insert("lastTransitionTime".to_string(), json!(ts));
+                    updated_ready = true;
+                }
+            }
+            if !updated_ready {
+                arr.push(json!({
+                    "type": "Ready",
+                    "status": "False",
+                    "reason": "NativePodDeleted",
+                    "lastTransitionTime": ts,
+                }));
+            }
+        }
+        if let Some(cs) = st
+            .get_mut("containerStatuses")
+            .and_then(Value::as_array_mut)
+        {
+            for c in cs.iter_mut() {
+                if let Some(co) = c.as_object_mut() {
+                    co.insert("ready".to_string(), json!(false));
+                }
+            }
+        }
+    }
+    let bytes = serde_json::to_vec(&pod).ok()?;
+    let _ = store.put(k8s_key, bytes);
+    Some(pod)
+}
+
 pub(crate) fn spawn_native_pod_status_projector(
     store: Arc<Store>,
     endpoint_registry: Arc<tachyk_net::EndpointRegistry>,
@@ -4887,6 +4948,30 @@ pub(crate) fn spawn_native_pod_status_projector(
                             &store,
                             &endpoint_registry,
                             &pod.namespace,
+                            &k8s_pod,
+                            &ts,
+                        );
+                        schedule_pending_pods(&store, &token_signer, api_port);
+                    } else if ev.kind == WatchEventKind::Delete
+                        && let Ok(k) = std::str::from_utf8(&ev.key)
+                        && let Some(rest) = k.strip_prefix("pods/")
+                        && let Some((ns, name)) = rest.split_once('/')
+                        && let Some(k8s_pod) =
+                            mark_k8s_pod_failed_on_native_delete(&store, ns, name)
+                    {
+                        let ts = now_rfc3339();
+                        crate::networking::on_pod_changed(
+                            &store,
+                            &endpoint_registry,
+                            ns,
+                            &k8s_pod,
+                            &ts,
+                        );
+                        crate::policy_resources::reconcile_pdbs_in_namespace(&store, ns);
+                        crate::controllers::reconcile_on_pod_event(
+                            &store,
+                            &endpoint_registry,
+                            ns,
                             &k8s_pod,
                             &ts,
                         );

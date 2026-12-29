@@ -1205,3 +1205,172 @@ async fn cli_preflight_blocks_apply_and_force_overrides_with_cells() {
     let _ = srv.kill();
     let _ = srv.wait();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drain_node_evicts_k8s_and_native_pods_and_skips_daemonset() {
+    use tachyk_cli::upgrade::{cordon_node, drain_node, uncordon_node};
+
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+    let addr = free_addr();
+    let ep = Endpoint::Tcp(addr);
+    let srv = Server::bind(&ep, store).await.unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let srv_handle = tokio::spawn(async move {
+        let _ = srv
+            .serve(async {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+    let mut cli = Client::connect(&ep).await.unwrap();
+
+    // Seed both native node and K8s node records
+    let node = Node {
+        name: "worker-1".to_string(),
+        cpu_capacity_millis: 4000,
+        mem_capacity_mib: 4096,
+        cpu_allocatable_millis: 4000,
+        mem_allocatable_mib: 4096,
+        ready: true,
+        ..Node::default()
+    };
+    cli.put(node_key("worker-1").as_bytes(), &node.encode(), true)
+        .await
+        .unwrap();
+    let k8s_node = json!({
+        "apiVersion": "v1",
+        "kind": "Node",
+        "metadata": { "name": "worker-1" },
+        "spec": {}
+    });
+    cli.put(
+        b"k8s/v1/nodes/_cluster/worker-1",
+        serde_json::to_vec(&k8s_node).unwrap().as_slice(),
+        true,
+    )
+    .await
+    .unwrap();
+
+    // Seed a Deployment-owned K8s pod + native pod on worker-1
+    let web_native = Pod {
+        namespace: "default".to_string(),
+        name: "web-0".to_string(),
+        phase: PodPhase::Running,
+        node_name: Some("worker-1".to_string()),
+        ..Pod::default()
+    };
+    cli.put(
+        pod_key("default", "web-0").as_bytes(),
+        &web_native.encode(),
+        true,
+    )
+    .await
+    .unwrap();
+    let web_k8s = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": { "namespace": "default", "name": "web-0", "uid": "uid-web-0" },
+        "spec": { "nodeName": "worker-1" },
+        "status": { "phase": "Running" }
+    });
+    cli.put(
+        b"k8s/v1/pods/default/web-0",
+        serde_json::to_vec(&web_k8s).unwrap().as_slice(),
+        true,
+    )
+    .await
+    .unwrap();
+
+    // Seed a DaemonSet pod on worker-1 (must be skipped by drain)
+    let ds_native = Pod {
+        namespace: "kube-system".to_string(),
+        name: "agent-ds-0".to_string(),
+        phase: PodPhase::Running,
+        node_name: Some("worker-1".to_string()),
+        ..Pod::default()
+    };
+    cli.put(
+        pod_key("kube-system", "agent-ds-0").as_bytes(),
+        &ds_native.encode(),
+        true,
+    )
+    .await
+    .unwrap();
+    let ds_k8s = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "namespace": "kube-system",
+            "name": "agent-ds-0",
+            "ownerReferences": [{ "kind": "DaemonSet", "name": "agent-ds" }]
+        },
+        "spec": { "nodeName": "worker-1" },
+        "status": { "phase": "Running" }
+    });
+    cli.put(
+        b"k8s/v1/pods/kube-system/agent-ds-0",
+        serde_json::to_vec(&ds_k8s).unwrap().as_slice(),
+        true,
+    )
+    .await
+    .unwrap();
+
+    // Cordon must update both native and K8s node records
+    assert!(cordon_node(&mut cli, "worker-1").await.unwrap());
+    let k8s_after_cordon: serde_json::Value = serde_json::from_slice(
+        &cli.get(b"k8s/v1/nodes/_cluster/worker-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+    )
+    .unwrap();
+    assert_eq!(k8s_after_cordon["spec"]["unschedulable"], json!(true));
+
+    // Drain must delete both k8s/v1/pods/default/web-0 and pods/default/web-0,
+    // while leaving the DaemonSet pod intact.
+    let evicted = drain_node(&mut cli, "worker-1", Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(evicted, 1);
+    assert!(
+        cli.get(b"k8s/v1/pods/default/web-0")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        cli.get(pod_key("default", "web-0").as_bytes())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        cli.get(b"k8s/v1/pods/kube-system/agent-ds-0")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        cli.get(pod_key("kube-system", "agent-ds-0").as_bytes())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Uncordon must clear spec.unschedulable on K8s node
+    assert!(uncordon_node(&mut cli, "worker-1").await.unwrap());
+    let k8s_after_uncordon: serde_json::Value = serde_json::from_slice(
+        &cli.get(b"k8s/v1/nodes/_cluster/worker-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+    )
+    .unwrap();
+    assert!(k8s_after_uncordon["spec"].get("unschedulable").is_none());
+
+    let _ = stop_tx.send(());
+    let _ = srv_handle.await;
+}

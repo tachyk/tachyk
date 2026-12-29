@@ -149,6 +149,7 @@ pods with current pods by `namespace/name`:
 | `replaced` | Same name, but the UID or start time changed, or the restart count increased. |
 | `added` | Pod exists now but was not in the baseline. |
 | `removed` | Pod was in the baseline but no longer exists. |
+| `unreachable` | Pod kept its name and UID, but its declared TCP container port(s) are unreachable or it is no longer Ready. Always fails the comparison. |
 
 When a pod does not report `status.startTime`, `metadata.creationTimestamp` is
 used instead.

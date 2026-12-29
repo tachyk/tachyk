@@ -15,7 +15,7 @@ pub use crate::upgrade_preflight::{
 use clap::{Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs::{self, File};
 use std::future::Future;
@@ -28,6 +28,9 @@ use tachyk_scheduler::{
 };
 
 pub const UPGRADE_TAINT_KEY: &str = "node.tachyk.dev/unschedulable";
+const K8S_UNSCHEDULABLE_TAINT_KEY: &str = "node.kubernetes.io/unschedulable";
+const K8S_NODES_PREFIX: &str = "k8s/v1/nodes/_cluster/";
+const K8S_PODS_PREFIX: &[u8] = b"k8s/v1/pods/";
 pub const UPGRADE_STATE_FILE: &str = "upgrade-state.json";
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -821,7 +824,23 @@ pub fn build_upgrade_plan_with_cells(
     }
 }
 
-/// Cordons a worker node by adding `node.tachyk.dev/unschedulable=true:NoSchedule`.
+fn is_daemonset_or_mirror_pod(pod: &serde_json::Value) -> bool {
+    if pod
+        .pointer("/metadata/annotations/kubernetes.io~1config.mirror")
+        .is_some()
+    {
+        return true;
+    }
+    pod.pointer("/metadata/ownerReferences")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|refs| {
+            refs.iter()
+                .any(|r| r.get("kind").and_then(serde_json::Value::as_str) == Some("DaemonSet"))
+        })
+}
+
+/// Cordons a worker node by adding `node.tachyk.dev/unschedulable=true:NoSchedule`
+/// and marking the mirrored Kubernetes Node object unschedulable when present.
 pub async fn cordon_node(client: &mut Client, node_name: &str) -> Result<bool, Box<dyn Error>> {
     let key = node_key(node_name);
     let Some(entry) = client.get(key.as_bytes()).await? else {
@@ -840,10 +859,44 @@ pub async fn cordon_node(client: &mut Client, node_name: &str) -> Result<bool, B
         });
         client.put(key.as_bytes(), &node.encode(), true).await?;
     }
+
+    let k8s_key = format!("{K8S_NODES_PREFIX}{node_name}");
+    if let Some(k8s_entry) = client.get(k8s_key.as_bytes()).await?
+        && let Ok(mut obj) = serde_json::from_slice::<serde_json::Value>(&k8s_entry.value)
+    {
+        if let Some(root) = obj.as_object_mut() {
+            let spec = root.entry("spec").or_insert_with(|| serde_json::json!({}));
+            if let Some(spec_obj) = spec.as_object_mut() {
+                spec_obj.insert("unschedulable".to_string(), serde_json::json!(true));
+                let taints = spec_obj
+                    .entry("taints")
+                    .or_insert_with(|| serde_json::json!([]));
+                if let Some(arr) = taints.as_array_mut() {
+                    let exists = arr.iter().any(|t| {
+                        t.get("key").and_then(serde_json::Value::as_str)
+                            == Some(K8S_UNSCHEDULABLE_TAINT_KEY)
+                            && t.get("effect").and_then(serde_json::Value::as_str)
+                                == Some("NoSchedule")
+                    });
+                    if !exists {
+                        arr.push(serde_json::json!({
+                            "key": K8S_UNSCHEDULABLE_TAINT_KEY,
+                            "effect": "NoSchedule"
+                        }));
+                    }
+                }
+            }
+        }
+        if let Ok(bytes) = serde_json::to_vec(&obj) {
+            client.put(k8s_key.as_bytes(), &bytes, true).await?;
+        }
+    }
+
     Ok(true)
 }
 
-/// Uncordons a worker node by removing `node.tachyk.dev/unschedulable`.
+/// Uncordons a worker node by removing `node.tachyk.dev/unschedulable`
+/// and clearing `spec.unschedulable` on the mirrored Kubernetes Node object when present.
 pub async fn uncordon_node(client: &mut Client, node_name: &str) -> Result<bool, Box<dyn Error>> {
     let key = node_key(node_name);
     let Some(entry) = client.get(key.as_bytes()).await? else {
@@ -851,36 +904,157 @@ pub async fn uncordon_node(client: &mut Client, node_name: &str) -> Result<bool,
     };
     let mut node = Node::decode(&entry.value)?;
     let before = node.taints.len();
-    node.taints.retain(|t| t.key != UPGRADE_TAINT_KEY);
+    node.taints
+        .retain(|t| t.key != UPGRADE_TAINT_KEY && t.key != K8S_UNSCHEDULABLE_TAINT_KEY);
     if node.taints.len() != before {
         client.put(key.as_bytes(), &node.encode(), true).await?;
     }
+
+    let k8s_key = format!("{K8S_NODES_PREFIX}{node_name}");
+    if let Some(k8s_entry) = client.get(k8s_key.as_bytes()).await?
+        && let Ok(mut obj) = serde_json::from_slice::<serde_json::Value>(&k8s_entry.value)
+    {
+        let mut changed = false;
+        if let Some(spec_obj) = obj
+            .get_mut("spec")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            if spec_obj.remove("unschedulable").is_some() {
+                changed = true;
+            }
+            if let Some(arr) = spec_obj
+                .get_mut("taints")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                let orig_len = arr.len();
+                arr.retain(|t| {
+                    let k = t.get("key").and_then(serde_json::Value::as_str);
+                    k != Some(K8S_UNSCHEDULABLE_TAINT_KEY) && k != Some(UPGRADE_TAINT_KEY)
+                });
+                if arr.len() != orig_len {
+                    changed = true;
+                }
+            }
+        }
+        if changed && let Ok(bytes) = serde_json::to_vec(&obj) {
+            client.put(k8s_key.as_bytes(), &bytes, true).await?;
+        }
+    }
+
     Ok(true)
 }
 
 /// Drains scheduled pods off `node_name` by evicting non-terminated pods bound to it
-/// so the scheduler/reconciler reschedules them onto healthy nodes.
+/// from both the Kubernetes pod store (`k8s/v1/pods/`) and the native pod store (`pods/`)
+/// so ReplicaSet/Deployment controllers recreate evicted workloads on healthy nodes instead
+/// of leaving orphaned Running Kubernetes pod records behind.
 pub async fn drain_node(
     client: &mut Client,
     node_name: &str,
-    _timeout: Duration,
+    timeout: Duration,
 ) -> Result<usize, Box<dyn Error>> {
+    let mut evicted_keys: BTreeSet<String> = BTreeSet::new();
+    let mut skipped_k8s_pods: BTreeSet<String> = BTreeSet::new();
+
+    // 1. Evict Kubernetes-managed pods (deleting both k8s/v1/pods/ and native pods/).
+    let k8s_entries = client.list_prefix(K8S_PODS_PREFIX).await?;
+    for entry in k8s_entries {
+        let Ok(pod) = serde_json::from_slice::<serde_json::Value>(&entry.value) else {
+            continue;
+        };
+        if pod
+            .pointer("/spec/nodeName")
+            .and_then(serde_json::Value::as_str)
+            != Some(node_name)
+        {
+            continue;
+        }
+        let phase = pod
+            .pointer("/status/phase")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if phase == "Succeeded" || phase == "Failed" {
+            continue;
+        }
+        let ns = pod
+            .pointer("/metadata/namespace")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("default");
+        let name = pod
+            .pointer("/metadata/name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let pod_id = format!("{ns}/{name}");
+        if is_daemonset_or_mirror_pod(&pod) {
+            skipped_k8s_pods.insert(pod_id);
+            continue;
+        }
+        let _ = client.delete(&entry.key, true).await?;
+        let pk = pod_key(ns, name);
+        let _ = client.delete(pk.as_bytes(), true).await?;
+        evicted_keys.insert(pod_id);
+    }
+
+    // 2. Evict any remaining native-only pods bound to this node.
     let entries = client.list_prefix(PODS_PREFIX).await?;
-    let mut evicted = 0usize;
     for entry in entries {
         let Ok(pod) = Pod::decode(&entry.value) else {
             continue;
         };
+        let pod_id = format!("{}/{}", pod.namespace, pod.name);
+        if skipped_k8s_pods.contains(&pod_id) || evicted_keys.contains(&pod_id) {
+            continue;
+        }
         if pod.node_name.as_deref() == Some(node_name)
             && pod.phase != PodPhase::Succeeded
             && pod.phase != PodPhase::Failed
         {
             let pk = pod_key(&pod.namespace, &pod.name);
             let _ = client.delete(pk.as_bytes(), true).await?;
-            evicted += 1;
+            evicted_keys.insert(pod_id);
         }
     }
-    Ok(evicted)
+
+    // 3. Wait up to `timeout` for evicted pod records to clear from the node.
+    if !evicted_keys.is_empty() && !timeout.is_zero() {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let mut still_present = false;
+            for pod_id in &evicted_keys {
+                if let Some((ns, name)) = pod_id.split_once('/') {
+                    let k8s_k = format!("k8s/v1/pods/{ns}/{name}");
+                    let native_k = pod_key(ns, name);
+                    let k8s_on_node = client
+                        .get(k8s_k.as_bytes())
+                        .await?
+                        .and_then(|e| serde_json::from_slice::<serde_json::Value>(&e.value).ok())
+                        .is_some_and(|p| {
+                            p.pointer("/spec/nodeName")
+                                .and_then(serde_json::Value::as_str)
+                                == Some(node_name)
+                        });
+                    let native_on_node = client
+                        .get(native_k.as_bytes())
+                        .await?
+                        .and_then(|e| Pod::decode(&e.value).ok())
+                        .is_some_and(|p| p.node_name.as_deref() == Some(node_name));
+                    if k8s_on_node || native_on_node {
+                        still_present = true;
+                        break;
+                    }
+                }
+            }
+            if !still_present {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    Ok(evicted_keys.len())
 }
 
 /// Polls an endpoint until API ping succeeds and (when in Raft mode) a leader is known.
