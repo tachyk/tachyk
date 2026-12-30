@@ -1,0 +1,16 @@
+rules:
+  - id: tachyk-no-dynamic-innerhtml
+    message: >-
+      Avoid assigning dynamic values to innerHTML in shipped JS/TS to prevent
+      stored or reflected XSS. Use textContent or explicit DOM node creation.
+    severity: ERROR
+    languages: [javascript, typescript]
+    patterns:
+      - pattern-either:
+          - pattern: $EL.innerHTML = $VAL
+          - pattern: $EL.innerHTML += $VAL
+      - pattern-not: $EL.innerHTML = ""
+    paths:
+      exclude:
+        - "**/tests/**"
+        - "**/*_test.*"
