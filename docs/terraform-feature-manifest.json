@@ -154,6 +154,11 @@
       "flags": []
     },
     {
+      "name": "platform",
+      "doc": "Generate, validate, diff, and upgrade version-pinned GitOps platform repositories (Argo CD or Flux).",
+      "flags": []
+    },
+    {
       "name": "playground",
       "doc": "Serve the browser-based Kubernetes playground backed by ephemeral per-session Cells.",
       "flags": []
@@ -504,6 +509,7 @@
         { "flag": "--format", "doc": "Output format: text | json (profiles also accept sarif)." },
         { "flag": "--api", "doc": "Kubernetes-compatible API base URL for live cluster checks (e.g. https://127.0.0.1:6443)." },
         { "flag": "--strict", "doc": "Exit non-zero on warnings as well as failures." },
+        { "flag": "--security", "doc": "Check the running cluster against tachyk secure-default rules with severity ratings." },
         { "flag": "--profile", "doc": "Run a named diagnostic profile instead of the default checks (available: hardening)." },
         { "flag": "--fail-on", "doc": "With --profile: when to exit non-zero: fail (default), warn, or none." },
         { "flag": "--baseline", "doc": "Capture a JSON cluster health baseline snapshot and write it atomically to this path." },
