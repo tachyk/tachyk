@@ -1,5 +1,7 @@
 # Kubernetes 1.38 API Conformance
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 This document records the measured Kubernetes 1.38 API conformance verification
 for `tachyk` and provides instructions for running the official CNCF
 `hydrophone` conformance suite on a bare-metal or Linux VM cluster.
@@ -287,7 +289,7 @@ cluster DNS:
 # 1. Start tachyk control plane with the Kubernetes API shim enabled
 tachyk --data-dir /var/lib/tachyk serve \
   --listen 0.0.0.0:7443 \
-  --k8s-http 0.0.0.0:6443 \
+  --k8s-http 0.0.0.0:6443 --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --scheduler \
   --rbac \
   --k8s-token "<admin-token>=admin"

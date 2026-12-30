@@ -1,5 +1,7 @@
 # Encrypted S3 Backup and Disaster Recovery
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 `tachyk` provides built-in, zero-dependency, pure-Rust cluster backup and disaster recovery (`tachyk backup` / `tachyk restore`) as well as an automatic scheduled backup controller inside `tachyk serve`.
 
 ## Architecture and Security Model
@@ -192,7 +194,7 @@ Configure the built-in background backup controller directly on `tachyk serve`:
 tachyk serve \
   --data-dir /var/lib/tachyk \
   --listen 0.0.0.0:7443 \
-  --k8s-http 0.0.0.0:6443 \
+  --k8s-http 0.0.0.0:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --s3-backup-endpoint https://fsn1.your-objectstorage.com \
   --s3-backup-bucket tachyk-dr \
   --s3-backup-region fsn1 \

@@ -1,5 +1,7 @@
 # Node Problem Detector and Automatic Node Remediation
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 `tachyk` includes a pure-Rust **Node Problem Detector (NPD)** running inside `tachyk-agent` and a control-plane **Automatic Node Remediation & Replacement Controller** inside `tachyk-compat`. Zero external sidecars, DaemonSets, or shell scripts are required.
 
 ## Built-in Node Problem Detector
@@ -61,7 +63,7 @@ The brake releases automatically with hysteresis: after every condition has clea
 
 ~~~bash
 tachyk serve \
-  --k8s-http 0.0.0.0:6443 \
+  --k8s-http 0.0.0.0:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --auto-remediation \
   --remediation-max-unhealthy 30% \
   --remediation-probe-target 10.0.0.1:443
@@ -78,7 +80,7 @@ When a node recovers (all problem conditions `False` and fresh heartbeat), the c
 
 ~~~bash
 tachyk serve \
-  --k8s-http 0.0.0.0:6443 \
+  --k8s-http 0.0.0.0:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --node-problem-detector=true \
   --auto-remediation \
   --remediation-max-unavailable 1 \

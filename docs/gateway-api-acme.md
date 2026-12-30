@@ -1,5 +1,7 @@
 # Gateway API L7 Ingress and Automatic ACME TLS
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 `tachyk` includes a built-in, pure-Rust Kubernetes Gateway API (`gateway.networking.k8s.io/v1`) L7 reverse proxy and an RFC 8555 ACME v2 client for automatic TLS certificate issuance and renewal (Let's Encrypt production, Let's Encrypt staging, or any custom ACME v2 directory).
 
 ## Supported Gateway API v1 Resources
@@ -21,7 +23,7 @@ Both listeners are opt-in and default to disabled so they never conflict with ex
 ```bash
 tachyk serve \
   --listen 0.0.0.0:7443 \
-  --k8s-http 0.0.0.0:6443 \
+  --k8s-http 0.0.0.0:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --gateway-bind 0.0.0.0:80 \
   --gateway-https-bind 0.0.0.0:443 \
   --acme-email ops@example.com \
