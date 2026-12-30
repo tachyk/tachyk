@@ -57,7 +57,7 @@ While the brake is engaged:
 - A Kubernetes `Event` with reason `RemediationPaused` is emitted, and the persisted `RemediationPaused` condition records `status`, `reason` (`TooManyUnhealthyNodes`, `RaftLeaderMissing`, `RaftQuorumLost`, `ControlPlaneProbeFailed`, or `AwaitingStableRecovery`), the unhealthy node count, and the unhealthy node names.
 - The Prometheus gauge `tachyk_remediation_paused{reason}` is `1`.
 
-The brake releases automatically with hysteresis: after every condition has cleared, remediation stays paused until the conditions have remained clear for 60 seconds, so a flapping network does not repeatedly resume and pause remediation. Recovery handling (uncordoning nodes that became healthy again) is never blocked. The brake state is visible in `tachyk status` (local `--data-dir`), in `GET /tachyk/v1/remediation/status` (`brake` field), and in `tachyk node remediation status`.
+The brake releases automatically with hysteresis: after every condition has cleared, remediation stays paused until the conditions have remained clear for 60 seconds, so a flapping network does not repeatedly resume and pause remediation. Recovery handling (uncordoning nodes that became healthy again) is never blocked. The brake state is visible in `tachyk status` (local `--data-dir`), in `GET /tachyk/v1/remediation/status` (`brake` field), and in `tachyk node remediation status`. In [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk), configure the brake with `remediation_max_unhealthy` and the optional `remediation_probe_target`.
 
 ~~~bash
 tachyk serve \

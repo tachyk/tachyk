@@ -108,3 +108,23 @@ jobs:
 | CI cleanup | `--ephemeral` auto-removes temp directory on exit, or `tachyk dev reset` | `kind delete cluster` / `k3d cluster delete` |
 
 Use `tachyk dev` when you want fast local API/controller/manifest iteration and CI integration tests without Docker-in-Docker overhead. For full multi-container node-agent or kernel-level CNI/overlay tests, run `tachyk serve` and `tachyk agent` on Linux hosts or VMs as described in [Node Agent and Runtime](node-agent.md) and [Networking](networking.md).
+
+## Manual Control Plane and Benchmarks
+
+To run the control plane manually with the Kubernetes HTTP shim enabled, apply manifests, or run the built-in benchmark suite on your own hardware:
+
+```bash
+# Start the control plane with the kubectl/Helm HTTP shim enabled
+tachyk serve --listen 127.0.0.1:7443 --k8s-http 127.0.0.1:8080 --data-dir /tmp/tachyk-data
+
+# Apply standard Kubernetes manifests directly or via kubectl
+tachyk apply -f deployment.yaml --addr 127.0.0.1:7443
+kubectl --server=http://127.0.0.1:8080 get pods -A
+
+# Run the built-in benchmark suite on your own hardware
+tachyk bench --data-dir /tmp/tachyk-bench
+```
+
+For a single-node cluster from `main`, start the control plane with `--scheduler` and run `sudo tachyk agent --node node-1 --addr 127.0.0.1:7443 --runtime oci --work-dir /var/lib/tachyk/work`. The agent sets up per-pod networking and ClusterIP and NodePort Service routing without requiring `--overlay`.
+
+On Linux, unprivileged `tachyk dev` and `tachyk agent` map subordinate user and group IDs when `newuidmap` and `newgidmap` are available, so multi-UID images such as `nginx` can run without root. Per-pod network namespaces and ClusterIP Service routing on a single node require running `tachyk agent` as root; see [Node Agent and Runtime](node-agent.md).
