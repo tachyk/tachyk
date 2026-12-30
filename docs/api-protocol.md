@@ -31,7 +31,7 @@
 
 ## 3. Kubernetes 1.38 HTTP/1.1 + HTTP/2 Shim (`tachyk-compat`)
 
-- **Transport:** Serves HTTP/1.1 (keep-alive) and HTTP/2 (`h2c` prior-knowledge cleartext and TLS ALPN `h2` with `aws-lc-rs`) on `--k8s-http <addr>`.
+- **Transport:** Serves HTTP/1.1 (keep-alive) and HTTP/2 (`h2c` prior-knowledge cleartext and TLS ALPN `h2` with `aws-lc-rs`) on `--k8s-http <addr>`. In builds from the current source, TLS and authentication are required by default; see [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
 - **Resource coverage & discovery:**
   - `v1`: `pods`, `services`, `configmaps`, `secrets`, `namespaces`, `nodes`, `endpoints`, `events`, `serviceaccounts`, `persistentvolumes`, `persistentvolumeclaims`.
   - `apps/v1`: `deployments`, `replicasets`, `statefulsets`, `daemonsets`.

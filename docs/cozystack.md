@@ -1,5 +1,7 @@
 # Running tachyk on Cozystack
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 Running tachyk as a tenant workload on Cozystack KubeVirt virtual machines is officially supported. This page records a live test on Cozystack v1.8.1, including limitations and failed tests. Support is available on main and in the next release; the tested build includes the linux-ns pod network namespace fix, which is not part of v0.5.0. Running Cozystack itself on tachyk was not tested.
 
 tachyk runs anywhere: any cloud, on-premises, bare metal, edge, or air-gapped. Cozystack is one virtualization platform that can host the Linux VMs used by a tachyk cluster.
@@ -22,7 +24,7 @@ The cluster was one bare-metal node. Features that need a second node, such as l
 
 Install tachyk on Cozystack `VMInstance` guests, one control plane and one or more workers, in the same tenant namespace.
 
-- Control plane: `tachyk serve --listen 0.0.0.0:7443 --k8s-http 0.0.0.0:6443 --scheduler`
+- Control plane: `tachyk serve --listen 0.0.0.0:7443 --k8s-http 0.0.0.0:6443 --scheduler --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt`
 - Worker: `tachyk join --url <control-plane>:7443`
 - Overlay: `--overlay-mode vxlan --overlay-interface <guest NIC>`
 
