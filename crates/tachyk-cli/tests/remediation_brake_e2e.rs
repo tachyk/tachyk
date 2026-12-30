@@ -96,6 +96,7 @@ impl Cluster {
             &serve_addr,
             "--k8s-http",
             &format!("127.0.0.1:{api_port}"),
+            "--insecure-cleartext-http",
             "--scheduler",
             "--auto-remediation",
             "--remediation-heartbeat-timeout",

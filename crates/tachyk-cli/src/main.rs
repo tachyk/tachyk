@@ -192,6 +192,12 @@ enum Commands {
         /// Optional static bearer tokens for the K8s HTTP shim in token=subject format (comma-separated).
         #[arg(long = "k8s-token", value_delimiter = ',')]
         k8s_tokens: Vec<String>,
+        /// Trust X-Remote-User and X-Remote-Group headers from an authenticating reverse proxy (requires --tls-cert, --tls-key, and --tls-client-ca).
+        #[arg(long)]
+        k8s_trust_proxy_headers: bool,
+        /// Allow serving --k8s-http over cleartext HTTP or without RBAC/authentication (isolated local development and tests only).
+        #[arg(long)]
+        insecure_cleartext_http: bool,
         /// OpenID Connect / SSO flags, boxed so `serve` stays close in size to the other subcommands.
         #[command(flatten)]
         oidc: Box<OidcServeArgs>,
@@ -1261,6 +1267,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             audit_log,
             k8s_http,
             k8s_tokens,
+            k8s_trust_proxy_headers,
+            insecure_cleartext_http,
             oidc,
             cluster_cidr,
             node_cidr_mask_size,
@@ -1530,6 +1538,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 None => None,
             };
             let k8s_rbac = rbac_eng.clone();
+            let k8s_tls_cfg = tls_cfg.clone();
             let security = if tls_cfg.is_some() || rbac_eng.is_some() || audit.is_some() {
                 Some(ServerSecurity {
                     tls_config: tls_cfg,
@@ -1996,20 +2005,40 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     (None, None) => None,
                 };
+                if k8s_trust_proxy_headers && (k8s_tls_cfg.is_none() || tls_client_ca.is_none()) {
+                    return Err(
+                        "--k8s-trust-proxy-headers requires --tls-cert, --tls-key, and --tls-client-ca to verify the authenticating reverse proxy"
+                            .into(),
+                    );
+                }
+                let has_configured_tokens = !bearer_tokens.is_empty();
                 let effective_k8s_auth = if k8s_rbac.is_some() || oidc_auth.is_some() {
                     let eng =
                         k8s_rbac.unwrap_or_else(tachyk_security::RbacEngine::with_default_roles);
-                    let trust_remote_user = bearer_tokens.is_empty() && oidc_auth.is_none();
                     Some(tachyk_compat::http_shim::HttpAuthConfig {
                         rbac: eng,
-                        trust_remote_user,
+                        trust_remote_user: k8s_trust_proxy_headers,
                         bearer_tokens,
                         oidc: oidc_auth,
                     })
                 } else {
                     None
                 };
+                if !insecure_cleartext_http
+                    && (k8s_tls_cfg.is_none() || effective_k8s_auth.is_none())
+                {
+                    return Err(
+                        "--k8s-http requires TLS (--tls-cert, --tls-key, --tls-client-ca) and RBAC/authentication (--rbac or --oidc-issuer-url/--oidc-client-id). Pass --insecure-cleartext-http only for isolated local development or tests."
+                            .into(),
+                    );
+                }
+                let k8s_scheme = if k8s_tls_cfg.is_some() {
+                    "https"
+                } else {
+                    "http"
+                };
                 let k8s_cfg = tachyk_compat::http_shim::HttpShimConfig {
+                    tls_config: k8s_tls_cfg,
                     ktls_mode: effective_ktls,
                     auth: effective_k8s_auth,
                     wg_mesh: wg_mesh_registry.clone(),
@@ -2028,15 +2057,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let advertised_ip = tachyk_agent::detect_node_ip();
                 let join_port = listen.rsplit_once(':').map(|(_, p)| p).unwrap_or("7443");
-                println!("tachyk k8s HTTP(S)/JSON shim listening on http(s)://{k8s_addr}");
-                if let Some(tok) = k8s_tokens
-                    .iter()
-                    .filter_map(|p| p.trim().split_once('='))
-                    .map(|(t, _)| t.trim())
-                    .find(|t| !t.is_empty())
-                {
+                println!("tachyk k8s HTTP(S)/JSON shim listening on {k8s_scheme}://{k8s_addr}");
+                if has_configured_tokens {
                     println!(
-                        "Join worker node: tachyk join --url {advertised_ip}:{join_port} --token {tok}"
+                        "Join worker node: tachyk join --url {advertised_ip}:{join_port} --token <configured-token>"
                     );
                 } else {
                     println!("Join worker node: tachyk join --url {advertised_ip}:{join_port}");
