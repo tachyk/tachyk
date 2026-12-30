@@ -1749,9 +1749,21 @@ impl Rule for SecretsEncryption {
         };
         let st = encryption_state(serve);
         let configured = st.key_file.is_some() || st.config_file.is_some();
-        if !configured {
+        if serve.flag("insecure-plaintext-secrets", None) && !configured {
             return Outcome::fail(format!(
-                "neither --encryption-provider-config nor --secrets-encryption-key-file is set{stored_ev}"
+                "--insecure-plaintext-secrets is set; Secrets are stored in plaintext at rest{stored_ev}"
+            ));
+        }
+        let auto_key = if !configured {
+            store_dir(ctx)
+                .map(|d| d.join(tachyk_security::DEFAULT_AUTO_SECRETS_KEY_FILE))
+                .filter(|p| p.is_file())
+        } else {
+            None
+        };
+        if !configured && auto_key.is_none() {
+            return Outcome::fail(format!(
+                "neither --encryption-provider-config nor --secrets-encryption-key-file is set and no default secrets.key found{stored_ev}"
             ));
         }
         if let Some((total, enc)) = stored
@@ -1770,6 +1782,11 @@ impl Rule for SecretsEncryption {
                 st.key_file
                     .as_ref()
                     .map(|p| format!("--secrets-encryption-key-file {}", p.display()))
+            })
+            .or_else(|| {
+                auto_key
+                    .as_ref()
+                    .map(|p| format!("default key {}", p.display()))
             })
             .unwrap_or_default();
         Outcome::pass(format!(

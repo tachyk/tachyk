@@ -6,6 +6,17 @@ All notable changes are documented here. Format follows
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- **Kubernetes HTTP shim (`--k8s-http`) requires TLS and RBAC by default**: `tachyk serve --k8s-http <addr>` now refuses to start in cleartext HTTP without TLS unless `--insecure-cleartext-http` is explicitly passed for local development. Reverse-proxy identity headers (`X-Remote-User`) are no longer trusted by default; pass `--k8s-trust-proxy-headers` together with mTLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`) when fronting with an authenticating proxy. Startup bearer tokens are no longer printed to stdout/stderr.
+  - **Migration**: Pass `--tls-cert`, `--tls-key`, and `--tls-client-ca` (or generate certs via `tachyk cert init`) when running `tachyk serve --k8s-http`. For local development/CI without TLS, explicitly add `--insecure-cleartext-http`. Terraform users on `tachyk/terraform-null-tachyk` can opt in via `k8s_trust_proxy_headers` / `insecure_cleartext_http` (both default to `false`).
+- **Secrets encryption at rest enabled by default**: `tachyk serve` now automatically generates a local 256-bit AES-256-GCM key at `<data-dir>/secrets.key` (mode `0600`) on first start when neither `--encryption-provider-config` nor `--secrets-encryption-key-file` is supplied. Pass `--insecure-plaintext-secrets` to explicitly opt out (emits a startup warning and fails `tachyk doctor`).
+
+### Security
+
+- **Cell API authentication and pod mirroring hardening**: Cell HTTP APIs require bearer-token authentication by default, and host pod mirroring sanitizes privileged host fields (`hostNetwork`, `hostPID`, `hostIPC`, `hostPath`, `privileged`, dangerous capabilities, and `hostPort`).
+- **Playground API proxy quotas and strict CSP**: `tachyk playground serve` now enforces per-session `proxy_k8s` request rate limits (`--max-k8s-requests-per-minute`), total object quotas (`--max-objects-per-session`), and replica caps, and serves the playground UI with per-response CSP nonces without `'unsafe-inline'`.
+
 ### Fixed
 
 - **Linux namespace intermediate process file descriptors**: The intermediate process created for a Linux user and PID namespace now closes inherited file descriptors other than stdio. Because that process never execs, close-on-exec did not drop them, so it could keep another process's stdin pipe open and make process exit observation unreliable.

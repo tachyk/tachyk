@@ -10,6 +10,9 @@
 
 ## 2. Transport Security & Built-In PKI (`tachyk-security/src/certs.rs`)
 
+- **Kubernetes HTTP shim secure defaults (`--k8s-http`):** `tachyk serve --k8s-http` requires TLS and RBAC by default and refuses cleartext startup unless `--insecure-cleartext-http` is explicitly set for local development. Reverse-proxy identity headers (`X-Remote-User`) are disabled by default and require `--k8s-trust-proxy-headers` combined with mTLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`).
+- **Secrets encryption at rest by default:** `tachyk serve` enables AES-256-GCM per-secret envelope encryption automatically on first start using an auto-generated `<data-dir>/secrets.key` (mode `0600`) unless `--encryption-provider-config`, `--secrets-encryption-key-file`, or `--insecure-plaintext-secrets` is specified (`tachyk doctor` flags plaintext secrets as a failure).
+
 - **mTLS TLS 1.3 (`rustls` + `aws-lc-rs`):** Enforces TLS 1.3 with strict `WebPkiClientVerifier` against `--tls-client-ca`, extracting the verified client `CN` from the X.509 certificate during the handshake. Plaintext UDS/TCP remains available when `--tls-cert` is omitted. Optional Linux kernel TLS (`--ktls`, default `off`) is disabled in FIPS builds; see [Linux Kernel TLS (kTLS) Offload](ktls-offload.md).
 - **Built-in CA and certificate issuance (`rcgen`, no external `openssl`):**
   - `tachyk cert init --out <dir>`: generates cluster CA (`ca.crt`, `ca.key`), server cert (`server.crt`, `server.key`), and default client certs (`admin`, `viewer`).
