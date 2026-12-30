@@ -970,7 +970,7 @@ impl CellInstance {
         };
         if self.meta.tls {
             tachyk_security::install_default_crypto_provider();
-            let tls = tachyk_security::build_optional_mtls_server_tls_config(
+            let tls = tachyk_security::build_server_tls_config(
                 &pki_dir.join("server.crt"),
                 &pki_dir.join("server.key"),
                 &pki_dir.join("ca.crt"),
