@@ -31,6 +31,7 @@ mod changelog;
 mod changes;
 mod cli;
 mod conformance;
+mod cve_check;
 mod dashboards;
 mod dco;
 mod docs;
@@ -48,7 +49,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo xtask <check|dco|hygiene [dir]|docs-check|docs-cli|changelog|ci-scope|api-auth-check|helm-matrix|terraform-manifest|dashboards-check|render-packages|packages-check|rekor-monitor|conformance-report|conformance-lab>";
+const USAGE: &str = "usage: cargo xtask <check|dco|hygiene [dir]|docs-check|docs-cli|changelog|ci-scope|api-auth-check|helm-matrix|terraform-manifest|dashboards-check|render-packages|packages-check|rekor-monitor|conformance-report|conformance-lab|upstream-cve-check|k8s-cve-check>";
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -117,6 +118,7 @@ fn run_check(root: &Path) -> bool {
     ok &= dashboards::check(root);
     ok &= packages::check(root);
     ok &= conformance::run(root, &["--check".to_string()]);
+    ok &= cve_check::run(root, &["--offline".to_string()]);
     println!("check: {}", if ok { "passed" } else { "FAILED" });
     ok
 }
@@ -259,6 +261,12 @@ fn main() -> ExitCode {
         Some("rekor-monitor") => rekor_monitor::run(&args[1..]),
         Some("render-packages") => packages::render_packages(&root, &args[1..]),
         Some("api-auth-check") => apiauth::check(&args[1..]),
+        Some("upstream-cve-check") => cve_check::run(&root, &args[1..]),
+        Some("k8s-cve-check") => {
+            let mut forwarded = vec!["--upstream".to_string(), "kubernetes".to_string()];
+            forwarded.extend_from_slice(&args[1..]);
+            cve_check::run(&root, &forwarded)
+        }
         Some("helm-matrix") => helm_matrix::run_matrix(&root, &args[1..]),
         Some("scan-report") => match (args.get(1).map(String::as_str), args.get(2)) {
             (Some("kubescape"), Some(path)) => scanreport::kubescape(path),
