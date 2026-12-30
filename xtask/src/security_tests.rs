@@ -252,7 +252,7 @@ fn ensure_tachyk_binary(root: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn run(root: &Path, args: &[String]) -> bool {
-    let strict = args.iter().any(|a| a == "--strict");
+    let _strict = args.iter().any(|a| a == "--strict");
     let mut outcomes: Vec<CheckOutcome> = Vec::new();
 
     // 1. Workflow runner isolation (BLOCKING)
@@ -291,7 +291,12 @@ pub fn run(root: &Path, args: &[String]) -> bool {
             if let (Ok(p_listen), Ok(p_k8s)) = (free_port(), free_port()) {
                 match LiveServer::spawn(
                     &bin,
-                    &["--rbac", "--k8s-token", &token_arg],
+                    &[
+                        "--insecure-cleartext-http",
+                        "--rbac",
+                        "--k8s-token",
+                        &token_arg,
+                    ],
                     p_k8s,
                     p_listen,
                 ) {
@@ -328,7 +333,7 @@ pub fn run(root: &Path, args: &[String]) -> bool {
                         let leaked = logs.contains(canary);
                         outcomes.push(CheckOutcome {
                             name: "live-no-bearer-token-in-logs",
-                            blocking: strict,
+                            blocking: true,
                             passed: !leaked,
                             detail: if leaked {
                                 "bearer token canary appeared in startup logs".into()
@@ -375,7 +380,7 @@ pub fn run(root: &Path, args: &[String]) -> bool {
                         };
                         outcomes.push(CheckOutcome {
                             name: "live-k8s-http-no-unauth-cleartext-default",
-                            blocking: strict,
+                            blocking: true,
                             passed: res.is_ok(),
                             detail: res.unwrap_or_else(|e| e),
                         });
@@ -383,7 +388,7 @@ pub fn run(root: &Path, args: &[String]) -> bool {
                     Err(e) => {
                         outcomes.push(CheckOutcome {
                             name: "live-k8s-http-no-unauth-cleartext-default",
-                            blocking: strict,
+                            blocking: true,
                             passed: false,
                             detail: e,
                         });
@@ -393,7 +398,12 @@ pub fn run(root: &Path, args: &[String]) -> bool {
 
             // 6. Live tachyk serve --rbac without --k8s-token / OIDC must reject spoofed X-Remote-User
             if let (Ok(p_listen), Ok(p_k8s)) = (free_port(), free_port()) {
-                match LiveServer::spawn(&bin, &["--rbac"], p_k8s, p_listen) {
+                match LiveServer::spawn(
+                    &bin,
+                    &["--insecure-cleartext-http", "--rbac"],
+                    p_k8s,
+                    p_listen,
+                ) {
                     Ok(mut srv) => {
                         let ready = srv
                             .wait_ready(p_k8s, Duration::from_secs(6))
@@ -420,7 +430,7 @@ pub fn run(root: &Path, args: &[String]) -> bool {
                         };
                         outcomes.push(CheckOutcome {
                             name: "live-rbac-without-token-rejects-spoofed-headers",
-                            blocking: strict,
+                            blocking: true,
                             passed: res.is_ok(),
                             detail: res.unwrap_or_else(|e| e),
                         });
@@ -428,7 +438,7 @@ pub fn run(root: &Path, args: &[String]) -> bool {
                     Err(e) => {
                         outcomes.push(CheckOutcome {
                             name: "live-rbac-without-token-rejects-spoofed-headers",
-                            blocking: strict,
+                            blocking: true,
                             passed: false,
                             detail: e,
                         });
@@ -439,19 +449,19 @@ pub fn run(root: &Path, args: &[String]) -> bool {
     }
 
     // 7. Cell privileged pod mirroring (pending Cell PR #176)
-    let r_pod = run_compat_test(root, "cell_privileged_pod_rejected_or_sanitized", true);
+    let r_pod = run_compat_test(root, "cell_privileged_pod_rejected_or_sanitized", false);
     outcomes.push(CheckOutcome {
         name: "cell-privileged-pod-sanitized",
-        blocking: strict,
+        blocking: true,
         passed: r_pod.is_ok(),
         detail: r_pod.unwrap_or_else(|e| e),
     });
 
     // 8. Cell API without client cert (pending Cell PR #176)
-    let r_mtls = run_compat_test(root, "cell_api_without_client_cert_rejected", true);
+    let r_mtls = run_compat_test(root, "cell_api_without_client_cert_rejected", false);
     outcomes.push(CheckOutcome {
         name: "cell-api-requires-mtls",
-        blocking: strict,
+        blocking: true,
         passed: r_mtls.is_ok(),
         detail: r_mtls.unwrap_or_else(|e| e),
     });

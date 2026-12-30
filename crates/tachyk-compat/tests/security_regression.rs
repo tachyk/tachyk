@@ -67,7 +67,6 @@ async fn spoofed_remote_user_headers_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "pending Cell hardening PR; invoked explicitly by cargo xtask security-tests"]
 async fn cell_privileged_pod_rejected_or_sanitized() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let host_store = Arc::new(
@@ -178,7 +177,6 @@ async fn cell_privileged_pod_rejected_or_sanitized() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "pending Cell hardening PR; invoked explicitly by cargo xtask security-tests"]
 async fn cell_api_without_client_cert_rejected() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let mgr = CellManager::new(tmp.path().join("cells"), None);
