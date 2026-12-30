@@ -7,6 +7,8 @@ All notable changes are documented here. Format follows
 ## [Unreleased]
 
 ### Security
+- **Breaking / Migration note — Pod Security Admission `restricted` default**: `tachyk serve` now enforces Pod Security `restricted` cluster-wide by default (exempting `kube-system`, `kube-public`, `kube-node-lease`, and `tachyk-system`), automatically applies `seccompProfile.type=RuntimeDefault` when unset, and sets `hostUsers=false` when the Linux kernel supports user namespaces. Workloads requiring relaxed profiles can label their namespace `pod-security.kubernetes.io/enforce: baseline|privileged` or pass `--pod-security-default-level baseline|privileged`.
+- Enable rotating `0600` JSONL security audit logging (`<data-dir>/audit.jsonl`) on by default in `tachyk serve`, with policy and retention flags (`--audit-policy-level`, `--audit-log-max-size`, `--audit-log-max-backups`, `--audit-log-max-age`, `--no-audit-log`).
 - Harden container volume `subPath` resolution (`tachyk-agent`): reject symlink traversal and canonical escapes outside the volume root.
 - Harden admission webhook URL resolution (`tachyk-compat`): block metadata/link-local targets, control characters, and external cleartext HTTP endpoints.
 - Harden OCI registry mirror outbound requests (`tachyk-agent`): block metadata/link-local/userinfo URLs and external cleartext Bearer realms.

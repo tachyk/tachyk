@@ -342,6 +342,8 @@ cargo xtask changelog --check  # validate changelog fragments
 
 ## Documentation
 
+- [Secure Product Defaults](docs/security/secure-defaults.md) — default-on Pod Security `restricted`, Seccomp `RuntimeDefault`, user namespaces (`hostUsers: false`), and rotating audit log
+
 ### Get started
 
 - Install tachyk and verify the download: [Installation](docs/installation.md) (Homebrew, Debian and RPM packages, Nix, and the Cosign-verified install script), or boot the [tachyk OS read-only UKI appliance](appliance/README.md).
