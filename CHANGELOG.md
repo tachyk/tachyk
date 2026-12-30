@@ -16,6 +16,10 @@ All notable changes are documented here. Format follows
 
 - **Cell API authentication and pod mirroring hardening**: Cell HTTP APIs require bearer-token authentication by default, and host pod mirroring sanitizes privileged host fields (`hostNetwork`, `hostPID`, `hostIPC`, `hostPath`, `privileged`, dangerous capabilities, and `hostPort`).
 - **Playground API proxy quotas and strict CSP**: `tachyk playground serve` now enforces per-session `proxy_k8s` request rate limits (`--max-k8s-requests-per-minute`), total object quotas (`--max-objects-per-session`), and replica caps, and serves the playground UI with per-response CSP nonces without `'unsafe-inline'`.
+- Harden container volume `subPath` resolution (`tachyk-agent`): reject symlink traversal and canonical escapes outside the volume root.
+- Harden admission webhook URL resolution (`tachyk-compat`): block metadata/link-local targets, control characters, and external cleartext HTTP endpoints.
+- Harden OCI registry mirror outbound requests (`tachyk-agent`): block metadata/link-local/userinfo URLs and external cleartext Bearer realms.
+- Harden Gateway API routing (`tachyk-net`): enforce `ReferenceGrant` authorization before forwarding cross-namespace `HTTPRoute`, `TLSRoute`, and `GRPCRoute` backend references.
 
 ### Fixed
 

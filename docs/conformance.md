@@ -1,5 +1,7 @@
 # Kubernetes 1.38 API Conformance
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 This document records the measured Kubernetes 1.38 API conformance verification
 for `tachyk` and provides instructions for running the official CNCF
 `hydrophone` conformance suite on a bare-metal or Linux VM cluster.
@@ -8,9 +10,9 @@ for `tachyk` and provides instructions for running the official CNCF
 
 | Suite | Command | Result |
 | --- | --- | --- |
-| Rust API Conformance Suite | `cargo test -p tachyk-compat --test conformance_suite` | **18 / 18 passed** (0 failed) |
+| Rust API Conformance Suite (earlier run; current file has 23 tests) | `cargo test -p tachyk-compat --test conformance_suite` | **18 / 18 passed** (0 failed) |
 | Live `tachyk serve` HTTP/1.1 + HTTP/2 Suite | `./scripts/k8s-conformance-live.sh target/debug/tachyk` | **58 / 58 passed** (0 failed) |
-| `tachyk-compat` Full Crate Suite | `cargo test -p tachyk-compat` | **46 / 46 passed** (0 failed) |
+| `tachyk-compat` Crate Suite (earlier run) | `cargo test -p tachyk-compat` | **46 / 46 passed** (0 failed) |
 | Kubernetes Full Cluster E2E, 2026-12-26 | `hydrophone --kubeconfig ... --conformance` | **467 / 467 passed** (0 failed) |
 | Kubernetes Full Cluster E2E, 2026-12-28 | `hydrophone --kubeconfig ... --conformance` | **394 / 467 passed** (73 failed) |
 | Kubernetes Full Cluster E2E, 2026-12-29 | `hydrophone --kubeconfig ... --conformance` | **463 / 467 passed** (4 failed) |
@@ -287,7 +289,7 @@ cluster DNS:
 # 1. Start tachyk control plane with the Kubernetes API shim enabled
 tachyk --data-dir /var/lib/tachyk serve \
   --listen 0.0.0.0:7443 \
-  --k8s-http 0.0.0.0:6443 \
+  --k8s-http 0.0.0.0:6443 --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --scheduler \
   --rbac \
   --k8s-token "<admin-token>=admin"
@@ -309,10 +311,10 @@ hydrophone \
 ls -la ./conformance-results
 ```
 
-## Verified Today vs. Remaining Full-Cluster Requirements
+## API Verification and Full-Cluster Requirements
 
 - **Verified today**: Kubernetes 1.38 API server wire protocol, discovery, OpenAPI v2 & v3, Aggregated Discovery, `as=Table`, `?dryRun=All`, `?fieldValidation=Strict`, list pagination, resource CRUD across core/apps/batch/networking/gateway/admission/certificates/policy/scheduling/coordination/CRDs, all four PATCH media types, SSA `managedFields`, `/status` isolation, optimistic concurrency, watch/resume/bookmarks, RBAC, CEL + webhook admission, Prometheus metrics, and HTTP/2 (`h2c`).
-- **Requires full bare-metal/VM cluster (`hydrophone`)**: Multi-node kubelet pod sandbox execution, OCI image pulling and container lifecycle, CNI pod-to-pod and Service ClusterIP/NodePort data-plane routing, CoreDNS service discovery, CSI volume attachment, and full CNCF `[Conformance]` e2e pod workloads.
+- **Covered by full bare-metal/VM cluster runs (`hydrophone`)**: Multi-node kubelet pod sandbox execution, OCI image pulling and container lifecycle, CNI pod-to-pod and Service ClusterIP/NodePort data-plane routing, CoreDNS service discovery, CSI volume attachment, and full CNCF `[Conformance]` e2e pod workloads. The latest complete run passed all 467 specs; see [Recorded full-cluster runs](#recorded-full-cluster-runs). This is not CNCF certification.
 
 ### Wave 4: K8s 1.38 Wire-Level Client Parity (`kubectl v1.38.0`, `hydrophone v0.8.0`, `e2e.test v1.38.0`)
 - **Kubernetes Protobuf (`application/vnd.kubernetes.protobuf`)**: zero-dependency `k8s\x00` + `runtime.Unknown` request decoder in `crates/tachyk-compat/src/protobuf.rs` covering `ObjectMeta`, `Namespace`, `ServiceAccount`, `Pod`, `ConfigMap`, `Secret`, `Service`, `Node`, RBAC `Role`/`ClusterRole`/`RoleBinding`/`ClusterRoleBinding`, `DeleteOptions`, `Status`, `Eviction`, `TokenRequest`, `Lease`, and `Event`.

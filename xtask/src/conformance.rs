@@ -923,6 +923,14 @@ fn run_report(root: &Path, o: &Options) -> bool {
         );
         return false;
     }
+    if !o.dry_run
+        && o.history.is_none()
+        && o.doc.is_none()
+        && let Err(e) = crate::drift::sync_surfaces(root)
+    {
+        eprintln!("conformance-report: cannot update README.md and ROADMAP.md: {e}");
+        return false;
+    }
     println!("conformance-report: wrote {}", history_target.display());
     println!("conformance-report: wrote {}", doc_target.display());
     if let Ok(path) = std::env::var("GITHUB_OUTPUT") {

@@ -47,6 +47,12 @@ pub fn check(root: &Path) -> Vec<String> {
             &mut problems,
         );
     }
+    let mut known: BTreeSet<PathBuf> = files.iter().cloned().collect();
+    for extra in crate::drift::markdown_files(root) {
+        if known.insert(extra.clone()) {
+            files.push(extra);
+        }
+    }
     for file in files {
         if !file.is_file() {
             problems.push(format!("{}: file is missing", rel(root, &file)));

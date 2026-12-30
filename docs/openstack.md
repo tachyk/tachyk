@@ -1,5 +1,7 @@
 # Deploying tachyk on OpenStack
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 tachyk runs anywhere — any cloud, on-premises, bare metal, edge, or air-gapped. On OpenStack, you can install the single `tachyk` binary on standard Linux virtual machines created with Nova. The built-in VXLAN or WireGuard overlay connects pods across nodes, and any S3-compatible object store can hold encrypted backups. No OpenStack-specific agent is required for this deployment.
 
 To enable native node metadata, automatic removal of deleted servers, and worker autoscaling, see [Native Nova and Keystone Integration](#9-native-nova-and-keystone-integration). This integration is opt-in.
@@ -120,7 +122,7 @@ Wants=network-online.target
 RequiresMountsFor=/var/lib/tachyk
 
 [Service]
-ExecStart=/usr/local/bin/tachyk serve --data-dir /var/lib/tachyk --listen 0.0.0.0:7443 --k8s-http 127.0.0.1:6443 --scheduler
+ExecStart=/usr/local/bin/tachyk serve --data-dir /var/lib/tachyk --listen 0.0.0.0:7443 --k8s-http 127.0.0.1:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt --scheduler
 Restart=always
 RestartSec=2
 LimitNOFILE=65536
@@ -348,7 +350,7 @@ This integration is available on main and in the next release. It is not include
 ```bash
 tachyk serve \
   --listen 0.0.0.0:7443 \
-  --k8s-http 0.0.0.0:6443 \
+  --k8s-http 0.0.0.0:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --data-dir /var/lib/tachyk \
   --scheduler \
   --cloud-provider openstack \

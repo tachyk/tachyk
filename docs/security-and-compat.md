@@ -37,6 +37,24 @@
   - Evaluates verbs (`Get`, `List`, `Watch`, `Put`, `Delete`, `Cluster`, `All`), resource prefixes, and namespaces without heap allocation; denied HTTP requests return standard Kubernetes `403 Forbidden` `Status` payloads.
 - **Non-blocking JSONL audit log (`AuditLogger`, `--audit-log <path>`):** Ships structured `(ts_ms, subject, verb, resource, decision)` records over a bounded `crossbeam-channel` to a background writer thread.
 
+## Kubernetes API Defaults
+
+In builds from the current source, `tachyk serve --k8s-http <addr>` refuses to start unless mutual TLS (`--tls-cert`, `--tls-key`, and `--tls-client-ca`) and authentication (`--rbac` or OIDC) are configured.
+
+```sh
+tachyk cert init --out /var/lib/tachyk/pki
+tachyk serve --data-dir /var/lib/tachyk --k8s-http 127.0.0.1:6443 --rbac \
+  --tls-cert /var/lib/tachyk/pki/server.crt \
+  --tls-key /var/lib/tachyk/pki/server.key \
+  --tls-client-ca /var/lib/tachyk/pki/ca.crt
+```
+
+Generate certificates only once for a new cluster; use the existing CA when the cluster already has one. Enabling TLS also protects the binary API, so connect node agents and CLI clients with the global `--tls-ca`, `--tls-cert`, and `--tls-key` options.
+
+The server ignores `X-Remote-User` and `X-Remote-Group` by default. `--k8s-trust-proxy-headers` accepts them only when `--tls-cert`, `--tls-key`, and `--tls-client-ca` are set, so the reverse proxy must present a certificate signed by that CA.
+
+`--insecure-cleartext-http` allows cleartext HTTP or operation without authentication. Use it only on an isolated local development machine or in automated tests. The released v0.5.0 does not include these defaults or the two new flags.
+
 ## 4. Admission Webhooks & In-Process CEL (`tachyk-compat/src/admission.rs`)
 
 - **Webhook admission:** Supports `MutatingWebhookConfiguration` and `ValidatingWebhookConfiguration` (`admissionregistration.k8s.io/v1`) with operation/group/version/resource matching (`RuleWithOperations`), HTTP webhook invocation, RFC 6902 JSON Patch mutation (`apply_json_patch`), and admission denial enforcement.
