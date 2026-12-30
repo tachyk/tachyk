@@ -1,50 +1,65 @@
 {
-  "schemaVersion": 1,
-  "suite": "Kubernetes v1.38.0 [Conformance]",
-  "runner": "hydrophone",
   "conformanceImage": "registry.k8s.io/conformance:v1.38.0",
+  "runner": "hydrophone",
   "runs": [
     {
-      "date": "2026-12-25 23:08 to 2026-12-26 00:30",
       "commit": null,
-      "version": "v0.4.0",
+      "date": "2026-12-25 23:08 to 2026-12-26 00:30",
+      "failed": 0,
+      "failedTests": [],
       "infra": "3-node Scaleway `DEV1-L`, Ubuntu 24.04, VXLAN overlay",
       "passed": 467,
-      "failed": 0,
       "skipped": 0,
+      "skippedTests": [],
       "total": 467,
-      "failedTests": [],
-      "skippedTests": []
+      "version": "v0.4.0"
     },
     {
-      "date": "2026-12-28 09:13 to 11:03",
       "commit": null,
-      "version": "development build with the fixes from [PR #80](https://github.com/tachyk/tachyk/pull/80)",
+      "date": "2026-12-28 09:13 to 11:03",
+      "failed": 73,
+      "failedTests": [],
       "infra": "3-node Hetzner Cloud, Ubuntu 24.04, VXLAN overlay",
       "passed": 394,
-      "failed": 73,
       "skipped": 0,
+      "skippedTests": [],
       "total": 467,
-      "failedTests": [],
-      "skippedTests": []
+      "version": "development build with the fixes from [PR #80](https://github.com/tachyk/tachyk/pull/80)"
     },
     {
-      "date": "2026-12-29 19:59 to 21:39",
       "commit": "79d6b15625d29da7c3ca42aff97b956141b92da4",
-      "version": "development build (0.5.0)",
-      "infra": "3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay",
-      "passed": 463,
+      "date": "2026-12-29 19:59 to 21:39",
       "failed": 4,
-      "skipped": 0,
-      "total": 467,
       "failedTests": [
         "[It] [sig-apps] Daemon set should rollback without unnecessary restarts [Conformance] [Serial]",
         "[It] [sig-auth] Projected PodCertificate [FeatureGate:PodCertificateRequest] [FeatureGate:ClusterTrustBundle] [FeatureGate:ClusterTrustBundleProjection] should allow server and client pods to establish an mTLS connection [MinimumKubeletVersion:1.37] [Conformance]",
         "[It] [sig-node] ImageVolume should succeed with pod and pull policy of Always [LinuxOnly] [MinimumKubeletVersion:1.35] [Conformance]",
         "[It] [sig-scheduling] SchedulerPredicates validates that NodeSelector is respected if not matching [Conformance] [Serial]"
       ],
+      "infra": "3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay",
+      "passed": 463,
+      "skipped": 0,
       "skippedTests": [],
-      "trigger": "manual"
+      "total": 467,
+      "trigger": "manual",
+      "version": "development build (0.5.0)"
+    },
+    {
+      "commit": "96a3d5cf8bef9b2af39ea1bd21bf17250d4db194",
+      "date": "2026-12-29 23:27 to 2026-12-30 01:05",
+      "failed": 2,
+      "failedTests": [
+        "[It] [sig-apps] Deployment deployment should support proportional scaling [Conformance]",
+        "[It] [sig-apps] StatefulSet Basic StatefulSet functionality [StatefulSetBasic] should have a working scale subresource [Conformance]"
+      ],
+      "infra": "3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay",
+      "passed": 465,
+      "skipped": 0,
+      "skippedTests": [],
+      "total": 467,
+      "version": "development build (0.5.0)"
     }
-  ]
+  ],
+  "schemaVersion": 1,
+  "suite": "Kubernetes v1.38.0 [Conformance]"
 }
