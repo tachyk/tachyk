@@ -75,3 +75,10 @@ spctl --assess --type execute --verbose tachyk
 ```
 
 The `spctl` output should report `accepted` with `source=Notarized Developer ID`.
+
+## Release Protection, Egress Controls, and Supply Chain
+
+- **Protected release environment & tag rulesets**: `release.yml` jobs require the `release` GitHub environment, restricted exclusively to `v*` tags. Repository tag rulesets prevent non-admin creation, movement, or deletion of `v*` tags.
+- **Runner egress allowlists**: Ephemeral GitHub-hosted PR jobs run under pinned `step-security/harden-runner` (`egress-policy: block`). Self-hosted Hetzner release runners enforce an `nftables` egress allowlist ([Runner Egress Controls](docs/security/runner-egress.md)).
+- **Reproducible builds**: `rust-toolchain.toml` pins the compiler toolchain; release builds set `SOURCE_DATE_EPOCH`, `--remap-path-prefix`, `CARGO_INCREMENTAL=0`, and `--locked`. `.github/workflows/reproducible-build.yml` verifies identical SHA-256 digests across two independent builders ([Reproducible Builds](docs/security/reproducible-builds.md)).
+- **Dependency auditing**: `cargo vet` (`supply-chain/`) imports public audit sets (Mozilla, Google, Bytecode Alliance, Embark Studios) and runs in CI on every pull request.

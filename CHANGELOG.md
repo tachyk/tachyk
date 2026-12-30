@@ -7,6 +7,9 @@ All notable changes are documented here. Format follows
 ## [Unreleased]
 
 ### Security
+- Add `release` GitHub environment requirement to `release.yml`, expand `.github/CODEOWNERS` for security-critical paths, pin `rust-toolchain.toml`, and enable deterministic release builds (`SOURCE_DATE_EPOCH`, `--remap-path-prefix`, `--locked`) with dual-builder SHA-256 verification (`.github/workflows/reproducible-build.yml`).
+- Enforce StepSecurity `harden-runner` (`egress-policy: block`) on GitHub-hosted CI jobs and document `nftables` egress allowlists for self-hosted release runners.
+- Initialize `cargo vet` (`supply-chain/`) with Mozilla, Google, Bytecode Alliance, and Embark Studios audit imports and enforce `cargo vet --locked` in CI.
 - Harden container volume `subPath` resolution (`tachyk-agent`): reject symlink traversal and canonical escapes outside the volume root.
 - Harden admission webhook URL resolution (`tachyk-compat`): block metadata/link-local targets, control characters, and external cleartext HTTP endpoints.
 - Harden OCI registry mirror outbound requests (`tachyk-agent`): block metadata/link-local/userinfo URLs and external cleartext Bearer realms.
