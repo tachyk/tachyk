@@ -14,7 +14,7 @@ All notable changes are documented here. Format follows
 
 ### Security
 - Add `release` GitHub environment requirement to `release.yml`, expand `.github/CODEOWNERS` for security-critical paths, pin `rust-toolchain.toml`, and enable deterministic release builds (`SOURCE_DATE_EPOCH`, `--remap-path-prefix`, `--locked`) with dual-builder SHA-256 verification (`.github/workflows/reproducible-build.yml`).
-- Enforce StepSecurity `harden-runner` (`egress-policy: block`) on GitHub-hosted CI jobs and document `nftables` egress allowlists for self-hosted release runners.
+- Run cargo vet and reproducible-build checks on Hetzner runners (ephemeral VMs for pull requests), enforce StepSecurity `harden-runner` (`egress-policy: block`) on any remaining GitHub-hosted CI jobs, and document `nftables` egress allowlists for self-hosted release runners.
 - Initialize `cargo vet` (`supply-chain/`) with Mozilla, Google, Bytecode Alliance, and Embark Studios audit imports and enforce `cargo vet --locked` in CI.
 
 - **Cell API authentication and pod mirroring hardening**: Cell HTTP APIs require bearer-token authentication by default, and host pod mirroring sanitizes privileged host fields (`hostNetwork`, `hostPID`, `hostIPC`, `hostPath`, `privileged`, dangerous capabilities, and `hostPort`).

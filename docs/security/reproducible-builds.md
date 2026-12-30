@@ -17,5 +17,5 @@ tachyk release binaries are built deterministically so independent builders can 
 
 - **Source & Tag Protection**: `v*` tags are protected by a repository ruleset preventing non-admin creation, updates, or deletion; `release.yml` jobs require the `release` GitHub environment restricted to `v*` tags.
 - **Provenance & Signing**: Every release publishes Sigstore Cosign bundles (`.sigstore.json`), SPDX and CycloneDX SBOMs, and GitHub Attestations (`actions/attest-build-provenance`).
-- **Build Isolation**: Untrusted PRs run exclusively on ephemeral GitHub-hosted runners with StepSecurity `harden-runner` egress blocking; release builds run on isolated runners from protected tags.
+- **Build Isolation**: Reproducible-build checks for untrusted PRs run on ephemeral Hetzner VMs; release builds run on isolated runners from protected tags.
 - **Verification**: Dual-builder reproducibility checks verify output determinism across independent environments.

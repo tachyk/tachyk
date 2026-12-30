@@ -22,7 +22,7 @@ jobs:
     runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '"ubuntu-latest"' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }}
     steps:
       - name: Harden runner egress (GitHub-hosted PR runners)
-        if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
+        if: runner.environment == 'github-hosted'
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: block
@@ -80,6 +80,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Harden runner egress
+        if: runner.environment == 'github-hosted'
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: block
@@ -112,20 +113,8 @@ jobs:
           cargo xtask dco --range "$BASE_SHA..$HEAD_SHA" "${opts[@]}"
 
   cargo-vet:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }}
     steps:
-      - name: Harden runner egress
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: block
-          allowed-endpoints: >
-            github.com:443
-            objects.githubusercontent.com:443
-            release-assets.githubusercontent.com:443
-            static.rust-lang.org:443
-            index.crates.io:443
-            static.crates.io:443
-            crates.io:443
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Install pinned cargo-vet
