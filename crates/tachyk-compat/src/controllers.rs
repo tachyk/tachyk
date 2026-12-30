@@ -92,6 +92,74 @@ fn get_json(store: &Store, key: &str) -> Option<Value> {
     serde_json::from_slice(&entry.value).ok()
 }
 
+fn fill_missing_fields(current: &mut Value, snapshot: &Value) {
+    let (Some(current), Some(snapshot)) = (current.as_object_mut(), snapshot.as_object()) else {
+        return;
+    };
+    for (key, value) in snapshot {
+        match current.get_mut(key) {
+            Some(existing) => fill_missing_fields(existing, value),
+            None => {
+                current.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// Writes controller-owned status, and optionally selected annotations, onto the
+/// latest stored object. A reconcile works from a snapshot taken at its start.
+/// Writing that snapshot back would restore spec fields, such as replicas, that
+/// a concurrent API update changed in the meantime.
+fn put_status_preserving_spec(
+    store: &Store,
+    key: &str,
+    expected_uid: &str,
+    snapshot: &Value,
+    annotation_keys: &[&str],
+) {
+    let Some(mut current) = get_json(store, key) else {
+        return;
+    };
+    if extract_uid(&current).as_deref() != Some(expected_uid) {
+        return;
+    }
+    if let Some(status) = snapshot.get("status").cloned()
+        && let Some(root) = current.as_object_mut()
+    {
+        root.insert("status".to_string(), status);
+    }
+    // Persist defaults the reconcile filled in, without replacing spec fields
+    // that a concurrent update already set.
+    if let Some(snapshot_spec) = snapshot.get("spec") {
+        if let Some(current_spec) = current.get_mut("spec") {
+            fill_missing_fields(current_spec, snapshot_spec);
+        } else if let Some(root) = current.as_object_mut() {
+            root.insert("spec".to_string(), snapshot_spec.clone());
+        }
+    }
+    if !annotation_keys.is_empty() {
+        let source = snapshot
+            .get("metadata")
+            .and_then(|m| m.get("annotations"))
+            .and_then(Value::as_object);
+        if let Some(source) = source
+            && let Some(md) = current.get_mut("metadata").and_then(Value::as_object_mut)
+        {
+            let ann = md
+                .entry("annotations".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(ann) = ann.as_object_mut() {
+                for key_name in annotation_keys {
+                    if let Some(value) = source.get(*key_name) {
+                        ann.insert((*key_name).to_string(), value.clone());
+                    }
+                }
+            }
+        }
+    }
+    put_existing_json(store, key, expected_uid, &mut current);
+}
+
 fn put_json(store: &Store, key: &str, obj: &mut Value) {
     let next_rev = store.status().revision + 1;
     if let Some(m) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
@@ -1132,7 +1200,7 @@ fn reconcile_replicaset_or_rc(
         }
         root.insert("status".to_string(), st);
     }
-    put_existing_json(store, &key, &owner_uid, &mut owner);
+    put_status_preserving_spec(store, &key, &owner_uid, &owner, &[]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1179,6 +1247,16 @@ fn rs_template_hash(rs: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Serializes Deployment reconciliation.
+///
+/// ReplicaSet status updates reconcile the owning Deployment, and those can
+/// overlap the reconcile caused by a Deployment scale. If a second reconcile
+/// reads ReplicaSets after proportional scaling has resized one of them but
+/// before the desired-replicas annotation is updated, it treats the scale as
+/// still pending and distributes replicas again from the partial state. The
+/// old ReplicaSet then ends above its proportional share.
+static DEPLOYMENT_RECONCILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn reconcile_deployment(
     store: &Store,
     registry: &EndpointRegistry,
@@ -1186,6 +1264,9 @@ fn reconcile_deployment(
     name: &str,
     ts: &str,
 ) {
+    let _guard = DEPLOYMENT_RECONCILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if !namespace_is_active(store, ns) {
         return;
     }
@@ -1329,7 +1410,16 @@ fn reconcile_deployment(
                 ts,
             );
         }
-        put_json(store, &key, &mut dep);
+        put_status_preserving_spec(
+            store,
+            &key,
+            &dep_uid,
+            &dep,
+            &[
+                "deployment.kubernetes.io/revision",
+                "deployment.kubernetes.io/desired-replicas",
+            ],
+        );
         reconcile_deployment_status_only(store, ns, name, ts);
         return;
     }
@@ -1700,7 +1790,16 @@ fn reconcile_deployment(
             );
         }
     }
-    put_json(store, &key, &mut dep);
+    put_status_preserving_spec(
+        store,
+        &key,
+        &dep_uid,
+        &dep,
+        &[
+            "deployment.kubernetes.io/revision",
+            "deployment.kubernetes.io/desired-replicas",
+        ],
+    );
     reconcile_deployment_status_only(store, ns, name, ts);
 }
 
@@ -1858,7 +1957,7 @@ fn reconcile_deployment_status_only(store: &Store, ns: &str, name: &str, ts: &st
             }),
         );
     }
-    put_existing_json(store, &key, &dep_uid, &mut dep);
+    put_status_preserving_spec(store, &key, &dep_uid, &dep, &[]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1871,6 +1970,10 @@ fn parse_statefulset_ordinal(sts_name: &str, pod_name: &str) -> Option<usize> {
     rest.parse::<usize>().ok()
 }
 
+/// Serializes StatefulSet reconciliation so a scale-down cannot be followed by
+/// pod creation from a reconcile that observed the previous replica count.
+static STATEFULSET_RECONCILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn reconcile_statefulset(
     store: &Store,
     registry: &EndpointRegistry,
@@ -1878,6 +1981,9 @@ fn reconcile_statefulset(
     name: &str,
     ts: &str,
 ) {
+    let _guard = STATEFULSET_RECONCILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let key = store_key("apps/v1", "statefulsets", Some(ns), name);
     let Some(mut sts) = get_json(store, &key) else {
         return;
@@ -2249,7 +2355,7 @@ fn reconcile_statefulset(
         }
         root.insert("status".to_string(), st);
     }
-    put_json(store, &key, &mut sts);
+    put_status_preserving_spec(store, &key, &sts_uid, &sts, &[]);
 }
 
 // ---------------------------------------------------------------------------
