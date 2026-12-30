@@ -144,7 +144,7 @@ jobs:
           mkdir -p "$data_dir"
           # SERVE_ARGS is a caller-provided argument list and is split on whitespace.
           # shellcheck disable=SC2086
-          nohup tachyk serve --data-dir "$data_dir" --k8s-http "$K8S_HTTP_ADDR" $SERVE_ARGS \
+          nohup tachyk serve --data-dir "$data_dir" --k8s-http "$K8S_HTTP_ADDR" --insecure-cleartext-http $SERVE_ARGS \
             > "$RUNNER_TEMP/tachyk-serve.log" 2>&1 &
           pid=$!
           echo "$pid" > "$RUNNER_TEMP/tachyk-serve.pid"

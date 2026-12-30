@@ -39,6 +39,8 @@
         { "flag": "--audit-log", "doc": "Path to non-blocking JSONL security audit log." },
         { "flag": "--k8s-http", "doc": "Optional HTTP/1.1 + HTTP/2 Kubernetes API compatibility shim listen address (e.g. 127.0.0.1:6443)." },
         { "flag": "--k8s-token", "doc": "Optional static bearer tokens for the K8s HTTP shim in token=subject format (comma-separated)." },
+        { "flag": "--k8s-trust-proxy-headers", "doc": "Trust X-Remote-User and X-Remote-Group headers from an authenticating reverse proxy (requires --tls-cert, --tls-key, and --tls-client-ca)." },
+        { "flag": "--insecure-cleartext-http", "doc": "Allow serving --k8s-http over cleartext HTTP or without RBAC/authentication (isolated local development and tests only)." },
         { "flag": "--oidc-issuer-url", "doc": "OpenID Connect issuer URL for kubectl/API SSO JWT authentication (e.g. Entra ID, Okta, Keycloak, GitHub)." },
         { "flag": "--oidc-client-id", "doc": "Expected OpenID Connect client ID validated against the JWT aud claim." },
         { "flag": "--oidc-username-claim", "doc": "JWT claim mapped to the Kubernetes username (default: sub; commonly email)." },
