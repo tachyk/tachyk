@@ -2742,6 +2742,133 @@ impl Rule for ApiExposure {
     }
 }
 
+struct KernelCveFloor {
+    cve: &'static str,
+    subsystem: &'static str,
+    min: (u32, u32, u32),
+}
+
+/// Minimum patched Linux kernel versions for subsystems tachyk relies on
+/// (eBPF, io_uring, netfilter, overlayfs, userns, cgroups, kTLS, XDP, Landlock, seccomp).
+const LINUX_KERNEL_CVE_FLOORS: &[KernelCveFloor] = &[
+    KernelCveFloor {
+        cve: "CVE-2022-0185",
+        subsystem: "userns",
+        min: (5, 16, 2),
+    },
+    KernelCveFloor {
+        cve: "CVE-2022-0492",
+        subsystem: "cgroups",
+        min: (5, 16, 8),
+    },
+    KernelCveFloor {
+        cve: "CVE-2023-0461",
+        subsystem: "ktls",
+        min: (6, 1, 12),
+    },
+    KernelCveFloor {
+        cve: "CVE-2023-2163",
+        subsystem: "ebpf",
+        min: (6, 3, 1),
+    },
+    KernelCveFloor {
+        cve: "CVE-2023-2598",
+        subsystem: "io_uring",
+        min: (6, 3, 2),
+    },
+    KernelCveFloor {
+        cve: "CVE-2023-32629",
+        subsystem: "overlayfs",
+        min: (6, 5, 0),
+    },
+    KernelCveFloor {
+        cve: "CVE-2024-0582",
+        subsystem: "io_uring",
+        min: (6, 6, 5),
+    },
+    KernelCveFloor {
+        cve: "CVE-2024-1086",
+        subsystem: "netfilter",
+        min: (6, 6, 15),
+    },
+    KernelCveFloor {
+        cve: "CVE-2024-26581",
+        subsystem: "netfilter",
+        min: (6, 6, 18),
+    },
+    KernelCveFloor {
+        cve: "CVE-2024-36971",
+        subsystem: "xdp",
+        min: (6, 6, 33),
+    },
+];
+
+fn parse_kernel_release(raw: &str) -> Option<(u32, u32, u32)> {
+    let base = raw.trim().split(['-', '+', ' ']).next()?;
+    let mut parts = base.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next()?.parse().ok()?;
+    let patch: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+fn evaluate_kernel_cve_release(raw: &str) -> Outcome {
+    let Some(ver) = parse_kernel_release(raw) else {
+        return Outcome::warn(format!(
+            "cannot parse Linux kernel release '{raw}' for subsystem CVE checks"
+        ));
+    };
+    let hits: Vec<String> = LINUX_KERNEL_CVE_FLOORS
+        .iter()
+        .filter(|f| ver < f.min)
+        .map(|f| {
+            format!(
+                "{} ({}, fixed >= {}.{}.{})",
+                f.cve, f.subsystem, f.min.0, f.min.1, f.min.2
+            )
+        })
+        .collect();
+    if hits.is_empty() {
+        Outcome::pass(format!(
+            "Linux kernel {}.{}.{} meets minimum subsystem CVE baseline (>= 6.6.33)",
+            ver.0, ver.1, ver.2
+        ))
+    } else {
+        Outcome::warn(format!(
+            "Linux kernel {}.{}.{} is below patched floor for {} subsystem CVE(s): {}",
+            ver.0,
+            ver.1,
+            ver.2,
+            hits.len(),
+            hits.join(", ")
+        ))
+    }
+}
+
+struct LinuxKernelCveBaseline;
+static LINUX_KERNEL_CVE_META: RuleMeta = RuleMeta {
+    id: "hardening.kernel.cve-baseline",
+    title: "Linux kernel meets minimum subsystem CVE baseline",
+    critical: false,
+    cis: &[cis_eq(
+        "4.1.1",
+        "Ensure host kernel and runtime subsystems are patched against known container escape CVEs",
+        "Checks /proc/sys/kernel/osrelease against minimum patched versions for eBPF, io_uring, netfilter, overlayfs, userns, cgroups, kTLS, and XDP",
+    )],
+    remediation: "Upgrade the host Linux kernel to >= 6.6.33 (or a vendor-patched LTS kernel backporting the listed subsystem fixes).",
+};
+impl Rule for LinuxKernelCveBaseline {
+    fn meta(&self) -> &'static RuleMeta {
+        &LINUX_KERNEL_CVE_META
+    }
+    fn evaluate(&self, _ctx: &Context) -> Outcome {
+        match fs::read_to_string("/proc/sys/kernel/osrelease") {
+            Ok(raw) => evaluate_kernel_cve_release(&raw),
+            Err(_) => Outcome::na("non-Linux host or /proc/sys/kernel/osrelease unavailable"),
+        }
+    }
+}
+
 struct EtcdNotApplicable;
 static ETCD_NA: RuleMeta = RuleMeta {
     id: "hardening.datastore.etcd",
@@ -2837,6 +2964,7 @@ impl Ruleset for HardeningRuleset {
             Box::new(BackupEncryption),
             Box::new(EtcdNotApplicable),
             Box::new(KubeletNotApplicable),
+            Box::new(LinuxKernelCveBaseline),
         ]
     }
 }
@@ -3173,6 +3301,17 @@ mod tests {
 
     fn status_of(rule: &dyn Rule, ctx: &Context) -> Status {
         rule.evaluate(ctx).status
+    }
+
+    #[test]
+    fn linux_kernel_cve_baseline_detects_vulnerable_versions() {
+        let old = evaluate_kernel_cve_release("5.15.0-101-generic");
+        assert_eq!(old.status, Status::Warn);
+        assert!(old.evidence.contains("CVE-2024-1086"));
+        assert!(old.evidence.contains("CVE-2023-2598"));
+
+        let patched = evaluate_kernel_cve_release("6.8.12-tachyk");
+        assert_eq!(patched.status, Status::Pass);
     }
 
     #[test]
