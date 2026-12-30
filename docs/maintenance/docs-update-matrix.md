@@ -65,3 +65,4 @@ A release cannot record its own checksums before it is published. After the rele
 - the command reference `docs/cli.md` against the CLI source.
 
 Historical benchmarks, released changelog entries, and recorded conformance runs keep the values that were true at the time. The automated check cannot see other repositories or decide whether prose accurately describes a design, so review this matrix for every change.
+| New upstream CVE or security regression test | `security/cve-coverage/*.json`, `SECURITY.md`, `crates/*/tests/k8s_cve_regression.rs` | `cargo xtask upstream-cve-check --offline` |

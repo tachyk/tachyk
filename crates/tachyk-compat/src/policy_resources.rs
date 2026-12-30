@@ -1398,14 +1398,16 @@ pub(crate) fn validate_pod_security_standards(
     let pod_run_as_user = pod_sc
         .and_then(|sc| sc.get("runAsUser"))
         .and_then(Value::as_u64);
-    let pod_seccomp = pod_sc
-        .and_then(|sc| sc.get("seccompProfile"))
+    let pod_seccomp_obj = pod_sc.and_then(|sc| sc.get("seccompProfile"));
+    let pod_seccomp = pod_seccomp_obj
         .and_then(|sp| sp.get("type"))
         .and_then(Value::as_str);
+    let pod_localhost_profile = pod_seccomp_obj
+        .and_then(|sp| sp.get("localhostProfile"))
+        .and_then(Value::as_str);
 
-    if pod_seccomp == Some("Unconfined") {
-        violations
-            .push("seccompProfile (pod seccompProfile.type=Unconfined is forbidden)".to_string());
+    if let Some(reason) = validate_seccomp_profile_field(pod_seccomp, pod_localhost_profile) {
+        violations.push(format!("seccompProfile (pod {reason})"));
     }
     if level == "restricted" && pod_run_as_user == Some(0) {
         violations.push("runAsUser=0 (pod must not run as root)".to_string());
@@ -1442,14 +1444,15 @@ pub(crate) fn validate_pod_security_standards(
                     "procMount (container \"{cname}\" must not set procMount=Unmasked)"
                 ));
             }
-            let c_seccomp = sc
-                .and_then(|s| s.get("seccompProfile"))
+            let c_seccomp_obj = sc.and_then(|s| s.get("seccompProfile"));
+            let c_seccomp = c_seccomp_obj
                 .and_then(|sp| sp.get("type"))
                 .and_then(Value::as_str);
-            if c_seccomp == Some("Unconfined") {
-                violations.push(format!(
-                    "seccompProfile (container \"{cname}\" must not set seccompProfile.type=Unconfined)"
-                ));
+            let c_localhost_profile = c_seccomp_obj
+                .and_then(|sp| sp.get("localhostProfile"))
+                .and_then(Value::as_str);
+            if let Some(reason) = validate_seccomp_profile_field(c_seccomp, c_localhost_profile) {
+                violations.push(format!("seccompProfile (container \"{cname}\" {reason})"));
             }
             if let Some(adds) = sc
                 .and_then(|s| s.get("capabilities"))
@@ -1512,6 +1515,12 @@ pub(crate) fn validate_pod_security_standards(
                         "unrestricted capabilities (container \"{cname}\" must set securityContext.capabilities.drop=[\"ALL\"])"
                     ));
                 }
+                let effective_seccomp = c_seccomp.or(pod_seccomp);
+                if !matches!(effective_seccomp, Some("RuntimeDefault" | "Localhost")) {
+                    violations.push(format!(
+                        "seccompProfile (pod or container \"{cname}\" must set seccompProfile.type to RuntimeDefault or Localhost)"
+                    ));
+                }
             }
         }
     }
@@ -1522,6 +1531,357 @@ pub(crate) fn validate_pod_security_standards(
             violations.join(", ")
         ));
     }
+    Ok(())
+}
+
+fn validate_seccomp_profile_field(
+    profile_type: Option<&str>,
+    localhost_profile: Option<&str>,
+) -> Option<String> {
+    match profile_type {
+        None | Some("RuntimeDefault") => None,
+        Some("Unconfined") => Some("seccompProfile.type=Unconfined is forbidden".to_string()),
+        Some("Localhost") => {
+            let trimmed = localhost_profile.map(str::trim).unwrap_or("");
+            if trimmed.is_empty()
+                || trimmed.starts_with('/')
+                || trimmed.contains("..")
+                || trimmed.contains('\0')
+            {
+                Some(
+                    "seccompProfile.type=Localhost requires a non-empty relative localhostProfile without '..'"
+                        .to_string(),
+                )
+            } else {
+                None
+            }
+        }
+        Some(other) => Some(format!("seccompProfile.type={other} is not allowed")),
+    }
+}
+
+/// Enforces `kubernetes.io/enforce-mountable-secrets: "true"` on the Pod's ServiceAccount
+/// across volumes, projected secret sources, imagePullSecrets, and env/envFrom secret references
+/// in containers, initContainers, and ephemeralContainers (CVE-2024-3177, CVE-2023-2728).
+pub(crate) fn validate_mountable_secrets(
+    store: &Store,
+    ns: &str,
+    pod: &Value,
+) -> Result<(), String> {
+    let Some(spec) = pod.get("spec") else {
+        return Ok(());
+    };
+    let sa_name = spec
+        .get("serviceAccountName")
+        .or_else(|| spec.get("serviceAccount"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let sa_key = format!("k8s/v1/serviceaccounts/{ns}/{sa_name}");
+    let Some(sa_entry) = store.get(sa_key.as_bytes()) else {
+        return Ok(());
+    };
+    let Ok(sa_obj) = serde_json::from_slice::<Value>(&sa_entry.value) else {
+        return Ok(());
+    };
+    let enforce = sa_obj
+        .get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(|a| a.get("kubernetes.io/enforce-mountable-secrets"))
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if !enforce {
+        return Ok(());
+    }
+
+    let allowed_secrets: std::collections::BTreeSet<String> = sa_obj
+        .get("secrets")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    s.get("name")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let allowed_pull_secrets: std::collections::BTreeSet<String> = sa_obj
+        .get("imagePullSecrets")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    s.get("name")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut referenced: Vec<String> = Vec::new();
+    if let Some(volumes) = spec.get("volumes").and_then(Value::as_array) {
+        for v in volumes {
+            if let Some(name) = v
+                .get("secret")
+                .and_then(|s| s.get("secretName"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                referenced.push(name.to_string());
+            }
+            if let Some(sources) = v
+                .get("projected")
+                .and_then(|p| p.get("sources"))
+                .and_then(Value::as_array)
+            {
+                for src in sources {
+                    if let Some(name) = src
+                        .get("secret")
+                        .and_then(|s| s.get("name"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        referenced.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for field in ["containers", "initContainers", "ephemeralContainers"] {
+        let Some(containers) = spec.get(field).and_then(Value::as_array) else {
+            continue;
+        };
+        for c in containers {
+            if let Some(envs) = c.get("env").and_then(Value::as_array) {
+                for env in envs {
+                    if let Some(name) = env
+                        .get("valueFrom")
+                        .and_then(|vf| vf.get("secretKeyRef"))
+                        .and_then(|sr| sr.get("name"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        referenced.push(name.to_string());
+                    }
+                }
+            }
+            if let Some(env_froms) = c.get("envFrom").and_then(Value::as_array) {
+                for ef in env_froms {
+                    if let Some(name) = ef
+                        .get("secretRef")
+                        .and_then(|sr| sr.get("name"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        referenced.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for secret_name in referenced {
+        if !allowed_secrets.contains(&secret_name) {
+            return Err(format!(
+                "secret \"{secret_name}\" is not mountable by ServiceAccount \"{ns}/{sa_name}\" (kubernetes.io/enforce-mountable-secrets=true)"
+            ));
+        }
+    }
+    if let Some(pull_secrets) = spec.get("imagePullSecrets").and_then(Value::as_array) {
+        for ps in pull_secrets {
+            if let Some(name) = ps
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                && !allowed_pull_secrets.contains(name)
+                && !allowed_secrets.contains(name)
+            {
+                return Err(format!(
+                    "imagePullSecret \"{name}\" is not permitted by ServiceAccount \"{ns}/{sa_name}\" (kubernetes.io/enforce-mountable-secrets=true)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_disallowed_endpoint_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_loopback()
+                        || v4.is_link_local()
+                        || v4.is_unspecified()
+                        || v4.is_multicast()
+                })
+        }
+    }
+}
+
+/// Validates Kubernetes security invariants on resource creation and updates:
+/// - Rejects deprecated `gitRepo` volumes (CVE-2024-10220, CVE-2025-1767)
+/// - Rejects `metadata.ownerReferences` on Node objects (CVE-2025-5187)
+/// - Rejects crafted `metadata.ownerReferences` containing path traversal or control chars (CVE-2026-126533)
+/// - Rejects loopback, link-local, unspecified, and multicast IPs in Endpoints/EndpointSlices (CVE-2021-25737, CVE-2021-25740)
+/// - Validates and restricts `Service.spec.externalIPs` by default (CVE-2020-8554)
+pub(crate) fn validate_k8s_security_invariants(
+    group: &str,
+    plural: &str,
+    obj: &Value,
+) -> Result<(), (u16, String)> {
+    if let Some(refs) = obj
+        .get("metadata")
+        .and_then(|m| m.get("ownerReferences"))
+        .and_then(Value::as_array)
+    {
+        if group == "v1" && plural == "nodes" && !refs.is_empty() {
+            return Err((
+                422,
+                "Node objects must not specify metadata.ownerReferences".to_string(),
+            ));
+        }
+        for r in refs {
+            if let Some(name) = r.get("name").and_then(Value::as_str)
+                && (name.contains('/')
+                    || name.contains("\\")
+                    || name.contains("..")
+                    || name.chars().any(char::is_control))
+            {
+                return Err((422, format!("invalid ownerReference name \"{name}\"")));
+            }
+            if let Some(av) = r.get("apiVersion").and_then(Value::as_str)
+                && (av.contains("..") || av.contains('\\') || av.chars().any(char::is_control))
+            {
+                return Err((422, format!("invalid ownerReference apiVersion \"{av}\"")));
+            }
+        }
+    }
+
+    match (group, plural) {
+        ("v1", "pods") => {
+            if let Some(volumes) = obj
+                .get("spec")
+                .and_then(|s| s.get("volumes"))
+                .and_then(Value::as_array)
+            {
+                for v in volumes {
+                    if v.get("gitRepo").is_some() {
+                        let vname = v.get("name").and_then(Value::as_str).unwrap_or("volume");
+                        return Err((
+                            422,
+                            format!(
+                                "spec.volumes[{vname}].gitRepo is forbidden; use an initContainer with an emptyDir volume instead"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        ("v1", "endpoints") => {
+            if let Some(subsets) = obj.get("subsets").and_then(Value::as_array) {
+                for subset in subsets {
+                    for field in ["addresses", "notReadyAddresses"] {
+                        if let Some(addrs) = subset.get(field).and_then(Value::as_array) {
+                            for addr in addrs {
+                                if let Some(ip_str) = addr.get("ip").and_then(Value::as_str)
+                                    && let Ok(ip) = ip_str.parse::<std::net::IpAddr>()
+                                    && is_disallowed_endpoint_ip(ip)
+                                {
+                                    return Err((
+                                        422,
+                                        format!(
+                                            "endpoints {field} IP \"{ip_str}\" is forbidden (loopback, link-local, unspecified, and multicast addresses are not allowed)"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ("discovery.k8s.io/v1", "endpointslices") => {
+            let addr_type = obj
+                .get("addressType")
+                .and_then(Value::as_str)
+                .unwrap_or("IPv4");
+            if matches!(addr_type, "IPv4" | "IPv6")
+                && let Some(endpoints) = obj.get("endpoints").and_then(Value::as_array)
+            {
+                for ep in endpoints {
+                    if let Some(addrs) = ep.get("addresses").and_then(Value::as_array) {
+                        for addr in addrs {
+                            if let Some(ip_str) = addr.as_str() {
+                                let Ok(ip) = ip_str.parse::<std::net::IpAddr>() else {
+                                    return Err((
+                                        422,
+                                        format!("invalid EndpointSlice address \"{ip_str}\""),
+                                    ));
+                                };
+                                if is_disallowed_endpoint_ip(ip) {
+                                    return Err((
+                                        422,
+                                        format!(
+                                            "EndpointSlice address \"{ip_str}\" is forbidden (loopback, link-local, unspecified, and multicast addresses are not allowed)"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ("v1", "services") => {
+            if let Some(ext_ips) = obj
+                .get("spec")
+                .and_then(|s| s.get("externalIPs"))
+                .and_then(Value::as_array)
+                && !ext_ips.is_empty()
+            {
+                let allow_ext = std::env::var("TACHYK_ALLOW_EXTERNAL_IPS")
+                    .ok()
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                if !allow_ext {
+                    return Err((
+                        403,
+                        "spec.externalIPs is denied by default to prevent traffic interception (set TACHYK_ALLOW_EXTERNAL_IPS=1 only when explicitly required)"
+                            .to_string(),
+                    ));
+                }
+                for entry in ext_ips {
+                    let Some(ip_str) = entry.as_str() else {
+                        return Err((
+                            422,
+                            "spec.externalIPs entries must be IP strings".to_string(),
+                        ));
+                    };
+                    let Ok(ip) = ip_str.parse::<std::net::IpAddr>() else {
+                        return Err((422, format!("invalid spec.externalIPs entry \"{ip_str}\"")));
+                    };
+                    if is_disallowed_endpoint_ip(ip) {
+                        return Err((
+                            422,
+                            format!(
+                                "spec.externalIPs \"{ip_str}\" is forbidden (loopback, link-local, unspecified, and multicast addresses are not allowed)"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
     Ok(())
 }
 
