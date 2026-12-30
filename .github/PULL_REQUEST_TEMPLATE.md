@@ -16,3 +16,4 @@
 - [ ] CLI flags or configuration that affect Terraform/OpenTofu are mirrored in the `tachyk/terraform-null-tachyk` modules.
 - [ ] Grafana dashboards in `dashboards/` reference only metrics that `tachyk` exports.
 - [ ] All text in code, commits, and documentation is in English.
+- [ ] Every commit is signed off with `git commit -s` under the [Developer Certificate of Origin](https://developercertificate.org).

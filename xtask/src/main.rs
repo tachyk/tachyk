@@ -7,6 +7,8 @@
 //! - `cargo xtask docs-cli`: regenerate the CLI command reference in `docs/cli.md`.
 //! - `cargo xtask changelog [--check | [--preview] [--release <version>]]`:
 //!   collect changelog.d fragments into CHANGELOG.md.
+//! - `cargo xtask dco --range <base>..<head> [--allow-dependabot]`:
+//!   verify pull request commits carry matching DCO sign-offs.
 //! - `cargo xtask ci-scope`: classify a pull request for the CI fast path.
 //! - `cargo xtask api-auth-check [--base-url <url>] [--token <token>]`:
 //!   verify a live `tachyk serve` rejects unauthenticated Kubernetes API requests.
@@ -30,6 +32,7 @@ mod changes;
 mod cli;
 mod conformance;
 mod dashboards;
+mod dco;
 mod docs;
 mod drift;
 mod helm_matrix;
@@ -44,7 +47,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo xtask <check|hygiene [dir]|docs-check|docs-cli|changelog|ci-scope|api-auth-check|helm-matrix|terraform-manifest|dashboards-check|render-packages|packages-check|conformance-report|conformance-lab>";
+const USAGE: &str = "usage: cargo xtask <check|dco|hygiene [dir]|docs-check|docs-cli|changelog|ci-scope|api-auth-check|helm-matrix|terraform-manifest|dashboards-check|render-packages|packages-check|conformance-report|conformance-lab>";
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -246,6 +249,7 @@ fn main() -> ExitCode {
         Some("docs-cli") => drift::write_cli(&root),
         Some("changelog") => changelog::run(&root, &args[1..]),
         Some("ci-scope") => run_ci_scope(&root),
+        Some("dco") => dco::run(&root, &args[1..]),
         Some("terraform-manifest") => run_terraform_manifest(&root, &args[1..]),
         Some("conformance-report") => conformance::run(&root, &args[1..]),
         Some("conformance-lab") => conformance::run_lab(&root, &args[1..]),

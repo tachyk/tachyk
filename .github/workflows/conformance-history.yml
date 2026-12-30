@@ -157,7 +157,7 @@ jobs:
           git config user.email "maintainers@tachyk.dev"
           git checkout -b "$branch"
           git add docs/conformance-history.json docs/conformance.md README.md ROADMAP.md
-          git commit -m "docs: record conformance result for ${short}"
+          git commit -s -m "docs: record conformance result for ${short}"
           git push origin "HEAD:refs/heads/$branch"
           {
             echo "Records the conformance result for commit ${{ steps.meta.outputs.commit }} (${{ steps.meta.outputs.version }}): ${latest}."
