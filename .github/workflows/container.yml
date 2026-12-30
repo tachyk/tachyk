@@ -37,7 +37,9 @@ concurrency:
 jobs:
   image:
     name: Build and publish container image
-    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
+    # Untrusted pull_request workflows run on ephemeral GitHub-hosted runners
+    # so they never execute on persistent self-hosted release hosts.
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '"ubuntu-latest"' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }}
     permissions:
       contents: read
       packages: write
