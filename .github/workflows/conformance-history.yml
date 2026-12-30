@@ -156,7 +156,7 @@ jobs:
           git config user.name "tachyk Contributors"
           git config user.email "maintainers@tachyk.dev"
           git checkout -b "$branch"
-          git add docs/conformance-history.json docs/conformance.md
+          git add docs/conformance-history.json docs/conformance.md README.md ROADMAP.md
           git commit -m "docs: record conformance result for ${short}"
           git push origin "HEAD:refs/heads/$branch"
           {

@@ -91,7 +91,7 @@ pools:
       - ops-ed25519
     join_url: 10.0.0.10:7443
     join_token_env: TACHYK_JOIN_TOKEN
-    tachyk_version: v0.3.0
+    tachyk_version: v0.5.0
     runtime: auto
     enable_seccomp: true
     overlay_mode: wireguard

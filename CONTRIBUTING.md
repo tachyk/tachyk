@@ -14,16 +14,25 @@ cargo xtask check
 (`cargo xtask hygiene`), and the documentation drift gate
 (`cargo xtask docs-check`), the Grafana dashboard check (`cargo xtask dashboards-check`), and changelog fragment validation (`cargo xtask changelog --check`). The individual tasks can also be run on their own.
 
+The full check also runs the Grafana dashboard check (`cargo xtask dashboards-check`),
+the packaging check (`cargo xtask packages-check`), the Terraform manifest check
+(`cargo xtask terraform-manifest --check`), and the conformance history check
+(`cargo xtask conformance-report --check`).
+
 The documentation drift gate fails when a workspace crate under `crates/` is
-not listed in `README.md`, when a local link or `#anchor` in `README.md`,
-`CONTRIBUTING.md`, `SECURITY.md`, or `docs/*.md` does not resolve, or when
+not listed in `README.md`, when a page under `docs/` is not linked from the
+README, when a local link or `#anchor` does not resolve, or when
 `CHANGELOG.md` has no `## [Unreleased]` section or no section for the current
-workspace version.
+workspace version. It also compares documented versions, binary sizes,
+conformance results, Kubernetes versions, and CLI commands and flags with the
+source and recorded evidence. See the
+[documentation update matrix](docs/maintenance/docs-update-matrix.md) for the
+artifacts that each kind of change must update.
 
 Pull requests that change only documentation or static files (`*.md`,
 `docs/`, `assets/`, `LICENSE*`, `NOTICE`) take the CI fast path: the required
 `check` job runs `cargo xtask hygiene` and `cargo xtask docs-check` and skips
-the Rust build, lint, and test steps.
+the Rust build, lint, and test steps, except for building `xtask` itself.
 
 - One logical change per PR. Keep refactors separate from behavior changes.
 - Add a test for every bug fix.
