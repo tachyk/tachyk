@@ -57,7 +57,8 @@ use crate::policy_resources::{
     apply_and_validate_limit_ranges, apply_and_validate_pvc_limit_ranges,
     check_pod_eviction_allowed, check_resource_quota, check_resource_quota_with_existing,
     reconcile_pdbs_in_namespace, reconcile_resource_quotas, record_pod_disruption,
-    resolve_pod_priority, validate_pod_security_standards,
+    resolve_pod_priority, validate_k8s_security_invariants, validate_mountable_secrets,
+    validate_pod_security_standards,
 };
 use crate::protobuf::decode_request_body;
 use crate::resources::{
@@ -69,7 +70,7 @@ use crate::streaming::{
 };
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Response, StatusCode, Version};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Limited};
 use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -99,6 +100,23 @@ static UID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const K8S_PREFIX: &str = "k8s/";
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+async fn read_limited_body(body: Incoming) -> Result<Bytes, (StatusCode, String)> {
+    match Limited::new(body, MAX_REQUEST_BODY_BYTES).collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("length limit exceeded") {
+                Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body too large".to_string(),
+                ))
+            } else {
+                Err((StatusCode::BAD_REQUEST, format!("body read failed: {msg}")))
+            }
+        }
+    }
+}
 const WATCH_BROADCAST_CAPACITY: usize = 4096;
 const WATCH_HISTORY_CAPACITY: usize = 32768;
 const WATCH_CLIENT_CHANNEL_CAPACITY: usize = 512;
@@ -3830,10 +3848,19 @@ async fn dispatch_request(
                     .path_and_query()
                     .map(|pq| pq.as_str().to_string())
                     .unwrap_or_else(|| path.clone());
-                let body_bytes = match req.into_body().collect().await {
-                    Ok(c) => c.to_bytes(),
-                    Err(e) => {
-                        let err = k8s_status_error(400, "BadRequest", &e.to_string());
+                let body_bytes = match read_limited_body(req.into_body()).await {
+                    Ok(b) => b,
+                    Err((StatusCode::PAYLOAD_TOO_LARGE, msg)) => {
+                        let err = k8s_status_error(413, "RequestEntityTooLarge", &msg);
+                        return json_value_response(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                    Err((_, msg)) => {
+                        let err = k8s_status_error(400, "BadRequest", &msg);
                         return json_value_response(
                             StatusCode::BAD_REQUEST,
                             &err,
@@ -3894,6 +3921,17 @@ async fn dispatch_request(
         );
         return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
     };
+    if !meta.namespaced && route.namespace.is_some() {
+        let err = k8s_status_error(
+            404,
+            "NotFound",
+            &format!(
+                "cluster-scoped resource {}/{} cannot be accessed via a namespaced path",
+                route.group, route.plural
+            ),
+        );
+        return json_value_response(StatusCode::NOT_FOUND, &err, version, keep_alive);
+    }
 
     let is_watch =
         method == Method::GET && query.get("watch").is_some_and(|w| w == "true" || w == "1");
@@ -3901,22 +3939,26 @@ async fn dispatch_request(
     // Optional AuthN + RBAC enforcement on Kubernetes resource endpoints.
     let mut caller_subject = String::from("admin");
     let mut caller_groups: Vec<String> = Vec::new();
-    if let Some(imp_user) = req
+    let requested_imp_user = req
         .headers()
         .get("impersonate-user")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let requested_imp_groups: Vec<String> = req
+        .headers()
+        .get_all("impersonate-group")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if state.config.auth.is_none()
+        && let Some(imp_user) = requested_imp_user.clone()
     {
-        caller_subject = imp_user.to_string();
-        let imp_groups: Vec<String> = req
-            .headers()
-            .get_all("impersonate-group")
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        caller_subject = imp_user;
+        let imp_groups = requested_imp_groups.clone();
         caller_groups = imp_groups.clone();
         if let Some(verb) = map_http_verb(&method, route.name.is_some(), is_watch) {
             let rbac_ns = if meta.namespaced {
@@ -3988,6 +4030,46 @@ async fn dispatch_request(
         };
         caller_subject = identity.subject;
         caller_groups = identity.groups;
+        if let Some(imp_user) = requested_imp_user {
+            let is_cluster_admin =
+                caller_subject == "admin" || caller_groups.iter().any(|g| g == "system:masters");
+            let can_imp_user = is_cluster_admin
+                || evaluate_k8s_rbac_from_store(
+                    &state.store,
+                    &caller_subject,
+                    &caller_groups,
+                    "",
+                    "users",
+                    "impersonate",
+                    None,
+                    &imp_user,
+                );
+            let can_imp_groups = is_cluster_admin
+                || requested_imp_groups.iter().all(|g| {
+                    evaluate_k8s_rbac_from_store(
+                        &state.store,
+                        &caller_subject,
+                        &caller_groups,
+                        "",
+                        "groups",
+                        "impersonate",
+                        None,
+                        g,
+                    )
+                });
+            if !can_imp_user || !can_imp_groups {
+                let err = k8s_status_error(
+                    403,
+                    "Forbidden",
+                    &format!(
+                        "users \"{imp_user}\" is forbidden: User \"{caller_subject}\" cannot impersonate resource \"users\" in API group \"\" at the cluster scope"
+                    ),
+                );
+                return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+            }
+            caller_subject = imp_user;
+            caller_groups = requested_imp_groups;
+        }
         if let Some(verb) = map_http_verb(&method, route.name.is_some(), is_watch) {
             let rbac_ns = if meta.namespaced {
                 route.namespace
@@ -4224,26 +4306,20 @@ async fn dispatch_request(
 
     let raw_query = req.uri().query().map(str::to_string);
 
-    // Collect request body (bounded to MAX_REQUEST_BODY_BYTES).
-    let body_bytes = match req.into_body().collect().await {
-        Ok(collected) => {
-            let b = collected.to_bytes();
-            if b.len() > MAX_REQUEST_BODY_BYTES {
-                let err = k8s_status_error(413, "RequestEntityTooLarge", "request body too large");
-                return json_value_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    &err,
-                    version,
-                    keep_alive,
-                );
-            }
+    // Collect request body using a streaming limit (bounded to MAX_REQUEST_BODY_BYTES).
+    let body_bytes = match read_limited_body(req.into_body()).await {
+        Ok(b) => {
             if let Some(slot) = audit_req_body {
                 *slot = Some(b.clone());
             }
             b
         }
-        Err(e) => {
-            let err = k8s_status_error(400, "BadRequest", &e.to_string());
+        Err((StatusCode::PAYLOAD_TOO_LARGE, msg)) => {
+            let err = k8s_status_error(413, "RequestEntityTooLarge", &msg);
+            return json_value_response(StatusCode::PAYLOAD_TOO_LARGE, &err, version, keep_alive);
+        }
+        Err((_, msg)) => {
+            let err = k8s_status_error(400, "BadRequest", &msg);
             return json_value_response(StatusCode::BAD_REQUEST, &err, version, keep_alive);
         }
     };
@@ -4494,6 +4570,38 @@ async fn dispatch_request(
                                 Value::Array(eph_statuses),
                             );
                         }
+                    }
+                    if let Err(msg) = validate_pod_security_standards(
+                        store,
+                        ns,
+                        &pod_obj,
+                        state.config.multi_tenancy_isolation,
+                    ) {
+                        let err = k8s_status_error(403, "Forbidden", &msg);
+                        return json_value_response(
+                            StatusCode::FORBIDDEN,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                    if let Err(msg) = validate_mountable_secrets(store, ns, &pod_obj) {
+                        let err = k8s_status_error(403, "Forbidden", &msg);
+                        return json_value_response(
+                            StatusCode::FORBIDDEN,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                    if let Err((code, msg)) =
+                        validate_k8s_security_invariants("v1", "pods", &pod_obj)
+                    {
+                        let status =
+                            StatusCode::from_u16(code).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY);
+                        let reason = if code == 403 { "Forbidden" } else { "Invalid" };
+                        let err = k8s_status_error(code, reason, &msg);
+                        return json_value_response(status, &err, version, keep_alive);
                     }
                     crate::pod_bridge::sync_ephemeral_container_specs(
                         &state.store,
@@ -6397,6 +6505,12 @@ async fn dispatch_request(
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
                 }
                 if let Some(ns_name) = ns
+                    && let Err(msg) = validate_mountable_secrets(store, ns_name, &obj)
+                {
+                    let err = k8s_status_error(403, "Forbidden", &msg);
+                    return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+                }
+                if let Some(ns_name) = ns
                     && let Err(msg) = apply_and_validate_limit_ranges(store, ns_name, &mut obj)
                 {
                     let err = k8s_status_error(403, "Forbidden", &msg);
@@ -6411,6 +6525,14 @@ async fn dispatch_request(
                         stm.insert("qosClass".to_string(), Value::String(qos.to_string()));
                     }
                 }
+            }
+            if let Err((code, msg)) =
+                validate_k8s_security_invariants(&route.group, route.plural, &obj)
+            {
+                let status = StatusCode::from_u16(code).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY);
+                let reason = if code == 403 { "Forbidden" } else { "Invalid" };
+                let err = k8s_status_error(code, reason, &msg);
+                return json_value_response(status, &err, version, keep_alive);
             }
             if route.group == "v1"
                 && route.plural == "persistentvolumeclaims"
@@ -6878,6 +7000,15 @@ async fn dispatch_request(
                             keep_alive,
                         );
                     }
+                    if let Err(msg) = validate_mountable_secrets(store, ns_name, &obj) {
+                        let err = k8s_status_error(403, "Forbidden", &msg);
+                        return json_value_response(
+                            StatusCode::FORBIDDEN,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
                     if let Err(msg) = apply_and_validate_limit_ranges(store, ns_name, &mut obj) {
                         let err = k8s_status_error(403, "Forbidden", &msg);
                         return json_value_response(
@@ -6888,6 +7019,14 @@ async fn dispatch_request(
                         );
                     }
                 }
+            }
+            if let Err((code, msg)) =
+                validate_k8s_security_invariants(&route.group, route.plural, &obj)
+            {
+                let status = StatusCode::from_u16(code).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY);
+                let reason = if code == 403 { "Forbidden" } else { "Invalid" };
+                let err = k8s_status_error(code, reason, &msg);
+                return json_value_response(status, &err, version, keep_alive);
             }
             if route.group == "v1"
                 && route.plural == "persistentvolumeclaims"
@@ -7252,6 +7391,15 @@ async fn dispatch_request(
                             keep_alive,
                         );
                     }
+                    if let Err(msg) = validate_mountable_secrets(store, ns_name, &obj) {
+                        let err = k8s_status_error(403, "Forbidden", &msg);
+                        return json_value_response(
+                            StatusCode::FORBIDDEN,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
                     if let Err(msg) = apply_and_validate_limit_ranges(store, ns_name, &mut obj) {
                         let err = k8s_status_error(403, "Forbidden", &msg);
                         return json_value_response(
@@ -7262,6 +7410,14 @@ async fn dispatch_request(
                         );
                     }
                 }
+            }
+            if let Err((code, msg)) =
+                validate_k8s_security_invariants(&route.group, route.plural, &obj)
+            {
+                let status = StatusCode::from_u16(code).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY);
+                let reason = if code == 403 { "Forbidden" } else { "Invalid" };
+                let err = k8s_status_error(code, reason, &msg);
+                return json_value_response(status, &err, version, keep_alive);
             }
             if route.group == "v1"
                 && route.plural == "persistentvolumeclaims"

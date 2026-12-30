@@ -432,6 +432,10 @@ pub(crate) fn parse_patch_payload(kind: PatchKind, body: &[u8]) -> Result<Value,
         PatchKind::ApplyYaml => {
             let mut opts = serde_saphyr::Options::default();
             opts.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::LastWins;
+            // Bound YAML alias expansion to defend against billion-laughs DoS (CVE-2019-11253).
+            opts.alias_limits.max_total_replayed_events = 10_000;
+            opts.alias_limits.max_replay_stack_depth = 8;
+            opts.alias_limits.max_alias_expansions_per_anchor = 64;
             serde_saphyr::from_slice_with_options(body, opts).map_err(|e| e.to_string())
         }
         PatchKind::JsonPatch
