@@ -1,0 +1,27 @@
+name: Platform Validate & Drift Check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate-and-check-drift:
+    # Untrusted pull_request runs execute on ephemeral GitHub-hosted runners so
+    # they never execute on persistent self-hosted hosts. Pushes to the tracked
+    # branch use the configured runner labels.
+    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && '"ubuntu-latest"' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate platform configuration
+        run: tachyk platform validate --config tachyk-platform.yaml
+
+      - name: Check rendered GitOps manifests for drift
+        run: tachyk platform render --config tachyk-platform.yaml --output . --check
