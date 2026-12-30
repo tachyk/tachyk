@@ -72,9 +72,11 @@ jobs:
           tar -xzf "$tools/crane.tgz" -C "$tools" crane
           export PATH="$tools/zig-x86_64-linux-${ZIG_VERSION}:$PATH"
           cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION" --locked --root "$tools/czb"
-          echo "$tools" >> "$GITHUB_PATH"
-          echo "$tools/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
-          echo "$tools/czb/bin" >> "$GITHUB_PATH"
+          {
+            echo "$tools"
+            echo "$tools/zig-x86_64-linux-${ZIG_VERSION}"
+            echo "$tools/czb/bin"
+          } >> "$GITHUB_PATH"
           "$tools/crane" version
           zig version
 
