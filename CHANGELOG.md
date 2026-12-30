@@ -6,6 +6,12 @@ All notable changes are documented here. Format follows
 
 ## [Unreleased]
 
+### Security
+- Harden container volume `subPath` resolution (`tachyk-agent`): reject symlink traversal and canonical escapes outside the volume root.
+- Harden admission webhook URL resolution (`tachyk-compat`): block metadata/link-local targets, control characters, and external cleartext HTTP endpoints.
+- Harden OCI registry mirror outbound requests (`tachyk-agent`): block metadata/link-local/userinfo URLs and external cleartext Bearer realms.
+- Harden Gateway API routing (`tachyk-net`): enforce `ReferenceGrant` authorization before forwarding cross-namespace `HTTPRoute`, `TLSRoute`, and `GRPCRoute` backend references.
+
 ### Fixed
 
 - **Linux namespace intermediate process file descriptors**: The intermediate process created for a Linux user and PID namespace now closes inherited file descriptors other than stdio. Because that process never execs, close-on-exec did not drop them, so it could keep another process's stdin pipe open and make process exit observation unreliable.
