@@ -2,7 +2,7 @@
 # Install tachyk from GitHub Releases.
 #
 #   curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/packaging/install.sh | sh
-#   sh install.sh --version v0.3.0 --verify-cosign --install-dir /usr/local/bin
+#   sh install.sh --version v0.5.0 --verify-cosign --install-dir /usr/local/bin
 #
 # The script always checks the downloaded tarball against the release
 # SHA256SUMS file (SHA256SUMS-darwin on macOS). --verify-cosign also checks
@@ -26,7 +26,7 @@ usage() {
 	cat <<'EOF'
 usage: install.sh [--version <tag>] [--verify-cosign] [--install-dir <dir>]
 
-  --version <tag>       Release tag to install, for example v0.3.0 (default: latest)
+  --version <tag>       Release tag to install, for example v0.5.0 (default: latest)
   --verify-cosign       Verify the Cosign bundle of the checksum file
   --install-dir <dir>   Directory for the tachyk binary
   -h, --help            Show this help

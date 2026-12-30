@@ -24,6 +24,8 @@ Opening the page automatically provisions a dedicated Cell for the session in we
 
 ## Supported Commands
 
+These commands are accepted by the playground terminal. Some of them, such as `tachyk verify`, `tachyk cell snapshots`, and `tachyk cell restore`, exist only in the playground; see the [CLI Command Reference](cli.md) for the `tachyk` binary.
+
 | Command | Description |
 | --- | --- |
 | `kubectl [--cell NAME] get <resource> [name] [-n NS \| -A] [-o wide\|json\|yaml\|name] [-l SELECTOR]` | List or read Pods, Deployments, Services, Namespaces, Events, ConfigMaps, Secrets, ReplicaSets, Nodes, ResourceQuotas, Roles, and RoleBindings. Comma-separated resources, `all`, and `--cell <name>` targeting are supported. |
@@ -45,13 +47,14 @@ Opening the page automatically provisions a dedicated Cell for the session in we
 | `tachyk verify sre-breakfix` | Validate live cluster state in namespace `incident` for the SRE Break-Fix Challenge. |
 | `help`, `clear` | Show supported commands or clear the terminal. |
 
-The UI includes five interactive multi-step scenarios with click-to-execute command blocks, a **YAML Editor** tab, and a **Cluster** resource/metrics tab:
+The UI includes six interactive multi-step scenarios with click-to-execute command blocks, a **YAML Editor** tab, and a **Cluster** resource/metrics tab:
 
-1. **Multi-Tenant SaaS & PR Previews (`tachyk cell`)** — provision isolated `tenant-a`, `tenant-b`, and `pr-142` Cells in milliseconds, deploy distinct workloads into each using `kubectl --cell`, verify strict tenant isolation, and tear them down cleanly.
-2. **Production Incident & Instant Time-Travel Recovery** — deploy a multi-resource stack into `prod`, capture a hardlinked snapshot, delete the Deployment and Secret, spin up a forensic clone, and restore the primary Cell from the snapshot in milliseconds.
-3. **Live Control-Plane Speed & OpenMetrics Inspection** — execute 200–400 live HTTP CRUD calls against the session Cell with `tachyk bench`, measure real min/p50/p95/p99/max latencies, and inspect live Prometheus counters in **Cluster -> Metrics**.
-4. **Live Security Hardening (`PodSecurity: restricted` + RBAC + ResourceQuota)** — enforce `pod-security.kubernetes.io/enforce=restricted`, attach a `ResourceQuota` and RBAC rules, watch PodSecurity Admission reject an insecure privileged Pod live, then harden and apply it via **YAML Editor**.
-5. **SRE Break-Fix Challenge (with Live Verify)** — deploy a broken workload in `incident` (quota overflow, Service selector mismatch, missing Secret), diagnose with `kubectl`, fix it in **YAML Editor**, and confirm with `tachyk verify sre-breakfix`.
+1. **AI Agent Sandbox & Tenant CRD Isolation** — provision an ephemeral hardened AI agent sandbox and verify tenant CRD isolation.
+2. **Multi-Tenant SaaS & PR Previews (`tachyk cell`)** — provision isolated `tenant-a`, `tenant-b`, and `pr-142` Cells in milliseconds, deploy distinct workloads into each using `kubectl --cell`, verify strict tenant isolation, and tear them down cleanly.
+3. **Production Incident & Instant Time-Travel Recovery** — deploy a multi-resource stack into `prod`, capture a hardlinked snapshot, delete the Deployment and Secret, spin up a forensic clone, and restore the primary Cell from the snapshot in milliseconds.
+4. **Live Control-Plane Speed & OpenMetrics Inspection** — execute 200–400 live HTTP CRUD calls against the session Cell with `tachyk bench`, measure real min/p50/p95/p99/max latencies, and inspect live Prometheus counters in **Cluster -> Metrics**.
+5. **Live Security Hardening (`PodSecurity: restricted` + RBAC + ResourceQuota)** — enforce `pod-security.kubernetes.io/enforce=restricted`, attach a `ResourceQuota` and RBAC rules, watch PodSecurity Admission reject an insecure privileged Pod live, then harden and apply it via **YAML Editor**.
+6. **SRE Break-Fix Challenge (with Live Verify)** — deploy a broken workload in `incident` (quota overflow, Service selector mismatch, missing Secret), diagnose with `kubectl`, fix it in **YAML Editor**, and confirm with `tachyk verify sre-breakfix`.
 
 ## HTTP API
 

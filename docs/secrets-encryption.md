@@ -1,5 +1,7 @@
 # Kubernetes Secrets Encryption at Rest
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 `tachyk` encrypts Kubernetes `Secret` objects (and any additional configured resource prefixes) at rest using pure-Rust envelope encryption before values are persisted to `tachyk-store`, WAL segments, or snapshots.
 
 ## Architecture
@@ -35,7 +37,7 @@ Using a Kubernetes `EncryptionConfiguration` file (recommended for multi-key rot
 
 ```bash
 tachyk serve \
-  --k8s-http 127.0.0.1:6443 \
+  --k8s-http 127.0.0.1:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --encryption-provider-config /etc/tachyk/encryption-config.yaml
 ```
 
@@ -43,7 +45,7 @@ Or using a standalone 256-bit key file (or `TACHYK_SECRETS_ENCRYPTION_KEY_FILE`)
 
 ```bash
 tachyk serve \
-  --k8s-http 127.0.0.1:6443 \
+  --k8s-http 127.0.0.1:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --secrets-encryption-key-file /etc/tachyk/secrets-kek-v1.key
 ```
 

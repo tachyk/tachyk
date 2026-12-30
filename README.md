@@ -21,7 +21,7 @@ State lives in memory and is made durable by an async group-commit WAL on
 - Sub-millisecond reads (38 µs p50 over UDS, 8 threads) and 17.8 MiB idle RSS
 - Group-commit WAL with `io_uring` (`SQPOLL`, `DEFER_TASKRUN`, `RWF_DONTCACHE`, `RWF_ATOMIC`), `fdatasync` barrier per batch, `MADV_HUGEPAGE` staging buffers, S3-compatible PITR backups, read-only WAL timeline replay (`tachyk replay`), and live node/cluster state migration (`tachyk migrate`)
 - 3-node Raft HA with quorum-lease reads, sub-second leader failover, and dynamic `tachyk join` / `tachyk leave` membership changes
-- Kubernetes 1.38 HTTP/1.1 + HTTP/2 shim: core/`apps/v1`/`batch/v1` resources, dynamic CRDs (`apiextensions.k8s.io/v1`), Server-Side Apply, `/status`, `/openapi/v2`, admission webhooks + in-process Rust CEL, and 58/58 live API conformance checks passing
+- Kubernetes 1.38 HTTP/1.1 + HTTP/2 shim (JSON and Kubernetes Protobuf requests): core/`apps/v1`/`batch/v1` resources, dynamic CRDs (`apiextensions.k8s.io/v1`), Server-Side Apply, `/status`, `/openapi/v2`, admission webhooks + in-process Rust CEL, and 58/58 live API conformance checks passing
 - OCI runtime support (`crun`, `runc`) with a pure-Rust `composefs`/`EROFS` content-addressed image store (`--image-store auto|composefs|overlayfs`, SHA-256 deduplication, `fs-verity`, automatic `overlayfs` fallback), built-in OCI Distribution v2 pull-through registry mirror (`tachyk registry serve`, `--registry-mirror`, `--offline`, and air-gapped `tachyk image export`/`import` bundles), standard volumes, CSI lifecycle, `initContainers`, probes, `logs`/`exec`/`port-forward`, `NetworkPolicy`, Gateway API, and eBPF `SOCKMAP` dataplane
 - Advanced scheduler constraints: node/pod affinities, `PreferNoSchedule` taints, topology spread, and GPU resource accounting (`nvidia.com/gpu`, `amd.com/gpu`)
 - Horizontal Pod Autoscaling & Cluster Node Autoscaler: active `HorizontalPodAutoscaler` reconciler (`autoscaling/v1`/`v2`, `metrics.k8s.io/v1beta1`) plus a pure-Rust cloud Node Autoscaler (`tachyk autoscaler`) with blank-OS Cloud-Init bootstrapping, Hetzner Cloud provisioning, OpenStack Nova provisioning, and cooldown-based cordon/drain/scale-down
@@ -52,28 +52,28 @@ binary check, control-plane start (29 ms, 18.4 MiB RSS), durable Kubernetes YAML
 
 ## Architecture
 
+The `tachyk` binary contains two API front ends that share one in-memory store.
+`kubectl` and Helm use the Kubernetes HTTP API; the `tachyk` CLI, node agents,
+and networking process use a binary protocol. The store is made durable by a
+write-ahead log and, in a high-availability cluster, replicated with Raft.
+Scheduler, node agents, and networking react to changes in that store.
+
+```mermaid
+flowchart TD
+    kube["kubectl / Helm"] -->|HTTP: JSON or Protobuf| http["Kubernetes HTTP API<br/>RBAC, admission, watch"]
+    cli["tachyk CLI"] -->|Binary protocol| bin["Binary API<br/>UDS / TCP / mTLS"]
+    http --> store["In-memory MVCC store"]
+    bin --> store
+    store <-->|HA only| raft["Raft, typically 3 or 5 voters"]
+    store --> wal["Group-commit WAL and snapshots"]
+    sched["Scheduler and controllers"] <-->|Watch and update| store
+    agent["Node agent<br/>crun / runc, network namespaces"] <-->|Watch pods, report status| bin
+    net["Networking<br/>CNI, overlays, services, DNS"] <-->|Watch services and pods| bin
 ```
-            kubectl / helm          tachyk CLI
-                 │ HTTP/JSON           │ binary proto
-                 ▼                     ▼
-          ┌──────────────┐     ┌─────────────────────────────────┐
-          │ k8s HTTP shim│────▶│ API server (UDS / TCP / mTLS)   │
-          └──────────────┘     │   RBAC · admission · watch      │
-                               └───────────────┬─────────────────┘
-                                               │
-                 ┌─────────────────────────────┼─────────────────────┐
-                 ▼                             ▼                     ▼
-        ┌─────────────────┐          ┌──────────────────┐   ┌────────────────┐
-        │ in-memory store │◀────────▶│ Raft (3/5 nodes) │   │   scheduler    │
-        │  MVCC, watches  │          │  lease reads     │   └───────┬────────┘
-        └────────┬────────┘          └──────────────────┘           │
-                 ▼                                                  ▼
-        ┌─────────────────┐                               ┌──────────────────┐
-        │ group-commit WAL│                               │ node agent       │
-        │ io_uring SQPOLL │                               │ crun/runc · netns│
-        │ + snapshots     │                               │ OCI image pull   │
-        └─────────────────┘                               └──────────────────┘
-```
+
+[Cells](docs/cells.md) run isolated Kubernetes control planes, each with its own
+store and certificate authority. See [Architecture](docs/architecture.md) for
+the request paths and the responsibility of every workspace crate.
 
 Workspace crates: `tachyk-wal`, `tachyk-store`, `tachyk-api`, `tachyk-raft`,
 `tachyk-scheduler`, `tachyk-agent`, `tachyk-net`, `tachyk-security`,
@@ -196,7 +196,7 @@ Notes on Batch 1:
 
 ### Service networking: iptables, nf_tables, and XDP + TCX
 
-End-to-end measurement on two dedicated-CPU `ccx23` servers running Linux 6.8, with 0% packet loss:
+End-to-end measurement on 2026-12-29 on two dedicated-CPU Hetzner `ccx23` servers (AMD EPYC-Milan) running Linux 6.8.0-163-generic, with 4 client threads, 40,000 UDP and 40,000 TCP operations, and 0% packet loss:
 
 | Datapath | UDP packets/s | UDP p99 | TCP requests/s |
 | --- | ---: | ---: | ---: |
@@ -231,21 +231,26 @@ Single node:
 tachyk serve --data-dir /var/lib/tachyk
 ```
 
-With the Kubernetes HTTP shim, so `kubectl` and Helm work unchanged:
+Start the server with the Kubernetes API to connect `kubectl` and Helm. Builds from the current source require mutual TLS and authentication; see [Kubernetes API Defaults](docs/security-and-compat.md#kubernetes-api-defaults). Skip the first command if the certificates already exist.
 
 ```sh
-tachyk serve --data-dir /var/lib/tachyk --k8s-http 127.0.0.1:6443 --scheduler
-sudo tachyk agent --node node-1 --addr 127.0.0.1:7443 --runtime oci --work-dir /var/lib/tachyk/work
-kubectl --server http://127.0.0.1:6443 get pods
+tachyk cert init --out /var/lib/tachyk/pki
+tachyk serve --data-dir /var/lib/tachyk --k8s-http 127.0.0.1:6443 --scheduler --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt
+sudo tachyk agent --node node-1 --addr 127.0.0.1:7443 --runtime oci --work-dir /var/lib/tachyk/work --tls-ca /var/lib/tachyk/pki/ca.crt --tls-cert /var/lib/tachyk/pki/admin.crt --tls-key /var/lib/tachyk/pki/admin.key
+kubectl --server https://127.0.0.1:6443 --certificate-authority /var/lib/tachyk/pki/ca.crt --client-certificate /var/lib/tachyk/pki/admin.crt --client-key /var/lib/tachyk/pki/admin.key get pods
 ```
 
 `tachyk dev` and rootless `tachyk agent` run unprivileged (mapping `/etc/subuid` and `/etc/subgid` ranges via `newuidmap`/`newgidmap` when available so multi-UID OCI images run without root). Isolated per-pod Linux network namespaces (`tachyk-br0`), cgroups v2, and host ClusterIP Service NAT require Linux with `crun` or `runc` and root privileges (`sudo`).
 
-Apply manifests and pull images:
+Apply manifests and pull images on the mutual TLS server above:
 
 ```sh
+export TACHYK_TLS_CA=/var/lib/tachyk/pki/ca.crt
+export TACHYK_TLS_CERT=/var/lib/tachyk/pki/admin.crt
+export TACHYK_TLS_KEY=/var/lib/tachyk/pki/admin.key
 tachyk apply -f deploy.yaml
 tachyk image pull docker.io/library/nginx:1.27
+unset TACHYK_TLS_CA TACHYK_TLS_CERT TACHYK_TLS_KEY
 ```
 
 3-node Raft cluster:
@@ -327,57 +332,62 @@ older kernels fall back to `pwrite` + `fdatasync`.
 Repository checks are collected in the `xtask` crate:
 
 ```sh
-cargo xtask check       # fmt, clippy, tests, hygiene, and docs-check
+cargo xtask check       # fmt, clippy, tests, and repository checks
 cargo xtask hygiene     # scan tracked files and git history
-cargo xtask docs-check  # documentation drift gate
+cargo xtask docs-check  # documentation, release, conformance, and CLI drift gate
+cargo xtask docs-cli    # regenerate the CLI command reference
 cargo xtask dco --range origin/main..HEAD  # verify commit sign-offs
 cargo xtask changelog --check  # validate changelog fragments
 ```
 
 ## Documentation
 
-- [Installation](docs/installation.md) (Homebrew, Debian and RPM packages, Nix, and the Cosign-verified install script)
-- [Roadmap](ROADMAP.md) (Linux kernel performance phases, disaster recovery and backups, conformance, security, ecosystem, and networking)
-- [Local Development and CI (`tachyk dev`)](docs/local-dev.md) (zero-config local cluster lifecycle, `--apply`, `--detach`, `--ephemeral`, and GitHub Actions usage)
-- [Kubernetes 1.38 API Conformance](docs/conformance.md) (58/58 live HTTP/1.1 + HTTP/2 API checks, `hydrophone` runner instructions)
-- [Store and WAL](docs/store-and-wal.md)
-- [Raft High Availability](docs/raft-ha.md) (Raft clusters, failure-domain placement with `--failure-domain`, and `tachyk status --format json`)
-- [Multi-Cluster DR Federation](docs/dr-federation.md) (`tachyk dr init|replicate|status|failover|failback|fence` with monotonic split-brain fencing epochs, encrypted S3/direct replication, RPO lag tracking, and Prometheus metrics)
-- [Zero-Downtime Rolling Upgrades](docs/upgrades.md) (`tachyk upgrade plan`, `apply`, `status`, and `rollback` with automatic rollback)
-- [Maintenance Windows](docs/upgrades.md#maintenance-windows-and-opt-in-automatic-upgrades) (`tachyk maintenance set`, `status`, `run-now`, and `controller` for opt-in automatic upgrades inside a time zone aware window)
-- [GitOps Compatibility (Argo CD, Flux, and Helm)](docs/gitops.md)
-- [Helm Compatibility Matrix](docs/helm-compatibility.md) (Top-20 Helm charts installed, verified, and uninstalled with real Helm against live `tachyk` API servers by `cargo xtask helm-matrix`)
-- [Scheduler](docs/scheduler.md)
-- [Networking](docs/networking.md) (automatic pod and overlay MTU, VXLAN and WireGuard, XDP + TCX service fast path)
-- [Running tachyk on Cozystack](docs/cozystack.md) (tenant VMs, storage, networking, backups, and the tested feature matrix)
-- [Deploying on OpenStack](docs/openstack.md) (virtual machines, security groups, cloud-init, MTU, backups, and volumes)
-- [Pod-to-Pod mTLS and SPIFFE Workload Identity](docs/spiffe-mtls.md) (built-in SPIFFE CA, automatic `/var/run/secrets/spiffe.io` X.509-SVID & JWT-SVID projection, atomic pre-half-TTL rotation, and TLS 1.3 mTLS verifiers)
-- [Gateway API L7 Ingress and ACME TLS](docs/gateway-api-acme.md) (built-in HTTP/1.1, HTTP/2, TLS SNI, WebSocket reverse proxy and automatic RFC 8555 ACME / Let's Encrypt TLS)
-- [Built-in Local-Path CSI and VolumeSnapshots](docs/storage.md)
-- [Node Agent and Runtime](docs/node-agent.md)
-- [Node Problem Detector and Automatic Node Remediation](docs/node-health-remediation.md) (built-in host/kernel/runtime/pressure monitoring, K8s `NodeCondition` + `Event` emission, PDB/Raft-quorum/max-unavailable/cooldown-guarded cordon -> drain -> self-heal -> cloud replacement, safety brake that pauses remediation during mass node loss, Raft quorum loss, or control-plane partitions)
-- [OCI Registry Mirror and Air-Gap Image Bundles](docs/registry-mirror.md)
-- [Zero-Config NVIDIA CDI & GPU Scheduling](docs/gpu.md) (pure-Rust CDI spec parser, host GPU auto-detection, MIG profile discovery, time-slicing, OCI runtime injection, and Prometheus metrics)
-- [Autoscaling (Pod HPA and Cluster Node Autoscaler)](docs/autoscaling.md)
-- [OpenStack Nova & Keystone Integration](docs/openstack.md#9-native-nova-and-keystone-integration) (opt-in `--cloud-provider openstack` node metadata, lifecycle cleanup, and Nova autoscaler pools)
-- [Security and Kubernetes Compatibility](docs/security-and-compat.md)
-- [Linux Kernel TLS (kTLS) Offload](docs/ktls-offload.md) (opt-in `--ktls off|auto|on` kernel symmetric TLS offload for API, watch fan-out, and Raft mTLS in non-FIPS builds, with runtime fallback, `tachyk doctor` probe, and Prometheus metrics)
-- [Virtual Sub-Clusters (`tachyk cell` / Cells)](docs/cells.md) (sub-second isolated virtual Kubernetes control planes, auto-sleep with transparent wake-on-request proxy, instant hardlink snapshot/clone, and host-namespace workload syncing)
-- [Browser Playground (`tachyk playground serve`)](docs/playground.md) (ephemeral per-session Cells behind an embedded web UI, allowlisted kubectl-compatible commands, live cluster explorer, rate limits, and TTL cleanup)
-- [Strict Multi-Tenancy Enforcement](docs/multi-tenancy.md) (`ResourceQuota`, `LimitRange`, Pod Security Standards, `--multi-tenancy-isolation`, and `tachyk tenant create`)
-- [Secrets Encryption at Rest](docs/secrets-encryption.md) (per-secret envelope encryption, `EncryptionConfiguration`, KMS v2 UDS provider, and zero-downtime key rotation)
-- [Encrypted S3 Backup and Disaster Recovery](docs/backup-restore.md) (pure-Rust SigV4 S3 client, client-side AEAD encryption, scheduled backups, count-based and tiered (hourly/daily/weekly) retention pruning, S3 Object Lock immutability, verified restore, and private CA support with `--s3-ca-file` and `--s3-backup-ca-file`)
-- [Named Snapshots, Diff, and Atomic Rollback (`tachyk rollback`)](docs/rollback.md) (point-in-time named snapshots with CRC32 + SHA-256 integrity verification, `--prefix`/`--namespace` scoping, live diff, monotonic-revision atomic restore with watch events, automatic safety backups, and Prometheus metrics)
-- [SIEM Audit Log Streaming](docs/audit-streaming.md) (Kubernetes `audit.k8s.io/v1` policy engine, automatic Secret/token redaction, and pure-Rust Webhook, OpenTelemetry OTLP/HTTP, and S3 SigV4 JSONL sinks)
-- [OIDC / SSO Authentication and RBAC Mapping](docs/oidc-sso.md) (`kubelogin`, Entra ID, Okta, Keycloak, GitHub OIDC, JWKS key rotation, and RBAC group bindings)
-- [Diagnostics (`tachyk doctor`, `tachyk support-bundle`)](docs/diagnostics.md) (host and cluster preflight checks with remediation hints, hardening and compliance profile `--profile hardening` with CIS Kubernetes Benchmark mappings and SARIF output, anonymized deterministic support bundles with secret redaction)
-- [Observability](docs/observability.md) (Prometheus `/metrics` reference, Grafana dashboards in [`dashboards/`](dashboards/README.md), and CI/CD templates)
-- [Defensive Security CI](docs/defensive-security-ci.md) (dependency audit, fuzz smoke, API auth and contract fuzzing, hardening regression tests, Kubescape, and kube-bench on every product change)
-- [Linux Kernel Tuning](docs/kernel-tuning.md)
-- [Binary API Protocol](docs/api-protocol.md)
-- [Terraform / OpenTofu Module Sync](docs/terraform-sync.md)
-- [tachyk OS Read-Only UKI Appliance](appliance/README.md)
-- [Terraform and OpenTofu modules](https://github.com/tachyk/terraform-null-tachyk) for 18 public cloud, private cloud, and bare-metal targets
+### Get started
+
+- Install tachyk and verify the download: [Installation](docs/installation.md) (Homebrew, Debian and RPM packages, Nix, and the Cosign-verified install script), or boot the [tachyk OS read-only UKI appliance](appliance/README.md).
+- Try tachyk without installing it: [Browser Playground](docs/playground.md).
+- Start a local cluster and use it in CI: [Local Development and CI](docs/local-dev.md).
+- Provision a cluster with [Terraform and OpenTofu modules](https://github.com/tachyk/terraform-null-tachyk), or follow the guides for [OpenStack](docs/openstack.md) and [Cozystack](docs/cozystack.md).
+- Deploy applications with GitOps and Helm: [Argo CD, Flux, and Helm](docs/gitops.md) and the [Helm Compatibility Matrix](docs/helm-compatibility.md).
+
+### Operate
+
+- Run containers and choose an image store: [Node Agent and Runtime](docs/node-agent.md).
+- Set up a highly available control plane: [Raft High Availability](docs/raft-ha.md).
+- Control workload placement and use GPUs: [Scheduler](docs/scheduler.md) and [NVIDIA GPU Scheduling](docs/gpu.md).
+- Scale workloads and nodes automatically: [Autoscaling](docs/autoscaling.md).
+- Store persistent data and take volume snapshots: [Storage](docs/storage.md).
+- Configure cluster networking and expose applications: [Networking](docs/networking.md) and [Gateway API and ACME TLS](docs/gateway-api-acme.md).
+- Mirror container images or run air-gapped: [OCI Registry Mirror and Air-Gap Image Bundles](docs/registry-mirror.md).
+- Monitor the cluster and diagnose problems: [Observability](docs/observability.md), [Grafana dashboards](dashboards/README.md), and [Diagnostics](docs/diagnostics.md).
+- Detect and repair unhealthy nodes automatically: [Node Health and Remediation](docs/node-health-remediation.md).
+- Upgrade or roll back a running cluster: [Zero-Downtime Rolling Upgrades](docs/upgrades.md), [Maintenance Windows](docs/upgrades.md#maintenance-windows-and-opt-in-automatic-upgrades), and [Store Migrations](docs/migrations.md).
+- Back up and restore cluster state: [Encrypted S3 Backup and Disaster Recovery](docs/backup-restore.md), [Named Snapshots and Rollback](docs/rollback.md), and [Multi-Cluster DR Federation](docs/dr-federation.md).
+- Tune the host for performance: [Linux Kernel Tuning](docs/kernel-tuning.md).
+
+### Secure
+
+- Configure the Kubernetes API with TLS and authentication: [Security and Kubernetes Compatibility](docs/security-and-compat.md).
+- Connect single sign-on and map users to roles: [OIDC and RBAC](docs/oidc-sso.md).
+- Isolate teams and tenants: [Cells](docs/cells.md) and [Multi-Tenancy](docs/multi-tenancy.md).
+- Encrypt secrets and rotate encryption keys: [Secrets Encryption at Rest](docs/secrets-encryption.md).
+- Encrypt traffic between workloads: [Pod-to-Pod mTLS and SPIFFE](docs/spiffe-mtls.md), or use [Linux Kernel TLS Offload](docs/ktls-offload.md).
+- Send audit logs to a SIEM: [SIEM Audit Log Streaming](docs/audit-streaming.md).
+- Verify release signatures and report a vulnerability: [Security Policy](SECURITY.md).
+
+### Extend
+
+- Integrate with OpenStack control planes: [OpenStack Nova and Keystone](docs/openstack.md#9-native-nova-and-keystone-integration).
+- Build on the network and storage interfaces: [Networking](docs/networking.md), [Storage](docs/storage.md), and [Binary API Protocol](docs/api-protocol.md).
+- Contribute changes: [Contributing](CONTRIBUTING.md), [Defensive Security CI](docs/defensive-security-ci.md), [Terraform and OpenTofu Module Sync](docs/terraform-sync.md), and the [Documentation Update Matrix](docs/maintenance/docs-update-matrix.md).
+
+### Reference
+
+- Look up a command or flag: [CLI Command Reference](docs/cli.md).
+- Understand the design: [Architecture](docs/architecture.md), [Store and WAL](docs/store-and-wal.md), and [Binary API Protocol](docs/api-protocol.md).
+- Check Kubernetes compatibility: [Kubernetes 1.38 API Conformance](docs/conformance.md).
+- See planned work and past changes: [Roadmap](ROADMAP.md) and [Changelog](CHANGELOG.md).
+- Read the license and trademark terms: [Licensing](LICENSING.md) and [Trademark Policy](TRADEMARKS.md).
 
 ## Community
 
@@ -408,6 +418,8 @@ multi-node clusters:
 | 2026-12-25 23:08 to 2026-12-26 00:30 | 3-node Scaleway `DEV1-L`, tachyk v0.4.0 | **467 / 467 passed**, 0 failed |
 | 2026-12-28 09:13 to 11:03 | 3-node Hetzner Cloud | **394 / 467 passed**, 73 failed |
 | 2026-12-29 19:59 to 21:39 | 3-node Hetzner Cloud, commit `79d6b15` | **463 / 467 passed**, 4 failed |
+| 2026-12-29 23:27 to 2026-12-30 01:05 | 3-node Hetzner Cloud, commit `96a3d5c` | **465 / 467 passed**, 2 failed |
+| 2026-12-30 02:00 to 03:57 | 3-node Hetzner Cloud, commit `22bca72` | **461 / 467 passed**, 6 failed |
 | 2026-12-30 10:18 to 11:41 | 3-node Hetzner Cloud, main commit `53362dc`, not a release | **467 / 467 passed**, 0 failed |
 
 The 30 December 2026 run on main commit `53362dc` is the latest complete run on record: 467 / 467 passed. The tested binary SHA-256 is `ad892d8301c417ba80f08df5ab9267827472feb84a9dba4b4c3695278d24606e`. This run is on main, not a release, and it is not CNCF-certified. These results are separate from the

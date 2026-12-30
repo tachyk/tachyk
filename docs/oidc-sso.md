@@ -1,5 +1,7 @@
 # OIDC / SSO Authentication and RBAC Group Mapping
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 `tachyk` includes a pure-Rust OpenID Connect (OIDC Core 1.0) JWT authenticator built directly into `tachyk-security` and wired into the Kubernetes HTTP API shim (`tachyk-compat`). Engineering and platform teams can authenticate `kubectl` and CI pipelines via Microsoft Entra ID, Okta, Keycloak, GitHub OIDC, or Dex without distributing static admin tokens.
 
 ## Features
@@ -30,7 +32,7 @@
 
 ```bash
 tachyk serve \
-  --k8s-http 0.0.0.0:6443 \
+  --k8s-http 0.0.0.0:6443 --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --rbac \
   --oidc-issuer-url "https://login.microsoftonline.com/<TENANT_ID>/v2.0" \
   --oidc-client-id "<APP_CLIENT_ID>" \
@@ -45,7 +47,7 @@ tachyk serve \
 
 ```bash
 tachyk serve \
-  --k8s-http 0.0.0.0:6443 \
+  --k8s-http 0.0.0.0:6443 --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --rbac \
   --oidc-issuer-url "https://<YOUR_ORG>.okta.com/oauth2/default" \
   --oidc-client-id "<OKTA_CLIENT_ID>" \
@@ -59,7 +61,7 @@ tachyk serve \
 
 ```bash
 tachyk serve \
-  --k8s-http 0.0.0.0:6443 \
+  --k8s-http 0.0.0.0:6443 --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --rbac \
   --oidc-issuer-url "https://keycloak.internal.example.com/realms/platform" \
   --oidc-client-id "tachyk-kubectl" \
@@ -74,7 +76,7 @@ tachyk serve \
 
 ```bash
 tachyk serve \
-  --k8s-http 0.0.0.0:6443 \
+  --k8s-http 0.0.0.0:6443 --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --rbac \
   --oidc-issuer-url "https://token.actions.githubusercontent.com" \
   --oidc-client-id "https://k8s.example.com" \

@@ -1,5 +1,7 @@
 # Defensive Security CI
 
+In builds from the current source, `--k8s-http` requires mutual TLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`) and authentication (`--rbac` or OIDC). The local test server shown on this page uses `--insecure-cleartext-http`, which is only for isolated tests. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 The workflow [`.github/workflows/defensive-security.yml`](../.github/workflows/defensive-security.yml) runs a defensive security suite on every pull request and every push to `main` that changes product files: `crates/`, `xtask/`, `fuzz/`, `.clusterfuzzlite/`, `appliance/`, `templates/`, `scripts/`, `Cargo.toml`, `Cargo.lock`, `deny.toml`, `Dockerfile`, `.dockerignore`, `install.sh`, the `ci`, `cflite`, and `defensive-security` workflows, and the hash-locked Schemathesis requirements file `.github/workflows/schemathesis-requirements.txt`. Documentation-only changes do not trigger it. A daily schedule (02:23 UTC) reruns the suite so newly published RustSec advisories are caught without a code change.
 
 The suite is defensive only: dependency auditing, bounded fuzzing, API contract and authentication checks, hardening regression tests, and Kubernetes posture scans. Every job fails closed when a tool cannot run, a report is missing, or a check finds a regression.
@@ -32,7 +34,7 @@ cargo deny check advisories licenses bans sources
 TACHYK_REQUIRE_SANDBOX=1 cargo test --locked -p tachyk-agent --test workload_isolation
 
 cargo build --locked -p tachyk-cli -p xtask
-./target/debug/tachyk serve --k8s-http 127.0.0.1:6443 --rbac --k8s-token ci-admin-token=admin &
+./target/debug/tachyk serve --insecure-cleartext-http --k8s-http 127.0.0.1:6443 --rbac --k8s-token ci-admin-token=admin &
 cargo xtask api-auth-check --base-url http://127.0.0.1:6443 --token ci-admin-token
 schemathesis run http://127.0.0.1:6443/openapi/v2 -H "Authorization: Bearer ci-admin-token" \
   --checks not_a_server_error --seed 1

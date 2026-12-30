@@ -4,6 +4,7 @@
 //! - `cargo xtask check`: fmt, clippy, tests, hygiene, and docs-check.
 //! - `cargo xtask hygiene [dir]`: scan for terms that must not ship.
 //! - `cargo xtask docs-check`: documentation drift gate.
+//! - `cargo xtask docs-cli`: regenerate the CLI command reference in `docs/cli.md`.
 //! - `cargo xtask changelog [--check | [--preview] [--release <version>]]`:
 //!   collect changelog.d fragments into CHANGELOG.md.
 //! - `cargo xtask dco --range <base>..<head> [--allow-dependabot]`:
@@ -28,10 +29,12 @@
 mod apiauth;
 mod changelog;
 mod changes;
+mod cli;
 mod conformance;
 mod dashboards;
 mod dco;
 mod docs;
+mod drift;
 mod helm_matrix;
 mod hygiene;
 mod packages;
@@ -44,7 +47,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo xtask <check|dco|hygiene [dir]|docs-check|changelog|ci-scope|api-auth-check|helm-matrix|terraform-manifest|dashboards-check|render-packages|packages-check|conformance-report|conformance-lab>";
+const USAGE: &str = "usage: cargo xtask <check|dco|hygiene [dir]|docs-check|docs-cli|changelog|ci-scope|api-auth-check|helm-matrix|terraform-manifest|dashboards-check|render-packages|packages-check|conformance-report|conformance-lab>";
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -70,7 +73,12 @@ fn run_hygiene(dir: &Path) -> bool {
 }
 
 fn run_docs_check(root: &Path) -> bool {
-    let problems = docs::check(root);
+    let mut problems = docs::check(root);
+    problems.extend(drift::check(root));
+    problems.extend(crate::terraform::check(root));
+    if !conformance::run(root, &["--check".to_string()]) {
+        problems.push("docs/conformance.md: generated conformance history is out of date".into());
+    }
     for p in &problems {
         println!("docs-check: {p}");
     }
@@ -238,6 +246,7 @@ fn main() -> ExitCode {
             run_hygiene(&dir)
         }
         Some("docs-check") => run_docs_check(&root),
+        Some("docs-cli") => drift::write_cli(&root),
         Some("changelog") => changelog::run(&root, &args[1..]),
         Some("ci-scope") => run_ci_scope(&root),
         Some("dco") => dco::run(&root, &args[1..]),

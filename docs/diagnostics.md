@@ -1,5 +1,7 @@
 # Diagnostics: `tachyk doctor` and `tachyk support-bundle`
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 `tachyk doctor` runs structured host and cluster preflight and health checks with
 a remediation hint for every check that does not pass. `tachyk support-bundle`
 packages the same diagnostics, sanitized host information, certificate metadata,
@@ -289,7 +291,7 @@ opt-in. A hardened configuration passes them:
 chmod 0700 /var/lib/tachyk /var/lib/tachyk/pki
 chmod 0600 /var/lib/tachyk/pki/*.key
 tachyk secrets keygen --out /etc/tachyk/secrets-kek.key
-tachyk serve --data-dir /var/lib/tachyk --k8s-http 127.0.0.1:6443 \
+tachyk serve --data-dir /var/lib/tachyk --k8s-http 127.0.0.1:6443 --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --rbac --k8s-token "$TACHYK_ADMIN_TOKEN=admin" \
   --secrets-encryption-key-file /etc/tachyk/secrets-kek.key \
   --audit-log /var/log/tachyk/audit.jsonl \

@@ -20,9 +20,10 @@ The Enterprise Edition currently includes the following:
 - **Multi-cluster federation and fleet management**: placement of workloads across clusters, automatic failover between clusters and regions, staged fleet upgrades with canary checks and rollback, and a live federation dashboard.
 - **GPU scheduling**: GPU autoscaling, pre-warmed capacity, and placement based on GPU topology.
 - **Bare-metal provisioning**: network boot and automated installation and cluster enrollment, including support for air-gapped environments.
+- **Enterprise platform packages**: signed, hardened LTS and FIPS package channels (SPDX SBOM, OpenVEX, backported fixes), staged multi-cluster rollouts with canary checks and automatic rollback, compliance profile packages (NIS2, SOC 2, ISO 27001), Enterprise component packages (runtime security, SAML/SCIM SSO, signed audit), and air-gapped offline bundles.
 - **Offline commercial licensing**: enterprise license verification without contacting an external service, and per-customer watermarks for enterprise builds.
 
-Some of these areas also have features in the open-source core, such as basic Cells, single sign-on, workload identity, audit streaming, GPU scheduling, and disaster recovery. Those features remain part of the core under Apache-2.0.
+Some of these areas also have features in the open-source core, such as basic Cells, single sign-on, workload identity, audit streaming, GPU scheduling, disaster recovery, and core platform packages (the platform package commands). Those features remain part of the core under Apache-2.0.
 
 Commercial support and service level agreements are available under a separate agreement.
 
