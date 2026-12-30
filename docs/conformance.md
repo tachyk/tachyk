@@ -14,7 +14,8 @@ for `tachyk` and provides instructions for running the official CNCF
 | Kubernetes Full Cluster E2E, 2026-12-26 | `hydrophone --kubeconfig ... --conformance` | **467 / 467 passed** (0 failed) |
 | Kubernetes Full Cluster E2E, 2026-12-28 | `hydrophone --kubeconfig ... --conformance` | **394 / 467 passed** (73 failed) |
 | Kubernetes Full Cluster E2E, 2026-12-29 | `hydrophone --kubeconfig ... --conformance` | **463 / 467 passed** (4 failed) |
-| Kubernetes Full Cluster E2E, 2026-12-30 (latest complete run) | `hydrophone --kubeconfig ... --conformance` | **465 / 467 passed** (2 failed) |
+| Kubernetes Full Cluster E2E, 2026-12-30 | `hydrophone --kubeconfig ... --conformance` | **465 / 467 passed** (2 failed) |
+| Kubernetes Full Cluster E2E, 2026-12-30 (latest complete run) | `hydrophone --kubeconfig ... --conformance` | **461 / 467 passed** (6 failed) |
 
 ### Recorded full-cluster runs
 
@@ -32,6 +33,7 @@ This block is generated from [conformance-history.json](conformance-history.json
 | 2 | 2026-12-28 09:13 to 11:03 | not recorded | development build with the fixes from [PR #80](https://github.com/tachyk/tachyk/pull/80) | 3-node Hetzner Cloud, Ubuntu 24.04, VXLAN overlay | 394 | 73 | 0 | 467 |
 | 3 | 2026-12-29 19:59 to 21:39 | [`79d6b15625d2`](https://github.com/tachyk/tachyk/commit/79d6b15625d29da7c3ca42aff97b956141b92da4) | development build (0.5.0) | 3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay | 463 | 4 | 0 | 467 |
 | 4 | 2026-12-29 23:27 to 2026-12-30 01:05 | [`96a3d5cf8bef`](https://github.com/tachyk/tachyk/commit/96a3d5cf8bef9b2af39ea1bd21bf17250d4db194) | development build (0.5.0) | 3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay | 465 | 2 | 0 | 467 |
+| 5 | 2026-12-30 02:00 to 03:57 | [`22bca72a555e`](https://github.com/tachyk/tachyk/commit/22bca72a555e2c839210a12112847148a9f88368) | development build (0.5.0) | 3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay | 461 | 6 | 0 | 467 |
 
 <details>
 <summary>Run 3: 4 failed spec(s)</summary>
@@ -48,6 +50,18 @@ This block is generated from [conformance-history.json](conformance-history.json
 
 - [It] [sig-apps] Deployment deployment should support proportional scaling [Conformance]
 - [It] [sig-apps] StatefulSet Basic StatefulSet functionality [StatefulSetBasic] should have a working scale subresource [Conformance]
+
+</details>
+
+<details>
+<summary>Run 5: 6 failed spec(s)</summary>
+
+- [It] [sig-auth] Projected PodCertificate [FeatureGate:PodCertificateRequest] [FeatureGate:ClusterTrustBundle] [FeatureGate:ClusterTrustBundleProjection] MaxExpirationSeconds validations should issue certificate with default life time (24h) when MaxExpirationSeconds is not set [MinimumKubeletVersion:1.37] [Conformance]
+- [It] [sig-auth] Projected PodCertificate [FeatureGate:PodCertificateRequest] [FeatureGate:ClusterTrustBundle] [FeatureGate:ClusterTrustBundleProjection] should allow server and client pods to establish an mTLS connection [MinimumKubeletVersion:1.37] [Conformance]
+- [It] [sig-node] Container Lifecycle Hook when create a pod with lifecycle hook should execute poststart http hook properly [Conformance] [NodeConformance]
+- [It] [sig-node] Container Lifecycle Hook when create a pod with lifecycle hook should execute prestop exec hook properly [Conformance] [NodeConformance]
+- [It] [sig-node] Probing container should *not* be restarted with a GRPC liveness probe [Conformance] [NodeConformance]
+- [It] [sig-node] Probing container should *not* be restarted with a tcp:8080 liveness probe [Conformance] [NodeConformance]
 
 </details>
 <!-- conformance-history:end -->
@@ -72,6 +86,17 @@ The full run on 30 December 2026 tested commit
 from 23:27:36 UTC on 29 December 2026 to 01:05:18 UTC on 30 December 2026.
 The SHA-256 of the tested binary, verified on all three nodes, was
 `7a2849c5644a8e2de4370b9a8e276250efa8b66d22887e5eb1a51352a9e0dc7c`.
+
+
+The next full run on 30 December 2026 tested commit
+[`22bca72a555e2c839210a12112847148a9f88368`](https://github.com/tachyk/tachyk/commit/22bca72a555e2c839210a12112847148a9f88368)
+from 02:00:02 to 03:57:19 UTC. The SHA-256 of the tested binary, verified on all
+three nodes, was
+`36e0244f765a813f7bfc0f46f15c9d0e5ea216e4de8a0acd332bac8e29f33c41`.
+The two specs that failed on `96a3d5c` passed in this run. Six other specs failed.
+An isolated rerun of those six on the same binary passed the two Projected
+PodCertificate specs and the two lifecycle hook specs, and failed the tcp:8080
+and GRPC liveness specs.
 
 Passing conformance specs is not CNCF certification; tachyk is not a
 CNCF-certified Kubernetes distribution.

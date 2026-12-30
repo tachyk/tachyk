@@ -58,6 +58,25 @@
       "skippedTests": [],
       "total": 467,
       "version": "development build (0.5.0)"
+    },
+    {
+      "commit": "22bca72a555e2c839210a12112847148a9f88368",
+      "date": "2026-12-30 02:00 to 03:57",
+      "failed": 6,
+      "failedTests": [
+        "[It] [sig-auth] Projected PodCertificate [FeatureGate:PodCertificateRequest] [FeatureGate:ClusterTrustBundle] [FeatureGate:ClusterTrustBundleProjection] MaxExpirationSeconds validations should issue certificate with default life time (24h) when MaxExpirationSeconds is not set [MinimumKubeletVersion:1.37] [Conformance]",
+        "[It] [sig-auth] Projected PodCertificate [FeatureGate:PodCertificateRequest] [FeatureGate:ClusterTrustBundle] [FeatureGate:ClusterTrustBundleProjection] should allow server and client pods to establish an mTLS connection [MinimumKubeletVersion:1.37] [Conformance]",
+        "[It] [sig-node] Container Lifecycle Hook when create a pod with lifecycle hook should execute poststart http hook properly [Conformance] [NodeConformance]",
+        "[It] [sig-node] Container Lifecycle Hook when create a pod with lifecycle hook should execute prestop exec hook properly [Conformance] [NodeConformance]",
+        "[It] [sig-node] Probing container should *not* be restarted with a GRPC liveness probe [Conformance] [NodeConformance]",
+        "[It] [sig-node] Probing container should *not* be restarted with a tcp:8080 liveness probe [Conformance] [NodeConformance]"
+      ],
+      "infra": "3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay",
+      "passed": 461,
+      "skipped": 0,
+      "skippedTests": [],
+      "total": 467,
+      "version": "development build (0.5.0)"
     }
   ],
   "schemaVersion": 1,
