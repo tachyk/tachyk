@@ -2850,11 +2850,7 @@ static LINUX_KERNEL_CVE_META: RuleMeta = RuleMeta {
     id: "hardening.kernel.cve-baseline",
     title: "Linux kernel meets minimum subsystem CVE baseline",
     critical: false,
-    cis: &[cis_eq(
-        "4.1.1",
-        "Ensure host kernel and runtime subsystems are patched against known container escape CVEs",
-        "Checks /proc/sys/kernel/osrelease against minimum patched versions for eBPF, io_uring, netfilter, overlayfs, userns, cgroups, kTLS, and XDP",
-    )],
+    cis: &[],
     remediation: "Upgrade the host Linux kernel to >= 6.6.33 (or a vendor-patched LTS kernel backporting the listed subsystem fixes).",
 };
 impl Rule for LinuxKernelCveBaseline {
