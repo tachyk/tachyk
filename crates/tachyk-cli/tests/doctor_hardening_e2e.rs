@@ -155,7 +155,6 @@ fn default_local_install_fails_critical_rules() {
         "hardening.auth.rbac",
         "hardening.files.data-dir-permissions",
         "hardening.files.pki-key-permissions",
-        "hardening.encryption.secrets-at-rest",
         "hardening.audit.enabled",
     ] {
         assert_eq!(
@@ -165,6 +164,12 @@ fn default_local_install_fails_critical_rules() {
             finding(&r, id)
         );
     }
+    assert_eq!(
+        status(&r, "hardening.encryption.secrets-at-rest"),
+        "pass",
+        "secrets encryption at rest is enabled by default: {}",
+        finding(&r, "hardening.encryption.secrets-at-rest")
+    );
     assert!(r["summary"]["critical_fail"].as_u64().unwrap() >= 4);
     let anon = finding(&r, "hardening.auth.anonymous-requests");
     assert!(anon["evidence"].as_str().unwrap().contains("HTTP 200"));
@@ -321,4 +326,22 @@ fn profile_argument_validation() {
     assert!(!lonely.status.success(), "--fail-on requires --profile");
     let conflict = run(&["doctor", "--profile", "hardening", "--baseline", "x.json"]);
     assert!(!conflict.status.success());
+}
+
+#[test]
+fn insecure_plaintext_secrets_fails_doctor_check() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let server = start(&data, tmp.path(), &["--insecure-plaintext-secrets"]);
+    create_secret(server.k8s_port, None);
+    let out = doctor(&data, tmp.path(), &["--format", "json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let r = report(&out);
+    assert_eq!(
+        status(&r, "hardening.encryption.secrets-at-rest"),
+        "fail",
+        "explicit --insecure-plaintext-secrets must fail doctor: {}",
+        finding(&r, "hardening.encryption.secrets-at-rest")
+    );
 }
