@@ -33,10 +33,10 @@ pub use certs::{
     issue_pod_certificate_pem, pod_certificate_stub_pkcs10,
 };
 pub use encryption::{
-    CipherSuite, DEFAULT_SECRETS_PREFIX, ENVELOPE_PREFIX, EncryptionConfigFile, EncryptionError,
-    EnvelopeHeader, KmsProvider, KmsStatus, KmsV2UnixSocketConfig, KmsV2UnixSocketProvider,
-    LocalKekProvider, SecretKeyBytes, SecretsEncryptor, generate_random_key, load_key_file,
-    write_key_file_0600,
+    CipherSuite, DEFAULT_AUTO_SECRETS_KEY_FILE, DEFAULT_SECRETS_PREFIX, ENVELOPE_PREFIX,
+    EncryptionConfigFile, EncryptionError, EnvelopeHeader, KmsProvider, KmsStatus,
+    KmsV2UnixSocketConfig, KmsV2UnixSocketProvider, LocalKekProvider, SecretKeyBytes,
+    SecretsEncryptor, generate_random_key, load_key_file, write_key_file_0600,
 };
 pub use fips::{
     FIPS_COMPILED, FIPS_MODULE_COMPILED, FipsStatus, active_crypto_provider,

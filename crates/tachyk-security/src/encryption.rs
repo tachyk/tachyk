@@ -45,6 +45,9 @@ pub const DEFAULT_SECRETS_PREFIX: &str = "k8s/v1/secrets/";
 /// Versioned prefix for every encrypted envelope payload.
 pub const ENVELOPE_PREFIX: &str = "tachyk:enc:v1:";
 
+/// Default filename inside `data_dir` for the auto-generated local secrets encryption key.
+pub const DEFAULT_AUTO_SECRETS_KEY_FILE: &str = "secrets.key";
+
 /// Default key ID used when loading a standalone key file without an `EncryptionConfiguration`.
 pub const DEFAULT_LOCAL_KEY_ID: &str = "key-v1";
 
@@ -1080,6 +1083,31 @@ impl SecretsEncryptor {
         Ok(None)
     }
 
+    /// Resolves a `SecretsEncryptor` from explicit CLI options, or auto-generates and loads
+    /// `<data_dir>/secrets.key` (mode `0600`) by default unless `allow_plaintext` is true.
+    ///
+    /// Returns `(encryptor, auto_key_path_if_used)`.
+    pub fn from_cli_opts_or_default(
+        config_path: Option<&Path>,
+        key_file: Option<&Path>,
+        data_dir: &Path,
+        allow_plaintext: bool,
+    ) -> Result<(Option<Self>, Option<PathBuf>), EncryptionError> {
+        if let Some(enc) = Self::from_cli_opts(config_path, key_file)? {
+            return Ok((Some(enc), None));
+        }
+        if allow_plaintext {
+            return Ok((None, None));
+        }
+        let auto_path = data_dir.join(DEFAULT_AUTO_SECRETS_KEY_FILE);
+        if !auto_path.exists() {
+            let key = generate_random_key()?;
+            write_key_file_0600(&auto_path, &key)?;
+        }
+        let enc = Self::from_key_file(&auto_path, DEFAULT_LOCAL_KEY_ID, CipherSuite::Aes256Gcm)?;
+        Ok((Some(enc), Some(auto_path)))
+    }
+
     /// Returns the configured store key prefixes covered by this encryptor.
     pub fn resource_prefixes(&self) -> &[String] {
         &self.resource_prefixes
@@ -1645,5 +1673,42 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = server_thread.join();
+    }
+
+    #[test]
+    fn auto_default_generates_0600_key_and_reuses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (enc1, path1) =
+            SecretsEncryptor::from_cli_opts_or_default(None, None, dir.path(), false).unwrap();
+        let enc1 = enc1.expect("default encryptor must be enabled");
+        let path1 = path1.expect("auto key path must be reported");
+        assert!(path1.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let ct = enc1
+            .encrypt("/registry/secrets/default/db", b"s3cr3t")
+            .unwrap();
+        assert!(SecretsEncryptor::is_encrypted(&ct));
+
+        // Second start reuses the exact same key and decrypts.
+        let (enc2, _) =
+            SecretsEncryptor::from_cli_opts_or_default(None, None, dir.path(), false).unwrap();
+        let pt = enc2
+            .unwrap()
+            .decrypt("/registry/secrets/default/db", &ct)
+            .unwrap();
+        assert_eq!(pt, b"s3cr3t");
+
+        // Explicit plaintext opt-out returns None and does not create a key file.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (enc3, path3) =
+            SecretsEncryptor::from_cli_opts_or_default(None, None, dir2.path(), true).unwrap();
+        assert!(enc3.is_none());
+        assert!(path3.is_none());
+        assert!(!dir2.path().join(DEFAULT_AUTO_SECRETS_KEY_FILE).exists());
     }
 }

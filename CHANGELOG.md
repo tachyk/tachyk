@@ -6,9 +6,21 @@ All notable changes are documented here. Format follows
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- **Kubernetes HTTP shim (`--k8s-http`) requires TLS and RBAC by default**: `tachyk serve --k8s-http <addr>` now refuses to start in cleartext HTTP without TLS unless `--insecure-cleartext-http` is explicitly passed for local development. Reverse-proxy identity headers (`X-Remote-User`) are no longer trusted by default; pass `--k8s-trust-proxy-headers` together with mTLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`) when fronting with an authenticating proxy. Startup bearer tokens are no longer printed to stdout/stderr.
+  - **Migration**: Pass `--tls-cert`, `--tls-key`, and `--tls-client-ca` (or generate certs via `tachyk cert init`) when running `tachyk serve --k8s-http`. For local development/CI without TLS, explicitly add `--insecure-cleartext-http`. Terraform users on `tachyk/terraform-null-tachyk` can opt in via `k8s_trust_proxy_headers` / `insecure_cleartext_http` (both default to `false`).
+- **Secrets encryption at rest enabled by default**: `tachyk serve` now automatically generates a local 256-bit AES-256-GCM key at `<data-dir>/secrets.key` (mode `0600`) on first start when neither `--encryption-provider-config` nor `--secrets-encryption-key-file` is supplied. Pass `--insecure-plaintext-secrets` to explicitly opt out (emits a startup warning and fails `tachyk doctor`).
+
+- **Pod Security Admission restricted is the cluster-wide default**: `tachyk serve` enforces Pod Security `restricted` by default, except in `kube-system`, `kube-public`, `kube-node-lease`, and `tachyk-system`. Pods that omit a seccomp profile receive `RuntimeDefault`, and the node agent applies that filter. Non-exempt pods that do not request host namespaces receive `hostUsers: false` when user namespaces are supported.
+  - **Migration**: Workloads that need a relaxed profile must label their namespace `pod-security.kubernetes.io/enforce: baseline` or `privileged`, or start the server with `--pod-security-default-level baseline|privileged`. Disable automatic user namespaces with `--default-user-namespaces never`.
+- **Security audit log is on by default**: `tachyk serve` writes a rotating `0600` JSONL audit log to `<data-dir>/audit.jsonl` unless `--no-audit-log` is set. Tune retention with `--audit-policy-level`, `--audit-log-max-size`, `--audit-log-max-backups`, and `--audit-log-max-age`.
+  - **Migration**: Ensure the data directory has space for audit logs, or pass `--no-audit-log` if audit logging must stay disabled.
+
 ### Security
-- **Breaking / Migration note — Pod Security Admission `restricted` default**: `tachyk serve` now enforces Pod Security `restricted` cluster-wide by default (exempting `kube-system`, `kube-public`, `kube-node-lease`, and `tachyk-system`), automatically applies `seccompProfile.type=RuntimeDefault` when unset, and sets `hostUsers=false` when the Linux kernel supports user namespaces. Workloads requiring relaxed profiles can label their namespace `pod-security.kubernetes.io/enforce: baseline|privileged` or pass `--pod-security-default-level baseline|privileged`.
-- Enable rotating `0600` JSONL security audit logging (`<data-dir>/audit.jsonl`) on by default in `tachyk serve`, with policy and retention flags (`--audit-policy-level`, `--audit-log-max-size`, `--audit-log-max-backups`, `--audit-log-max-age`, `--no-audit-log`).
+
+- **Cell API authentication and pod mirroring hardening**: Cell HTTP APIs require bearer-token authentication by default, and host pod mirroring sanitizes privileged host fields (`hostNetwork`, `hostPID`, `hostIPC`, `hostPath`, `privileged`, dangerous capabilities, and `hostPort`).
+- **Playground API proxy quotas and strict CSP**: `tachyk playground serve` now enforces per-session `proxy_k8s` request rate limits (`--max-k8s-requests-per-minute`), total object quotas (`--max-objects-per-session`), and replica caps, and serves the playground UI with per-response CSP nonces without `'unsafe-inline'`.
 - Harden container volume `subPath` resolution (`tachyk-agent`): reject symlink traversal and canonical escapes outside the volume root.
 - Harden admission webhook URL resolution (`tachyk-compat`): block metadata/link-local targets, control characters, and external cleartext HTTP endpoints.
 - Harden OCI registry mirror outbound requests (`tachyk-agent`): block metadata/link-local/userinfo URLs and external cleartext Bearer realms.
