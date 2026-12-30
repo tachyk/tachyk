@@ -4593,6 +4593,8 @@ async fn dispatch_request(
                         ns,
                         &pod_obj,
                         state.config.multi_tenancy_isolation,
+                        state.config.default_pod_security_level,
+                        &state.config.pod_security_exempt_namespaces,
                     ) {
                         let err = k8s_status_error(403, "Forbidden", &msg);
                         return json_value_response(
