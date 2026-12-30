@@ -70,7 +70,8 @@
               "type": "string",
               "default": "main",
               "minLength": 1,
-              "description": "Git branch tracked by the GitOps controller."
+              "description": "Git branch tracked by the GitOps controller.",
+              "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9._/-]+$"
             },
             "pathPrefix": {
               "type": "string",
@@ -103,7 +104,8 @@
               "minItems": 1,
               "items": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9._-]+$"
               },
               "default": [
                 "self-hosted",
@@ -118,7 +120,8 @@
               "type": "string",
               "default": "tachyk-platform.yaml",
               "minLength": 1,
-              "description": "Path to the platform config file inside the GitOps repository."
+              "description": "Path to the platform config file inside the GitOps repository.",
+              "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9._/-]+$"
             }
           }
         },

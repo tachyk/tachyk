@@ -103,6 +103,9 @@ pub enum PlatformCmd {
         /// Show details for a single catalog version.
         #[arg(long)]
         version: Option<String>,
+        /// Print only the latest built-in catalog version (plain text, one line).
+        #[arg(long, conflicts_with_all = ["json", "version"])]
+        latest: bool,
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
@@ -798,7 +801,18 @@ pub fn run_platform_cmd(cmd: PlatformCmd) -> Result<(), Box<dyn Error>> {
                 cmd_validate(&config, json)
             }
         }
-        PlatformCmd::Catalog { version, json } => cmd_catalog(version.as_deref(), json),
+        PlatformCmd::Catalog {
+            version,
+            latest,
+            json,
+        } => {
+            if latest {
+                println!("{LATEST_PACKAGE_VERSION}");
+                Ok(())
+            } else {
+                cmd_catalog(version.as_deref(), json)
+            }
+        }
         PlatformCmd::Render {
             config,
             output,
@@ -949,6 +963,15 @@ fn load_config(path: &Path) -> Result<PlatformConfig, Box<dyn Error>> {
     Ok(cfg)
 }
 
+/// Relative repository paths that are safe to embed verbatim in generated CI scripts.
+fn is_safe_repo_path(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('/')
+        && !s.split('/').any(|seg| seg == "..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+}
+
 fn is_dns_label(s: &str) -> bool {
     if s.is_empty() || s.len() > 63 {
         return false;
@@ -989,11 +1012,31 @@ pub fn validate_config(cfg: &PlatformConfig) -> Vec<String> {
     if cfg.spec.gitops.branch.trim().is_empty() {
         errs.push("spec.gitops.branch must not be empty".into());
     }
+    if !cfg.spec.gitops.branch.is_empty() && !is_safe_repo_path(&cfg.spec.gitops.branch) {
+        errs.push(format!(
+            "spec.gitops.branch '{}' may only contain letters, digits, '.', '_', '-', and '/'",
+            cfg.spec.gitops.branch
+        ));
+    }
+    for label in &cfg.spec.ci.runner {
+        if label.is_empty()
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            errs.push(format!(
+                "spec.ci.runner label '{label}' may only contain letters, digits, '.', '_', and '-'"
+            ));
+        }
+    }
     if cfg.spec.ci.runner.is_empty() {
         errs.push("spec.ci.runner must contain at least one runner label".into());
     }
-    if cfg.spec.ci.config_path.trim().is_empty() {
-        errs.push("spec.ci.configPath must not be empty".into());
+    if !is_safe_repo_path(&cfg.spec.ci.config_path) {
+        errs.push(format!(
+            "spec.ci.configPath '{}' must be a relative path of letters, digits, '.', '_', '-', and '/'",
+            cfg.spec.ci.config_path
+        ));
     }
     let mut seen_providers = BTreeSet::new();
     for p in &cfg.spec.ci.providers {
@@ -1983,32 +2026,149 @@ fn render_shared_manifests(
 }
 
 fn format_runner_yaml(labels: &[String]) -> String {
-    format!("[{}]", labels.join(", "))
+    let quoted: Vec<String> = labels
+        .iter()
+        .map(|l| serde_json::to_string(l).unwrap_or_else(|_| "\"\"".to_string()))
+        .collect();
+    format!("[{}]", quoted.join(", "))
 }
 
 fn render_github_validate_workflow(cfg: &PlatformConfig) -> String {
     let runner = format_runner_yaml(&cfg.spec.ci.runner);
-    let config_path = &cfg.spec.ci.config_path;
-    format!(
-        "name: Platform Validate & Drift Check\n\non:\n  pull_request:\n  push:\n    branches: [{}]\n\npermissions:\n  contents: read\n\njobs:\n  validate-and-check-drift:\n    runs-on: {runner}\n    steps:\n      - name: Checkout repository\n        uses: actions/checkout@v4\n\n      - name: Validate platform configuration\n        run: tachyk platform validate --config {config_path}\n\n      - name: Check rendered GitOps manifests for drift\n        run: tachyk platform render --config {config_path} --output . --check\n",
-        cfg.spec.gitops.branch
-    )
+    let branch = cfg.spec.gitops.branch.as_str();
+    let config_path = cfg.spec.ci.config_path.as_str();
+    r##"name: Platform Validate & Drift Check
+
+on:
+  pull_request:
+  push:
+    branches: [@@BRANCH@@]
+
+permissions:
+  contents: read
+
+jobs:
+  validate-and-check-drift:
+    # Untrusted pull_request runs execute on ephemeral GitHub-hosted runners so
+    # they never execute on persistent self-hosted hosts. Pushes to the tracked
+    # branch use the configured runner labels.
+    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && '"ubuntu-latest"' || '@@RUNNER@@') }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate platform configuration
+        run: tachyk platform validate --config @@CONFIG@@
+
+      - name: Check rendered GitOps manifests for drift
+        run: tachyk platform render --config @@CONFIG@@ --output . --check
+"##
+        .replace("@@BRANCH@@", branch)
+        .replace("@@RUNNER@@", &runner)
+        .replace("@@CONFIG@@", config_path)
+    .to_string()
 }
 
 fn render_github_upgrade_workflow(cfg: &PlatformConfig) -> String {
     let runner = format_runner_yaml(&cfg.spec.ci.runner);
-    let config_path = &cfg.spec.ci.config_path;
-    format!(
-        "name: Platform Package Upgrade PR\n\non:\n  schedule:\n    - cron: '0 6 * * 1'\n  workflow_dispatch:\n    inputs:\n      target:\n        description: Optional single cluster or Cell target to upgrade\n        required: false\n        default: ''\n\npermissions:\n  contents: write\n  pull-requests: write\n\njobs:\n  check-upgrade:\n    runs-on: {runner}\n    steps:\n      - name: Checkout repository\n        uses: actions/checkout@v4\n\n      - name: Upgrade platform package version and re-render\n        run: |\n          TARGET_FLAG=\"\"\n          if [ -n \"${{{{ inputs.target }}}}\" ]; then\n            TARGET_FLAG=\"--target ${{{{ inputs.target }}}}\"\n          fi\n          tachyk platform upgrade --config {config_path} --output . $TARGET_FLAG\n\n      - name: Open upgrade pull request if changes exist\n        env:\n          GH_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}\n        run: |\n          if git diff --quiet && [ -z \"$(git status --porcelain)\" ]; then\n            echo \"Platform packages are already at the latest version.\"\n            exit 0\n          fi\n          LATEST=$(tachyk platform catalog --json | sed -n 's/.*\"latest\": \"\\([^\"]*\\)\".*/\\1/p' | head -n1)\n          BRANCH=\"chore/platform-upgrade-${{LATEST:-latest}}\"\n          git config user.name \"tachyk-platform-bot\"\n          git config user.email \"maintainers@tachyk.dev\"\n          git checkout -B \"$BRANCH\"\n          git add -A\n          git commit -s -m \"chore(platform): upgrade package catalog to ${{LATEST:-latest}}\"\n          git push --force origin \"$BRANCH\"\n          gh pr create --base {} --head \"$BRANCH\" --title \"chore(platform): upgrade package catalog to ${{LATEST:-latest}}\" --body \"Automated platform package upgrade rendered by `tachyk platform upgrade`.\"\n",
-        cfg.spec.gitops.branch
-    )
+    let branch = cfg.spec.gitops.branch.as_str();
+    let config_path = cfg.spec.ci.config_path.as_str();
+    r##"name: Platform Package Upgrade PR
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Optional single cluster or Cell target to upgrade
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  check-upgrade:
+    runs-on: @@RUNNER@@
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Upgrade platform package version and re-render
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          if [ -n "$TARGET" ]; then
+            case "$TARGET" in
+              *[!a-z0-9-]*)
+                echo "Invalid target name: use lowercase letters, digits, and hyphens." >&2
+                exit 1
+                ;;
+            esac
+            tachyk platform upgrade --config @@CONFIG@@ --output . --target "$TARGET"
+          else
+            tachyk platform upgrade --config @@CONFIG@@ --output .
+          fi
+
+      - name: Open upgrade pull request if changes exist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet && [ -z "$(git status --porcelain)" ]; then
+            echo "Platform packages are already at the latest version."
+            exit 0
+          fi
+          LATEST=$(tachyk platform catalog --latest)
+          case "$LATEST" in
+            ''|*[!0-9.]*)
+              echo "Unexpected catalog version output." >&2
+              exit 1
+              ;;
+          esac
+          BRANCH="chore/platform-upgrade-$LATEST"
+          git config user.name "tachyk-platform-bot"
+          git config user.email "maintainers@tachyk.dev"
+          git checkout -B "$BRANCH"
+          git add -A
+          git commit -s -m "chore(platform): upgrade package catalog to $LATEST"
+          git push --force-with-lease origin "$BRANCH"
+          if [ -z "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
+            gh pr create --base @@BRANCH@@ --head "$BRANCH" --title "chore(platform): upgrade package catalog to $LATEST" --body "Automated platform package upgrade rendered by \`tachyk platform upgrade\`."
+          fi
+"##
+        .replace("@@BRANCH@@", branch)
+        .replace("@@RUNNER@@", &runner)
+        .replace("@@CONFIG@@", config_path)
+    .to_string()
 }
 
 fn render_gitlab_ci(cfg: &PlatformConfig) -> String {
-    let config_path = &cfg.spec.ci.config_path;
-    format!(
-        "stages:\n  - validate\n  - upgrade\n\nplatform-validate:\n  stage: validate\n  script:\n    - tachyk platform validate --config {config_path}\n    - tachyk platform render --config {config_path} --output . --check\n\nplatform-upgrade-check:\n  stage: upgrade\n  rules:\n    - if: '$CI_PIPELINE_SOURCE == \"schedule\"'\n    - if: '$CI_PIPELINE_SOURCE == \"web\"'\n      when: manual\n  script:\n    - tachyk platform upgrade --config {config_path} --output . --dry-run\n"
-    )
+    let config_path = cfg.spec.ci.config_path.as_str();
+    r##"stages:
+  - validate
+  - upgrade
+
+platform-validate:
+  stage: validate
+  script:
+    - tachyk platform validate --config @@CONFIG@@
+    - tachyk platform render --config @@CONFIG@@ --output . --check
+
+platform-upgrade-check:
+  stage: upgrade
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+      when: manual
+  script:
+    - tachyk platform upgrade --config @@CONFIG@@ --output . --dry-run
+"##
+    .replace("@@CONFIG@@", config_path)
+    .to_string()
 }
 
 fn cmd_render(
@@ -2566,5 +2726,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn generated_ci_matches_templates_and_is_hardened() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("tachyk-platform.yaml");
+        cmd_init(
+            &cfg_path,
+            "ci-check",
+            GitOpsEngine::Argocd,
+            "production",
+            "https://github.com/acme/repo.git",
+            "1.1.0",
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+        let cfg = load_config(&cfg_path).unwrap();
+        let files = render_repository(&cfg, Some(CiOverride::All)).unwrap();
+        for (rendered, template) in [
+            (
+                ".github/workflows/platform-validate.yml",
+                "templates/ci/platform-validate.yml",
+            ),
+            (
+                ".github/workflows/platform-upgrade-pr.yml",
+                "templates/ci/platform-upgrade-pr.yml",
+            ),
+            (
+                ".gitlab-ci.yml",
+                "templates/ci/gitlab/platform-gitlab-ci.yml",
+            ),
+        ] {
+            let expected = fs::read_to_string(root.join(template)).unwrap();
+            assert_eq!(
+                &files[rendered], &expected,
+                "{rendered} differs from {template}"
+            );
+        }
+        let upgrade = &files[".github/workflows/platform-upgrade-pr.yml"];
+        assert!(upgrade.contains("tachyk platform catalog --latest"));
+        assert!(!upgrade.contains("sed "));
+        assert!(!upgrade.contains("${{ inputs.target }}\" ]"));
+        assert!(upgrade.contains("TARGET: ${{ inputs.target }}"));
+        for wf in [&files[".github/workflows/platform-validate.yml"], upgrade] {
+            assert!(wf.contains("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"));
+            assert!(!wf.contains("pull_request_target"));
+        }
+        let validate = &files[".github/workflows/platform-validate.yml"];
+        assert!(validate.contains("github.event_name == 'pull_request' && '\"ubuntu-latest\"'"));
+        assert!(validate.contains("persist-credentials: false"));
+        assert!(validate.contains("contents: read"));
+    }
+
+    #[test]
+    fn validation_rejects_unsafe_ci_paths_and_runner_labels() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("cfg.yaml");
+        cmd_init(
+            &cfg_path,
+            "ci-check",
+            GitOpsEngine::Flux,
+            "production",
+            "https://github.com/acme/repo.git",
+            "1.1.0",
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+        let mut cfg = load_config(&cfg_path).unwrap();
+        cfg.spec.ci.config_path = "cfg.yaml; curl evil".into();
+        cfg.spec.ci.runner = vec!["self-hosted\"] , \"x".into()];
+        cfg.spec.gitops.branch = "main]\n  evil:".into();
+        let errs = validate_config(&cfg);
+        assert!(errs.iter().any(|e| e.contains("configPath")));
+        assert!(errs.iter().any(|e| e.contains("runner label")));
+        assert!(errs.iter().any(|e| e.contains("gitops.branch")));
     }
 }

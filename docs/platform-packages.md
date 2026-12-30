@@ -22,6 +22,7 @@ List built-in catalog versions and pinned chart revisions:
 ```sh
 tachyk platform catalog
 tachyk platform catalog --json
+tachyk platform catalog --latest
 ```
 
 ## Quick Start
@@ -95,8 +96,8 @@ tachyk platform upgrade --config tachyk-platform.yaml --output ./platform-gitops
 `tachyk platform render` generates CI pipelines according to `spec.ci.providers` (or `--ci none|github|gitlab|all`). Standalone copies also live under [`templates/ci/`](../templates/ci/README.md):
 
 - **GitHub Actions**:
-  - `.github/workflows/platform-validate.yml` — runs `tachyk platform validate` and `tachyk platform render --check` on every pull request and push.
-  - `.github/workflows/platform-upgrade-pr.yml` — runs on a weekly schedule or manual dispatch, executes `tachyk platform upgrade`, and opens a signed-off pull request when a newer catalog version is available.
+  - `.github/workflows/platform-validate.yml` — runs `tachyk platform validate` and `tachyk platform render --check` on every pull request and push. Pull request runs execute on ephemeral GitHub-hosted runners (`ubuntu-latest`) so untrusted pull request code never runs on persistent self-hosted hosts; pushes to the tracked branch use the runner labels from `spec.ci.runner`. The workflow has read-only `contents` permission and does not persist checkout credentials.
+  - `.github/workflows/platform-upgrade-pr.yml` — runs on a weekly schedule or manual dispatch, executes `tachyk platform upgrade`, and opens a signed-off pull request when a newer catalog version is available. It reads the latest catalog version with `tachyk platform catalog --latest`, which prints only the version, passes the optional `target` dispatch input through an environment variable, and validates both values before use. `actions/checkout` is pinned to a commit SHA.
 - **GitLab CI**:
   - `.gitlab-ci.yml` (template at `templates/ci/gitlab/platform-gitlab-ci.yml`) — validates configuration, checks drift, and provides a scheduled/manual upgrade preview job.
 

@@ -263,3 +263,28 @@ async fn platform_rendered_manifests_apply_to_live_tachyk_api() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn platform_catalog_latest_prints_plain_version() {
+    let bin = env!("CARGO_BIN_EXE_tachyk");
+    let out = Command::new(bin)
+        .args(["platform", "catalog", "--latest"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text, "1.1.0\n");
+
+    let json = Command::new(bin)
+        .args(["platform", "catalog", "--json"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(v["latest"].as_str().unwrap(), text.trim());
+
+    let bad = Command::new(bin)
+        .args(["platform", "catalog", "--latest", "--json"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+}
