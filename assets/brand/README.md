@@ -51,4 +51,4 @@ The supplied files use RGB colors. CMYK values are approximate mathematical conv
 
 ## Trademark
 
-The tachyk name and logo are trademarks of the tachyk project. These logos are not licensed under the [Apache License, Version 2.0](../../LICENSE) that covers the project's code; see section 6 of that license. For permission to use the logo, contact [maintainers@tachyk.dev](mailto:maintainers@tachyk.dev).
+The tachyk™ name and logo are trademarks of Johann Helbling. These logos are not licensed under the [Apache License, Version 2.0](../../LICENSE) that covers the project's code; see section 6 of that license. See the [Trademark Policy](../../TRADEMARKS.md); for permission to use the logo, contact [licensing@tachyk.dev](mailto:licensing@tachyk.dev).
