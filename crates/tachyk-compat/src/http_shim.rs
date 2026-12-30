@@ -58,16 +58,10 @@ pub use crate::policy_resources::{
 };
 use crate::policy_resources::{
     apply_and_validate_limit_ranges, apply_and_validate_pvc_limit_ranges,
-<<<<<<< HEAD
     apply_pod_security_defaults, check_pod_eviction_allowed, check_resource_quota,
     check_resource_quota_with_existing, reconcile_pdbs_in_namespace, reconcile_resource_quotas,
-    record_pod_disruption, resolve_pod_priority, validate_pod_security_standards,
-=======
-    check_pod_eviction_allowed, check_resource_quota, check_resource_quota_with_existing,
-    reconcile_pdbs_in_namespace, reconcile_resource_quotas, record_pod_disruption,
-    resolve_pod_priority, validate_k8s_security_invariants, validate_mountable_secrets,
-    validate_pod_security_standards,
->>>>>>> origin/main
+    record_pod_disruption, resolve_pod_priority, validate_k8s_security_invariants,
+    validate_mountable_secrets, validate_pod_security_standards,
 };
 use crate::protobuf::decode_request_body;
 use crate::resources::{
