@@ -21,7 +21,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 aws-lc-rs = "1"
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 crc32fast = "1"
