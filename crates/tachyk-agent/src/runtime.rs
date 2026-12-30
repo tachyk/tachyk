@@ -1400,6 +1400,23 @@ fn linux_ns_setup_pre_exec(
         if child > 0 {
             // Intermediate process: wait for the workload (PID 1 in the new PID
             // namespace) and exit with its status.
+            //
+            // This process never execs, so close-on-exec does not drop file
+            // descriptors inherited from the agent. Inherited pipe ends keep
+            // another process's stdin open after its owner closes it. Close
+            // every descriptor except stdio before waiting.
+            unsafe {
+                let rc = libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, 0);
+                if rc != 0 {
+                    let mut fd = 3;
+                    let max = libc::sysconf(libc::_SC_OPEN_MAX);
+                    let limit = if max > 3 { max as i32 } else { 1024 };
+                    while fd < limit {
+                        libc::close(fd);
+                        fd += 1;
+                    }
+                }
+            }
             loop {
                 let mut status: libc::c_int = 0;
                 let rc = unsafe { libc::waitpid(child, &mut status, 0) };

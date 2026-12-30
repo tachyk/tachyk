@@ -8,6 +8,8 @@ All notable changes are documented here. Format follows
 
 ### Fixed
 
+- **Linux namespace intermediate process file descriptors**: The intermediate process created for a Linux user and PID namespace now closes inherited file descriptors other than stdio. Because that process never execs, close-on-exec did not drop them, so it could keep another process's stdin pipe open and make process exit observation unreliable.
+
 - **Leftover pod network namespaces**: The node agent now removes builtin pod network namespaces that do not belong to a pod still assigned to the node, before it starts pods during reconciliation. Namespaces left behind after an agent restart could keep a pod IP that IPAM assigned again, so probes and pod-to-pod traffic intermittently reached the leftover namespace.
 
 - **Automatic pod MTU for overlay networks**: Pod interfaces, veth pairs, and `tachyk-br0` now use the MTU of the uplink toward overlay peers minus the VXLAN or WireGuard encapsulation overhead for IPv4 or IPv6, instead of a fixed pod MTU. The agent logs its decision. Override it with `tachyk agent` / `tachyk join` `--pod-mtu` and `--overlay-mtu`. `tachyk doctor` warns when the pod or overlay MTU plus overhead exceeds the uplink MTU. The Terraform/OpenTofu modules expose the same overrides as `pod_mtu` and `overlay_mtu`. See [Networking](docs/networking.md#pod-and-overlay-mtu) and [Deploying on OpenStack](docs/openstack.md).
