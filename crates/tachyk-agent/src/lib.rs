@@ -691,6 +691,7 @@ impl NodeAgent {
         let mut live_keys = std::collections::HashSet::new();
         let mut desired_keys = std::collections::HashSet::new();
         let mut live_workdirs = std::collections::HashSet::new();
+        let mut node_pods = Vec::new();
         for entry in entries {
             let key = String::from_utf8_lossy(&entry.key).into_owned();
             if let Ok(pod) = Pod::decode(&entry.value)
@@ -701,13 +702,24 @@ impl NodeAgent {
                     &pod.namespace,
                     &pod.name,
                 ));
-                if matches!(
-                    pod.phase,
-                    PodPhase::Scheduled | PodPhase::Starting | PodPhase::Running
-                ) {
-                    desired_keys.insert(key.clone());
-                    self.ensure_pod_running(key, pod).await;
-                }
+                node_pods.push((key, pod));
+            }
+        }
+        // Drop leftover namespaces before IPAM assigns addresses to pods started below.
+        if self.use_builtin_pod_netns() {
+            let live = live_keys.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::pod_netns::sweep_orphaned_pod_netns(&live);
+            })
+            .await;
+        }
+        for (key, pod) in node_pods {
+            if matches!(
+                pod.phase,
+                PodPhase::Scheduled | PodPhase::Starting | PodPhase::Running
+            ) {
+                desired_keys.insert(key.clone());
+                self.ensure_pod_running(key, pod).await;
             }
         }
 
