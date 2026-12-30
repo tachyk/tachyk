@@ -342,6 +342,8 @@ cargo xtask changelog --check  # validate changelog fragments
 
 ## Documentation
 
+- [Security Posture Check (`tachyk doctor --security`)](docs/security/doctor-security.md) — automated cluster audit against tachyk secure-default rules with severity ratings
+
 ### Get started
 
 - Install tachyk and verify the download: [Installation](docs/installation.md) (Homebrew, Debian and RPM packages, Nix, and the Cosign-verified install script), or boot the [tachyk OS read-only UKI appliance](appliance/README.md).
