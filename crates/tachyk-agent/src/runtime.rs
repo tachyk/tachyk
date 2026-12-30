@@ -1880,9 +1880,6 @@ pub fn write_oci_config_with_template(
     )
 }
 
-/// Prepares an OCI bundle using the configured `ImageStoreMode` (`composefs`/`EROFS`
-/// with automatic fallback to `overlayfs`).
-
 /// Host uid/gid base used for pod user namespaces (hostUsers: false).
 const POD_USERNS_HOST_BASE: u32 = 100_000;
 const POD_USERNS_SIZE: u32 = 65_536;
@@ -2052,6 +2049,8 @@ fn pod_requests_host_users_false(pod: &Pod) -> bool {
         .is_some_and(|sc| sc.host_users == Some(false))
 }
 
+/// Prepares an OCI bundle using the configured `ImageStoreMode` (`composefs`/`EROFS`
+/// with automatic fallback to `overlayfs`).
 pub fn write_oci_config_with_template_and_store(
     work_root: &Path,
     workdir: &Path,
@@ -3479,6 +3478,7 @@ mod oci_tests {
         assert!(names.iter().any(|n| n == "mount"));
     }
 
+    #[test]
     fn oci_config_root_has_mounts_and_no_userns() {
         let pod = sample_pod(BTreeMap::new());
         let binds = vec!["/usr".to_string(), "/etc".to_string()];
