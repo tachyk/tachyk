@@ -15,7 +15,8 @@ for `tachyk` and provides instructions for running the official CNCF
 | Kubernetes Full Cluster E2E, 2026-12-28 | `hydrophone --kubeconfig ... --conformance` | **394 / 467 passed** (73 failed) |
 | Kubernetes Full Cluster E2E, 2026-12-29 | `hydrophone --kubeconfig ... --conformance` | **463 / 467 passed** (4 failed) |
 | Kubernetes Full Cluster E2E, 2026-12-30 | `hydrophone --kubeconfig ... --conformance` | **465 / 467 passed** (2 failed) |
-| Kubernetes Full Cluster E2E, 2026-12-30 (latest complete run) | `hydrophone --kubeconfig ... --conformance` | **461 / 467 passed** (6 failed) |
+| Kubernetes Full Cluster E2E, 2026-12-30 | `hydrophone --kubeconfig ... --conformance` | **461 / 467 passed** (6 failed) |
+| Kubernetes Full Cluster E2E, 2026-12-30 (latest complete run) | `hydrophone --kubeconfig ... --conformance` | **467 / 467 passed** (0 failed) |
 
 ### Recorded full-cluster runs
 
@@ -34,6 +35,7 @@ This block is generated from [conformance-history.json](conformance-history.json
 | 3 | 2026-12-29 19:59 to 21:39 | [`79d6b15625d2`](https://github.com/tachyk/tachyk/commit/79d6b15625d29da7c3ca42aff97b956141b92da4) | development build (0.5.0) | 3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay | 463 | 4 | 0 | 467 |
 | 4 | 2026-12-29 23:27 to 2026-12-30 01:05 | [`96a3d5cf8bef`](https://github.com/tachyk/tachyk/commit/96a3d5cf8bef9b2af39ea1bd21bf17250d4db194) | development build (0.5.0) | 3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay | 465 | 2 | 0 | 467 |
 | 5 | 2026-12-30 02:00 to 03:57 | [`22bca72a555e`](https://github.com/tachyk/tachyk/commit/22bca72a555e2c839210a12112847148a9f88368) | development build (0.5.0) | 3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay | 461 | 6 | 0 | 467 |
+| 6 | 2026-12-30 10:18 to 11:41 | [`53362dccabcd`](https://github.com/tachyk/tachyk/commit/53362dccabcddc1924bb444618cac11f98c7077c) | development build (0.5.0) | 3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay | 467 | 0 | 0 | 467 |
 
 <details>
 <summary>Run 3: 4 failed spec(s)</summary>
@@ -97,6 +99,15 @@ The two specs that failed on `96a3d5c` passed in this run. Six other specs faile
 An isolated rerun of those six on the same binary passed the two Projected
 PodCertificate specs and the two lifecycle hook specs, and failed the tcp:8080
 and GRPC liveness specs.
+
+
+The full run on 30 December 2026 tested commit
+[`53362dccabcddc1924bb444618cac11f98c7077c`](https://github.com/tachyk/tachyk/commit/53362dccabcddc1924bb444618cac11f98c7077c)
+from 10:18:27 to 11:41:41 UTC. The SHA-256 of the tested binary, verified on all
+three nodes, was
+`ad892d8301c417ba80f08df5ab9267827472feb84a9dba4b4c3695278d24606e`.
+All 467 conformance specs passed. This run is on main, not a release, and it is
+not CNCF-certified.
 
 Passing conformance specs is not CNCF certification; tachyk is not a
 CNCF-certified Kubernetes distribution.
