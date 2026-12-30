@@ -102,6 +102,8 @@ async fn platform_rendered_manifests_apply_to_live_tachyk_api() {
             &format!("127.0.0.1:{api_port}"),
             "--k8s-http",
             &format!("127.0.0.1:{k8s_port}"),
+            // Isolated loopback test server without TLS or authentication.
+            "--insecure-cleartext-http",
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())

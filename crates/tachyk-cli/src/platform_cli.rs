@@ -972,6 +972,97 @@ fn is_safe_repo_path(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
 }
 
+/// Characters allowed in values that are embedded in generated YAML, Markdown,
+/// or CI scripts. Excludes quotes, whitespace other than none, `#`, and control
+/// characters so a configuration value cannot terminate a scalar or start a new
+/// YAML node.
+fn is_safe_scalar(s: &str, extra: &[u8]) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') || extra.contains(&b)
+        })
+}
+
+fn is_safe_hostname(s: &str) -> bool {
+    is_safe_scalar(s, b"") && s.len() <= 253 && !s.starts_with('.') && !s.ends_with('.')
+}
+
+fn is_safe_email(s: &str) -> bool {
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.contains('@')
+        && local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'))
+        && is_safe_hostname(domain)
+}
+
+/// Retention durations such as `15d`, `168h`, or `360h0m0s`.
+fn is_safe_retention(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Cron expressions: digits and the operators `*`, `,`, `-`, `/`, separated by spaces.
+fn is_safe_cron(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b' ' | b'*' | b',' | b'-' | b'/'))
+}
+
+fn is_safe_bucket(s: &str) -> bool {
+    (3..=63).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+}
+
+/// Returns true when `rel` is a relative path that stays inside its base directory.
+fn is_confined_relative_path(rel: &str) -> bool {
+    let p = Path::new(rel);
+    !rel.is_empty()
+        && !rel.contains('\\')
+        && !rel.contains('\0')
+        && p.is_relative()
+        && p.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+}
+
+/// Refuses to write or delete through a symbolic link, or below a symbolic-link
+/// directory, so rendered output cannot escape the output directory.
+fn ensure_no_symlink_on_path(base: &Path, rel: &str) -> Result<(), Box<dyn Error>> {
+    if !is_confined_relative_path(rel) {
+        return Err(format!(
+            "refusing to write '{rel}': path is not confined to the output directory"
+        )
+        .into());
+    }
+    let mut current = base.to_path_buf();
+    if fs::symlink_metadata(&current).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "refusing to write into '{}': output directory is a symbolic link",
+            base.display()
+        )
+        .into());
+    }
+    for comp in Path::new(rel).components() {
+        current.push(comp);
+        if fs::symlink_metadata(&current).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "refusing to write '{}': '{}' is a symbolic link",
+                rel,
+                current.display()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn is_dns_label(s: &str) -> bool {
     if s.is_empty() || s.len() > 63 {
         return false;
@@ -1008,6 +1099,20 @@ pub fn validate_config(cfg: &PlatformConfig) -> Vec<String> {
     }
     if cfg.spec.gitops.repo_url.trim().is_empty() {
         errs.push("spec.gitops.repoUrl must not be empty".into());
+    } else if !is_safe_scalar(&cfg.spec.gitops.repo_url, b":/@+~") {
+        errs.push(
+            "spec.gitops.repoUrl may only contain letters, digits, and '.', '_', '-', ':', '/', '@', '+', '~'"
+                .into(),
+        );
+    }
+    let prefix = cfg.spec.gitops.path_prefix.trim();
+    if !(prefix.is_empty() || prefix == "." || is_safe_repo_path(prefix.trim_matches('/')))
+        || prefix.starts_with('/')
+    {
+        errs.push(format!(
+            "spec.gitops.pathPrefix '{}' must be '.' or a relative path of letters, digits, '.', '_', '-', and '/' without '..'",
+            cfg.spec.gitops.path_prefix
+        ));
     }
     if cfg.spec.gitops.branch.trim().is_empty() {
         errs.push("spec.gitops.branch must not be empty".into());
@@ -1090,6 +1195,10 @@ pub fn validate_config(cfg: &PlatformConfig) -> Vec<String> {
         }
         if target.destination_server.trim().is_empty() {
             errs.push(format!("{prefix}.destinationServer must not be empty"));
+        } else if !is_safe_scalar(&target.destination_server, b":/@+~") {
+            errs.push(format!(
+                "{prefix}.destinationServer may only contain letters, digits, and '.', '_', '-', ':', '/', '@', '+', '~'"
+            ));
         }
         if let Some(ver) = &target.package_version
             && lookup_catalog(ver).is_none()
@@ -1121,15 +1230,32 @@ fn validate_gateway(prefix: &str, gw: &GatewayConfig, errs: &mut Vec<String>) {
             gw.gateway_class_name
         ));
     }
-    if gw.enabled && gw.acme.enabled && !gw.acme.email.contains('@') {
+    if gw.enabled && gw.acme.enabled && !is_safe_email(&gw.acme.email) {
         errs.push(format!(
-            "{prefix}.acme.email '{}' must be a valid email address",
+            "{prefix}.acme.email '{}' must be a valid email address without quotes or whitespace",
             gw.acme.email
         ));
     }
     if gw.enabled && gw.ui.enabled {
         if gw.ui.hostname.trim().is_empty() {
             errs.push(format!("{prefix}.ui.hostname must not be empty"));
+        } else if !is_safe_hostname(&gw.ui.hostname) {
+            errs.push(format!(
+                "{prefix}.ui.hostname '{}' must be a DNS hostname",
+                gw.ui.hostname
+            ));
+        }
+        if !is_dns_label(&gw.ui.service_name) {
+            errs.push(format!(
+                "{prefix}.ui.serviceName '{}' must be a valid DNS label",
+                gw.ui.service_name
+            ));
+        }
+        if !is_dns_label(&gw.ui.service_namespace) {
+            errs.push(format!(
+                "{prefix}.ui.serviceNamespace '{}' must be a valid DNS label",
+                gw.ui.service_namespace
+            ));
         }
         if gw.ui.service_port == 0 {
             errs.push(format!(
@@ -1164,7 +1290,39 @@ fn validate_components(prefix: &str, comp: &ComponentsConfig, errs: &mut Vec<Str
             comp.backups.namespace
         ));
     }
+    if !is_safe_retention(&comp.monitoring.retention) {
+        errs.push(format!(
+            "{prefix}.monitoring.retention '{}' must be an alphanumeric duration such as '15d'",
+            comp.monitoring.retention
+        ));
+    }
+    if !comp.monitoring.grafana_hostname.trim().is_empty()
+        && !is_safe_hostname(&comp.monitoring.grafana_hostname)
+    {
+        errs.push(format!(
+            "{prefix}.monitoring.grafanaHostname '{}' must be a DNS hostname",
+            comp.monitoring.grafana_hostname
+        ));
+    }
+    if !is_safe_retention(&comp.logging.retention) {
+        errs.push(format!(
+            "{prefix}.logging.retention '{}' must be an alphanumeric duration such as '168h'",
+            comp.logging.retention
+        ));
+    }
     if comp.backups.enabled {
+        if !is_safe_cron(&comp.backups.schedule) {
+            errs.push(format!(
+                "{prefix}.backups.schedule '{}' may only contain digits, spaces, and '*', ',', '-', '/'",
+                comp.backups.schedule
+            ));
+        }
+        if !is_safe_bucket(&comp.backups.bucket) {
+            errs.push(format!(
+                "{prefix}.backups.bucket '{}' must be a bucket name of lowercase letters, digits, '.', and '-'",
+                comp.backups.bucket
+            ));
+        }
         let fields = comp.backups.schedule.split_whitespace().count();
         if fields != 5 {
             errs.push(format!(
@@ -2237,6 +2395,9 @@ fn cmd_render(
 
     let mut written = 0usize;
     let mut unchanged = 0usize;
+    for rel in rendered.keys() {
+        ensure_no_symlink_on_path(output_dir, rel)?;
+    }
     for (rel, content) in &rendered {
         let full = output_dir.join(rel);
         if let Ok(existing) = fs::read_to_string(&full)
@@ -2293,6 +2454,8 @@ fn find_stale_managed_files(output_dir: &Path, rendered: &BTreeMap<String, Strin
     };
     lock.files
         .keys()
+        .filter(|path| is_confined_relative_path(path))
+        .filter(|path| ensure_no_symlink_on_path(output_dir, path).is_ok())
         .filter(|path| !rendered.contains_key(*path) && output_dir.join(path).exists())
         .cloned()
         .collect()
@@ -2806,5 +2969,149 @@ mod tests {
         assert!(errs.iter().any(|e| e.contains("configPath")));
         assert!(errs.iter().any(|e| e.contains("runner label")));
         assert!(errs.iter().any(|e| e.contains("gitops.branch")));
+    }
+
+    fn init_cfg(dir: &std::path::Path) -> (std::path::PathBuf, PlatformConfig) {
+        let cfg_path = dir.join("tachyk-platform.yaml");
+        cmd_init(
+            &cfg_path,
+            "sec-check",
+            GitOpsEngine::Argocd,
+            "production",
+            "https://github.com/acme/repo.git",
+            "1.0.0",
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+        let cfg = load_config(&cfg_path).unwrap();
+        (cfg_path, cfg)
+    }
+
+    #[test]
+    fn rejects_yaml_injection_and_path_escape_in_configuration() {
+        let dir = tempdir().unwrap();
+        let (_, base) = init_cfg(dir.path());
+        assert!(
+            validate_config(&base).is_empty(),
+            "{:?}",
+            validate_config(&base)
+        );
+
+        let mut cfg = base.clone();
+        cfg.spec.gitops.repo_url = "https://github.com/acme/repo.git'\n    - '*'\n  clusterResourceWhitelist:\n    - group: '*'"
+            .into();
+        assert!(validate_config(&cfg).iter().any(|e| e.contains("repoUrl")));
+
+        let mut cfg = base.clone();
+        cfg.spec.gitops.path_prefix = "../../outside".into();
+        assert!(
+            validate_config(&cfg)
+                .iter()
+                .any(|e| e.contains("pathPrefix"))
+        );
+
+        let mut cfg = base.clone();
+        cfg.spec.targets[0].destination_server =
+            "https://kubernetes.default.svc\n  syncPolicy: null".into();
+        assert!(
+            validate_config(&cfg)
+                .iter()
+                .any(|e| e.contains("destinationServer"))
+        );
+
+        let mut cfg = base.clone();
+        cfg.spec.defaults.components.monitoring.retention = "15d'\n  extra: true".into();
+        assert!(
+            validate_config(&cfg)
+                .iter()
+                .any(|e| e.contains("monitoring.retention"))
+        );
+
+        let mut cfg = base.clone();
+        cfg.spec.defaults.components.monitoring.grafana_hostname = "g.example.com'\n---".into();
+        assert!(
+            validate_config(&cfg)
+                .iter()
+                .any(|e| e.contains("grafanaHostname"))
+        );
+
+        let mut cfg = base.clone();
+        cfg.spec.defaults.gateway.acme.enabled = true;
+        cfg.spec.defaults.gateway.acme.email = "a@example.com'\n  evil: true".into();
+        assert!(
+            validate_config(&cfg)
+                .iter()
+                .any(|e| e.contains("acme.email"))
+        );
+
+        let mut cfg = base.clone();
+        cfg.spec.defaults.components.backups.enabled = true;
+        cfg.spec.defaults.components.backups.bucket = "b\n      evil: true".into();
+        assert!(
+            validate_config(&cfg)
+                .iter()
+                .any(|e| e.contains("backups.bucket"))
+        );
+        cfg.spec.defaults.components.backups.bucket = "tachyk-backups".into();
+        cfg.spec.defaults.components.backups.schedule = "0 2 * * '\n*".into();
+        assert!(
+            validate_config(&cfg)
+                .iter()
+                .any(|e| e.contains("backups.schedule"))
+        );
+    }
+
+    #[test]
+    fn render_refuses_symlinked_outputs_and_prune_ignores_escaping_lock_paths() {
+        let dir = tempdir().unwrap();
+        let (cfg_path, _) = init_cfg(dir.path());
+        let out = dir.path().join("out");
+        fs::create_dir_all(&out).unwrap();
+        let outside = dir.path().join("outside.txt");
+        fs::write(&outside, "keep\n").unwrap();
+
+        // A symlinked rendered file must not be overwritten through the link.
+        std::os::unix::fs::symlink(&outside, out.join("README.md")).unwrap();
+        let err = cmd_render(&cfg_path, &out, false, false, None, false).unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "keep\n");
+        fs::remove_file(out.join("README.md")).unwrap();
+
+        cmd_render(&cfg_path, &out, false, false, None, false).unwrap();
+
+        // A tampered lock file listing paths outside the output directory must not delete them.
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, "keep\n").unwrap();
+        let lock_path = out.join(LOCK_FILE_NAME);
+        let mut lock: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        let files = lock["files"].as_object_mut().unwrap();
+        files.insert(
+            "../victim.txt".into(),
+            serde_json::Value::String("x".into()),
+        );
+        files.insert(
+            victim.to_string_lossy().to_string(),
+            serde_json::Value::String("x".into()),
+        );
+        fs::write(&lock_path, serde_json::to_string(&lock).unwrap()).unwrap();
+        std::os::unix::fs::symlink(&victim, out.join("stale-link")).unwrap();
+        let mut lock: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        lock["files"]
+            .as_object_mut()
+            .unwrap()
+            .insert("stale-link".into(), serde_json::Value::String("x".into()));
+        fs::write(&lock_path, serde_json::to_string(&lock).unwrap()).unwrap();
+
+        cmd_render(&cfg_path, &out, false, true, None, false).unwrap();
+        assert!(
+            victim.exists(),
+            "prune deleted a file outside the output directory"
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
+        assert!(fs::symlink_metadata(out.join("stale-link")).is_ok());
     }
 }

@@ -15,7 +15,7 @@ Every built-in package catalog version pins tested Helm chart versions from the 
 | Policies | `kyverno` + baseline `ClusterPolicy` rules | Disallow privileged containers and require memory limits in `audit` or `enforce` mode |
 | Backups (optional) | `velero` | Off by default; enable per fleet or per target with cron schedule and retention days |
 | Ingress & TLS | Built-in tachyk [Gateway API + ACME](gateway-api-acme.md) | Uses `gateway.networking.k8s.io/v1` (`tachyk.dev/gateway-controller`) with automatic ACME TLS; no Traefik or cert-manager defaults |
-| Web UI | `tachyk ui` | Optional `HTTPRoute` exposing `tachyk ui` through the platform Gateway |
+| Web UI | tachyk web UI | Optional `HTTPRoute` exposing the tachyk web UI through the platform Gateway |
 
 List built-in catalog versions and pinned chart revisions:
 
@@ -58,6 +58,10 @@ tachyk platform render --config tachyk-platform.yaml --output ./platform-gitops 
 ```
 
 Use `--prune` on `tachyk platform render` to remove files previously listed in `platform-lock.json` that are no longer part of the rendered output.
+
+### Input and Output Safety
+
+`tachyk platform validate` rejects configuration values that could change the structure of rendered files: repository URLs, destination servers, hostnames, ACME email addresses, retention values, backup schedules, and bucket names must not contain quotes, line breaks, or other YAML control characters, and `spec.gitops.pathPrefix` must stay inside the repository. `tachyk platform render` refuses to write through symbolic links, and `--prune` never deletes files outside the output directory or through symbolic links, even if `platform-lock.json` was modified.
 
 ## Repository Layout
 
