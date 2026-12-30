@@ -87,15 +87,52 @@ impl VaultTransitConfig {
                     .into(),
             ));
         }
-        if let Some(host) = parsed.host_str() {
-            // Block cloud metadata service SSRF targets.
-            if host == "169.254.169.254" || host.eq_ignore_ascii_case("metadata.google.internal") {
-                return Err(EncryptionError::KmsProvider(format!(
-                    "refusing Vault address pointing to metadata endpoint '{host}'"
-                )));
-            }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(EncryptionError::KmsProvider(
+                "Vault address must not contain userinfo credentials".into(),
+            ));
+        }
+        let host = parsed.host_str().ok_or_else(|| {
+            EncryptionError::KmsProvider("Vault address must include a host".into())
+        })?;
+        if is_metadata_or_link_local(host) {
+            return Err(EncryptionError::KmsProvider(format!(
+                "refusing Vault address pointing to metadata or link-local endpoint '{host}'"
+            )));
+        }
+        if scheme == "http" && !is_loopback_host(host) {
+            return Err(EncryptionError::KmsProvider(
+                "allow_insecure_http only permits loopback Vault addresses".into(),
+            ));
         }
         Ok(parsed)
+    }
+}
+
+/// Returns true for cloud metadata service names and link-local addresses
+/// (IPv4 169.254.0.0/16, IPv6 fe80::/10, AWS IPv6 IMDS fd00:ec2::254).
+fn is_metadata_or_link_local(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    match h.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_link_local() || ip.is_unspecified(),
+        Ok(std::net::IpAddr::V6(ip)) => {
+            (ip.segments()[0] & 0xffc0) == 0xfe80
+                || ip == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                || ip.is_unspecified()
+                || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
+        }
+        Err(_) => {
+            let d = h.trim_end_matches('.').to_ascii_lowercase();
+            d == "metadata.google.internal" || d == "metadata" || d == "instance-data"
+        }
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    match h.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => h.eq_ignore_ascii_case("localhost"),
     }
 }
 
@@ -152,7 +189,10 @@ impl VaultTransitKmsProvider {
     pub fn new(cfg: VaultTransitConfig) -> Result<Self, EncryptionError> {
         let parsed = cfg.validate()?;
         let base_url = parsed.as_str().trim_end_matches('/').to_string();
-        let mut builder = reqwest::Client::builder().timeout(cfg.timeout);
+        // Never follow redirects: a redirect could forward X-Vault-Token to another host.
+        let mut builder = reqwest::Client::builder()
+            .timeout(cfg.timeout)
+            .redirect(reqwest::redirect::Policy::none());
         if let Some(pem) = &cfg.ca_cert_pem {
             let cert = reqwest::Certificate::from_pem(pem)
                 .map_err(|e| EncryptionError::KmsProvider(format!("invalid Vault CA PEM: {e}")))?;
@@ -396,6 +436,25 @@ mod tests {
         let mut imds = VaultTransitConfig::new("https://169.254.169.254", "s.tok", "k1");
         imds.allow_insecure_http = true;
         assert!(imds.validate().is_err(), "IMDS target must be rejected");
+
+        for bad in [
+            "https://169.254.170.2",
+            "https://[fe80::1]",
+            "https://[fd00:ec2::254]",
+            "https://metadata.google.internal.",
+            "https://user:pw@vault.example.com",
+        ] {
+            let cfg = VaultTransitConfig::new(bad, "s.tok", "k1");
+            assert!(cfg.validate().is_err(), "{bad} must be rejected");
+        }
+
+        let mut remote_http =
+            VaultTransitConfig::new("http://vault.example.com:8200", "s.tok", "k1");
+        remote_http.allow_insecure_http = true;
+        assert!(
+            remote_http.validate().is_err(),
+            "insecure HTTP must be limited to loopback"
+        );
     }
 
     #[test]

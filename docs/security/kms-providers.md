@@ -7,7 +7,7 @@ On top of tachyk's envelope encryption for Kubernetes Secrets at rest (`LocalKek
 `VaultTransitKmsProvider` implements `KmsProvider` against HashiCorp Vault's Transit Secrets Engine (`/v1/<mount>/encrypt/<key>` and `/v1/<mount>/decrypt/<key>`):
 
 - **AAD Binding**: Envelope AAD (resource key, provider, key ID, cipher) is passed as Vault Transit `context` so wrapped DEKs cannot be transplanted across secrets or namespaces.
-- **Transport Security**: Enforces `https://` by default with optional custom CA PEM bundle (`ca_cert_pem`) and blocks cloud metadata SSRF targets (`169.254.169.254`, `metadata.google.internal`).
+- **Transport Security**: Enforces `https://` by default with optional custom CA PEM bundle (`ca_cert_pem`) never follows HTTP redirects (so `X-Vault-Token` cannot leak to another host), rejects userinfo in the address, limits `allow_insecure_http` to loopback addresses, and blocks cloud metadata and link-local SSRF targets (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `metadata.google.internal`).
 - **Health Checks**: Probes `/v1/sys/health` and reports KMS v2 status.
 
 ## PKCS#11 / HSM (`--features kms-pkcs11`)
