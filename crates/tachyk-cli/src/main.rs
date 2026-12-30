@@ -250,6 +250,9 @@ enum Commands {
         /// Path to a 256-bit local KEK file for envelope encryption of Kubernetes Secrets at rest.
         #[arg(long, env = "TACHYK_SECRETS_ENCRYPTION_KEY_FILE")]
         secrets_encryption_key_file: Option<PathBuf>,
+        /// Disable default at-rest encryption of Kubernetes Secrets (insecure; emits a warning and fails tachyk doctor).
+        #[arg(long, default_value_t = false)]
+        insecure_plaintext_secrets: bool,
         /// Custom S3-compatible endpoint URL for scheduled cluster backups (AWS S3, R2, Hetzner, Scaleway, MinIO).
         #[arg(long, env = "TACHYK_S3_BACKUP_ENDPOINT")]
         s3_backup_endpoint: Option<String>,
@@ -1290,6 +1293,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             wg_relay_addr,
             encryption_provider_config,
             secrets_encryption_key_file,
+            insecure_plaintext_secrets,
             s3_backup_endpoint,
             s3_backup_bucket,
             s3_backup_region,
@@ -1447,11 +1451,27 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 kms,
                 ..tachyk_wal::WalConfig::default()
             };
-            let secrets_encryptor = tachyk_security::SecretsEncryptor::from_cli_opts(
-                encryption_provider_config.as_deref(),
-                secrets_encryption_key_file.as_deref(),
-            )?
-            .map(Arc::new);
+            let (secrets_encryptor_opt, auto_secrets_key_path) =
+                tachyk_security::SecretsEncryptor::from_cli_opts_or_default(
+                    encryption_provider_config.as_deref(),
+                    secrets_encryption_key_file.as_deref(),
+                    &cli.data_dir,
+                    insecure_plaintext_secrets,
+                )?;
+            if insecure_plaintext_secrets
+                && encryption_provider_config.is_none()
+                && secrets_encryption_key_file.is_none()
+            {
+                eprintln!(
+                    "WARNING: --insecure-plaintext-secrets is set; Kubernetes Secrets will be stored in plaintext at rest"
+                );
+            } else if let Some(ref kp) = auto_secrets_key_path {
+                eprintln!(
+                    "secrets encryption at rest enabled by default (key file: {})",
+                    kp.display()
+                );
+            }
+            let secrets_encryptor = secrets_encryptor_opt.map(Arc::new);
             let cfg = StoreConfig {
                 wal: wal_cfg,
                 keep_history: !no_history,
