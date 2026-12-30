@@ -7,6 +7,7 @@ All notable changes are documented here. Format follows
 ## [Unreleased]
 
 ### Security
+- Add short-lived certificate auto-renewal presets (`AutoRenewConfig::for_serving`, `for_node`, `for_client`) and single-use, time-limited join tokens (`JoinTokenStore`, 24h default TTL, SHA-256-only `0600` persistence, atomic single-use consumption).
 - Harden container volume `subPath` resolution (`tachyk-agent`): reject symlink traversal and canonical escapes outside the volume root.
 - Harden admission webhook URL resolution (`tachyk-compat`): block metadata/link-local targets, control characters, and external cleartext HTTP endpoints.
 - Harden OCI registry mirror outbound requests (`tachyk-agent`): block metadata/link-local/userinfo URLs and external cleartext Bearer realms.

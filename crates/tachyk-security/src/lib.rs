@@ -3,6 +3,7 @@ pub mod ca_rotation;
 pub mod certs;
 pub mod encryption;
 pub mod fips;
+pub mod join_tokens;
 pub mod ktls;
 pub mod oidc;
 pub mod rbac;
@@ -40,6 +41,10 @@ pub use fips::{
     active_protocol_versions, check_algorithm_allowed, check_algorithm_fips_strict,
     fips_crypto_provider, fips_status, validate_fips_startup,
 };
+pub use join_tokens::{
+    ConsumedJoinToken, DEFAULT_JOIN_TOKEN_TTL, IssuedJoinToken, JOIN_TOKEN_PREFIX, JoinTokenError,
+    JoinTokenRecord, JoinTokenStore,
+};
 pub use ktls::{
     AcceptedTlsStream, CorkStream, KtlsCapabilities, KtlsComponent, KtlsMetricsSnapshot, KtlsMode,
     MaybeKtlsClientStream, MaybeKtlsServerStream, accept_maybe_ktls, connect_maybe_ktls,
@@ -52,7 +57,9 @@ pub use oidc::{
 };
 pub use rbac::{PolicyRule, RbacEngine, Role, RoleBinding, Verb};
 pub use rotation::{
-    AutoRenewConfig, CertRotator, ReloadableCertResolver, ReloadableClientCertVerifier,
+    AutoRenewConfig, CertRotator, DEFAULT_CLIENT_CERT_RENEW_BEFORE, DEFAULT_CLIENT_CERT_TTL,
+    DEFAULT_NODE_CERT_RENEW_BEFORE, DEFAULT_NODE_CERT_TTL, DEFAULT_SERVING_CERT_RENEW_BEFORE,
+    DEFAULT_SERVING_CERT_TTL, ReloadableCertResolver, ReloadableClientCertVerifier,
     ReloadableServerCertVerifier, build_reloadable_client_tls_config,
     build_reloadable_optional_mtls_server_tls_config, build_reloadable_server_tls_config,
 };

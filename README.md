@@ -342,6 +342,8 @@ cargo xtask changelog --check  # validate changelog fragments
 
 ## Documentation
 
+- [Short-Lived Credentials and Join Tokens](docs/security/short-lived-credentials.md) — auto-rotating node/client/serving certificates and single-use 24h join tokens
+
 ### Get started
 
 - Install tachyk and verify the download: [Installation](docs/installation.md) (Homebrew, Debian and RPM packages, Nix, and the Cosign-verified install script), or boot the [tachyk OS read-only UKI appliance](appliance/README.md).

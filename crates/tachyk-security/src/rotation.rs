@@ -54,6 +54,80 @@ pub struct AutoRenewConfig {
     pub client_auth: bool,
 }
 
+/// Default short-lived serving certificate TTL (7 days).
+pub const DEFAULT_SERVING_CERT_TTL: Duration = Duration::from_secs(7 * 86_400);
+/// Default renewal lead time for serving certificates (2 days before expiry).
+pub const DEFAULT_SERVING_CERT_RENEW_BEFORE: Duration = Duration::from_secs(2 * 86_400);
+/// Default short-lived node certificate TTL (24 hours).
+pub const DEFAULT_NODE_CERT_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Default renewal lead time for node certificates (6 hours before expiry).
+pub const DEFAULT_NODE_CERT_RENEW_BEFORE: Duration = Duration::from_secs(6 * 3600);
+/// Default short-lived client certificate TTL (24 hours).
+pub const DEFAULT_CLIENT_CERT_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Default renewal lead time for client certificates (6 hours before expiry).
+pub const DEFAULT_CLIENT_CERT_RENEW_BEFORE: Duration = Duration::from_secs(6 * 3600);
+
+impl AutoRenewConfig {
+    /// Short-lived serving certificate preset (7-day TTL, auto-renews 2 days before expiry).
+    pub fn for_serving(
+        ca_dir: impl Into<PathBuf>,
+        common_name: impl Into<String>,
+        dns_sans: Vec<String>,
+        ip_sans: Vec<IpAddr>,
+    ) -> Self {
+        Self {
+            ca_dir: ca_dir.into(),
+            common_name: common_name.into(),
+            role: None,
+            dns_sans,
+            ip_sans,
+            validity: DEFAULT_SERVING_CERT_TTL,
+            renew_before: DEFAULT_SERVING_CERT_RENEW_BEFORE,
+            server_auth: true,
+            client_auth: false,
+        }
+    }
+
+    /// Short-lived node certificate preset (24-hour TTL, auto-renews 6 hours before expiry).
+    pub fn for_node(
+        ca_dir: impl Into<PathBuf>,
+        node_name: impl Into<String>,
+        ip_sans: Vec<IpAddr>,
+    ) -> Self {
+        let name = node_name.into();
+        Self {
+            ca_dir: ca_dir.into(),
+            common_name: format!("system:node:{name}"),
+            role: Some("system:nodes".to_string()),
+            dns_sans: vec![name],
+            ip_sans,
+            validity: DEFAULT_NODE_CERT_TTL,
+            renew_before: DEFAULT_NODE_CERT_RENEW_BEFORE,
+            server_auth: true,
+            client_auth: true,
+        }
+    }
+
+    /// Short-lived client certificate preset (24-hour TTL, auto-renews 6 hours before expiry).
+    pub fn for_client(
+        ca_dir: impl Into<PathBuf>,
+        subject: impl Into<String>,
+        role: Option<String>,
+    ) -> Self {
+        Self {
+            ca_dir: ca_dir.into(),
+            common_name: subject.into(),
+            role,
+            dns_sans: Vec::new(),
+            ip_sans: Vec::new(),
+            validity: DEFAULT_CLIENT_CERT_TTL,
+            renew_before: DEFAULT_CLIENT_CERT_RENEW_BEFORE,
+            server_auth: false,
+            client_auth: true,
+        }
+    }
+}
+
 trait TrustBundleReloader: Send + Sync {
     fn reload_bundle(&self) -> Result<bool, SecurityError>;
     fn bundle_generation(&self) -> u64;
