@@ -26,7 +26,9 @@ serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true
 sha2.workspace = true
+regex = "1"
 thiserror.workspace = true
+x509-parser = "0.18"
 tokio.workspace = true
 tokio-rustls.workspace = true
 

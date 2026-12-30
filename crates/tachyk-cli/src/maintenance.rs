@@ -14,7 +14,8 @@
 //! recorded in the cluster store and as a Kubernetes Event.
 
 use crate::upgrade::{
-    StagedUpgradeConfig, UpgradePhase, compute_file_sha256, execute_staged_upgrade,
+    StagedUpgradeConfig, SupplyChainCheck, UpgradePhase, compute_file_sha256,
+    execute_staged_upgrade,
 };
 use clap::{Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -1092,11 +1093,28 @@ pub async fn download_verified_release(
     source: &str,
     release: &Release,
     work_dir: &Path,
-) -> Result<(PathBuf, String, String), String> {
+) -> Result<(PathBuf, String, String, String), String> {
     fs::create_dir_all(work_dir).map_err(|e| format!("create {}: {e}", work_dir.display()))?;
     let asset = platform_asset(&release.tag);
     let sums_name = checksum_file_name();
     let sums = fetch_source_file(source, &format!("{}/{sums_name}", release.tag)).await?;
+    let sums_bundle = fetch_source_file(
+        source,
+        &format!("{}/{sums_name}.sigstore.json", release.tag),
+    )
+    .await
+    .map_err(|e| format!("missing Cosign/Sigstore bundle for {sums_name}: {e}"))?;
+    let sums_path = work_dir.join(sums_name);
+    let sums_bundle_path = work_dir.join(format!("{sums_name}.sigstore.json"));
+    fs::write(&sums_path, &sums).map_err(|e| format!("write {}: {e}", sums_path.display()))?;
+    fs::write(&sums_bundle_path, &sums_bundle)
+        .map_err(|e| format!("write {}: {e}", sums_bundle_path.display()))?;
+    let verified_sums = tachyk_security::verify_sigstore_bundle(
+        &sums_path,
+        &sums_bundle_path,
+        &tachyk_security::VerifyPolicy::default(),
+    )
+    .map_err(|e| format!("Sigstore verification failed for {sums_name}: {e}"))?;
     let sums_text = String::from_utf8_lossy(&sums).to_string();
     let expected = lookup_checksum(&sums_text, &asset)
         .ok_or_else(|| format!("{sums_name} of {} has no entry for {asset}", release.tag))?;
@@ -1147,7 +1165,7 @@ pub async fn download_verified_release(
             .map_err(|e| format!("chmod {}: {e}", bin_path.display()))?;
     }
     let (_, bin_sha) = compute_file_sha256(&bin_path)?;
-    Ok((bin_path, bin_sha, actual))
+    Ok((bin_path, bin_sha, actual, verified_sums.identity))
 }
 
 // ---------------------------------------------------------------------------
@@ -1486,12 +1504,16 @@ async fn evaluate_once(
             message: format!("release verification failed: {e}"),
             window_start_unix_secs: window_start.map(|v| v as u64),
         },
-        Ok((binary, bin_sha, archive_sha)) => {
+        Ok((binary, bin_sha, archive_sha, verified_identity)) => {
             let upgrade_cfg = StagedUpgradeConfig {
                 current_version: current.to_string(),
                 target_version: target.to_string(),
                 binary,
                 expected_sha256: Some(bin_sha),
+                supply_chain: SupplyChainCheck::VerifiedSignedArchive {
+                    archive_sha256: archive_sha.clone(),
+                    identity: verified_identity,
+                },
                 endpoints: opts.endpoints.clone(),
                 install_path: opts.install_path.clone(),
                 state_dir: opts.data_dir.join("upgrade"),

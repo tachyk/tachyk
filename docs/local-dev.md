@@ -76,7 +76,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install tachyk
-        run: curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/install.sh | sh
+        run: curl -fsSL https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh | sh
       - name: Start ephemeral local cluster with test manifests
         run: |
           tachyk dev up \

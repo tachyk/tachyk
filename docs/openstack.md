@@ -102,7 +102,7 @@ Mount the volume before starting tachyk. Add `RequiresMountsFor=/var/lib/tachyk`
 Install tachyk as described in [Installation](installation.md), then record the VM's private address:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/packaging/install.sh | sudo sh
+curl -fsSL https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh | sudo sh
 NODE_IP=$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -n1)
 echo "$NODE_IP"
 ```
@@ -201,7 +201,7 @@ write_files:
       WantedBy=multi-user.target
 
 runcmd:
-  - [sh, -c, "curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/packaging/install.sh | sh"]
+  - [sh, -c, "curl -fsSL https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh | sh"]
   - [systemctl, daemon-reload]
   - [systemctl, enable, --now, tachyk-agent]
 ```

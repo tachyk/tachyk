@@ -211,7 +211,15 @@ In a separate single-core `BPF_PROG_TEST_RUN` microbenchmark on a dedicated-CPU 
 ## Quickstart
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/install.sh | sh
+# Download and verify the signed release installer (Cosign verification is on by default):
+curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh
+curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh.sigstore.json
+cosign verify-blob \
+  --bundle install.sh.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v.+$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  install.sh
+sh install.sh --version v0.5.0
 ```
 
 Other installation methods, including Homebrew, Debian and RPM packages, Nix,

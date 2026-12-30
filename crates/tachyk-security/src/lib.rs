@@ -9,6 +9,7 @@ pub mod rbac;
 pub mod rotation;
 pub mod secret_signing;
 pub mod spiffe;
+pub mod supply_chain;
 
 pub use audit::AuditLogger;
 pub use ca_rotation::{
@@ -64,4 +65,11 @@ pub use spiffe::{
     X509Svid, build_spiffe_mtls_client_config, build_spiffe_mtls_server_config,
     extract_spiffe_id_from_der, parse_spiffe_duration, validate_trust_domain,
     verify_jwt_svid_against_bundle, verify_peer_spiffe_id,
+};
+
+pub use supply_chain::{
+    BundleVerificationSummary, DEFAULT_OIDC_ISSUER, DEFAULT_RELEASE_IDENTITY_REGEXP,
+    ProvenanceVerificationSummary, SIGSTORE_PUBLIC_GOOD_TRUSTED_ROOT_JSON, SupplyChainError,
+    SupplyChainVerificationReport, VerifyPolicy, VerifyRequest, compute_sha256,
+    verify_artifact_supply_chain, verify_sigstore_bundle, verify_slsa_provenance,
 };

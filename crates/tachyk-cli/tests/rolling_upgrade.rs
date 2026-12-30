@@ -9,9 +9,9 @@ use std::time::Duration;
 use tachyk_api::{Client, Endpoint, Server};
 use tachyk_cli::upgrade::{
     ClusterTopology, FindingSeverity, NodeProbe, ParsedClusterStatus, PreflightReport,
-    PreflightSnapshot, PreflightThresholds, StagedUpgradeConfig, StepRole, UPGRADE_TAINT_KEY,
-    UpgradePhase, UpgradePlan, UpgradeState, build_upgrade_plan_with_cells, compute_file_sha256,
-    evaluate_disk_space, evaluate_preflight, execute_staged_upgrade,
+    PreflightSnapshot, PreflightThresholds, StagedUpgradeConfig, StepRole, SupplyChainCheck,
+    UPGRADE_TAINT_KEY, UpgradePhase, UpgradePlan, UpgradeState, build_upgrade_plan_with_cells,
+    compute_file_sha256, evaluate_disk_space, evaluate_preflight, execute_staged_upgrade,
 };
 use tachyk_raft::{PeerConfig, RaftConfig, RaftNode, Role};
 use tachyk_scheduler::{Node, Pod, PodPhase, node_key, now_ns, pod_key};
@@ -310,6 +310,7 @@ async fn three_node_ha_rolling_upgrade_zero_downtime() {
         current_version: "0.3.0".to_string(),
         target_version: "0.4.0".to_string(),
         binary: target_bin.clone(),
+        supply_chain: SupplyChainCheck::InsecureSkipVerify,
         expected_sha256: Some(target_sha.clone()),
         endpoints: endpoints.clone(),
         install_path: install_path.clone(),
@@ -453,6 +454,7 @@ async fn rolling_upgrade_automatic_rollback_on_unhealthy_target() {
         current_version: "0.3.0".to_string(),
         target_version: "0.4.0-bad".to_string(),
         binary: bad_bin.clone(),
+        supply_chain: SupplyChainCheck::InsecureSkipVerify,
         expected_sha256: None,
         endpoints: endpoints.clone(),
         install_path: install_path.clone(),
