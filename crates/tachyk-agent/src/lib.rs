@@ -1230,10 +1230,23 @@ impl NodeAgent {
     }
 
     async fn report_pod_status(&self, key: &str, pod: &Pod) {
-        if !self.pod_exists_in_store(key).await {
+        // The in-memory snapshot is captured when the container starts. The control
+        // plane may later rewrite projected files, including a signer-issued
+        // PodCertificate that replaces the bootstrap certificate. Writing the stale
+        // snapshot back would restore the bootstrap credential and break mTLS.
+        let Some(current_raw) = self.get_raw_kv(key).await else {
             return;
+        };
+        let mut merged = pod.clone();
+        if let Ok(current) = Pod::decode(&current_raw) {
+            merged = current;
+            merged.phase = pod.phase;
+            merged.runtime_status = pod.runtime_status.clone();
+            if pod.pod_ip.is_some() {
+                merged.pod_ip = pod.pod_ip.clone();
+            }
         }
-        let encoded = pod.encode();
+        let encoded = merged.encode();
         let mut guard = self.status_client.lock().await;
         if let Some(cli) = guard.as_mut() {
             if cli
