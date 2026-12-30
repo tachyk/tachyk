@@ -306,6 +306,7 @@ jobs:
     needs: [publish, publish-macos]
     if: always() && needs.publish.result == 'success'
     runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
+    environment: release
     permissions:
       contents: write
       id-token: write
