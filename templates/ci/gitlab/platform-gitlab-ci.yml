@@ -1,0 +1,18 @@
+stages:
+  - validate
+  - upgrade
+
+platform-validate:
+  stage: validate
+  script:
+    - tachyk platform validate --config tachyk-platform.yaml
+    - tachyk platform render --config tachyk-platform.yaml --output . --check
+
+platform-upgrade-check:
+  stage: upgrade
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+      when: manual
+  script:
+    - tachyk platform upgrade --config tachyk-platform.yaml --output . --dry-run

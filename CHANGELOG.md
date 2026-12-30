@@ -18,6 +18,7 @@ All notable changes are documented here. Format follows
   - **Migration**: Ensure the data directory has space for audit logs, or pass `--no-audit-log` if audit logging must stay disabled.
 
 ### Security
+- Add `tachyk doctor --security` (`--format text|json`, `--strict`) to audit running clusters against tachyk secure-default rules (insecure flags, cleartext listeners, `--k8s-http` TLS/auth, PSA default level, audit log, secrets encryption, Raft mTLS, Cells isolation, and key permissions) with severity ratings.
 
 - **Cell API authentication and pod mirroring hardening**: Cell HTTP APIs require bearer-token authentication by default, and host pod mirroring sanitizes privileged host fields (`hostNetwork`, `hostPID`, `hostIPC`, `hostPath`, `privileged`, dangerous capabilities, and `hostPort`).
 - **Playground API proxy quotas and strict CSP**: `tachyk playground serve` now enforces per-session `proxy_k8s` request rate limits (`--max-k8s-requests-per-minute`), total object quotas (`--max-objects-per-session`), and replica caps, and serves the playground UI with per-response CSP nonces without `'unsafe-inline'`.
