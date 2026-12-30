@@ -205,6 +205,7 @@ jobs:
             --data-dir "$RUNNER_TEMP/tachyk-api/data" \
             --listen 127.0.0.1:17443 \
             --k8s-http 127.0.0.1:16443 \
+            --insecure-cleartext-http \
             --rbac \
             --k8s-token ci-admin-token=admin \
             > "$RUNNER_TEMP/tachyk-api/serve.log" 2>&1 &
@@ -301,6 +302,7 @@ jobs:
             --data-dir "$RUNNER_TEMP/tachyk-posture/data" \
             --listen 127.0.0.1:17443 \
             --k8s-http 127.0.0.1:16443 \
+            --insecure-cleartext-http \
             > "$RUNNER_TEMP/tachyk-posture/serve.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/tachyk-posture/serve.pid"
           for _ in $(seq 1 60); do
