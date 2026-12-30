@@ -23,7 +23,7 @@ The Enterprise Edition currently includes the following:
 - **Enterprise platform packages**: signed, hardened LTS and FIPS package channels (SPDX SBOM, OpenVEX, backported fixes), staged multi-cluster rollouts with canary checks and automatic rollback, compliance profile packages (NIS2, SOC 2, ISO 27001), Enterprise component packages (runtime security, SAML/SCIM SSO, signed audit), and air-gapped offline bundles.
 - **Offline commercial licensing**: enterprise license verification without contacting an external service, and per-customer watermarks for enterprise builds.
 
-Some of these areas also have features in the open-source core, such as basic Cells, single sign-on, workload identity, audit streaming, GPU scheduling, disaster recovery, and core platform packages (`tachyk platform`). Those features remain part of the core under Apache-2.0.
+Some of these areas also have features in the open-source core, such as basic Cells, single sign-on, workload identity, audit streaming, GPU scheduling, disaster recovery, and core platform packages (the platform package commands). Those features remain part of the core under Apache-2.0.
 
 Commercial support and service level agreements are available under a separate agreement.
 

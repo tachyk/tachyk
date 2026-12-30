@@ -89,6 +89,14 @@ tachyk cert rotate-ca complete --cell alpha   # drop old CA once all clients hav
 tachyk kubeconfig              --cell alpha   # print or write the refreshed Cell kubeconfig
 ```
 
+## Security Defaults
+
+In builds from the current source, every Cell API server requires authentication and enforces RBAC. Each Cell has its own randomly generated admin token, stored in `pki/admin.token` with mode `0600`. A token for one Cell is not accepted by another Cell. Cells started with TLS require mutual TLS; use the kubeconfig exported by the Cell to connect.
+
+Before mirroring a Pod from a Cell into the host namespace, tachyk rejects Pods that violate the restricted Pod Security Standards. This includes host namespaces, host paths and other non-restricted volumes, privileged containers, privilege escalation, running as root, disallowed capabilities, host ports, and unsafe sysctls or SELinux options. If an existing mirrored Pod becomes invalid, tachyk removes its host copy.
+
+tachyk removes fields that target host nodes or use host identities, such as `nodeName`, `serviceAccountName`, and `hostAliases`. Mirrored containers cannot escalate privileges, all capabilities are dropped, and service account tokens are not mounted automatically. Managed host namespaces enforce `pod-security.kubernetes.io/enforce=restricted`.
+
 ## Enterprise Dedicated-Node Cells
 
 For regulated multi-tenant environments requiring hardware-level isolation, `tachyk Enterprise` extends Community Cells with **Dedicated-Node Cells** (`tachyk-cell-enterprise`):

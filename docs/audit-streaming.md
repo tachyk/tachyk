@@ -1,5 +1,7 @@
 # SIEM Audit Log Streaming
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 `tachyk` ships a pure-Rust Kubernetes `audit.k8s.io/v1` audit event pipeline and non-blocking SIEM streaming dispatcher built directly into the API server (`tachyk serve`).
 
 ## Architecture
@@ -25,7 +27,7 @@ Sends batched `audit.k8s.io/v1` `EventList` JSON payloads via HTTP `POST`.
 TACHYK_AUDIT_WEBHOOK_HMAC_KEY="replace-with-hmac-key" \
 TACHYK_AUDIT_WEBHOOK_BEARER_TOKEN="replace-with-ingest-token" \
 tachyk serve \
-  --k8s-http 0.0.0.0:6443 \
+  --k8s-http 0.0.0.0:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --audit-webhook-url https://siem.example.com/k8s/audit
 ```
 
@@ -39,7 +41,7 @@ Sends standard OTLP `/v1/logs` `ExportLogsServiceRequest` JSON payloads compatib
 ```bash
 TACHYK_AUDIT_OTLP_BEARER_TOKEN="replace-with-otlp-token" \
 tachyk serve \
-  --k8s-http 0.0.0.0:6443 \
+  --k8s-http 0.0.0.0:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --audit-otlp-endpoint https://otel-collector.example.com:4318
 ```
 
@@ -56,7 +58,7 @@ Objects are partitioned by UTC hour:
 AWS_ACCESS_KEY_ID="..." \
 AWS_SECRET_ACCESS_KEY="..." \
 tachyk serve \
-  --k8s-http 0.0.0.0:6443 \
+  --k8s-http 0.0.0.0:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
   --audit-s3-bucket cluster-audit-logs \
   --audit-s3-region eu-central-1 \
   --audit-s3-prefix prod-eu/audit \

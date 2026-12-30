@@ -1,5 +1,7 @@
 # Local Development and CI (`tachyk dev`)
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 `tachyk dev` boots a complete, isolated single-node Kubernetes API server, in-memory store, scheduler, and deployment reconciler directly as a native process on `127.0.0.1`. It requires no Docker daemon, no container-in-container image pulls, and no manual TLS or kubeconfig flags.
 
 ## Quickstart
@@ -115,11 +117,11 @@ To run the control plane manually with the Kubernetes HTTP shim enabled, apply m
 
 ```bash
 # Start the control plane with the kubectl/Helm HTTP shim enabled
-tachyk serve --listen 127.0.0.1:7443 --k8s-http 127.0.0.1:8080 --data-dir /tmp/tachyk-data
+tachyk serve --listen 127.0.0.1:7443 --k8s-http 127.0.0.1:8080 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt --data-dir /tmp/tachyk-data
 
 # Apply standard Kubernetes manifests directly or via kubectl
-tachyk apply -f deployment.yaml --addr 127.0.0.1:7443
-kubectl --server=http://127.0.0.1:8080 get pods -A
+tachyk apply -f deployment.yaml --addr 127.0.0.1:7443 --tls-ca /var/lib/tachyk/pki/ca.crt --tls-cert /var/lib/tachyk/pki/admin.crt --tls-key /var/lib/tachyk/pki/admin.key
+kubectl --server=https://127.0.0.1:8080 --certificate-authority=/var/lib/tachyk/pki/ca.crt --client-certificate=/var/lib/tachyk/pki/admin.crt --client-key=/var/lib/tachyk/pki/admin.key get pods -A
 
 # Run the built-in benchmark suite on your own hardware
 tachyk bench --data-dir /tmp/tachyk-bench

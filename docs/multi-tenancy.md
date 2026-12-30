@@ -1,5 +1,7 @@
 # Strict Multi-Tenancy Enforcement
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 `tachyk` provides native, admission-time multi-tenancy enforcement combining `LimitRange` defaulting and bounds validation, `ResourceQuota` hard limits and live `status.used` accounting, Kubernetes Pod Security Standards (PSS), cross-namespace DNS/Service and `NetworkPolicy` isolation, and one-command tenant scaffolding.
 
 ## Admission Pipeline Order
@@ -40,7 +42,7 @@ Violations are rejected with HTTP `403 Forbidden`.
 Start the control plane with cluster-wide strict multi-tenancy isolation:
 
 ```bash
-tachyk serve --k8s-http 0.0.0.0:6443 --multi-tenancy-isolation
+tachyk serve --k8s-http 0.0.0.0:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt --multi-tenancy-isolation
 ```
 
 Or opt in per namespace using a label or annotation:

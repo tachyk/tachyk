@@ -1,5 +1,7 @@
 # Grafana dashboards
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](../docs/security-and-compat.md#kubernetes-api-defaults).
+
 Grafana dashboards for the Prometheus series exported by `tachyk`.
 
 | File | Dashboard | Source |
@@ -33,13 +35,19 @@ curl -fsS -X POST -H "Authorization: Bearer $GRAFANA_TOKEN" \
 The Kubernetes HTTP shim serves `/metrics` on its listen address:
 
 ```sh
-tachyk serve --data-dir /var/lib/tachyk --k8s-http 127.0.0.1:6443
-curl -fsS http://127.0.0.1:6443/metrics
+tachyk serve --data-dir /var/lib/tachyk --k8s-http 127.0.0.1:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt
+curl -fsS --cacert /var/lib/tachyk/pki/ca.crt --cert /var/lib/tachyk/pki/admin.crt --key /var/lib/tachyk/pki/admin.key https://127.0.0.1:6443/metrics
 ```
 
 ```yaml
 scrape_configs:
   - job_name: tachyk-control-plane
+    scheme: https
+    tls_config:
+      ca_file: /var/lib/tachyk/pki/ca.crt
+      cert_file: /var/lib/tachyk/pki/admin.crt
+      key_file: /var/lib/tachyk/pki/admin.key
+      server_name: localhost
     static_configs:
       - targets: ['127.0.0.1:6443']
   - job_name: tachyk-agent

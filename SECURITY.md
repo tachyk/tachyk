@@ -33,6 +33,12 @@ installer.
 
 Pull-request workflows (`pull_request` / `pull_request_target`) run exclusively on ephemeral GitHub-hosted `ubuntu-latest` runners so untrusted code never executes on persistent build infrastructure. Trusted `push` builds on protected `main`, signed `v*` release tags (`release.yml`), and scheduled/maintainer-dispatched checks run on the isolated self-hosted Linux runner pool.
 
+## Kubernetes API and Cells Defaults
+
+In builds from the current source, `tachyk serve --k8s-http` requires TLS and authentication through RBAC or OIDC. The server ignores `X-Remote-User` and `X-Remote-Group` headers unless `--k8s-trust-proxy-headers` is set together with a TLS client CA for the authenticating reverse proxy. `--insecure-cleartext-http` disables the default requirement and is only for isolated local development and automated tests. See [Security and Kubernetes Compatibility](docs/security-and-compat.md#kubernetes-api-defaults).
+
+Every Cell API server requires authentication and enforces RBAC. Cells with TLS require mutual TLS. Pods mirrored from a Cell to the host cluster must meet the restricted Pod Security Standards. See [Cells](docs/cells.md#security-defaults).
+
 ## Verifying Release Signatures
 
 Every release tarball, `SHA256SUMS`, `SHA256SUMS-darwin`, the SPDX SBOM (`tachyk-<tag>-sbom.spdx.json`), the CycloneDX SBOM, and the SLSA provenance file (`tachyk-<version>.intoto.jsonl`) is signed with Sigstore Cosign using keyless GitHub Actions OIDC. Each file ships with a `<file>.sigstore.json` bundle. Tarballs and checksum files also carry GitHub SLSA build provenance attestations.

@@ -1,5 +1,7 @@
 # Service Discovery, DNS, Policy, Gateway API & eBPF Dataplane (`tachyk-net`)
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 ## 1. Overview & Target Metrics
 
 `tachyk-net` provides event-driven service discovery, an in-memory RFC 1035 UDP DNS server, an L4 TCP proxy, an eBPF `SOCKMAP`/`SK_MSG` zero-copy dataplane with userspace fallback, a Kubernetes `NetworkPolicy` rule engine, a Gateway API weighted HTTP router, and CNI/IPAM pod network plumbing.
@@ -94,7 +96,7 @@ When `--cni=external` is set on a node:
 
 ```bash
 # Control plane
-tachyk serve --listen 0.0.0.0:7443 --k8s-http 0.0.0.0:6443 --scheduler --cni=external
+tachyk serve --listen 0.0.0.0:7443 --k8s-http 0.0.0.0:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt --scheduler --cni=external
 
 # Worker node (uses /etc/cni/net.d and /opt/cni/bin by default)
 tachyk join --url 10.0.0.10:7443 --cni=external \
@@ -145,7 +147,7 @@ WireGuard auto-mesh builds on the existing WireGuard pod-CIDR overlay (`--overla
 
 ```bash
 # Control plane with WireGuard auto-mesh and optional NAT relay fallback
-tachyk serve --listen 0.0.0.0:7443 --k8s-http 0.0.0.0:6443 --scheduler \
+tachyk serve --listen 0.0.0.0:7443 --k8s-http 0.0.0.0:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt --scheduler \
   --wg-auto-mesh --wg-relay --wg-relay-addr 0.0.0.0:51821
 
 # Worker node joining with automatic local X25519 key generation and peer discovery

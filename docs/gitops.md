@@ -1,5 +1,7 @@
 # GitOps Compatibility (Argo CD, Flux, and Helm)
 
+The `--k8s-http` server examples on this page use mutual TLS and authentication. Create the certificates once in `/var/lib/tachyk/pki` or replace these paths with the certificates of your cluster. Connect Kubernetes clients over HTTPS with credentials, and give node agents and CLI clients the matching certificate options. See [Kubernetes API Defaults](security-and-compat.md#kubernetes-api-defaults).
+
 `tachyk`'s Kubernetes HTTP API server (`tachyk serve --k8s-http`) implements the API machinery primitives required by Argo CD, Flux, and Helm v3 controllers out of the box.
 
 ## Verified Kubernetes API Primitives
@@ -19,7 +21,7 @@
 Start `tachyk` with the Kubernetes HTTP API enabled:
 
 ```sh
-tachyk serve --data-dir /var/lib/tachyk --scheduler --k8s-http 0.0.0.0:6443
+tachyk serve --data-dir /var/lib/tachyk --scheduler --k8s-http 0.0.0.0:6443 --rbac --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt
 ```
 
 Install Argo CD using standard manifests with Server-Side Apply:
