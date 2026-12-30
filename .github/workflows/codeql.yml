@@ -17,9 +17,9 @@ concurrency:
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
-    # Untrusted pull_request workflows run on ephemeral GitHub-hosted runners
+    # Untrusted pull_request workflows run on ephemeral per-job Hetzner VMs
     # so they never execute on persistent self-hosted release hosts.
-    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '"ubuntu-latest"' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     permissions:
       actions: read
       contents: read

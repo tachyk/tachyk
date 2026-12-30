@@ -69,9 +69,9 @@ env:
 jobs:
   dependency-audit:
     name: Dependency audit (cargo-audit, cargo-deny)
-    # Untrusted pull_request workflows run on ephemeral GitHub-hosted runners
+    # Untrusted pull_request workflows run on ephemeral per-job Hetzner VMs
     # so they never execute on persistent self-hosted release hosts.
-    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '"ubuntu-latest"' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -112,9 +112,9 @@ jobs:
 
   fuzz-smoke:
     name: Fuzz smoke (cargo-fuzz)
-    # Untrusted pull_request workflows run on ephemeral GitHub-hosted runners
+    # Untrusted pull_request workflows run on ephemeral per-job Hetzner VMs
     # so they never execute on persistent self-hosted release hosts.
-    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '"ubuntu-latest"' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -158,9 +158,9 @@ jobs:
 
   hardening-regression:
     name: Hardening regression tests (RBAC, NetworkPolicy, Seccomp, Landlock, mTLS)
-    # Untrusted pull_request workflows run on ephemeral GitHub-hosted runners
+    # Untrusted pull_request workflows run on ephemeral per-job Hetzner VMs
     # so they never execute on persistent self-hosted release hosts.
-    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '"ubuntu-latest"' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     timeout-minutes: 40
     env:
       TACHYK_REQUIRE_SANDBOX: "1"
@@ -192,9 +192,9 @@ jobs:
 
   api-security:
     name: API contract and auth fuzzing (Schemathesis)
-    # Untrusted pull_request workflows run on ephemeral GitHub-hosted runners
+    # Untrusted pull_request workflows run on ephemeral per-job Hetzner VMs
     # so they never execute on persistent self-hosted release hosts.
-    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '"ubuntu-latest"' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -298,9 +298,9 @@ jobs:
 
   cluster-posture:
     name: Cluster posture (Kubescape, kube-bench)
-    # Untrusted pull_request workflows run on ephemeral GitHub-hosted runners
+    # Untrusted pull_request workflows run on ephemeral per-job Hetzner VMs
     # so they never execute on persistent self-hosted release hosts.
-    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '"ubuntu-latest"' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -1,3 +1,4 @@
 section: Security
 - Add required CI security gates (`.github/workflows/security-gates.yml`): pinned `zizmor` (`--persona=auditor`, SARIF) and `actionlint`, custom in-repo Semgrep rules with unit tests (`.semgrep/`), non-path-filtered `cargo-audit`/`cargo-deny`, scheduled and PR `Trivy` filesystem and container scans, and Rust attack regression tests (`cargo xtask security-tests`).
 - Fix workflow `cache-poisoning`, `template-injection`, and `excessive-permissions` findings across `.github/workflows/` and document CI security gates, trusted vs. untrusted runner isolation, and vulnerability triage SLAs in `SECURITY.md`.
+- Run all Linux CI jobs on Hetzner runners: trusted jobs use the persistent self-hosted pool, and pull request jobs use ephemeral per-job VMs. The macOS release build remains the only GitHub-hosted job.

@@ -83,22 +83,60 @@ fn check_workflow_runner_isolation(root: &Path) -> Result<String, String> {
                     || trimmed == "pull_request_target")
         });
 
-        if !has_pr_trigger {
-            continue;
-        }
-
-        for (idx, line) in text.lines().enumerate() {
+        let lines: Vec<&str> = text.lines().collect();
+        let is_job = |l: &&str| {
+            l.starts_with("  ")
+                && !l.starts_with("   ")
+                && !l.trim_start().starts_with('#')
+                && l.trim_end().ends_with(':')
+        };
+        for (idx, line) in lines.iter().enumerate() {
             let trimmed = line.trim();
-            if trimmed.starts_with('#') || !trimmed.starts_with("runs-on:") {
+            if trimmed.starts_with('#') {
                 continue;
             }
-            if !trimmed.contains("self-hosted") {
+            let runner_setting = trimmed.starts_with("runs-on:")
+                || trimmed.starts_with("runner:")
+                || trimmed.starts_with("- runner:");
+            if runner_setting
+                && (trimmed.contains("ubuntu")
+                    || trimmed.contains("windows")
+                    || trimmed.contains("macos"))
+            {
+                let job_start = lines[..idx].iter().rposition(is_job).unwrap_or(0);
+                let mac_release = fname == "release.yml"
+                    && lines
+                        .get(job_start)
+                        .is_some_and(|l| l.trim() == "build-macos:")
+                    && trimmed == "runs-on: macos-latest";
+                if !mac_release {
+                    violations.push(format!(
+                        "{fname}:{} -> GitHub-hosted runner is not allowed: {trimmed}",
+                        idx + 1
+                    ));
+                }
                 continue;
             }
-            let routes_pr_to_ephemeral = trimmed.contains("pull_request")
-                && trimmed.contains("pull_request_target")
-                && trimmed.contains("ubuntu-latest");
-            if !routes_pr_to_ephemeral {
+            if !has_pr_trigger
+                || !trimmed.starts_with("runs-on:")
+                || !trimmed.contains("self-hosted")
+            {
+                continue;
+            }
+            let runner = trimmed.split(" #").next().unwrap_or(trimmed).trim();
+            let job_start = lines[..idx].iter().rposition(is_job).unwrap_or(0);
+            let job_end = lines[idx + 1..]
+                .iter()
+                .position(is_job)
+                .map_or(lines.len(), |p| idx + 1 + p);
+            let ephemeral_only =
+                runner == "runs-on: [self-hosted, Linux, X64, hetzner, tachyk-ephemeral]";
+            let routes_pr_to_ephemeral = runner
+                == r#"runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }}"#;
+            let trusted_only = lines[job_start..job_end].contains(
+                &"    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')",
+            );
+            if !(ephemeral_only || routes_pr_to_ephemeral || trusted_only) {
                 violations.push(format!("{fname}:{} -> {trimmed}", idx + 1));
             }
         }

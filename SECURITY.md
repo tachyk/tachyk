@@ -31,7 +31,7 @@ installer.
 
 ## CI/CD Runner Isolation
 
-Pull-request workflows (`pull_request` / `pull_request_target`) run exclusively on ephemeral GitHub-hosted `ubuntu-latest` runners so untrusted code never executes on persistent build infrastructure. Trusted `push` builds on protected `main`, signed `v*` release tags (`release.yml`), and scheduled/maintainer-dispatched checks run on the isolated self-hosted Linux runner pool.
+Pull-request workflows (`pull_request` / `pull_request_target`) run exclusively on ephemeral per-job Hetzner VMs (`[self-hosted, Linux, X64, hetzner, tachyk-ephemeral]`) so untrusted code never executes on persistent build infrastructure. Trusted `push` builds on protected `main`, signed `v*` release tags (`release.yml`), and scheduled/maintainer-dispatched checks run on the isolated self-hosted Linux runner pool.
 
 ## Kubernetes API and Cells Defaults
 
@@ -87,7 +87,7 @@ Every pull request and push to `main` runs a non-path-filtered security gate wor
 
 ### Trusted vs. untrusted workflow split
 
-Untrusted `pull_request` and fork workflows never execute on persistent self-hosted runners and receive no repository secrets. All `pull_request` jobs run on ephemeral GitHub-hosted `ubuntu-latest` runners. Persistent self-hosted runners (`[self-hosted, Linux, X64, hetzner, tachyk]`) are reserved exclusively for trusted `push` to `main`, signed `v*` release tags, and scheduled or maintainer-dispatched workflows.
+Untrusted `pull_request` and fork workflows never execute on persistent self-hosted runners and receive no repository secrets. All `pull_request` jobs run on ephemeral per-job Hetzner VMs (`[self-hosted, Linux, X64, hetzner, tachyk-ephemeral]`). Persistent self-hosted runners (`[self-hosted, Linux, X64, hetzner, tachyk]`) are reserved exclusively for trusted `push` to `main`, signed `v*` release tags, and scheduled or maintainer-dispatched workflows. The only GitHub-hosted runner allowed is `macos-latest` for the macOS release build.
 
 ### Vulnerability triage SLAs
 
