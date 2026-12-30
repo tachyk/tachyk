@@ -21,7 +21,7 @@ curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/packaging/instal
 Pass options after `sh -s --` when the script is read from standard input:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/packaging/install.sh | sh -s -- --version v0.3.0 --verify-cosign --install-dir "$HOME/.local/bin"
+curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/packaging/install.sh | sh -s -- --version v0.5.0 --verify-cosign --install-dir "$HOME/.local/bin"
 ```
 
 | Option | Meaning |
@@ -142,9 +142,11 @@ Before tagging a release, preview the collected [changelog fragments](../changel
 version, and the Debian and RPM metadata from a release checksum file:
 
 ```sh
-cargo xtask render-packages --version v0.3.0 --checksums packaging/checksums.txt
+cargo xtask render-packages --version v0.5.0 --checksums packaging/checksums.txt
 cargo xtask packages-check
 ```
+
+After each published release, follow the [release documentation steps](maintenance/docs-update-matrix.md#recording-a-published-release).
 
 `packaging/checksums.txt` records the tarball checksums used by the committed
 formula. `cargo xtask check` runs `packages-check`.
