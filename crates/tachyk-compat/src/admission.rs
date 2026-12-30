@@ -2295,8 +2295,16 @@ pub(crate) async fn proxy_apiservice_request(
 // RFC 6902 JSONPatch
 // ---------------------------------------------------------------------------
 
+const MAX_JSON_PATCH_OPS: usize = 10_000;
+const MAX_JSON_POINTER_DEPTH: usize = 64;
+
 /// Applies an RFC 6902 JSONPatch sequence (`add`, `remove`, `replace`, `test`) to `target`.
 pub fn apply_json_patch(target: &mut Value, ops: &[Value]) -> Result<(), String> {
+    if ops.len() > MAX_JSON_PATCH_OPS {
+        return Err(format!(
+            "JSONPatch exceeds maximum operation count ({MAX_JSON_PATCH_OPS})"
+        ));
+    }
     for op_val in ops {
         let op = op_val
             .get("op")
@@ -2348,10 +2356,16 @@ fn parse_json_pointer(path: &str) -> Result<Vec<String>, String> {
     if !path.starts_with('/') {
         return Err(format!("JSON Pointer must start with '/': {path}"));
     }
-    Ok(path[1..]
+    let tokens: Vec<String> = path[1..]
         .split('/')
         .map(|seg| seg.replace("~1", "/").replace("~0", "~"))
-        .collect())
+        .collect();
+    if tokens.len() > MAX_JSON_POINTER_DEPTH {
+        return Err(format!(
+            "JSON Pointer exceeds maximum depth ({MAX_JSON_POINTER_DEPTH})"
+        ));
+    }
+    Ok(tokens)
 }
 
 fn pointer_get<'a>(mut cur: &'a Value, tokens: &[String]) -> Option<&'a Value> {
