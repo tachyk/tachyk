@@ -1384,6 +1384,29 @@ fn data_dir_checks(checks: &mut Vec<Check>, data_dir: &Path) {
             );
         }
     }
+
+    // Raft peer transport posture: warn when a running server allows plaintext peer RPCs.
+    if raft_plaintext_opt_in_running() {
+        check(
+            checks,
+            CAT,
+            "cluster.raft_peer_transport",
+            CheckStatus::Warn,
+            "a running tachyk serve process uses --insecure-raft-plaintext; Raft peer RPCs are unencrypted and unauthenticated",
+            Some(
+                "configure --tls-cert, --tls-key, and --tls-client-ca and remove --insecure-raft-plaintext (or TACHYK_INSECURE_RAFT_PLAINTEXT)",
+            ),
+        );
+    } else if raft_present {
+        check(
+            checks,
+            CAT,
+            "cluster.raft_peer_transport",
+            CheckStatus::Pass,
+            "no running tachyk serve process opts into plaintext Raft peer RPCs",
+            None,
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2567,4 +2590,46 @@ mod mtu_doctor_tests {
         assert_eq!(cfg.mode.as_deref(), Some("vxlan"));
         assert_eq!(cfg.pod_mtu, Some(1380));
     }
+}
+
+/// Returns true when a local `tachyk serve` process was started with `--insecure-raft-plaintext`.
+#[cfg(target_os = "linux")]
+fn raft_plaintext_opt_in_running() -> bool {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let args: Vec<String> = cmdline
+            .split(|b| *b == 0)
+            .filter(|a| !a.is_empty())
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        let is_tachyk = args
+            .first()
+            .and_then(|a| std::path::Path::new(a).file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "tachyk");
+        if is_tachyk
+            && args.iter().any(|a| a == "serve")
+            && args.iter().any(|a| {
+                a == "--insecure-raft-plaintext" || a.starts_with("--insecure-raft-plaintext=")
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn raft_plaintext_opt_in_running() -> bool {
+    false
 }

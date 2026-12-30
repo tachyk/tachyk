@@ -59,6 +59,7 @@ impl Cluster {
                 &format!("127.0.0.1:{}", self.raft[i]),
                 "--peers",
                 &peers,
+                "--insecure-raft-plaintext",
             ])
             .stdout(Stdio::from(out))
             .stderr(Stdio::from(err))

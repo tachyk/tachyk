@@ -57,7 +57,7 @@ The server ignores `X-Remote-User` and `X-Remote-Group` by default. `--k8s-trust
 
 ## 4. Admission Webhooks & In-Process CEL (`tachyk-compat/src/admission.rs`)
 
-- **Webhook admission:** Supports `MutatingWebhookConfiguration` and `ValidatingWebhookConfiguration` (`admissionregistration.k8s.io/v1`) with operation/group/version/resource matching (`RuleWithOperations`), HTTP webhook invocation, RFC 6902 JSON Patch mutation (`apply_json_patch`), and admission denial enforcement.
+- **Webhook admission:** Supports `MutatingWebhookConfiguration` and `ValidatingWebhookConfiguration` (`admissionregistration.k8s.io/v1`) with operation/group/version/resource matching (`RuleWithOperations`), HTTP webhook invocation, RFC 6902 JSON Patch mutation (`apply_json_patch`), and admission denial enforcement. Each `AdmissionReview` carries the authenticated (or impersonated) caller in `request.userInfo` (username, uid, groups, extra); requests without a resolved caller are reported as `system:anonymous`.
 - **In-process Rust CEL (`ValidatingAdmissionPolicy`):** Built-in CEL parser and evaluator (`parse_cel`, `eval_cel`, `CelEnv`) evaluates `PolicyValidation` expressions directly inside `tachyk-compat` with zero external process hops, rejecting non-compliant mutations with `403 Forbidden` `Status` responses.
 
 ## 5. Kubernetes 1.38 API Parity & YAML Apply

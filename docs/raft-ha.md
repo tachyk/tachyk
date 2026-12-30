@@ -38,6 +38,12 @@
 
 - Bootstrap a 3-node cluster:
   `tachyk serve --listen <addr> --node-id <u64> --raft-addr <host:port> --peers <id=host:port,...>`
+- Peer transport security:
+  - A server that has other Raft members (listed in `--peers` or restored from persisted membership) refuses to start with plaintext peer RPCs. Configure mutual TLS with `--tls-cert`, `--tls-key`, and `--tls-client-ca`; `--raft-mtls` is then enabled for peer connections.
+  - `--insecure-raft-plaintext` (environment `TACHYK_INSECURE_RAFT_PLAINTEXT`) allows plaintext peer RPCs on an isolated network. It prints a startup warning, and `tachyk doctor` reports `cluster.raft_peer_transport` as a warning while such a server is running.
+  - Single-node servers without peers are unchanged.
+  - Migration from earlier releases: add the TLS flags to every control-plane member before upgrading, or start members with `--insecure-raft-plaintext` until certificates are deployed.
+
 - Dynamic membership changes:
   - `tachyk join --peer <existing-raft-addr> --node-id <u64> [--raft-addr <host:port>]`
   - `tachyk leave --node-id <u64> [--peer <existing-raft-addr>]`

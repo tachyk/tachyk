@@ -2602,6 +2602,57 @@ fn wants_keep_alive(req: &Request<Incoming>) -> bool {
 struct AuthenticatedIdentity {
     subject: String,
     groups: Vec<String>,
+    /// Kubernetes user UID when the credential carries one (bound service account tokens).
+    uid: String,
+    /// Kubernetes user extra info carried by the credential.
+    extra: BTreeMap<String, Vec<String>>,
+}
+
+/// Extracts the service account UID and bound-object extra info from verified JWT claims,
+/// matching the fields reported by TokenReview.
+fn jwt_user_uid_and_extra(claims: &Value) -> (String, BTreeMap<String, Vec<String>>) {
+    let k8s = claims.get("kubernetes.io");
+    let uid = k8s
+        .and_then(|k| k.get("serviceaccount"))
+        .and_then(|sa| sa.get("uid"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut extra: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Some(jti) = claims.get("jti").and_then(Value::as_str)
+        && !jti.is_empty()
+    {
+        extra.insert(
+            "authentication.kubernetes.io/credential-id".to_string(),
+            vec![format!("JTI={jti}")],
+        );
+    }
+    for (obj, name_key, uid_key) in [
+        (
+            "pod",
+            "authentication.kubernetes.io/pod-name",
+            "authentication.kubernetes.io/pod-uid",
+        ),
+        (
+            "node",
+            "authentication.kubernetes.io/node-name",
+            "authentication.kubernetes.io/node-uid",
+        ),
+    ] {
+        if let Some(o) = k8s.and_then(|k| k.get(obj)) {
+            if let Some(n) = o.get("name").and_then(Value::as_str)
+                && !n.is_empty()
+            {
+                extra.insert(name_key.to_string(), vec![n.to_string()]);
+            }
+            if let Some(u) = o.get("uid").and_then(Value::as_str)
+                && !u.is_empty()
+            {
+                extra.insert(uid_key.to_string(), vec![u.to_string()]);
+            }
+        }
+    }
+    (uid, extra)
 }
 
 async fn authenticate_request(
@@ -2623,6 +2674,8 @@ async fn authenticate_request(
             return Some(AuthenticatedIdentity {
                 subject: subj.clone(),
                 groups: vec!["system:authenticated".to_string()],
+                uid: String::new(),
+                extra: BTreeMap::new(),
             });
         }
         if let Ok(claims) = token_signer.verify_jwt(token)
@@ -2638,9 +2691,12 @@ async fn authenticate_request(
                 groups.push("system:serviceaccounts".to_string());
                 groups.push(format!("system:serviceaccounts:{sa_ns}"));
             }
+            let (uid, extra) = jwt_user_uid_and_extra(&claims);
             return Some(AuthenticatedIdentity {
                 subject: sub.to_string(),
                 groups,
+                uid,
+                extra,
             });
         }
         if let Some(oidc) = auth.oidc.as_ref()
@@ -2653,6 +2709,8 @@ async fn authenticate_request(
             return Some(AuthenticatedIdentity {
                 subject: id.username,
                 groups,
+                uid: String::new(),
+                extra: BTreeMap::new(),
             });
         }
         return None;
@@ -2663,6 +2721,8 @@ async fn authenticate_request(
         return Some(AuthenticatedIdentity {
             subject: cn.to_string(),
             groups: vec!["system:authenticated".to_string()],
+            uid: String::new(),
+            extra: BTreeMap::new(),
         });
     }
     if auth.trust_remote_user
@@ -2687,6 +2747,8 @@ async fn authenticate_request(
         return Some(AuthenticatedIdentity {
             subject: user.to_string(),
             groups,
+            uid: String::new(),
+            extra: BTreeMap::new(),
         });
     }
     None
@@ -3604,6 +3666,29 @@ async fn handle_wg_mesh_request(
     }
 }
 
+/// Builds the admission userInfo from the authenticated (or impersonated) caller resolved
+/// earlier in request dispatch. When authentication is disabled, dispatch records the local
+/// operator identity; an empty subject is reported as anonymous rather than as an administrator.
+fn admission_caller_user_info(
+    caller_subject: &str,
+    caller_groups: &[String],
+    caller_uid: &str,
+    caller_extra: &BTreeMap<String, Vec<String>>,
+) -> crate::admission::AdmissionUserInfo {
+    let subject = caller_subject.trim();
+    if subject.is_empty() {
+        return crate::admission::AdmissionUserInfo::default();
+    }
+    let mut groups: Vec<String> = caller_groups.to_vec();
+    if subject != "system:anonymous" && !groups.iter().any(|g| g == "system:authenticated") {
+        groups.push("system:authenticated".to_string());
+    }
+    let mut info = crate::admission::AdmissionUserInfo::new(subject.to_string(), groups);
+    info.uid = caller_uid.trim().to_string();
+    info.extra = caller_extra.clone();
+    info
+}
+
 async fn dispatch_request(
     req: Request<Incoming>,
     state: Arc<ShimState>,
@@ -4022,6 +4107,8 @@ async fn dispatch_request(
     // Optional AuthN + RBAC enforcement on Kubernetes resource endpoints.
     let mut caller_subject = String::from("admin");
     let mut caller_groups: Vec<String> = Vec::new();
+    let mut caller_uid = String::new();
+    let mut caller_extra: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let requested_imp_user = req
         .headers()
         .get("impersonate-user")
@@ -4043,6 +4130,27 @@ async fn dispatch_request(
         caller_subject = imp_user;
         let imp_groups = requested_imp_groups.clone();
         caller_groups = imp_groups.clone();
+        caller_uid = req
+            .headers()
+            .get("impersonate-uid")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        for (name, value) in req.headers() {
+            let Some(key) = name.as_str().strip_prefix("impersonate-extra-") else {
+                continue;
+            };
+            if key.is_empty() {
+                continue;
+            }
+            if let Ok(v) = value.to_str() {
+                caller_extra
+                    .entry(key.to_string())
+                    .or_default()
+                    .push(v.to_string());
+            }
+        }
         if let Some(verb) = map_http_verb(&method, route.name.is_some(), is_watch) {
             let rbac_ns = if meta.namespaced {
                 route.namespace
@@ -4113,6 +4221,8 @@ async fn dispatch_request(
         };
         caller_subject = identity.subject;
         caller_groups = identity.groups;
+        caller_uid = identity.uid;
+        caller_extra = identity.extra;
         if let Some(imp_user) = requested_imp_user {
             let is_cluster_admin =
                 caller_subject == "admin" || caller_groups.iter().any(|g| g == "system:masters");
@@ -4152,6 +4262,28 @@ async fn dispatch_request(
             }
             caller_subject = imp_user;
             caller_groups = requested_imp_groups;
+            caller_uid = req
+                .headers()
+                .get("impersonate-uid")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            caller_extra = BTreeMap::new();
+            for (name, value) in req.headers() {
+                let Some(key) = name.as_str().strip_prefix("impersonate-extra-") else {
+                    continue;
+                };
+                if key.is_empty() {
+                    continue;
+                }
+                if let Ok(v) = value.to_str() {
+                    caller_extra
+                        .entry(key.to_string())
+                        .or_default()
+                        .push(v.to_string());
+                }
+            }
         }
         if let Some(verb) = map_http_verb(&method, route.name.is_some(), is_watch) {
             let rbac_ns = if meta.namespaced {
@@ -4356,6 +4488,12 @@ async fn dispatch_request(
                         opts
                     },
                     old_object: None,
+                    user_info: admission_caller_user_info(
+                        &caller_subject,
+                        &caller_groups,
+                        &caller_uid,
+                        &caller_extra,
+                    ),
                 };
                 if let AdmissionDecision::Deny {
                     message,
@@ -6516,6 +6654,12 @@ async fn dispatch_request(
                 name: name.clone(),
                 object: obj,
                 old_object: None,
+                user_info: admission_caller_user_info(
+                    &caller_subject,
+                    &caller_groups,
+                    &caller_uid,
+                    &caller_extra,
+                ),
             };
             obj = match state
                 .admission
@@ -7149,6 +7293,12 @@ async fn dispatch_request(
                 name: name.to_string(),
                 object: obj,
                 old_object: old_obj,
+                user_info: admission_caller_user_info(
+                    &caller_subject,
+                    &caller_groups,
+                    &caller_uid,
+                    &caller_extra,
+                ),
             };
             obj = match state
                 .admission
@@ -7578,6 +7728,12 @@ async fn dispatch_request(
                 name: name.to_string(),
                 object: obj,
                 old_object: old_obj,
+                user_info: admission_caller_user_info(
+                    &caller_subject,
+                    &caller_groups,
+                    &caller_uid,
+                    &caller_extra,
+                ),
             };
             obj = match state
                 .admission
@@ -7838,6 +7994,12 @@ async fn dispatch_request(
                 name: name.to_string(),
                 object: Value::Null,
                 old_object: Some(obj.clone()),
+                user_info: admission_caller_user_info(
+                    &caller_subject,
+                    &caller_groups,
+                    &caller_uid,
+                    &caller_extra,
+                ),
             };
             if let AdmissionDecision::Deny {
                 message,
@@ -16569,5 +16731,268 @@ Connection: close
 
         let _ = tx.send(());
         let _ = srv.await;
+    }
+
+    async fn capture_admission_reviews() -> (
+        SocketAddr,
+        Arc<parking_lot::Mutex<Vec<Value>>>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    Ok((mut sock, _)) = listener.accept() => {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 8192];
+                        loop {
+                            let n = sock.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                                let len = head
+                                    .lines()
+                                    .find_map(|l| l.strip_prefix("content-length:"))
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                if buf.len() >= pos + 4 + len {
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            && let Ok(v) = serde_json::from_slice::<Value>(&buf[pos + 4..])
+                        {
+                            seen_srv.lock().push(v);
+                        }
+                        let body = br#"{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","response":{"uid":"u","allowed":true}}"#;
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(http.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    }
+                }
+            }
+        });
+        (addr, seen, stop_tx)
+    }
+
+    #[tokio::test]
+    async fn admission_webhook_receives_authenticated_caller_and_impersonation_requires_permission()
+    {
+        use tachyk_security::{PolicyRule, Role, RoleBinding};
+
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(tmp.path(), StoreConfig::default()).unwrap());
+        let rbac = RbacEngine::with_default_roles();
+        rbac.upsert_role(Role {
+            name: "cm-writer".to_string(),
+            rules: vec![PolicyRule {
+                verbs: vec![Verb::Get, Verb::List, Verb::Put],
+                resource_prefixes: vec![
+                    "configmaps/".to_string(),
+                    "validatingwebhookconfigurations/".to_string(),
+                ],
+                namespaces: vec!["*".to_string()],
+            }],
+        });
+        rbac.bind(RoleBinding {
+            subject: "alice".to_string(),
+            role: "cm-writer".to_string(),
+        });
+        let mut tokens = HashMap::new();
+        tokens.insert("tok-admin".to_string(), "admin".to_string());
+        tokens.insert("tok-alice".to_string(), "alice".to_string());
+        let cfg = HttpShimConfig {
+            auth: Some(HttpAuthConfig {
+                rbac,
+                bearer_tokens: tokens,
+                trust_remote_user: false,
+                oidc: None,
+            }),
+            ..HttpShimConfig::default()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = serve_k8s_http_on_listener_with_config(listener, store, cfg, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let (wh_addr, seen, wh_stop) = capture_admission_reviews().await;
+        let wh = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": { "name": "capture-caller" },
+            "webhooks": [{
+                "name": "capture.example.com",
+                "admissionReviewVersions": ["v1"],
+                "sideEffects": "None",
+                "failurePolicy": "Fail",
+                "clientConfig": { "url": format!("http://{wh_addr}/validate") },
+                "rules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "operations": ["CREATE"],
+                    "resources": ["configmaps"]
+                }]
+            }]
+        });
+        let (c, b) = http_req_with_headers(
+            addr,
+            "POST",
+            "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations",
+            &[("Authorization", "Bearer tok-admin")],
+            Some(&wh.to_string()),
+        )
+        .await;
+        assert_eq!(c, 201, "{b}");
+
+        let cm = |name: &str| {
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": { "name": name }
+            })
+            .to_string()
+        };
+
+        // Authenticated caller is reported as-is.
+        let (c, b) = http_req_with_headers(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            &[("Authorization", "Bearer tok-alice")],
+            Some(&cm("by-alice")),
+        )
+        .await;
+        assert_eq!(c, 201, "{b}");
+
+        // Impersonation without credentials is rejected.
+        let (c, _) = http_req_with_headers(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            &[("Impersonate-User", "admin")],
+            Some(&cm("anon-impersonation")),
+        )
+        .await;
+        assert_eq!(c, 401);
+
+        // An authenticated caller without impersonate permission is rejected.
+        let (c, _) = http_req_with_headers(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            &[
+                ("Authorization", "Bearer tok-alice"),
+                ("Impersonate-User", "admin"),
+            ],
+            Some(&cm("alice-impersonation")),
+        )
+        .await;
+        assert_eq!(c, 403);
+
+        // An administrator may impersonate; the webhook sees the impersonated identity.
+        let (c, b) = http_req_with_headers(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            &[
+                ("Authorization", "Bearer tok-admin"),
+                ("Impersonate-User", "alice"),
+                ("Impersonate-Uid", "alice-uid"),
+            ],
+            Some(&cm("admin-as-alice")),
+        )
+        .await;
+        assert_eq!(c, 201, "{b}");
+
+        let reviews = seen.lock().clone();
+        let names: Vec<(String, String)> = reviews
+            .iter()
+            .map(|r| {
+                (
+                    r["request"]["name"].as_str().unwrap_or("").to_string(),
+                    r["request"]["userInfo"]["username"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            })
+            .collect();
+        assert!(
+            names.contains(&("by-alice".to_string(), "alice".to_string())),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("admin-as-alice".to_string(), "alice".to_string())),
+            "{names:?}"
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|(n, _)| n == "anon-impersonation" || n == "alice-impersonation"),
+            "{names:?}"
+        );
+        for r in &reviews {
+            let ui = r["request"]["userInfo"].to_string();
+            assert!(!ui.contains("system:admin"), "{ui}");
+            assert!(!ui.contains("system:masters"), "{ui}");
+        }
+        let impersonated = reviews
+            .iter()
+            .find(|r| r["request"]["name"] == "admin-as-alice")
+            .unwrap();
+        assert_eq!(impersonated["request"]["userInfo"]["uid"], "alice-uid");
+
+        let _ = wh_stop.send(());
+        let _ = tx.send(());
+        let _ = srv.await;
+    }
+
+    #[test]
+    fn jwt_claims_supply_admission_uid_and_extra() {
+        let claims = json!({
+            "sub": "system:serviceaccount:prod:builder",
+            "jti": "jti-1",
+            "kubernetes.io": {
+                "namespace": "prod",
+                "serviceaccount": { "name": "builder", "uid": "sa-uid-9" },
+                "pod": { "name": "web-0", "uid": "pod-uid-9" },
+                "node": { "name": "node-a", "uid": "node-uid-9" }
+            }
+        });
+        let (uid, extra) = jwt_user_uid_and_extra(&claims);
+        assert_eq!(uid, "sa-uid-9");
+        assert_eq!(
+            extra["authentication.kubernetes.io/pod-name"],
+            vec!["web-0".to_string()]
+        );
+        assert_eq!(
+            extra["authentication.kubernetes.io/pod-uid"],
+            vec!["pod-uid-9".to_string()]
+        );
+        assert_eq!(
+            extra["authentication.kubernetes.io/node-name"],
+            vec!["node-a".to_string()]
+        );
+        assert_eq!(
+            extra["authentication.kubernetes.io/credential-id"],
+            vec!["JTI=jti-1".to_string()]
+        );
     }
 }

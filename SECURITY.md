@@ -26,7 +26,8 @@ installer.
 
 - **Transport and identity**: mTLS TLS 1.3 via `rustls` + `aws-lc-rs` with built-in CA and certificate issuance (`tachyk cert`), Bearer token authentication (`--k8s-token`), mTLS client CN extraction, and optional `X-Remote-User` proxy identity.
 - **Authorization and audit**: Lock-free in-memory Kubernetes RBAC (`--rbac`) returning standard `401 Unauthorized` and `403 Forbidden` Status responses, paired with a non-blocking JSONL audit logger (`--audit-log`).
-- **Admission control**: `ValidatingWebhookConfiguration` and `MutatingWebhookConfiguration` HTTP hooks (RFC 6902 JSON Patch) plus in-process Rust CEL `ValidatingAdmissionPolicy` (`admissionregistration.k8s.io/v1`).
+- **Admission control**: `ValidatingWebhookConfiguration` and `MutatingWebhookConfiguration` HTTP hooks (RFC 6902 JSON Patch) plus in-process Rust CEL `ValidatingAdmissionPolicy` (`admissionregistration.k8s.io/v1`). Admission requests carry the authenticated or impersonated caller in `request.userInfo`; a request without a resolved caller is reported as `system:anonymous`. Impersonation requires an authenticated caller that is allowed to impersonate.
+- **Raft peer transport**: multi-member clusters refuse plaintext peer RPCs and require mutual TLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`). `--insecure-raft-plaintext` is an explicit opt-in for isolated networks and is reported by `tachyk doctor`.
 - **Immutable appliance posture**: `tachyk OS` (`appliance/README.md`) packages `tachyk` and `crun` into a signed UEFI Unified Kernel Image backed by read-only `EROFS` + `composefs` + `fs-verity` with zero shell, zero SSH, a monolithic hardened Linux 6.12+ kernel (`lockdown=confidentiality`, Landlock, `BPF_LSM`), and TPM 2.0 PCR 7/11 measurement manifests.
 
 ## CI/CD Runner Isolation

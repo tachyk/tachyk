@@ -261,6 +261,8 @@ tachyk serve --node-id 2 --raft-addr 10.0.0.2:7400 --peers 1=10.0.0.1:7400,2=10.
 tachyk serve --node-id 3 --raft-addr 10.0.0.3:7400 --peers 1=10.0.0.1:7400,2=10.0.0.2:7400,3=10.0.0.3:7400
 ```
 
+Multi-member Raft clusters require mutual TLS on peer connections. Add `--tls-cert`, `--tls-key`, and `--tls-client-ca` to each server; see [Raft peer transport security](docs/raft-ha.md#5-cli-flags--subcommands).
+
 Add `--failure-domain <domain>` to each server and joining node to record its zone.
 See [failure domains and voter placement](docs/raft-ha.md#7-failure-domains-and-voter-placement).
 
