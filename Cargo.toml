@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["infra/runner-controller"]
 members = [
     "crates/tachyk-wal",
     "crates/tachyk-store",
