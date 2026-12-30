@@ -29,6 +29,10 @@ installer.
 - **Admission control**: `ValidatingWebhookConfiguration` and `MutatingWebhookConfiguration` HTTP hooks (RFC 6902 JSON Patch) plus in-process Rust CEL `ValidatingAdmissionPolicy` (`admissionregistration.k8s.io/v1`).
 - **Immutable appliance posture**: `tachyk OS` (`appliance/README.md`) packages `tachyk` and `crun` into a signed UEFI Unified Kernel Image backed by read-only `EROFS` + `composefs` + `fs-verity` with zero shell, zero SSH, a monolithic hardened Linux 6.12+ kernel (`lockdown=confidentiality`, Landlock, `BPF_LSM`), and TPM 2.0 PCR 7/11 measurement manifests.
 
+## CI/CD Runner Isolation
+
+Pull-request workflows (`pull_request` / `pull_request_target`) run exclusively on ephemeral GitHub-hosted `ubuntu-latest` runners so untrusted code never executes on persistent build infrastructure. Trusted `push` builds on protected `main`, signed `v*` release tags (`release.yml`), and scheduled/maintainer-dispatched checks run on the isolated self-hosted Linux runner pool.
+
 ## Verifying Release Signatures
 
 Every release tarball, `SHA256SUMS`, `SHA256SUMS-darwin`, the SPDX SBOM (`tachyk-<tag>-sbom.spdx.json`), the CycloneDX SBOM, and the SLSA provenance file (`tachyk-<version>.intoto.jsonl`) is signed with Sigstore Cosign using keyless GitHub Actions OIDC. Each file ships with a `<file>.sigstore.json` bundle. Tarballs and checksum files also carry GitHub SLSA build provenance attestations.

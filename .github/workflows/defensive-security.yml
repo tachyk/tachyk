@@ -69,7 +69,9 @@ env:
 jobs:
   dependency-audit:
     name: Dependency audit (cargo-audit, cargo-deny)
-    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
+    # Untrusted pull_request workflows run on ephemeral GitHub-hosted runners
+    # so they never execute on persistent self-hosted release hosts.
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '"ubuntu-latest"' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -110,7 +112,9 @@ jobs:
 
   fuzz-smoke:
     name: Fuzz smoke (cargo-fuzz)
-    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
+    # Untrusted pull_request workflows run on ephemeral GitHub-hosted runners
+    # so they never execute on persistent self-hosted release hosts.
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '"ubuntu-latest"' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -154,7 +158,9 @@ jobs:
 
   hardening-regression:
     name: Hardening regression tests (RBAC, NetworkPolicy, Seccomp, Landlock, mTLS)
-    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
+    # Untrusted pull_request workflows run on ephemeral GitHub-hosted runners
+    # so they never execute on persistent self-hosted release hosts.
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '"ubuntu-latest"' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }}
     timeout-minutes: 40
     env:
       TACHYK_REQUIRE_SANDBOX: "1"
@@ -186,7 +192,9 @@ jobs:
 
   api-security:
     name: API contract and auth fuzzing (Schemathesis)
-    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
+    # Untrusted pull_request workflows run on ephemeral GitHub-hosted runners
+    # so they never execute on persistent self-hosted release hosts.
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '"ubuntu-latest"' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -232,6 +240,7 @@ jobs:
             --data-dir "$RUNNER_TEMP/tachyk-api/data" \
             --listen 127.0.0.1:17443 \
             --k8s-http 127.0.0.1:16443 \
+            --insecure-cleartext-http \
             --rbac \
             --k8s-token ci-admin-token=admin \
             > "$RUNNER_TEMP/tachyk-api/serve.log" 2>&1 &
@@ -289,7 +298,9 @@ jobs:
 
   cluster-posture:
     name: Cluster posture (Kubescape, kube-bench)
-    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
+    # Untrusted pull_request workflows run on ephemeral GitHub-hosted runners
+    # so they never execute on persistent self-hosted release hosts.
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '"ubuntu-latest"' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -328,6 +339,7 @@ jobs:
             --data-dir "$RUNNER_TEMP/tachyk-posture/data" \
             --listen 127.0.0.1:17443 \
             --k8s-http 127.0.0.1:16443 \
+            --insecure-cleartext-http \
             > "$RUNNER_TEMP/tachyk-posture/serve.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/tachyk-posture/serve.pid"
           for _ in $(seq 1 60); do

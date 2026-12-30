@@ -28,7 +28,9 @@ concurrency:
 jobs:
   helm-matrix:
     name: Top-20 Helm compatibility matrix
-    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
+    # Untrusted pull_request workflows run on ephemeral GitHub-hosted runners
+    # so they never execute on persistent self-hosted release hosts.
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '"ubuntu-latest"' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

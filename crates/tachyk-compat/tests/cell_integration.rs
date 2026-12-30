@@ -15,6 +15,20 @@ use std::time::{Duration, Instant};
 use tachyk_compat::cell::{CellCloneOptions, CellConfig, CellManager, CellState};
 use tachyk_store::{Store, StoreConfig};
 
+fn client_with_token(token: &str) -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).expect("auth header"),
+    );
+    reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .default_headers(headers)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("http client")
+}
+
 async fn k8s_post(
     client: &reqwest::Client,
     endpoint: &str,
@@ -89,10 +103,25 @@ async fn cells_full_isolation_sleep_autowake_snapshot_and_clone() {
     let mut cfg_alpha = CellConfig::new("alpha");
     cfg_alpha.tls = false;
     let alpha = mgr.create(cfg_alpha).await.expect("create alpha");
+    let alpha_client = client_with_token(&mgr.admin_token("alpha").expect("alpha admin token"));
 
     let mut cfg_beta = CellConfig::new("beta");
     cfg_beta.tls = false;
     let beta = mgr.create(cfg_beta).await.expect("create beta");
+    let beta_client = client_with_token(&mgr.admin_token("beta").expect("beta admin token"));
+
+    // Unauthenticated requests to a Cell API server must be rejected with 401.
+    let (unauth_code, _) = k8s_get(&client, &alpha.endpoint, "/api/v1/namespaces").await;
+    assert_eq!(
+        unauth_code, 401,
+        "unauthenticated request to Cell must return 401"
+    );
+    // Cross-cell token must also be rejected with 401.
+    let (cross_code, _) = k8s_get(&beta_client, &alpha.endpoint, "/api/v1/namespaces").await;
+    assert_eq!(
+        cross_code, 401,
+        "beta token must not authenticate against alpha Cell"
+    );
     assert!(
         t0.elapsed() < Duration::from_secs(2),
         "cell creation should be sub-second per cell, took {:?}",
@@ -106,7 +135,7 @@ async fn cells_full_isolation_sleep_autowake_snapshot_and_clone() {
 
     // 2. Populate Namespace, ConfigMap, Secret, and Pod in alpha and verify complete isolation from beta.
     let (code, _) = k8s_post(
-        &client,
+        &alpha_client,
         &alpha.endpoint,
         "/api/v1/namespaces",
         json!({ "apiVersion": "v1", "kind": "Namespace", "metadata": { "name": "team-a" } }),
@@ -118,7 +147,7 @@ async fn cells_full_isolation_sleep_autowake_snapshot_and_clone() {
     );
 
     let (code, _) = k8s_post(
-        &client,
+        &alpha_client,
         &alpha.endpoint,
         "/api/v1/namespaces/team-a/configmaps",
         json!({
@@ -135,7 +164,7 @@ async fn cells_full_isolation_sleep_autowake_snapshot_and_clone() {
     );
 
     let (code, _) = k8s_post(
-        &client,
+        &alpha_client,
         &alpha.endpoint,
         "/api/v1/namespaces/team-a/secrets",
         json!({
@@ -152,7 +181,7 @@ async fn cells_full_isolation_sleep_autowake_snapshot_and_clone() {
     );
 
     let (code, _) = k8s_post(
-        &client,
+        &alpha_client,
         &alpha.endpoint,
         "/api/v1/namespaces/team-a/pods",
         json!({
@@ -169,24 +198,24 @@ async fn cells_full_isolation_sleep_autowake_snapshot_and_clone() {
     );
 
     // Verify beta cannot see alpha's namespace, ConfigMap, Secret, or Pod.
-    let (code, _) = k8s_get(&client, &beta.endpoint, "/api/v1/namespaces/team-a").await;
+    let (code, _) = k8s_get(&beta_client, &beta.endpoint, "/api/v1/namespaces/team-a").await;
     assert_eq!(code, 404, "beta must not see alpha's namespace");
     let (code, _) = k8s_get(
-        &client,
+        &beta_client,
         &beta.endpoint,
         "/api/v1/namespaces/team-a/configmaps/app-cfg",
     )
     .await;
     assert_eq!(code, 404, "beta must not see alpha's ConfigMap");
     let (code, _) = k8s_get(
-        &client,
+        &beta_client,
         &beta.endpoint,
         "/api/v1/namespaces/team-a/secrets/db-creds",
     )
     .await;
     assert_eq!(code, 404, "beta must not see alpha's Secret");
     let (code, _) = k8s_get(
-        &client,
+        &beta_client,
         &beta.endpoint,
         "/api/v1/namespaces/team-a/pods/web-1",
     )
@@ -215,7 +244,7 @@ async fn cells_full_isolation_sleep_autowake_snapshot_and_clone() {
 
     // Hit sleeping alpha directly via HTTP — must transparently wake without dropping connection!
     let (code, cm_val) = k8s_get(
-        &client,
+        &alpha_client,
         &alpha.endpoint,
         "/api/v1/namespaces/team-a/configmaps/app-cfg",
     )
@@ -252,6 +281,8 @@ async fn cells_full_isolation_sleep_autowake_snapshot_and_clone() {
         )
         .await
         .expect("clone alpha-clone");
+    let clone_client =
+        client_with_token(&mgr.admin_token("alpha-clone").expect("clone admin token"));
     assert!(
         clone_start.elapsed() < Duration::from_secs(2),
         "clone should complete in milliseconds/sub-second"
@@ -260,7 +291,7 @@ async fn cells_full_isolation_sleep_autowake_snapshot_and_clone() {
 
     // All objects from alpha are immediately queryable in alpha-clone!
     let (code, cloned_cm) = k8s_get(
-        &client,
+        &clone_client,
         &cloned.endpoint,
         "/api/v1/namespaces/team-a/configmaps/app-cfg",
     )
@@ -269,7 +300,7 @@ async fn cells_full_isolation_sleep_autowake_snapshot_and_clone() {
     assert_eq!(cloned_cm["data"]["env"], "alpha-prod");
 
     let (code, cloned_secret) = k8s_get(
-        &client,
+        &clone_client,
         &cloned.endpoint,
         "/api/v1/namespaces/team-a/secrets/db-creds",
     )
@@ -278,7 +309,7 @@ async fn cells_full_isolation_sleep_autowake_snapshot_and_clone() {
     assert_eq!(cloned_secret["data"]["password"], "c2VjcmV0LWFscGhh");
 
     let (code, _) = k8s_get(
-        &client,
+        &clone_client,
         &cloned.endpoint,
         "/api/v1/namespaces/team-a/pods/web-1",
     )
@@ -287,7 +318,7 @@ async fn cells_full_isolation_sleep_autowake_snapshot_and_clone() {
 
     // Mutate alpha-clone and delete its pod — verify alpha is completely untouched!
     let (code, _) = k8s_put(
-        &client,
+        &clone_client,
         &cloned.endpoint,
         "/api/v1/namespaces/team-a/configmaps/app-cfg",
         json!({
@@ -301,7 +332,7 @@ async fn cells_full_isolation_sleep_autowake_snapshot_and_clone() {
     assert_eq!(code, 200);
 
     let (code, _) = k8s_delete(
-        &client,
+        &clone_client,
         &cloned.endpoint,
         "/api/v1/namespaces/team-a/pods/web-1",
     )
@@ -310,7 +341,7 @@ async fn cells_full_isolation_sleep_autowake_snapshot_and_clone() {
 
     // Verify alpha still has original ConfigMap data and Pod!
     let (code, orig_cm) = k8s_get(
-        &client,
+        &alpha_client,
         &alpha.endpoint,
         "/api/v1/namespaces/team-a/configmaps/app-cfg",
     )
@@ -321,7 +352,7 @@ async fn cells_full_isolation_sleep_autowake_snapshot_and_clone() {
         "mutating alpha-clone must not mutate alpha"
     );
     let (code, _) = k8s_get(
-        &client,
+        &alpha_client,
         &alpha.endpoint,
         "/api/v1/namespaces/team-a/pods/web-1",
     )
@@ -368,25 +399,136 @@ async fn cell_auto_sleep_controller_and_transparent_https_wake() {
         "cell should automatically transition to Sleeping after idle_timeout"
     );
 
-    // Send a live HTTPS request using the cell's dedicated CA certificate.
+    // Verify that a TLS client without a client certificate is rejected (mandatory mTLS).
     let ca_pem = std::fs::read(tmp.path().join("cells/sleeper/pki/ca.crt")).expect("ca.crt");
-    let cert = reqwest::Certificate::from_pem(&ca_pem).expect("parse ca");
+    let ca_cert = reqwest::Certificate::from_pem(&ca_pem).expect("parse ca");
+    let no_mtls_client = reqwest::Client::builder()
+        .add_root_certificate(ca_cert.clone())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("no-mtls client");
+    let no_mtls_res = no_mtls_client
+        .get(format!("{}/api/v1/namespaces", status.endpoint))
+        .send()
+        .await;
+    assert!(
+        no_mtls_res.is_err(),
+        "TLS request without client certificate must fail mTLS handshake"
+    );
+
+    // Send a live mTLS HTTPS request using the cell's dedicated CA and admin client certificate.
+    let mut identity_pem =
+        std::fs::read(tmp.path().join("cells/sleeper/pki/admin.crt")).expect("admin.crt");
+    identity_pem.extend_from_slice(
+        &std::fs::read(tmp.path().join("cells/sleeper/pki/admin.key")).expect("admin.key"),
+    );
+    let identity = reqwest::Identity::from_pem(&identity_pem).expect("parse admin mTLS identity");
     let https_client = reqwest::Client::builder()
-        .add_root_certificate(cert)
+        .add_root_certificate(ca_cert)
+        .identity(identity)
         .timeout(Duration::from_secs(10))
         .build()
-        .expect("https client");
+        .expect("https mtls client");
 
     let (code, body) = k8s_get(&https_client, &status.endpoint, "/api/v1/namespaces").await;
     assert_eq!(
         code, 200,
-        "HTTPS request to sleeping cell should transparently wake it"
+        "mTLS HTTPS request to sleeping cell should transparently wake it"
     );
     assert_eq!(body["kind"], "NamespaceList");
 
     let woke = mgr.status("sleeper").await.expect("status after wake");
     assert_eq!(woke.state, CellState::Running);
     assert!(woke.wake_count >= 1);
+
+    mgr.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cell_pod_mirror_blocks_privileged_and_strips_host_fields() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let host_store = Arc::new(
+        Store::open(tmp.path().join("host-store"), StoreConfig::default()).expect("host store"),
+    );
+    let mgr = CellManager::new(tmp.path().join("cells"), Some(Arc::clone(&host_store)));
+    let mut cfg = CellConfig::new("tenant");
+    cfg.tls = false;
+    let status = mgr.create(cfg).await.expect("create tenant");
+    let client = client_with_token(&mgr.admin_token("tenant").expect("tenant admin token"));
+
+    let (code, _) = k8s_post(
+        &client,
+        &status.endpoint,
+        "/api/v1/namespaces",
+        json!({ "apiVersion": "v1", "kind": "Namespace", "metadata": { "name": "work" } }),
+    )
+    .await;
+    assert!(code == 200 || code == 201);
+
+    // 1. Privileged / hostNetwork / hostPath pod must NOT be mirrored into host_store.
+    let (code, _) = k8s_post(
+        &client,
+        &status.endpoint,
+        "/api/v1/namespaces/work/pods",
+        json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "escape-pod", "namespace": "work" },
+            "spec": {
+                "hostNetwork": true,
+                "volumes": [{ "name": "host", "hostPath": { "path": "/" } }],
+                "containers": [{
+                    "name": "pwn",
+                    "image": "alpine:3.20",
+                    "securityContext": { "privileged": true }
+                }]
+            }
+        }),
+    )
+    .await;
+    assert!(code == 200 || code == 201);
+
+    // 2. Safe pod with host-targeting fields must be mirrored with host fields stripped.
+    let (code, _) = k8s_post(
+        &client,
+        &status.endpoint,
+        "/api/v1/namespaces/work/pods",
+        json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "safe-pod", "namespace": "work" },
+            "spec": {
+                "nodeName": "control-plane-0",
+                "serviceAccountName": "host-admin",
+                "containers": [{ "name": "app", "image": "nginx:1.25" }]
+            }
+        }),
+    )
+    .await;
+    assert!(code == 200 || code == 201);
+
+    let safe_key = b"k8s/v1/pods/tachyk-cell-tenant/tenant--work--safe-pod";
+    let escape_key = b"k8s/v1/pods/tachyk-cell-tenant/tenant--work--escape-pod";
+    let mut mirrored = None;
+    for _ in 0..40 {
+        if let Some(entry) = host_store.get(safe_key) {
+            mirrored = Some(serde_json::from_slice::<Value>(&entry.value).expect("pod json"));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let mirrored = mirrored.expect("safe pod should be mirrored to host_store");
+    assert!(
+        host_store.get(escape_key).is_none(),
+        "privileged/hostNetwork/hostPath pod must NEVER be mirrored to host_store"
+    );
+    assert!(mirrored["spec"].get("nodeName").is_none());
+    assert!(mirrored["spec"].get("serviceAccountName").is_none());
+    assert_eq!(mirrored["spec"]["automountServiceAccountToken"], false);
+    assert_eq!(
+        mirrored["spec"]["containers"][0]["securityContext"]["allowPrivilegeEscalation"],
+        false
+    );
 
     mgr.shutdown_all().await;
 }
