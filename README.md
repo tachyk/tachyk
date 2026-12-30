@@ -21,7 +21,7 @@ State lives in memory and is made durable by an async group-commit WAL on
 - Sub-millisecond reads (38 µs p50 over UDS, 8 threads) and 17.8 MiB idle RSS
 - Group-commit WAL with `io_uring` (`SQPOLL`, `DEFER_TASKRUN`, `RWF_DONTCACHE`, `RWF_ATOMIC`), `fdatasync` barrier per batch, `MADV_HUGEPAGE` staging buffers, S3-compatible PITR backups, read-only WAL timeline replay (`tachyk replay`), and live node/cluster state migration (`tachyk migrate`)
 - 3-node Raft HA with quorum-lease reads, sub-second leader failover, and dynamic `tachyk join` / `tachyk leave` membership changes
-- Kubernetes 1.38 HTTP/1.1 + HTTP/2 shim: core/`apps/v1`/`batch/v1` resources, dynamic CRDs (`apiextensions.k8s.io/v1`), Server-Side Apply, `/status`, `/openapi/v2`, admission webhooks + in-process Rust CEL, and 58/58 live API conformance checks passing
+- Kubernetes 1.38 HTTP/1.1 + HTTP/2 shim (JSON and Kubernetes Protobuf requests): core/`apps/v1`/`batch/v1` resources, dynamic CRDs (`apiextensions.k8s.io/v1`), Server-Side Apply, `/status`, `/openapi/v2`, admission webhooks + in-process Rust CEL, and 58/58 live API conformance checks passing
 - OCI runtime support (`crun`, `runc`) with a pure-Rust `composefs`/`EROFS` content-addressed image store (`--image-store auto|composefs|overlayfs`, SHA-256 deduplication, `fs-verity`, automatic `overlayfs` fallback), built-in OCI Distribution v2 pull-through registry mirror (`tachyk registry serve`, `--registry-mirror`, `--offline`, and air-gapped `tachyk image export`/`import` bundles), standard volumes, CSI lifecycle, `initContainers`, probes, `logs`/`exec`/`port-forward`, `NetworkPolicy`, Gateway API, and eBPF `SOCKMAP` dataplane
 - Advanced scheduler constraints: node/pod affinities, `PreferNoSchedule` taints, topology spread, and GPU resource accounting (`nvidia.com/gpu`, `amd.com/gpu`)
 - Horizontal Pod Autoscaling & Cluster Node Autoscaler: active `HorizontalPodAutoscaler` reconciler (`autoscaling/v1`/`v2`, `metrics.k8s.io/v1beta1`) plus a pure-Rust cloud Node Autoscaler (`tachyk autoscaler`) with blank-OS Cloud-Init bootstrapping, Hetzner Cloud provisioning, OpenStack Nova provisioning, and cooldown-based cordon/drain/scale-down
@@ -52,28 +52,28 @@ binary check, control-plane start (29 ms, 18.4 MiB RSS), durable Kubernetes YAML
 
 ## Architecture
 
+The `tachyk` binary contains two API front ends that share one in-memory store.
+`kubectl` and Helm use the Kubernetes HTTP API; the `tachyk` CLI, node agents,
+and networking process use a binary protocol. The store is made durable by a
+write-ahead log and, in a high-availability cluster, replicated with Raft.
+Scheduler, node agents, and networking react to changes in that store.
+
+```mermaid
+flowchart TD
+    kube["kubectl / Helm"] -->|HTTP: JSON or Protobuf| http["Kubernetes HTTP API<br/>RBAC, admission, watch"]
+    cli["tachyk CLI"] -->|Binary protocol| bin["Binary API<br/>UDS / TCP / mTLS"]
+    http --> store["In-memory MVCC store"]
+    bin --> store
+    store <-->|HA only| raft["Raft, typically 3 or 5 voters"]
+    store --> wal["Group-commit WAL and snapshots"]
+    sched["Scheduler and controllers"] <-->|Watch and update| store
+    agent["Node agent<br/>crun / runc, network namespaces"] <-->|Watch pods, report status| bin
+    net["Networking<br/>CNI, overlays, services, DNS"] <-->|Watch services and pods| bin
 ```
-            kubectl / helm          tachyk CLI
-                 │ HTTP/JSON           │ binary proto
-                 ▼                     ▼
-          ┌──────────────┐     ┌─────────────────────────────────┐
-          │ k8s HTTP shim│────▶│ API server (UDS / TCP / mTLS)   │
-          └──────────────┘     │   RBAC · admission · watch      │
-                               └───────────────┬─────────────────┘
-                                               │
-                 ┌─────────────────────────────┼─────────────────────┐
-                 ▼                             ▼                     ▼
-        ┌─────────────────┐          ┌──────────────────┐   ┌────────────────┐
-        │ in-memory store │◀────────▶│ Raft (3/5 nodes) │   │   scheduler    │
-        │  MVCC, watches  │          │  lease reads     │   └───────┬────────┘
-        └────────┬────────┘          └──────────────────┘           │
-                 ▼                                                  ▼
-        ┌─────────────────┐                               ┌──────────────────┐
-        │ group-commit WAL│                               │ node agent       │
-        │ io_uring SQPOLL │                               │ crun/runc · netns│
-        │ + snapshots     │                               │ OCI image pull   │
-        └─────────────────┘                               └──────────────────┘
-```
+
+[Cells](docs/cells.md) run isolated Kubernetes control planes, each with its own
+store and certificate authority. See [Architecture](docs/architecture.md) for
+the request paths and the responsibility of every workspace crate.
 
 Workspace crates: `tachyk-wal`, `tachyk-store`, `tachyk-api`, `tachyk-raft`,
 `tachyk-scheduler`, `tachyk-agent`, `tachyk-net`, `tachyk-security`,
@@ -196,7 +196,7 @@ Notes on Batch 1:
 
 ### Service networking: iptables, nf_tables, and XDP + TCX
 
-End-to-end measurement on two dedicated-CPU `ccx23` servers running Linux 6.8, with 0% packet loss:
+End-to-end measurement on 2026-12-29 on two dedicated-CPU Hetzner `ccx23` servers (AMD EPYC-Milan) running Linux 6.8.0-163-generic, with 4 client threads, 40,000 UDP and 40,000 TCP operations, and 0% packet loss:
 
 | Datapath | UDP packets/s | UDP p99 | TCP requests/s |
 | --- | ---: | ---: | ---: |
@@ -327,20 +327,24 @@ older kernels fall back to `pwrite` + `fdatasync`.
 Repository checks are collected in the `xtask` crate:
 
 ```sh
-cargo xtask check       # fmt, clippy, tests, hygiene, and docs-check
+cargo xtask check       # fmt, clippy, tests, and repository checks
 cargo xtask hygiene     # scan tracked files and git history
-cargo xtask docs-check  # documentation drift gate
+cargo xtask docs-check  # documentation, release, conformance, and CLI drift gate
+cargo xtask docs-cli    # regenerate the CLI command reference
 cargo xtask dco --range origin/main..HEAD  # verify commit sign-offs
 cargo xtask changelog --check  # validate changelog fragments
 ```
 
 ## Documentation
 
+- [Architecture](docs/architecture.md) (request paths, components, and workspace crates)
+- [CLI Command Reference](docs/cli.md) (all commands and subcommands)
 - [Installation](docs/installation.md) (Homebrew, Debian and RPM packages, Nix, and the Cosign-verified install script)
 - [Roadmap](ROADMAP.md) (Linux kernel performance phases, disaster recovery and backups, conformance, security, ecosystem, and networking)
 - [Local Development and CI (`tachyk dev`)](docs/local-dev.md) (zero-config local cluster lifecycle, `--apply`, `--detach`, `--ephemeral`, and GitHub Actions usage)
 - [Kubernetes 1.38 API Conformance](docs/conformance.md) (58/58 live HTTP/1.1 + HTTP/2 API checks, `hydrophone` runner instructions)
 - [Store and WAL](docs/store-and-wal.md)
+- [Store Migrations](docs/migrations.md) (numbered, resumable schema migrations with automatic safety snapshots)
 - [Raft High Availability](docs/raft-ha.md) (Raft clusters, failure-domain placement with `--failure-domain`, and `tachyk status --format json`)
 - [Multi-Cluster DR Federation](docs/dr-federation.md) (`tachyk dr init|replicate|status|failover|failback|fence` with monotonic split-brain fencing epochs, encrypted S3/direct replication, RPO lag tracking, and Prometheus metrics)
 - [Zero-Downtime Rolling Upgrades](docs/upgrades.md) (`tachyk upgrade plan`, `apply`, `status`, and `rollback` with automatic rollback)
@@ -378,6 +382,7 @@ cargo xtask changelog --check  # validate changelog fragments
 - [Binary API Protocol](docs/api-protocol.md)
 - [Terraform / OpenTofu Module Sync](docs/terraform-sync.md)
 - [tachyk OS Read-Only UKI Appliance](appliance/README.md)
+- [Documentation Update Matrix](docs/maintenance/docs-update-matrix.md) (which artifacts to update for each kind of change)
 - [Terraform and OpenTofu modules](https://github.com/tachyk/terraform-null-tachyk) for 18 public cloud, private cloud, and bare-metal targets
 
 ## Community
@@ -409,6 +414,8 @@ multi-node clusters:
 | 2026-12-25 23:08 to 2026-12-26 00:30 | 3-node Scaleway `DEV1-L`, tachyk v0.4.0 | **467 / 467 passed**, 0 failed |
 | 2026-12-28 09:13 to 11:03 | 3-node Hetzner Cloud | **394 / 467 passed**, 73 failed |
 | 2026-12-29 19:59 to 21:39 | 3-node Hetzner Cloud, commit `79d6b15` | **463 / 467 passed**, 4 failed |
+| 2026-12-29 23:27 to 2026-12-30 01:05 | 3-node Hetzner Cloud, commit `96a3d5c` | **465 / 467 passed**, 2 failed |
+| 2026-12-30 02:00 to 03:57 | 3-node Hetzner Cloud, commit `22bca72` | **461 / 467 passed**, 6 failed |
 | 2026-12-30 10:18 to 11:41 | 3-node Hetzner Cloud, main commit `53362dc`, not a release | **467 / 467 passed**, 0 failed |
 
 The 30 December 2026 run on main commit `53362dc` is the latest complete run on record: 467 / 467 passed. The tested binary SHA-256 is `ad892d8301c417ba80f08df5ab9267827472feb84a9dba4b4c3695278d24606e`. This run is on main, not a release, and it is not CNCF-certified. These results are separate from the

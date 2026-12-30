@@ -47,6 +47,7 @@ fn start(data_dir: &Path, cwd: &Path, extra: &[&str]) -> Server {
         .arg(format!("127.0.0.1:{listen}"))
         .arg("--k8s-http")
         .arg(format!("127.0.0.1:{k8s_port}"))
+        .arg("--insecure-cleartext-http")
         .args(extra)
         .current_dir(cwd)
         .env_remove("TACHYK_DATA_DIR")

@@ -13,7 +13,7 @@ name: reusable-deploy-tachyk
 #     deploy:
 #       uses: tachyk/tachyk/.github/workflows/reusable-deploy-tachyk.yml@main
 #       with:
-#         version: v0.3.0
+#         version: v0.5.0
 #
 # See templates/ci/ for caller workflows and docs/observability.md.
 
@@ -21,7 +21,7 @@ on:
   workflow_call:
     inputs:
       version:
-        description: Release tag to install (for example v0.3.0), or "latest".
+        description: Release tag to install (for example v0.5.0), or "latest".
         required: false
         type: string
         default: latest
@@ -144,7 +144,7 @@ jobs:
           mkdir -p "$data_dir"
           # SERVE_ARGS is a caller-provided argument list and is split on whitespace.
           # shellcheck disable=SC2086
-          nohup tachyk serve --data-dir "$data_dir" --k8s-http "$K8S_HTTP_ADDR" $SERVE_ARGS \
+          nohup tachyk serve --data-dir "$data_dir" --k8s-http "$K8S_HTTP_ADDR" --insecure-cleartext-http $SERVE_ARGS \
             > "$RUNNER_TEMP/tachyk-serve.log" 2>&1 &
           pid=$!
           echo "$pid" > "$RUNNER_TEMP/tachyk-serve.pid"

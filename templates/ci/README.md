@@ -17,7 +17,7 @@ issue and pull request templates of this repository.
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `version` | `latest` | Release tag to install, for example `v0.3.0`. |
+| `version` | `latest` | Release tag to install, for example `v0.5.0`. |
 | `k8s-http-addr` | `127.0.0.1:6443` | Listen address of the Kubernetes HTTP shim. |
 | `serve-args` | empty | Extra arguments appended to `tachyk serve`. |
 | `verify-signature` | `true` | Verify the Cosign signature of `SHA256SUMS`. |

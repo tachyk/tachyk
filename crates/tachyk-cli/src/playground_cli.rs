@@ -1127,6 +1127,9 @@ async fn k8s_request(
 ) -> Result<(u16, Value, String), String> {
     let url = format!("{endpoint}{path}");
     let mut rb = app.client.request(method, &url);
+    if let Some(tok) = app.manager.admin_token_for_endpoint(endpoint).await {
+        rb = rb.header("authorization", format!("Bearer {tok}"));
+    }
     if let Some((v, ct)) = body {
         rb = rb.header("content-type", ct).body(v.to_string());
     }
@@ -1463,6 +1466,9 @@ async fn proxy_k8s(
         path_and_query
     };
     let mut rb = app.client.request(method, format!("{endpoint}{target}"));
+    if let Some(tok) = app.manager.admin_token(&cell) {
+        rb = rb.header("authorization", format!("Bearer {tok}"));
+    }
     if let Some(acc) = accept {
         rb = rb.header("accept", acc);
     }
