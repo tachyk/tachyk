@@ -7,6 +7,7 @@ All notable changes are documented here. Format follows
 ## [Unreleased]
 
 ### Security
+- Add `tachyk doctor --security` (`--format text|json`, `--strict`) to audit running clusters against tachyk secure-default rules (insecure flags, cleartext listeners, `--k8s-http` TLS/auth, PSA default level, audit log, secrets encryption, Raft mTLS, Cells isolation, and key permissions) with severity ratings.
 - Harden container volume `subPath` resolution (`tachyk-agent`): reject symlink traversal and canonical escapes outside the volume root.
 - Harden admission webhook URL resolution (`tachyk-compat`): block metadata/link-local targets, control characters, and external cleartext HTTP endpoints.
 - Harden OCI registry mirror outbound requests (`tachyk-agent`): block metadata/link-local/userinfo URLs and external cleartext Bearer realms.

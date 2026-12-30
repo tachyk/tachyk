@@ -9,6 +9,7 @@ mod dev_cli;
 mod doctor_baseline;
 mod doctor_cli;
 mod doctor_hardening;
+mod doctor_security;
 mod dr_cli;
 mod failure_domain;
 mod maintenance;
@@ -1058,6 +1059,9 @@ enum Commands {
         /// Exit non-zero on warnings as well as failures.
         #[arg(long)]
         strict: bool,
+        /// Check the running cluster against tachyk secure-default rules with severity ratings.
+        #[arg(long)]
+        security: bool,
         /// Run a named diagnostic profile instead of the default checks (available: hardening).
         #[arg(long, value_name = "PROFILE")]
         profile: Option<String>,
@@ -3024,6 +3028,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             format,
             api,
             strict,
+            security,
             profile,
             fail_on,
             baseline,
@@ -3031,6 +3036,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             allowlist,
             output,
         } => {
+            if security {
+                let ctx = doctor_security::SecurityContext::discover(
+                    explicit_data_dir(&cli.data_dir),
+                    api,
+                    cli.tls_cert.clone(),
+                );
+                let code = doctor_security::run(&ctx, &format, strict)?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return Ok(());
+            }
             if let Some(profile) = profile {
                 if baseline.is_some() || compare.is_some() {
                     return Err("--profile cannot be combined with --baseline or --compare".into());
