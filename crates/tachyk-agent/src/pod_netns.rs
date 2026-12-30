@@ -659,6 +659,60 @@ pub fn teardown_builtin_pod_netns(pod_key: &str) {
 #[cfg(not(target_os = "linux"))]
 pub fn teardown_builtin_pod_netns(_pod_key: &str) {}
 
+/// Names of builtin pod network namespaces that do not belong to a live pod.
+///
+/// An agent restart forgets in-memory state, but kernel namespaces created for
+/// pods that were deleted earlier can remain. IPAM then starts again at the
+/// first host address and can assign an address that a leftover namespace still
+/// holds. Both interfaces answer ARP, so probes and pod-to-pod traffic
+/// intermittently reach the leftover namespace instead of the live pod.
+pub fn orphan_pod_netns_names(
+    existing: &[String],
+    live_pod_keys: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let live: std::collections::HashSet<String> = live_pod_keys
+        .iter()
+        .map(|key| pod_netns_names(key).ns_name)
+        .collect();
+    existing
+        .iter()
+        .filter(|name| name.starts_with("tachyk-") && !live.contains(*name))
+        .cloned()
+        .collect()
+}
+
+/// Removes builtin pod network namespaces left behind by pods that are no longer
+/// assigned to this node. Safe to call on every reconcile: live pod namespaces
+/// are kept.
+#[cfg(target_os = "linux")]
+pub fn sweep_orphaned_pod_netns(live_pod_keys: &std::collections::HashSet<String>) {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir("/var/run/netns") else {
+        return;
+    };
+    let existing: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    for ns_name in orphan_pod_netns_names(&existing, live_pod_keys) {
+        let Some(hex) = ns_name.strip_prefix("tachyk-") else {
+            continue;
+        };
+        let veth = format!("vth{hex}");
+        let _ = std::process::Command::new("ip")
+            .args(["link", "del", &veth])
+            .output();
+        let _ = std::process::Command::new("ip")
+            .args(["netns", "del", &ns_name])
+            .output();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn sweep_orphaned_pod_netns(_live_pod_keys: &std::collections::HashSet<String>) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,5 +781,17 @@ mod tests {
         ));
         assert!(joined[3].contains("-d 167.235.198.61/32 -p udp -m udp --dport 54323 -j DNAT --to-destination 10.244.0.9:8081"));
         assert!(joined[5].contains("-m addrtype --dst-type LOCAL -p tcp -m tcp --dport 54324 -j DNAT --to-destination 10.244.0.9:8082"));
+    }
+
+    #[test]
+    fn orphan_pod_netns_names_keeps_live_pods_and_ignores_other_namespaces() {
+        let live_key = "pods/default/nginx-1".to_string();
+        let stale_key = "pods/default/deleted-pod".to_string();
+        let live_ns = pod_netns_names(&live_key).ns_name;
+        let stale_ns = pod_netns_names(&stale_key).ns_name;
+        let existing = vec![live_ns.clone(), stale_ns.clone(), "cni-other".to_string()];
+        let live = std::collections::HashSet::from([live_key]);
+        assert_eq!(orphan_pod_netns_names(&existing, &live), vec![stale_ns]);
+        assert!(orphan_pod_netns_names(&[live_ns], &live).is_empty());
     }
 }
