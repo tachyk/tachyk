@@ -4,7 +4,7 @@
 
 The tachyk core in [tachyk/tachyk](https://github.com/tachyk/tachyk) is licensed under the [Apache License, Version 2.0](LICENSE), and will remain under Apache-2.0. This commitment covers all code in this repository and future versions of the core published here.
 
-You can use the core for any purpose, including commercial use and hosted services, under the terms of that license. The core never requires a license key.
+You can use the core for any purpose, including commercial use and hosted services, under the terms of that license. The core never requires a license key. For platform packages, the core includes the CLI, the platform configuration schema, the base package, and the CI templates; see [Platform package editions](docs/platform-packages.md#editions).
 
 ## Enterprise Edition
 
