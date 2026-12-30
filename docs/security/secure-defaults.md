@@ -28,3 +28,11 @@ When `--default-user-namespaces=auto` (the default) and the Linux kernel support
 | `--audit-log-max-size` | `TACHYK_AUDIT_LOG_MAX_SIZE` | `100` | Max file size in MiB before rotation |
 | `--audit-log-max-backups` | `TACHYK_AUDIT_LOG_MAX_BACKUPS` | `10` | Max rotated backup files retained |
 | `--audit-log-max-age` | `TACHYK_AUDIT_LOG_MAX_AGE` | `30` | Max age in days for rotated backups |
+
+
+## Runtime enforcement
+
+Admission writes the defaults into the pod spec. The node agent applies them when it starts the container:
+
+- `seccompProfile.type=RuntimeDefault` installs a default-allow seccomp filter that returns `EPERM` for kernel module loading, `kexec`, `reboot`, `ptrace`, `bpf`, `mount`, namespace changes, keyring calls, and related dangerous syscalls. Privileged containers are not filtered. OCI runtimes receive the filter in `config.json`; the sandbox and linux-ns backends install the same denylist before exec.
+- `hostUsers: false` starts the container in a user namespace that maps container uid 0 to host uid 100000 for 65536 ids, and serves the root filesystem through an idmapped mount so image files owned by root remain readable. If the kernel cannot create that idmapped mount, the agent logs the failure and starts the container without the user namespace rather than leaving the root filesystem unreadable.

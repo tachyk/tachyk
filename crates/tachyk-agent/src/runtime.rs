@@ -338,6 +338,12 @@ pub struct ContainerSecurityContext {
     pub allow_privilege_escalation: Option<bool>,
     #[serde(default)]
     pub sysctls: BTreeMap<String, String>,
+    /// Effective seccomp profile type (RuntimeDefault, Localhost, or Unconfined).
+    #[serde(default)]
+    pub seccomp_profile: Option<String>,
+    /// Pod spec.hostUsers. false requests a user namespace.
+    #[serde(default)]
+    pub host_users: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1027,8 +1033,18 @@ pub fn spawn_pod_process_in_workdir_with_isolation(
     // Pre-compile Seccomp-BPF filter in the parent before fork() so pre_exec performs
     // zero heap allocations (async-signal-safe). Only applied to direct process workloads
     // (Sandbox); OCI runtimes and unshare require mount/unshare before exec'ing the container.
-    let seccomp_bpf: Option<Vec<tachyk_api::SockFilter>> = if isolation.enable_seccomp
-        && matches!(backend, RuntimeBackendKind::Sandbox)
+    let pod_requests_runtime_default = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_SECURITY_CONTEXT_JSON")
+        .and_then(|raw| serde_json::from_str::<ContainerSecurityContext>(raw).ok())
+        .is_some_and(|sc| wants_runtime_default_seccomp(&sc));
+    let seccomp_bpf: Option<Vec<tachyk_api::SockFilter>> = if (isolation.enable_seccomp
+        || pod_requests_runtime_default)
+        && matches!(
+            backend,
+            RuntimeBackendKind::Sandbox | RuntimeBackendKind::LinuxNs { .. }
+        )
         && tachyk_api::probe_seccomp_available()
     {
         Some(tachyk_api::compile_bpf_program(
@@ -1866,6 +1882,176 @@ pub fn write_oci_config_with_template(
 
 /// Prepares an OCI bundle using the configured `ImageStoreMode` (`composefs`/`EROFS`
 /// with automatic fallback to `overlayfs`).
+
+/// Host uid/gid base used for pod user namespaces (hostUsers: false).
+const POD_USERNS_HOST_BASE: u32 = 100_000;
+const POD_USERNS_SIZE: u32 = 65_536;
+
+/// Creates an idmapped view of `rootfs` so files owned by host root appear owned by
+/// container root inside a user namespace mapped at `POD_USERNS_HOST_BASE`.
+#[cfg(target_os = "linux")]
+pub fn idmap_rootfs_for_userns(rootfs: &Path, dest: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    fs::create_dir_all(dest)?;
+    let root_c = CString::new(rootfs.as_os_str().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let dest_c = CString::new(dest.as_os_str().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+
+    let mut to_child = [0; 2];
+    let mut to_parent = [0; 2];
+    if unsafe { libc::pipe(to_child.as_mut_ptr()) } != 0
+        || unsafe { libc::pipe(to_parent.as_mut_ptr()) } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        unsafe {
+            libc::close(to_child[1]);
+            libc::close(to_parent[0]);
+            if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+                libc::_exit(11);
+            }
+            let ready = [1u8];
+            if libc::write(to_parent[1], ready.as_ptr().cast(), 1) != 1 {
+                libc::_exit(12);
+            }
+            let mut go = [0u8];
+            if libc::read(to_child[0], go.as_mut_ptr().cast(), 1) != 1 || go[0] != 1 {
+                libc::_exit(13);
+            }
+            const OPEN_TREE_CLONE: libc::c_uint = 1;
+            const AT_EMPTY_PATH: libc::c_int = 0x1000;
+            const AT_RECURSIVE: libc::c_int = 0x8000;
+            const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
+            const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x0000_0004;
+            #[repr(C)]
+            struct MountAttr {
+                attr_set: u64,
+                attr_clr: u64,
+                propagation: u64,
+                userns_fd: u64,
+            }
+            let tree_fd = libc::syscall(
+                libc::SYS_open_tree,
+                libc::AT_FDCWD,
+                root_c.as_ptr(),
+                OPEN_TREE_CLONE | libc::O_CLOEXEC as libc::c_uint,
+            );
+            if tree_fd < 0 {
+                libc::_exit(14);
+            }
+            let userns_fd = libc::open(
+                c"/proc/self/ns/user".as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            );
+            if userns_fd < 0 {
+                libc::_exit(15);
+            }
+            let attr = MountAttr {
+                attr_set: MOUNT_ATTR_IDMAP,
+                attr_clr: 0,
+                propagation: 0,
+                userns_fd: userns_fd as u64,
+            };
+            let set_rc = libc::syscall(
+                libc::SYS_mount_setattr,
+                tree_fd as libc::c_int,
+                c"".as_ptr(),
+                AT_EMPTY_PATH | AT_RECURSIVE,
+                (&raw const attr).cast::<libc::c_void>(),
+                std::mem::size_of::<MountAttr>(),
+            );
+            if set_rc != 0 {
+                libc::_exit(16);
+            }
+            let mv_rc = libc::syscall(
+                libc::SYS_move_mount,
+                tree_fd as libc::c_int,
+                c"".as_ptr(),
+                libc::AT_FDCWD,
+                dest_c.as_ptr(),
+                MOVE_MOUNT_F_EMPTY_PATH,
+            );
+            if mv_rc != 0 {
+                libc::_exit(17);
+            }
+            libc::_exit(0);
+        }
+    }
+
+    unsafe {
+        libc::close(to_child[0]);
+        libc::close(to_parent[1]);
+    }
+    let mut ready = [0u8];
+    let n = unsafe { libc::read(to_parent[0], ready.as_mut_ptr().cast(), 1) };
+    let mut status = 0;
+    if n != 1 {
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, &mut status, 0);
+        }
+        return Err(io::Error::other("user namespace helper did not start"));
+    }
+    let proc_dir = format!("/proc/{pid}");
+    let map = format!("0 {POD_USERNS_HOST_BASE} {POD_USERNS_SIZE}\n");
+    let _ = fs::write(format!("{proc_dir}/setgroups"), "deny\n");
+    if let Err(err) = fs::write(format!("{proc_dir}/uid_map"), &map) {
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, &mut status, 0);
+        }
+        return Err(err);
+    }
+    if let Err(err) = fs::write(format!("{proc_dir}/gid_map"), &map) {
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, &mut status, 0);
+        }
+        return Err(err);
+    }
+    let go = [1u8];
+    unsafe {
+        libc::write(to_child[1], go.as_ptr().cast(), 1);
+        libc::close(to_child[1]);
+        libc::close(to_parent[0]);
+        libc::waitpid(pid, &mut status, 0);
+    }
+    if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+        Ok(())
+    } else {
+        let code = if libc::WIFEXITED(status) {
+            libc::WEXITSTATUS(status)
+        } else {
+            -1
+        };
+        Err(io::Error::other(format!(
+            "idmapped user namespace mount failed (status {code})"
+        )))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn idmap_rootfs_for_userns(_rootfs: &Path, _dest: &Path) -> io::Result<()> {
+    Err(io::Error::other("user namespaces require Linux"))
+}
+
+fn pod_requests_host_users_false(pod: &Pod) -> bool {
+    pod.runtime_spec
+        .env
+        .get("TACHYK_SECURITY_CONTEXT_JSON")
+        .and_then(|raw| serde_json::from_str::<ContainerSecurityContext>(raw).ok())
+        .is_some_and(|sc| sc.host_users == Some(false))
+}
+
 pub fn write_oci_config_with_template_and_store(
     work_root: &Path,
     workdir: &Path,
@@ -1896,7 +2082,27 @@ pub fn write_oci_config_with_template_and_store(
     };
 
     let (euid, egid) = current_euid_egid();
-    let root_path_str = overlay.root_path.to_string_lossy().into_owned();
+    let mut pod_owned = pod.clone();
+    let mut root_path = overlay.root_path.clone();
+    if euid == 0 && pod_requests_host_users_false(&pod_owned) {
+        let mapped = workdir.join("rootfs-userns");
+        match idmap_rootfs_for_userns(&overlay.root_path, &mapped) {
+            Ok(()) => {
+                root_path = mapped;
+                pod_owned
+                    .runtime_spec
+                    .env
+                    .insert("TACHYK_USERNS_IDMAPPED".to_string(), "1".to_string());
+            }
+            Err(err) => {
+                eprintln!(
+                    "tachyk: hostUsers=false requested but idmapped user namespace is unavailable: {err}"
+                );
+            }
+        }
+    }
+    let pod = &pod_owned;
+    let root_path_str = root_path.to_string_lossy().into_owned();
     let config_json = build_oci_config_json(
         &root_path_str,
         &work_mount_src,
@@ -2624,7 +2830,24 @@ pub fn build_oci_config_json_with_subid(
     } else {
         None
     };
-    let mappings_block = if euid != 0 {
+    let host_users_isolated = euid == 0
+        && sec_ctx.host_users == Some(false)
+        && pod
+            .runtime_spec
+            .env
+            .get("TACHYK_USERNS_IDMAPPED")
+            .is_some_and(|v| v == "1");
+    let mappings_block = if host_users_isolated {
+        namespaces.push(r#"      { "type": "user" }"#.to_string());
+        r#",
+    "uidMappings": [
+      { "containerID": 0, "hostID": 100000, "size": 65536 }
+    ],
+    "gidMappings": [
+      { "containerID": 0, "hostID": 100000, "size": 65536 }
+    ]"#
+        .to_string()
+    } else if euid != 0 {
         namespaces.push(r#"      { "type": "user" }"#.to_string());
         if let Some((su, sg)) = subid_ranges {
             format!(
@@ -2694,7 +2917,7 @@ pub fn build_oci_config_json_with_subid(
         r#"{ "uid": 0, "gid": 0 }"#.to_string()
     };
 
-    format!(
+    let cfg = format!(
         r#"{{
   "ociVersion": "1.0.2",
   "process": {{
@@ -2751,12 +2974,74 @@ pub fn build_oci_config_json_with_subid(
         sysctl_block,
         mappings_block,
         cdi_hooks_block
+    );
+    let mut cfg = cfg;
+    apply_runtime_default_seccomp(&mut cfg, &sec_ctx);
+    cfg
+}
+
+/// Syscall names denied by the RuntimeDefault profile. Default action is allow.
+const RUNTIME_DEFAULT_DENIED_SYSCALLS: &[&str] = &[
+    "kexec_load",
+    "kexec_file_load",
+    "init_module",
+    "finit_module",
+    "delete_module",
+    "reboot",
+    "ptrace",
+    "bpf",
+    "userfaultfd",
+    "mount",
+    "umount2",
+    "swapon",
+    "swapoff",
+    "settimeofday",
+    "clock_settime",
+    "acct",
+    "syslog",
+    "pivot_root",
+    "chroot",
+    "unshare",
+    "setns",
+    "keyctl",
+    "add_key",
+    "request_key",
+    "perf_event_open",
+    "open_by_handle_at",
+    "process_vm_readv",
+    "process_vm_writev",
+];
+
+fn wants_runtime_default_seccomp(sec_ctx: &ContainerSecurityContext) -> bool {
+    if sec_ctx.privileged == Some(true) {
+        return false;
+    }
+    matches!(
+        sec_ctx.seccomp_profile.as_deref(),
+        Some("RuntimeDefault") | Some("Localhost")
     )
 }
 
-/// Creates `root` and (optionally) every relative directory component in `sub_path`,
-/// setting mode `0o777` on newly created or existing directories so non-root containers
-/// can traverse and write into `subPath` / `subPathExpr` mounts regardless of host umask.
+fn apply_runtime_default_seccomp(cfg: &mut String, sec_ctx: &ContainerSecurityContext) {
+    if !wants_runtime_default_seccomp(sec_ctx) {
+        return;
+    }
+    let names = RUNTIME_DEFAULT_DENIED_SYSCALLS
+        .iter()
+        .map(|n| format!("\"{n}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let block = format!(
+        "\n    \"seccomp\": {{\n      \"defaultAction\": \"SCMP_ACT_ALLOW\",\n      \"syscalls\": [\n        {{ \"names\": [{names}], \"action\": \"SCMP_ACT_ERRNO\" }}\n      ]\n    }},"
+    );
+    let marker = "\"linux\": {";
+    let Some(pos) = cfg.find(marker) else {
+        return;
+    };
+    let insert_at = pos + marker.len();
+    cfg.insert_str(insert_at, &block);
+}
+
 pub(crate) fn ensure_world_writable_dir(root: &Path, sub_path: Option<&str>) -> PathBuf {
     let _ = fs::create_dir_all(root);
     #[cfg(unix)]
@@ -3164,6 +3449,36 @@ mod oci_tests {
     }
 
     #[test]
+    fn oci_config_applies_runtime_default_seccomp() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "TACHYK_SECURITY_CONTEXT_JSON".to_string(),
+            r#"{"seccomp_profile":"RuntimeDefault"}"#.to_string(),
+        );
+        let pod = sample_pod(env);
+        let json = build_oci_config_json(
+            "rootfs",
+            Path::new("/tmp/pod/work"),
+            &[],
+            "/bin/true",
+            &[],
+            "node-1",
+            &pod,
+            0,
+            0,
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid OCI JSON");
+        assert_eq!(
+            parsed["linux"]["seccomp"]["defaultAction"],
+            "SCMP_ACT_ALLOW"
+        );
+        let names = parsed["linux"]["seccomp"]["syscalls"][0]["names"]
+            .as_array()
+            .expect("denied syscall names");
+        assert!(names.iter().any(|n| n == "ptrace"));
+        assert!(names.iter().any(|n| n == "mount"));
+    }
+
     fn oci_config_root_has_mounts_and_no_userns() {
         let pod = sample_pod(BTreeMap::new());
         let binds = vec!["/usr".to_string(), "/etc".to_string()];
