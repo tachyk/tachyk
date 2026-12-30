@@ -14,6 +14,7 @@ Run `cargo xtask docs-cli` after changing CLI commands. Run
 | `tachyk spiffe` | `inspect`, `bundle` |
 | `tachyk rbac` | `check`, `roles` |
 | `tachyk cell` | `create`, `ls`, `status`, `sleep`, `wake`, `snapshot`, `clone`, `kubeconfig`, `rm` |
+| `tachyk platform` | `init`, `validate`, `catalog`, `render`, `diff`, `upgrade` |
 | `tachyk playground` | `serve` |
 | `tachyk tenant` | `create` |
 | `tachyk secrets` | `keygen`, `rotate`, `status` |

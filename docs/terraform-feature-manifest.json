@@ -161,6 +161,11 @@
       "flags": []
     },
     {
+      "name": "platform",
+      "doc": "Generate, validate, diff, and upgrade version-pinned GitOps platform repositories (Argo CD or Flux).",
+      "flags": []
+    },
+    {
       "name": "playground",
       "doc": "Serve the browser-based Kubernetes playground backed by ephemeral per-session Cells.",
       "flags": []
