@@ -1709,6 +1709,7 @@ pub(crate) fn resolve_webhook_target(
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, "/"),
         };
+        validate_webhook_url_parts(is_https, host_port_raw, path)?;
         let connect_addr = if host_port_raw.contains(':')
             && (!host_port_raw.starts_with('[') || host_port_raw.contains("]:"))
         {
@@ -4575,5 +4576,107 @@ mod tests {
             "expected webhook path with ?timeout=1s"
         );
         server.abort();
+    }
+}
+
+/// Validates admission webhook URL host/path against SSRF (IMDS/link-local),
+/// HTTP header/CRLF smuggling, and external cleartext HTTP.
+fn validate_webhook_url_parts(is_https: bool, host_port: &str, path: &str) -> Result<(), String> {
+    if host_port.is_empty()
+        || host_port.contains('@')
+        || host_port
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!("invalid webhook URL authority: '{host_port}'"));
+    }
+    if path.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("invalid webhook URL path: contains control characters or whitespace".into());
+    }
+    let host = host_without_port(host_port).to_ascii_lowercase();
+    if host.is_empty()
+        || host == "metadata.google.internal"
+        || host == "metadata.goog"
+        || host == "169.254.169.254"
+        || host == "169.254.170.2"
+        || host == "fd00:ec2::254"
+    {
+        return Err(format!(
+            "webhook URL host '{host}' is blocked (metadata/IMDS)"
+        ));
+    }
+    let is_loopback = if host == "localhost" {
+        true
+    } else if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_unspecified()
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified())
+            }
+        };
+        if blocked {
+            return Err(format!(
+                "webhook URL IP '{ip}' is blocked (link-local or unspecified)"
+            ));
+        }
+        ip.is_loopback()
+    } else {
+        false
+    };
+    if !is_https && !is_loopback {
+        return Err(format!(
+            "external admission webhook URL must use https:// (host '{host}')"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod webhook_ssrf_tests {
+    use super::*;
+
+    fn cfg_url(u: &str) -> WebhookClientConfig {
+        WebhookClientConfig {
+            url: Some(u.to_string()),
+            service: None,
+            ca_bundle: None,
+        }
+    }
+
+    #[test]
+    fn webhook_target_blocks_imds_crlf_and_external_http() {
+        assert!(
+            resolve_webhook_target(&cfg_url("http://169.254.169.254/latest/meta-data"), None)
+                .is_err()
+        );
+        assert!(
+            resolve_webhook_target(&cfg_url("https://169.254.169.254/validate"), None).is_err()
+        );
+        assert!(
+            resolve_webhook_target(&cfg_url("https://metadata.google.internal/validate"), None)
+                .is_err()
+        );
+        assert!(resolve_webhook_target(&cfg_url("https://[fe80::1]:443/validate"), None).is_err());
+        assert!(resolve_webhook_target(&cfg_url("https://[fd00:ec2::254]/latest"), None).is_err());
+        assert!(
+            resolve_webhook_target(&cfg_url("https://webhook.local/validate\r\nX-Bad: 1"), None)
+                .is_err()
+        );
+        assert!(
+            resolve_webhook_target(&cfg_url("https://user@webhook.local/validate"), None).is_err()
+        );
+        assert!(
+            resolve_webhook_target(&cfg_url("http://webhook.example.com/validate"), None).is_err()
+        );
+        // Valid HTTPS external and loopback HTTP test endpoints still work
+        assert!(
+            resolve_webhook_target(&cfg_url("https://webhook.example.com:8443/validate"), None)
+                .is_ok()
+        );
+        assert!(resolve_webhook_target(&cfg_url("http://127.0.0.1:18443/validate"), None).is_ok());
     }
 }

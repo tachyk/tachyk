@@ -382,6 +382,32 @@ pub enum RouteAction {
     },
 }
 
+/// Source selector in a Gateway API `ReferenceGrant`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferenceGrantFrom {
+    pub group: String,
+    pub kind: String,
+    pub namespace: String,
+}
+
+/// Target selector in a Gateway API `ReferenceGrant`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferenceGrantTo {
+    pub group: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Gateway API `ReferenceGrant` authorizing cross-namespace backend references.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferenceGrant {
+    pub namespace: String,
+    pub name: String,
+    pub from: Vec<ReferenceGrantFrom>,
+    pub to: Vec<ReferenceGrantTo>,
+}
+
 /// In-memory Gateway API routing table with weighted backend selection.
 #[derive(Debug, Default)]
 pub struct GatewayRouter {
@@ -390,6 +416,7 @@ pub struct GatewayRouter {
     routes: Vec<HttpRoute>,
     tls_routes: Vec<TlsRoute>,
     grpc_routes: Vec<GrpcRoute>,
+    reference_grants: Vec<ReferenceGrant>,
     rr_counter: AtomicU64,
 }
 
@@ -404,6 +431,7 @@ impl GatewayRouter {
         self.routes.clear();
         self.tls_routes.clear();
         self.grpc_routes.clear();
+        self.reference_grants.clear();
     }
 
     pub fn upsert_class(&mut self, class: GatewayClass) {
@@ -460,6 +488,50 @@ impl GatewayRouter {
         } else {
             self.grpc_routes.push(route);
         }
+    }
+
+    pub fn upsert_reference_grant(&mut self, grant: ReferenceGrant) {
+        if let Some(slot) = self
+            .reference_grants
+            .iter_mut()
+            .find(|g| g.namespace == grant.namespace && g.name == grant.name)
+        {
+            *slot = grant;
+        } else {
+            self.reference_grants.push(grant);
+        }
+    }
+
+    pub fn reference_grants(&self) -> &[ReferenceGrant] {
+        &self.reference_grants
+    }
+
+    /// Returns true if `from_kind` in `from_namespace` is permitted to reference
+    /// `Service/{to_name}` in `to_namespace` (same-namespace always allowed;
+    /// cross-namespace requires an explicit `ReferenceGrant` in `to_namespace`).
+    pub fn is_cross_namespace_service_allowed(
+        &self,
+        from_kind: &str,
+        from_namespace: &str,
+        to_namespace: &str,
+        to_name: &str,
+    ) -> bool {
+        if from_namespace == to_namespace {
+            return true;
+        }
+        self.reference_grants.iter().any(|g| {
+            g.namespace == to_namespace
+                && g.from.iter().any(|f| {
+                    f.namespace == from_namespace
+                        && f.kind == from_kind
+                        && (f.group.is_empty() || f.group == "gateway.networking.k8s.io")
+                })
+                && g.to.iter().any(|t| {
+                    (t.group.is_empty() || t.group == "core")
+                        && t.kind == "Service"
+                        && t.name.as_deref().is_none_or(|n| n == to_name)
+                })
+        })
     }
 
     pub fn classes(&self) -> &[GatewayClass] {
@@ -624,13 +696,22 @@ impl GatewayRouter {
         }
 
         let backend = pick_weighted_backend(&rule.backend_refs, &self.rr_counter)?;
+        let service_namespace = backend
+            .namespace
+            .clone()
+            .unwrap_or_else(|| route.namespace.clone());
+        if !self.is_cross_namespace_service_allowed(
+            "HTTPRoute",
+            &route.namespace,
+            &service_namespace,
+            &backend.name,
+        ) {
+            return None;
+        }
         Some(RouteAction::Forward(ResolvedBackend {
             route_namespace: route.namespace.clone(),
             route_name: route.name.clone(),
-            service_namespace: backend
-                .namespace
-                .clone()
-                .unwrap_or_else(|| route.namespace.clone()),
+            service_namespace,
             service_name: backend.name.clone(),
             port: backend.port,
             filters: rule.filters.clone(),
@@ -650,13 +731,22 @@ impl GatewayRouter {
             }
             for rule in &route.rules {
                 if let Some(backend) = pick_weighted_backend(&rule.backend_refs, &self.rr_counter) {
+                    let service_namespace = backend
+                        .namespace
+                        .clone()
+                        .unwrap_or_else(|| route.namespace.clone());
+                    if !self.is_cross_namespace_service_allowed(
+                        "TLSRoute",
+                        &route.namespace,
+                        &service_namespace,
+                        &backend.name,
+                    ) {
+                        return None;
+                    }
                     return Some(ResolvedBackend {
                         route_namespace: route.namespace.clone(),
                         route_name: route.name.clone(),
-                        service_namespace: backend
-                            .namespace
-                            .clone()
-                            .unwrap_or_else(|| route.namespace.clone()),
+                        service_namespace,
                         service_name: backend.name.clone(),
                         port: backend.port,
                         filters: Vec::new(),
@@ -717,13 +807,22 @@ impl GatewayRouter {
 
         let (_, route, rule) = best?;
         let backend = pick_weighted_backend(&rule.backend_refs, &self.rr_counter)?;
+        let service_namespace = backend
+            .namespace
+            .clone()
+            .unwrap_or_else(|| route.namespace.clone());
+        if !self.is_cross_namespace_service_allowed(
+            "GRPCRoute",
+            &route.namespace,
+            &service_namespace,
+            &backend.name,
+        ) {
+            return None;
+        }
         Some(ResolvedBackend {
             route_namespace: route.namespace.clone(),
             route_name: route.name.clone(),
-            service_namespace: backend
-                .namespace
-                .clone()
-                .unwrap_or_else(|| route.namespace.clone()),
+            service_namespace,
             service_name: backend.name.clone(),
             port: backend.port,
             filters: rule.filters.clone(),
@@ -2029,5 +2128,65 @@ mod tests {
                 .and_then(Value::as_str),
             Some("Programmed")
         );
+    }
+}
+
+#[cfg(test)]
+mod reference_grant_security_tests {
+    use super::*;
+
+    #[test]
+    fn cross_namespace_backend_requires_reference_grant() {
+        let mut router = GatewayRouter::new();
+        router.upsert_route(HttpRoute {
+            namespace: "tenant-a".to_string(),
+            name: "leak-route".to_string(),
+            parent_refs: vec![],
+            hostnames: vec!["app.example.com".to_string()],
+            rules: vec![HttpRouteRule {
+                matches: vec![],
+                filters: vec![],
+                backend_refs: vec![HttpBackendRef {
+                    name: "internal-admin".to_string(),
+                    namespace: Some("kube-system".to_string()),
+                    port: 8080,
+                    weight: 1,
+                }],
+                timeouts: None,
+            }],
+        });
+
+        let headers = BTreeMap::new();
+        let req = RouteRequest {
+            host: "app.example.com",
+            method: "GET",
+            path: "/",
+            headers: &headers,
+        };
+
+        // Denied by default without ReferenceGrant
+        assert!(router.resolve(&req).is_none());
+
+        // Allowed once target namespace grants explicit ReferenceGrant
+        router.upsert_reference_grant(ReferenceGrant {
+            namespace: "kube-system".to_string(),
+            name: "allow-tenant-a".to_string(),
+            from: vec![ReferenceGrantFrom {
+                group: "gateway.networking.k8s.io".to_string(),
+                kind: "HTTPRoute".to_string(),
+                namespace: "tenant-a".to_string(),
+            }],
+            to: vec![ReferenceGrantTo {
+                group: String::new(),
+                kind: "Service".to_string(),
+                name: Some("internal-admin".to_string()),
+            }],
+        });
+
+        let resolved = router.resolve(&req);
+        assert!(matches!(
+            resolved,
+            Some(b) if b.service_namespace == "kube-system" && b.service_name == "internal-admin"
+        ));
     }
 }
