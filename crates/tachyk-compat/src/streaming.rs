@@ -2983,6 +2983,9 @@ pub(crate) async fn handle_resource_proxy(
         Ok(addr) => addr,
         Err((status, reason, msg)) => return json_err_response(status, reason, &msg, version),
     };
+    if let Err(msg) = validate_proxy_target_ip(target_addr.ip()) {
+        return json_err_response(StatusCode::FORBIDDEN, "Forbidden", &msg, version);
+    }
 
     let mut path_and_query = match subpath {
         Some(p) if !p.is_empty() => format!("/{p}"),
@@ -2993,6 +2996,18 @@ pub(crate) async fn handle_resource_proxy(
     {
         path_and_query.push('?');
         path_and_query.push_str(q);
+    }
+    if has_crlf_or_nul(&path_and_query)
+        || has_crlf_or_nul(ns)
+        || has_crlf_or_nul(raw_name)
+        || content_type.is_some_and(has_crlf_or_nul)
+    {
+        return json_err_response(
+            StatusCode::BAD_REQUEST,
+            "BadRequest",
+            "proxy request path or header contains forbidden control characters",
+            version,
+        );
     }
 
     let tcp =
@@ -3560,6 +3575,34 @@ impl rustls::client::danger::ServerCertVerifier for InsecureProxyCertVerifier {
             .signature_verification_algorithms
             .supported_schemes()
     }
+}
+
+fn has_crlf_or_nul(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+fn validate_proxy_target_ip(ip: IpAddr) -> Result<(), String> {
+    let blocked = match ip {
+        IpAddr::V4(v4) => {
+            v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
+            } else {
+                let segs = v6.segments();
+                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+                is_link_local || is_aws_imds_v6 || v6.is_unspecified() || v6.is_multicast()
+            }
+        }
+    };
+    if blocked {
+        return Err(format!(
+            "proxy target IP {ip} is blocked (link-local, metadata, multicast, or unspecified)"
+        ));
+    }
+    Ok(())
 }
 
 fn insecure_proxy_tls_config() -> Arc<rustls::ClientConfig> {
@@ -4828,5 +4871,29 @@ mod ws_proxy_conformance_tests {
 
         server_task.await.unwrap();
         agent_task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod proxy_security_pass2_tests {
+    use super::*;
+
+    #[test]
+    fn proxy_blocks_imds_and_link_local_ips() {
+        assert!(validate_proxy_target_ip("169.254.169.254".parse().unwrap()).is_err());
+        assert!(validate_proxy_target_ip("::ffff:169.254.169.254".parse().unwrap()).is_err());
+        assert!(validate_proxy_target_ip("fe80::1".parse().unwrap()).is_err());
+        assert!(validate_proxy_target_ip("fd00:ec2::254".parse().unwrap()).is_err());
+        assert!(validate_proxy_target_ip("0.0.0.0".parse().unwrap()).is_err());
+        assert!(validate_proxy_target_ip("10.244.0.15".parse().unwrap()).is_ok());
+        assert!(validate_proxy_target_ip("127.0.0.1".parse().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn proxy_detects_crlf_and_nul_header_injection() {
+        assert!(has_crlf_or_nul("application/json\r\nX-Injected: 1"));
+        assert!(has_crlf_or_nul("foo\nbar"));
+        assert!(has_crlf_or_nul("foo\0bar"));
+        assert!(!has_crlf_or_nul("application/json; charset=utf-8"));
     }
 }

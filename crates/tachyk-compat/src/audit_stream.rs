@@ -727,11 +727,30 @@ pub struct AuditStreamDispatcher {
 impl AuditStreamDispatcher {
     /// Spawn the background batch dispatcher task and return a shareable handle.
     pub fn spawn(config: AuditStreamConfig) -> Result<Arc<Self>, String> {
+        if let Some(ref wh) = config.webhook {
+            crate::node_remediation::validate_outbound_endpoint_url(
+                &wh.endpoint,
+                "audit webhook sink",
+            )?;
+        }
+        if let Some(ref otlp) = config.otlp {
+            crate::node_remediation::validate_outbound_endpoint_url(
+                &otlp.endpoint,
+                "audit OTLP sink",
+            )?;
+        }
+        if let Some(ref s3) = config.s3
+            && let Some(ref ep) = s3.endpoint
+            && !ep.trim().is_empty()
+        {
+            crate::node_remediation::validate_outbound_endpoint_url(ep, "audit S3 sink")?;
+        }
         let cap = config.channel_capacity.max(1);
         let (tx, rx) = mpsc::channel::<DispatchMsg>(cap);
         let metrics = Arc::new(AuditStreamMetrics::default());
         let client = reqwest::Client::builder()
             .timeout(config.http_timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("failed to build audit HTTP client: {e}"))?;
 
