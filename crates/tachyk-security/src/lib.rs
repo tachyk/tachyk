@@ -57,11 +57,12 @@ pub use oidc::{
 };
 pub use rbac::{PolicyRule, RbacEngine, Role, RoleBinding, Verb};
 pub use rotation::{
-    AutoRenewConfig, CertRotator, serving_auto_renew_if_ca_available, DEFAULT_CLIENT_CERT_RENEW_BEFORE, DEFAULT_CLIENT_CERT_TTL,
+    AutoRenewConfig, CertRotator, DEFAULT_CLIENT_CERT_RENEW_BEFORE, DEFAULT_CLIENT_CERT_TTL,
     DEFAULT_NODE_CERT_RENEW_BEFORE, DEFAULT_NODE_CERT_TTL, DEFAULT_SERVING_CERT_RENEW_BEFORE,
     DEFAULT_SERVING_CERT_TTL, ReloadableCertResolver, ReloadableClientCertVerifier,
     ReloadableServerCertVerifier, build_reloadable_client_tls_config,
     build_reloadable_optional_mtls_server_tls_config, build_reloadable_server_tls_config,
+    serving_auto_renew_if_ca_available,
 };
 
 pub use spiffe::{

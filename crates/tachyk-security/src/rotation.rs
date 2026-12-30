@@ -31,8 +31,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Optional automatic CA re-signing configuration for `CertRotator`.
-
 /// Builds a serving-certificate renewal config when the cluster CA private key is
 /// readable. Subject alternative names are copied from the current leaf so renewal
 /// does not drop operator-added DNS names or IP addresses.
@@ -42,9 +40,7 @@ pub fn serving_auto_renew_if_ca_available(
 ) -> Option<AutoRenewConfig> {
     let ca_dir = ca_dirs.iter().find(|dir| dir.join("ca.key").is_file())?;
     let pem = fs::read(cert_path).ok()?;
-    let der = CertificateDer::pem_slice_iter(&pem)
-        .next()?
-        .ok()?;
+    let der = CertificateDer::pem_slice_iter(&pem).next()?.ok()?;
     let (dns_sans, ip_sans) = extract_sans_from_der(der.as_ref());
     let mut cfg = AutoRenewConfig::for_serving(ca_dir, "kube-apiserver", dns_sans, ip_sans);
     // The serving certificate is also presented on Raft peer connections.
@@ -112,6 +108,7 @@ fn extract_sans_from_der(der: &[u8]) -> (Vec<String>, Vec<IpAddr>) {
     (dns, ips)
 }
 
+/// Optional automatic CA re-signing configuration for `CertRotator`.
 #[derive(Debug, Clone)]
 pub struct AutoRenewConfig {
     /// Directory containing `ca.crt` and `ca.key`.
