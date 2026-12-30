@@ -52,9 +52,46 @@ request before pushing the version tag. See
 ## Commits
 
 Short imperative subject (≤ 72 chars), prefixed with the crate:
-`wal: batch fdatasync across submission queue`. Sign off your commits
-(`git commit -s`); by doing so you certify the
-[Developer Certificate of Origin](https://developercertificate.org/).
+`wal: batch fdatasync across submission queue`.
+
+## Developer Certificate of Origin
+
+Contributions are submitted under the [Apache License, Version 2.0](LICENSE),
+using the Developer Certificate of Origin (DCO) 1.1. Read the
+[full DCO 1.1 text](https://developercertificate.org) before contributing.
+No contributor license agreement (CLA) is required.
+
+Sign off every commit. The sign-off records your name and email address, which
+become part of the public Git history.
+
+```sh
+git config user.name "Your Name"
+git config user.email "you@example.com"
+git commit -s -m "wal: describe the change"
+```
+
+This adds a trailer at the end of the commit message:
+
+```text
+Signed-off-by: Your Name <you@example.com>
+```
+
+To sign off the latest commit before pushing, use `git commit --amend -s --no-edit`.
+For several unmerged commits on your branch, use
+`git rebase --signoff origin/main`.
+
+CI checks every pull request. The sign-off must match the commit author.
+
+Run the same check locally:
+
+```sh
+cargo xtask dco --range origin/main..HEAD
+```
+
+Clean merge commits that introduce no changes of their own, such as updates
+from the base branch on GitHub, are exempt. Automated dependency updates in
+pull requests opened by Dependabot are also exempt. Commits already merged to
+`main` are not rechecked.
 
 ## Security issues
 
