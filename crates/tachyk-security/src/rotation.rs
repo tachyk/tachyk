@@ -32,6 +32,86 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Optional automatic CA re-signing configuration for `CertRotator`.
+
+/// Builds a serving-certificate renewal config when the cluster CA private key is
+/// readable. Subject alternative names are copied from the current leaf so renewal
+/// does not drop operator-added DNS names or IP addresses.
+pub fn serving_auto_renew_if_ca_available(
+    cert_path: &Path,
+    ca_dirs: &[PathBuf],
+) -> Option<AutoRenewConfig> {
+    let ca_dir = ca_dirs.iter().find(|dir| dir.join("ca.key").is_file())?;
+    let pem = fs::read(cert_path).ok()?;
+    let der = CertificateDer::pem_slice_iter(&pem)
+        .next()?
+        .ok()?;
+    let (dns_sans, ip_sans) = extract_sans_from_der(der.as_ref());
+    let mut cfg = AutoRenewConfig::for_serving(ca_dir, "kube-apiserver", dns_sans, ip_sans);
+    // The serving certificate is also presented on Raft peer connections.
+    cfg.client_auth = true;
+    Some(cfg)
+}
+
+fn extract_sans_from_der(der: &[u8]) -> (Vec<String>, Vec<IpAddr>) {
+    let mut dns = Vec::new();
+    let mut ips = Vec::new();
+    let oid = [0x06, 0x03, 0x55, 0x1d, 0x11];
+    let Some(pos) = der.windows(oid.len()).position(|w| w == oid) else {
+        return (dns, ips);
+    };
+    let mut i = pos + oid.len();
+    if der.get(i) == Some(&0x01) {
+        let Some((len, hdr)) = parse_der_len(&der[i + 1..]) else {
+            return (dns, ips);
+        };
+        i += 1 + hdr + len;
+    }
+    if der.get(i) != Some(&0x04) {
+        return (dns, ips);
+    }
+    let Some((oct_len, hdr)) = parse_der_len(&der[i + 1..]) else {
+        return (dns, ips);
+    };
+    i += 1 + hdr;
+    let end = (i + oct_len).min(der.len());
+    if der.get(i) != Some(&0x30) {
+        return (dns, ips);
+    }
+    let Some((_, seq_hdr)) = parse_der_len(&der[i + 1..]) else {
+        return (dns, ips);
+    };
+    i += 1 + seq_hdr;
+    while i < end {
+        let tag = der[i];
+        let Some((len, hdr)) = parse_der_len(&der[i + 1..]) else {
+            break;
+        };
+        let start = i + 1 + hdr;
+        let stop = start + len;
+        if stop > der.len() {
+            break;
+        }
+        let body = &der[start..stop];
+        if tag == 0x82 {
+            if let Ok(name) = std::str::from_utf8(body) {
+                dns.push(name.to_string());
+            }
+        } else if tag == 0x87 {
+            if body.len() == 4 {
+                ips.push(IpAddr::V4(std::net::Ipv4Addr::new(
+                    body[0], body[1], body[2], body[3],
+                )));
+            } else if body.len() == 16 {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(body);
+                ips.push(IpAddr::V6(std::net::Ipv6Addr::from(octets)));
+            }
+        }
+        i = stop;
+    }
+    (dns, ips)
+}
+
 #[derive(Debug, Clone)]
 pub struct AutoRenewConfig {
     /// Directory containing `ca.crt` and `ca.key`.
