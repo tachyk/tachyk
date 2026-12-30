@@ -13,7 +13,8 @@ for `tachyk` and provides instructions for running the official CNCF
 | `tachyk-compat` Full Crate Suite | `cargo test -p tachyk-compat` | **46 / 46 passed** (0 failed) |
 | Kubernetes Full Cluster E2E, 2026-12-26 | `hydrophone --kubeconfig ... --conformance` | **467 / 467 passed** (0 failed) |
 | Kubernetes Full Cluster E2E, 2026-12-28 | `hydrophone --kubeconfig ... --conformance` | **394 / 467 passed** (73 failed) |
-| Kubernetes Full Cluster E2E, 2026-12-29 (latest complete run) | `hydrophone --kubeconfig ... --conformance` | **463 / 467 passed** (4 failed) |
+| Kubernetes Full Cluster E2E, 2026-12-29 | `hydrophone --kubeconfig ... --conformance` | **463 / 467 passed** (4 failed) |
+| Kubernetes Full Cluster E2E, 2026-12-30 (latest complete run) | `hydrophone --kubeconfig ... --conformance` | **465 / 467 passed** (2 failed) |
 
 ### Recorded full-cluster runs
 
@@ -30,6 +31,7 @@ This block is generated from [conformance-history.json](conformance-history.json
 | 1 | 2026-12-25 23:08 to 2026-12-26 00:30 | not recorded | v0.4.0 | 3-node Scaleway `DEV1-L`, Ubuntu 24.04, VXLAN overlay | 467 | 0 | 0 | 467 |
 | 2 | 2026-12-28 09:13 to 11:03 | not recorded | development build with the fixes from [PR #80](https://github.com/tachyk/tachyk/pull/80) | 3-node Hetzner Cloud, Ubuntu 24.04, VXLAN overlay | 394 | 73 | 0 | 467 |
 | 3 | 2026-12-29 19:59 to 21:39 | [`79d6b15625d2`](https://github.com/tachyk/tachyk/commit/79d6b15625d29da7c3ca42aff97b956141b92da4) | development build (0.5.0) | 3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay | 463 | 4 | 0 | 467 |
+| 4 | 2026-12-29 23:27 to 2026-12-30 01:05 | [`96a3d5cf8bef`](https://github.com/tachyk/tachyk/commit/96a3d5cf8bef9b2af39ea1bd21bf17250d4db194) | development build (0.5.0) | 3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay | 465 | 2 | 0 | 467 |
 
 <details>
 <summary>Run 3: 4 failed spec(s)</summary>
@@ -38,6 +40,14 @@ This block is generated from [conformance-history.json](conformance-history.json
 - [It] [sig-auth] Projected PodCertificate [FeatureGate:PodCertificateRequest] [FeatureGate:ClusterTrustBundle] [FeatureGate:ClusterTrustBundleProjection] should allow server and client pods to establish an mTLS connection [MinimumKubeletVersion:1.37] [Conformance]
 - [It] [sig-node] ImageVolume should succeed with pod and pull policy of Always [LinuxOnly] [MinimumKubeletVersion:1.35] [Conformance]
 - [It] [sig-scheduling] SchedulerPredicates validates that NodeSelector is respected if not matching [Conformance] [Serial]
+
+</details>
+
+<details>
+<summary>Run 4: 2 failed spec(s)</summary>
+
+- [It] [sig-apps] Deployment deployment should support proportional scaling [Conformance]
+- [It] [sig-apps] StatefulSet Basic StatefulSet functionality [StatefulSetBasic] should have a working scale subresource [Conformance]
 
 </details>
 <!-- conformance-history:end -->
@@ -56,6 +66,12 @@ preemption groups. The full run on 29 December 2026 tested commit
 from 19:59:59 to 21:39:45 UTC. The SHA-256 of the tested binary, verified on all
 three nodes, was
 `7926bf3ce5a3a1b167418a43c74a1ec8ec1df5c6b951d0db4b50de45ddeecec6`.
+
+The full run on 30 December 2026 tested commit
+[`96a3d5cf8bef9b2af39ea1bd21bf17250d4db194`](https://github.com/tachyk/tachyk/commit/96a3d5cf8bef9b2af39ea1bd21bf17250d4db194)
+from 23:27:36 UTC on 29 December 2026 to 01:05:18 UTC on 30 December 2026.
+The SHA-256 of the tested binary, verified on all three nodes, was
+`7a2849c5644a8e2de4370b9a8e276250efa8b66d22887e5eb1a51352a9e0dc7c`.
 
 Passing conformance specs is not CNCF certification; tachyk is not a
 CNCF-certified Kubernetes distribution.
