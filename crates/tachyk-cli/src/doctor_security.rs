@@ -307,7 +307,9 @@ pub fn evaluate(ctx: &SecurityContext) -> SecurityReport {
     let has_enc_flag = has_flag(args, "--encryption-provider-config")
         || has_flag(args, "--secrets-encryption-key-file");
     let has_data_dir_key = ctx.data_dir.as_ref().is_some_and(|d| {
-        d.join("secrets.key").exists() || d.join("secrets-encryption.key").exists() || d.join("encryption-config.yaml").exists()
+        d.join("secrets.key").exists()
+            || d.join("secrets-encryption.key").exists()
+            || d.join("encryption-config.yaml").exists()
     });
     if have_proc && !has_enc_flag && !has_data_dir_key {
         findings.push(SecurityFinding {
