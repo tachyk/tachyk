@@ -293,7 +293,7 @@ impl VolumeMounter {
         };
 
         if let Some(sub) = &mount.sub_path {
-            host_path = host_path.join(sub);
+            host_path = resolve_safe_subpath(&host_path, sub)?;
         }
 
         if let Some(limit) = size_limit_bytes {
@@ -1295,5 +1295,125 @@ mod tests {
             fs::read_to_string(prep.host_path.join("token")).unwrap(),
             "eyJhbGciOiJSUzI1NiJ9.payload.sig"
         );
+    }
+}
+
+/// Resolves `sub_path` strictly inside `volume_root`, rejecting any symlink
+/// component or canonical escape outside `volume_root` (CVE-2017-1002101 / CVE-2021-25741 defense).
+fn resolve_safe_subpath(volume_root: &Path, sub: &str) -> Result<PathBuf, VolumeError> {
+    validate_relative_subpath(sub)?;
+    let canon_root = fs::canonicalize(volume_root)?;
+    let mut cur = canon_root.clone();
+    for comp in Path::new(sub).components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(VolumeError::PathTraversal(format!(
+                                "subPath '{sub}' traverses a symlink inside volume"
+                            )));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(VolumeError::Io(err)),
+                }
+            }
+            _ => {
+                return Err(VolumeError::PathTraversal(sub.to_string()));
+            }
+        }
+    }
+    if cur.exists() {
+        let canon_target = fs::canonicalize(&cur)?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(VolumeError::PathTraversal(format!(
+                "subPath '{sub}' escapes volume root"
+            )));
+        }
+    }
+    Ok(cur)
+}
+
+#[cfg(test)]
+mod subpath_security_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SUB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_vol_dir(label: &str) -> PathBuf {
+        let id = SUB_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "tachyk-vol-sec-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subpath_rejects_symlink_escape_in_empty_dir() {
+        use std::os::unix::fs::symlink;
+
+        let base = temp_vol_dir("subpath-symlink");
+        let mgr = VolumeMounter::new(base.clone());
+        let spec = VolumeSpec {
+            name: "shared".to_string(),
+            source: VolumeSource::EmptyDir {
+                medium: EmptyDirMedium::Default,
+                size_limit_bytes: None,
+            },
+        };
+        let initial = VolumeMount {
+            name: "shared".to_string(),
+            mount_path: PathBuf::from("/data"),
+            read_only: false,
+            sub_path: None,
+        };
+        let prepared = mgr.prepare_volume("pod-sec-1", &spec, &initial).unwrap();
+
+        // Simulate a container creating a symlink inside the shared emptyDir pointing to /etc
+        symlink("/etc", prepared.host_path.join("escape")).unwrap();
+        fs::write(prepared.host_path.join("safe.txt"), b"ok").unwrap();
+
+        // Direct symlink subPath must be rejected
+        let bad_direct = VolumeMount {
+            name: "shared".to_string(),
+            mount_path: PathBuf::from("/mnt/etc"),
+            read_only: true,
+            sub_path: Some("escape".to_string()),
+        };
+        assert!(matches!(
+            mgr.prepare_volume("pod-sec-1", &spec, &bad_direct),
+            Err(VolumeError::PathTraversal(_))
+        ));
+
+        // Nested path through symlink must also be rejected
+        let bad_nested = VolumeMount {
+            name: "shared".to_string(),
+            mount_path: PathBuf::from("/mnt/passwd"),
+            read_only: true,
+            sub_path: Some("escape/passwd".to_string()),
+        };
+        assert!(matches!(
+            mgr.prepare_volume("pod-sec-1", &spec, &bad_nested),
+            Err(VolumeError::PathTraversal(_))
+        ));
+
+        // Normal non-symlink subPath continues to work
+        let good = VolumeMount {
+            name: "shared".to_string(),
+            mount_path: PathBuf::from("/mnt/safe.txt"),
+            read_only: true,
+            sub_path: Some("safe.txt".to_string()),
+        };
+        let ok = mgr.prepare_volume("pod-sec-1", &spec, &good).unwrap();
+        assert!(ok.host_path.ends_with("safe.txt"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

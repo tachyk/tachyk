@@ -807,6 +807,7 @@ impl UpstreamClient {
         if let Some(sc) = scope {
             params.push(("scope", sc));
         }
+        validate_upstream_url(&realm, true)?;
         let resp = self.http.get(&realm).query(&params).send().await?;
         if !resp.status().is_success() {
             return Err(RegistryMirrorError::UpstreamStatus(
@@ -834,6 +835,7 @@ impl UpstreamClient {
         url: &str,
         accept: Option<&str>,
     ) -> Result<reqwest::Response, RegistryMirrorError> {
+        validate_upstream_url(url, false)?;
         let build = |tok: Option<&str>| {
             let mut req = self.http.get(url);
             if let Some(a) = accept {
@@ -2546,5 +2548,91 @@ mod tests {
             resolve_upstream("org/app", Some("ghcr.io"), &mirrors),
             ("http://10.0.0.6:5000".into(), "org/app".into())
         );
+    }
+}
+
+/// Validates an outbound OCI upstream or Bearer auth `realm` URL against SSRF
+/// (IMDS, link-local, unspecified IPs, userinfo injection, and control characters).
+pub fn validate_upstream_url(
+    url: &str,
+    require_https_non_loopback: bool,
+) -> Result<(), RegistryMirrorError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(RegistryMirrorError::InvalidMirrorSpec(trimmed.to_string()));
+    }
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(RegistryMirrorError::InvalidMirrorSpec(trimmed.to_string()));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(RegistryMirrorError::InvalidMirrorSpec(trimmed.to_string()));
+    }
+    let host_raw = if let Some(after) = authority.strip_prefix('[') {
+        after.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host_raw.to_ascii_lowercase();
+    if host.is_empty()
+        || host == "metadata.google.internal"
+        || host == "metadata.goog"
+        || host == "169.254.169.254"
+        || host == "169.254.170.2"
+        || host == "fd00:ec2::254"
+    {
+        return Err(RegistryMirrorError::InvalidMirrorSpec(format!(
+            "blocked metadata/IMDS host: {host}"
+        )));
+    }
+    let is_loopback = if host == "localhost" {
+        true
+    } else if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_unspecified()
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified())
+            }
+        };
+        if blocked {
+            return Err(RegistryMirrorError::InvalidMirrorSpec(format!(
+                "blocked link-local or unspecified IP: {ip}"
+            )));
+        }
+        ip.is_loopback()
+    } else {
+        false
+    };
+    if require_https_non_loopback && !is_https && !is_loopback {
+        return Err(RegistryMirrorError::InvalidMirrorSpec(format!(
+            "external bearer realm must use https://: {trimmed}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod mirror_ssrf_tests {
+    use super::*;
+
+    #[test]
+    fn blocks_imds_link_local_userinfo_and_cleartext_realm() {
+        assert!(validate_upstream_url("http://169.254.169.254/latest/meta-data", false).is_err());
+        assert!(validate_upstream_url("https://169.254.169.254/v2/", false).is_err());
+        assert!(validate_upstream_url("https://metadata.google.internal/v2/", false).is_err());
+        assert!(validate_upstream_url("http://[fe80::1]:5000/v2/", false).is_err());
+        assert!(validate_upstream_url("https://[fd00:ec2::254]/v2/", false).is_err());
+        assert!(validate_upstream_url("https://evil.com@127.0.0.1:5000/v2/", false).is_err());
+        assert!(validate_upstream_url("http://auth.example.com/token", true).is_err());
+        assert!(validate_upstream_url("https://auth.docker.io/token", true).is_ok());
+        assert!(validate_upstream_url("http://127.0.0.1:5000/v2/", true).is_ok());
     }
 }
