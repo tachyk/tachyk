@@ -390,12 +390,11 @@ See [Installation](docs/installation.md) for Homebrew, distribution packages, Ni
 
 ## License
 
-The core is licensed under the [Apache License, Version 2.0](LICENSE).
+The tachyk core in this repository is licensed under the [Apache License, Version 2.0](LICENSE), and will remain under Apache-2.0. The core never requires a license key.
 
-Optional commercial enterprise modules (multi-cluster federation, tamper-evident
-audit log, commercial SLA) are distributed separately and are not part of this
-repository; their terms are described in the
-[Enterprise Addendum](LICENSE-ENTERPRISE.md). The core never requires a license key.
+tachyk Enterprise Edition is a separate, proprietary commercial product. See [Licensing](LICENSING.md) for a list of its features and the [Enterprise Addendum](LICENSE-ENTERPRISE.md) for its terms.
+
+The tachyk™ name and logo are trademarks of Johann Helbling. See the [Trademark Policy](TRADEMARKS.md) for permitted use.
 
 ## Conformance reporting
 
