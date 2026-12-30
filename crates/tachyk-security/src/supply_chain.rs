@@ -1555,13 +1555,10 @@ mod tests {
             },
         };
         let err = verify_artifact_supply_chain(&req).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                SupplyChainError::DigestMismatch { .. } | SupplyChainError::SignatureInvalid(_)
-            ),
-            "unexpected error: {err}"
-        );
+        assert!(matches!(
+            err,
+            SupplyChainError::DigestMismatch { .. } | SupplyChainError::SignatureInvalid(_)
+        ));
     }
 
     #[test]

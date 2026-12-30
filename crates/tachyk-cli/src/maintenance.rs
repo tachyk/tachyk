@@ -1109,12 +1109,19 @@ pub async fn download_verified_release(
     fs::write(&sums_path, &sums).map_err(|e| format!("write {}: {e}", sums_path.display()))?;
     fs::write(&sums_bundle_path, &sums_bundle)
         .map_err(|e| format!("write {}: {e}", sums_bundle_path.display()))?;
-    let verified_sums = tachyk_security::verify_sigstore_bundle(
-        &sums_path,
-        &sums_bundle_path,
-        &tachyk_security::VerifyPolicy::default(),
-    )
-    .map_err(|e| format!("Sigstore verification failed for {sums_name}: {e}"))?;
+    let trust_root_json = match std::env::var("TACHYK_TRUST_ROOT") {
+        Ok(p) if !p.trim().is_empty() => {
+            Some(fs::read_to_string(&p).map_err(|e| format!("read TACHYK_TRUST_ROOT {p}: {e}"))?)
+        }
+        _ => None,
+    };
+    let policy = tachyk_security::VerifyPolicy {
+        trust_root_json,
+        ..tachyk_security::VerifyPolicy::default()
+    };
+    let verified_sums =
+        tachyk_security::verify_sigstore_bundle(&sums_path, &sums_bundle_path, &policy)
+            .map_err(|e| format!("Sigstore verification failed for {sums_name}: {e}"))?;
     let sums_text = String::from_utf8_lossy(&sums).to_string();
     let expected = lookup_checksum(&sums_text, &asset)
         .ok_or_else(|| format!("{sums_name} of {} has no entry for {asset}", release.tag))?;

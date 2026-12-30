@@ -246,7 +246,7 @@ fn monitor_repo(repo: &str) -> Result<(), String> {
                 .map_err(|e| format!("read {tag}/{name}: {e}"))?;
             let digest_hex = to_lower_hex(&Sha256::digest(&asset_bytes));
 
-            let uuids: Vec<String> = client
+            let entry_refs: Vec<String> = client
                 .post(format!("{REKOR_BASE}/index/retrieve"))
                 .json(&serde_json::json!({ "hash": format!("sha256:{digest_hex}") }))
                 .send()
@@ -256,48 +256,48 @@ fn monitor_repo(repo: &str) -> Result<(), String> {
                 .json()
                 .map_err(|e| format!("parse Rekor index/retrieve for {tag}/{name}: {e}"))?;
 
-            if uuids.is_empty() {
+            if entry_refs.is_empty() {
                 anomalies.push(format!(
                     "{tag}/{name}: digest {digest_hex} not found in Rekor index"
                 ));
                 continue;
             }
 
-            for uuid in uuids {
+            for entry_ref in entry_refs {
                 let entry_map: BTreeMap<String, Value> = client
-                    .get(format!("{REKOR_BASE}/log/entries/{uuid}"))
+                    .get(format!("{REKOR_BASE}/log/entries/{entry_ref}"))
                     .send()
-                    .map_err(|e| format!("Rekor entry {uuid}: {e}"))?
+                    .map_err(|e| format!("Rekor entry: {e}"))?
                     .error_for_status()
-                    .map_err(|e| format!("Rekor entry status {uuid}: {e}"))?
+                    .map_err(|e| format!("Rekor entry status: {e}"))?
                     .json()
-                    .map_err(|e| format!("parse Rekor entry {uuid}: {e}"))?;
+                    .map_err(|e| format!("parse Rekor entry: {e}"))?;
 
                 for entry in entry_map.values() {
                     checked_entries += 1;
                     let Some(body_b64) = entry.get("body").and_then(Value::as_str) else {
-                        anomalies.push(format!("{tag}/{name} (Rekor {uuid}): missing body"));
+                        anomalies.push(format!("{tag}/{name}: missing body"));
                         continue;
                     };
                     let body_bytes = B64
                         .decode(body_b64)
-                        .map_err(|e| format!("decode Rekor body {uuid}: {e}"))?;
+                        .map_err(|e| format!("decode Rekor body: {e}"))?;
                     let body: Value = serde_json::from_slice(&body_bytes)
-                        .map_err(|e| format!("parse Rekor body JSON {uuid}: {e}"))?;
+                        .map_err(|e| format!("parse Rekor body JSON: {e}"))?;
                     let Some(pub_b64) = extract_rekor_public_key_b64(&body) else {
                         anomalies.push(format!(
-                            "{tag}/{name} (Rekor {uuid}): missing publicKey in Rekor entry kind={:?}",
+                            "{tag}/{name}: missing publicKey in Rekor entry kind={:?}",
                             body.get("kind").and_then(Value::as_str)
                         ));
                         continue;
                     };
                     let pem_bytes = B64
                         .decode(pub_b64)
-                        .map_err(|e| format!("decode Rekor publicKey {uuid}: {e}"))?;
+                        .map_err(|e| format!("decode Rekor publicKey: {e}"))?;
                     let (uris, issuer) = extract_cert_san_and_issuer(&pem_bytes)?;
                     if issuer.as_deref() != Some(EXPECTED_ISSUER) {
                         anomalies.push(format!(
-                            "{tag}/{name} (Rekor {uuid}): unexpected OIDC issuer {issuer:?} (URIs={uris:?})"
+                            "{tag}/{name}: unexpected OIDC issuer {issuer:?} (URIs={uris:?})"
                         ));
                     }
                     let is_retroactive_legacy = matches!(tag, "v0.1.0" | "v0.2.1" | "v0.3.0")
@@ -308,10 +308,10 @@ fn monitor_repo(repo: &str) -> Result<(), String> {
                     let matched_tag = uris.iter().find_map(|u| u.strip_prefix(&expected_prefix));
                     match matched_tag {
                         None => anomalies.push(format!(
-                            "{tag}/{name} (Rekor {uuid}): unexpected signing identity {uris:?}"
+                            "{tag}/{name}: unexpected signing identity {uris:?}"
                         )),
                         Some(id_tag) if !published_tags.contains(id_tag) => anomalies.push(format!(
-                            "{tag}/{name} (Rekor {uuid}): identity tag {id_tag:?} is not a published release tag"
+                            "{tag}/{name}: identity tag {id_tag:?} is not a published release tag"
                         )),
                         Some(_) => {}
                     }
