@@ -70,6 +70,12 @@ pub enum PlaygroundCmd {
         /// Maximum replicas accepted for a Deployment scale or apply inside one session.
         #[arg(long, default_value_t = 10)]
         max_replicas: u64,
+        /// Maximum Kubernetes API proxy requests allowed per session per rolling minute.
+        #[arg(long, default_value_t = 120)]
+        max_k8s_requests_per_minute: usize,
+        /// Maximum total Kubernetes objects allowed inside one session Cell via the API proxy.
+        #[arg(long, default_value_t = 100)]
+        max_objects_per_session: usize,
         /// Public base URL used in downloadable kubeconfigs (default: derived from the request Host header).
         #[arg(long)]
         public_url: Option<String>,
@@ -95,6 +101,8 @@ pub async fn run_playground_cmd(
             requests_per_minute,
             max_pods,
             max_replicas,
+            max_k8s_requests_per_minute,
+            max_objects_per_session,
             public_url,
             trust_proxy_headers,
         } => {
@@ -113,6 +121,8 @@ pub async fn run_playground_cmd(
                 requests_per_minute: requests_per_minute.max(1),
                 max_pods: max_pods.max(1),
                 max_replicas: max_replicas.max(1),
+                max_k8s_requests_per_minute: max_k8s_requests_per_minute.max(1),
+                max_objects_per_session: max_objects_per_session.max(1),
                 public_url: public_url.map(|u| u.trim_end_matches('/').to_string()),
                 trust_proxy_headers,
             };
@@ -165,6 +175,8 @@ pub struct PlaygroundConfig {
     pub requests_per_minute: usize,
     pub max_pods: usize,
     pub max_replicas: u64,
+    pub max_k8s_requests_per_minute: usize,
+    pub max_objects_per_session: usize,
     pub public_url: Option<String>,
     pub trust_proxy_headers: bool,
 }
@@ -181,6 +193,7 @@ struct Session {
     expires_unix: u64,
     expires_at: Instant,
     commands: u64,
+    k8s_request_times: VecDeque<Instant>,
 }
 
 #[derive(Default)]
@@ -610,13 +623,10 @@ async fn handle(app: Arc<Playground>, peer: SocketAddr, req: Request<Incoming>) 
         if method != Method::GET && method != Method::HEAD {
             return error_resp(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
         }
-        let mut resp = respond(StatusCode::OK, "text/html; charset=utf-8", UI_HTML);
-        resp.headers_mut().insert(
-            CONTENT_SECURITY_POLICY,
-            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-                .parse()
-                .unwrap(),
-        );
+        let (html, csp) = render_playground_ui_with_nonce(UI_HTML, &random_hex(16));
+        let mut resp = respond(StatusCode::OK, "text/html; charset=utf-8", html);
+        resp.headers_mut()
+            .insert(CONTENT_SECURITY_POLICY, csp.parse().unwrap());
         return resp;
     }
     if path == "/healthz" {
@@ -1080,6 +1090,7 @@ async fn create_session(app: &Playground, ip: &str, scenario: String) -> Resp {
         expires_unix: now + app.cfg.ttl.as_secs(),
         expires_at: Instant::now() + app.cfg.ttl,
         commands: 0,
+        k8s_request_times: VecDeque::new(),
     };
     let mut body = session_summary(app, &session);
     sessions.insert(id, session);
@@ -1446,6 +1457,16 @@ async fn proxy_k8s(
     if !allowed || path_only.contains("..") {
         return error_resp(StatusCode::FORBIDDEN, "path not allowed");
     }
+    if !check_session_k8s_rate_limit(app, id).await {
+        app.rate_limited.fetch_add(1, Ordering::Relaxed);
+        return error_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!(
+                "session Kubernetes API rate limit exceeded (max {} requests/minute)",
+                app.cfg.max_k8s_requests_per_minute
+            ),
+        );
+    }
     let creates_pod = method == Method::POST && path_only.trim_end_matches('/').ends_with("/pods");
     if creates_pod && pod_count(app, &cell).await >= app.cfg.max_pods {
         return error_resp(
@@ -1453,10 +1474,26 @@ async fn proxy_k8s(
             format!("session quota exceeded (max {} pods)", app.cfg.max_pods),
         );
     }
+    if method == Method::POST
+        && session_object_count(app, &cell).await >= app.cfg.max_objects_per_session
+    {
+        return error_resp(
+            StatusCode::FORBIDDEN,
+            format!(
+                "session object quota exceeded (max {} objects)",
+                app.cfg.max_objects_per_session
+            ),
+        );
+    }
     let body = match read_body(req).await {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if matches!(method, Method::POST | Method::PUT | Method::PATCH)
+        && let Err(msg) = validate_proxy_body_quotas(&body, app.cfg.max_replicas)
+    {
+        return error_resp(StatusCode::FORBIDDEN, msg);
+    }
     let Ok(endpoint) = cell_endpoint(app, &cell).await else {
         return error_resp(StatusCode::BAD_GATEWAY, "session cell unavailable");
     };
@@ -4054,6 +4091,74 @@ async fn session_clone_name(ctx: &ExecCtx<'_>, name: &str) -> Result<String, Str
     }
 }
 
+fn render_playground_ui_with_nonce(template: &str, nonce: &str) -> (String, String) {
+    let html = template
+        .replacen("<style>", &format!(r#"<style nonce="{nonce}">"#), 1)
+        .replacen("<script>", &format!(r#"<script nonce="{nonce}">"#), 1);
+    let csp = format!(
+        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    );
+    (html, csp)
+}
+
+async fn check_session_k8s_rate_limit(app: &Playground, id: &str) -> bool {
+    let now = Instant::now();
+    let window = Duration::from_secs(60);
+    let mut sessions = app.sessions.lock().await;
+    let Some(sess) = sessions.get_mut(id) else {
+        return false;
+    };
+    while let Some(&front) = sess.k8s_request_times.front() {
+        if now.duration_since(front) >= window {
+            sess.k8s_request_times.pop_front();
+        } else {
+            break;
+        }
+    }
+    if sess.k8s_request_times.len() >= app.cfg.max_k8s_requests_per_minute {
+        return false;
+    }
+    sess.k8s_request_times.push_back(now);
+    true
+}
+
+async fn session_object_count(app: &Playground, cell: &str) -> usize {
+    let Ok(endpoint) = cell_endpoint(app, cell).await else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for path in [
+        "/api/v1/pods",
+        "/api/v1/services",
+        "/api/v1/configmaps",
+        "/api/v1/secrets",
+        "/apis/apps/v1/deployments",
+        "/apis/apps/v1/replicasets",
+        "/apis/apps/v1/statefulsets",
+        "/apis/batch/v1/jobs",
+    ] {
+        total = total.saturating_add(list_items(app, &endpoint, path).await.len());
+    }
+    total
+}
+
+fn validate_proxy_body_quotas(body: &[u8], max_replicas: u64) -> Result<(), String> {
+    if body.is_empty() {
+        return Ok(());
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return Ok(());
+    };
+    if let Some(replicas) = v.pointer("/spec/replicas").and_then(Value::as_u64)
+        && replicas > max_replicas
+    {
+        return Err(format!(
+            "session replica quota exceeded (requested {replicas}, max {max_replicas})"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4095,5 +4200,26 @@ mod tests {
         let id = random_hex(16);
         assert!(valid_session_id(&id));
         assert!(!valid_session_id("../etc"));
+    }
+
+    #[test]
+    fn playground_csp_uses_nonces_without_unsafe_inline() {
+        let n1 = random_hex(16);
+        let n2 = random_hex(16);
+        assert_ne!(n1, n2);
+        let (html, csp) = render_playground_ui_with_nonce(UI_HTML, &n1);
+        assert!(!csp.contains("unsafe-inline"));
+        assert!(csp.contains(&format!("script-src 'nonce-{n1}'")));
+        assert!(csp.contains(&format!("style-src 'nonce-{n1}'")));
+        assert!(html.contains(&format!(r#"<style nonce="{n1}">"#)));
+        assert!(html.contains(&format!(r#"<script nonce="{n1}">"#)));
+    }
+
+    #[test]
+    fn proxy_body_quota_enforces_max_replicas() {
+        let ok_body = br#"{"kind":"Deployment","spec":{"replicas":3}}"#;
+        assert!(validate_proxy_body_quotas(ok_body, 10).is_ok());
+        let bad_body = br#"{"kind":"Deployment","spec":{"replicas":50}}"#;
+        assert!(validate_proxy_body_quotas(bad_body, 10).is_err());
     }
 }
