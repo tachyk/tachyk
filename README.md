@@ -34,6 +34,12 @@ State lives in memory and is made durable by an async group-commit WAL on
 
 > Status: v0.5.0. APIs and on-disk formats may change before 1.0.
 
+## See it in action
+
+[![Live rolling upgrade of a three-node tachyk cluster](assets/tachyk-live-upgrade.jpg)](https://tachyk.dev/#rolling-upgrade)
+
+[Watch the live rolling upgrade](https://tachyk.dev/#rolling-upgrade) of a three-node cluster from `v0.5.0` to `main` (`6d99f963`): all 7 steps succeeded; in-cluster load generators recorded 0 failed requests out of 4,538 API requests and 0 out of 4,538 Service requests during the upgrade, and 0 out of 586 for each afterwards, when all 3 nodes reported both peers as up.
+
 ## CLI walkthrough
 
 Real 23-second terminal recording, captured on `tachyk 0.2.0` (`6.3 MB` release binary, Linux x86_64, 8 vCPU, `io_uring` SQPOLL). The current release is `v0.5.0`. The recording shows:
