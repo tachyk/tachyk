@@ -346,6 +346,7 @@ cargo xtask changelog --check  # validate changelog fragments
 - [Zero-Downtime Rolling Upgrades](docs/upgrades.md) (`tachyk upgrade plan`, `apply`, `status`, and `rollback` with automatic rollback)
 - [Maintenance Windows](docs/upgrades.md#maintenance-windows-and-opt-in-automatic-upgrades) (`tachyk maintenance set`, `status`, `run-now`, and `controller` for opt-in automatic upgrades inside a time zone aware window)
 - [GitOps Compatibility (Argo CD, Flux, and Helm)](docs/gitops.md)
+- [Versioned Platform Packages & GitOps CI](docs/platform-packages.md) (`tachyk platform init|validate|catalog|render|diff|upgrade` for version-pinned Argo CD and Flux fleet repositories)
 - [Helm Compatibility Matrix](docs/helm-compatibility.md) (Top-20 Helm charts installed, verified, and uninstalled with real Helm against live `tachyk` API servers by `cargo xtask helm-matrix`)
 - [Scheduler](docs/scheduler.md)
 - [Networking](docs/networking.md) (automatic pod and overlay MTU, VXLAN and WireGuard, XDP + TCX service fast path)

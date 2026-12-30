@@ -1,0 +1,414 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tachyk.dev/schemas/tachyk-platform.schema.json",
+  "title": "tachyk Platform Package Configuration",
+  "description": "Declarative configuration for generating version-pinned GitOps platform repositories (Argo CD or Flux) for tachyk clusters and Cells.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "spec"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "platform.tachyk.dev/v1alpha1",
+      "description": "Configuration schema version."
+    },
+    "kind": {
+      "const": "PlatformConfig",
+      "description": "Configuration document kind."
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+          "minLength": 1,
+          "maxLength": 63,
+          "description": "DNS-label name for this platform fleet configuration."
+        }
+      }
+    },
+    "spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "gitops",
+        "defaults",
+        "targets"
+      ],
+      "properties": {
+        "gitops": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "engine",
+            "repoUrl"
+          ],
+          "properties": {
+            "engine": {
+              "type": "string",
+              "enum": [
+                "argocd",
+                "flux"
+              ],
+              "description": "GitOps controller to render manifests for."
+            },
+            "repoUrl": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Git repository URL where rendered manifests are committed."
+            },
+            "branch": {
+              "type": "string",
+              "default": "main",
+              "minLength": 1,
+              "description": "Git branch tracked by the GitOps controller."
+            },
+            "pathPrefix": {
+              "type": "string",
+              "default": ".",
+              "description": "Optional repository subdirectory prefix for rendered manifests."
+            }
+          }
+        },
+        "ci": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "providers": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "github",
+                  "gitlab"
+                ]
+              },
+              "default": [
+                "github"
+              ],
+              "description": "CI pipeline templates to render alongside the GitOps repository."
+            },
+            "runner": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "default": [
+                "self-hosted",
+                "Linux",
+                "X64",
+                "hetzner",
+                "tachyk"
+              ],
+              "description": "GitHub Actions runs-on runner labels for generated workflows."
+            },
+            "configPath": {
+              "type": "string",
+              "default": "tachyk-platform.yaml",
+              "minLength": 1,
+              "description": "Path to the platform config file inside the GitOps repository."
+            }
+          }
+        },
+        "defaults": {
+          "$ref": "#/$defs/TargetDefaults"
+        },
+        "targets": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/TargetSpec"
+          },
+          "description": "Clusters and Cells managed by this GitOps repository."
+        }
+      }
+    }
+  },
+  "$defs": {
+    "AcmeConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3
+        },
+        "environment": {
+          "type": "string",
+          "enum": [
+            "production",
+            "staging"
+          ],
+          "default": "production"
+        }
+      }
+    },
+    "UiRouteConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "hostname": {
+          "type": "string",
+          "minLength": 1
+        },
+        "serviceName": {
+          "type": "string",
+          "default": "tachyk-ui",
+          "minLength": 1
+        },
+        "serviceNamespace": {
+          "type": "string",
+          "default": "kube-system",
+          "minLength": 1
+        },
+        "servicePort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 8080
+        }
+      }
+    },
+    "GatewayConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "namespace": {
+          "type": "string",
+          "default": "tachyk-system",
+          "minLength": 1
+        },
+        "gatewayClassName": {
+          "type": "string",
+          "default": "tachyk",
+          "minLength": 1
+        },
+        "acme": {
+          "$ref": "#/$defs/AcmeConfig"
+        },
+        "ui": {
+          "$ref": "#/$defs/UiRouteConfig"
+        }
+      }
+    },
+    "MonitoringConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "namespace": {
+          "type": "string",
+          "default": "monitoring",
+          "minLength": 1
+        },
+        "grafanaHostname": {
+          "type": "string",
+          "minLength": 1
+        },
+        "dashboards": {
+          "type": "boolean",
+          "default": true
+        },
+        "retention": {
+          "type": "string",
+          "default": "15d",
+          "minLength": 1
+        }
+      }
+    },
+    "LoggingConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "namespace": {
+          "type": "string",
+          "default": "logging",
+          "minLength": 1
+        },
+        "retention": {
+          "type": "string",
+          "default": "168h",
+          "minLength": 1
+        }
+      }
+    },
+    "PoliciesConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "namespace": {
+          "type": "string",
+          "default": "kyverno",
+          "minLength": 1
+        },
+        "enforcement": {
+          "type": "string",
+          "enum": [
+            "audit",
+            "enforce"
+          ],
+          "default": "audit"
+        }
+      }
+    },
+    "BackupsConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "namespace": {
+          "type": "string",
+          "default": "velero",
+          "minLength": 1
+        },
+        "schedule": {
+          "type": "string",
+          "default": "0 2 * * *",
+          "minLength": 1
+        },
+        "retentionDays": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3650,
+          "default": 30
+        },
+        "bucket": {
+          "type": "string",
+          "default": "tachyk-backups",
+          "minLength": 1
+        }
+      }
+    },
+    "ComponentsConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "monitoring": {
+          "$ref": "#/$defs/MonitoringConfig"
+        },
+        "logging": {
+          "$ref": "#/$defs/LoggingConfig"
+        },
+        "policies": {
+          "$ref": "#/$defs/PoliciesConfig"
+        },
+        "backups": {
+          "$ref": "#/$defs/BackupsConfig"
+        }
+      }
+    },
+    "TargetDefaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "packageVersion"
+      ],
+      "properties": {
+        "packageVersion": {
+          "type": "string",
+          "enum": [
+            "1.0.0",
+            "1.1.0"
+          ],
+          "description": "Default pinned platform package catalog version."
+        },
+        "gateway": {
+          "$ref": "#/$defs/GatewayConfig"
+        },
+        "components": {
+          "$ref": "#/$defs/ComponentsConfig"
+        }
+      }
+    },
+    "TargetSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "kind"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+          "minLength": 1,
+          "maxLength": 63,
+          "description": "Unique DNS-label identifier for the cluster or Cell."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "cluster",
+            "cell"
+          ],
+          "description": "Whether this target is a full tachyk cluster or an isolated Cell."
+        },
+        "cellName": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+          "minLength": 1,
+          "maxLength": 63,
+          "description": "Optional Cell name when kind is cell (defaults to name)."
+        },
+        "destinationServer": {
+          "type": "string",
+          "default": "https://kubernetes.default.svc",
+          "minLength": 1,
+          "description": "Kubernetes API server endpoint for Argo CD destination or documentation."
+        },
+        "packageVersion": {
+          "type": "string",
+          "enum": [
+            "1.0.0",
+            "1.1.0"
+          ],
+          "description": "Optional per-cluster or per-Cell pinned platform package version override."
+        },
+        "gateway": {
+          "$ref": "#/$defs/GatewayConfig"
+        },
+        "components": {
+          "$ref": "#/$defs/ComponentsConfig"
+        }
+      }
+    }
+  }
+}

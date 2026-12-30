@@ -1,0 +1,48 @@
+name: Platform Package Upgrade PR
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Optional single cluster or Cell target to upgrade
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  check-upgrade:
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Upgrade platform package version and re-render
+        run: |
+          TARGET_FLAG=""
+          if [ -n "${{ inputs.target }}" ]; then
+            TARGET_FLAG="--target ${{ inputs.target }}"
+          fi
+          tachyk platform upgrade --config tachyk-platform.yaml --output . $TARGET_FLAG
+
+      - name: Open upgrade pull request if changes exist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet && [ -z "$(git status --porcelain)" ]; then
+            echo "Platform packages are already at the latest version."
+            exit 0
+          fi
+          LATEST=$(tachyk platform catalog --json | sed -n 's/.*"latest": "\([^"]*\)".*/\1/p' | head -n1)
+          BRANCH="chore/platform-upgrade-${LATEST:-latest}"
+          git config user.name "tachyk-platform-bot"
+          git config user.email "maintainers@tachyk.dev"
+          git checkout -B "$BRANCH"
+          git add -A
+          git commit -s -m "chore(platform): upgrade package catalog to ${LATEST:-latest}"
+          git push --force origin "$BRANCH"
+          gh pr create --base main --head "$BRANCH" --title "chore(platform): upgrade package catalog to ${LATEST:-latest}" --body "Automated platform package upgrade rendered by `tachyk platform upgrade`."

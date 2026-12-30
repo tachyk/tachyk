@@ -14,6 +14,7 @@ mod failure_domain;
 mod maintenance;
 mod migrate_cli;
 mod net_cli;
+mod platform_cli;
 mod playground_cli;
 mod raft_cli;
 mod redact;
@@ -444,6 +445,11 @@ enum Commands {
     Cell {
         #[command(subcommand)]
         cmd: cell_cli::CellCmd,
+    },
+    /// Generate, validate, diff, and upgrade version-pinned GitOps platform repositories (Argo CD or Flux).
+    Platform {
+        #[command(subcommand)]
+        cmd: platform_cli::PlatformCmd,
     },
     /// Serve the browser-based Kubernetes playground backed by ephemeral per-session Cells.
     Playground {
@@ -2383,6 +2389,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Cell { cmd } => {
             cell_cli::run_cell_cmd(&cli.data_dir, cmd).await?;
+        }
+        Commands::Platform { cmd } => {
+            platform_cli::run_platform_cmd(cmd)?;
         }
         Commands::Playground { cmd } => {
             playground_cli::run_playground_cmd(&cli.data_dir, cmd).await?;

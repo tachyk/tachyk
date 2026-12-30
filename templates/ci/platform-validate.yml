@@ -1,0 +1,22 @@
+name: Platform Validate & Drift Check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate-and-check-drift:
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate platform configuration
+        run: tachyk platform validate --config tachyk-platform.yaml
+
+      - name: Check rendered GitOps manifests for drift
+        run: tachyk platform render --config tachyk-platform.yaml --output . --check
