@@ -68,6 +68,7 @@
         { "flag": "--wg-relay-addr", "doc": "UDP bind address for the optional control-plane WireGuard mesh relay fallback." },
         { "flag": "--encryption-provider-config", "doc": "Path to Kubernetes EncryptionConfiguration YAML/JSON for Secrets encryption at rest." },
         { "flag": "--secrets-encryption-key-file", "doc": "Path to a 256-bit local KEK file for envelope encryption of Kubernetes Secrets at rest." },
+        { "flag": "--insecure-plaintext-secrets", "doc": "Disable default at-rest encryption of Kubernetes Secrets (insecure; emits a warning and fails tachyk doctor)." },
         { "flag": "--s3-backup-endpoint", "doc": "Custom S3-compatible endpoint URL for scheduled cluster backups (AWS S3, R2, Hetzner, Scaleway, MinIO)." },
         { "flag": "--s3-backup-bucket", "doc": "S3 bucket name for scheduled cluster backups (enables background backup loop when set with --s3-backup-interval)." },
         { "flag": "--s3-backup-region", "doc": "S3 region name for scheduled cluster backups." },

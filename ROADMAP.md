@@ -140,3 +140,5 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 ## Contributing
 
 Proposals and bug reports go to [GitHub Issues](https://github.com/tachyk/tachyk/issues). See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
+- Automated Kubernetes and upstream CVE coverage gate (`cargo xtask upstream-cve-check`, `security/cve-coverage/`, daily feed/Trivy workflow, and `tachyk doctor` Linux kernel subsystem CVE baseline)
