@@ -77,6 +77,18 @@
       "skippedTests": [],
       "total": 467,
       "version": "development build (0.5.0)"
+    },
+    {
+      "commit": "53362dccabcddc1924bb444618cac11f98c7077c",
+      "date": "2026-12-30 10:18 to 11:41",
+      "failed": 0,
+      "failedTests": [],
+      "infra": "3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay",
+      "passed": 467,
+      "skipped": 0,
+      "skippedTests": [],
+      "total": 467,
+      "version": "development build (0.5.0)"
     }
   ],
   "schemaVersion": 1,
