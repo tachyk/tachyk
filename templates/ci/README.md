@@ -38,6 +38,14 @@ Copy a caller into `.github/workflows/` in your project. Pin `@main` to a
 release tag or commit SHA if you want a fixed version of the reusable
 workflow.
 
+## Platform package GitOps workflows
+
+- `platform-validate.yml`: validates `tachyk-platform.yaml` and fails on manifest drift via `tachyk platform render --check`. Pull request runs use ephemeral GitHub-hosted runners; pushes use the self-hosted runner labels.
+- `platform-upgrade-pr.yml`: runs on a weekly schedule or manual dispatch, upgrades pinned platform package versions via `tachyk platform upgrade`, and opens a pull request when changes exist. The latest catalog version comes from `tachyk platform catalog --latest`.
+- `gitlab/platform-gitlab-ci.yml`: GitLab CI pipeline template for configuration validation, drift detection, and scheduled/manual upgrade previews.
+
+See [Versioned Platform Packages](../../docs/platform-packages.md) for details.
+
 ## Repository templates
 
 - `.github/ISSUE_TEMPLATE/bug_report.yml`
