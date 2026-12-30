@@ -10,13 +10,14 @@
 //! - Instant copy-on-write / hardlink WAL & snapshot creation and cell cloning.
 //! - Optional host-namespace workload syncing for pods created inside the cell.
 
-use crate::http_shim::{HttpShimConfig, serve_k8s_http_on_listener_with_config};
+use crate::http_shim::{HttpAuthConfig, HttpShimConfig, serve_k8s_http_on_listener_with_config};
 use base64::Engine as _;
 use bytes::Bytes;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -39,6 +40,36 @@ const WAL_FILENAME: &str = "wal.log";
 const SNAPSHOT_FILENAME: &str = "snapshot.bin";
 const POD_KEY_PREFIX: &[u8] = b"k8s/v1/pods/";
 const NS_KEY_PREFIX: &str = "k8s/v1/namespaces/";
+const ADMIN_TOKEN_FILE: &str = "admin.token";
+
+/// Volume types permitted under Kubernetes Pod Security Standards `restricted`.
+const RESTRICTED_ALLOWED_VOLUMES: &[&str] = &[
+    "configMap",
+    "csi",
+    "downwardAPI",
+    "emptyDir",
+    "ephemeral",
+    "persistentVolumeClaim",
+    "projected",
+    "secret",
+];
+
+/// Safe sysctls permitted under Kubernetes Pod Security Standards `baseline`/`restricted`.
+const SAFE_SYSCTLS: &[&str] = &[
+    "kernel.shm_rmid_forced",
+    "net.ipv4.ip_local_port_range",
+    "net.ipv4.ip_unprivileged_port_start",
+    "net.ipv4.tcp_syncookies",
+    "net.ipv4.ping_group_range",
+    "net.ipv4.ip_local_reserved_ports",
+    "net.ipv4.tcp_keepalive_time",
+    "net.ipv4.tcp_fin_timeout",
+    "net.ipv4.tcp_keepalive_intvl",
+    "net.ipv4.tcp_keepalive_probes",
+];
+
+/// Allowed SELinux types under Kubernetes Pod Security Standards.
+const ALLOWED_SELINUX_TYPES: &[&str] = &["", "container_t", "container_init_t", "container_kvm_t"];
 
 /// Runtime lifecycle state of a Cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,6 +280,43 @@ pub fn format_duration(d: Duration) -> String {
     }
 }
 
+/// Generates or loads the per-Cell 256-bit admin bearer token persisted in `<cell_dir>/pki/admin.token`.
+fn ensure_cell_admin_token(pki_dir: &Path) -> Result<String, CellError> {
+    let token_path = pki_dir.join(ADMIN_TOKEN_FILE);
+    if token_path.is_file() {
+        let existing = fs::read_to_string(&token_path)?.trim().to_string();
+        if !existing.is_empty() {
+            return Ok(existing);
+        }
+    }
+    fs::create_dir_all(pki_dir)?;
+    let mut raw = [0u8; 32];
+    aws_lc_rs::rand::fill(&mut raw).map_err(|_| {
+        CellError::Security("failed to generate random cell admin token".to_string())
+    })?;
+    let mut hex = String::with_capacity(64);
+    for b in raw {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    fs::write(&token_path, format!("{hex}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(hex)
+}
+
+/// Reads the persisted per-Cell admin bearer token from `<cell_dir>/pki/admin.token`.
+pub fn read_cell_admin_token(cell_dir: &Path) -> Option<String> {
+    let token = fs::read_to_string(cell_dir.join("pki").join(ADMIN_TOKEN_FILE))
+        .ok()?
+        .trim()
+        .to_string();
+    if token.is_empty() { None } else { Some(token) }
+}
+
 /// Renders a standalone kubeconfig YAML for a Cell.
 pub fn render_cell_kubeconfig(
     cell_name: &str,
@@ -256,6 +324,25 @@ pub fn render_cell_kubeconfig(
     ca_pem: Option<&str>,
     client_cert_pem: Option<&str>,
     client_key_pem: Option<&str>,
+) -> String {
+    render_cell_kubeconfig_with_token(
+        cell_name,
+        endpoint,
+        ca_pem,
+        client_cert_pem,
+        client_key_pem,
+        None,
+    )
+}
+
+/// Renders a standalone kubeconfig YAML for a Cell with an optional explicit bearer token.
+pub fn render_cell_kubeconfig_with_token(
+    cell_name: &str,
+    endpoint: &str,
+    ca_pem: Option<&str>,
+    client_cert_pem: Option<&str>,
+    client_key_pem: Option<&str>,
+    bearer_token: Option<&str>,
 ) -> String {
     let cluster_name = format!("tachyk-cell-{cell_name}");
     let user_name = format!("tachyk-cell-{cell_name}-admin");
@@ -276,7 +363,7 @@ pub fn render_cell_kubeconfig(
             b64.encode(cert.as_bytes()),
             b64.encode(key.as_bytes())
         ),
-        _ => "      token: tachyk-cell-local".to_string(),
+        _ => format!("      token: {}", bearer_token.unwrap_or("tachyk-cell-local")),
     };
 
     format!(
@@ -326,7 +413,9 @@ fn ensure_host_namespace(host_store: &Store, host_namespace: &str, cell_name: &s
                 "labels": {
                     "kubernetes.io/metadata.name": host_namespace,
                     "tachyk.dev/cell": cell_name,
-                    "tachyk.dev/managed-by": "tachyk-cell"
+                    "tachyk.dev/managed-by": "tachyk-cell",
+                    "pod-security.kubernetes.io/enforce": "restricted",
+                    "tachyk.dev/tenant-isolation": "strict"
                 }
             },
             "status": {
@@ -337,6 +426,200 @@ fn ensure_host_namespace(host_store: &Store, host_namespace: &str, cell_name: &s
             let _ = host_store.put(Bytes::from(ns_key), Bytes::from(bytes));
         }
     }
+}
+
+/// Validates and sanitizes a tenant Cell Pod before mirroring it into the host cluster store.
+///
+/// Enforces Kubernetes Pod Security Standards (`restricted` profile) to prevent Cell-to-host
+/// escapes:
+/// - Rejects `hostNetwork`, `hostPID`, `hostIPC`, `hostPath` (and non-restricted volumes),
+///   `privileged`, `allowPrivilegeEscalation: true`, `runAsUser: 0`, unsafe `capabilities.add`,
+///   non-default `procMount`, non-zero `hostPort`, unsafe `sysctls`, and disallowed SELinux options.
+/// - Strips host-targeting and host-identity fields (`nodeName`, `serviceAccountName`,
+///   `serviceAccount`, `priorityClassName`, `priority`, `hostAliases`).
+/// - Forces `automountServiceAccountToken = false` and hardens container securityContext defaults
+///   (`allowPrivilegeEscalation = false`, `capabilities.drop = ["ALL"]`).
+pub fn sanitize_mirrored_pod(pod: &Value) -> Result<Value, String> {
+    let mut out = pod.clone();
+    let Some(spec) = out.get_mut("spec").and_then(Value::as_object_mut) else {
+        return Ok(out);
+    };
+
+    if spec.get("hostNetwork").and_then(Value::as_bool) == Some(true) {
+        return Err("hostNetwork=true is forbidden for mirrored Cell pods".to_string());
+    }
+    if spec.get("hostPID").and_then(Value::as_bool) == Some(true) {
+        return Err("hostPID=true is forbidden for mirrored Cell pods".to_string());
+    }
+    if spec.get("hostIPC").and_then(Value::as_bool) == Some(true) {
+        return Err("hostIPC=true is forbidden for mirrored Cell pods".to_string());
+    }
+
+    if let Some(volumes) = spec.get("volumes").and_then(Value::as_array) {
+        for vol in volumes {
+            let vname = vol.get("name").and_then(Value::as_str).unwrap_or("volume");
+            if vol.get("hostPath").is_some() {
+                return Err(format!(
+                    "hostPath volume '{vname}' is forbidden for mirrored Cell pods"
+                ));
+            }
+            if let Some(vobj) = vol.as_object() {
+                for key in vobj.keys() {
+                    if key != "name" && !RESTRICTED_ALLOWED_VOLUMES.contains(&key.as_str()) {
+                        return Err(format!(
+                            "volume '{vname}' uses disallowed volume type '{key}' for mirrored Cell pods"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(pod_sc) = spec.get("securityContext").and_then(Value::as_object) {
+        if pod_sc.get("runAsUser").and_then(Value::as_i64) == Some(0) {
+            return Err(
+                "pod securityContext.runAsUser=0 is forbidden for mirrored Cell pods".to_string(),
+            );
+        }
+        if let Some(sysctls) = pod_sc.get("sysctls").and_then(Value::as_array) {
+            for s in sysctls {
+                let sname = s.get("name").and_then(Value::as_str).unwrap_or("");
+                if !SAFE_SYSCTLS.contains(&sname) {
+                    return Err(format!(
+                        "unsafe sysctl '{sname}' is forbidden for mirrored Cell pods"
+                    ));
+                }
+            }
+        }
+        if let Some(selinux) = pod_sc.get("seLinuxOptions").and_then(Value::as_object) {
+            if selinux
+                .get("user")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                return Err("seLinuxOptions.user is forbidden for mirrored Cell pods".to_string());
+            }
+            if selinux
+                .get("role")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                return Err("seLinuxOptions.role is forbidden for mirrored Cell pods".to_string());
+            }
+            if let Some(ty) = selinux.get("type").and_then(Value::as_str)
+                && !ALLOWED_SELINUX_TYPES.contains(&ty)
+            {
+                return Err(format!(
+                    "seLinuxOptions.type '{ty}' is forbidden for mirrored Cell pods"
+                ));
+            }
+        }
+    }
+
+    for list_key in ["containers", "initContainers", "ephemeralContainers"] {
+        if let Some(containers) = spec.get_mut(list_key).and_then(Value::as_array_mut) {
+            for c in containers {
+                let Some(cobj) = c.as_object_mut() else {
+                    continue;
+                };
+                let cname = cobj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("container")
+                    .to_string();
+
+                if let Some(ports) = cobj.get("ports").and_then(Value::as_array) {
+                    for p in ports {
+                        if p.get("hostPort")
+                            .and_then(Value::as_i64)
+                            .is_some_and(|hp| hp != 0)
+                        {
+                            return Err(format!(
+                                "container '{cname}' sets hostPort, which is forbidden for mirrored Cell pods"
+                            ));
+                        }
+                    }
+                }
+
+                let sc = cobj
+                    .entry("securityContext".to_string())
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                let Some(sc_obj) = sc.as_object_mut() else {
+                    return Err(format!(
+                        "container '{cname}' has non-object securityContext"
+                    ));
+                };
+
+                if sc_obj.get("privileged").and_then(Value::as_bool) == Some(true) {
+                    return Err(format!(
+                        "container '{cname}' sets privileged=true, which is forbidden for mirrored Cell pods"
+                    ));
+                }
+                if sc_obj
+                    .get("allowPrivilegeEscalation")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    return Err(format!(
+                        "container '{cname}' sets allowPrivilegeEscalation=true, which is forbidden for mirrored Cell pods"
+                    ));
+                }
+                if sc_obj.get("runAsUser").and_then(Value::as_i64) == Some(0) {
+                    return Err(format!(
+                        "container '{cname}' sets runAsUser=0, which is forbidden for mirrored Cell pods"
+                    ));
+                }
+                if let Some(pm) = sc_obj.get("procMount").and_then(Value::as_str)
+                    && pm != "Default"
+                {
+                    return Err(format!(
+                        "container '{cname}' sets procMount='{pm}', which is forbidden for mirrored Cell pods"
+                    ));
+                }
+
+                if let Some(caps) = sc_obj.get("capabilities").and_then(Value::as_object)
+                    && let Some(adds) = caps.get("add").and_then(Value::as_array)
+                {
+                    for cap in adds {
+                        let cap_str = cap.as_str().unwrap_or("");
+                        if !cap_str.eq_ignore_ascii_case("NET_BIND_SERVICE") {
+                            return Err(format!(
+                                "container '{cname}' adds capability '{cap_str}', which is forbidden for mirrored Cell pods"
+                            ));
+                        }
+                    }
+                }
+
+                // Harden defaults for mirrored containers.
+                sc_obj
+                    .entry("allowPrivilegeEscalation".to_string())
+                    .or_insert(Value::Bool(false));
+                let caps = sc_obj
+                    .entry("capabilities".to_string())
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if let Some(caps_obj) = caps.as_object_mut() {
+                    caps_obj
+                        .entry("drop".to_string())
+                        .or_insert_with(|| json!(["ALL"]));
+                }
+            }
+        }
+    }
+
+    // Strip host-targeting and host-identity fields so tenant pods cannot pin to
+    // arbitrary host nodes, claim host ServiceAccounts, or preempt host workloads.
+    spec.remove("nodeName");
+    spec.remove("serviceAccountName");
+    spec.remove("serviceAccount");
+    spec.remove("priorityClassName");
+    spec.remove("priority");
+    spec.remove("hostAliases");
+    spec.insert(
+        "automountServiceAccountToken".to_string(),
+        Value::Bool(false),
+    );
+
+    Ok(out)
 }
 
 fn mirror_pod_to_host(
@@ -355,11 +638,22 @@ fn mirror_pod_to_host(
     let Some((cell_ns, pod_name)) = rest.split_once('/') else {
         return;
     };
-    let Ok(mut pod_val) = serde_json::from_slice::<Value>(raw_value) else {
+    let Ok(pod_val) = serde_json::from_slice::<Value>(raw_value) else {
         return;
     };
 
     let scoped_name = host_scoped_pod_name(cell_name, cell_ns, pod_name);
+    let host_key = format!("k8s/v1/pods/{host_namespace}/{scoped_name}");
+
+    let mut pod_val = match sanitize_mirrored_pod(&pod_val) {
+        Ok(sanitized) => sanitized,
+        Err(_reason) => {
+            // Reject unsafe pod and ensure no previously mirrored copy remains on the host.
+            let _ = host_store.delete(host_key.as_bytes());
+            return;
+        }
+    };
+
     if let Some(meta) = pod_val.get_mut("metadata").and_then(Value::as_object_mut) {
         meta.insert("name".to_string(), Value::String(scoped_name.clone()));
         meta.insert(
@@ -385,7 +679,6 @@ fn mirror_pod_to_host(
         }
     }
 
-    let host_key = format!("k8s/v1/pods/{host_namespace}/{scoped_name}");
     if let Ok(bytes) = serde_json::to_vec(&pod_val) {
         let _ = host_store.put(Bytes::from(host_key), Bytes::from(bytes));
     }
@@ -660,10 +953,20 @@ impl CellInstance {
         fs::create_dir_all(&store_dir)?;
         let store = Arc::new(Store::open(&store_dir, StoreConfig::default())?);
 
-        let mut shim_cfg = HttpShimConfig::default();
+        let pki_dir = self.cell_dir.join("pki");
+        let admin_token = ensure_cell_admin_token(&pki_dir)?;
+        let mut bearer_tokens = HashMap::new();
+        bearer_tokens.insert(admin_token, "admin".to_string());
+
+        let mut shim_cfg = HttpShimConfig {
+            auth: Some(HttpAuthConfig::with_tokens(
+                tachyk_security::RbacEngine::with_default_roles(),
+                bearer_tokens,
+            )),
+            ..HttpShimConfig::default()
+        };
         if self.meta.tls {
             tachyk_security::install_default_crypto_provider();
-            let pki_dir = self.cell_dir.join("pki");
             let tls = tachyk_security::build_optional_mtls_server_tls_config(
                 &pki_dir.join("server.crt"),
                 &pki_dir.join("server.key"),
@@ -843,6 +1146,22 @@ impl CellManager {
 
     pub fn cells_root(&self) -> &Path {
         &self.cells_root
+    }
+
+    /// Returns the persisted admin bearer token for `name`, if present on disk.
+    pub fn admin_token(&self, name: &str) -> Option<String> {
+        read_cell_admin_token(&self.cells_root.join(name))
+    }
+
+    /// Looks up the persisted admin bearer token for a live Cell by its API endpoint URL.
+    pub async fn admin_token_for_endpoint(&self, endpoint: &str) -> Option<String> {
+        let instances = self.instances.lock().await;
+        for (name, inst) in instances.iter() {
+            if inst.meta.endpoint == endpoint {
+                return read_cell_admin_token(&self.cells_root.join(name));
+            }
+        }
+        None
     }
 
     /// Creates, initializes (store, PKI, kubeconfig), and starts a brand-new Cell.
@@ -1137,6 +1456,7 @@ pub fn initialize_cell_on_disk(
     let pki_dir = cell_dir.join("pki");
     fs::create_dir_all(&pki_dir)?;
 
+    ensure_cell_admin_token(&pki_dir)?;
     if config.tls {
         tachyk_security::init_cluster_certs(&pki_dir)
             .map_err(|e| CellError::Security(e.to_string()))?;
@@ -1205,12 +1525,14 @@ pub fn write_cell_kubeconfig_from_disk(
         (None, None, None)
     };
 
-    let yaml = render_cell_kubeconfig(
+    let admin_token = read_cell_admin_token(cell_dir);
+    let yaml = render_cell_kubeconfig_with_token(
         &meta.name,
         &meta.endpoint,
         ca.as_deref(),
         cert.as_deref(),
         key.as_deref(),
+        admin_token.as_deref(),
     );
     if let Some(parent) = meta.kubeconfig_path.parent() {
         fs::create_dir_all(parent)?;
@@ -1360,5 +1682,150 @@ mod tests {
 
         let plain_cfg = render_cell_kubeconfig("beta", "http://127.0.0.1:16444", None, None, None);
         assert!(plain_cfg.contains("insecure-skip-tls-verify: true"));
+    }
+
+    #[test]
+    fn sanitize_mirrored_pod_rejects_host_escape_fields() {
+        let cases: &[(&str, Value)] = &[
+            (
+                "hostNetwork",
+                json!({
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {"name": "p"},
+                    "spec": {"hostNetwork": true, "containers": [{"name": "c", "image": "alpine"}]}
+                }),
+            ),
+            (
+                "hostPID",
+                json!({
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {"name": "p"},
+                    "spec": {"hostPID": true, "containers": [{"name": "c", "image": "alpine"}]}
+                }),
+            ),
+            (
+                "hostIPC",
+                json!({
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {"name": "p"},
+                    "spec": {"hostIPC": true, "containers": [{"name": "c", "image": "alpine"}]}
+                }),
+            ),
+            (
+                "hostPath",
+                json!({
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {"name": "p"},
+                    "spec": {
+                        "volumes": [{"name": "root", "hostPath": {"path": "/"}}],
+                        "containers": [{"name": "c", "image": "alpine"}]
+                    }
+                }),
+            ),
+            (
+                "privileged",
+                json!({
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {"name": "p"},
+                    "spec": {
+                        "containers": [{
+                            "name": "c", "image": "alpine",
+                            "securityContext": {"privileged": true}
+                        }]
+                    }
+                }),
+            ),
+            (
+                "allowPrivilegeEscalation",
+                json!({
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {"name": "p"},
+                    "spec": {
+                        "containers": [{
+                            "name": "c", "image": "alpine",
+                            "securityContext": {"allowPrivilegeEscalation": true}
+                        }]
+                    }
+                }),
+            ),
+            (
+                "runAsUser0",
+                json!({
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {"name": "p"},
+                    "spec": {
+                        "containers": [{
+                            "name": "c", "image": "alpine",
+                            "securityContext": {"runAsUser": 0}
+                        }]
+                    }
+                }),
+            ),
+            (
+                "unsafeCap",
+                json!({
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {"name": "p"},
+                    "spec": {
+                        "containers": [{
+                            "name": "c", "image": "alpine",
+                            "securityContext": {"capabilities": {"add": ["SYS_ADMIN"]}}
+                        }]
+                    }
+                }),
+            ),
+            (
+                "hostPort",
+                json!({
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {"name": "p"},
+                    "spec": {
+                        "containers": [{
+                            "name": "c", "image": "alpine",
+                            "ports": [{"containerPort": 80, "hostPort": 8080}]
+                        }]
+                    }
+                }),
+            ),
+        ];
+
+        for (label, pod) in cases {
+            assert!(
+                sanitize_mirrored_pod(pod).is_err(),
+                "expected {label} pod to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_mirrored_pod_strips_host_targeting_and_hardens_defaults() {
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "web", "namespace": "team-a"},
+            "spec": {
+                "nodeName": "host-node-1",
+                "serviceAccountName": "cluster-admin-sa",
+                "serviceAccount": "cluster-admin-sa",
+                "priorityClassName": "system-cluster-critical",
+                "automountServiceAccountToken": true,
+                "containers": [{"name": "nginx", "image": "nginx:1.25"}]
+            }
+        });
+        let sanitized = sanitize_mirrored_pod(&pod).expect("safe pod should pass");
+        let spec = &sanitized["spec"];
+        assert!(spec.get("nodeName").is_none());
+        assert!(spec.get("serviceAccountName").is_none());
+        assert!(spec.get("serviceAccount").is_none());
+        assert!(spec.get("priorityClassName").is_none());
+        assert_eq!(spec["automountServiceAccountToken"], false);
+        assert_eq!(
+            spec["containers"][0]["securityContext"]["allowPrivilegeEscalation"],
+            false
+        );
+        assert_eq!(
+            spec["containers"][0]["securityContext"]["capabilities"]["drop"],
+            json!(["ALL"])
+        );
     }
 }
