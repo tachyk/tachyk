@@ -363,7 +363,10 @@ pub fn render_cell_kubeconfig_with_token(
             b64.encode(cert.as_bytes()),
             b64.encode(key.as_bytes())
         ),
-        _ => format!("      token: {}", bearer_token.unwrap_or("tachyk-cell-local")),
+        _ => format!(
+            "      token: {}",
+            bearer_token.unwrap_or("tachyk-cell-local")
+        ),
     };
 
     format!(
