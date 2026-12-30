@@ -32,6 +32,7 @@ struct WorkflowJob {
     id: u64,
     #[serde(default)]
     labels: Vec<String>,
+    runner_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -447,39 +448,22 @@ async fn spawn_ephemeral_vm(
     Ok("spawned")
 }
 
-async fn delete_vm_for_job(cfg: &Config, job_id: u64) -> Result<usize> {
+async fn delete_vm_for_completed_job(cfg: &Config, runner_name: Option<&str>) -> Result<usize> {
+    let Some(rname) = runner_name else {
+        return Ok(0);
+    };
+    if !rname.starts_with("eph-") {
+        return Ok(0);
+    }
     let servers = list_ephemeral_servers(cfg).await?;
-    let job_id_str = job_id.to_string();
     let mut deleted = 0;
     for srv in servers {
-        if srv.labels.get("gh_job_id").map(String::as_str) == Some(job_id_str.as_str()) {
+        if srv.name == rname {
             delete_hcloud_server(cfg, srv.id).await?;
             deleted += 1;
         }
     }
     Ok(deleted)
-}
-
-async fn github_job_is_completed(cfg: &Config, repo: &str, job_id: &str) -> bool {
-    let url = format!(
-        "https://api.github.com/repos/{}/{}/actions/jobs/{}",
-        cfg.github_org, repo, job_id
-    );
-    match http_json(
-        Method::Get,
-        &url,
-        &cfg.github_token,
-        "tachyk-runner-controller/0.1",
-        None,
-    )
-    .await
-    {
-        Ok((404, _)) => true,
-        Ok((200, text)) => serde_json::from_str::<WorkflowJobDetail>(&text)
-            .map(|j| j.status == "completed")
-            .unwrap_or(false),
-        _ => false,
-    }
 }
 
 fn parse_rfc3339_epoch_secs(iso: &str) -> Option<u64> {
@@ -521,19 +505,13 @@ async fn run_reaper_and_reconciler(cfg: &Config) -> Result<()> {
             .unwrap_or(0);
         let expired = age_secs >= cfg.max_vm_lifetime_secs;
         let powered_off = srv.status == "off";
-        let job_done = match (srv.labels.get("gh_repo"), srv.labels.get("gh_job_id")) {
-            (Some(repo), Some(jid)) => github_job_is_completed(cfg, repo, jid).await,
-            _ => false,
-        };
-
-        if expired || powered_off || job_done {
+        if expired || powered_off {
             console_log!(
-                "reaping server {} ({}) expired={} off={} done={}",
+                "reaping server {} ({}) expired={} off={}",
                 srv.name,
                 srv.id,
                 expired,
-                powered_off,
-                job_done
+                powered_off
             );
             let _ = delete_hcloud_server(cfg, srv.id).await;
         } else {
@@ -683,9 +661,9 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
             )
         }
         Some("completed") => {
-            let deleted = delete_vm_for_job(&cfg, job.id).await?;
+            let deleted = delete_vm_for_completed_job(&cfg, job.runner_name.as_deref()).await?;
             Response::from_json(
-                &serde_json::json!({ "ok": true, "job_id": job.id, "deleted": deleted }),
+                &serde_json::json!({ "ok": true, "job_id": job.id, "runner_name": job.runner_name, "deleted": deleted }),
             )
         }
         other => Response::from_json(&serde_json::json!({ "ignored": true, "action": other })),
