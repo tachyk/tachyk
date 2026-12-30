@@ -184,9 +184,13 @@ async fn cell_api_without_client_cert_rejected() {
     cfg.tls = true;
     let cell = mgr.create(cfg).await.expect("create tls cell");
 
-    // Client presents NO client certificate.
+    // Client trusts the Cell's generated CA and verifies the server certificate,
+    // while presenting NO client certificate.
+    let ca_pem = std::fs::read(tmp.path().join("cells/sec-mtls-cell/pki/ca.crt"))
+        .expect("read cell CA certificate");
+    let ca_cert = reqwest::Certificate::from_pem(&ca_pem).expect("parse cell CA certificate");
     let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+        .add_root_certificate(ca_cert)
         .timeout(Duration::from_secs(5))
         .build()
         .expect("client");
