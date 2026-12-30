@@ -26,8 +26,12 @@ Some of these areas also have features in the open-source core, such as basic Ce
 
 Commercial support and service level agreements are available under a separate agreement.
 
-## Trademarks and contributions
+## Contributions
 
-The tachyk name and logo are covered by the [Trademark Policy](TRADEMARKS.md). Contributions follow [CONTRIBUTING.md](CONTRIBUTING.md).
+Contributions to the core are licensed under the [Apache License, Version 2.0](LICENSE). Contributors certify that they have the right to submit their work by signing off each commit under the [Developer Certificate of Origin 1.1](https://developercertificate.org) with `git commit -s`. No contributor license agreement (CLA) is required. See [CONTRIBUTING.md](CONTRIBUTING.md#developer-certificate-of-origin) for instructions.
+
+## Trademarks
+
+The tachyk name and logo are covered by the [Trademark Policy](TRADEMARKS.md).
 
 For commercial licensing, evaluation builds, or licensing questions, contact [licensing@tachyk.dev](mailto:licensing@tachyk.dev).

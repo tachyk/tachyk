@@ -330,6 +330,7 @@ Repository checks are collected in the `xtask` crate:
 cargo xtask check       # fmt, clippy, tests, hygiene, and docs-check
 cargo xtask hygiene     # scan tracked files and git history
 cargo xtask docs-check  # documentation drift gate
+cargo xtask dco --range origin/main..HEAD  # verify commit sign-offs
 cargo xtask changelog --check  # validate changelog fragments
 ```
 
@@ -384,7 +385,7 @@ Prebuilt binaries, `.deb` and `.rpm` packages, and `install.sh` are published on
 See [Installation](docs/installation.md) for Homebrew, distribution packages, Nix, and Cosign verification.
 
 - Report bugs and request enhancements on [GitHub Issues](https://github.com/tachyk/tachyk/issues).
-- To contribute code or docs, read [CONTRIBUTING.md](CONTRIBUTING.md) and open a pull request.
+- To contribute code or docs, read [CONTRIBUTING.md](CONTRIBUTING.md) and open a pull request. Sign off each commit with `git commit -s` under the [Developer Certificate of Origin](https://developercertificate.org); no contributor license agreement (CLA) is required.
 - Report security vulnerabilities privately as described in [SECURITY.md](SECURITY.md). Do not open a public issue for them.
 - General questions: maintainers@tachyk.dev.
 
