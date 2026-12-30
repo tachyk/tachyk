@@ -349,6 +349,7 @@ cargo xtask changelog --check  # validate changelog fragments
 - Start a local cluster and use it in CI: [Local Development and CI](docs/local-dev.md).
 - Provision a cluster with [Terraform and OpenTofu modules](https://github.com/tachyk/terraform-null-tachyk), or follow the guides for [OpenStack](docs/openstack.md) and [Cozystack](docs/cozystack.md).
 - Deploy applications with GitOps and Helm: [Argo CD, Flux, and Helm](docs/gitops.md) and the [Helm Compatibility Matrix](docs/helm-compatibility.md).
+- Generate version-pinned GitOps repositories for a fleet: [Versioned Platform Packages](docs/platform-packages.md) (`tachyk platform init|validate|catalog|render|diff|upgrade` for Argo CD and Flux).
 
 ### Operate
 

@@ -1,0 +1,64 @@
+name: Platform Package Upgrade PR
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Optional single cluster or Cell target to upgrade
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  check-upgrade:
+    runs-on: ["self-hosted", "Linux", "X64", "hetzner", "tachyk"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Upgrade platform package version and re-render
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          if [ -n "$TARGET" ]; then
+            case "$TARGET" in
+              *[!a-z0-9-]*)
+                echo "Invalid target name: use lowercase letters, digits, and hyphens." >&2
+                exit 1
+                ;;
+            esac
+            tachyk platform upgrade --config tachyk-platform.yaml --output . --target "$TARGET"
+          else
+            tachyk platform upgrade --config tachyk-platform.yaml --output .
+          fi
+
+      - name: Open upgrade pull request if changes exist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet && [ -z "$(git status --porcelain)" ]; then
+            echo "Platform packages are already at the latest version."
+            exit 0
+          fi
+          LATEST=$(tachyk platform catalog --latest)
+          case "$LATEST" in
+            ''|*[!0-9.]*)
+              echo "Unexpected catalog version output." >&2
+              exit 1
+              ;;
+          esac
+          BRANCH="chore/platform-upgrade-$LATEST"
+          git config user.name "tachyk-platform-bot"
+          git config user.email "maintainers@tachyk.dev"
+          git checkout -B "$BRANCH"
+          git add -A
+          git commit -s -m "chore(platform): upgrade package catalog to $LATEST"
+          git push --force-with-lease origin "$BRANCH"
+          if [ -z "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
+            gh pr create --base main --head "$BRANCH" --title "chore(platform): upgrade package catalog to $LATEST" --body "Automated platform package upgrade rendered by \`tachyk platform upgrade\`."
+          fi

@@ -111,3 +111,7 @@ Integration tests in `crates/tachyk-compat/tests/gitops_compat.rs` exercise both
 
 - **Argo CD**: CRD installation (`applications.argoproj.io`, `appprojects.argoproj.io`), `/apis` discovery, SSA YAML create-if-not-exists, Watch stream with `resourceVersion` + `allowWatchBookmarks=true`, `/status` subresource updates + `dryRun=All`, SSA 409 conflict & `force=true` drift self-heal preserving `.status`, and finalizer-protected deletion.
 - **Flux & Helm**: SSA CRD installation (`kustomizations.kustomize.toolkit.fluxcd.io`, `helmreleases.helm.toolkit.fluxcd.io`), `dryRun=All` server-side diff, `labelSelector` + `fieldSelector` queries, Helm v3 `sh.helm.release.v1.*` Secret storage, `/status` preservation on spec re-apply, and finalizer deletion.
+
+## Versioned Platform Packages
+
+To manage Argo CD or Flux for one cluster or a fleet from a single declarative file, use [`tachyk platform`](platform-packages.md). It renders deterministic, version-pinned GitOps repositories with per-cluster and per-Cell package versions, drift checks, and CI templates for validation and upgrade pull requests.
