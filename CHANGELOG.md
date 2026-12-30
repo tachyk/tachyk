@@ -7,6 +7,7 @@ All notable changes are documented here. Format follows
 ## [Unreleased]
 
 ### Security
+- Add optional KMS v2 providers for Secrets envelope encryption behind feature flags in `tachyk-security`: HashiCorp Vault Transit (`kms-vault`) with AAD context binding and HTTPS/SSRF enforcement, and PKCS#11/HSM (`kms-pkcs11`) with dynamic module loading and software token test backend.
 - Harden container volume `subPath` resolution (`tachyk-agent`): reject symlink traversal and canonical escapes outside the volume root.
 - Harden admission webhook URL resolution (`tachyk-compat`): block metadata/link-local targets, control characters, and external cleartext HTTP endpoints.
 - Harden OCI registry mirror outbound requests (`tachyk-agent`): block metadata/link-local/userinfo URLs and external cleartext Bearer realms.

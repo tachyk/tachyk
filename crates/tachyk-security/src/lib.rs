@@ -3,6 +3,10 @@ pub mod ca_rotation;
 pub mod certs;
 pub mod encryption;
 pub mod fips;
+#[cfg(feature = "kms-pkcs11")]
+pub mod kms_pkcs11;
+#[cfg(feature = "kms-vault")]
+pub mod kms_vault;
 pub mod ktls;
 pub mod oidc;
 pub mod rbac;
@@ -40,6 +44,12 @@ pub use fips::{
     active_protocol_versions, check_algorithm_allowed, check_algorithm_fips_strict,
     fips_crypto_provider, fips_status, validate_fips_startup,
 };
+#[cfg(feature = "kms-pkcs11")]
+pub use kms_pkcs11::{
+    DynamicPkcs11Backend, Pkcs11Backend, Pkcs11Config, Pkcs11KmsProvider, SoftPkcs11Backend,
+};
+#[cfg(feature = "kms-vault")]
+pub use kms_vault::{VaultTransitConfig, VaultTransitKmsProvider};
 pub use ktls::{
     AcceptedTlsStream, CorkStream, KtlsCapabilities, KtlsComponent, KtlsMetricsSnapshot, KtlsMode,
     MaybeKtlsClientStream, MaybeKtlsServerStream, accept_maybe_ktls, connect_maybe_ktls,
