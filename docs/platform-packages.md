@@ -1,0 +1,114 @@
+# Versioned Platform Packages and GitOps CI
+
+`tachyk platform` generates a deterministic, version-pinned GitOps repository for **Argo CD** or **Flux** from a single declarative configuration file (`tachyk-platform.yaml`) validated against the published JSON Schema ([`schemas/tachyk-platform.schema.json`](../schemas/tachyk-platform.schema.json)).
+
+Each cluster or isolated [Cell](cells.md) can pin its own platform package version, so fleets can roll out upgrades stage by stage and review every rendered manifest change in a pull request. It runs anywhere — any cloud, on-premises, bare metal, edge, or air-gapped.
+
+## Curated Platform Stack
+
+Every built-in package catalog version pins tested Helm chart versions from the [Helm Compatibility Matrix](helm-compatibility.md) and pairs them with tachyk's native capabilities:
+
+| Layer | Component | Notes |
+| --- | --- | --- |
+| Monitoring | `kube-prometheus-stack` + embedded tachyk dashboards | Renders all five dashboards from [`dashboards/`](../dashboards/README.md) as Grafana sidecar ConfigMaps (`grafana_dashboard: "1"`) |
+| Logging | `loki` | SingleBinary default with configurable retention |
+| Policies | `kyverno` + baseline `ClusterPolicy` rules | Disallow privileged containers and require memory limits in `audit` or `enforce` mode |
+| Backups (optional) | `velero` | Off by default; enable per fleet or per target with cron schedule and retention days |
+| Ingress & TLS | Built-in tachyk [Gateway API + ACME](gateway-api-acme.md) | Uses `gateway.networking.k8s.io/v1` (`tachyk.dev/gateway-controller`) with automatic ACME TLS; no Traefik or cert-manager defaults |
+| Web UI | tachyk web UI | Optional `HTTPRoute` exposing the tachyk web UI through the platform Gateway |
+
+List built-in catalog versions and pinned chart revisions:
+
+```sh
+tachyk platform catalog
+tachyk platform catalog --json
+tachyk platform catalog --latest
+```
+
+## Quick Start
+
+1. Scaffold a configuration file (for Argo CD or Flux, with an optional Cell target):
+
+```sh
+tachyk platform init \
+  --name acme-platform \
+  --engine argocd \
+  --cluster production \
+  --with-cell staging \
+  --with-backups \
+  --repo-url https://github.com/acme/tachyk-platform-gitops.git
+```
+
+2. Validate the configuration against the published schema rules:
+
+```sh
+tachyk platform validate --config tachyk-platform.yaml
+```
+
+3. Render the GitOps repository and CI workflows:
+
+```sh
+tachyk platform render --config tachyk-platform.yaml --output ./platform-gitops
+```
+
+4. Detect manual drift in CI or locally:
+
+```sh
+tachyk platform render --config tachyk-platform.yaml --output ./platform-gitops --check
+```
+
+Use `--prune` on `tachyk platform render` to remove files previously listed in `platform-lock.json` that are no longer part of the rendered output.
+
+### Input and Output Safety
+
+`tachyk platform validate` rejects configuration values that could change the structure of rendered files: repository URLs, destination servers, hostnames, ACME email addresses, retention values, backup schedules, and bucket names must not contain quotes, line breaks, or other YAML control characters, and `spec.gitops.pathPrefix` must stay inside the repository. `tachyk platform render` refuses to write through symbolic links, and `--prune` never deletes files outside the output directory or through symbolic links, even if `platform-lock.json` was modified.
+
+## Repository Layout
+
+### Argo CD (`engine: argocd`)
+
+- `bootstrap/argocd-values.yaml` — pinned `argo-cd` bootstrap values
+- `argocd/project.yaml` — `AppProject` restricting allowed repositories
+- `argocd/root-applicationset.yaml` — `ApplicationSet` targeting every configured cluster and Cell
+- `targets/<name>/argocd/` — per-target Argo CD `Application` manifests with pinned Helm `targetRevision`
+- `targets/<name>/manifests/` — shared Kustomize manifests for Grafana dashboard ConfigMaps, Kyverno policies, and Gateway API resources
+
+### Flux (`engine: flux`)
+
+- `bootstrap/flux-values.yaml` — pinned `flux2` bootstrap values
+- `flux/gitrepository.yaml` — `GitRepository` source
+- `targets/<name>/flux/` — per-target `HelmRepository`, pinned `HelmRelease`, and `Kustomization` manifests
+- `targets/<name>/manifests/` — identical shared Kustomize manifests for dashboards, policies, and Gateway API resources
+
+## Per-Cluster and Per-Cell Version Pinning & Upgrades
+
+Each entry in `spec.targets` can set its own `packageVersion` (and optional `gateway` or `components` overrides). Preview an upgrade before applying it:
+
+```sh
+# Preview the full manifest diff for upgrading a single Cell from 1.0.0 to 1.1.0
+tachyk platform diff --config tachyk-platform.yaml --to-version 1.1.0 --target staging-cell
+
+# Upgrade only that Cell and re-render the GitOps repository
+tachyk platform upgrade --config tachyk-platform.yaml --output ./platform-gitops --to-version 1.1.0 --target staging-cell
+
+# Upgrade the entire fleet
+tachyk platform upgrade --config tachyk-platform.yaml --output ./platform-gitops --to-version 1.1.0
+```
+
+## CI Templates
+
+`tachyk platform render` generates CI pipelines according to `spec.ci.providers` (or `--ci none|github|gitlab|all`). Standalone copies also live under [`templates/ci/`](../templates/ci/README.md):
+
+- **GitHub Actions**:
+  - `.github/workflows/platform-validate.yml` — runs `tachyk platform validate` and `tachyk platform render --check` on every pull request and push. Pull request runs execute on ephemeral GitHub-hosted runners (`ubuntu-latest`) so untrusted pull request code never runs on persistent self-hosted hosts; pushes to the tracked branch use the runner labels from `spec.ci.runner`. The workflow has read-only `contents` permission and does not persist checkout credentials.
+  - `.github/workflows/platform-upgrade-pr.yml` — runs on a weekly schedule or manual dispatch, executes `tachyk platform upgrade`, and opens a signed-off pull request when a newer catalog version is available. It reads the latest catalog version with `tachyk platform catalog --latest`, which prints only the version, passes the optional `target` dispatch input through an environment variable, and validates both values before use. `actions/checkout` is pinned to a commit SHA.
+- **GitLab CI**:
+  - `.gitlab-ci.yml` (template at `templates/ci/gitlab/platform-gitlab-ci.yml`) — validates configuration, checks drift, and provides a scheduled/manual upgrade preview job.
+
+## Related Documentation
+
+- [GitOps Compatibility (Argo CD, Flux, and Helm)](gitops.md)
+- [Helm Compatibility Matrix](helm-compatibility.md)
+- [Gateway API L7 Ingress and Automatic ACME TLS](gateway-api-acme.md)
+- [Cells (Virtual Kubernetes Sub-Clusters)](cells.md)
+- [Observability](observability.md)

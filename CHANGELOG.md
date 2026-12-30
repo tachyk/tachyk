@@ -14,6 +14,7 @@ All notable changes are documented here. Format follows
 
 ### Security
 - Add short-lived certificate auto-renewal presets (`AutoRenewConfig::for_serving`, `for_node`, `for_client`) and single-use, time-limited join tokens (`JoinTokenStore`, 24h default TTL, SHA-256-only `0600` persistence, atomic single-use consumption).
+- Add `tachyk doctor --security` (`--format text|json`, `--strict`) to audit running clusters against tachyk secure-default rules (insecure flags, cleartext listeners, `--k8s-http` TLS/auth, PSA default level, audit log, secrets encryption, Raft mTLS, Cells isolation, and key permissions) with severity ratings.
 
 - **Cell API authentication and pod mirroring hardening**: Cell HTTP APIs require bearer-token authentication by default, and host pod mirroring sanitizes privileged host fields (`hostNetwork`, `hostPID`, `hostIPC`, `hostPath`, `privileged`, dangerous capabilities, and `hostPort`).
 - **Playground API proxy quotas and strict CSP**: `tachyk playground serve` now enforces per-session `proxy_k8s` request rate limits (`--max-k8s-requests-per-minute`), total object quotas (`--max-objects-per-session`), and replica caps, and serves the playground UI with per-response CSP nonces without `'unsafe-inline'`.
