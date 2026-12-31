@@ -340,6 +340,8 @@ cargo xtask dco --range origin/main..HEAD  # verify commit sign-offs
 cargo xtask changelog --check  # validate changelog fragments
 ```
 
+The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted jobs use the persistent pool, and pull request jobs use disposable per-job VMs. The only GitHub-hosted job is the macOS release build. See [CI/CD Runner Isolation](SECURITY.md#cicd-runner-isolation).
+
 ## Documentation
 
 - [Optional KMS v2 Providers](docs/security/kms-providers.md) — HashiCorp Vault Transit (`kms-vault`) and PKCS#11/HSM (`kms-pkcs11`) envelope encryption providers
@@ -408,7 +410,7 @@ See [Installation](docs/installation.md) for Homebrew, distribution packages, Ni
 
 The tachyk core in this repository is licensed under the [Apache License, Version 2.0](LICENSE), and will remain under Apache-2.0. The core never requires a license key.
 
-tachyk Enterprise Edition is a separate, proprietary commercial product. See [Licensing](LICENSING.md) for a list of its features and the [Enterprise Addendum](LICENSE-ENTERPRISE.md) for its terms.
+tachyk Enterprise Edition is a separate, proprietary commercial product. See [Licensing](LICENSING.md) for a list of its features and the [Enterprise Addendum](LICENSE-ENTERPRISE.md) for its terms. [Platform package editions](docs/platform-packages.md#editions) describes which platform package features belong to the Apache-2.0 core and which the Enterprise Edition adds.
 
 The tachyk™ name and logo are trademarks of Johann Helbling. See the [Trademark Policy](TRADEMARKS.md) for permitted use.
 
