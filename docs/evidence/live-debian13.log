@@ -1,0 +1,202 @@
+--- UNAME ---
+Linux gb362-new-deb13 6.12.122+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.122-1 (2026-12-15) x86_64 GNU/Linux
+--- DOCTOR (BEFORE APPLYING SYSCTLS) ---
+tachyk doctor 0.5.0 - host and cluster diagnostics
+
+STATUS  CHECK                                    DETAILS
+PASS    host.kernel                              Linux kernel 6.12.122+deb13-cloud-amd64 (>= 5.13)
+PASS    host.cgroups_v2                          cgroups v2 unified hierarchy with controllers: cpuset cpu io memory hugetlb pids rdma misc
+PASS    host.landlock                            Landlock LSM enabled (lsm=lockdown,capability,landlock,yama,apparmor,tomoyo,bpf,ipe,ima,evm)
+PASS    host.seccomp                             Seccomp available (actions: kill_process kill_thread trap errno user_notif trace log allow)
+PASS    host.ktls                                Linux kTLS available (TLS1.3-AES-128-GCM, TLS1.3-AES-256-GCM, TLS1.3-CHACHA20-POLY1305, TLS1.2-AES-128-GCM, TLS1.2-AES-256-GCM, TLS1.2-CHACHA20-POLY1305)
+PASS    host.ebpf                                eBPF subsystem present (unprivileged_bpf_disabled=2)
+WARN    host.overlay                             overlay filesystem not registered (module may load on demand)
+                                                 hint: load the module with modprobe overlay or use a kernel with overlay support
+WARN    host.erofs                               erofs filesystem not registered (module may load on demand)
+                                                 hint: load the module with modprobe erofs or use a kernel with erofs support
+WARN    host.ip_forward                          net.ipv4.ip_forward=0
+                                                 hint: enable forwarding on nodes that route Pod traffic: sysctl -w net.ipv4.ip_forward=1
+PASS    host.disk                                34.6 GiB available on /root
+PASS    host.memory                              3492 MiB available of 3826 MiB total
+PASS    host.port_6443_tcp                       tcp port 6443 (Kubernetes API) is available
+PASS    host.port_2379_tcp                       tcp port 2379 (reserved control-plane port) is available
+PASS    host.port_51820_udp                      udp port 51820 (WireGuard) is available
+PASS    host.port_53_udp                         udp port 53 (cluster DNS) is available
+PASS    host.wireguard                           WireGuard kernel module installed (not loaded yet)
+SKIP    host.nvidia_cdi                          no NVIDIA GPU detected
+PASS    host.secret_memory                       memfd_secret is usable; the forked probe accessed a secret page successfully
+PASS    kernel.lsm.landlock                      Landlock ABI v6 (fs=yes, net_tcp=yes, ipc_scope=yes) (min kernel 5.13 (v4 net: 6.7, v6 IPC: 6.12))
+PASS    kernel.lsm.seccomp                       Seccomp-BPF available (user_notif=yes) (min kernel 3.5 (user_notif: 5.0))
+PASS    kernel.lsm.bpf                           BPF-LSM active in /sys/kernel/security/lsm (min kernel 5.7)
+PASS    kernel.lsm.mac                           AppArmor MAC enabled (min kernel 2.6.36)
+PASS    kernel.lsm.ipe                           IPE (Integrity Policy Enforcement) active (min kernel 6.12)
+WARN    kernel.lsm.lockdown                      Kernel Lockdown mode: none (min kernel 5.4)
+                                                 hint: boot with lockdown=integrity or lockdown=confidentiality
+PASS    kernel.proc.mdwe                         PR_SET_MDWE (Memory-Deny-Write-Execute) supported (min kernel 6.3)
+PASS    kernel.proc.shadow_stack                 x86_64 CET Shadow Stack supported by CPU/kernel (min kernel 6.6)
+PASS    kernel.proc.openat2                      openat2(2) RESOLVE_BENEATH/NO_SYMLINKS supported (min kernel 5.6)
+PASS    kernel.ns.user                           User namespaces enabled (max_user_namespaces=15187) (min kernel 3.8 (idmap: 5.12))
+PASS    kernel.ns.time                           Time namespace (/proc/self/ns/time) supported (min kernel 5.6)
+PASS    kernel.ns.cgroup_v2                      cgroup v2 unified hierarchy active (min kernel 4.15)
+WARN    kernel.integrity.dm_verity               dm-verity module not loaded (min kernel 3.4)
+                                                 hint: use a dm-verity verified rootfs or load dm_verity module
+PASS    kernel.integrity.ima_evm                 IMA=present, EVM=disabled (min kernel 3.10)
+SKIP    kernel.integrity.tpm2                    No TPM 2.0 device (/dev/tpmrm0) detected (min kernel 4.12)
+SKIP    kernel.integrity.secure_boot             UEFI Secure Boot efivar unavailable (non-EFI or VM) (min kernel EFI)
+WARN    kernel.kernel.kptr_restrict              kernel.kptr_restrict = 0 (recommended: 2) (min kernel 2.6.38)
+                                                 hint: sysctl -w kernel.kptr_restrict=2
+PASS    kernel.kernel.dmesg_restrict             kernel.dmesg_restrict = 1 (recommended: 1) (min kernel 2.6.37)
+PASS    kernel.kernel.unprivileged_bpf_disabled  kernel.unprivileged_bpf_disabled = 2 (recommended: 2) (min kernel 4.4)
+WARN    kernel.net.core.bpf_jit_harden           net.core.bpf_jit_harden = 0 (recommended: 2) (min kernel 4.7)
+                                                 hint: sysctl -w net.core.bpf_jit_harden=2
+PASS    kernel.kernel.perf_event_paranoid        kernel.perf_event_paranoid = 3 (recommended: 3) (min kernel 2.6.31)
+WARN    kernel.kernel.kexec_load_disabled        kernel.kexec_load_disabled = 0 (recommended: 1) (min kernel 3.17)
+                                                 hint: sysctl -w kernel.kexec_load_disabled=1
+WARN    kernel.kernel.yama.ptrace_scope          kernel.yama.ptrace_scope = 0 (recommended: 2) (min kernel 3.4)
+                                                 hint: sysctl -w kernel.yama.ptrace_scope=2
+PASS    kernel.fs.protected_symlinks             fs.protected_symlinks = 1 (recommended: 1) (min kernel 3.6)
+PASS    kernel.fs.protected_hardlinks            fs.protected_hardlinks = 1 (recommended: 1) (min kernel 3.6)
+PASS    kernel.fs.protected_fifos                fs.protected_fifos = 1 (recommended: 2) (min kernel 4.19)
+PASS    kernel.fs.protected_regular              fs.protected_regular = 2 (recommended: 2) (min kernel 4.19)
+PASS    kernel.vm.unprivileged_userfaultfd       vm.unprivileged_userfaultfd = 0 (recommended: 0) (min kernel 5.2)
+WARN    kernel.kernel.io_uring_disabled          kernel.io_uring_disabled = 0 (recommended: 2) (min kernel 6.6)
+                                                 hint: sysctl -w kernel.io_uring_disabled=2 (disable io_uring attack surface unless explicitly required)
+WARN    kernel.net.ipv4.conf.all.rp_filter       net.ipv4.conf.all.rp_filter = 0 (recommended: 2) (min kernel 2.6.31)
+                                                 hint: sysctl -w net.ipv4.conf.all.rp_filter=2 (or 1 when routing is symmetric)
+WARN    kernel.net.wireguard                     WireGuard kernel module not currently loaded (min kernel 5.6)
+                                                 hint: modprobe wireguard and enable node-to-node WireGuard mesh encryption
+SKIP    network.pod_mtu                          built-in pod overlay is not enabled on this host
+
+Summary: 34 pass, 12 warn, 0 fail, 4 skip
+--- STRICT-KERNEL REFUSAL CHECK (BEFORE APPLYING SYSCTLS) ---
+error: --strict-kernel refused startup; missing required Linux kernel security features:
+  - kernel.kptr_restrict: kernel.kptr_restrict = 0 (recommended: 2) (sysctl -w kernel.kptr_restrict=2)
+  - kernel.yama.ptrace_scope: kernel.yama.ptrace_scope = 0 (recommended: 2) (sysctl -w kernel.yama.ptrace_scope=2)
+STRICT_REFUSED_AS_EXPECTED
+--- ATTACK REGRESSION TESTS ON DEBIAN 13 ---
+
+running 7 tests
+test attack_container_cannot_load_kernel_modules ... ok
+test attack_landlock_blocks_unexpected_network_connect ... ok
+test attack_symlink_escape_fails_via_openat2 ... ok
+test attack_unprivileged_bpf_is_denied ... ok
+test attack_workload_cannot_ptrace_or_read_other_process_memory ... ok
+test kernel_security_inventory_probes_without_panicking ... ok
+test attack_writable_executable_mapping_fails_under_mdwe ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+--- BENCHMARK IO_URING ON vs OFF (WAL + SERVE) ---
+tachyk serve listening on 127.0.0.1:17501 (data_dir=/tmp/tk-bench-on, raft=None, scheduler=false, durable_bindings=false, wal=io_uring, io_uring_net=tokio_epoll, fallocate=true, reuseport=true, quickack=true, timerslack=true, mlock=false, fips=false, ktls=off)
+BENCH WAL io_uring=ON:
+error: unexpected argument '--durable' found
+
+  tip: a similar argument exists: '--durable-ops'
+
+Usage: tachyk bench --ops <OPS> --threads <THREADS> --durable-ops <DURABLE_OPS>
+
+For more information, try '--help'.
+tachyk serve listening on 127.0.0.1:17502 (data_dir=/tmp/tk-bench-off, raft=None, scheduler=false, durable_bindings=false, wal=pwrite_fdatasync, io_uring_net=tokio_epoll, fallocate=true, reuseport=true, quickack=true, timerslack=true, mlock=false, fips=false, ktls=off)
+BENCH WAL io_uring=OFF:
+error: unexpected argument '--durable' found
+
+  tip: a similar argument exists: '--durable-ops'
+
+Usage: tachyk bench --ops <OPS> --threads <THREADS> --durable-ops <DURABLE_OPS>
+
+For more information, try '--help'.
+tachyk serve listening on 127.0.0.1:17503 (data_dir=/tmp/tk-bench-net-on, raft=None, scheduler=false, durable_bindings=false, wal=pwrite_fdatasync, io_uring_net=active, fallocate=true, reuseport=true, quickack=true, timerslack=true, mlock=false, fips=false, ktls=off)
+BENCH NET io_uring_net=ON:
+tachyk remote bench | endpoint=127.0.0.1:17503 | ops=10000 | threads=4 | value_size=256B | durable_ops=4000
+
+Benchmark                                   Ops   Throughput   p50 (µs)   p95 (µs)   p99 (µs)  Time (s)
+-------------------------------------------------------------------------------------------------------
+remote_read (1T)                          10000      15151/s      64.05      95.91     125.11     0.660
+remote_read (MT)                          10000      40607/s      93.55     162.50     210.53     0.246
+remote_hot_write_async (1T)               10000      12842/s      74.14     109.56     159.66     0.779
+remote_hot_write_async (MT)               10000      51219/s      63.84     142.51     424.09     0.195
+remote_durable_write (1T)                  1000      13659/s      67.72     101.29     144.81     0.073
+remote_durable_write (MT)                  4000      36299/s     103.51     169.74     229.20     0.110
+remote_list_prefix (100/10k)               1000      10596/s      89.24     132.24     173.25     0.094
+
+Server summary: live_keys=10000 revision=35001 durable_rev=35001 wal_bytes=10815321
+tachyk serve listening on 127.0.0.1:17504 (data_dir=/tmp/tk-bench-net-off, raft=None, scheduler=false, durable_bindings=false, wal=pwrite_fdatasync, io_uring_net=tokio_epoll, fallocate=true, reuseport=true, quickack=true, timerslack=true, mlock=false, fips=false, ktls=off)
+BENCH NET io_uring_net=OFF:
+tachyk remote bench | endpoint=127.0.0.1:17504 | ops=10000 | threads=4 | value_size=256B | durable_ops=4000
+
+Benchmark                                   Ops   Throughput   p50 (µs)   p95 (µs)   p99 (µs)  Time (s)
+-------------------------------------------------------------------------------------------------------
+remote_read (1T)                          10000      15068/s      61.80     101.27     176.81     0.664
+remote_read (MT)                          10000      87854/s      31.85      84.60     269.91     0.114
+remote_hot_write_async (1T)               10000      16118/s      58.59      93.42     123.77     0.620
+remote_hot_write_async (MT)               10000      77560/s      34.07     111.46     274.26     0.129
+remote_durable_write (1T)                  1000      12997/s      77.10     112.01     140.64     0.077
+remote_durable_write (MT)                  4000      37728/s      97.14     186.66     248.99     0.106
+remote_list_prefix (100/10k)               1000      12510/s      73.12     113.94     140.50     0.080
+
+Server summary: live_keys=10000 revision=35001 durable_rev=35001 wal_bytes=10815321
+--- APPLY KERNEL SYSCTLS + STRICT-KERNEL STARTUP ---
+tachyk serve listening on 127.0.0.1:17505 (data_dir=/tmp/tk-strict2, raft=None, scheduler=false, durable_bindings=false, wal=pwrite_fdatasync, io_uring_net=tokio_epoll, fallocate=true, reuseport=true, quickack=true, timerslack=true, mlock=false, fips=false, ktls=off)
+EXIT=124
+--- DOCTOR (AFTER APPLYING SYSCTLS) ---
+tachyk doctor 0.5.0 - host and cluster diagnostics
+
+STATUS  CHECK                                    DETAILS
+PASS    host.kernel                              Linux kernel 6.12.122+deb13-cloud-amd64 (>= 5.13)
+PASS    host.cgroups_v2                          cgroups v2 unified hierarchy with controllers: cpuset cpu io memory hugetlb pids rdma misc
+PASS    host.landlock                            Landlock LSM enabled (lsm=lockdown,capability,landlock,yama,apparmor,tomoyo,bpf,ipe,ima,evm)
+PASS    host.seccomp                             Seccomp available (actions: kill_process kill_thread trap errno user_notif trace log allow)
+PASS    host.ktls                                Linux kTLS available (TLS1.3-AES-128-GCM, TLS1.3-AES-256-GCM, TLS1.3-CHACHA20-POLY1305, TLS1.2-AES-128-GCM, TLS1.2-AES-256-GCM, TLS1.2-CHACHA20-POLY1305)
+PASS    host.ebpf                                eBPF subsystem present (unprivileged_bpf_disabled=2)
+WARN    host.overlay                             overlay filesystem not registered (module may load on demand)
+                                                 hint: load the module with modprobe overlay or use a kernel with overlay support
+WARN    host.erofs                               erofs filesystem not registered (module may load on demand)
+                                                 hint: load the module with modprobe erofs or use a kernel with erofs support
+WARN    host.ip_forward                          net.ipv4.ip_forward=0
+                                                 hint: enable forwarding on nodes that route Pod traffic: sysctl -w net.ipv4.ip_forward=1
+PASS    host.disk                                34.6 GiB available on /root
+PASS    host.memory                              3427 MiB available of 3826 MiB total
+PASS    host.port_6443_tcp                       tcp port 6443 (Kubernetes API) is available
+PASS    host.port_2379_tcp                       tcp port 2379 (reserved control-plane port) is available
+PASS    host.port_51820_udp                      udp port 51820 (WireGuard) is available
+PASS    host.port_53_udp                         udp port 53 (cluster DNS) is available
+PASS    host.wireguard                           WireGuard kernel module installed (not loaded yet)
+SKIP    host.nvidia_cdi                          no NVIDIA GPU detected
+PASS    host.secret_memory                       memfd_secret is usable; the forked probe accessed a secret page successfully
+PASS    kernel.lsm.landlock                      Landlock ABI v6 (fs=yes, net_tcp=yes, ipc_scope=yes) (min kernel 5.13 (v4 net: 6.7, v6 IPC: 6.12))
+PASS    kernel.lsm.seccomp                       Seccomp-BPF available (user_notif=yes) (min kernel 3.5 (user_notif: 5.0))
+PASS    kernel.lsm.bpf                           BPF-LSM active in /sys/kernel/security/lsm (min kernel 5.7)
+PASS    kernel.lsm.mac                           AppArmor MAC enabled (min kernel 2.6.36)
+PASS    kernel.lsm.ipe                           IPE (Integrity Policy Enforcement) active (min kernel 6.12)
+WARN    kernel.lsm.lockdown                      Kernel Lockdown mode: none (min kernel 5.4)
+                                                 hint: boot with lockdown=integrity or lockdown=confidentiality
+PASS    kernel.proc.mdwe                         PR_SET_MDWE (Memory-Deny-Write-Execute) supported (min kernel 6.3)
+PASS    kernel.proc.shadow_stack                 x86_64 CET Shadow Stack supported by CPU/kernel (min kernel 6.6)
+PASS    kernel.proc.openat2                      openat2(2) RESOLVE_BENEATH/NO_SYMLINKS supported (min kernel 5.6)
+PASS    kernel.ns.user                           User namespaces enabled (max_user_namespaces=15187) (min kernel 3.8 (idmap: 5.12))
+PASS    kernel.ns.time                           Time namespace (/proc/self/ns/time) supported (min kernel 5.6)
+PASS    kernel.ns.cgroup_v2                      cgroup v2 unified hierarchy active (min kernel 4.15)
+WARN    kernel.integrity.dm_verity               dm-verity module not loaded (min kernel 3.4)
+                                                 hint: use a dm-verity verified rootfs or load dm_verity module
+PASS    kernel.integrity.ima_evm                 IMA=present, EVM=disabled (min kernel 3.10)
+SKIP    kernel.integrity.tpm2                    No TPM 2.0 device (/dev/tpmrm0) detected (min kernel 4.12)
+SKIP    kernel.integrity.secure_boot             UEFI Secure Boot efivar unavailable (non-EFI or VM) (min kernel EFI)
+PASS    kernel.kernel.kptr_restrict              kernel.kptr_restrict = 2 (recommended: 2) (min kernel 2.6.38)
+PASS    kernel.kernel.dmesg_restrict             kernel.dmesg_restrict = 1 (recommended: 1) (min kernel 2.6.37)
+PASS    kernel.kernel.unprivileged_bpf_disabled  kernel.unprivileged_bpf_disabled = 2 (recommended: 2) (min kernel 4.4)
+PASS    kernel.net.core.bpf_jit_harden           net.core.bpf_jit_harden = 2 (recommended: 2) (min kernel 4.7)
+PASS    kernel.kernel.perf_event_paranoid        kernel.perf_event_paranoid = 3 (recommended: 3) (min kernel 2.6.31)
+PASS    kernel.kernel.kexec_load_disabled        kernel.kexec_load_disabled = 1 (recommended: 1) (min kernel 3.17)
+PASS    kernel.kernel.yama.ptrace_scope          kernel.yama.ptrace_scope = 2 (recommended: 2) (min kernel 3.4)
+PASS    kernel.fs.protected_symlinks             fs.protected_symlinks = 1 (recommended: 1) (min kernel 3.6)
+PASS    kernel.fs.protected_hardlinks            fs.protected_hardlinks = 1 (recommended: 1) (min kernel 3.6)
+PASS    kernel.fs.protected_fifos                fs.protected_fifos = 1 (recommended: 2) (min kernel 4.19)
+PASS    kernel.fs.protected_regular              fs.protected_regular = 2 (recommended: 2) (min kernel 4.19)
+PASS    kernel.vm.unprivileged_userfaultfd       vm.unprivileged_userfaultfd = 0 (recommended: 0) (min kernel 5.2)
+PASS    kernel.kernel.io_uring_disabled          kernel.io_uring_disabled = 2 (recommended: 2) (min kernel 6.6)
+PASS    kernel.net.ipv4.conf.all.rp_filter       net.ipv4.conf.all.rp_filter = 2 (recommended: 2) (min kernel 2.6.31)
+WARN    kernel.net.wireguard                     WireGuard kernel module not currently loaded (min kernel 5.6)
+                                                 hint: modprobe wireguard and enable node-to-node WireGuard mesh encryption
+SKIP    network.pod_mtu                          built-in pod overlay is not enabled on this host
+
+Summary: 40 pass, 6 warn, 0 fail, 4 skip
