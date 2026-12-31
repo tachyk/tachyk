@@ -136,7 +136,17 @@ fn check_workflow_runner_isolation(root: &Path) -> Result<String, String> {
             let trusted_only = lines[job_start..job_end].contains(
                 &"    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')",
             );
-            if !(ephemeral_only || routes_pr_to_ephemeral || trusted_only) {
+            // Exact trusted-main variants used by the upstream CVE workflow.
+            // Restricting persistent runners to main is stricter than the standard split.
+            let main_only_routing = runner
+                == r#"runs-on: ${{ fromJSON(((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]') }}"#;
+            let main_only_job = lines[job_start..job_end].contains(&"    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'push')");
+            if !(ephemeral_only
+                || routes_pr_to_ephemeral
+                || trusted_only
+                || main_only_routing
+                || main_only_job)
+            {
                 violations.push(format!("{fname}:{} -> {trimmed}", idx + 1));
             }
         }
@@ -528,4 +538,52 @@ pub fn run(root: &Path, args: &[String]) -> bool {
     );
 
     blocking_failures == 0
+}
+
+#[cfg(test)]
+mod runner_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn upstream_cve_workflow_runner_isolation_fails_closed() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let workflow =
+            fs::read_to_string(root.join(".github/workflows/upstream-cve-check.yml")).unwrap();
+        let dir = env::temp_dir().join(format!("tachyk-runner-isolation-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".github/workflows")).unwrap();
+        let file = dir.join(".github/workflows/upstream-cve-check.yml");
+        let check = |text: &str| {
+            fs::write(&file, text).unwrap();
+            check_workflow_runner_isolation(&dir)
+        };
+
+        assert!(check(&workflow).is_ok());
+
+        let offline = workflow
+            .lines()
+            .find(|l| l.contains("(github.event_name == 'push' ||"))
+            .unwrap();
+        let unsafe_offline = offline.replace(
+            "github.event_name == 'push' ||",
+            "github.event_name == 'pull_request' ||",
+        );
+        assert_ne!(offline, unsafe_offline);
+        assert!(check(&workflow.replace(offline, &unsafe_offline)).is_err());
+
+        let daily = workflow
+            .lines()
+            .find(|l| l.starts_with("    if: github.ref == 'refs/heads/main'"))
+            .unwrap();
+        assert!(
+            check(&workflow.replace(
+                daily,
+                &format!("{daily} || github.event_name == 'pull_request'")
+            ))
+            .is_err()
+        );
+        assert!(check(&workflow.replace(daily, "")).is_err());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
