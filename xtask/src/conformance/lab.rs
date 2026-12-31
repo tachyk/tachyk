@@ -912,10 +912,8 @@ kubectl get nodes -o wide
         )?;
 
         println!("Preflight: DNS and service account pod");
-        self.ssh(
-            &cp_ip,
-            r#"set -euo pipefail
-kubectl delete pod preflight-dns --ignore-not-found --wait=false >/dev/null 2>&1 || true
+        let preflight = r#"set -euo pipefail
+kubectl delete pod preflight-dns --ignore-not-found --wait=true --timeout=30s >/dev/null 2>&1 || true
 cat <<'PREFLIGHT' | kubectl apply -f -
 apiVersion: v1
 kind: Pod
@@ -947,11 +945,40 @@ for i in $(seq 1 90); do
   { [ "$ph" = "Succeeded" ] || [ "$ph" = "Failed" ]; } && break
   sleep 2
 done
-kubectl logs preflight-dns || true
-kubectl delete pod preflight-dns --wait=false >/dev/null 2>&1 || true
+kubectl logs preflight-dns 2>&1 || true
+if [ "$ph" != "Succeeded" ]; then
+  kubectl get pod preflight-dns -o jsonpath='{.status.containerStatuses[*].state}{"\n"}' 2>&1 || true
+  echo
+fi
+kubectl delete pod preflight-dns --wait=true --timeout=30s >/dev/null 2>&1 || true
 [ "$ph" = "Succeeded" ]
-"#,
-        )?;
+"#;
+
+        // The preflight pod is diagnostic. Product failures, including ones that
+        // affect this pod, must still reach the official suite so its results and
+        // failing specs are recorded.
+        let mut last_preflight_error = None;
+        for attempt in 1..=2 {
+            if attempt > 1 {
+                std::thread::sleep(std::time::Duration::from_secs(15));
+                println!("Retrying preflight after allowing the cluster to settle");
+            }
+            match self.ssh(&cp_ip, preflight) {
+                Ok(_) => {
+                    last_preflight_error = None;
+                    break;
+                }
+                Err(e) => {
+                    println!("Preflight attempt {attempt} failed: {e}");
+                    last_preflight_error = Some(e);
+                }
+            }
+        }
+        if last_preflight_error.is_some() {
+            println!(
+                "Warning: DNS preflight did not succeed; continuing with hydrophone to record the full conformance results"
+            );
+        }
 
         println!("Running hydrophone --conformance");
         let started = utc_now();
