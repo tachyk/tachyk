@@ -6,12 +6,13 @@ tachyk executes all Linux GitHub Actions workflows on self-hosted Hetzner Cloud 
 
 | Pool | Labels | Runner Group | Events | Host Lifecycle |
 | --- | --- | --- | --- | --- |
-| Persistent trusted pool (`hetzner-1` .. `hetzner-5`) | `[self-hosted, Linux, X64, hetzner, tachyk]` | `Default` | `push` to `main`, release tags (`v*`), scheduled jobs, maintainer `workflow_dispatch` | Long-lived hardened Linux hosts, non-root `runner` user, no sudo, no Docker daemon |
+| Persistent trusted pool: `hetzner-1`, `hetzner-2`, `hetzner-3`, `hetzner-4`, `hetzner-5`, `hetzner-6`, `hetzner-7`, `hetzner-8`, `kogge-runner-2-tachyk-9`, `kogge-runner-2-tachyk-10`, `kogge-runner-2-tachyk-11` | `[self-hosted, Linux, X64, hetzner, tachyk]` | `Default` | `push` to `main`, release tags (`v*`), scheduled jobs, maintainer `workflow_dispatch` | Long-lived hardened Linux hosts, non-root `runner` user, no sudo, no Docker daemon | Long-lived hardened Linux hosts, non-root `runner` user, no sudo, no Docker daemon. `hetzner-4` through `hetzner-8` are dedicated tachyk servers; `hetzner-1` through `hetzner-3` and the three Kogge-named runners share hosts with Kogge. 
+| Development metrics subset of the persistent pool: `hetzner-4` through `hetzner-8` | `[self-hosted, Linux, X64, hetzner, tachyk, tachyk-metrics-writer]` | `Default` | `.github/workflows/dev-metrics.yml` on `main` | The same dedicated hosts as in the persistent pool; no additional runners |
 | Ephemeral PR pool (`eph-<job_id>`) | `[self-hosted, Linux, X64, hetzner, tachyk-ephemeral]` (and `ARM64` variant on `cax21`) | `tachyk-ephemeral` | `pull_request` across all tachyk repositories | Single-job disposable Hetzner VM (`cx33` x86 or `cax21` ARM64), powered off and deleted immediately after job completion |
 
 ### Development Metrics Runners
 
-The trusted main-only workflow `.github/workflows/dev-metrics.yml` runs on `[self-hosted, Linux, X64, hetzner, tachyk, tachyk-metrics-writer]`. The `tachyk-metrics-writer` label is assigned to the persistent runners `hetzner-4` through `hetzner-8`, which the `tachyk-metrics` firewall allows. Restore the label only on those allowed runners when re-registering them. Ephemeral pull request runners never receive it. See [Observability](observability.md#engineering-and-ci-dashboards).
+The trusted main-only workflow `.github/workflows/dev-metrics.yml` runs on `[self-hosted, Linux, X64, hetzner, tachyk, tachyk-metrics-writer]`. All eleven persistent runners carry `[self-hosted, Linux, X64, hetzner, tachyk]`, but only `hetzner-4` through `hetzner-8` also carry `tachyk-metrics-writer`; the `tachyk-metrics-fw` firewall allows these five hosts to reach the metrics server. `hetzner-1`, `hetzner-2`, `hetzner-3`, `kogge-runner-2-tachyk-9`, `kogge-runner-2-tachyk-10`, and `kogge-runner-2-tachyk-11` continue to run other trusted workflows but do not have the metrics label or access to the metrics server. Restore the label only on the allowed runners when re-registering them. Ephemeral pull request runners never receive it. See [Observability](observability.md#engineering-and-ci-dashboards).
 
 ### macOS Release Exception
 
