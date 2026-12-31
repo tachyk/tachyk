@@ -1,12 +1,6 @@
 
 # cargo-vet audits file
 
-[[audits.adler32furious]]
-who = "Alex Weber <alex@tachyk.dev>"
-criteria = "safe-to-deploy"
-version = "0.1.2"
-notes = "New transitive dependency of sirocco, published by srijs. Adler-32 checksum with SIMD implementations selected by CPU feature detection; unsafe code is limited to SIMD loads and function pointer dispatch. No build script."
-
 [[audits.bitflags]]
 who = "Alex Weber <alex@tachyk.dev>"
 criteria = "safe-to-deploy"
@@ -24,12 +18,6 @@ who = "Alex Weber <alex@tachyk.dev>"
 criteria = "safe-to-deploy"
 delta = "2.11.1 -> 2.12.0"
 notes = "Reviewed the diff from the previously exempted 2.11.1: the existing unsafe output buffer access is unchanged apart from surrounding edits; lint settings moved."
-
-[[audits.flate2]]
-who = "Alex Weber <alex@tachyk.dev>"
-criteria = "safe-to-deploy"
-delta = "1.1.11 -> 1.2.0"
-notes = "Reviewed the diff from the previously exempted 1.1.11: adds the optional sirocco backend and encoder state reuse; one new unsafe cast to initialize an output buffer in the sirocco path."
 
 [[audits.hyper-util]]
 who = "Alex Weber <alex@tachyk.dev>"
@@ -60,12 +48,6 @@ who = "Alex Weber <alex@tachyk.dev>"
 criteria = "safe-to-deploy"
 delta = "1.0.157 -> 1.0.158"
 notes = "Reviewed the diff from the previously exempted 1.0.157: deserializer and serializer changes; no new unsafe code."
-
-[[audits.sirocco]]
-who = "Alex Weber <alex@tachyk.dev>"
-criteria = "safe-to-deploy"
-version = "0.4.3"
-notes = "New transitive dependency of flate2 1.2.0, published by srijs and maintained by the rust-lang flate2 owners' chosen backend. Pure Rust DEFLATE implementation; one unsafe BMI2/SSE4.1 dispatch guarded by CPU feature detection; build.rs only runs rustc --version to detect prefetch support. No process, network, or file access otherwise."
 
 [[audits.syn]]
 who = "Alex Weber <alex@tachyk.dev>"
