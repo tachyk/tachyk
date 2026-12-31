@@ -10,6 +10,7 @@
 //! JUnit report, and `cleanup` deletes every server and SSH key carrying this
 //! run's label.
 
+use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::io::Write;
@@ -232,6 +233,113 @@ fn is_stale_nightly_ssh_key(
     !active_labels.contains(label_val)
 }
 
+fn ssh_string(buf: &mut Vec<u8>, data: &[u8]) {
+    buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    buf.extend_from_slice(data);
+}
+
+/// Writes an unencrypted OpenSSH ed25519 private key and its public key.
+/// Persistent runners do not ship `ssh-keygen`, so the key is generated in-process.
+fn write_openssh_ed25519(private_path: &Path, comment: &str) -> Result<(), String> {
+    let pkcs8 =
+        aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new())
+            .map_err(|_| "ed25519 key generation failed".to_string())?;
+    let der = pkcs8.as_ref();
+    if der.len() < 32 {
+        return Err("ed25519 PKCS#8 document is too short".into());
+    }
+    let seed = &der[der.len() - 32..];
+    let pair = aws_lc_rs::signature::Ed25519KeyPair::from_seed_unchecked(seed)
+        .map_err(|_| "ed25519 seed rejected".to_string())?;
+    let public = aws_lc_rs::signature::KeyPair::public_key(&pair);
+    let public_bytes = public.as_ref();
+    if public_bytes.len() != 32 {
+        return Err("unexpected ed25519 public key length".into());
+    }
+
+    let mut blob = Vec::new();
+    ssh_string(&mut blob, b"ssh-ed25519");
+    ssh_string(&mut blob, public_bytes);
+
+    let mut check = [0u8; 4];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut check)
+        .map_err(|_| "random check bytes failed".to_string())?;
+
+    let mut priv_section = Vec::new();
+    priv_section.extend_from_slice(&check);
+    priv_section.extend_from_slice(&check);
+    ssh_string(&mut priv_section, b"ssh-ed25519");
+    ssh_string(&mut priv_section, public_bytes);
+    let mut secret = Vec::with_capacity(64);
+    secret.extend_from_slice(seed);
+    secret.extend_from_slice(public_bytes);
+    ssh_string(&mut priv_section, &secret);
+    ssh_string(&mut priv_section, comment.as_bytes());
+    let mut pad = 1u8;
+    while priv_section.len() % 8 != 0 {
+        priv_section.push(pad);
+        pad += 1;
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"openssh-key-v1\0");
+    ssh_string(&mut out, b"none");
+    ssh_string(&mut out, b"none");
+    ssh_string(&mut out, b"");
+    out.extend_from_slice(&1u32.to_be_bytes());
+    ssh_string(&mut out, &blob);
+    ssh_string(&mut out, &priv_section);
+
+    let pem_body = base64::engine::general_purpose::STANDARD.encode(&out);
+    let mut pem = format!("-----{} OPENSSH PRIVATE KEY-----\n", "BEGIN");
+    for chunk in pem_body.as_bytes().chunks(70) {
+        pem.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        pem.push('\n');
+    }
+    pem.push_str(&format!("-----{} OPENSSH PRIVATE KEY-----\n", "END"));
+
+    write_private_file(private_path, pem.as_bytes())?;
+    let pub_line = format!(
+        "ssh-ed25519 {} {}\n",
+        base64::engine::general_purpose::STANDARD.encode(&blob),
+        comment
+    );
+    std::fs::write(private_path.with_extension("pub"), pub_line)
+        .map_err(|e| format!("cannot write public key: {e}"))?;
+    Ok(())
+}
+
+fn write_private_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    file.write_all(data)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+fn find_tool(name: &str) -> Result<PathBuf, String> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    for extra in ["/usr/bin", "/bin", "/usr/local/bin"] {
+        dirs.push(PathBuf::from(extra));
+    }
+    for dir in dirs {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "{name} was not found on PATH or in /usr/bin, /bin, /usr/local/bin"
+    ))
+}
+
 fn run_cmd(cmd: &mut Command, what: &str) -> Result<String, String> {
     let out = cmd
         .output()
@@ -336,7 +444,7 @@ impl Lab {
     }
 
     fn ssh(&self, ip: &str, script: &str) -> Result<String, String> {
-        let mut child = Command::new("ssh")
+        let mut child = Command::new(find_tool("ssh")?)
             .args(self.ssh_opts())
             .arg(format!("root@{ip}"))
             .arg("bash -s")
@@ -366,7 +474,7 @@ impl Lab {
 
     fn scp(&self, local: &Path, ip: &str, remote: &str) -> Result<(), String> {
         run_cmd(
-            Command::new("scp")
+            Command::new(find_tool("scp")?)
                 .args(self.ssh_opts())
                 .arg(local)
                 .arg(format!("root@{ip}:{remote}")),
@@ -377,7 +485,7 @@ impl Lab {
 
     fn scp_from(&self, ip: &str, remote: &str, local: &Path) -> Result<(), String> {
         run_cmd(
-            Command::new("scp")
+            Command::new(find_tool("scp")?)
                 .args(self.ssh_opts())
                 .arg(format!("root@{ip}:{remote}"))
                 .arg(local),
@@ -523,21 +631,7 @@ impl Lab {
         let key = self.key_path();
         let _ = std::fs::remove_file(&key);
         let _ = std::fs::remove_file(key.with_extension("pub"));
-        run_cmd(
-            Command::new("ssh-keygen")
-                .args([
-                    "-q",
-                    "-t",
-                    "ed25519",
-                    "-N",
-                    "",
-                    "-C",
-                    "conformance-lab",
-                    "-f",
-                ])
-                .arg(&key),
-            "ssh-keygen",
-        )?;
+        write_openssh_ed25519(&key, "conformance-lab")?;
         let public_key = std::fs::read_to_string(key.with_extension("pub"))
             .map_err(|e| format!("cannot read public key: {e}"))?;
         let created = self.api(
@@ -1077,6 +1171,27 @@ mod tests {
             m.insert((*k).to_string(), Value::String((*v).to_string()));
         }
         m
+    }
+
+    #[test]
+    fn generated_openssh_key_is_accepted_by_ssh_keygen_when_present() {
+        let dir = std::env::temp_dir().join(format!("conformance-keygen-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let key = dir.join("id_ed25519");
+        write_openssh_ed25519(&key, "conformance-lab").expect("generate key");
+        let pub_text = std::fs::read_to_string(key.with_extension("pub")).expect("pub");
+        assert!(pub_text.starts_with("ssh-ed25519 "));
+        if let Ok(tool) = find_tool("ssh-keygen") {
+            let derived = run_cmd(
+                Command::new(tool).args(["-y", "-f"]).arg(&key),
+                "ssh-keygen -y",
+            )
+            .expect("ssh-keygen accepts generated private key");
+            let derived_blob = derived.split_whitespace().nth(1).unwrap_or_default();
+            let written_blob = pub_text.split_whitespace().nth(1).unwrap_or_default();
+            assert_eq!(derived_blob, written_blob);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
