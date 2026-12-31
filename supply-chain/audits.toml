@@ -1,4 +1,110 @@
 
 # cargo-vet audits file
 
-[audits]
+[[audits.bitflags]]
+who = "Alex Weber <alex@tachyk.dev>"
+criteria = "safe-to-deploy"
+delta = "2.13.2 -> 2.13.4"
+notes = "Reviewed the diff from the previously exempted 2.13.2: parser, trait, and macro changes; no new unsafe code, build script, or process execution."
+
+[[audits.cc]]
+who = "Alex Weber <alex@tachyk.dev>"
+criteria = "safe-to-deploy"
+delta = "1.15.0 -> 1.16.0"
+notes = "Reviewed the diff from the previously exempted 1.15.0: compiler flag and target parser changes in a build dependency; no new build script."
+
+[[audits.data-encoding]]
+who = "Alex Weber <alex@tachyk.dev>"
+criteria = "safe-to-deploy"
+delta = "2.11.1 -> 2.12.0"
+notes = "Reviewed the diff from the previously exempted 2.11.1: the existing unsafe output buffer access is unchanged apart from surrounding edits; lint settings moved."
+
+[[audits.hyper-util]]
+who = "Alex Weber <alex@tachyk.dev>"
+criteria = "safe-to-deploy"
+delta = "0.1.22 -> 0.1.23"
+notes = "Reviewed the diff from the previously exempted 0.1.22: DNS connector, proxy matcher, and socket I/O changes; no new unsafe code."
+
+[[audits.js-sys]]
+who = "Alex Weber <alex@tachyk.dev>"
+criteria = "safe-to-deploy"
+delta = "0.3.107 -> 0.3.109"
+notes = "Reviewed the diff from the previously exempted 0.3.107: adds wasm and emscripten future host support; unsafe code is limited to wasm/JS bindings not used by native Linux builds."
+
+[[audits.prettyplease]]
+who = "Alex Weber <alex@tachyk.dev>"
+criteria = "safe-to-deploy"
+delta = "0.3.1 -> 0.3.2"
+notes = "Reviewed the diff from the previously exempted 0.3.1: formatting changes in a procedural macro helper; no unsafe code."
+
+[[audits.proc-macro2]]
+who = "Alex Weber <alex@tachyk.dev>"
+criteria = "safe-to-deploy"
+delta = "1.0.107 -> 1.0.113"
+notes = "Reviewed the diff from the previously exempted 1.0.107: parser and fallback changes; no new unsafe code."
+
+[[audits.serde_json]]
+who = "Alex Weber <alex@tachyk.dev>"
+criteria = "safe-to-deploy"
+delta = "1.0.157 -> 1.0.158"
+notes = "Reviewed the diff from the previously exempted 1.0.157: deserializer and serializer changes; no new unsafe code."
+
+[[audits.syn]]
+who = "Alex Weber <alex@tachyk.dev>"
+criteria = "safe-to-deploy"
+delta = "3.0.10 -> 3.0.14"
+notes = "Reviewed the diff from the previously exempted 3.0.10: parser changes in a procedural macro dependency; no unsafe code."
+
+[[audits.thiserror]]
+who = "Alex Weber <alex@tachyk.dev>"
+criteria = "safe-to-deploy"
+delta = "2.0.24 -> 2.0.28"
+notes = "Reviewed the diff from the previously exempted 2.0.24: derive helper changes; no unsafe code."
+
+[[audits.thiserror-impl]]
+who = "Alex Weber <alex@tachyk.dev>"
+criteria = "safe-to-deploy"
+delta = "2.0.24 -> 2.0.28"
+notes = "Reviewed the diff from the previously exempted 2.0.24: derive expansion changes; no unsafe code."
+
+[[audits.tokio]]
+who = "Alex Weber <alex@tachyk.dev>"
+criteria = "safe-to-deploy"
+delta = "1.55.0 -> 1.55.1"
+notes = "Reviewed the diff from the previously exempted 1.55.0: bug fixes in fs, io, runtime parking, and broadcast; one unsafe io-uring registration in the unstable driver tests."
+
+[[audits.wasm-bindgen]]
+who = "Alex Weber <alex@tachyk.dev>"
+criteria = "safe-to-deploy"
+delta = "0.2.130 -> 0.2.132"
+notes = "Reviewed the diff from the previously exempted 0.2.130: ABI conversion changes for wasm targets; not used by native Linux builds."
+
+[[audits.wasm-bindgen-futures]]
+who = "Alex Weber <alex@tachyk.dev>"
+criteria = "safe-to-deploy"
+delta = "0.4.80 -> 0.4.82"
+notes = "Reviewed the diff from the previously exempted 0.4.80: wasm future support changes; not used by native Linux builds."
+
+[[audits.wasm-bindgen-macro]]
+who = "Alex Weber <alex@tachyk.dev>"
+criteria = "safe-to-deploy"
+delta = "0.2.130 -> 0.2.132"
+notes = "Reviewed the diff from the previously exempted 0.2.130: macro crate metadata and small changes."
+
+[[audits.wasm-bindgen-macro-support]]
+who = "Alex Weber <alex@tachyk.dev>"
+criteria = "safe-to-deploy"
+delta = "0.2.130 -> 0.2.132"
+notes = "Reviewed the diff from the previously exempted 0.2.130: generated shims use C-unwind; wasm only."
+
+[[audits.wasm-bindgen-shared]]
+who = "Alex Weber <alex@tachyk.dev>"
+criteria = "safe-to-deploy"
+delta = "0.2.130 -> 0.2.132"
+notes = "Reviewed the diff from the previously exempted 0.2.130: schema hash approval update."
+
+[[audits.web-sys]]
+who = "Alex Weber <alex@tachyk.dev>"
+criteria = "safe-to-deploy"
+delta = "0.3.107 -> 0.3.109"
+notes = "Reviewed the diff from the previously exempted 0.3.107: generated web API bindings; not used by native Linux builds."
