@@ -1,4 +1,4 @@
-# In-Memory MVCC State Store, Async `io_uring` WAL & PITR Backups (`tachyk-store`, `tachyk-wal`)
+# In-Memory MVCC State Store, Async Group-Commit WAL & PITR Backups (`tachyk-store`, `tachyk-wal`)
 
 ## 1. Overview & Target Metrics
 
@@ -24,7 +24,7 @@
 - **Background group-commit writer:**
   - Hot-path `put`/`delete` never performs disk I/O; records are pushed onto a lock-free `crossbeam-channel` and drained in batches (up to `max_batch_bytes`) by a dedicated writer thread.
   - Waiters block asynchronously via `wait_durable(rev).await` (`tokio::sync::watch`) until the batch sync completes.
-- **`WalIoBackend` (`io_uring` + portable fallback):**
+- **`WalIoBackend` (`pwrite+fdatasync` by default, optional `io_uring`):**
   - Uses `PwriteFdatasync` by default (`WalConfig::enable_io_uring = false`). Only `--enable-io-uring` (`TACHYK_ENABLE_IO_URING=true`) or an equivalent library configuration opts in to `io_uring`; see [Linux Kernel Security Hardening](kernel-security.md).
   - When opted in, probes `IoUringSqpoll` (`IORING_SETUP_SQPOLL`), then `IoUring` (with `IORING_SETUP_DEFER_TASKRUN` on Linux 6.1+), then `PwriteFdatasync`.
   - Uses pre-zeroed, `fallocate`-extended WAL segments, 1 MiB page-aligned registered buffers (`AlignedBuffer`, `IORING_OP_WRITE_FIXED`), linked `IORING_OP_FSYNC` (`IORING_FSYNC_DATASYNC`) SQEs, sector-aligned `O_DIRECT` (`DIRECT_IO_ALIGN = 4096`) with automatic buffered fallback, and runtime-probed `RWF_DSYNC`, `RWF_DONTCACHE`, and `RWF_ATOMIC` (`statx STATX_WRITE_ATOMIC`) reported via `WalKernelCaps`.
