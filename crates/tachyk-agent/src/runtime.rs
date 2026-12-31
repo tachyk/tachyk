@@ -5819,8 +5819,16 @@ mod traversable_dir_tests {
         let file_uid = fs::metadata(&secret_file).unwrap().uid();
         detach_mount_path(&view);
         assert!(mounted, "refreshed idmapped volume view was detached");
-        assert_eq!(dir_uid, before.uid(), "refresh shifted the volume directory owner");
-        assert_eq!(file_uid, before.uid(), "refresh shifted the volume file owner");
+        assert_eq!(
+            dir_uid,
+            before.uid(),
+            "refresh shifted the volume directory owner"
+        );
+        assert_eq!(
+            file_uid,
+            before.uid(),
+            "refresh shifted the volume file owner"
+        );
     }
 
     #[test]
