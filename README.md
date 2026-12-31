@@ -34,7 +34,7 @@ State lives in memory and is made durable by an async group-commit WAL using
 - Optional [Linux kernel TLS](docs/ktls-offload.md) (`--ktls off|auto|on`, default `off`): offloads TLS records after a userspace `rustls` handshake, with fallback to userspace `rustls`. Disabled in FIPS builds. In the measured software-only benchmark, kTLS reduced userspace CPU but increased total CPU and lowered throughput. Available on main, in next release.
 - Signed installation and upgrades: Cosign verification by default in `install.sh`, offline `tachyk verify`, and `tachyk upgrade` that refuses unsigned or tampered artifacts. Available on main, in next release.
 
-> Status: v0.5.1. APIs and on-disk formats may change before 1.0.
+> Status: v0.6.0. APIs and on-disk formats may change before 1.0.
 
 ## See it in action
 
