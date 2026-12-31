@@ -15,6 +15,8 @@
 //! - `GRAFANA_URL`: Grafana base URL (e.g. `https://obs.tachyk.dev`)
 //! - `GRAFANA_TOKEN`: Grafana service account / API bearer token
 
+#[path = "crm_analytics.rs"]
+mod crm;
 #[path = "dev_metrics_ext.rs"]
 mod ext;
 
@@ -62,6 +64,7 @@ pub fn run(root: &Path, args: &[String]) -> bool {
             Some("provision-dashboards") => run_provision_dashboards(root, &args[1..]).await,
             Some("provision-alerts") => ext::run_provision_alerts(root, &args[1..]).await,
             Some("costs-uptime") => run_costs_uptime().await,
+            Some("crm-analytics") => crm::run().await,
             _ => {
                 eprintln!(
                     "usage: cargo xtask dev-metrics <runner-load [--daemon] [--interval-secs 30] | collect [--backfill-days 30] | provision-dashboards [--dir <path>]>"
@@ -204,7 +207,7 @@ pub(crate) fn build_http_client(extra_ca_pem: Option<&str>) -> Result<reqwest::C
         .map_err(|e| format!("failed to build HTTP client: {e}"))
 }
 
-fn load_ca_cert_pem() -> Result<Option<String>, String> {
+pub(crate) fn load_ca_cert_pem() -> Result<Option<String>, String> {
     if let Ok(pem) = env::var("METRICS_CA_CERT_PEM") {
         let t = pem.trim();
         if !t.is_empty() {
@@ -1212,6 +1215,10 @@ async fn run_collect(root: &Path, args: &[String]) -> bool {
     )
     .await;
 
+    if !cf_token.is_empty() && !crm::collect(&gh_client, &cf_token, &mut lines).await {
+        eprintln!("dev-metrics: warning: some CRM analytics datasets could not be collected");
+    }
+
     // D. Quality & Releases: conformance history + GitHub releases & binary sizes & signatures
     collect_conformance_metrics(root, &mut lines);
     collect_release_metrics(&gh_client, &gh_token, ts_ms, &mut lines).await;
@@ -1497,6 +1504,7 @@ async fn run_provision_dashboards(root: &Path, args: &[String]) -> bool {
         ("tachyk-quality-releases", "Quality & Releases"),
         ("tachyk-costs", "Costs"),
         ("tachyk-services-uptime", "Services & Uptime"),
+        ("tachyk-crm", "CRM"),
     ];
     for (uid, title) in folders {
         let check = client

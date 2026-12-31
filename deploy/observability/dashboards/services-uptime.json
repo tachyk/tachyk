@@ -5,7 +5,7 @@
     "id": null,
     "uid": "tachyk-services-uptime",
     "title": "Services & Uptime",
-    "description": "External HTTP availability and latency for tachyk.dev, tachyk.com, play.tachyk.dev, crm.tachyk.com, install.sh, and latest release artifacts/SHA256SUMS, plus Fly.io Playground HTTP responses (24h, including 429/403).",
+    "description": "External HTTP availability and latency for tachyk.dev, tachyk.com, play.tachyk.dev, crm.tachyk.com, install.sh, and latest release artifacts/SHA256SUMS, plus Fly.io Playground HTTP responses (24h, including 429/403). Also shows Cloudflare requests, 5xx, 403, and 429 responses for crm.tachyk.com.",
     "tags": [
       "tachyk",
       "uptime",
@@ -419,7 +419,7 @@
               "drawStyle": "line",
               "lineInterpolation": "smooth",
               "lineWidth": 2,
-              "fillOpacity": 15,
+              "fillOpacity": 10,
               "showPoints": "auto",
               "pointSize": 5,
               "spanNulls": true
@@ -433,7 +433,7 @@
               "type": "prometheus",
               "uid": "tachyk-dev-vm"
             },
-            "expr": "tachyk_uptime_up",
+            "expr": "min by (target) (tachyk_uptime_up)",
             "legendFormat": "{{target}}",
             "refId": "A"
           }
@@ -490,7 +490,7 @@
               "type": "prometheus",
               "uid": "tachyk-dev-vm"
             },
-            "expr": "tachyk_uptime_latency_seconds",
+            "expr": "max by (target) (tachyk_uptime_latency_seconds)",
             "legendFormat": "{{target}}",
             "refId": "A"
           }
@@ -598,12 +598,241 @@
               "type": "prometheus",
               "uid": "tachyk-dev-vm"
             },
-            "expr": "max(last_over_time(tachyk_ci_main_red{repo=\"tachyk\"}[10m]))",
+            "expr": "max(last_over_time(tachyk_ci_main_red{repo=\"tachyk\"}[35m]))",
             "legendFormat": "__auto",
             "refId": "A",
             "instant": true
           }
         ]
+      },
+      {
+        "id": 11,
+        "type": "row",
+        "title": "CRM Cloudflare traffic (last 24 hours)",
+        "collapsed": false,
+        "gridPos": {
+          "x": 0,
+          "y": 20,
+          "w": 24,
+          "h": 1
+        },
+        "panels": []
+      },
+      {
+        "id": 12,
+        "type": "stat",
+        "title": "CRM requests",
+        "description": "Cloudflare requests for crm.tachyk.com over the last 24 hours.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 21,
+          "w": 6,
+          "h": 4
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "value",
+          "colorMode": "value",
+          "graphMode": "area",
+          "justifyMode": "auto"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "locale",
+            "decimals": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "#3b82c4"
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_crm_requests_24h{host=\"crm.tachyk.com\"}[35m]))",
+            "legendFormat": "CRM requests",
+            "refId": "A"
+          }
+        ]
+      },
+      {
+        "id": 13,
+        "type": "stat",
+        "title": "CRM 5xx",
+        "description": "Cloudflare requests for crm.tachyk.com over the last 24 hours.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 6,
+          "y": 21,
+          "w": 6,
+          "h": 4
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "value",
+          "colorMode": "value",
+          "graphMode": "area",
+          "justifyMode": "auto"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "decimals": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "red"
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_crm_status_class_requests_24h{host=\"crm.tachyk.com\",class=\"5xx\"}[35m]))",
+            "legendFormat": "CRM 5xx",
+            "refId": "A"
+          }
+        ]
+      },
+      {
+        "id": 14,
+        "type": "stat",
+        "title": "CRM 403",
+        "description": "Cloudflare requests for crm.tachyk.com over the last 24 hours.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 12,
+          "y": 21,
+          "w": 6,
+          "h": 4
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "value",
+          "colorMode": "value",
+          "graphMode": "area",
+          "justifyMode": "auto"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "decimals": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "#e05d44"
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_crm_host_http_403_24h{host=\"crm.tachyk.com\"}[35m]))",
+            "legendFormat": "CRM 403",
+            "refId": "A"
+          }
+        ]
+      },
+      {
+        "id": 15,
+        "type": "stat",
+        "title": "CRM 429",
+        "description": "Cloudflare requests for crm.tachyk.com over the last 24 hours.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 18,
+          "y": 21,
+          "w": 6,
+          "h": 4
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "value",
+          "colorMode": "value",
+          "graphMode": "area",
+          "justifyMode": "auto"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "decimals": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "#e5a000"
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_crm_host_http_429_24h{host=\"crm.tachyk.com\"}[35m]))",
+            "legendFormat": "CRM 429",
+            "refId": "A"
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "title": "CRM Analytics",
+        "type": "link",
+        "url": "/d/tachyk-crm-analytics",
+        "icon": "dashboard"
       }
     ]
   }

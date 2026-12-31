@@ -364,7 +364,7 @@ cargo xtask changelog --check  # validate changelog fragments
 - Configure cluster networking and expose applications: [Networking](docs/networking.md) and [Gateway API and ACME TLS](docs/gateway-api-acme.md).
 - Mirror container images or run air-gapped: [OCI Registry Mirror and Air-Gap Image Bundles](docs/registry-mirror.md).
 - Monitor the cluster and diagnose problems: [Observability](docs/observability.md), [Grafana dashboards](dashboards/README.md), and [Diagnostics](docs/diagnostics.md).
-- Maintain internal development dashboards for CI runners, code, security, releases, costs, and service uptime: [Engineering and CI dashboards](docs/observability.md#engineering-and-ci-dashboards).
+- Maintain internal development dashboards for CI runners, code, security, releases, costs, service uptime, and CRM analytics: [Engineering and CI dashboards](docs/observability.md#engineering-and-ci-dashboards).
 - Detect and repair unhealthy nodes automatically: [Node Health and Remediation](docs/node-health-remediation.md).
 - Upgrade or roll back a running cluster: [Zero-Downtime Rolling Upgrades](docs/upgrades.md), [Maintenance Windows](docs/upgrades.md#maintenance-windows-and-opt-in-automatic-upgrades), and [Store Migrations](docs/migrations.md).
 - Back up and restore cluster state: [Encrypted S3 Backup and Disaster Recovery](docs/backup-restore.md), [Named Snapshots and Rollback](docs/rollback.md), and [Multi-Cluster DR Federation](docs/dr-federation.md).

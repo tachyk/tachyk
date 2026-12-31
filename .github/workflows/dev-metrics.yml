@@ -16,6 +16,7 @@ on:
     paths:
       - "deploy/observability/**"
       - "xtask/src/dev_metrics*.rs"
+      - "xtask/src/crm_analytics.rs"
       - ".github/workflows/dev-metrics.yml"
   workflow_dispatch:
 
