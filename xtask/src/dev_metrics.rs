@@ -2019,7 +2019,7 @@ mod tests {
         ] {
             assert!(
                 !message.contains(secret),
-                "error exposed {secret}: {message}"
+                "error message exposed sensitive data"
             );
         }
     }
@@ -2054,7 +2054,7 @@ mod tests {
         for secret in ["localuser", "localpass", "localtoken", "127.0.0.1"] {
             assert!(
                 !message.contains(secret),
-                "error exposed {secret}: {message}"
+                "error message exposed sensitive data"
             );
         }
     }
