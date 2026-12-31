@@ -338,6 +338,12 @@ pub struct ContainerSecurityContext {
     pub allow_privilege_escalation: Option<bool>,
     #[serde(default)]
     pub sysctls: BTreeMap<String, String>,
+    /// Effective seccomp profile type (RuntimeDefault, Localhost, or Unconfined).
+    #[serde(default)]
+    pub seccomp_profile: Option<String>,
+    /// Pod spec.hostUsers. false requests a user namespace.
+    #[serde(default)]
+    pub host_users: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -916,6 +922,8 @@ pub fn spawn_pod_process_in_workdir_with_isolation(
             )?;
             if prepared.mounted_overlay {
                 overlay_merged = Some(prepared.root_path);
+            } else if current_euid_egid().0 == 0 && pod_requests_host_users_false(pod) {
+                overlay_merged = Some(workdir.join("rootfs-userns"));
             }
             let _ = fs::write(workdir.join(".oci-cid"), cid.as_bytes());
             let _ = fs::write(
@@ -1027,8 +1035,18 @@ pub fn spawn_pod_process_in_workdir_with_isolation(
     // Pre-compile Seccomp-BPF filter in the parent before fork() so pre_exec performs
     // zero heap allocations (async-signal-safe). Only applied to direct process workloads
     // (Sandbox); OCI runtimes and unshare require mount/unshare before exec'ing the container.
-    let seccomp_bpf: Option<Vec<tachyk_api::SockFilter>> = if isolation.enable_seccomp
-        && matches!(backend, RuntimeBackendKind::Sandbox)
+    let pod_requests_runtime_default = pod
+        .runtime_spec
+        .env
+        .get("TACHYK_SECURITY_CONTEXT_JSON")
+        .and_then(|raw| serde_json::from_str::<ContainerSecurityContext>(raw).ok())
+        .is_some_and(|sc| wants_runtime_default_seccomp(&sc));
+    let seccomp_bpf: Option<Vec<tachyk_api::SockFilter>> = if (isolation.enable_seccomp
+        || pod_requests_runtime_default)
+        && matches!(
+            backend,
+            RuntimeBackendKind::Sandbox | RuntimeBackendKind::LinuxNs { .. }
+        )
         && tachyk_api::probe_seccomp_available()
     {
         Some(tachyk_api::compile_bpf_program(
@@ -1829,6 +1847,19 @@ pub fn prepare_pod_rootfs(
 /// Detaches a per-pod `overlayfs` (and any sibling `composefs` EROFS) mount on Linux;
 /// no-op on non-Linux platforms.
 pub fn unmount_overlay_rootfs(merged: &Path) {
+    if merged.file_name().is_some_and(|n| n == "rootfs-userns") {
+        detach_mount_path(merged);
+        return;
+    }
+    if merged.file_name().is_some_and(|n| n == "merged")
+        && let Some(storage) = merged.parent()
+        && storage
+            .file_name()
+            .is_some_and(|n| n == "overlay" || n == "composefs")
+        && let Some(workdir) = storage.parent()
+    {
+        detach_user_namespace_mounts(workdir);
+    }
     #[cfg(target_os = "linux")]
     {
         use std::ffi::CString;
@@ -1864,6 +1895,370 @@ pub fn write_oci_config_with_template(
     )
 }
 
+/// Host uid/gid base used for pod user namespaces (hostUsers: false).
+const POD_USERNS_HOST_BASE: u32 = 100_000;
+const POD_USERNS_SIZE: u32 = 65_536;
+
+/// Creates an idmapped view of `rootfs` so files owned by host root appear owned by
+/// container root inside a user namespace mapped at `POD_USERNS_HOST_BASE`.
+#[cfg(target_os = "linux")]
+pub fn idmap_rootfs_for_userns(rootfs: &Path, dest: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    fs::create_dir_all(dest)?;
+    if fs::symlink_metadata(dest)?.file_type().is_symlink() {
+        return Err(io::Error::other(
+            "idmapped root filesystem destination is a symlink",
+        ));
+    }
+    let root_c = CString::new(rootfs.as_os_str().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
+    fn cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+        let mut fds = [0; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: pipe2 returned two new descriptors owned by the caller.
+        Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    }
+    fn read_byte(fd: i32) -> bool {
+        let mut b = 0u8;
+        loop {
+            let n = unsafe { libc::read(fd, (&raw mut b).cast(), 1) };
+            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return n == 1 && b == 1;
+        }
+    }
+    struct Helper(libc::pid_t);
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+                let mut status = 0;
+                while libc::waitpid(self.0, &mut status, 0) < 0
+                    && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                {
+                }
+            }
+        }
+    }
+
+    let (child_read, _child_write) = cloexec_pipe()?;
+    let (parent_read, parent_write) = cloexec_pipe()?;
+    let cr = child_read.as_raw_fd();
+    let pw = parent_write.as_raw_fd();
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        // Keep only the namespace alive. The privileged parent performs the mounts.
+        unsafe {
+            if libc::unshare(libc::CLONE_NEWUSER) == 0 {
+                let ready = 1u8;
+                libc::write(pw, (&raw const ready).cast(), 1);
+                let mut b = 0u8;
+                while libc::read(cr, (&raw mut b).cast(), 1) < 0
+                    && *libc::__errno_location() == libc::EINTR
+                {}
+            }
+            libc::_exit(0);
+        }
+    }
+
+    let _helper = Helper(pid);
+    drop(child_read);
+    drop(parent_write);
+    if !read_byte(parent_read.as_raw_fd()) {
+        return Err(io::Error::other("user namespace helper did not start"));
+    }
+    let map = format!("0 {POD_USERNS_HOST_BASE} {POD_USERNS_SIZE}\n");
+    fs::write(format!("/proc/{pid}/setgroups"), "deny\n")?;
+    fs::write(format!("/proc/{pid}/uid_map"), &map)?;
+    fs::write(format!("/proc/{pid}/gid_map"), &map)?;
+    let userns = File::open(format!("/proc/{pid}/ns/user"))?;
+
+    const OPEN_TREE_CLONE: libc::c_uint = 1;
+    const AT_EMPTY_PATH: libc::c_int = 0x1000;
+    const AT_RECURSIVE: libc::c_int = 0x8000;
+    const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
+    const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x0000_0004;
+    const MOVE_MOUNT_T_EMPTY_PATH: libc::c_uint = 0x0000_0040;
+    #[repr(C)]
+    struct MountAttr {
+        attr_set: u64,
+        attr_clr: u64,
+        propagation: u64,
+        userns_fd: u64,
+    }
+    let tree = unsafe {
+        libc::syscall(
+            libc::SYS_open_tree,
+            libc::AT_FDCWD,
+            root_c.as_ptr(),
+            OPEN_TREE_CLONE | libc::O_CLOEXEC as libc::c_uint,
+        )
+    };
+    if tree < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: open_tree returned a new descriptor.
+    let tree = unsafe { OwnedFd::from_raw_fd(tree as i32) };
+    let attr = MountAttr {
+        attr_set: MOUNT_ATTR_IDMAP,
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: userns.as_raw_fd() as u64,
+    };
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            tree.as_raw_fd(),
+            c"".as_ptr(),
+            AT_EMPTY_PATH | AT_RECURSIVE,
+            (&raw const attr).cast::<libc::c_void>(),
+            std::mem::size_of::<MountAttr>(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let target = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dest)?;
+    // A restarted container reuses its bundle directory.
+    detach_mount_path(dest);
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            tree.as_raw_fd(),
+            c"".as_ptr(),
+            target.as_raw_fd(),
+            c"".as_ptr(),
+            MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn detach_mount_path(path: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+            unsafe {
+                let _ = libc::umount2(c.as_ptr(), libc::MNT_DETACH);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+}
+
+/// On kernels that cannot idmap an overlay mount itself, rebuild the overlay
+/// from idmapped lower, upper, and work layers.
+#[cfg(target_os = "linux")]
+fn mount_overlay_with_idmapped_layers(overlay: &Path, workdir: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn decode(value: &str) -> String {
+        value
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\")
+    }
+    fn cstring(value: &std::ffi::OsStr) -> io::Result<CString> {
+        CString::new(value.as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+    }
+
+    let real = fs::canonicalize(overlay)?;
+    let info = fs::read_to_string("/proc/self/mountinfo")?;
+    let mut options = None;
+    for line in info.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let Some(mountpoint) = left.split_whitespace().nth(4) else {
+            continue;
+        };
+        if Path::new(&decode(mountpoint)) != real {
+            continue;
+        }
+        let mut fields = right.split_whitespace();
+        if fields.next() == Some("overlay") {
+            let _source = fields.next();
+            options = fields.next().map(decode);
+        }
+    }
+    let options = options.ok_or_else(|| io::Error::other("overlay mount options not found"))?;
+    let dest = workdir.join("rootfs-userns");
+    let layers = workdir.join("userns-layers");
+    detach_user_namespace_mounts(workdir);
+    fs::create_dir_all(&layers)?;
+
+    let result = (|| {
+        let mut mapped_layers = 0usize;
+        let mut map_layer = |source: &str| -> io::Result<String> {
+            let target = layers.join(mapped_layers.to_string());
+            mapped_layers += 1;
+            idmap_rootfs_for_userns(Path::new(source), &target).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("cannot idmap overlay layer {source}: {e}"),
+                )
+            })?;
+            Ok(target.to_string_lossy().into_owned())
+        };
+        let mut new_options = Vec::new();
+        let writable_parent = options
+            .split(',')
+            .find_map(|o| o.strip_prefix("upperdir="))
+            .and_then(|u| Path::new(u).parent())
+            .map(Path::to_path_buf);
+        let mut shared: Option<(PathBuf, String)> = None;
+        for option in options.split(',') {
+            // mountinfo includes generic superblock flags that overlayfs does not accept.
+            if matches!(option, "rw" | "ro" | "") {
+                continue;
+            } else if let Some(lower) = option.strip_prefix("lowerdir=") {
+                let mut rebuilt = String::from("lowerdir=");
+                let mut rest = lower;
+                loop {
+                    let end = rest.find(':');
+                    let part = end.map_or(rest, |i| &rest[..i]);
+                    if !part.is_empty() {
+                        rebuilt.push_str(&map_layer(part)?);
+                    }
+                    match end {
+                        Some(i) => {
+                            rebuilt.push(':');
+                            rest = &rest[i + 1..];
+                        }
+                        None => break,
+                    }
+                }
+                new_options.push(rebuilt);
+            } else if option.starts_with("upperdir=") || option.starts_with("workdir=") {
+                let (key, path) = option.split_once('=').unwrap();
+                let path = Path::new(path);
+                if let Some(parent) = writable_parent.as_ref()
+                    && path.parent() == Some(parent.as_path())
+                {
+                    if shared.is_none() {
+                        let mapped = map_layer(&parent.to_string_lossy())?;
+                        shared = Some((parent.clone(), mapped));
+                    }
+                    let name = path
+                        .file_name()
+                        .ok_or_else(|| io::Error::other("invalid overlay writable layer"))?;
+                    let mapped = &shared.as_ref().unwrap().1;
+                    new_options.push(format!("{key}={}", Path::new(mapped).join(name).display()));
+                } else {
+                    new_options.push(format!("{key}={}", map_layer(&path.to_string_lossy())?));
+                }
+            } else if let Some(data) = option.strip_prefix("datadir+") {
+                let (key, path) = data
+                    .split_once('=')
+                    .ok_or_else(|| io::Error::other("invalid overlay data layer"))?;
+                new_options.push(format!("datadir+{key}={}", map_layer(path)?));
+            } else {
+                new_options.push(option.to_string());
+            }
+        }
+        fs::create_dir_all(&dest)?;
+        if fs::symlink_metadata(&dest)?.file_type().is_symlink() {
+            return Err(io::Error::other(
+                "user namespace root filesystem destination is a symlink",
+            ));
+        }
+        // OverlayFS does not allow two mounts to share one writable upper directory.
+        detach_mount_path(overlay);
+        let src = c"overlay";
+        let target = cstring(dest.as_os_str())?;
+        let mut rc = -1;
+        let mut last_error = None;
+        // The kernel reports effective defaults in mountinfo; some combinations
+        // (for example redirect_dir=on with metacopy=on) are rejected on input.
+        let normalized: Vec<String> = new_options
+            .iter()
+            .filter(|o| !o.starts_with("redirect_dir=") && !o.starts_with("uuid="))
+            .cloned()
+            .collect();
+        for candidate in [&new_options, &normalized] {
+            let opts = cstring(std::ffi::OsStr::new(&candidate.join(",")))?;
+            rc = unsafe {
+                libc::mount(
+                    src.as_ptr(),
+                    target.as_ptr(),
+                    src.as_ptr(),
+                    0,
+                    opts.as_ptr().cast(),
+                )
+            };
+            if rc == 0 {
+                break;
+            }
+            last_error = Some(io::Error::last_os_error());
+        }
+        if rc != 0 {
+            let e = last_error.unwrap_or_else(io::Error::last_os_error);
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "cannot mount overlay with idmapped layers ({}): {e}",
+                    new_options.join(",")
+                ),
+            ));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        detach_user_namespace_mounts(workdir);
+    }
+    result
+}
+
+fn detach_user_namespace_mounts(workdir: &Path) {
+    detach_mount_path(&workdir.join("rootfs-userns"));
+    if let Ok(entries) = fs::read_dir(workdir.join("userns-layers")) {
+        if !fs::symlink_metadata(workdir.join("userns-layers"))
+            .is_ok_and(|m| m.file_type().is_dir())
+        {
+            return;
+        }
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                detach_mount_path(&entry.path());
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn idmap_rootfs_for_userns(_rootfs: &Path, _dest: &Path) -> io::Result<()> {
+    Err(io::Error::other("user namespaces require Linux"))
+}
+
+fn pod_requests_host_users_false(pod: &Pod) -> bool {
+    pod.runtime_spec
+        .env
+        .get("TACHYK_SECURITY_CONTEXT_JSON")
+        .and_then(|raw| serde_json::from_str::<ContainerSecurityContext>(raw).ok())
+        .is_some_and(|sc| sc.host_users == Some(false))
+}
+
 /// Prepares an OCI bundle using the configured `ImageStoreMode` (`composefs`/`EROFS`
 /// with automatic fallback to `overlayfs`).
 pub fn write_oci_config_with_template_and_store(
@@ -1896,7 +2291,44 @@ pub fn write_oci_config_with_template_and_store(
     };
 
     let (euid, egid) = current_euid_egid();
-    let root_path_str = overlay.root_path.to_string_lossy().into_owned();
+    let mut pod_owned = pod.clone();
+    let mut root_path = overlay.root_path.clone();
+    pod_owned.runtime_spec.env.remove("TACHYK_USERNS_IDMAPPED");
+    if euid == 0 && pod_requests_host_users_false(&pod_owned) {
+        let mapped = workdir.join("rootfs-userns");
+        let result = idmap_rootfs_for_userns(&overlay.root_path, &mapped);
+        #[cfg(target_os = "linux")]
+        let result = match result {
+            Err(err)
+                if overlay.mounted_overlay
+                    && matches!(
+                        err.raw_os_error(),
+                        Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+                    ) =>
+            {
+                mount_overlay_with_idmapped_layers(&overlay.root_path, workdir)
+            }
+            other => other,
+        };
+        if let Err(err) = result {
+            if overlay.mounted_overlay {
+                unmount_overlay_rootfs(&overlay.root_path);
+            }
+            return Err(io::Error::new(
+                err.kind(),
+                format!("cannot start container with hostUsers=false: {err}"),
+            ));
+        }
+        root_path = mapped;
+        pod_owned
+            .runtime_spec
+            .env
+            .insert("TACHYK_USERNS_IDMAPPED".to_string(), "1".to_string());
+    } else {
+        detach_user_namespace_mounts(workdir);
+    }
+    let pod = &pod_owned;
+    let root_path_str = root_path.to_string_lossy().into_owned();
     let config_json = build_oci_config_json(
         &root_path_str,
         &work_mount_src,
@@ -1908,7 +2340,13 @@ pub fn write_oci_config_with_template_and_store(
         euid,
         egid,
     );
-    fs::write(workdir.join("config.json"), config_json)?;
+    if let Err(err) = fs::write(workdir.join("config.json"), config_json) {
+        detach_user_namespace_mounts(workdir);
+        if overlay.mounted_overlay {
+            unmount_overlay_rootfs(&overlay.root_path);
+        }
+        return Err(err);
+    }
     Ok(overlay)
 }
 
@@ -2624,7 +3062,24 @@ pub fn build_oci_config_json_with_subid(
     } else {
         None
     };
-    let mappings_block = if euid != 0 {
+    let host_users_isolated = euid == 0
+        && sec_ctx.host_users == Some(false)
+        && pod
+            .runtime_spec
+            .env
+            .get("TACHYK_USERNS_IDMAPPED")
+            .is_some_and(|v| v == "1");
+    let mappings_block = if host_users_isolated {
+        namespaces.push(r#"      { "type": "user" }"#.to_string());
+        r#",
+    "uidMappings": [
+      { "containerID": 0, "hostID": 100000, "size": 65536 }
+    ],
+    "gidMappings": [
+      { "containerID": 0, "hostID": 100000, "size": 65536 }
+    ]"#
+        .to_string()
+    } else if euid != 0 {
         namespaces.push(r#"      { "type": "user" }"#.to_string());
         if let Some((su, sg)) = subid_ranges {
             format!(
@@ -2694,7 +3149,7 @@ pub fn build_oci_config_json_with_subid(
         r#"{ "uid": 0, "gid": 0 }"#.to_string()
     };
 
-    format!(
+    let cfg = format!(
         r#"{{
   "ociVersion": "1.0.2",
   "process": {{
@@ -2751,12 +3206,74 @@ pub fn build_oci_config_json_with_subid(
         sysctl_block,
         mappings_block,
         cdi_hooks_block
+    );
+    let mut cfg = cfg;
+    apply_runtime_default_seccomp(&mut cfg, &sec_ctx);
+    cfg
+}
+
+/// Syscall names denied by the RuntimeDefault profile. Default action is allow.
+const RUNTIME_DEFAULT_DENIED_SYSCALLS: &[&str] = &[
+    "kexec_load",
+    "kexec_file_load",
+    "init_module",
+    "finit_module",
+    "delete_module",
+    "reboot",
+    "ptrace",
+    "bpf",
+    "userfaultfd",
+    "mount",
+    "umount2",
+    "swapon",
+    "swapoff",
+    "settimeofday",
+    "clock_settime",
+    "acct",
+    "syslog",
+    "pivot_root",
+    "chroot",
+    "unshare",
+    "setns",
+    "keyctl",
+    "add_key",
+    "request_key",
+    "perf_event_open",
+    "open_by_handle_at",
+    "process_vm_readv",
+    "process_vm_writev",
+];
+
+fn wants_runtime_default_seccomp(sec_ctx: &ContainerSecurityContext) -> bool {
+    if sec_ctx.privileged == Some(true) {
+        return false;
+    }
+    matches!(
+        sec_ctx.seccomp_profile.as_deref(),
+        Some("RuntimeDefault") | Some("Localhost")
     )
 }
 
-/// Creates `root` and (optionally) every relative directory component in `sub_path`,
-/// setting mode `0o777` on newly created or existing directories so non-root containers
-/// can traverse and write into `subPath` / `subPathExpr` mounts regardless of host umask.
+fn apply_runtime_default_seccomp(cfg: &mut String, sec_ctx: &ContainerSecurityContext) {
+    if !wants_runtime_default_seccomp(sec_ctx) {
+        return;
+    }
+    let names = RUNTIME_DEFAULT_DENIED_SYSCALLS
+        .iter()
+        .map(|n| format!("\"{n}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let block = format!(
+        "\n    \"seccomp\": {{\n      \"defaultAction\": \"SCMP_ACT_ALLOW\",\n      \"syscalls\": [\n        {{ \"names\": [{names}], \"action\": \"SCMP_ACT_ERRNO\" }}\n      ]\n    }},"
+    );
+    let marker = "\"linux\": {";
+    let Some(pos) = cfg.find(marker) else {
+        return;
+    };
+    let insert_at = pos + marker.len();
+    cfg.insert_str(insert_at, &block);
+}
+
 pub(crate) fn ensure_world_writable_dir(root: &Path, sub_path: Option<&str>) -> PathBuf {
     let _ = fs::create_dir_all(root);
     #[cfg(unix)]
@@ -2984,6 +3501,24 @@ pub fn cleanup_pod_dir_oci_containers(backend: &RuntimeBackendKind, pod_dir: &Pa
             }
         }
     }
+    // Remove idmapped mounts before their backing filesystems.
+    let mut bundles = vec![pod_dir.to_path_buf()];
+    for parent in [pod_dir.to_path_buf(), pod_dir.join("containers")] {
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    bundles.push(entry.path());
+                }
+            }
+        }
+    }
+    for bundle in bundles {
+        if bundle.join("rootfs-userns").exists() || bundle.join("userns-layers").exists() {
+            detach_user_namespace_mounts(&bundle);
+        }
+        overlay_dirs.push(bundle.join("overlay").join("merged"));
+        overlay_dirs.push(bundle.join("composefs").join("merged"));
+    }
     for ov in overlay_dirs {
         if ov.exists() {
             unmount_overlay_rootfs(&ov);
@@ -3013,6 +3548,21 @@ pub fn cleanup_pod_cgroup(cgroup_dir: Option<&Path>) {
 /// Removes a deleted Pod's temporary bundle and volume workdir best-effort.
 pub fn cleanup_pod_workdir(work_root: &Path, namespace: &str, name: &str) {
     let dir = pod_workdir_path(work_root, namespace, name);
+    let mut bundles = vec![dir.clone()];
+    for parent in [dir.clone(), dir.join("containers")] {
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    bundles.push(entry.path());
+                }
+            }
+        }
+    }
+    for bundle in bundles {
+        if bundle.join("rootfs-userns").exists() || bundle.join("userns-layers").exists() {
+            detach_user_namespace_mounts(&bundle);
+        }
+    }
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -3161,6 +3711,106 @@ mod oci_tests {
 
         let plain = sample_pod(BTreeMap::new());
         assert_eq!(linux_ns_join_netns(&plain), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_agent_creates_and_removes_idmapped_user_namespace() {
+        if current_euid_egid().0 != 0 {
+            return;
+        }
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let source = tmp.path().join("source");
+        let workdir = tmp.path().join("bundle");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("file"), b"data").unwrap();
+        let mapped = workdir.join("rootfs-userns");
+        idmap_rootfs_for_userns(&source, &mapped).expect("create idmapped rootfs");
+        let owner = fs::metadata(mapped.join("file")).unwrap().uid();
+        unmount_overlay_rootfs(&mapped);
+        assert_eq!(owner, POD_USERNS_HOST_BASE);
+        assert_ne!(
+            fs::metadata(mapped).unwrap().ino(),
+            fs::metadata(&source).unwrap().ino()
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "TACHYK_ROOTFS".to_string(),
+            source.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "TACHYK_SECURITY_CONTEXT_JSON".to_string(),
+            r#"{"host_users":false,"seccomp_profile":"RuntimeDefault"}"#.to_string(),
+        );
+        let bundle = tmp.path().join("oci");
+        let prepared = write_oci_config_with_template_and_store(
+            tmp.path(),
+            &bundle,
+            "/bin/true",
+            &[],
+            "node-1",
+            &sample_pod(env),
+            crate::composefs::ImageStoreMode::Overlayfs,
+        )
+        .expect("prepare isolated bundle");
+        let cfg: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(bundle.join("config.json")).unwrap()).unwrap();
+        if prepared.mounted_overlay {
+            unmount_overlay_rootfs(&prepared.root_path);
+        } else {
+            unmount_overlay_rootfs(&bundle.join("rootfs-userns"));
+        }
+        assert_eq!(
+            cfg["linux"]["uidMappings"][0]["hostID"],
+            POD_USERNS_HOST_BASE
+        );
+        assert!(
+            cfg["linux"]["namespaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["type"] == "user")
+        );
+        let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let prefix = tmp.path().to_string_lossy().into_owned();
+        assert!(!mounts.lines().any(|l| {
+            l.split_whitespace()
+                .nth(4)
+                .is_some_and(|m| m.starts_with(&prefix))
+        }));
+    }
+
+    #[test]
+    fn oci_config_applies_runtime_default_seccomp() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "TACHYK_SECURITY_CONTEXT_JSON".to_string(),
+            r#"{"seccomp_profile":"RuntimeDefault"}"#.to_string(),
+        );
+        let pod = sample_pod(env);
+        let json = build_oci_config_json(
+            "rootfs",
+            Path::new("/tmp/pod/work"),
+            &[],
+            "/bin/true",
+            &[],
+            "node-1",
+            &pod,
+            0,
+            0,
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid OCI JSON");
+        assert_eq!(
+            parsed["linux"]["seccomp"]["defaultAction"],
+            "SCMP_ACT_ALLOW"
+        );
+        let names = parsed["linux"]["seccomp"]["syscalls"][0]["names"]
+            .as_array()
+            .expect("denied syscall names");
+        assert!(names.iter().any(|n| n == "ptrace"));
+        assert!(names.iter().any(|n| n == "mount"));
     }
 
     #[test]
