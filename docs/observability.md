@@ -107,4 +107,8 @@ Internal development dashboards live as JSON under `deploy/observability/dashboa
 - **Security** (`deploy/observability/dashboards/security.json`): open code-scanning, Dependabot, and secret-scanning alert counts by severity, upstream CVE coverage matrix (`security/cve-coverage/*.json`), and OpenSSF Scorecard score.
 - **Quality & Releases** (`deploy/observability/dashboards/quality-releases.json`): internal Kubernetes conformance run history (`docs/conformance-history.json`), published releases, Cosign signature presence, and archive size trend.
 
+- **Costs** (`deploy/observability/dashboards/costs.json`): derived Hetzner monthly run rate, month-to-date cost, and ephemeral PR VM hourly burn rate from `/v1/pricing` + `/v1/servers`, Scaleway billing consumptions, and GitHub organization billing usage by SKU.
+- **Services & Uptime** (`deploy/observability/dashboards/services-uptime.json`): external HTTP availability and latency for `tachyk.dev`, `tachyk.com`, `play.tachyk.dev`, `crm.tachyk.com`, `install.sh`, and latest release artifacts/`SHA256SUMS`, plus Fly.io Playground HTTP responses (including 429/403) and main-branch CI status.
+- **Alert Rules** (`deploy/observability/alerts/rules.json`): Grafana Unified Alerting rules for persistent runner offline, CI queue wait > 15m, main branch CI failure, open critical/high code-scanning alerts, and open upstream CVE findings.
+
 The pure-Rust collector `cargo xtask dev-metrics` supports `runner-load [--daemon] [--interval-secs 30]`, `collect [--backfill-days 30]`, and `provision-dashboards [--dir deploy/observability/dashboards]`. Metrics are pushed over TLS with a pinned CA and separate write-only Basic Auth credentials to the dedicated `tachyk-metrics` VictoriaMetrics instance.

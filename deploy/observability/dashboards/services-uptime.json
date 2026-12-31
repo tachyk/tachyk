@@ -1,0 +1,610 @@
+{
+  "folderUid": "tachyk-services-uptime",
+  "overwrite": true,
+  "dashboard": {
+    "id": null,
+    "uid": "tachyk-services-uptime",
+    "title": "Services & Uptime",
+    "description": "External HTTP availability and latency for tachyk.dev, tachyk.com, play.tachyk.dev, crm.tachyk.com, install.sh, and latest release artifacts/SHA256SUMS, plus Fly.io Playground HTTP responses (24h, including 429/403).",
+    "tags": [
+      "tachyk",
+      "uptime",
+      "services"
+    ],
+    "timezone": "browser",
+    "schemaVersion": 39,
+    "version": 1,
+    "refresh": "1m",
+    "time": {
+      "from": "now-6h",
+      "to": "now"
+    },
+    "editable": true,
+    "panels": [
+      {
+        "id": 1,
+        "type": "stat",
+        "title": "Endpoints Up",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 0,
+          "w": 4,
+          "h": 4
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "auto",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "color": {
+              "mode": "thresholds"
+            },
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                {
+                  "color": "green",
+                  "value": null
+                }
+              ]
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "sum(last_over_time(tachyk_uptime_up[5m]))",
+            "legendFormat": "__auto",
+            "refId": "A",
+            "instant": true
+          }
+        ]
+      },
+      {
+        "id": 2,
+        "type": "stat",
+        "title": "Playground Running Machines",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 4,
+          "y": 0,
+          "w": 4,
+          "h": 4
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "auto",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "color": {
+              "mode": "thresholds"
+            },
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                {
+                  "color": "green",
+                  "value": null
+                }
+              ]
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_playground_machines_running{app=\"tachyk-play\"}[5m]))",
+            "legendFormat": "__auto",
+            "refId": "A",
+            "instant": true
+          }
+        ]
+      },
+      {
+        "id": 3,
+        "type": "stat",
+        "title": "Playground Requests (24h)",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 8,
+          "y": 0,
+          "w": 4,
+          "h": 4
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "auto",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "color": {
+              "mode": "thresholds"
+            },
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                {
+                  "color": "green",
+                  "value": null
+                }
+              ]
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_playground_http_total_24h{app=\"tachyk-play\"}[5m]))",
+            "legendFormat": "__auto",
+            "refId": "A",
+            "instant": true
+          }
+        ]
+      },
+      {
+        "id": 4,
+        "type": "stat",
+        "title": "Playground 5xx (24h)",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 12,
+          "y": 0,
+          "w": 4,
+          "h": 4
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "auto",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "color": {
+              "mode": "thresholds"
+            },
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                {
+                  "color": "green",
+                  "value": null
+                }
+              ]
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_playground_http_5xx_24h{app=\"tachyk-play\"}[5m]))",
+            "legendFormat": "__auto",
+            "refId": "A",
+            "instant": true
+          }
+        ]
+      },
+      {
+        "id": 5,
+        "type": "stat",
+        "title": "Playground 429 Rate-Limited (24h)",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 16,
+          "y": 0,
+          "w": 4,
+          "h": 4
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "auto",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "color": {
+              "mode": "thresholds"
+            },
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                {
+                  "color": "green",
+                  "value": null
+                }
+              ]
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_playground_http_429_24h{app=\"tachyk-play\"}[5m]))",
+            "legendFormat": "__auto",
+            "refId": "A",
+            "instant": true
+          }
+        ]
+      },
+      {
+        "id": 6,
+        "type": "stat",
+        "title": "Playground 403 Blocked (24h)",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 20,
+          "y": 0,
+          "w": 4,
+          "h": 4
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "auto",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "color": {
+              "mode": "thresholds"
+            },
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                {
+                  "color": "green",
+                  "value": null
+                }
+              ]
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_playground_http_403_24h{app=\"tachyk-play\"}[5m]))",
+            "legendFormat": "__auto",
+            "refId": "A",
+            "instant": true
+          }
+        ]
+      },
+      {
+        "id": 7,
+        "type": "timeseries",
+        "title": "External Endpoint Availability (1 = Up, 0 = Down)",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 4,
+          "w": 12,
+          "h": 8
+        },
+        "options": {
+          "tooltip": {
+            "mode": "multi",
+            "sort": "desc"
+          },
+          "legend": {
+            "displayMode": "list",
+            "placement": "bottom",
+            "calcs": [
+              "lastNotNull",
+              "max"
+            ]
+          }
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "min": 0,
+            "max": 1,
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "smooth",
+              "lineWidth": 2,
+              "fillOpacity": 15,
+              "showPoints": "auto",
+              "pointSize": 5,
+              "spanNulls": true
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "tachyk_uptime_up",
+            "legendFormat": "{{target}}",
+            "refId": "A"
+          }
+        ]
+      },
+      {
+        "id": 8,
+        "type": "timeseries",
+        "title": "External Endpoint Response Latency",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 12,
+          "y": 4,
+          "w": 12,
+          "h": 8
+        },
+        "options": {
+          "tooltip": {
+            "mode": "multi",
+            "sort": "desc"
+          },
+          "legend": {
+            "displayMode": "list",
+            "placement": "bottom",
+            "calcs": [
+              "lastNotNull",
+              "max"
+            ]
+          }
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "s",
+            "min": 0,
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "smooth",
+              "lineWidth": 2,
+              "fillOpacity": 15,
+              "showPoints": "auto",
+              "pointSize": 5,
+              "spanNulls": true
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "tachyk_uptime_latency_seconds",
+            "legendFormat": "{{target}}",
+            "refId": "A"
+          }
+        ]
+      },
+      {
+        "id": 9,
+        "type": "bargauge",
+        "title": "Playground HTTP Responses by Status Code (24h, Fly.io)",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 12,
+          "w": 12,
+          "h": 8
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "horizontal",
+          "displayMode": "gradient",
+          "showUnfilled": true
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "color": {
+              "mode": "palette-classic"
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "last_over_time(tachyk_playground_http_requests_24h[10m])",
+            "legendFormat": "HTTP {{status}}",
+            "refId": "A",
+            "instant": true
+          }
+        ]
+      },
+      {
+        "id": 10,
+        "type": "stat",
+        "title": "Main Branch CI Status (0 = Green, 1 = Red)",
+        "description": "Derived from latest completed CI workflow run on main.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 12,
+          "y": 12,
+          "w": 12,
+          "h": 8
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "auto",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "color": {
+              "mode": "thresholds"
+            },
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                {
+                  "color": "green",
+                  "value": null
+                }
+              ]
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_ci_main_red{repo=\"tachyk\"}[10m]))",
+            "legendFormat": "__auto",
+            "refId": "A",
+            "instant": true
+          }
+        ]
+      }
+    ]
+  }
+}

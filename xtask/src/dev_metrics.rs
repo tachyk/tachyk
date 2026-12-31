@@ -15,6 +15,9 @@
 //! - `GRAFANA_URL`: Grafana base URL (e.g. `https://obs.tachyk.dev`)
 //! - `GRAFANA_TOKEN`: Grafana service account / API bearer token
 
+#[path = "dev_metrics_ext.rs"]
+mod ext;
+
 use base64::Engine;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
 use serde_json::{Value, json};
@@ -57,6 +60,8 @@ pub fn run(root: &Path, args: &[String]) -> bool {
             Some("runner-load") => run_runner_load(&args[1..]).await,
             Some("collect") => run_collect(root, &args[1..]).await,
             Some("provision-dashboards") => run_provision_dashboards(root, &args[1..]).await,
+            Some("provision-alerts") => ext::run_provision_alerts(root, &args[1..]).await,
+            Some("costs-uptime") => run_costs_uptime().await,
             _ => {
                 eprintln!(
                     "usage: cargo xtask dev-metrics <runner-load [--daemon] [--interval-secs 30] | collect [--backfill-days 30] | provision-dashboards [--dir <path>]>"
@@ -67,7 +72,7 @@ pub fn run(root: &Path, args: &[String]) -> bool {
     })
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -88,7 +93,12 @@ fn esc_label(v: &str) -> String {
     out
 }
 
-fn fmt_metric(name: &str, labels: &[(&str, &str)], value: f64, ts_ms: Option<i64>) -> String {
+pub(crate) fn fmt_metric(
+    name: &str,
+    labels: &[(&str, &str)],
+    value: f64,
+    ts_ms: Option<i64>,
+) -> String {
     let mut line = String::with_capacity(name.len() + 64);
     line.push_str(name);
     if !labels.is_empty() {
@@ -161,7 +171,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
-fn format_iso8601_utc(epoch_secs: i64) -> String {
+pub(crate) fn format_iso8601_utc(epoch_secs: i64) -> String {
     let days = epoch_secs.div_euclid(86_400);
     let rem = epoch_secs.rem_euclid(86_400);
     let hh = rem / 3600;
@@ -180,7 +190,7 @@ fn format_iso8601_utc(epoch_secs: i64) -> String {
     format!("{y_final:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }
 
-fn build_http_client(extra_ca_pem: Option<&str>) -> Result<reqwest::Client, String> {
+pub(crate) fn build_http_client(extra_ca_pem: Option<&str>) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .user_agent("tachyk-dev-metrics/1.0");
@@ -212,7 +222,11 @@ fn load_ca_cert_pem() -> Result<Option<String>, String> {
     Ok(None)
 }
 
-async fn gh_get_json(client: &reqwest::Client, token: &str, url: &str) -> Result<Value, String> {
+pub(crate) async fn gh_get_json(
+    client: &reqwest::Client,
+    token: &str,
+    url: &str,
+) -> Result<Value, String> {
     let mut headers = HeaderMap::new();
     headers.insert(
         USER_AGENT,
@@ -242,7 +256,7 @@ async fn gh_get_json(client: &reqwest::Client, token: &str, url: &str) -> Result
         .map_err(|e| format!("invalid JSON from {url}: {e}"))
 }
 
-async fn hcloud_get_json(
+pub(crate) async fn hcloud_get_json(
     client: &reqwest::Client,
     token: &str,
     url: &str,
@@ -264,7 +278,7 @@ async fn hcloud_get_json(
         .map_err(|e| format!("invalid JSON from {url}: {e}"))
 }
 
-async fn push_metrics(client: &reqwest::Client, lines: &[String]) -> Result<(), String> {
+pub(crate) async fn push_metrics(client: &reqwest::Client, lines: &[String]) -> Result<(), String> {
     if lines.is_empty() {
         return Ok(());
     }
@@ -1180,6 +1194,24 @@ async fn run_collect(root: &Path, args: &[String]) -> bool {
     // Local CVE coverage matrix (security/cve-coverage/*.json)
     collect_cve_matrix_metrics(root, ts_ms, &mut lines);
 
+    // D0. Costs, external uptime, Playground/CRM HTTP metrics, and main-branch CI status
+    let scw_key = env::var("SCW_SECRET_KEY").unwrap_or_default();
+    let fly_token = env::var("FLY_API_TOKEN").unwrap_or_default();
+    let cf_token = env::var("CLOUDFLARE_API_TOKEN").unwrap_or_default();
+    ext::collect_costs(
+        &gh_client,
+        &gh_token,
+        &hcloud_token,
+        &scw_key,
+        ts_ms,
+        &mut lines,
+    )
+    .await;
+    ext::collect_uptime_and_services(
+        &gh_client, &gh_token, &fly_token, &cf_token, ts_ms, &mut lines,
+    )
+    .await;
+
     // D. Quality & Releases: conformance history + GitHub releases & binary sizes & signatures
     collect_conformance_metrics(root, &mut lines);
     collect_release_metrics(&gh_client, &gh_token, ts_ms, &mut lines).await;
@@ -1463,6 +1495,8 @@ async fn run_provision_dashboards(root: &Path, args: &[String]) -> bool {
         ("tachyk-code-prs", "Code & PRs"),
         ("tachyk-security", "Security"),
         ("tachyk-quality-releases", "Quality & Releases"),
+        ("tachyk-costs", "Costs"),
+        ("tachyk-services-uptime", "Services & Uptime"),
     ];
     for (uid, title) in folders {
         let check = client
@@ -1553,6 +1587,32 @@ async fn run_provision_dashboards(root: &Path, args: &[String]) -> bool {
         println!("provisioned: {} -> {}", path.display(), text);
     }
     true
+}
+
+async fn run_costs_uptime() -> bool {
+    let ca_pem = match load_ca_cert_pem() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("dev-metrics: {e}");
+            return false;
+        }
+    };
+    let Ok(http) = build_http_client(None) else {
+        return false;
+    };
+    let Ok(vm) = build_http_client(ca_pem.as_deref()) else {
+        return false;
+    };
+    match ext::run_costs_uptime_once(&http, &vm).await {
+        Ok(n) => {
+            println!("costs-uptime: pushed {n} metric samples");
+            true
+        }
+        Err(e) => {
+            eprintln!("costs-uptime: error: {e}");
+            false
+        }
+    }
 }
 
 #[cfg(test)]
