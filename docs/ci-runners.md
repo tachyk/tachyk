@@ -6,8 +6,8 @@ tachyk executes all Linux GitHub Actions workflows on self-hosted Hetzner Cloud 
 
 | Pool | Labels | Runner Group | Events | Host Lifecycle |
 | --- | --- | --- | --- | --- |
-| Persistent trusted pool (`hetzner-1` .. `hetzner-5`) | `[self-hosted, Linux, X64, hetzner, tachyk]` | `Default` | `push` to `main`, release tags (`v*`), scheduled jobs, maintainer `workflow_dispatch` | Long-lived hardened Linux hosts, non-root `runner` user, no sudo, no Docker daemon |
-| Ephemeral PR pool (`eph-<job_id>`) | `[self-hosted, Linux, X64, hetzner, tachyk-ephemeral]` (and `ARM64` variant on `cax21`) | `tachyk-ephemeral` | `pull_request` across all tachyk repositories | Single-job disposable Hetzner VM (`cx33` x86 or `cax21` ARM64), powered off and deleted immediately after job completion |
+| Persistent trusted pool (`hetzner-1` .. `hetzner-8`) | `[self-hosted, Linux, X64, hetzner, tachyk]` | `Default` | `push` to `main`, release tags (`v*`), scheduled jobs, maintainer `workflow_dispatch` | Long-lived hardened Linux hosts, non-root `runner` user, no sudo, no Docker daemon |
+| Ephemeral PR pool (`eph-<job_id>-<suffix>`) | `[self-hosted, Linux, X64, hetzner, tachyk-ephemeral]` (and `ARM64` variant on `cax21`) | `tachyk-ephemeral` | `pull_request` in `tachyk`, `terraform-null-tachyk`, and `tachyk-com` | Single-job disposable Hetzner VM (`cx33` x86 or `cax21` ARM64), powered off and deleted immediately after job completion |
 
 ### macOS Release Exception
 
@@ -23,8 +23,8 @@ The ephemeral runner controller lives in `infra/runner-controller/` and runs as 
 
 1. **Webhook ingestion (`POST /webhook`)**: Verifies `X-Hub-Signature-256` with constant-time HMAC-SHA256 against the Worker secret `WEBHOOK_SECRET`, validates that `repository.full_name` belongs to the `tachyk/` organization, and handles `workflow_job` events carrying the `tachyk-ephemeral` label.
 2. **Just-in-time provisioning (`queued`)**: Requests a single-use JIT configuration from `POST /orgs/tachyk/actions/runners/generate-jitconfig` scoped to the `tachyk-ephemeral` runner group and creates a fresh Hetzner Cloud VM (`cx33` for x86_64, `cax21` for ARM64) behind the inbound-closed firewall `tachyk-runners-fw`.
-3. **Immediate teardown (`completed`)**: Deletes the Hetzner VM matching `gh_job_id` as soon as the job completes. The VM also powers itself off immediately when `./run.sh --jitconfig` exits.
-4. **Reaper and reconciler (2-minute cron)**: Deletes any ephemeral VM that is powered off, whose GitHub job is completed, or whose age exceeds the 2-hour maximum lifetime (`MAX_VM_LIFETIME_SECS = 7200`). Reconciles any queued `tachyk-ephemeral` jobs that were deferred while at the concurrency cap (`MAX_CONCURRENT_VMS = 20`).
+3. **Immediate teardown (`completed`)**: Deletes the Hetzner VM whose name equals the completed job's `runner_name`, and only if that server passes the deletion guard. The VM also powers itself off immediately when `./run.sh --jitconfig` exits.
+4. **Reaper and reconciler (2-minute cron)**: Deletes any ephemeral VM that is powered off or whose age exceeds the 2-hour maximum lifetime (`MAX_VM_LIFETIME_SECS = 7200`). Reconciles any queued `tachyk-ephemeral` jobs that were deferred while at the concurrency cap (`MAX_CONCURRENT_VMS = 20`).
 
 ## Threat Model
 
@@ -54,3 +54,5 @@ GitHub authentication prefers a dedicated GitHub App owned by the tachyk organiz
 The Hetzner API token is project-scoped. The project that holds the ephemeral runners also holds protected servers, so a leaked token could delete servers outside the controller's own guard. A separate Hetzner Cloud project used only for ephemeral runners, with its own token, removes that residual risk. Creating a project requires the Hetzner Console.
 
 The `tachyk-ephemeral` runner group is limited to `tachyk`, `terraform-null-tachyk`, and `tachyk-com`. The Default runner group still allows public repositories, because trusted `main` and release jobs of the public repositories run there. GitHub runner-group workflow restrictions require an exact existing ref, so they cannot allow future `v*` release tags. Pull request jobs stay off the persistent runners because those workflows select the `tachyk-ephemeral` label, not because the Default group rejects pull request events.
+
+The private repositories `tachyk-enterprise`, `tachyk-crm`, and `tavrend-site` are not in the `tachyk-ephemeral` runner group, and their workflows still send `pull_request` jobs to the persistent labels `[self-hosted, Linux, X64, hetzner, tachyk]`. Those jobs therefore still run on the persistent runners.
