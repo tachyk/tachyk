@@ -49,6 +49,8 @@ Pending security changes: Raft mTLS is currently enabled by configuring TLS on t
 
 When linking a new documentation page from the README, put it under the task that readers use it for: Get started, Operate, Secure, Extend, or Reference.
 
+| Security CI gate or policy change | Security bullet in the introduction, if contributor-visible | New fragment in `changelog.d/` under Security | `SECURITY.md` ("Security gates in CI"), `docs/defensive-security-ci.md`, this matrix | Related security items | No change, unless org-wide runner or scanning policy changes | Security page, if public assurance claims change | Security page, if public assurance claims change | No change | No change | No change | `.github/workflows/security-gates.yml`, `.github/zizmor.yml`, `.semgrep/`, `xtask/src/security_tests.rs` |
+
 ## Recording a published release
 
 A release cannot record its own checksums before it is published. After the release is public:

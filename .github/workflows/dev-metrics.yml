@@ -3,7 +3,9 @@ name: Dev Metrics & Dashboards
 on:
   schedule:
     - cron: "*/15 * * * *"
-  workflow_run:
+  # Trusted refresh only: jobs skip pull request runs and check out main
+  # without persisting credentials or downloading artifacts from other runs.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows:
       - ci
       - release
@@ -40,7 +42,7 @@ jobs:
         github.event.workflow_run.head_repository.full_name == github.repository &&
         github.event.workflow_run.event != 'pull_request' &&
         github.event.workflow_run.event != 'pull_request_target'))
-    runs-on: [self-hosted, Linux, X64, hetzner, tachyk, tachyk-metrics-writer]
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk, tachyk-metrics-writer] # zizmor: ignore[self-hosted-runner]
     environment: observability
     timeout-minutes: 30
     steps:

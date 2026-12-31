@@ -14,7 +14,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-permissions: read-all
+permissions: {}
 
 env:
   # ossf/scorecard-action v2.6.0, commit 23f22cd43608bae7a1f1fa2603d7314dee9538a5.

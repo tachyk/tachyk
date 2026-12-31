@@ -81,6 +81,28 @@ spctl --assess --type execute --verbose tachyk
 
 The `spctl` output should report `accepted` with `source=Notarized Developer ID`.
 
+## Security gates in CI
+
+Every pull request and push to `main` runs a non-path-filtered security gate workflow (`.github/workflows/security-gates.yml`) whose jobs are required status checks on `main`:
+
+- **Workflow security linting (`zizmor` and `actionlint`)**: Pinned `zizmor` (`--persona=auditor`, online audits enabled, SARIF uploaded to GitHub Code Scanning) and `actionlint` validate all `.github/workflows/*.yml` files. Persistent self-hosted runners run only trusted jobs. Any persistent self-hosted runner reachable from `pull_request` or `pull_request_target` fails the gate, as does any GitHub-hosted runner other than the macOS release build.
+- **Custom Semgrep rules (`.semgrep/`)**: In-repo rules tested with `semgrep --test` block disabled TLS verification, dynamic `innerHTML` in shipped HTML/JS, default `auth: None` / optional mTLS on API listeners, implicit `trust_remote_user` header trust, and secret/token logging.
+- **Dependency and supply-chain scanning (`cargo-audit`, `cargo-deny`, `Trivy`)**: Pinned `cargo-audit` and `cargo-deny` run on every pull request without path filters. Pinned `Trivy` scans both the repository filesystem (vulnerabilities, misconfigurations, secrets) and the runtime container base image on every pull request and every 6 hours on schedule, blocking on `CRITICAL` findings and uploading SARIF privately to GitHub Code Scanning.
+- **Attack regression tests (`cargo xtask security-tests`)**: Pure-Rust integration and live-server checks verify workflow runner isolation, rejection of spoofed `X-Remote-User` / `X-Remote-Group: system:masters` headers, Cell privileged-pod sanitization, mandatory Cell mTLS, non-cleartext API defaults, and absence of bearer tokens in startup logs.
+
+### Trusted vs. untrusted workflow split
+
+Untrusted `pull_request` and fork workflows never execute on persistent self-hosted runners and receive no repository secrets. All `pull_request` jobs run on ephemeral per-job Hetzner VMs (`[self-hosted, Linux, X64, hetzner, tachyk-ephemeral]`). Persistent self-hosted runners (`[self-hosted, Linux, X64, hetzner, tachyk]`) are reserved exclusively for trusted `push` to `main`, signed `v*` release tags, and scheduled or maintainer-dispatched workflows. The only GitHub-hosted runner allowed is `macos-latest` for the macOS release build.
+
+### Vulnerability triage SLAs
+
+Per-finding details from Code Scanning, Trivy, Semgrep, and security advisories remain private until a fix is published.
+
+| Severity | Triage SLA | Target Fix SLA |
+| -------- | ---------- | -------------- |
+| CRITICAL | 1 business day | 7 days |
+| HIGH     | 3 business days | 30 days |
+
 ## Release Protection, Egress Controls, and Supply Chain
 
 - **Protected release environment & tag rulesets**: `release.yml` jobs require the `release` GitHub environment, restricted exclusively to `v*` tags. Repository tag rulesets prevent non-admin creation, movement, or deletion of `v*` tags.
