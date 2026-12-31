@@ -318,7 +318,7 @@ The region must match the region configured on the object store. Keep the encryp
 
 The default cloud provider is `--cloud-provider none`, which keeps tachyk independent of the underlying infrastructure. Enable `--cloud-provider openstack` to add the following capabilities.
 
-This integration is available on main and in the next release. It is not included in v0.5.1.
+This integration is available on main and in the next release. It is not included in a release yet; coming in v0.6.0.
 
 ### What Opt-In OpenStack Integration Provides
 
