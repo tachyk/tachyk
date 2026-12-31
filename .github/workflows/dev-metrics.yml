@@ -1,8 +1,6 @@
 name: Dev Metrics & Dashboards
 
 on:
-  schedule:
-    - cron: "*/15 * * * *"
   # Trusted refresh only: jobs skip pull request runs and check out main
   # without persisting credentials or downloading artifacts from other runs.
   workflow_run: # zizmor: ignore[dangerous-triggers]
@@ -23,6 +21,12 @@ on:
       - "xtask/src/github_cache.rs"
       - ".github/workflows/dev-metrics.yml"
   workflow_dispatch:
+    inputs:
+      collect:
+        description: Run fallback collection (the timer on tachyk-metrics normally collects metrics)
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ${{ (github.event_name == 'workflow_run' && (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'pull_request_target' || github.event.workflow_run.head_repository.full_name != github.repository)) && format('dev-metrics-skipped-{0}', github.run_id) || 'dev-metrics-main' }}
@@ -68,6 +72,7 @@ jobs:
           shared-key: dev-metrics
 
       - name: Collect and push engineering metrics
+        if: github.event_name == 'workflow_dispatch' && inputs.collect
         env:
           METRICS_GITHUB_TOKEN: ${{ secrets.OBS_GITHUB_READONLY_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.OBS_GITHUB_TOKEN }}

@@ -1,0 +1,14 @@
+{
+  "uid": "tachyk-owner-email",
+  "name": "tachyk-owner-email",
+  "type": "webhook",
+  "disableResolveMessage": false,
+  "settings": {
+    "url": "https://api.cloudflare.com/client/v4/accounts/293beb255ccb1c0ff4cfa04a14b8e895/email/sending/send",
+    "httpMethod": "POST",
+    "authorization_scheme": "Bearer",
+    "payload": {
+      "template": "{\"to\":{{ .Vars.recipient | data.ToJSON }},\"from\":\"maintainers@tachyk.dev\",\"subject\":{{ printf \"[%s] tachyk: %s\" .Status .CommonLabels.alertname | data.ToJSON }},\"text\":\"{{ range .Alerts }}{{ .Status }}: {{ .Labels.alertname }}, collector {{ .Labels.collector }} ({{ .StartsAt }})\\n{{ .Annotations.summary }}\\n{{ end }}\\nDashboard: https://obs.tachyk.dev/d/tachyk-overview/overview\"}"
+    }
+  }
+}

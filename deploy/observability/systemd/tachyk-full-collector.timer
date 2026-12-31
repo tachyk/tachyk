@@ -1,0 +1,11 @@
+[Unit]
+Description=Run tachyk Engineering Metrics Collector every 5 minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00
+AccuracySec=1s
+Persistent=true
+Unit=tachyk-full-collector.service
+
+[Install]
+WantedBy=timers.target

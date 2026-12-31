@@ -2,7 +2,7 @@
 //!
 //! Subcommands:
 //! - `cargo xtask dev-metrics runner-load [--daemon] [--interval-secs 30]`
-//! - `cargo xtask dev-metrics collect [--backfill-days 30]`
+//! - `cargo xtask dev-metrics collect [--backfill-days 30] [--root <dir>] [--engineering-only]`
 //! - `cargo xtask dev-metrics provision-dashboards [--dir deploy/observability/dashboards]`
 //!
 //! Environment variables (never logged):
@@ -74,7 +74,7 @@ pub fn run(root: &Path, args: &[String]) -> bool {
             Some("crm-analytics") => crm::run().await,
             _ => {
                 eprintln!(
-                    "usage: cargo xtask dev-metrics <runner-load [--daemon] [--interval-secs 30] | collect [--backfill-days 30] | provision-dashboards [--dir <path>]>"
+                    "usage: cargo xtask dev-metrics <runner-load [--daemon] [--interval-secs 30] | collect [--backfill-days 30] [--root <dir>] [--engineering-only] | provision-dashboards [--dir <path>]>"
                 );
                 false
             }
@@ -932,19 +932,78 @@ async fn run_runner_load(args: &[String]) -> bool {
     }
 }
 
-async fn run_collect(root: &Path, args: &[String]) -> bool {
-    let mut backfill_days: i64 = 30;
+#[derive(Debug, PartialEq)]
+struct CollectOptions {
+    backfill_days: i64,
+    root: Option<PathBuf>,
+    engineering_only: bool,
+}
+
+fn parse_collect_options(args: &[String]) -> Result<CollectOptions, String> {
+    let mut opts = CollectOptions {
+        backfill_days: 30,
+        root: None,
+        engineering_only: false,
+    };
+    let strict = args
+        .iter()
+        .any(|a| a == "--engineering-only" || a == "--root");
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--backfill-days"
-            && let Some(v) = args.get(i + 1).and_then(|s| s.parse::<i64>().ok())
-        {
-            backfill_days = v.clamp(1, 90);
-            i += 1;
+        match args[i].as_str() {
+            "--backfill-days" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(v) = v.parse::<i64>()
+                {
+                    opts.backfill_days = v.clamp(1, 90);
+                    i += 1;
+                } else if strict {
+                    return Err("--backfill-days requires a number".into());
+                }
+            }
+            "--root" => {
+                let Some(v) = args.get(i + 1).filter(|v| !v.is_empty()) else {
+                    return Err("--root requires a directory".into());
+                };
+                opts.root = Some(PathBuf::from(v));
+                i += 1;
+            }
+            "--engineering-only" => opts.engineering_only = true,
+            other if strict => return Err(format!("unknown collect argument: {other}")),
+            _ => {}
         }
         i += 1;
     }
+    if opts.engineering_only {
+        let Some(root) = opts.root.as_ref() else {
+            return Err("--engineering-only requires --root".into());
+        };
+        for required in [
+            "Cargo.lock",
+            "crates",
+            "xtask",
+            "security/cve-coverage",
+            "docs/conformance-history.json",
+        ] {
+            if !root.join(required).exists() {
+                return Err(format!("repository checkout is missing {required}"));
+            }
+        }
+    }
+    Ok(opts)
+}
 
+async fn run_collect(root: &Path, args: &[String]) -> bool {
+    let opts = match parse_collect_options(args) {
+        Ok(opts) => opts,
+        Err(e) => {
+            eprintln!("dev-metrics: {e}");
+            return false;
+        }
+    };
+    let root = opts.root.as_deref().unwrap_or(root);
+    let backfill_days = opts.backfill_days;
+    let engineering_only = opts.engineering_only;
     let gh_token = configured_github_token();
     let hcloud_token = env::var("HCLOUD_TOKEN").unwrap_or_default();
     let ca_pem = match load_ca_cert_pem() {
@@ -969,8 +1028,23 @@ async fn run_collect(root: &Path, args: &[String]) -> bool {
         }
     };
 
-    // Always collect current runner-load snapshot first
-    if let Err(e) = collect_runner_load_once(&gh_client, &vm_client, &gh_token, &hcloud_token).await
+    // The independent timer must not report success when GitHub access has failed.
+    if engineering_only {
+        if gh_token.trim().is_empty() {
+            eprintln!("dev-metrics: a GitHub token is required for --engineering-only");
+            return false;
+        }
+        let probe = format!("https://api.github.com/repos/{ORG}/tachyk/actions/runs?per_page=100");
+        if let Err(e) = gh_get_json(&gh_client, &gh_token, &probe).await {
+            eprintln!("dev-metrics: GitHub preflight failed: {e}");
+            return false;
+        }
+    }
+
+    // The server timer collects only data not already gathered by the other timers.
+    if !engineering_only
+        && let Err(e) =
+            collect_runner_load_once(&gh_client, &vm_client, &gh_token, &hcloud_token).await
     {
         eprintln!("dev-metrics: runner-load warning: {e}");
     }
@@ -1364,37 +1438,55 @@ async fn run_collect(root: &Path, args: &[String]) -> bool {
     // Local CVE coverage matrix (security/cve-coverage/*.json)
     collect_cve_matrix_metrics(root, ts_ms, &mut lines);
 
-    // D0. Costs, external uptime, Playground/CRM HTTP metrics, and main-branch CI status
-    let scw_key = env::var("SCW_SECRET_KEY").unwrap_or_default();
-    let fly_token = env::var("FLY_API_TOKEN").unwrap_or_default();
-    let cf_token = env::var("CLOUDFLARE_API_TOKEN").unwrap_or_default();
-    ext::collect_costs(
-        &gh_client,
-        &gh_token,
-        &hcloud_token,
-        &scw_key,
-        ts_ms,
-        &mut lines,
-    )
-    .await;
-    ext::collect_uptime_and_services(
-        &gh_client, &gh_token, &fly_token, &cf_token, ts_ms, &mut lines,
-    )
-    .await;
+    if !engineering_only {
+        // D0. Costs, external uptime, Playground/CRM HTTP metrics, and main-branch CI status
+        let scw_key = env::var("SCW_SECRET_KEY").unwrap_or_default();
+        let fly_token = env::var("FLY_API_TOKEN").unwrap_or_default();
+        let cf_token = env::var("CLOUDFLARE_API_TOKEN").unwrap_or_default();
+        ext::collect_costs(
+            &gh_client,
+            &gh_token,
+            &hcloud_token,
+            &scw_key,
+            ts_ms,
+            &mut lines,
+        )
+        .await;
+        ext::collect_uptime_and_services(
+            &gh_client, &gh_token, &fly_token, &cf_token, ts_ms, &mut lines,
+        )
+        .await;
 
-    if !cf_token.is_empty() && !crm::collect(&gh_client, &cf_token, &mut lines).await {
-        eprintln!("dev-metrics: warning: some CRM analytics datasets could not be collected");
+        if !cf_token.is_empty() && !crm::collect(&gh_client, &cf_token, &mut lines).await {
+            eprintln!("dev-metrics: warning: some CRM analytics datasets could not be collected");
+        }
     }
 
     // D. Quality & Releases: conformance history + GitHub releases & binary sizes & signatures
     collect_conformance_metrics(root, &mut lines);
     collect_release_metrics(&gh_client, &gh_token, ts_ms, &mut lines).await;
 
+    if engineering_only {
+        for required in [
+            "tachyk_ci_runs_window_total{",
+            "tachyk_code_loc{",
+            "tachyk_security_code_scanning_alerts{",
+        ] {
+            if !lines.iter().any(|l| l.starts_with(required)) {
+                eprintln!(
+                    "dev-metrics: required engineering metrics missing: {}",
+                    required.trim_end_matches([' ', '{'])
+                );
+                return false;
+            }
+        }
+    }
+
     lines.push(fmt_metric(
         "tachyk_dev_metrics_collector_up",
         &[("collector", "full")],
         1.0,
-        Some(ts_ms),
+        Some(if engineering_only { now_ms() } else { ts_ms }),
     ));
 
     // Push in chunks of 1000 lines
@@ -1975,6 +2067,48 @@ mod tests {
         assert!(!message.contains(&encoded));
         assert!(!message.contains('\n'));
         assert!(message.contains("[redacted]"));
+    }
+
+    #[test]
+    fn collect_options_validate_independent_collection() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let default = parse_collect_options(&[]).unwrap();
+        assert_eq!(default.backfill_days, 30);
+        assert!(!default.engineering_only);
+        assert!(default.root.is_none());
+
+        let opts = parse_collect_options(&args(&[
+            "--engineering-only",
+            "--root",
+            root.to_str().unwrap(),
+            "--backfill-days",
+            "7",
+        ]))
+        .unwrap();
+        assert!(opts.engineering_only);
+        assert_eq!(opts.backfill_days, 7);
+        assert_eq!(opts.root.as_deref(), Some(root));
+
+        assert!(parse_collect_options(&args(&["--engineering-only"])).is_err());
+        assert!(parse_collect_options(&args(&["--root"])).is_err());
+        assert!(
+            parse_collect_options(&args(&[
+                "--engineering-only",
+                "--root",
+                "/nonexistent-tachyk-checkout"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_collect_options(&args(&[
+                "--engineering-only",
+                "--root",
+                root.to_str().unwrap(),
+                "--unknown"
+            ]))
+            .is_err()
+        );
     }
 
     #[test]
