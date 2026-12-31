@@ -37,7 +37,7 @@ TACHYK_KTLS=auto tachyk serve ...
 
 The [Terraform and OpenTofu modules](https://github.com/tachyk/terraform-null-tachyk) expose the `ktls` variable on the root module, `modules/kernel-hardening`, and all provider modules.
 
-This feature is available on main and in the next release. It is not included in v0.5.0.
+This feature is available on main and in the next release. It is not included in v0.5.1.
 
 ### Host Diagnostics
 
