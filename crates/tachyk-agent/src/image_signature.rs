@@ -41,12 +41,14 @@ impl Default for ImageSignaturePolicy {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PolicyFile {
     #[serde(default)]
     rules: Vec<PolicyRuleFile>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PolicyRuleFile {
     registry: String,
     #[serde(default)]
@@ -62,13 +64,15 @@ fn default_true() -> bool {
 
 impl ImageSignaturePolicy {
     pub fn load() -> Result<Self, String> {
-        let path = std::env::var_os("TACHYK_IMAGE_POLICY")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/etc/tachyk/image-policy.json"));
-        if !path.exists() {
-            return Ok(Self::default());
+        if let Some(path) = std::env::var_os("TACHYK_IMAGE_POLICY") {
+            return Self::from_file(Path::new(&path));
         }
-        Self::from_file(&path)
+        let path = PathBuf::from("/etc/tachyk/image-policy.json");
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Self::from_file(&path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("read image policy {}: {e}", path.display())),
+        }
     }
 
     pub fn from_file(path: &Path) -> Result<Self, String> {

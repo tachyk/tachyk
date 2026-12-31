@@ -411,8 +411,19 @@ async fn pull_image_from_endpoint(
             })?;
         let sub_url = build_manifest_url(&chosen.digest);
         let sub_resp = get_with_auth(&client, &sub_url, Some(accept_manifest), &mut token).await?;
+        let sub_bytes = sub_resp.bytes().await?;
+        if signature_required(&parsed)? {
+            verify_image_content(&parsed, "platform manifest", &sub_bytes, &chosen.digest)?;
+        }
         manifest_digest = Some(chosen.digest);
-        doc = sub_resp.json().await?;
+        doc = serde_json::from_slice(&sub_bytes)?;
+    }
+    let verified_image = signature_required(&parsed)?;
+    if verified_image && parsed.reference.contains(':') && parsed.reference != signed_digest {
+        return Err(ImageError::SignaturePolicy(
+            image_name(&parsed),
+            "image manifest does not match the requested digest".to_string(),
+        ));
     }
 
     let rootfs_key = manifest_digest
@@ -438,8 +449,17 @@ async fn pull_image_from_endpoint(
     let mut image_cfg = None;
     if let Some(cfg_desc) = doc.config {
         let cfg_url = build_blob_url(&cfg_desc.digest);
-        if let Ok(cfg_resp) = get_with_auth(&client, &cfg_url, None, &mut token).await
-            && let Ok(raw_doc) = cfg_resp.json::<RawOciImageConfigDoc>().await
+        let cfg_doc = if verified_image {
+            let cfg_resp = get_with_auth(&client, &cfg_url, None, &mut token).await?;
+            let cfg_bytes = cfg_resp.bytes().await?;
+            verify_image_content(&parsed, "image config", &cfg_bytes, &cfg_desc.digest)?;
+            Some(serde_json::from_slice::<RawOciImageConfigDoc>(&cfg_bytes)?)
+        } else if let Ok(cfg_resp) = get_with_auth(&client, &cfg_url, None, &mut token).await {
+            cfg_resp.json::<RawOciImageConfigDoc>().await.ok()
+        } else {
+            None
+        };
+        if let Some(raw_doc) = cfg_doc
             && let Some(sec) = raw_doc.config
         {
             image_cfg = Some(OciImageConfig {
@@ -462,11 +482,18 @@ async fn pull_image_from_endpoint(
             .digest
             .strip_prefix("sha256:")
             .unwrap_or(&layer.digest);
+        if verified_image {
+            crate::image_signature::signature_tag(&layer.digest)
+                .map_err(|e| ImageError::SignaturePolicy(image_name(&parsed), e))?;
+        }
         let blob_path = blobs_dir.join(hex);
         if !blob_path.exists() {
             let blob_url = build_blob_url(&layer.digest);
             let blob_resp = get_with_auth(&client, &blob_url, None, &mut token).await?;
             let bytes = blob_resp.bytes().await?;
+            if verified_image {
+                verify_image_content(&parsed, "image layer", &bytes, &layer.digest)?;
+            }
             let blob_seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp_blob = blobs_dir.join(format!("{hex}.part-{}-{blob_seq}", std::process::id()));
             let mut f = File::create(&tmp_blob)?;
@@ -481,6 +508,23 @@ async fn pull_image_from_endpoint(
                 }
             } else {
                 let _ = fs::remove_file(&tmp_blob);
+            }
+        }
+
+        if verified_image {
+            let meta = fs::symlink_metadata(&blob_path)?;
+            if !meta.file_type().is_file() {
+                return Err(ImageError::SignaturePolicy(
+                    image_name(&parsed),
+                    "cached image layer is not a regular file".to_string(),
+                ));
+            }
+            let actual = file_manifest_digest(&blob_path)?;
+            if actual != layer.digest {
+                return Err(ImageError::SignaturePolicy(
+                    image_name(&parsed),
+                    "cached image layer digest mismatch".to_string(),
+                ));
             }
         }
 
@@ -507,6 +551,53 @@ async fn pull_image_from_endpoint(
 
     finalize_staged_rootfs(&mut staging_guard, &rootfs_dir)?;
     Ok(rootfs_dir)
+}
+
+fn image_name(parsed: &ImageRef) -> String {
+    format!("{}/{}", parsed.registry, parsed.repository)
+}
+
+fn signature_required(parsed: &ImageRef) -> Result<bool, ImageError> {
+    let policy = crate::image_signature::ImageSignaturePolicy::load()
+        .map_err(|e| ImageError::SignaturePolicy(image_name(parsed), e))?;
+    Ok(policy
+        .requirement(&parsed.registry, &parsed.repository)
+        .is_some_and(|rule| rule.require_signature))
+}
+
+fn verify_image_content(
+    parsed: &ImageRef,
+    kind: &str,
+    content: &[u8],
+    expected: &str,
+) -> Result<(), ImageError> {
+    if crate::image_signature::manifest_digest(content) != expected {
+        return Err(ImageError::SignaturePolicy(
+            image_name(parsed),
+            format!("{kind} digest mismatch"),
+        ));
+    }
+    Ok(())
+}
+
+fn file_manifest_digest(path: &Path) -> Result<String, ImageError> {
+    use sha2::{Digest, Sha256};
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let mut out = String::from("sha256:");
+    for b in hasher.finalize() {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
 }
 
 async fn enforce_image_signature(
@@ -596,20 +687,16 @@ async fn enforce_image_signature(
             last_error = e;
             continue;
         }
-        let dir = std::env::temp_dir().join(format!(
-            "tachyk-image-sig-{}-{}",
-            std::process::id(),
-            digest.trim_start_matches("sha256:")
-        ));
-        fs::create_dir_all(&dir)?;
-        let payload_path = dir.join("payload.json");
+        let dir = tempfile::Builder::new()
+            .prefix("tachyk-image-sig-")
+            .tempdir()?;
+        let payload_path = dir.path().join("payload.json");
         fs::write(&payload_path, &payload)?;
         let verified = crate::image_signature::verify_bundle_for_payload(
             &payload_path,
             &material.bundle_json,
             &rule.identity_regexp,
         );
-        let _ = fs::remove_dir_all(&dir);
         match verified {
             Ok(()) => return Ok(()),
             Err(e) => last_error = e,
@@ -1356,5 +1443,23 @@ mod fast_copy_tests {
             method,
             FastCopyMethod::Ficlone | FastCopyMethod::CopyFileRange | FastCopyMethod::UserspaceCopy
         ));
+    }
+
+    #[test]
+    fn signed_image_content_must_match_manifest_digest() {
+        let parsed = ImageRef::parse("ghcr.io/tachyk/tachyk:latest").unwrap();
+        let content = b"signed layer";
+        let expected = crate::image_signature::manifest_digest(content);
+        assert!(verify_image_content(&parsed, "image layer", content, &expected).is_ok());
+        assert!(
+            verify_image_content(&parsed, "image layer", b"modified layer", &expected).is_err()
+        );
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("layer");
+        fs::write(&path, content).unwrap();
+        assert_eq!(file_manifest_digest(&path).unwrap(), expected);
+        fs::write(&path, b"modified layer").unwrap();
+        assert_ne!(file_manifest_digest(&path).unwrap(), expected);
     }
 }

@@ -27,6 +27,7 @@ tachyk-net = { path = "../tachyk-net" }
 tachyk-scheduler = { path = "../tachyk-scheduler" }
 tachyk-store = { path = "../tachyk-store" }
 tachyk-security = { path = "../tachyk-security" }
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
