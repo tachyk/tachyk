@@ -69,6 +69,35 @@ pub struct SeccompEnforcementReport {
     pub reason: Option<String>,
 }
 
+/// Probes whether the running kernel supports `SECCOMP_RET_USER_NOTIF` (Linux 5.0+).
+pub fn probe_seccomp_user_notif() -> bool {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        const SECCOMP_GET_ACTION_AVAIL: libc::c_uint = 2;
+        const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
+        let action: u32 = SECCOMP_RET_USER_NOTIF;
+        // SAFETY: SECCOMP_GET_ACTION_AVAIL reads a u32 action code without mutating process state.
+        unsafe {
+            libc::syscall(
+                libc::SYS_seccomp,
+                SECCOMP_GET_ACTION_AVAIL,
+                0u32,
+                (&raw const action).cast::<libc::c_void>(),
+            ) == 0
+        }
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        false
+    }
+}
+
 /// Probes whether the running kernel supports `SECCOMP_MODE_FILTER`.
 pub fn probe_seccomp_available() -> bool {
     #[cfg(all(
@@ -141,6 +170,9 @@ fn workload_extra_denied_syscalls() -> Vec<u32> {
         libc::SYS_open_by_handle_at,
         libc::SYS_process_vm_readv,
         libc::SYS_process_vm_writev,
+        libc::SYS_io_uring_setup,
+        libc::SYS_io_uring_enter,
+        libc::SYS_io_uring_register,
     ];
     list.iter().map(|&nr| nr as u32).collect()
 }
@@ -161,6 +193,28 @@ impl SeccompProfile {
         Self {
             name: "serve-default",
             denied_syscalls: serve_denied_syscalls(),
+            action: SeccompAction::default(),
+        }
+    }
+
+    /// Hardened `tachyk serve` profile that also blocks `io_uring_*` syscalls
+    /// when `io_uring` is disabled (default secure posture).
+    pub fn for_serve_no_io_uring() -> Self {
+        let mut denied = serve_denied_syscalls();
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            denied.extend([
+                libc::SYS_io_uring_setup as u32,
+                libc::SYS_io_uring_enter as u32,
+                libc::SYS_io_uring_register as u32,
+            ]);
+        }
+        Self {
+            name: "serve-no-io-uring",
+            denied_syscalls: denied,
             action: SeccompAction::default(),
         }
     }

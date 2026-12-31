@@ -3891,6 +3891,8 @@ mod tests {
         fs::create_dir_all(&pki).unwrap();
         chmod(&pki, 0o755);
         fs::write(pki.join("ca.crt"), b"c").unwrap();
+        // The directory mode depends on the runner's umask; set it explicitly.
+        chmod(&pki, 0o700);
         chmod(&pki.join("ca.crt"), 0o644);
         let ctx = Context {
             data_dir: Some(dir.path().to_path_buf()),

@@ -422,3 +422,5 @@ tachyk autoscaler run \
 The OpenStack module in [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk/tree/main/modules/openstack) can provision these nodes. Leave `pod_mtu` and `overlay_mtu` unset to use automatic detection. Set `pod_mtu` to override the MTU of pod interfaces, veth pairs, and the pod bridge, or `overlay_mtu` to override the MTU of the overlay device.
 
 In `tachyk/terraform-null-tachyk`, set `cloud_provider = "openstack"` together with `openstack_clouds_file`, `openstack_cloud`, and `openstack_region` on the root module or any provider module (including `modules/openstack`), and configure OpenStack node pools in `modules/node-autoscaler`.
+
+The optional host firewall (`tachyk serve --host-firewall`) applies on the control-plane host in addition to these security group rules. It covers the ports above except VXLAN, which it drops; use WireGuard when enabling it. See [Host Firewall](kernel-security.md#host-firewall).

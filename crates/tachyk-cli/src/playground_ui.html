@@ -2107,6 +2107,7 @@
     step.blocks.forEach(function (blk) {
       if (blk.type === "p") {
         var p = document.createElement("p");
+        // nosemgrep: tachyk-no-dynamic-innerhtml-html -- static built-in tutorial prose
         p.innerHTML = blk.text;
         body.appendChild(p);
       } else if (blk.type === "note") {
