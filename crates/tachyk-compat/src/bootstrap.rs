@@ -1295,7 +1295,7 @@ mod tests {
         let verified = verifier.verify_client_cert(&leaf, &[], rustls::pki_types::UnixTime::now());
         assert!(
             verified.is_ok(),
-            "front-proxy client cert must verify against requestheader-client-ca-file: {verified:?}"
+            "front-proxy client cert must verify against requestheader-client-ca-file"
         );
     }
 }
