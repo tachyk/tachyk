@@ -3978,8 +3978,28 @@ async fn dispatch_request(
                     }
                     return resp;
                 }
-                let mut resp =
-                    json_bytes_response(StatusCode::OK, Bytes::from(bytes), version, keep_alive);
+                // client-go discovery (and Argo CD) asks for the protobuf form and fails with
+                // "proto: cannot parse invalid wire-format data" when it receives JSON.
+                let wants_protobuf = req
+                    .headers()
+                    .get("accept")
+                    .and_then(|h| h.to_str().ok())
+                    .is_some_and(crate::openapi_protobuf::accepts_openapi_protobuf);
+                let mut resp = if wants_protobuf {
+                    let pb = crate::openapi_protobuf::encode_openapi_v2_protobuf(&v);
+                    let mut resp = Response::new(ShimBody::Full(Some(Bytes::from(pb))));
+                    *resp.status_mut() = StatusCode::OK;
+                    *resp.version_mut() = version;
+                    resp.headers_mut().insert(
+                        "content-type",
+                        HeaderValue::from_static(
+                            crate::openapi_protobuf::OPENAPI_PROTOBUF_CONTENT_TYPE,
+                        ),
+                    );
+                    resp
+                } else {
+                    json_bytes_response(StatusCode::OK, Bytes::from(bytes), version, keep_alive)
+                };
                 if let Ok(hv) = HeaderValue::from_str(&etag) {
                     resp.headers_mut().insert("etag", hv);
                 }

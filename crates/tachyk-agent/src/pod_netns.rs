@@ -99,6 +99,88 @@ pub struct PodNetnsNames {
     pub veth_peer: String,
 }
 
+/// IPv4 addresses currently assigned to `eth0` in existing `tachyk-*` pod
+/// network namespaces. After an agent restart the in-memory IPAM is empty
+/// while pod sandboxes keep running, so these addresses must be reserved
+/// before new pods are allocated.
+#[cfg(target_os = "linux")]
+pub fn existing_pod_netns_ipv4s() -> Vec<std::net::Ipv4Addr> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/var/run/netns") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("tachyk-") {
+            continue;
+        }
+        let Ok(output) = std::process::Command::new("ip")
+            .args(["-n", &name, "-4", "-o", "addr", "show", "eth0"])
+            .output()
+        else {
+            continue;
+        };
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut fields = line.split_whitespace();
+            while let Some(f) = fields.next() {
+                if f == "inet"
+                    && let Some(cidr) = fields.next()
+                    && let Some(ip) = cidr.split('/').next()
+                    && let Ok(ip) = ip.parse::<std::net::Ipv4Addr>()
+                {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn existing_pod_netns_ipv4s() -> Vec<std::net::Ipv4Addr> {
+    Vec::new()
+}
+
+/// True when a `tachyk-*` pod network namespace other than the one for
+/// `pod_key` already holds `ip`. A stored `pod_ip` that collides this way must
+/// not be reused, or two live pods answer ARP for the same address.
+#[cfg(target_os = "linux")]
+pub fn pod_ip_held_by_other_netns(pod_key: &str, ip: std::net::Ipv4Addr) -> bool {
+    let own = pod_netns_names(pod_key).ns_name;
+    let Ok(entries) = std::fs::read_dir("/var/run/netns") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("tachyk-") || name == own {
+            continue;
+        }
+        let Ok(output) = std::process::Command::new("ip")
+            .args(["-n", &name, "-4", "-o", "addr", "show", "eth0"])
+            .output()
+        else {
+            continue;
+        };
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut fields = line.split_whitespace();
+            while let Some(f) = fields.next() {
+                if f == "inet"
+                    && let Some(cidr) = fields.next()
+                    && cidr.split('/').next() == Some(ip.to_string().as_str())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn pod_ip_held_by_other_netns(_pod_key: &str, _ip: std::net::Ipv4Addr) -> bool {
+    false
+}
+
 /// Computes deterministic, `IFNAMSIZ`-safe (<= 15 chars) netns and veth names from `pod_key`.
 pub fn pod_netns_names(pod_key: &str) -> PodNetnsNames {
     // 64-bit FNV-1a hash folded to 32-bit hex (8 chars) -> veth names are 11 chars (<= 15).

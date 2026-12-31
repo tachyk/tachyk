@@ -163,7 +163,11 @@ fn from_builtin(res: &BuiltinResource) -> OpenApiResource {
         required: Vec::new(),
         extra_properties: builtin_extra_properties(res),
         is_schemaless_crd: false,
-        preserve_unknown_fields: false,
+        // Built-in schemas here list only a subset of each resource's fields.
+        // Without this, typed clients (for example Argo CD server-side diff)
+        // reject real objects because fields such as ClusterRole.aggregationRule
+        // or ValidatingWebhookConfiguration.webhooks are "not declared in schema".
+        preserve_unknown_fields: true,
     }
 }
 
@@ -206,6 +210,10 @@ fn from_crd(entry: &CrdEntry) -> OpenApiResource {
     }
     let is_schemaless_crd = entry.schema.is_none()
         || (preserve_unknown_fields && extra_properties.is_empty() && description.is_none());
+    // CRD schemas published for discovery are frequently partial or use OpenAPI v3
+    // constructs; preserving unknown fields keeps typed clients such as Argo CD
+    // server-side diff from rejecting custom resources.
+    let preserve_unknown_fields = preserve_unknown_fields || entry.schema.is_some();
     OpenApiResource {
         group: entry.group.clone(),
         version: entry.version.clone(),
@@ -626,8 +634,24 @@ pub(crate) fn build_openapi_v2(crds: &CrdRegistry) -> Value {
                     "type": "array",
                     "items": { "type": "object" },
                     "description": "ManagedFields maps workflow-id and version to the set of fields that are managed by that workflow."
+                },
+                "deletionTimestamp": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "DeletionTimestamp is RFC 3339 date and time at which this resource will be deleted."
+                },
+                "finalizers": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Must be empty before the object is deleted from the registry."
+                },
+                "ownerReferences": {
+                    "type": "array",
+                    "items": { "type": "object" },
+                    "description": "List of objects depended by this object."
                 }
-            }
+            },
+            "x-kubernetes-preserve-unknown-fields": true
         }),
     );
     defs.insert(
