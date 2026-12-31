@@ -213,7 +213,7 @@ jobs:
             {
               echo "Latest nightly Kubernetes conformance run reported failing specs."
               echo
-              printf -- '- Commit: `%s`\n' "${META_COMMIT}"
+              echo "- Commit: ${META_COMMIT}"
               echo "- Build: ${META_VERSION}"
               echo "- Result: ${summary}"
               echo "- Workflow run: ${run_url}"
@@ -224,12 +224,12 @@ jobs:
             } > "$RUNNER_TEMP/conformance-issue.md"
             if [ -n "$existing" ]; then
               gh issue edit "$existing" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/conformance-issue.md"
-              gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$(printf 'Updated from run %s: %s (commit `%s`).' "${run_url}" "${summary}" "${META_COMMIT}")"
+              gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "Updated from run ${run_url}: ${summary} (commit ${META_COMMIT})."
             else
               gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$RUNNER_TEMP/conformance-issue.md"
             fi
           elif [ -n "$existing" ]; then
-            gh issue close "$existing" --repo "$GITHUB_REPOSITORY" --comment "$(printf 'Resolved by passing conformance run %s: %s (commit `%s`).' "${run_url}" "${summary}" "${META_COMMIT}")"
+            gh issue close "$existing" --repo "$GITHUB_REPOSITORY" --comment "Resolved by passing conformance run ${run_url}: ${summary} (commit ${META_COMMIT})."
           fi
 
       - name: Delete the temporary cluster
