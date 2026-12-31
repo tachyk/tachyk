@@ -1549,8 +1549,10 @@ dependencies = [
  "tachyk-api",
  "tachyk-net",
  "tachyk-scheduler",
+ "tachyk-security",
  "tachyk-store",
  "tar",
+ "tempfile",
  "thiserror",
  "tokio",
 ]

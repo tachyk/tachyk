@@ -75,6 +75,8 @@ You can also verify any release artifact in pure Rust with `tachyk verify` (no `
 tachyk verify tachyk-<tag>-linux-x86_64.tar.gz --checksums SHA256SUMS --provenance tachyk-<version>.intoto.jsonl
 ```
 
+Node agents also enforce Cosign v3 Sigstore bundle v0.3 verification over OCI 1.1 Referrers by default for `ghcr.io/tachyk/*` container images (breaking default for v0.6.0; see [Image signature policy](docs/image-signature-policy.md)).
+
 Both `install.sh` (Cosign enabled by default on `main` and later releases built from it, pinned to the exact release tag and workflow identity; the published `v0.5.1` installer requires `--verify-cosign`) and `tachyk upgrade apply` refuse unsigned, tampered, or wrong-identity artifacts by default. A scheduled Rekor transparency monitor (`.github/workflows/rekor-monitor.yml`, running `cargo xtask rekor-monitor` on the persistent self-hosted Hetzner runners) audits published release artifacts against the public Rekor transparency log every 6 hours.
 
 A release artifact that fails any of these checks did not come from the official tachyk release pipeline. Do not run it, and report it as described in this file.
