@@ -2154,7 +2154,28 @@ mod tests {
         );
 
         let updated = reconcile_gateway_status(&store, Some("127.0.0.1"));
-        assert_eq!(updated, 2);
+        // GatewayClass, Gateway, and HTTPRoute each receive reconciled status.
+        assert_eq!(updated, 3);
+        let class_json: Value = serde_json::from_slice(
+            &store
+                .get(b"k8s/gateway.networking.k8s.io/v1/gatewayclasses/tachyk")
+                .unwrap()
+                .value,
+        )
+        .unwrap();
+        assert_eq!(
+            class_json
+                .pointer("/status/conditions/0/type")
+                .and_then(Value::as_str),
+            Some("Accepted")
+        );
+        assert_eq!(
+            class_json
+                .pointer("/status/conditions/0/status")
+                .and_then(Value::as_str),
+            Some("True")
+        );
+        assert_eq!(reconcile_gateway_status(&store, Some("127.0.0.1")), 0);
         let gw_json: Value = serde_json::from_slice(
             &store
                 .get(b"k8s/gateway.networking.k8s.io/v1/gateways/default/edge")
