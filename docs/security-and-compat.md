@@ -17,6 +17,7 @@
 - **Built-in CA and certificate issuance (`rcgen`, no external `openssl`):**
   - `tachyk cert init --out <dir>`: generates cluster CA (`ca.crt`, `ca.key`), server cert (`server.crt`, `server.key`), and default client certs (`admin`, `viewer`).
   - `tachyk cert issue --ca-dir <dir> --cn <subject> [--role <role>] --out <dir>`: signs client/node certificates with the cluster CA.
+  - Both commands write private keys with mode `0600` and certificates with mode `0644` or more restrictive permissions, independently of the process umask.
 
 ### 2.1 Automatic mTLS Certificate Rotation (`tachyk-security/src/rotation.rs`)
 
