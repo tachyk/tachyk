@@ -411,7 +411,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 
 struct IdentityFinding {
     subject: String,
-    uuid: String,
+    entry_id: String,
     digest: String,
     kind: String,
     status: String,
@@ -464,7 +464,7 @@ fn list_names(
     Ok(out)
 }
 
-fn subject_uuids(client: &Client, subject: &str) -> Result<Vec<String>, String> {
+fn subject_entry_ids(client: &Client, subject: &str) -> Result<Vec<String>, String> {
     let resp = client
         .post(format!("{REKOR_BASE}/index/retrieve"))
         .json(&serde_json::json!({ "subject": subject }))
@@ -609,14 +609,18 @@ fn monitor_identities(repo: &str, report_path: Option<&str>) -> Result<Vec<Strin
     let mut findings = Vec::new();
     let mut anomalies = Vec::new();
     for (subject, label) in &queries {
-        let uuids = subject_uuids(&client, subject)?;
-        for uuid in uuids {
-            let entry_value = get_json_retry(&client, &format!("{REKOR_BASE}/log/entries/{uuid}"))?;
+        let entry_ids = subject_entry_ids(&client, subject)?;
+        for entry_id in entry_ids {
+            if entry_id.len() != 80 || !entry_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("Rekor subject search returned an invalid log entry id".into());
+            }
+            let entry_value =
+                get_json_retry(&client, &format!("{REKOR_BASE}/log/entries/{entry_id}"))?;
             let entry_map: BTreeMap<String, Value> = serde_json::from_value(entry_value)
-                .map_err(|e| format!("parse Rekor entry {uuid}: {e}"))?;
+                .map_err(|e| format!("parse Rekor entry {entry_id}: {e}"))?;
             for entry in entry_map.values() {
                 let Some(body_b64) = entry.get("body").and_then(Value::as_str) else {
-                    anomalies.push(format!("{label}: entry {uuid} has no body"));
+                    anomalies.push(format!("{label}: entry {entry_id} has no body"));
                     continue;
                 };
                 let body_bytes = B64
@@ -634,7 +638,7 @@ fn monitor_identities(repo: &str, report_path: Option<&str>) -> Result<Vec<Strin
                     if issuer.as_deref() != Some(EXPECTED_ISSUER) {
                         status = "anomaly".into();
                         anomalies.push(format!(
-                            "{label}: unexpected OIDC issuer {issuer:?} on {uuid}"
+                            "{label}: unexpected OIDC issuer {issuer:?} on {entry_id}"
                         ));
                     }
                     if !uris.iter().any(|u| u == subject) {
@@ -648,7 +652,7 @@ fn monitor_identities(repo: &str, report_path: Option<&str>) -> Result<Vec<Strin
                     if !published.contains(tag) {
                         status = "anomaly".into();
                         anomalies.push(format!(
-                            "release identity for unpublished tag {tag} has Rekor entry {uuid}"
+                            "release identity for unpublished tag {tag} has Rekor entry {entry_id}"
                         ));
                     } else if kind == "dsse" {
                         status = "attestation".into();
@@ -667,7 +671,7 @@ fn monitor_identities(repo: &str, report_path: Option<&str>) -> Result<Vec<Strin
                         } else {
                             status = "anomaly".into();
                             anomalies.push(format!(
-                                "{tag}: Rekor entry {uuid} digest {digest} does not match a published release asset"
+                                "{tag}: Rekor entry {entry_id} digest {digest} does not match a published release asset"
                             ));
                         }
                     }
@@ -675,19 +679,19 @@ fn monitor_identities(repo: &str, report_path: Option<&str>) -> Result<Vec<Strin
                     if !published.contains(tag) {
                         status = "anomaly".into();
                         anomalies.push(format!(
-                            "container identity for unpublished tag {tag} has Rekor entry {uuid}"
+                            "container identity for unpublished tag {tag} has Rekor entry {entry_id}"
                         ));
                     }
                 } else if let Some(branch) = label.strip_prefix("release-branch:") {
                     status = "anomaly".into();
                     anomalies.push(format!(
-                        "release workflow identity on branch {branch} has Rekor entry {uuid}"
+                        "release workflow identity on branch {branch} has Rekor entry {entry_id}"
                     ));
                 } else if let Some(branch) = label.strip_prefix("container-branch:") {
                     if branch != "main" {
                         status = "anomaly".into();
                         anomalies.push(format!(
-                            "container workflow identity on branch {branch} has Rekor entry {uuid}"
+                            "container workflow identity on branch {branch} has Rekor entry {entry_id}"
                         ));
                     }
                 } else if label == "retroactive-main" {
@@ -695,7 +699,7 @@ fn monitor_identities(repo: &str, report_path: Option<&str>) -> Result<Vec<Strin
                 }
                 findings.push(IdentityFinding {
                     subject: subject.clone(),
-                    uuid: uuid.clone(),
+                    entry_id: entry_id.clone(),
                     digest,
                     kind,
                     status,
@@ -725,7 +729,7 @@ fn monitor_identities(repo: &str, report_path: Option<&str>) -> Result<Vec<Strin
             json.push_str(&format!(
                 "    {{\"subject\": {}, \"uuid\": {}, \"digest\": {}, \"kind\": {}, \"status\": {}}}{comma}\n",
                 serde_json::to_string(&f.subject).unwrap(),
-                serde_json::to_string(&f.uuid).unwrap(),
+                serde_json::to_string(&f.entry_id).unwrap(),
                 serde_json::to_string(&f.digest).unwrap(),
                 serde_json::to_string(&f.kind).unwrap(),
                 serde_json::to_string(&f.status).unwrap(),
