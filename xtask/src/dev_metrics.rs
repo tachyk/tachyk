@@ -412,7 +412,11 @@ fn metrics_push_error(error: &dyn std::error::Error, url: &str, user: &str, pass
 }
 
 fn classify_runner_pool(name: &str, labels: &[String]) -> &'static str {
-    if name.starts_with("eph-") || labels.iter().any(|l| l == "tachyk-ephemeral") {
+    if name.starts_with("eph-")
+        || labels
+            .iter()
+            .any(|l| l == "tachyk-ephemeral" || l == "tachyk-ephemeral-light")
+    {
         "ephemeral"
     } else if name.starts_with("hetzner-") {
         "persistent"

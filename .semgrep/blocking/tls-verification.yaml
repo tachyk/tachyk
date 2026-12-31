@@ -1,0 +1,25 @@
+rules:
+  - id: tachyk-no-disabled-tls-verification
+    message: >-
+      TLS certificate verification must not be disabled in production code.
+      Remove danger_accept_invalid_certs or gate it strictly inside test
+      modules.
+    severity: ERROR
+    languages: [rust]
+    pattern-either:
+      - patterns:
+          - pattern: $CLIENT.danger_accept_invalid_certs(true)
+          # Kubernetes kubelet skips certificate verification for HTTPS probes.
+          # Only this documented compatibility function is exempt; verified
+          # probes and every other caller remain covered.
+          - pattern-not-inside: |
+              fn kubelet_compatible_unverified_https_probe_client(...) {
+                ...
+              }
+      - pattern: $CLIENT.danger_accept_invalid_hostnames(true)
+    paths:
+      exclude:
+        - "**/tests/**"
+        - "**/*_test.rs"
+        - "**/*_tests.rs"
+        - "**/tests.rs"

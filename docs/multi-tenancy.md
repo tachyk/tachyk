@@ -59,8 +59,14 @@ When isolation is active (cluster-wide or per namespace):
 
 - **Cross-namespace DNS discovery is blocked by default**: Pod queries for `<svc>.<other-ns>.svc.cluster.local` return `NXDOMAIN` unless an explicit `NetworkPolicy` permits cross-namespace access (`kube-system` remains reachable for cluster DNS).
 - **Cross-namespace traffic is denied by default** in `NetworkPolicyEngine` unless explicitly permitted by a `NetworkPolicy`, while same-namespace Pod-to-Pod traffic continues to work.
-- **Pod Security Standards** are enforced at admission:
-  - `baseline` (also the default for isolated tenant namespaces when `pod-security.kubernetes.io/enforce` is omitted): blocks `privileged: true`, `hostNetwork`, `hostPID`, `hostIPC`, `hostPath` volumes, `hostPort`, `procMount: Unmasked`, `seccompProfile.type: Unconfined`, and dangerous capabilities.
+- **Pod Security Standards** are enforced at admission. An explicit
+  `pod-security.kubernetes.io/enforce` label on the namespace takes precedence,
+  including for isolated tenant namespaces. When that label is omitted,
+  non-exempt namespaces use `--pod-security-default-level` (default
+  `restricted`). Isolated tenant namespaces use `baseline` if the cluster
+  default is set to `privileged` and the namespace has no explicit label.
+  See [Secure Product Defaults](security/secure-defaults.md).
+  - `baseline`: blocks `privileged: true`, `hostNetwork`, `hostPID`, `hostIPC`, `hostPath` volumes, `hostPort`, `procMount: Unmasked`, `seccompProfile.type: Unconfined`, and dangerous capabilities.
   - `restricted`: enforces all `baseline` rules plus `allowPrivilegeEscalation: false`, `runAsNonRoot: true` (`runAsUser != 0`), `capabilities.drop: ["ALL"]` (only `NET_BIND_SERVICE` may be added), and restricted volume types.
 
 ## Scaffolding a Tenant with `tachyk tenant create`

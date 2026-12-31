@@ -1384,6 +1384,29 @@ fn data_dir_checks(checks: &mut Vec<Check>, data_dir: &Path) {
             );
         }
     }
+
+    // Raft peer transport posture: warn when a running server allows plaintext peer RPCs.
+    if raft_plaintext_opt_in_running() {
+        check(
+            checks,
+            CAT,
+            "cluster.raft_peer_transport",
+            CheckStatus::Warn,
+            "a running tachyk serve process uses --insecure-raft-plaintext; Raft peer RPCs are unencrypted and unauthenticated",
+            Some(
+                "configure --tls-cert, --tls-key, and --tls-client-ca and remove --insecure-raft-plaintext (or TACHYK_INSECURE_RAFT_PLAINTEXT)",
+            ),
+        );
+    } else if raft_present {
+        check(
+            checks,
+            CAT,
+            "cluster.raft_peer_transport",
+            CheckStatus::Pass,
+            "no running tachyk serve process opts into plaintext Raft peer RPCs",
+            None,
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2306,6 +2329,28 @@ fn secret_memory_check(checks: &mut Vec<Check>) {
     );
 }
 
+fn kernel_security_checks(checks: &mut Vec<Check>) {
+    const CAT: &str = "kernel-security";
+    let inv = tachyk_api::KernelSecurityInventory::probe();
+    for feat in inv.checks {
+        let status = match feat.status {
+            tachyk_api::FeatureStatus::Enforced | tachyk_api::FeatureStatus::Available => {
+                CheckStatus::Pass
+            }
+            tachyk_api::FeatureStatus::NotConfigured => CheckStatus::Warn,
+            tachyk_api::FeatureStatus::Unsupported => CheckStatus::Skip,
+        };
+        check(
+            checks,
+            CAT,
+            &format!("kernel.{}", feat.id),
+            status,
+            format!("{} (min kernel {})", feat.summary, feat.min_kernel),
+            feat.remediation.as_deref(),
+        );
+    }
+}
+
 /// Runs all diagnostic checks and builds the report.
 pub async fn run_checks(opts: &DoctorOptions) -> DoctorReport {
     let mut checks = Vec::new();
@@ -2315,6 +2360,7 @@ pub async fn run_checks(opts: &DoctorOptions) -> DoctorReport {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
     host_checks(&mut checks, &disk_probe);
     secret_memory_check(&mut checks);
+    kernel_security_checks(&mut checks);
     mtu_checks(&mut checks);
     if let Some(dir) = &opts.data_dir {
         data_dir_checks(&mut checks, dir);
@@ -2567,4 +2613,58 @@ mod mtu_doctor_tests {
         assert_eq!(cfg.mode.as_deref(), Some("vxlan"));
         assert_eq!(cfg.pod_mtu, Some(1380));
     }
+}
+
+#[cfg(target_os = "linux")]
+fn has_plaintext_raft_flag(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| a == "--insecure-raft-plaintext" || a == "--insecure-raft-plaintext=true")
+}
+
+/// Returns true when a local `tachyk serve` process was started with `--insecure-raft-plaintext`.
+#[cfg(target_os = "linux")]
+fn raft_plaintext_opt_in_running() -> bool {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let args: Vec<String> = cmdline
+            .split(|b| *b == 0)
+            .filter(|a| !a.is_empty())
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        let is_tachyk = args
+            .first()
+            .and_then(|a| std::path::Path::new(a).file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "tachyk");
+        if is_tachyk && args.iter().any(|a| a == "serve") {
+            if has_plaintext_raft_flag(&args) {
+                return true;
+            }
+            let explicit_flag = args
+                .iter()
+                .any(|a| a.starts_with("--insecure-raft-plaintext="));
+            if !explicit_flag
+                && fs::read(entry.path().join("environ"))
+                    .is_ok_and(|env| crate::doctor_security::raft_plaintext_env(&env))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn raft_plaintext_opt_in_running() -> bool {
+    false
 }

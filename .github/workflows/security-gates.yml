@@ -1,0 +1,278 @@
+name: security-gates
+
+# Required security CI gates. Runs on every pull request and every push to main
+# without path filters so branch protection checks never stall, plus every 6
+# hours on schedule to catch newly published CRITICAL/HIGH advisories.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  ZIZMOR_VERSION: "1.34.0"
+  ZIZMOR_SHA256: "00033f081cb32597a3b65c1eb127d463fa2ea3a568ff3f0c0a0b7eeb4c0fed50"
+  ACTIONLINT_VERSION: "1.7.12"
+  ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+  CARGO_AUDIT_RELEASE: "0.23.0"
+  CARGO_AUDIT_SHA256: "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811"
+  CARGO_DENY_RELEASE: "0.22.3"
+  CARGO_DENY_SHA256: "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
+  TRIVY_VERSION: "0.77.0"
+  TRIVY_SHA256: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+
+jobs:
+  workflow-lint:
+    name: Workflow security lint (zizmor, actionlint)
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral-light"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write # Upload security analysis results to GitHub code scanning.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned zizmor and actionlint
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/wf-tools/bin"
+          cd "$RUNNER_TEMP/wf-tools"
+          curl -sSfL -o zizmor.tar.gz "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/zizmor-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${ZIZMOR_SHA256}  zizmor.tar.gz" | sha256sum -c -
+          tar xzf zizmor.tar.gz -C bin
+          curl -sSfL -o actionlint.tar.gz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  actionlint.tar.gz" | sha256sum -c -
+          tar xzf actionlint.tar.gz -C bin actionlint
+          echo "$RUNNER_TEMP/wf-tools/bin" >> "$GITHUB_PATH"
+
+      # Some persistent runners do not provide Python on PATH.
+      - name: Set up Python for workflow linting
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run actionlint with ShellCheck
+        env:
+          SHELLCHECK_VERSION: "0.11.0"
+          SHELLCHECK_SHA256: "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198"
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null; then
+            dir="$RUNNER_TEMP/shellcheck"
+            mkdir -p "$dir"
+            curl -sSfL -o "$dir/shellcheck.tar.xz" "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+            echo "${SHELLCHECK_SHA256}  $dir/shellcheck.tar.xz" | sha256sum -c -
+            tar -xJf "$dir/shellcheck.tar.xz" -C "$dir"
+            export PATH="$dir/shellcheck-v${SHELLCHECK_VERSION}:$PATH"
+          fi
+          python3 -B scripts/actionlint-workflows.py
+
+      - name: Run zizmor SARIF export (auditor persona, online audits)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          zizmor --persona=auditor --format=sarif .github/workflows > "$RUNNER_TEMP/zizmor.sarif" || true
+
+      - name: Upload zizmor SARIF to code scanning
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: ${{ runner.temp }}/zizmor.sarif
+          category: zizmor
+
+      - name: Enforce zizmor gate (auditor persona, medium and above)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: zizmor --persona=auditor --min-severity=medium .github/workflows
+
+  semgrep-rules:
+    name: Custom Semgrep security rules
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write # Upload security analysis results to GitHub code scanning.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Provide libsqlite3 for Python
+        env:
+          LIBSQLITE3_DEB: https://deb.debian.org/debian/pool/main/s/sqlite3/libsqlite3-0_3.40.1-2+deb12u2_amd64.deb
+          LIBSQLITE3_SHA256: a8d78b40e9b4e422224aeebfe0e4dfc243f6acf3532490b0c05480d4283d41e2
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/libsqlite3"
+          mkdir -p "$dir"
+          curl -fsSL --retry 5 -o "$dir/libsqlite3.deb" "$LIBSQLITE3_DEB"
+          echo "${LIBSQLITE3_SHA256}  $dir/libsqlite3.deb" | sha256sum -c -
+          (cd "$dir" && ar x libsqlite3.deb && tar -xJf data.tar.xz)
+          libdir="$dir/usr/lib/x86_64-linux-gnu"
+          echo "LD_LIBRARY_PATH=$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" python3 -c 'import sqlite3; print(sqlite3.sqlite_version)'
+
+      - name: Install pinned Semgrep
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
+          venv="$RUNNER_TEMP/semgrep-venv"
+          rm -rf -- "$venv"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install --disable-pip-version-check --require-hashes -r .github/workflows/semgrep-requirements.txt
+          echo "$venv/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Semgrep rule unit tests
+        run: semgrep --test .semgrep
+
+      - name: Run custom Semgrep security rules (blocking, SARIF export)
+        run: |
+          set -euo pipefail
+          semgrep --config .semgrep/blocking --sarif --output "$RUNNER_TEMP/semgrep-custom.sarif" --error crates templates
+
+      - name: Upload Semgrep SARIF to code scanning
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: ${{ runner.temp }}/semgrep-custom.sarif
+          category: semgrep-custom
+
+  dependency-audit-gate:
+    name: Dependency audit gate (cargo-audit, cargo-deny)
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral-light"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
+
+      - name: Install pinned cargo-audit and cargo-deny
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sectools"
+          cd "$RUNNER_TEMP/sectools"
+          curl -sSfL -o cargo-audit.tgz "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v${CARGO_AUDIT_RELEASE}/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_RELEASE}.tgz"
+          echo "${CARGO_AUDIT_SHA256}  cargo-audit.tgz" | sha256sum -c -
+          tar xzf cargo-audit.tgz
+          curl -sSfL -o cargo-deny.tgz "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_RELEASE}/cargo-deny-${CARGO_DENY_RELEASE}-x86_64-unknown-linux-musl.tar.gz"
+          echo "${CARGO_DENY_SHA256}  cargo-deny.tgz" | sha256sum -c -
+          tar xzf cargo-deny.tgz
+          echo "$RUNNER_TEMP/sectools/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_RELEASE}" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/sectools/cargo-deny-${CARGO_DENY_RELEASE}-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+
+      - name: cargo-audit (workspace)
+        run: cargo audit --deny warnings
+
+      - name: cargo-audit (fuzz targets)
+        working-directory: fuzz
+        env:
+          # Auditing the fuzz lockfile uses the pinned project compiler.
+          RUSTUP_TOOLCHAIN: 1.100.1
+        run: cargo audit --deny warnings
+
+      - name: cargo-deny (advisories, licenses, bans, sources)
+        run: cargo deny --locked check advisories licenses bans sources
+
+      - name: cargo-deny (fuzz targets)
+        working-directory: fuzz
+        env:
+          # Auditing the fuzz lockfile uses the pinned project compiler.
+          RUSTUP_TOOLCHAIN: 1.100.1
+        run: cargo deny --locked check advisories licenses bans sources
+
+  trivy-scan:
+    name: Trivy security scan (filesystem and container)
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write # Upload security analysis results to GitHub code scanning.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Trivy
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/trivy/bin"
+          cd "$RUNNER_TEMP/trivy"
+          curl -sSfL -o trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  trivy.tar.gz" | sha256sum -c -
+          tar xzf trivy.tar.gz -C bin trivy
+          echo "$RUNNER_TEMP/trivy/bin" >> "$GITHUB_PATH"
+
+      - name: Trivy filesystem scan (SARIF for HIGH and CRITICAL)
+        run: |
+          set -euo pipefail
+          trivy fs --scanners vuln,misconfig,secret --severity HIGH,CRITICAL --format sarif --output "$RUNNER_TEMP/trivy-fs.sarif" .
+
+      - name: Trivy filesystem gate (block on CRITICAL)
+        run: trivy fs --scanners vuln,misconfig,secret --severity CRITICAL --exit-code 1 .
+
+      - name: Trivy container base image scan
+        run: |
+          set -euo pipefail
+          base_image="$(awk '/^FROM / { img=$2 } END { print img }' Dockerfile)"
+          echo "Scanning runtime base image: $base_image"
+          trivy image --severity HIGH,CRITICAL --format sarif --output "$RUNNER_TEMP/trivy-image.sarif" "$base_image"
+          trivy image --severity CRITICAL --ignore-unfixed --exit-code 1 "$base_image"
+
+      - name: Upload Trivy filesystem SARIF
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: ${{ runner.temp }}/trivy-fs.sarif
+          category: trivy-fs
+
+      - name: Upload Trivy container image SARIF
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: ${{ runner.temp }}/trivy-image.sarif
+          category: trivy-image
+
+  attack-regression-tests:
+    name: Attack regression tests (cargo xtask security-tests)
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run cargo xtask security-tests
+        run: cargo xtask security-tests

@@ -26,6 +26,7 @@ mod support_bundle;
 mod tenant_cli;
 mod upgrade;
 mod upgrade_preflight;
+mod verify_cli;
 
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
@@ -147,7 +148,32 @@ enum Commands {
         /// Mark the server process non-dumpable (PR_SET_DUMPABLE=0) to block ptrace and core dumps.
         #[arg(long)]
         no_dumpable: bool,
-        /// Disable Linux io_uring WAL backend (forces pwrite+fdatasync for A/B testing).
+        /// Refuse to start if required Linux kernel security features (cgroups v2, seccomp, Landlock, openat2, KSPP sysctls) are missing.
+        #[arg(long, env = "TACHYK_STRICT_KERNEL")]
+        strict_kernel: bool,
+        /// Apply KSPP and Kubernetes-compatible kernel hardening sysctls at startup (requires CAP_SYS_ADMIN).
+        #[arg(long, env = "TACHYK_APPLY_KERNEL_SYSCTLS")]
+        apply_kernel_sysctls: bool,
+        /// Install the nftables default-deny inbound host firewall (requires CAP_NET_ADMIN and nft). 6443 stays open; the native API (7443), Raft (7500-7599), and WireGuard (51820/51821) ports accept only cluster peers from Raft membership and the WireGuard mesh registry.
+        #[arg(long, env = "TACHYK_HOST_FIREWALL")]
+        host_firewall: bool,
+        /// Comma-separated SSH TCP ports allowed by --host-firewall, or "off" to block SSH (default 22).
+        #[arg(long, env = "TACHYK_HOST_FIREWALL_SSH_PORTS", default_value = "22")]
+        host_firewall_ssh_ports: String,
+        /// NodePort range allowed by --host-firewall as START-END, or "off" to block NodePorts (default 30000-32767).
+        #[arg(
+            long,
+            env = "TACHYK_HOST_FIREWALL_NODE_PORTS",
+            default_value = "30000-32767"
+        )]
+        host_firewall_node_ports: String,
+        /// Additional cluster peer IP addresses allowed to reach peer-only ports through --host-firewall (comma-separated).
+        #[arg(long, env = "TACHYK_HOST_FIREWALL_PEERS", value_delimiter = ',')]
+        host_firewall_peers: Vec<std::net::IpAddr>,
+        /// Opt in to the Linux io_uring WAL backend (default off for security; pwrite+fdatasync is used by default).
+        #[arg(long, env = "TACHYK_ENABLE_IO_URING")]
+        enable_io_uring: bool,
+        /// Legacy compatibility flag: io_uring WAL backend is now off by default.
         #[arg(long)]
         disable_io_uring: bool,
         /// Linux kernel TLS (kTLS) offload mode for API, watch fan-out, and Raft mTLS: off | auto | on (always off in FIPS builds).
@@ -162,6 +188,9 @@ enum Commands {
         /// Private key for --raft-mtls-client-cert (defaults to --tls-key).
         #[arg(long, env = "TACHYK_RAFT_MTLS_CLIENT_KEY")]
         raft_mtls_client_key: Option<PathBuf>,
+        /// Allow plaintext (no TLS) Raft peer RPCs on a multi-member cluster. Insecure: peer traffic, including membership changes, is unauthenticated and unencrypted. Single-node servers without peers are unaffected.
+        #[arg(long, env = "TACHYK_INSECURE_RAFT_PLAINTEXT")]
+        insecure_raft_plaintext: bool,
         /// Linux io_uring network receive with provided buffer rings (auto, on, or off).
         /// Default off: the dedicated-CPU A/B measurement did not show a receive-throughput gain.
         #[arg(long, env = "TACHYK_IO_URING_NET", default_value = "off")]
@@ -706,6 +735,12 @@ enum Commands {
         /// Failure domain (zone, site, or rack) of this node, stored as the node label topology.kubernetes.io/zone. Falls back to TACHYK_FAILURE_DOMAIN; never queried from a cloud metadata service.
         #[arg(long, value_name = "DOMAIN", env = "TACHYK_FAILURE_DOMAIN")]
         failure_domain: Option<String>,
+        /// Refuse to start if required Linux kernel security features are missing.
+        #[arg(long, env = "TACHYK_STRICT_KERNEL")]
+        strict_kernel: bool,
+        /// Apply KSPP and Kubernetes-compatible kernel hardening sysctls at startup (requires CAP_SYS_ADMIN).
+        #[arg(long, env = "TACHYK_APPLY_KERNEL_SYSCTLS")]
+        apply_kernel_sysctls: bool,
     },
     /// Benchmark end-to-end Pod cold-start (Put -> Scheduled -> Agent Spawn -> Running -> Succeeded).
     BenchAgent {
@@ -949,6 +984,8 @@ enum Commands {
         #[command(subcommand)]
         cmd: upgrade::UpgradeCmd,
     },
+    /// Verify release artifacts (SHA-256 checksums, Sigstore/Cosign bundles, and SLSA provenance).
+    Verify(verify_cli::VerifyArgs),
     /// Benchmark 3-node Raft HA quorum writes and reads.
     BenchRaft {
         /// Comma-separated API endpoints of the Raft cluster nodes.
@@ -1301,11 +1338,19 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             landlock,
             seccomp,
             no_dumpable,
+            strict_kernel,
+            apply_kernel_sysctls,
+            host_firewall,
+            host_firewall_ssh_ports,
+            host_firewall_node_ports,
+            host_firewall_peers,
+            enable_io_uring,
             disable_io_uring,
             ktls,
             raft_mtls,
             raft_mtls_client_cert,
             raft_mtls_client_key,
+            insecure_raft_plaintext,
             io_uring_net,
             node_id,
             raft_addr,
@@ -1475,6 +1520,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(p) = &oidc_ca_file {
                     extra_ro.push(p.clone());
                 }
+                if host_firewall {
+                    extra_ro.extend(tachyk_net::host_firewall::host_firewall_landlock_paths());
+                }
                 let mut extra_rw = Vec::new();
                 if let Some(p) = &audit_log
                     && let Some(parent) = p.parent()
@@ -1486,19 +1534,54 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 let report = tachyk_api::apply_landlock_sandbox(&policy);
                 tachyk_api::record_landlock_enforced("serve", report.enforced);
             }
-            if no_dumpable {
+            let use_io_uring = enable_io_uring && !disable_io_uring;
+            if apply_kernel_sysctls {
+                let results = tachyk_api::apply_kernel_hardening_sysctls(!use_io_uring);
+                for r in &results {
+                    if !r.applied {
+                        eprintln!("kernel sysctl {}: {}", r.key, r.detail);
+                    }
+                }
+            }
+            if strict_kernel {
+                let eval = tachyk_api::KernelSecurityInventory::probe().evaluate_strict();
+                if !eval.passed {
+                    return Err(format!(
+                        "--strict-kernel refused startup; missing required Linux kernel security features:\n  - {}",
+                        eval.failures.join("\n  - ")
+                    )
+                    .into());
+                }
+            }
+            if no_dumpable || strict_kernel {
                 let _ = tachyk_api::apply_process_non_dumpable();
             }
-            if seccomp {
-                let profile = tachyk_api::SeccompProfile::for_serve();
+            if seccomp || strict_kernel {
+                if let Err(errno) = tachyk_api::apply_mdwe() {
+                    eprintln!(
+                        "PR_SET_MDWE unavailable (errno {errno}); continuing with remaining hardening"
+                    );
+                }
+                let profile = if !use_io_uring {
+                    tachyk_api::SeccompProfile::for_serve_no_io_uring()
+                } else {
+                    tachyk_api::SeccompProfile::for_serve()
+                };
                 let report = tachyk_api::apply_seccomp_profile(&profile);
                 tachyk_api::record_seccomp_enforced("serve", report.enforced);
+                if strict_kernel && !report.enforced {
+                    return Err(format!(
+                        "--strict-kernel requires seccomp enforcement, but installation failed: {:?}",
+                        report.reason
+                    )
+                    .into());
+                }
             }
             let endpoint = Endpoint::parse(&listen)?;
             let kms = tachyk_wal::kms_from_env()?;
             let wal_cfg = tachyk_wal::WalConfig {
                 pin_writer_core: pin_cores,
-                enable_io_uring: !disable_io_uring,
+                enable_io_uring: use_io_uring,
                 kms,
                 ..tachyk_wal::WalConfig::default()
             };
@@ -1533,6 +1616,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let mut raft_shutdown_tx: Option<tokio::sync::oneshot::Sender<()>> = None;
             let mut raft_for_brake: Option<Arc<tachyk_raft::RaftNode>> = None;
             let mut raft_handle: Option<tokio::task::JoinHandle<()>> = None;
+            let mut raft_exit_rx: Option<tokio::sync::oneshot::Receiver<String>> = None;
             let cert_poll_ms: u64 = std::env::var("TACHYK_CERT_POLL_MS")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
@@ -1549,10 +1633,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                             tachyk_security::build_reloadable_server_tls_config(c, k, ca)?;
                         api_cert_resolver = Some(Arc::clone(&resolver));
                         let tx_cb = ca_reload_tx.clone();
+                        let ca_dirs = [
+                            cli.data_dir.join("pki"),
+                            c.parent().unwrap_or(cli.data_dir.as_path()).to_path_buf(),
+                            cli.data_dir.clone(),
+                        ];
+                        let serving_renew =
+                            tachyk_security::serving_auto_renew_if_ca_available(c, &ca_dirs);
                         let rotator = tachyk_security::CertRotator::spawn_with_callback(
                             resolver,
                             cert_poll,
-                            None,
+                            serving_renew,
                             Some(Arc::new(move |_| {
                                 tx_cb.send_modify(|n| *n = n.wrapping_add(1));
                             })),
@@ -1573,6 +1664,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                                     ca, raft_cert, raft_key,
                                 )?;
                             raft_cert_resolver = Some(Arc::clone(&r_resolver));
+                            // The API rotator is the only writer of the serving certificate.
+                            // This watcher reloads that certificate from disk.
                             let r_rot =
                                 tachyk_security::CertRotator::spawn(r_resolver, cert_poll, None);
                             (
@@ -1648,6 +1741,23 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let mut active_raft: Option<Arc<tachyk_raft::RaftNode>> = None;
             let server = if let (Some(nid), Some(raddr)) = (node_id, raft_addr) {
                 let peer_list = raft_cli::parse_peers(&peers, nid)?;
+                let persisted_remote_peers =
+                    tachyk_raft::storage::RaftStorage::open(&cli.data_dir)?
+                        .persisted_peers
+                        .is_some_and(|ps| ps.iter().any(|p| p.id != nid));
+                let has_remote_peers =
+                    peer_list.iter().any(|p| p.id != nid) || persisted_remote_peers;
+                if has_remote_peers && raft_tls_cfg.is_none() {
+                    if insecure_raft_plaintext {
+                        eprintln!(
+                            "tachyk: WARNING: --insecure-raft-plaintext is set; Raft peer RPCs are plaintext and unauthenticated. Configure --tls-cert, --tls-key, and --tls-client-ca so peers use mutual TLS."
+                        );
+                    } else {
+                        return Err(
+                            "Raft peer RPCs require mutual TLS: configure --tls-cert, --tls-key, and --tls-client-ca (or pass --insecure-raft-plaintext only on an isolated network)".into(),
+                        );
+                    }
+                }
                 let rcfg = tachyk_raft::RaftConfig {
                     node_id: nid,
                     data_dir: cli.data_dir.clone(),
@@ -1663,17 +1773,46 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let raft =
                     tachyk_raft::RaftNode::open_with_tls(rcfg, Arc::clone(&store), raft_tls_cfg)?;
+                if !insecure_raft_plaintext {
+                    raft.require_peer_tls();
+                }
                 raft.set_io_uring_net(io_uring_net_reactor.clone());
                 raft.attach_store_replicator(false);
                 active_raft = Some(Arc::clone(&raft));
+                let raft_listener = raft.bind_listener().map_err(|e| {
+                    let kind = match &e {
+                        tachyk_raft::RaftError::Io(io) => io.kind(),
+                        _ => std::io::ErrorKind::Other,
+                    };
+                    std::io::Error::new(kind, format!("cannot bind Raft listener on {raddr}: {e}"))
+                })?;
                 let (rtx, rrx) = tokio::sync::oneshot::channel::<()>();
+                let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<String>();
+                raft_exit_rx = Some(exit_rx);
                 let raft_bg = Arc::clone(&raft);
                 let rh = tokio::spawn(async move {
-                    let _ = raft_bg
-                        .run(async {
+                    // Report every exit, including panics and cancellation.
+                    struct ReportExit(Option<tokio::sync::oneshot::Sender<String>>);
+                    impl Drop for ReportExit {
+                        fn drop(&mut self) {
+                            if let Some(tx) = self.0.take() {
+                                let _ = tx.send("Raft task terminated unexpectedly".to_string());
+                            }
+                        }
+                    }
+                    let mut report = ReportExit(Some(exit_tx));
+                    let result = raft_bg
+                        .run_with_listener(raft_listener, async {
                             let _ = rrx.await;
                         })
                         .await;
+                    let message = match result {
+                        Ok(()) => "Raft task stopped unexpectedly".to_string(),
+                        Err(e) => format!("Raft task failed: {e}"),
+                    };
+                    if let Some(tx) = report.0.take() {
+                        let _ = tx.send(message);
+                    }
                 });
                 raft_shutdown_tx = Some(rtx);
                 raft_handle = Some(rh);
@@ -1745,6 +1884,100 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             let (stop_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+            if host_firewall {
+                let ssh_ports = parse_host_firewall_ports(&host_firewall_ssh_ports)?;
+                let node_port_range = parse_host_firewall_range(&host_firewall_node_ports)?;
+                let mut peer_tcp_ports = vec![7443];
+                if let Ok(addr) = listen.parse::<std::net::SocketAddr>()
+                    && addr.port() != 6443
+                    && !peer_tcp_ports.contains(&addr.port())
+                {
+                    peer_tcp_ports.push(addr.port());
+                }
+                if let Some(addr) = raft_addr
+                    && addr.port() != 6443
+                    && !(7500..=7599).contains(&addr.port())
+                    && !peer_tcp_ports.contains(&addr.port())
+                {
+                    peer_tcp_ports.push(addr.port());
+                }
+                let mut local_addrs: Vec<std::net::SocketAddr> = Vec::new();
+                if let Ok(addr) = listen.parse::<std::net::SocketAddr>() {
+                    local_addrs.push(addr);
+                }
+                if let Some(addr) = raft_addr {
+                    local_addrs.push(addr);
+                }
+                let collect = |raft: &Option<Arc<tachyk_raft::RaftNode>>| {
+                    let raft_peers: Vec<std::net::SocketAddr> = raft
+                        .as_ref()
+                        .map(|r| r.peers().into_iter().map(|p| p.raft_addr).collect())
+                        .unwrap_or_default();
+                    let wg: Vec<std::net::SocketAddr> =
+                        tachyk_net::peers_from_wg_mesh_store(&store, None)
+                            .into_iter()
+                            .map(|p| p.endpoint)
+                            .collect();
+                    tachyk_net::cluster_peer_set(
+                        &raft_peers,
+                        &local_addrs,
+                        &wg,
+                        &host_firewall_peers,
+                    )
+                };
+                let initial_peers = collect(&active_raft);
+                let fw_cfg = tachyk_net::HostFirewallConfig {
+                    ssh_tcp_ports: ssh_ports,
+                    node_port_range,
+                    peer_tcp_ports,
+                    cluster_peers: initial_peers.clone(),
+                    ..Default::default()
+                };
+                tachyk_net::apply_host_firewall(&fw_cfg).map_err(|e| {
+                    format!("--host-firewall could not install the nftables ruleset: {e}")
+                })?;
+                println!(
+                    "tachyk host firewall active (inet tachyk_host_fw, default-deny inbound, cluster peers: {})",
+                    initial_peers.len()
+                );
+                let fw_raft = active_raft.clone();
+                let fw_store = Arc::clone(&store);
+                let fw_local = local_addrs.clone();
+                let fw_extra = host_firewall_peers.clone();
+                let mut fw_stop = stop_tx.subscribe();
+                tokio::spawn(async move {
+                    let mut last = initial_peers;
+                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+                    loop {
+                        tokio::select! {
+                            _ = fw_stop.recv() => break,
+                            _ = tick.tick() => {
+                                let raft_peers: Vec<std::net::SocketAddr> = fw_raft
+                                    .as_ref()
+                                    .map(|r| r.peers().into_iter().map(|p| p.raft_addr).collect())
+                                    .unwrap_or_default();
+                                let wg: Vec<std::net::SocketAddr> =
+                                    tachyk_net::peers_from_wg_mesh_store(&fw_store, None)
+                                        .into_iter()
+                                        .map(|p| p.endpoint)
+                                        .collect();
+                                let now = tachyk_net::cluster_peer_set(
+                                    &raft_peers,
+                                    &fw_local,
+                                    &wg,
+                                    &fw_extra,
+                                );
+                                if now != last {
+                                    match tachyk_net::update_cluster_peers(&now) {
+                                        Ok(()) => last = now,
+                                        Err(e) => eprintln!("tachyk host firewall peer update failed: {e}"),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
             let mut bg_tasks = Vec::new();
             if let (Some(cert_p), Some(ca_p)) = (cli.tls_cert.clone(), tls_client_ca.clone()) {
                 let st_rep = Arc::clone(&store);
@@ -2381,9 +2614,27 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = stop_tx_sig.send(());
             });
 
+            let raft_failure = Arc::new(std::sync::Mutex::new(None::<String>));
+            let reported_failure = Arc::clone(&raft_failure);
             server
                 .serve(async move {
-                    let _ = rx_srv.recv().await;
+                    tokio::select! {
+                        biased;
+                        failure = async move {
+                            match raft_exit_rx {
+                                Some(rx) => rx.await.unwrap_or_else(|_| {
+                                    "Raft task terminated unexpectedly".to_string()
+                                }),
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            let mut slot = reported_failure
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            *slot = Some(failure);
+                        }
+                        _ = rx_srv.recv() => {}
+                    }
                 })
                 .await?;
             let _ = stop_tx.send(());
@@ -2395,6 +2646,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(h) = raft_handle {
                 let _ = h.await;
+            }
+            let failure = raft_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(failure) = failure {
+                return Err(failure.into());
             }
             return Ok(());
         }
@@ -2602,7 +2860,29 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             npd_oom_burst_threshold,
             cloud_provider,
             failure_domain,
+            strict_kernel,
+            apply_kernel_sysctls,
         } => {
+            if apply_kernel_sysctls {
+                let results = tachyk_api::apply_kernel_hardening_sysctls(true);
+                for r in &results {
+                    if !r.applied {
+                        eprintln!("kernel sysctl {}: {}", r.key, r.detail);
+                    }
+                }
+            }
+            if strict_kernel {
+                let eval = tachyk_api::KernelSecurityInventory::probe().evaluate_strict();
+                if !eval.passed {
+                    return Err(format!(
+                        "--strict-kernel refused agent startup; missing required Linux kernel security features:\n  - {}",
+                        eval.failures.join("\n  - ")
+                    )
+                    .into());
+                }
+                let _ = tachyk_api::apply_process_non_dumpable();
+                let _ = tachyk_api::apply_mdwe();
+            }
             let cp_mode: tachyk_agent::cloud_metadata::CloudProviderMode =
                 cloud_provider.parse().map_err(|e: String| {
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
@@ -2991,6 +3271,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Upgrade { cmd } => {
             upgrade::run_upgrade_cmd(&cli.data_dir, cli.addr.as_deref(), cmd).await?;
+        }
+        Commands::Verify(args) => {
+            verify_cli::run_verify_cmd(args)?;
         }
         Commands::BenchRaft {
             addrs,
@@ -4291,4 +4574,45 @@ fn explicit_data_dir(data_dir: &std::path::Path) -> Option<PathBuf> {
         s == "--data-dir" || s.starts_with("--data-dir=")
     }) || std::env::var_os("TACHYK_DATA_DIR").is_some_and(|v| !v.is_empty());
     explicit.then(|| data_dir.to_path_buf())
+}
+
+/// Parses a comma-separated TCP port list for the host firewall; "off" or empty disables it.
+fn parse_host_firewall_ports(value: &str) -> Result<Vec<u16>, String> {
+    let value = value.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    value
+        .split(',')
+        .map(|p| {
+            p.trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or_else(|| format!("invalid host firewall port {:?}", p.trim()))
+        })
+        .collect()
+}
+
+/// Parses a host firewall port range "START-END"; "off" or empty disables the range.
+fn parse_host_firewall_range(value: &str) -> Result<Option<(u16, u16)>, String> {
+    let value = value.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    let (start, end) = value.split_once('-').ok_or_else(|| {
+        format!("invalid host firewall port range {value:?} (expected START-END or off)")
+    })?;
+    let start = start
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| format!("invalid host firewall port range start in {value:?}"))?;
+    let end = end
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| format!("invalid host firewall port range end in {value:?}"))?;
+    if start == 0 || end == 0 || start > end {
+        return Err(format!("invalid host firewall port range {value:?}"));
+    }
+    Ok(Some((start, end)))
 }

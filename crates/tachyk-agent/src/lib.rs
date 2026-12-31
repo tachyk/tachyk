@@ -5,10 +5,13 @@ pub mod csi;
 pub mod env;
 pub mod gpu;
 pub mod idmap;
+pub mod image_signature;
 pub mod metrics;
 pub mod node_problem_detector;
 pub mod oci_image;
 pub mod overlay_sync;
+#[cfg(target_os = "linux")]
+pub mod pod_netlink;
 pub mod pod_netns;
 pub mod probes;
 pub mod psi_eviction;
@@ -887,8 +890,23 @@ impl NodeAgent {
         } else if self.use_builtin_pod_netns() {
             // Built-in tachyk-net mode: allocate from this node's pod CIDR
             // and create an isolated Linux network namespace + veth attached to tachyk-br0.
-            let allocated_ip = if let Some(ref existing) = pod.pod_ip {
-                existing.parse::<std::net::Ipv4Addr>().ok()
+            let stored_ip = pod
+                .pod_ip
+                .as_deref()
+                .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+                .filter(|ip| {
+                    let key_check = key.clone();
+                    let ip = *ip;
+                    !crate::pod_netns::pod_ip_held_by_other_netns(&key_check, ip)
+                });
+            if stored_ip.is_none() && pod.pod_ip.is_some() {
+                eprintln!(
+                    "tachyk-agent [WARN] pod={key} stage=ipam message=stored pod IP is held by another pod namespace; allocating a new address"
+                );
+                pod.pod_ip = None;
+            }
+            let allocated_ip = if let Some(ip) = stored_ip {
+                Some(ip)
             } else {
                 match self.pod_ipam.allocator().allocate(&key) {
                     Ok(ip) => {
@@ -4677,9 +4695,21 @@ mod image_pull_backoff_tests {
 
         agent.sweep_orphaned_pod_workdirs(&live).await;
         let target = std::fs::read_link(volumes_dir.join("volume")).unwrap();
+        let expected_manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "layers": [{
+                "digest": format!("sha256:{}", "b".repeat(64)),
+                "mediaType": "application/vnd.oci.image.layer.v1.tar"
+            }]
+        }))
+        .unwrap();
+        let expected_hex = crate::image_signature::manifest_digest(&expected_manifest)
+            .strip_prefix("sha256:")
+            .unwrap()
+            .to_string();
         assert_eq!(
             target,
-            dir.path().join("oci-cache/rootfs").join("a".repeat(64))
+            dir.path().join("oci-cache/rootfs").join(expected_hex)
         );
         assert_eq!(
             std::fs::read(volumes_dir.join("volume/data.txt")).unwrap(),

@@ -11,7 +11,7 @@ section: Fixed
   - Nested details and indented continuation lines are preserved.
 ```
 
-Supported sections are `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, and `Security`. If a pull request documents changes in more than one section, create a separate fragment for each section. Do not add headings to the entry.
+Supported sections are `Breaking Changes`, `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, and `Security`. Use `Breaking Changes` for changes that require action before upgrading, and state the release and migration steps. If a pull request documents changes in more than one section, create a separate fragment for each section. Do not add headings to the entry.
 
 Write relative links as they should appear in the root `CHANGELOG.md`, for example `[Networking](docs/networking.md)`. The documentation check verifies these links. For an existing branch that conflicts only in `CHANGELOG.md`, copy its entries into fragments and restore `CHANGELOG.md` from `main`.
 

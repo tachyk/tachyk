@@ -831,89 +831,99 @@ async fn cve_2021_25735_validating_webhook_receives_previous_object_on_update() 
 
 #[tokio::test]
 async fn cve_2022_3172_aggregated_api_redirect_location_not_forwarded() {
-    let dir = tempfile::tempdir().unwrap();
-    let ca_key = dir.path().join("ca.key");
-    let ca_pem = dir.path().join("ca.pem");
-    let srv_key = dir.path().join("server.key");
-    let srv_csr = dir.path().join("server.csr");
-    let srv_pem = dir.path().join("server.pem");
-    let san = dir.path().join("san.cnf");
-    std::fs::write(&san, "subjectAltName=DNS:sample-api.default.svc\n").unwrap();
-    let run = |args: &[&str]| {
-        let out = std::process::Command::new("openssl")
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "openssl {:?}: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+        IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
     };
-    run(&[
-        "req",
-        "-x509",
-        "-newkey",
-        "rsa:2048",
-        "-nodes",
-        "-keyout",
-        ca_key.to_str().unwrap(),
-        "-out",
-        ca_pem.to_str().unwrap(),
-        "-days",
-        "2",
-        "-subj",
-        "/CN=test-ca",
-    ]);
-    run(&[
-        "req",
-        "-newkey",
-        "rsa:2048",
-        "-nodes",
-        "-keyout",
-        srv_key.to_str().unwrap(),
-        "-out",
-        srv_csr.to_str().unwrap(),
-        "-subj",
-        "/CN=sample-api.default.svc",
-    ]);
-    run(&[
-        "x509",
-        "-req",
-        "-in",
-        srv_csr.to_str().unwrap(),
-        "-CA",
-        ca_pem.to_str().unwrap(),
-        "-CAkey",
-        ca_key.to_str().unwrap(),
-        "-CAcreateserial",
-        "-out",
-        srv_pem.to_str().unwrap(),
-        "-days",
-        "2",
-        "-extfile",
-        san.to_str().unwrap(),
-    ]);
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::task::JoinHandle;
+
+    struct AbortOnDrop(JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let mut ca_dn = DistinguishedName::new();
+    ca_dn.push(DnType::CommonName, "test-ca");
+    ca_params.distinguished_name = ca_dn;
+    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, ca_key);
+
+    let srv_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut srv_params =
+        CertificateParams::new(vec!["sample-api.default.svc".to_string()]).unwrap();
+    let mut srv_dn = DistinguishedName::new();
+    srv_dn.push(DnType::CommonName, "sample-api.default.svc");
+    srv_params.distinguished_name = srv_dn;
+    srv_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let srv_cert = srv_params.signed_by(&srv_key, &issuer).unwrap();
+
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![srv_cert.der().clone()],
+        PrivatePkcs8KeyDer::from(srv_key.serialize_der()).into(),
+    )
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend_port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let mut backend = std::process::Command::new("python3")
-        .args(["-c", "\nimport socket, ssl, sys\nport = int(sys.argv[1])\ncert = sys.argv[2]\nkey = sys.argv[3]\nctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\nctx.load_cert_chain(cert, key)\nsock = socket.socket()\nsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsock.bind((\"127.0.0.1\", port))\nsock.listen(5)\nwhile True:\n    conn, _ = sock.accept()\n    try:\n        tls = ctx.wrap_socket(conn, server_side=True)\n        tls.recv(65536)\n        tls.sendall(b\"HTTP/1.1 302 Found\\r\\nLocation: https://169.254.169.254/latest\\r\\nContent-Length: 9\\r\\nConnection: close\\r\\n\\r\\nredirected\")\n        try:\n            tls.unwrap()\n        except Exception:\n            pass\n        tls.close()\n    except Exception:\n        pass\n"])
-        .arg(backend_port.to_string())
-        .arg(srv_pem.to_str().unwrap())
-        .arg(srv_key.to_str().unwrap())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let served = Arc::new(AtomicUsize::new(0));
+    let served_clone = Arc::clone(&served);
+    let backend = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let served = Arc::clone(&served_clone);
+            connections.spawn(async move {
+                let Ok(mut tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                {
+                    let mut reader = BufReader::new(&mut tls);
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) if line == "\r\n" => break,
+                            Ok(_) => {}
+                        }
+                    }
+                }
+                let response = b"HTTP/1.1 302 Found\r\nLocation: https://169.254.169.254/latest\r\nContent-Length: 9\r\nConnection: close\r\n\r\nredirected";
+                if tls.write_all(response).await.is_ok() {
+                    served.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = tls.shutdown().await;
+            });
+            while connections.try_join_next().is_some() {}
+        }
+    });
+    let backend = AbortOnDrop(backend);
 
     let (_dir, addr, store, _reg, handle) = spawn_shim(None, false).await;
-    let ca_b64 = {
-        let pem = std::fs::read(&ca_pem).unwrap();
-        base64_encode(&pem)
-    };
+    let ca_b64 = base64_encode(ca_cert.pem().as_bytes());
     store
         .put(
             b"k8s/v1/services/default/sample-api".to_vec(),
@@ -962,8 +972,11 @@ async fn cve_2022_3172_aggregated_api_redirect_location_not_forwarded() {
         &[],
     )
     .await;
-    let _ = backend.kill();
-    let _ = backend.wait();
+    drop(backend);
+    assert!(
+        served.load(Ordering::SeqCst) > 0,
+        "aggregated backend must serve the TLS redirect: {st} {text}"
+    );
     assert!(
         text.contains("redirected") || st == 302,
         "aggregated backend redirect response must reach the proxy path: {st} {text}"

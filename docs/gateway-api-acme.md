@@ -6,15 +6,16 @@ The `--k8s-http` server examples on this page use mutual TLS and authentication.
 
 ## Supported Gateway API v1 Resources
 
-All five core Gateway API v1 resources are registered in the Kubernetes HTTP API shim (`/apis/gateway.networking.k8s.io/v1`), stored in `tachyk-store`, and reloaded live with zero downtime:
+The core Gateway API resources are registered in the Kubernetes HTTP API shim (`/apis/gateway.networking.k8s.io/v1`), stored in `tachyk-store`, and reloaded live with zero downtime:
 
 | Resource | Scope | Capabilities |
 | --- | --- | --- |
-| `GatewayClass` | Cluster | Controller discovery (`tachyk.dev/gateway-controller`) |
+| `GatewayClass` | Cluster | Controller discovery (`tachyk.dev/gateway-controller`), automatic `Accepted` status |
 | `Gateway` | Namespaced | HTTP/HTTPS listeners, exact & wildcard hostnames, `tls.certificateRefs` (Kubernetes TLS `Secret`s), automatic `Accepted`/`Programmed` status reconciliation |
 | `HTTPRoute` | Namespaced | Exact/wildcard hostname matching, `Exact`/`PathPrefix`/`RegularExpression` (bounded ReDoS-safe Thompson NFA) path matching, header & query parameter matching, weighted backend splitting, `RequestHeaderModifier`, `ResponseHeaderModifier`, `RequestRedirect` (e.g., HTTP-to-HTTPS 301/302), `URLRewrite`, per-route timeouts, and WebSocket upgrades |
 | `TLSRoute` | Namespaced | SNI hostname matching and weighted backend selection |
 | `GRPCRoute` | Namespaced | HTTP/2 gRPC `/{service}/{method}` matching, header matching, and weighted backend splitting |
+| `ReferenceGrant` | Namespaced | Authorizes `HTTPRoute`, `TLSRoute`, and `GRPCRoute` backends in another namespace; registered for `gateway.networking.k8s.io/v1` and `v1beta1` and loaded from the store. Cross-namespace backends without a matching grant are not routed |
 
 ## Enabling the Built-in L7 Proxy and ACME TLS
 

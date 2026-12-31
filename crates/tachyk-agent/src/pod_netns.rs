@@ -99,6 +99,88 @@ pub struct PodNetnsNames {
     pub veth_peer: String,
 }
 
+/// IPv4 addresses currently assigned to `eth0` in existing `tachyk-*` pod
+/// network namespaces. After an agent restart the in-memory IPAM is empty
+/// while pod sandboxes keep running, so these addresses must be reserved
+/// before new pods are allocated.
+#[cfg(target_os = "linux")]
+pub fn existing_pod_netns_ipv4s() -> Vec<std::net::Ipv4Addr> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/var/run/netns") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("tachyk-") {
+            continue;
+        }
+        let Ok(output) = std::process::Command::new("ip")
+            .args(["-n", &name, "-4", "-o", "addr", "show", "eth0"])
+            .output()
+        else {
+            continue;
+        };
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut fields = line.split_whitespace();
+            while let Some(f) = fields.next() {
+                if f == "inet"
+                    && let Some(cidr) = fields.next()
+                    && let Some(ip) = cidr.split('/').next()
+                    && let Ok(ip) = ip.parse::<std::net::Ipv4Addr>()
+                {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn existing_pod_netns_ipv4s() -> Vec<std::net::Ipv4Addr> {
+    Vec::new()
+}
+
+/// True when a `tachyk-*` pod network namespace other than the one for
+/// `pod_key` already holds `ip`. A stored `pod_ip` that collides this way must
+/// not be reused, or two live pods answer ARP for the same address.
+#[cfg(target_os = "linux")]
+pub fn pod_ip_held_by_other_netns(pod_key: &str, ip: std::net::Ipv4Addr) -> bool {
+    let own = pod_netns_names(pod_key).ns_name;
+    let Ok(entries) = std::fs::read_dir("/var/run/netns") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("tachyk-") || name == own {
+            continue;
+        }
+        let Ok(output) = std::process::Command::new("ip")
+            .args(["-n", &name, "-4", "-o", "addr", "show", "eth0"])
+            .output()
+        else {
+            continue;
+        };
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut fields = line.split_whitespace();
+            while let Some(f) = fields.next() {
+                if f == "inet"
+                    && let Some(cidr) = fields.next()
+                    && cidr.split('/').next() == Some(ip.to_string().as_str())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn pod_ip_held_by_other_netns(_pod_key: &str, _ip: std::net::Ipv4Addr) -> bool {
+    false
+}
+
 /// Computes deterministic, `IFNAMSIZ`-safe (<= 15 chars) netns and veth names from `pod_key`.
 pub fn pod_netns_names(pod_key: &str) -> PodNetnsNames {
     // 64-bit FNV-1a hash folded to 32-bit hex (8 chars) -> veth names are 11 chars (<= 15).
@@ -227,34 +309,42 @@ fn ensure_iptables_rule(table: &str, chain: &str, rule: &[&str]) {
     let _ = std::process::Command::new("iptables").args(&add).status();
 }
 
-/// Ensures the node's pod bridge (`tachyk-br0`), sysctls, forwarding rules, and outbound NAT
-/// are configured, then creates an isolated Linux network namespace and veth pair for the pod.
-///
-/// Returns `Ok(Some(netns_path))` when running as root on Linux, or `Ok(None)` when
-/// unprivileged / non-Linux so local tests and unprivileged dev runs degrade gracefully.
+/// Node-global network state that was last reconciled: `(gateway_cidr, canonical_cidr, mtu)`.
 #[cfg(target_os = "linux")]
-pub fn setup_builtin_pod_netns(
-    pod_key: &str,
-    pod_ip: Ipv4Addr,
-    pod_cidr: &str,
-) -> Result<Option<String>, String> {
-    // Only create kernel netns/veth when running as root (euid == 0).
-    if unsafe { libc::geteuid() } != 0 {
-        return Ok(None);
-    }
-    let (gw, prefix, canonical_cidr) = parse_pod_cidr(pod_cidr)?;
-    let gw_cidr = format!("{gw}/{prefix}");
-    let pod_ip_cidr = format!("{pod_ip}/{prefix}");
-    let mtu_str = pod_mtu().to_string();
-    let names = pod_netns_names(pod_key);
+static NODE_NET_STATE: parking_lot::Mutex<Option<(String, String, u16)>> =
+    parking_lot::Mutex::new(None);
 
-    // 1. Ensure tachyk-br0 exists with ONLY the node's pod-CIDR gateway IP and is UP.
-    let _ = std::process::Command::new("ip")
-        .args(["link", "add", POD_BRIDGE_NAME, "type", "bridge"])
-        .output();
-    reconcile_bridge_ipv4_addrs(POD_BRIDGE_NAME, &gw_cidr)?;
-    run_cmd("ip", &["link", "set", POD_BRIDGE_NAME, "mtu", &mtu_str])?;
-    run_cmd("ip", &["link", "set", POD_BRIDGE_NAME, "up"])?;
+/// Serializes node-global reconciliation and per-pod netlink setup sections that
+/// touch shared devices.
+#[cfg(target_os = "linux")]
+static NODE_NET_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Reconciles the node-global pod network: bridge `tachyk-br0` with the node's
+/// pod-CIDR gateway address, bridge MTU, forwarding sysctls, and the forwarding
+/// and masquerade firewall rules.
+///
+/// This used to run for every pod, spawning about ten `ip` and `iptables`
+/// processes per pod start. It now runs once and is repeated only when the pod
+/// CIDR or MTU changes or the bridge disappeared.
+#[cfg(target_os = "linux")]
+fn ensure_node_pod_network(
+    nl: &mut crate::pod_netlink::Nl,
+    gw_cidr: &str,
+    canonical_cidr: &str,
+    mtu: u16,
+) -> Result<(), String> {
+    let mut state = NODE_NET_STATE.lock();
+    let want = (gw_cidr.to_string(), canonical_cidr.to_string(), mtu);
+    if state.as_ref() == Some(&want) && crate::pod_netlink::link_exists(POD_BRIDGE_NAME) {
+        return Ok(());
+    }
+    nl.add_bridge(POD_BRIDGE_NAME)
+        .map_err(|e| format!("create bridge {POD_BRIDGE_NAME}: {e}"))?;
+    reconcile_bridge_ipv4_addrs_nl(nl, POD_BRIDGE_NAME, gw_cidr)?;
+    nl.set_mtu(POD_BRIDGE_NAME, u32::from(mtu))
+        .map_err(|e| format!("set bridge mtu {mtu}: {e}"))?;
+    nl.set_up(POD_BRIDGE_NAME)
+        .map_err(|e| format!("bring bridge up: {e}"))?;
 
     // Enable IPv4 forwarding and route_localnet (for Cluster DNS 10.96.0.10 -> 127.0.0.1:5353).
     let _ = std::fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n");
@@ -266,152 +356,212 @@ pub fn setup_builtin_pod_netns(
 
     // Allow forwarding to/from tachyk-br0 and masquerade outbound non-cluster traffic
     // while preserving pod source IPs for intra-cluster / cross-node VXLAN traffic.
-    ensure_iptables_rule(
-        "filter",
-        "FORWARD",
-        &["-i", POD_BRIDGE_NAME, "-j", "ACCEPT"],
-    );
-    ensure_iptables_rule(
-        "filter",
-        "FORWARD",
-        &["-o", POD_BRIDGE_NAME, "-j", "ACCEPT"],
-    );
-    ensure_iptables_rule(
-        "filter",
-        "INPUT",
-        &[
-            "-i",
-            POD_BRIDGE_NAME,
-            "-p",
-            "udp",
-            "--dport",
-            "5353",
-            "-j",
-            "ACCEPT",
-        ],
-    );
-    ensure_iptables_rule(
-        "filter",
-        "INPUT",
-        &[
-            "-i",
-            POD_BRIDGE_NAME,
-            "-p",
-            "tcp",
-            "--dport",
-            "5353",
-            "-j",
-            "ACCEPT",
-        ],
-    );
-    ensure_iptables_rule(
-        "nat",
+    ensure_node_firewall_rules(canonical_cidr);
+    *state = Some(want);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn reconcile_bridge_ipv4_addrs_nl(
+    nl: &mut crate::pod_netlink::Nl,
+    bridge: &str,
+    desired_gw_cidr: &str,
+) -> Result<(), String> {
+    let (ip_str, prefix_str) = desired_gw_cidr
+        .split_once('/')
+        .ok_or_else(|| format!("invalid gateway CIDR {desired_gw_cidr}"))?;
+    let want_ip: Ipv4Addr = ip_str
+        .parse()
+        .map_err(|_| format!("invalid gateway CIDR {desired_gw_cidr}"))?;
+    let want_prefix: u8 = prefix_str
+        .parse()
+        .map_err(|_| format!("invalid gateway CIDR {desired_gw_cidr}"))?;
+    nl.add_addr_v4(bridge, want_ip, want_prefix)
+        .map_err(|e| format!("ip addr replace {desired_gw_cidr} dev {bridge}: {e}"))?;
+    if let Ok(addrs) = nl.list_addrs_v4(bridge) {
+        for (addr, prefix) in addrs {
+            if addr != want_ip || prefix != want_prefix {
+                let _ = nl.del_addr_v4(bridge, addr, prefix);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Node-global firewall rules for the pod bridge, installed in one
+/// `iptables-restore --noflush` transaction per table instead of one process
+/// per rule check and append.
+#[cfg(target_os = "linux")]
+fn ensure_node_firewall_rules(canonical_cidr: &str) {
+    let filter_rules: [(&str, String); 4] = [
+        ("FORWARD", format!("-i {POD_BRIDGE_NAME} -j ACCEPT")),
+        ("FORWARD", format!("-o {POD_BRIDGE_NAME} -j ACCEPT")),
+        (
+            "INPUT",
+            format!("-i {POD_BRIDGE_NAME} -p udp --dport 5353 -j ACCEPT"),
+        ),
+        (
+            "INPUT",
+            format!("-i {POD_BRIDGE_NAME} -p tcp --dport 5353 -j ACCEPT"),
+        ),
+    ];
+    let nat_rules: [(&str, String); 1] = [(
         "POSTROUTING",
-        &[
-            "-s",
-            &canonical_cidr,
-            "!",
-            "-d",
-            "10.244.0.0/16",
-            "-j",
-            "MASQUERADE",
-        ],
-    );
+        format!("-s {canonical_cidr} ! -d 10.244.0.0/16 -j MASQUERADE"),
+    )];
+    ensure_rules_batched("filter", &filter_rules);
+    ensure_rules_batched("nat", &nat_rules);
+}
+
+/// Drops implicit `-m udp` / `-m tcp` tokens so rule presence checks match `iptables -S`.
+#[cfg(target_os = "linux")]
+fn normalize_iptables_rule(line: &str) -> String {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "-m" && i + 1 < tokens.len() && matches!(tokens[i + 1], "udp" | "tcp") {
+            i += 2;
+            continue;
+        }
+        out.push(tokens[i]);
+        i += 1;
+    }
+    out.join(" ")
+}
+
+/// Adds the rules that are not yet present, batching the additions into a
+/// single `iptables-restore --noflush` transaction. Falls back to per-rule
+/// `iptables` invocations when `iptables-restore` is unavailable.
+#[cfg(target_os = "linux")]
+fn ensure_rules_batched(table: &str, rules: &[(&str, String)]) {
+    let existing = std::process::Command::new("iptables")
+        .args(["-w", "-t", table, "-S"])
+        .output();
+    let existing_text = match existing {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => String::new(),
+    };
+    // `iptables -S` inserts implicit match modules (`-m udp`, `-m tcp`).
+    let present: std::collections::HashSet<String> =
+        existing_text.lines().map(normalize_iptables_rule).collect();
+    let missing: Vec<String> = rules
+        .iter()
+        .map(|(chain, rule)| format!("-A {chain} {rule}"))
+        .filter(|line| !present.contains(&normalize_iptables_rule(line)))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let mut script = format!("*{table}\n");
+    for line in &missing {
+        script.push_str(line);
+        script.push('\n');
+    }
+    script.push_str("COMMIT\n");
+    if !iptables_restore(&script) {
+        for (chain, rule) in rules {
+            let args: Vec<&str> = rule.split_whitespace().collect();
+            ensure_iptables_rule(table, chain, &args);
+        }
+    }
+}
+
+/// Applies an `iptables-restore` script as one transaction. Returns false when
+/// `iptables-restore` cannot be executed or rejects the script.
+#[cfg(target_os = "linux")]
+fn iptables_restore(script: &str) -> bool {
+    use std::io::Write;
+    let Ok(mut child) = std::process::Command::new("iptables-restore")
+        .args(["-w", "--noflush"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(script.as_bytes()).is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    }
+    child.wait().is_ok_and(|s| s.success())
+}
+
+/// Ensures the node's pod bridge (`tachyk-br0`), sysctls, forwarding rules, and outbound NAT
+/// are configured, then creates an isolated Linux network namespace and veth pair for the pod.
+///
+/// Returns `Ok(Some(netns_path))` when running as root on Linux, or `Ok(None)` when
+/// unprivileged / non-Linux so local tests and unprivileged dev runs degrade gracefully.
+///
+/// All link, address, route, and namespace operations use rtnetlink directly;
+/// no `ip` process is spawned on the pod startup path.
+#[cfg(target_os = "linux")]
+pub fn setup_builtin_pod_netns(
+    pod_key: &str,
+    pod_ip: Ipv4Addr,
+    pod_cidr: &str,
+) -> Result<Option<String>, String> {
+    use crate::pod_netlink as nlx;
+    use std::os::fd::AsRawFd;
+
+    // Only create kernel netns/veth when running as root (euid == 0).
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(None);
+    }
+    let (gw, prefix, canonical_cidr) = parse_pod_cidr(pod_cidr)?;
+    let gw_cidr = format!("{gw}/{prefix}");
+    let mtu = pod_mtu();
+    let names = pod_netns_names(pod_key);
+
+    let _guard = NODE_NET_LOCK.lock();
+    let mut nl = nlx::Nl::open().map_err(|e| format!("open rtnetlink: {e}"))?;
+
+    // 1. Node-global bridge, sysctls, and firewall rules (once, or on change).
+    ensure_node_pod_network(&mut nl, &gw_cidr, &canonical_cidr, mtu)?;
 
     // 2. Clean any stale veth/netns for this pod key, then create fresh netns + veth pair.
-    let _ = std::process::Command::new("ip")
-        .args(["link", "del", &names.veth_host])
-        .output();
-    let _ = std::process::Command::new("ip")
-        .args(["netns", "del", &names.ns_name])
-        .output();
+    //    Existence is checked first so no failing kernel operation is attempted.
+    if nlx::link_exists(&names.veth_host) {
+        let _ = nl.del_link(&names.veth_host);
+    }
+    if nlx::netns_exists(&names.ns_name) {
+        let _ = nlx::netns_del(&names.ns_name);
+    }
 
-    run_cmd("ip", &["netns", "add", &names.ns_name])?;
+    nlx::netns_add(&names.ns_name).map_err(|e| format!("netns add {}: {e}", names.ns_name))?;
+    let mtu32 = u32::from(mtu);
     if let Err(err) = (|| -> Result<(), String> {
-        run_cmd(
-            "ip",
-            &[
-                "link",
-                "add",
-                &names.veth_host,
-                "type",
-                "veth",
-                "peer",
-                "name",
-                &names.veth_peer,
-            ],
-        )?;
-        run_cmd(
-            "ip",
-            &["link", "set", &names.veth_host, "master", POD_BRIDGE_NAME],
-        )?;
-        run_cmd("ip", &["link", "set", &names.veth_host, "mtu", &mtu_str])?;
-        run_cmd("ip", &["link", "set", &names.veth_host, "up"])?;
-        run_cmd("ip", &["link", "set", POD_BRIDGE_NAME, "mtu", &mtu_str])?;
+        let ns_fd = nlx::netns_open(&names.ns_name)
+            .map_err(|e| format!("open netns {}: {e}", names.ns_name))?;
+        nl.add_veth_in_netns(&names.veth_host, &names.veth_peer, Some(ns_fd.as_raw_fd()))
+            .map_err(|e| format!("create veth pair {}: {e}", names.veth_host))?;
+        drop(ns_fd);
+        nl.set_master(&names.veth_host, POD_BRIDGE_NAME)
+            .map_err(|e| format!("attach {} to {POD_BRIDGE_NAME}: {e}", names.veth_host))?;
+        nl.set_mtu(&names.veth_host, mtu32)
+            .map_err(|e| format!("set veth mtu: {e}"))?;
+        nl.set_up(&names.veth_host)
+            .map_err(|e| format!("bring veth up: {e}"))?;
         // Enable bridge hairpin mode so a pod can reach its own Service ClusterIP.
-        let _ = std::process::Command::new("ip")
-            .args([
-                "link",
-                "set",
-                &names.veth_host,
-                "type",
-                "bridge_slave",
-                "hairpin",
-                "on",
-            ])
-            .output();
-        run_cmd(
-            "ip",
-            &["link", "set", &names.veth_peer, "netns", &names.ns_name],
-        )?;
-        run_cmd("ip", &["-n", &names.ns_name, "link", "set", "lo", "up"])?;
-        run_cmd(
-            "ip",
-            &[
-                "-n",
-                &names.ns_name,
-                "link",
-                "set",
-                &names.veth_peer,
-                "name",
-                "eth0",
-            ],
-        )?;
-        run_cmd(
-            "ip",
-            &["-n", &names.ns_name, "link", "set", "eth0", "mtu", &mtu_str],
-        )?;
-        run_cmd(
-            "ip",
-            &[
-                "-n",
-                &names.ns_name,
-                "addr",
-                "add",
-                &pod_ip_cidr,
-                "dev",
-                "eth0",
-            ],
-        )?;
-        run_cmd("ip", &["-n", &names.ns_name, "link", "set", "eth0", "up"])?;
-        let gw_str = gw.to_string();
-        run_cmd(
-            "ip",
-            &[
-                "-n",
-                &names.ns_name,
-                "route",
-                "replace",
-                "default",
-                "via",
-                &gw_str,
-                "dev",
-                "eth0",
-            ],
-        )?;
+        let _ = nl.set_hairpin(&names.veth_host);
+        let peer = names.veth_peer.clone();
+        nlx::in_netns(&names.ns_name, |pnl| {
+            pnl.set_up("lo")?;
+            pnl.rename(&peer, "eth0")?;
+            pnl.set_mtu("eth0", mtu32)?;
+            pnl.add_addr_v4("eth0", pod_ip, prefix)?;
+            pnl.set_up("eth0")?;
+            pnl.replace_default_route_v4("eth0", gw)?;
+            Ok(())
+        })
+        .map_err(|e| format!("configure pod netns {}: {e}", names.ns_name))?;
         Ok(())
     })() {
-        teardown_builtin_pod_netns(pod_key);
+        teardown_builtin_pod_netns_locked(pod_key);
         return Err(err);
     }
 
@@ -647,13 +797,21 @@ pub fn teardown_builtin_pod_netns(pod_key: &str) {
         return;
     }
     teardown_host_ports(pod_key);
+    let _guard = NODE_NET_LOCK.lock();
+    teardown_builtin_pod_netns_locked(pod_key);
+}
+
+#[cfg(target_os = "linux")]
+fn teardown_builtin_pod_netns_locked(pod_key: &str) {
     let names = pod_netns_names(pod_key);
-    let _ = std::process::Command::new("ip")
-        .args(["link", "del", &names.veth_host])
-        .output();
-    let _ = std::process::Command::new("ip")
-        .args(["netns", "del", &names.ns_name])
-        .output();
+    if crate::pod_netlink::link_exists(&names.veth_host)
+        && let Ok(mut nl) = crate::pod_netlink::Nl::open()
+    {
+        let _ = nl.del_link(&names.veth_host);
+    }
+    if crate::pod_netlink::netns_exists(&names.ns_name) {
+        let _ = crate::pod_netlink::netns_del(&names.ns_name);
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -701,12 +859,12 @@ pub fn sweep_orphaned_pod_netns(live_pod_keys: &std::collections::HashSet<String
             continue;
         };
         let veth = format!("vth{hex}");
-        let _ = std::process::Command::new("ip")
-            .args(["link", "del", &veth])
-            .output();
-        let _ = std::process::Command::new("ip")
-            .args(["netns", "del", &ns_name])
-            .output();
+        if crate::pod_netlink::link_exists(&veth)
+            && let Ok(mut nl) = crate::pod_netlink::Nl::open()
+        {
+            let _ = nl.del_link(&veth);
+        }
+        let _ = crate::pod_netlink::netns_del(&ns_name);
     }
 }
 
@@ -793,5 +951,147 @@ mod tests {
         let live = std::collections::HashSet::from([live_key]);
         assert_eq!(orphan_pod_netns_names(&existing, &live), vec![stale_ns]);
         assert!(orphan_pod_netns_names(&[live_ns], &live).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn builtin_pod_netns_keeps_isolation_firewall_and_idempotent_cleanup() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let key_a = "pods/gb370/isolation-a";
+        let key_b = "pods/gb370/isolation-b";
+        let names_a = pod_netns_names(key_a);
+        let names_b = pod_netns_names(key_b);
+        teardown_builtin_pod_netns(key_a);
+        teardown_builtin_pod_netns(key_b);
+
+        let path_a = setup_builtin_pod_netns(key_a, Ipv4Addr::new(10, 244, 0, 21), "10.244.0.0/24")
+            .expect("setup pod a");
+        let path_b = setup_builtin_pod_netns(key_b, Ipv4Addr::new(10, 244, 0, 22), "10.244.0.0/24")
+            .expect("setup pod b");
+        let path_a = path_a.expect("root agent creates pod netns");
+        let path_b = path_b.expect("root agent creates pod netns");
+        assert_ne!(
+            path_a, path_b,
+            "each pod must get its own network namespace"
+        );
+        assert!(std::path::Path::new(&path_a).exists());
+        assert!(std::path::Path::new(&path_b).exists());
+
+        let inode = |path: &str| {
+            std::fs::metadata(path).map(|m| {
+                use std::os::unix::fs::MetadataExt;
+                m.ino()
+            })
+        };
+        let host_inode = inode("/proc/self/ns/net").expect("host netns");
+        assert_ne!(inode(&path_a).expect("pod a netns"), host_inode);
+        assert_ne!(
+            inode(&path_a).expect("pod a netns"),
+            inode(&path_b).expect("pod b netns")
+        );
+
+        let links_a = crate::pod_netlink::in_netns(&names_a.ns_name, |nl| {
+            let mut names = Vec::new();
+            for name in ["lo", "eth0", "tachyk-br0"] {
+                if nl.link_index(name).is_ok() {
+                    names.push(name.to_string());
+                }
+            }
+            Ok(names)
+        })
+        .expect("inspect pod a netns");
+        assert!(
+            links_a.iter().any(|n| n == "eth0"),
+            "pod netns must contain eth0"
+        );
+        assert!(
+            links_a.iter().any(|n| n == "lo"),
+            "pod netns must contain lo"
+        );
+        assert!(
+            !links_a.iter().any(|n| n == "tachyk-br0"),
+            "pod netns must not see the node bridge"
+        );
+        assert!(crate::pod_netlink::link_exists(&names_a.veth_host));
+        assert!(crate::pod_netlink::link_exists(&names_b.veth_host));
+        assert!(crate::pod_netlink::link_exists(POD_BRIDGE_NAME));
+
+        let forward = std::process::Command::new("iptables")
+            .args(["-w", "-S", "FORWARD"])
+            .output()
+            .expect("iptables");
+        let forward = String::from_utf8_lossy(&forward.stdout);
+        assert!(forward.contains("-A FORWARD -i tachyk-br0 -j ACCEPT"));
+        assert!(forward.contains("-A FORWARD -o tachyk-br0 -j ACCEPT"));
+        let input = std::process::Command::new("iptables")
+            .args(["-w", "-S", "INPUT"])
+            .output()
+            .expect("iptables");
+        let input = String::from_utf8_lossy(&input.stdout);
+        let udp = input
+            .lines()
+            .filter(|l| {
+                normalize_iptables_rule(l) == "-A INPUT -i tachyk-br0 -p udp --dport 5353 -j ACCEPT"
+            })
+            .count();
+        let tcp = input
+            .lines()
+            .filter(|l| {
+                normalize_iptables_rule(l) == "-A INPUT -i tachyk-br0 -p tcp --dport 5353 -j ACCEPT"
+            })
+            .count();
+        assert!(udp >= 1, "DNS udp rule must be present: {input}");
+        assert!(tcp >= 1, "DNS tcp rule must be present: {input}");
+        let nat = std::process::Command::new("iptables")
+            .args(["-w", "-t", "nat", "-S", "POSTROUTING"])
+            .output()
+            .expect("iptables");
+        let nat = String::from_utf8_lossy(&nat.stdout);
+        assert!(
+            nat.contains("-s 10.244.0.0/24 ! -d 10.244.0.0/16 -j MASQUERADE"),
+            "pod masquerade rule missing: {nat}"
+        );
+
+        setup_builtin_pod_netns(key_b, Ipv4Addr::new(10, 244, 0, 22), "10.244.0.0/24")
+            .expect("second setup of pod b");
+        let input_again = std::process::Command::new("iptables")
+            .args(["-w", "-S", "INPUT"])
+            .output()
+            .expect("iptables");
+        let input_again = String::from_utf8_lossy(&input_again.stdout);
+        let udp_again = input_again
+            .lines()
+            .filter(|l| {
+                normalize_iptables_rule(l) == "-A INPUT -i tachyk-br0 -p udp --dport 5353 -j ACCEPT"
+            })
+            .count();
+        assert_eq!(
+            udp_again, udp,
+            "node firewall rules must not be duplicated per pod"
+        );
+
+        // Recreating the same pod key must replace stale state without failing.
+        setup_builtin_pod_netns(key_a, Ipv4Addr::new(10, 244, 0, 21), "10.244.0.0/24")
+            .expect("stale cleanup must not fail pod setup");
+        assert!(std::path::Path::new(&path_a).exists());
+
+        teardown_builtin_pod_netns(key_a);
+        teardown_builtin_pod_netns(key_a);
+        teardown_builtin_pod_netns(key_b);
+        assert!(!std::path::Path::new(&path_a).exists());
+        assert!(!std::path::Path::new(&path_b).exists());
+        assert!(!crate::pod_netlink::link_exists(&names_a.veth_host));
+        assert!(!crate::pod_netlink::link_exists(&names_b.veth_host));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn iptables_rule_normalization_ignores_implicit_protocol_matches() {
+        assert_eq!(
+            normalize_iptables_rule("-A INPUT -i tachyk-br0 -p udp -m udp --dport 5353 -j ACCEPT"),
+            "-A INPUT -i tachyk-br0 -p udp --dport 5353 -j ACCEPT"
+        );
     }
 }

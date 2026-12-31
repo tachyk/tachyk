@@ -1,0 +1,8 @@
+<script>
+// ruleid: tachyk-no-dynamic-innerhtml-html
+el.innerHTML = userInput;
+// ok: tachyk-no-dynamic-innerhtml-html
+el.innerHTML = "";
+// ok: tachyk-no-dynamic-innerhtml-html
+el.textContent = userInput;
+</script>

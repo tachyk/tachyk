@@ -3,6 +3,7 @@ pub mod ca_rotation;
 pub mod certs;
 pub mod encryption;
 pub mod fips;
+pub mod join_tokens;
 #[cfg(feature = "kms-pkcs11")]
 pub mod kms_pkcs11;
 #[cfg(feature = "kms-vault")]
@@ -13,6 +14,7 @@ pub mod rbac;
 pub mod rotation;
 pub mod secret_signing;
 pub mod spiffe;
+pub mod supply_chain;
 
 pub use audit::{
     AuditLogConfig, AuditLogger, AuditPolicyLevel, DEFAULT_AUDIT_MAX_AGE_DAYS,
@@ -47,6 +49,10 @@ pub use fips::{
     active_protocol_versions, check_algorithm_allowed, check_algorithm_fips_strict,
     fips_crypto_provider, fips_status, validate_fips_startup,
 };
+pub use join_tokens::{
+    ConsumedJoinToken, DEFAULT_JOIN_TOKEN_TTL, IssuedJoinToken, JOIN_TOKEN_PREFIX, JoinTokenError,
+    JoinTokenRecord, JoinTokenStore,
+};
 #[cfg(feature = "kms-pkcs11")]
 pub use kms_pkcs11::{
     DynamicPkcs11Backend, Pkcs11Backend, Pkcs11Config, Pkcs11KmsProvider, SoftPkcs11Backend,
@@ -65,9 +71,12 @@ pub use oidc::{
 };
 pub use rbac::{PolicyRule, RbacEngine, Role, RoleBinding, Verb};
 pub use rotation::{
-    AutoRenewConfig, CertRotator, ReloadableCertResolver, ReloadableClientCertVerifier,
+    AutoRenewConfig, CertRotator, DEFAULT_CLIENT_CERT_RENEW_BEFORE, DEFAULT_CLIENT_CERT_TTL,
+    DEFAULT_NODE_CERT_RENEW_BEFORE, DEFAULT_NODE_CERT_TTL, DEFAULT_SERVING_CERT_RENEW_BEFORE,
+    DEFAULT_SERVING_CERT_TTL, ReloadableCertResolver, ReloadableClientCertVerifier,
     ReloadableServerCertVerifier, build_reloadable_client_tls_config,
     build_reloadable_optional_mtls_server_tls_config, build_reloadable_server_tls_config,
+    serving_auto_renew_if_ca_available,
 };
 
 pub use spiffe::{
@@ -77,4 +86,12 @@ pub use spiffe::{
     X509Svid, build_spiffe_mtls_client_config, build_spiffe_mtls_server_config,
     extract_spiffe_id_from_der, parse_spiffe_duration, validate_trust_domain,
     verify_jwt_svid_against_bundle, verify_peer_spiffe_id,
+};
+
+pub use supply_chain::{
+    BundleVerificationSummary, DEFAULT_OIDC_ISSUER, DEFAULT_RELEASE_IDENTITY_REGEXP,
+    ProvenanceVerificationSummary, SIGSTORE_PUBLIC_GOOD_TRUSTED_ROOT_JSON, SupplyChainError,
+    SupplyChainVerificationReport, VerifyPolicy, VerifyRequest, compute_sha256,
+    release_identity_regexp_for_tag, verify_artifact_supply_chain, verify_sigstore_bundle,
+    verify_slsa_provenance,
 };

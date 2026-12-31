@@ -3,7 +3,9 @@ name: Dev Metrics & Dashboards
 on:
   schedule:
     - cron: "*/15 * * * *"
-  workflow_run:
+  # Trusted refresh only: jobs skip pull request runs and check out main
+  # without persisting credentials or downloading artifacts from other runs.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows:
       - ci
       - release
@@ -27,8 +29,8 @@ concurrency:
 
 permissions:
   contents: read
-  actions: read
-  security-events: read
+  actions: read # Read workflow runs and job results for CI metrics.
+  security-events: read # Read open code scanning alerts for security metrics.
 
 jobs:
   collect-and-provision:
@@ -40,7 +42,7 @@ jobs:
         github.event.workflow_run.head_repository.full_name == github.repository &&
         github.event.workflow_run.event != 'pull_request' &&
         github.event.workflow_run.event != 'pull_request_target'))
-    runs-on: [self-hosted, Linux, X64, hetzner, tachyk, tachyk-metrics-writer]
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk, tachyk-metrics-writer] # zizmor: ignore[self-hosted-runner]
     environment: observability
     timeout-minutes: 30
     steps:
@@ -51,8 +53,13 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

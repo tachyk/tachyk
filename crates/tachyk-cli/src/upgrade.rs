@@ -26,6 +26,10 @@ use tachyk_api::{Client, Endpoint};
 use tachyk_scheduler::{
     NODES_PREFIX, Node, PODS_PREFIX, Pod, PodPhase, Taint, TaintEffect, node_key, pod_key,
 };
+use tachyk_security::{
+    DEFAULT_OIDC_ISSUER, DEFAULT_RELEASE_IDENTITY_REGEXP, VerifyPolicy, VerifyRequest,
+    verify_artifact_supply_chain,
+};
 
 pub const UPGRADE_TAINT_KEY: &str = "node.tachyk.dev/unschedulable";
 const K8S_UNSCHEDULABLE_TAINT_KEY: &str = "node.kubernetes.io/unschedulable";
@@ -77,6 +81,7 @@ pub enum OutputFormat {
 }
 
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum UpgradeCmd {
     /// Run operational pre-flight checks against a live cluster before upgrading.
     Preflight {
@@ -131,6 +136,28 @@ pub enum UpgradeCmd {
         /// Expected SHA-256 hex digest of the target binary artifact.
         #[arg(long)]
         sha256: Option<String>,
+        /// Path to the Sigstore/Cosign bundle (.sigstore.json) for the target binary (auto-detected if <binary>.sigstore.json exists).
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+        /// Path to a SHA256SUMS manifest (and optional adjacent .sigstore.json bundle).
+        #[arg(long)]
+        checksums: Option<PathBuf>,
+        /// Path to an SLSA v1 in-toto provenance file (.intoto.jsonl).
+        #[arg(long)]
+        provenance: Option<PathBuf>,
+        /// Pinned Fulcio certificate SAN URI regexp.
+        #[arg(long, default_value = DEFAULT_RELEASE_IDENTITY_REGEXP)]
+        certificate_identity_regexp: String,
+        /// Pinned Fulcio OIDC issuer URL.
+        #[arg(long, default_value = DEFAULT_OIDC_ISSUER)]
+        certificate_oidc_issuer: String,
+        /// Path to a custom Sigstore trusted_root.json (defaults to embedded Sigstore Public Good root).
+        #[arg(long)]
+        trust_root: Option<PathBuf>,
+        /// Bypass Sigstore signature verification (only compiled with --features insecure-skip-verify).
+        #[cfg(feature = "insecure-skip-verify")]
+        #[arg(long)]
+        insecure_skip_verify: bool,
         /// Comma-separated control-plane endpoints (defaults to --addr).
         #[arg(long)]
         endpoints: Option<String>,
@@ -1161,12 +1188,43 @@ async fn run_reload_hook(cmd: &str, target: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Supply-chain verification mode for staged rolling upgrades.
+#[derive(Debug, Clone)]
+pub enum SupplyChainCheck {
+    /// Enforce full Sigstore bundle (and optional checksums/SLSA provenance) verification (default).
+    Enforce {
+        bundle: Option<PathBuf>,
+        checksums: Option<PathBuf>,
+        provenance: Option<PathBuf>,
+        policy: VerifyPolicy,
+    },
+    /// Artifact was already extracted from a Sigstore-verified release archive (e.g. automatic maintenance).
+    VerifiedSignedArchive {
+        archive_sha256: String,
+        identity: String,
+    },
+    /// Explicitly skip Sigstore signature verification (prints a loud warning; disabled in default CLI builds).
+    InsecureSkipVerify,
+}
+
+impl Default for SupplyChainCheck {
+    fn default() -> Self {
+        Self::Enforce {
+            bundle: None,
+            checksums: None,
+            provenance: None,
+            policy: VerifyPolicy::default(),
+        }
+    }
+}
+
 /// Configuration for executing a staged rolling upgrade.
 pub struct StagedUpgradeConfig {
     pub current_version: String,
     pub target_version: String,
     pub binary: PathBuf,
     pub expected_sha256: Option<String>,
+    pub supply_chain: SupplyChainCheck,
     pub endpoints: Vec<String>,
     pub install_path: PathBuf,
     pub state_dir: PathBuf,
@@ -1194,7 +1252,58 @@ where
     F: FnMut(&UpgradeStep, bool) -> Fut,
     Fut: Future<Output = Result<(), String>>,
 {
-    let artifact = match verify_artifact(&cfg.binary, cfg.expected_sha256.as_deref()) {
+    let artifact_res: Result<ArtifactVerification, String> = match &cfg.supply_chain {
+        SupplyChainCheck::Enforce {
+            bundle,
+            checksums,
+            provenance,
+            policy,
+        } => {
+            let mut policy = policy.clone();
+            if policy.identity_regexp == DEFAULT_RELEASE_IDENTITY_REGEXP {
+                policy.identity_regexp =
+                    tachyk_security::release_identity_regexp_for_tag(&cfg.target_version);
+            }
+            let req = VerifyRequest {
+                artifact: cfg.binary.clone(),
+                expected_sha256: cfg.expected_sha256.clone(),
+                checksums_path: checksums.clone(),
+                checksums_bundle_path: None,
+                bundle_path: bundle.clone(),
+                provenance_path: provenance.clone(),
+                provenance_bundle_path: None,
+                policy,
+            };
+            verify_artifact_supply_chain(&req)
+                .map(|r| ArtifactVerification {
+                    path: r.artifact,
+                    size_bytes: r.size_bytes,
+                    sha256: r.sha256,
+                })
+                .map_err(|e| format!("supply-chain verification failed: {e}"))
+        }
+        SupplyChainCheck::VerifiedSignedArchive {
+            archive_sha256,
+            identity,
+        } => {
+            if archive_sha256.is_empty() || identity.is_empty() {
+                Err(
+                    "VerifiedSignedArchive requires non-empty archive_sha256 and identity"
+                        .to_string(),
+                )
+            } else {
+                verify_artifact(&cfg.binary, cfg.expected_sha256.as_deref())
+            }
+        }
+        SupplyChainCheck::InsecureSkipVerify => {
+            eprintln!(
+                "WARNING: skipping Sigstore signature verification for {} (--insecure-skip-verify); verifying SHA-256 only",
+                cfg.binary.display()
+            );
+            verify_artifact(&cfg.binary, cfg.expected_sha256.as_deref())
+        }
+    };
+    let artifact = match artifact_res {
         Ok(a) => a,
         Err(err) => {
             let state = UpgradeState {
@@ -1675,6 +1784,14 @@ pub async fn run_upgrade_cmd(
             target_version,
             binary,
             sha256,
+            bundle,
+            checksums,
+            provenance,
+            certificate_identity_regexp,
+            certificate_oidc_issuer,
+            trust_root,
+            #[cfg(feature = "insecure-skip-verify")]
+            insecure_skip_verify,
             endpoints,
             install_path,
             state_dir,
@@ -1692,11 +1809,37 @@ pub async fn run_upgrade_cmd(
         } => {
             let eps = resolve_endpoints(endpoints, default_addr)?;
             let st_dir = state_dir.unwrap_or_else(|| data_dir.join("upgrade"));
+            let trust_root_json = match trust_root {
+                Some(path) => Some(
+                    fs::read_to_string(&path)
+                        .map_err(|e| format!("cannot read trust root {}: {e}", path.display()))?,
+                ),
+                None => None,
+            };
+            #[cfg(feature = "insecure-skip-verify")]
+            let skip_verify = insecure_skip_verify;
+            #[cfg(not(feature = "insecure-skip-verify"))]
+            let skip_verify = false;
+            let supply_chain = if skip_verify {
+                SupplyChainCheck::InsecureSkipVerify
+            } else {
+                SupplyChainCheck::Enforce {
+                    bundle,
+                    checksums,
+                    provenance,
+                    policy: VerifyPolicy {
+                        identity_regexp: certificate_identity_regexp,
+                        oidc_issuer: certificate_oidc_issuer,
+                        trust_root_json,
+                    },
+                }
+            };
             let cfg = StagedUpgradeConfig {
                 current_version: current_version.to_string(),
                 target_version,
                 binary,
                 expected_sha256: sha256,
+                supply_chain,
                 endpoints: eps,
                 install_path,
                 state_dir: st_dir,

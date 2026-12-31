@@ -558,6 +558,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"
 dependencies = [
  "futures-core",
+ "futures-sink",
 ]
 
 [[package]]
@@ -565,6 +566,12 @@ name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
+
+[[package]]
+name = "futures-io"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
 
 [[package]]
 name = "futures-sink"
@@ -585,7 +592,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
 dependencies = [
  "futures-core",
+ "futures-io",
+ "futures-sink",
  "futures-task",
+ "memchr",
  "pin-project-lite",
  "slab",
 ]
@@ -1375,7 +1385,9 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -1720,6 +1732,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "parking_lot",
+ "rcgen",
  "reqwest",
  "rustls",
  "serde",
@@ -1729,12 +1742,14 @@ dependencies = [
  "tachyk-api",
  "tachyk-net",
  "tachyk-scheduler",
+ "tachyk-security",
  "tachyk-store",
  "tachyk-wal",
  "tar",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -1765,6 +1780,7 @@ dependencies = [
 name = "tachyk-cli"
 version = "0.5.1"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
  "clap",
@@ -1775,6 +1791,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "mimalloc",
+ "rcgen",
  "regex",
  "reqwest",
  "serde",
@@ -1808,6 +1825,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "parking_lot",
+ "rcgen",
  "reqwest",
  "rustls",
  "serde",
@@ -1895,6 +1913,7 @@ dependencies = [
  "libc",
  "parking_lot",
  "rcgen",
+ "regex",
  "reqwest",
  "rustls",
  "serde",
@@ -1906,6 +1925,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "x509-parser",
  "zeroize",
 ]
 
@@ -2473,11 +2493,15 @@ name = "xtask"
 version = "0.5.1"
 dependencies = [
  "base64 0.23.1",
+ "flate2",
  "reqwest",
  "serde-saphyr",
  "serde_json",
  "sha2",
+ "tar",
+ "tempfile",
  "tokio",
+ "x509-parser",
 ]
 
 [[package]]

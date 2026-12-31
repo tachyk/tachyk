@@ -31,20 +31,39 @@
 ## 4. Durability & `InstallSnapshot` (`storage.rs`)
 
 - **Hard state (`raft_hard_state.bin`):** Atomic `tmp -> sync_all -> rename -> dir fsync` persistence of `(current_term, voted_for, crc32)` before every vote or term increment.
-- **Shared `WalIoBackend` & pre-zeroed log segments (`raft_log.wal`):** Uses the same `io_uring` / `pwrite+fdatasync` `WalIoBackend` and pre-zeroed segment strategy as `tachyk-wal`, with CRC32 framing and torn-tail truncation on recovery.
+- **Shared `WalIoBackend` & pre-zeroed log segments (`raft_log.wal`):** Uses the same `pwrite+fdatasync` (default) / opt-in `io_uring` `WalIoBackend` and pre-zeroed segment strategy as `tachyk-wal`, with CRC32 framing and torn-tail truncation on recovery.
 - **`InstallSnapshot`:** Brings lagging or fresh followers up to `snapshot_index` atomically before resuming incremental `AppendEntries`.
 
 ## 5. CLI Flags & Subcommands
 
 - Bootstrap a 3-node cluster:
-  `tachyk serve --listen <addr> --node-id <u64> --raft-addr <host:port> --peers <id=host:port,...>`
+  `tachyk serve --listen <addr> --node-id <u64> --raft-addr <host:port> --peers <id=host:port,...> --tls-cert <cert> --tls-key <key> --tls-client-ca <ca>`
+- Peer transport security:
+  - A server that has other Raft members (listed in `--peers` or restored from persisted membership) refuses to start with plaintext peer RPCs. Configure mutual TLS with `--tls-cert`, `--tls-key`, and `--tls-client-ca`; `--raft-mtls` is then enabled for peer connections.
+  - `--insecure-raft-plaintext` (environment `TACHYK_INSECURE_RAFT_PLAINTEXT`) allows plaintext peer RPCs on an isolated network. It prints a startup warning, and `tachyk doctor` reports `cluster.raft_peer_transport` as a warning while such a server is running.
+  - Single-node servers without peers keep working without TLS. Their Raft port rejects peer RPCs unless mutual TLS or the explicit plaintext opt-in is configured. To add the first peer dynamically with `tachyk join`, start every member with mutual TLS.
+  - Migration from earlier releases: this is a breaking change in v0.6.0. Configure TLS on every control-plane member before upgrading, or start members with `--insecure-raft-plaintext` until certificates are deployed. See [Upgrades](upgrades.md#raft-mutual-tls-when-upgrading-to-v060).
+  - Terraform and OpenTofu: the [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk) modules default `raft_mtls` to `true`. The root module's `insecure_raft_plaintext` defaults to `false` and passes `--insecure-raft-plaintext` only when explicitly enabled.
+
 - Dynamic membership changes:
   - `tachyk join --peer <existing-raft-addr> --node-id <u64> [--raft-addr <host:port>]`
   - `tachyk leave --node-id <u64> [--peer <existing-raft-addr>]`
+  - Add `--raft-mtls`, `--tls-ca`, `--tls-cert`, and `--tls-key` to these commands to use mutual TLS. See [Raft Peer mTLS](ktls-offload.md#raft-peer-mtls).
 - Inspection and benchmarks:
   - `tachyk cluster status --addr <uds|tcp>`
     - The leader reports a peer as `up` when it has recently received a response from that peer. Followers periodically probe their peers with read-only PreVote requests, which older releases also understand, so the status is accurate from any node. A peer is reported as `down` when no recent contact has been recorded (within `2 * election_timeout_max`, 600 ms by default). These probes do not affect elections, replication, or leader leases.
   - `tachyk bench-raft --addrs <addr1,addr2,addr3> [--write-ops 4000] [--read-ops 40000] [--threads 8]`
+
+`tachyk serve` binds the Raft peer address before binding the client API. If the
+Raft address cannot be bound, the server exits with an error instead of starting
+a node that cannot communicate with its peers. If the Raft task stops
+unexpectedly while the server is running, the server also shuts down and returns
+an error, allowing a service manager to restart it.
+
+Before binding, the server checks the configured Raft peer transport. A
+multi-member cluster without mutual TLS still refuses to start unless
+`--insecure-raft-plaintext` is explicitly set. A bind failure never causes the
+server to use another address or change its peer transport.
 
 ## 6. Verification
 
@@ -79,9 +98,9 @@ digits, `-`, `_` and `.`, starting and ending with a letter or digit.
 Example for a 3-voter cluster:
 
 ```bash
-tachyk serve --listen 10.0.0.11:7443 --node-id 1 --raft-addr 10.0.0.11:7501 --peers 1=10.0.0.11:7501,2=10.0.0.12:7501,3=10.0.0.13:7501 --failure-domain zone-a
-tachyk serve --listen 10.0.0.12:7443 --node-id 2 --raft-addr 10.0.0.12:7501 --peers 1=10.0.0.11:7501,2=10.0.0.12:7501,3=10.0.0.13:7501 --failure-domain zone-b
-tachyk serve --listen 10.0.0.13:7443 --node-id 3 --raft-addr 10.0.0.13:7501 --peers 1=10.0.0.11:7501,2=10.0.0.12:7501,3=10.0.0.13:7501 --failure-domain zone-c
+tachyk serve --listen 10.0.0.11:7443 --node-id 1 --raft-addr 10.0.0.11:7501 --peers 1=10.0.0.11:7501,2=10.0.0.12:7501,3=10.0.0.13:7501 --failure-domain zone-a --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt
+tachyk serve --listen 10.0.0.12:7443 --node-id 2 --raft-addr 10.0.0.12:7501 --peers 1=10.0.0.11:7501,2=10.0.0.12:7501,3=10.0.0.13:7501 --failure-domain zone-b --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt
+tachyk serve --listen 10.0.0.13:7443 --node-id 3 --raft-addr 10.0.0.13:7501 --peers 1=10.0.0.11:7501,2=10.0.0.12:7501,3=10.0.0.13:7501 --failure-domain zone-c --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt
 ```
 
 ### Terraform and OpenTofu

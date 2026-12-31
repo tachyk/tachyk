@@ -1,0 +1,174 @@
+name: Isolate Cargo home
+description: >-
+  Give this Linux job fresh, private Cargo and Rustup homes so concurrent jobs
+  on the same host cannot modify its dependencies or compiler toolchains.
+
+inputs:
+  additional-toolchain:
+    description: Additional pinned Rust toolchain needed by this job
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Create private Cargo and Rustup homes
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        SOURCE_ROOT: ${{ github.action_path }}
+        ADDITIONAL_TOOLCHAIN: ${{ inputs.additional-toolchain }}
+      run: |
+        set -euo pipefail
+        : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
+        case "$RUNNER_TEMP" in
+          /*) ;;
+          *)
+            echo "RUNNER_TEMP must be an absolute path" >&2
+            exit 1
+            ;;
+        esac
+
+        original="${CARGO_HOME:-$HOME/.cargo}"
+        # A runner executes one job at a time, and each runner has its own
+        # temporary directory. Keep the path stable so cache keys remain stable.
+        isolated="$RUNNER_TEMP/tachyk-cargo-home"
+        case "$original" in
+          "$isolated"|"$isolated"/*)
+            echo "The existing Cargo home overlaps the isolated Cargo home" >&2
+            exit 1
+            ;;
+        esac
+
+        original_rustup="${RUSTUP_HOME:-$HOME/.rustup}"
+        isolated_rustup="$RUNNER_TEMP/tachyk-rustup-home"
+        case "$original_rustup" in
+          "$isolated_rustup"|"$isolated_rustup"/*)
+            echo "The existing Rustup home overlaps the isolated Rustup home" >&2
+            exit 1
+            ;;
+        esac
+
+        source_root="$(cd "$SOURCE_ROOT/../../.." && pwd)"
+        pinned="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$source_root/rust-toolchain.toml")"
+        additional="${ADDITIONAL_TOOLCHAIN:-}"
+        for channel in "$pinned" $additional; do
+          if [[ ! "$channel" =~ ^([0-9]+\.[0-9]+\.[0-9]+|nightly-[0-9]{4}-[0-9]{2}-[0-9]{2})$ ]]; then
+            echo "Expected a pinned Rust toolchain, got: $channel" >&2
+            exit 1
+          fi
+        done
+        if [ -z "$pinned" ]; then
+          echo "No pinned Rust toolchain found in rust-toolchain.toml" >&2
+          exit 1
+        fi
+
+        # Remove data left by the previous job, including a cancelled one.
+        # Do not touch the host's shared Cargo or Rustup homes.
+        rm -rf -- "$isolated" "$isolated_rustup"
+        mkdir -m 700 -- "$isolated" "$isolated_rustup"
+        mkdir -m 700 -- "$isolated/bin" "$isolated_rustup/toolchains"
+
+        # Copy only complete pinned toolchains. Independent copies (not links)
+        # keep later installations and component changes private to this job.
+        for channel in "$pinned" $additional; do
+          for candidate in "$original_rustup"/toolchains/"$channel"-*; do
+            [ -d "$candidate" ] && [ ! -L "$candidate" ] || continue
+            name="${candidate##*/}"
+            suffix="${name#"$channel"-}"
+            case "$suffix" in
+              x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
+              *) continue ;;
+            esac
+            if [ ! -f "$candidate/lib/rustlib/multirust-channel-manifest.toml" ] || [ ! -x "$candidate/bin/rustc" ]; then
+              echo "Skipping incomplete host toolchain: $name"
+              continue
+            fi
+            destination="$isolated_rustup/toolchains/$name"
+            copied=false
+            if cp -a --reflink=auto -- "$candidate" "$destination" &&
+               [ -f "$candidate/lib/rustlib/multirust-channel-manifest.toml" ] &&
+               [ -f "$destination/lib/rustlib/multirust-channel-manifest.toml" ] &&
+               "$destination/bin/rustc" -vV >/dev/null 2>&1 &&
+               "$destination/bin/cargo" --version >/dev/null 2>&1; then
+              copied=true
+            fi
+            if [ "$copied" = false ]; then
+              echo "Could not copy host toolchain $name; the job will install it privately"
+              rm -rf -- "$destination"
+            fi
+          done
+        done
+
+        printf 'version = "12"\ndefault_toolchain = "%s"\nprofile = "minimal"\n\n[overrides]\n' "$pinned" > "$isolated_rustup/settings.toml"
+        chmod 600 -- "$isolated_rustup/settings.toml"
+
+        # Swatinem/rust-cache removes existing regular files from Cargo's bin
+        # directory when it saves a cache. On self-hosted runners this includes
+        # the shared Rustup binary, breaking its Cargo and compiler proxies.
+        # Give this job independent proxies outside CARGO_HOME so neither
+        # restoring nor saving a cache can replace or remove them.
+        proxies="$isolated/rustup-proxies"
+        mkdir -m 700 -- "$proxies"
+        source_rustup="$(command -v rustup || true)"
+        if [ -z "$source_rustup" ] && [ -x "$original/bin/rustup" ]; then
+          source_rustup="$original/bin/rustup"
+        fi
+
+        copied_rustup=false
+        if [ -n "$source_rustup" ]; then
+          if cp -L -- "$source_rustup" "$proxies/rustup" &&
+             chmod 700 -- "$proxies/rustup" &&
+             RUSTUP_HOME="$isolated_rustup" "$proxies/rustup" --version >/dev/null 2>&1; then
+            copied_rustup=true
+          else
+            rm -f -- "$proxies/rustup"
+            echo "Could not copy host Rustup; installing a private copy"
+          fi
+        fi
+
+        if [ "$copied_rustup" = true ]; then
+          for proxy in cargo cargo-clippy cargo-fmt cargo-miri clippy-driver rust-analyzer rust-gdb rust-gdbgui rust-lldb rustc rustdoc rustfmt; do
+            ln -s rustup "$proxies/$proxy"
+          done
+        else
+          rustup_version=1.29.4
+          case "$(uname -m)" in
+            x86_64|amd64)
+              target=x86_64-unknown-linux-gnu
+              sha256=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
+              ;;
+            aarch64|arm64)
+              target=aarch64-unknown-linux-gnu
+              sha256=62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125
+              ;;
+            *)
+              echo "::error::Unsupported Linux architecture for Rustup: $(uname -m)"
+              exit 1
+              ;;
+          esac
+          installer="$isolated/rustup-init"
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 5 \
+            --location --silent --show-error --fail \
+            --output "$installer" \
+            "https://static.rust-lang.org/rustup/archive/$rustup_version/$target/rustup-init"
+          if ! printf '%s  %s\n' "$sha256" "$installer" | sha256sum -c -; then
+            rm -f -- "$installer"
+            echo "::error::The downloaded rustup binary does not match the pinned SHA-256 checksum."
+            exit 1
+          fi
+          # The verified binary acts as the Rustup command and its proxies.
+          # Name it rustup so that it does not run as an installer.
+          chmod 0700 "$installer"
+          mv -f -- "$installer" "$proxies/rustup"
+          for proxy in cargo cargo-clippy cargo-fmt cargo-miri clippy-driver rust-analyzer rust-gdb rust-gdbgui rust-lldb rustc rustdoc rustfmt; do
+            ln -s rustup "$proxies/$proxy"
+          done
+          printf 'version = "12"\ndefault_toolchain = "%s"\nprofile = "minimal"\n\n[overrides]\n' "$pinned" > "$isolated_rustup/settings.toml"
+          chmod 600 -- "$isolated_rustup/settings.toml"
+        fi
+
+        printf '%s\n' "$isolated/bin" >> "$GITHUB_PATH"
+        printf '%s\n' "$proxies" >> "$GITHUB_PATH"
+        printf 'CARGO_HOME=%s\n' "$isolated" >> "$GITHUB_ENV"
+        printf 'RUSTUP_HOME=%s\n' "$isolated_rustup" >> "$GITHUB_ENV"

@@ -10,6 +10,9 @@ All notable changes are documented here. Format follows
 
 These changes are introduced in v0.6.0.
 
+- **Node image signature policy enforced by default for `ghcr.io/tachyk/*` (Decision 018 layer 2)**: the node agent now verifies Cosign v3 Sigstore v0.3 bundles attached via OCI 1.1 Referrers (API with `sha256-<hex>` tag-schema fallback) against `.github/workflows/container.yml` (GitHub Actions OIDC, Fulcio root, Rekor SET + Merkle inclusion proof, and DSSE subject digest match) before unpacking or reusing cached `ghcr.io/tachyk/*` images. Unsigned, tampered, or wrong-identity images fail closed.
+  - **Migration**: Official `ghcr.io/tachyk/*` images published by `.github/workflows/container.yml` are signed automatically. If you pull unsigned or locally re-tagged images under `ghcr.io/tachyk/*`, override the rule via `TACHYK_IMAGE_POLICY` or `/etc/tachyk/image-policy.json` with `"require_signature": false`. See [Image signature policy](docs/image-signature-policy.md).
+
 
 - **Kubernetes HTTP shim (`--k8s-http`) requires TLS and RBAC by default**: `tachyk serve --k8s-http <addr>` now refuses to start in cleartext HTTP without TLS unless `--insecure-cleartext-http` is explicitly passed for local development. Reverse-proxy identity headers (`X-Remote-User`) are no longer trusted by default; pass `--k8s-trust-proxy-headers` together with mTLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`) when fronting with an authenticating proxy. Startup bearer tokens are no longer printed to stdout/stderr.
   - **Migration**: Pass `--tls-cert`, `--tls-key`, and `--tls-client-ca` (or generate certs via `tachyk cert init`) when running `tachyk serve --k8s-http`. For local development/CI without TLS, explicitly add `--insecure-cleartext-http`. Terraform users on `tachyk/terraform-null-tachyk` can opt in via `k8s_trust_proxy_headers` / `insecure_cleartext_http` (both default to `false`).
@@ -19,8 +22,15 @@ These changes are introduced in v0.6.0.
   - **Migration**: Workloads that need a relaxed profile must label their namespace `pod-security.kubernetes.io/enforce: baseline` or `privileged`, or start the server with `--pod-security-default-level baseline|privileged`. Disable automatic user namespaces with `--default-user-namespaces never`.
 - **Security audit log is on by default**: `tachyk serve` writes a rotating `0600` JSONL audit log to `<data-dir>/audit.jsonl` unless `--no-audit-log` is set. Tune retention with `--audit-policy-level`, `--audit-log-max-size`, `--audit-log-max-backups`, and `--audit-log-max-age`.
   - **Migration**: Ensure the data directory has space for audit logs, or pass `--no-audit-log` if audit logging must stay disabled.
+- **io_uring WAL backend is off by default**: Starting with v0.6.0, `tachyk serve` uses `pwrite+fdatasync` for the WAL backend, and `WalConfig::enable_io_uring` defaults to `false`, reducing the Linux kernel attack surface.
+  - **Migration**: To keep the previous backend, pass `--enable-io-uring` or set `TACHYK_ENABLE_IO_URING=true` (Terraform: `enable_io_uring = true`). `--disable-io-uring` remains accepted. See [Linux Kernel Security Hardening](docs/kernel-security.md).
+
+
+- **Serving certificates renew automatically**: On the mTLS API listener, `tachyk serve` now replaces the serving certificate and private key 2 days before expiry with a new 7-day certificate when a `ca.key` file exists in `<data-dir>/pki`, the certificate directory, or the data directory. The renewed certificate retains DNS and IP subject alternative names and uses the common name `kube-apiserver`.
+  - **Migration**: If an external process manages the serving certificate, keep the cluster CA private key out of these directories. Update clients or configuration that pin the previous certificate or depend on URI subject alternative names.
 
 ### Security
+- Add short-lived certificate auto-renewal presets (`AutoRenewConfig::for_serving`, `for_node`, `for_client`) and single-use, time-limited join tokens (`JoinTokenStore`, 24h default TTL, SHA-256-only `0600` persistence, atomic single-use consumption).
 - Add `release` GitHub environment requirement to `release.yml`, expand `.github/CODEOWNERS` for security-critical paths, pin `rust-toolchain.toml`, and enable deterministic release builds (`SOURCE_DATE_EPOCH`, `--remap-path-prefix`, `--locked`) with dual-builder SHA-256 verification (`.github/workflows/reproducible-build.yml`).
 - Run cargo vet and reproducible-build checks on Hetzner runners (ephemeral VMs for pull requests), add StepSecurity `harden-runner` (`egress-policy: block`) steps to CI that activate only on GitHub-hosted runners (all current Linux jobs run on Hetzner), and document `nftables` egress allowlists for self-hosted release runners.
 - Initialize `cargo vet` (`supply-chain/`) with Mozilla, Google, Bytecode Alliance, and Embark Studios audit imports and enforce `cargo vet --locked` in CI.
@@ -38,6 +48,9 @@ These changes are introduced in v0.6.0.
 - Harden Gateway API routing (`tachyk-net`): enforce `ReferenceGrant` authorization before forwarding cross-namespace `HTTPRoute`, `TLSRoute`, and `GRPCRoute` backend references.
 
 ### Fixed
+
+- **Pod startup latency with per-pod network namespaces**: On single-node root agents, builtin per-pod network namespaces are still created for every non-hostNetwork pod, but node-global bridge, sysctl, and firewall reconciliation now runs once at first use and again only when the pod CIDR or MTU changes or the bridge disappears. Pod links, addresses, routes, and named namespaces are configured with rtnetlink instead of spawning `ip`, and the veth peer is created directly in the pod namespace. Node firewall rules are installed in one `iptables-restore --noflush` transaction. Stale veth and namespace cleanup checks whether the object exists before deleting it, so a missing object does not fail pod startup. Per-pod network isolation, bridge forwarding rules, DNS input rules, and masquerade rules are unchanged.
+- **Pods with `hostUsers: false` failed with `mkdir /etc: Read-only file system`**: On kernels that cannot idmap an overlay mount, the node agent rebuilt the overlay from idmapped layers, including the writable upper and work directories. Host root is unmapped on those idmapped directories, so overlayfs could not create its work directory and mounted the root filesystem read-only. The upper and work directories are no longer idmapped, so the overlay stays writable, while lower image layers remain idmapped. The host agent also creates missing bind-mount targets such as `/etc/hosts` before starting the container, because the overlay root directory is owned by host root and is not writable from inside the pod user namespace. User namespaces and Pod Security restricted defaults are unchanged.
 
 - **Linux namespace intermediate process file descriptors**: The intermediate process created for a Linux user and PID namespace now closes inherited file descriptors other than stdio. Because that process never execs, close-on-exec did not drop them, so it could keep another process's stdin pipe open and make process exit observation unreliable.
 

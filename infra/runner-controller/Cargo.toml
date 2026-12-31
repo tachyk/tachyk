@@ -5,7 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 worker = "0.10.0"
@@ -15,7 +15,13 @@ hmac = "0.12"
 sha2 = "0.10"
 hex = "0.4"
 subtle = "2.6"
+base64 = "0.23.1"
+rsa = { version = "0.10.0", features = ["pkcs1v15"] }
+getrandom = { version = "0.4.4", features = ["wasm_js"] }
 
 [profile.release]
 opt-level = "s"
 lto = true
+
+[dev-dependencies]
+rand = "0.10.5"

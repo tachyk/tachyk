@@ -71,7 +71,7 @@ impl Default for WalConfig {
             max_batch_bytes: 512 * 1024,
             sync_on_commit: true,
             prealloc_chunk_bytes: backend::DEFAULT_PREALLOC_CHUNK_BYTES,
-            enable_io_uring: true,
+            enable_io_uring: false,
             enable_sqpoll: false,
             prefer_sqpoll: true,
             pin_writer_core: false,
