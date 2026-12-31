@@ -43,7 +43,10 @@ async fn spawn_api() -> (String, TempDir) {
         let _ = serve_k8s_http_on_listener_with_config(
             listener,
             store,
-            HttpShimConfig::default(),
+            HttpShimConfig {
+                auth: None,
+                ..HttpShimConfig::default()
+            },
             std::future::pending(),
         )
         .await;
@@ -508,7 +511,10 @@ async fn compare_fails_when_kept_pod_port_becomes_unreachable() {
         let _ = serve_k8s_http_on_listener_with_config(
             listener,
             store_srv,
-            HttpShimConfig::default(),
+            HttpShimConfig {
+                auth: None,
+                ..HttpShimConfig::default()
+            },
             std::future::pending(),
         )
         .await;

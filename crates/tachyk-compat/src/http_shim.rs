@@ -168,7 +168,8 @@ pub struct HttpShimConfig {
     pub tls_config: Option<Arc<rustls::ServerConfig>>,
     /// Optional Linux kTLS offload mode for HTTPS/watch connections (always Off in FIPS builds).
     pub ktls_mode: tachyk_security::KtlsMode,
-    /// Optional AuthN + RBAC enforcement. `None` preserves open local dev mode.
+    /// AuthN + RBAC enforcement. By default, requests require valid credentials and no static
+    /// bearer tokens are configured. Set to `None` only for tests or explicitly insecure local development.
     pub auth: Option<HttpAuthConfig>,
     /// Shared pod log ring-buffer registry for `/pods/{name}/log` and `/attach`.
     pub log_registry: Arc<PodLogRegistry>,
@@ -211,14 +212,16 @@ pub struct HttpShimConfig {
     pub default_user_namespaces: bool,
 }
 
-// nosemgrep: semgrep.blocking.tachyk-no-default-auth-none -- low-level struct default; CLI and Cell entrypoints enforce auth/TLS
 impl Default for HttpShimConfig {
     fn default() -> Self {
         Self {
             bookmark_interval: Duration::from_secs(5),
             tls_config: None,
             ktls_mode: tachyk_security::KtlsMode::Off,
-            auth: None,
+            auth: Some(HttpAuthConfig::with_tokens(
+                RbacEngine::with_default_roles(),
+                HashMap::new(),
+            )),
             log_registry: PodLogRegistry::new(),
             service_cidr: DEFAULT_SERVICE_CIDR.to_string(),
             endpoint_registry: EndpointRegistry::new(),
@@ -9988,11 +9991,52 @@ fn set_resource_version(obj: &mut Value, rev: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use http_body_util::Full;
     use tachyk_store::StoreConfig;
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
+
+    async fn serve_k8s_http_on_listener<F>(
+        listener: tokio::net::TcpListener,
+        store: std::sync::Arc<tachyk_store::Store>,
+        shutdown: F,
+    ) -> std::io::Result<()>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let mut config = super::HttpShimConfig::default();
+        config.auth = None;
+        super::serve_k8s_http_on_listener_with_config(listener, store, config, shutdown).await
+    }
+
+    #[tokio::test]
+    async fn default_http_config_rejects_unauthenticated_requests() {
+        let config = HttpShimConfig::default();
+        let auth = config
+            .auth
+            .as_ref()
+            .expect("default configuration must require authentication");
+        assert!(!auth.trust_remote_user);
+        assert!(auth.bearer_tokens.is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), StoreConfig::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = super::serve_k8s_http_on_listener(listener, store, async {
+                let _ = stopped.await;
+            })
+            .await;
+        });
+        let (status, _) = http_req(addr, "GET", "/api/v1/namespaces/default/pods", None).await;
+        assert_eq!(status, 401);
+        let _ = stop.send(());
+        let _ = handle.await;
+    }
 
     async fn http_req(
         addr: SocketAddr,
@@ -10265,7 +10309,10 @@ mod tests {
             let _ = serve_k8s_http_on_listener_with_config(
                 listener,
                 store,
-                HttpShimConfig::default(),
+                HttpShimConfig {
+                    auth: None,
+                    ..HttpShimConfig::default()
+                },
                 async {
                     let _ = rx.await;
                 },
@@ -10327,6 +10374,7 @@ Host: localhost
         let (tx, rx) = oneshot::channel::<()>();
         let cfg = HttpShimConfig {
             bookmark_interval: Duration::from_millis(80),
+            auth: None,
             ..HttpShimConfig::default()
         };
         let srv = tokio::spawn(async move {
@@ -13954,7 +14002,10 @@ Host: localhost
             let _ = serve_k8s_http_on_listener_with_config(
                 listener,
                 store,
-                HttpShimConfig::default(),
+                HttpShimConfig {
+                    auth: None,
+                    ..HttpShimConfig::default()
+                },
                 async move {
                     let _ = rx.await;
                 },
@@ -14113,7 +14164,10 @@ Connection: close
             let _ = serve_k8s_http_on_listener_with_config(
                 listener,
                 store,
-                HttpShimConfig::default(),
+                HttpShimConfig {
+                    auth: None,
+                    ..HttpShimConfig::default()
+                },
                 async move {
                     let _ = rx.await;
                 },
@@ -14268,7 +14322,10 @@ Connection: close
             let _ = serve_k8s_http_on_listener_with_config(
                 listener,
                 store,
-                HttpShimConfig::default(),
+                HttpShimConfig {
+                    auth: None,
+                    ..HttpShimConfig::default()
+                },
                 async move {
                     let _ = rx.await;
                 },

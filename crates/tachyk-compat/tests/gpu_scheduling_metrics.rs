@@ -122,7 +122,10 @@ async fn k8s_http_scheduler_enforces_gpu_bin_packing_exhaustion_and_prometheus_m
         let _ = serve_k8s_http_on_listener_with_config(
             listener,
             srv_store,
-            HttpShimConfig::default(),
+            HttpShimConfig {
+                auth: None,
+                ..HttpShimConfig::default()
+            },
             async move {
                 let _ = stop_rx.await;
             },

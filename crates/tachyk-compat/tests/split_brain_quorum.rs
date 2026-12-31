@@ -5,7 +5,6 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tachyk_compat::http_shim::serve_k8s_http_on_listener;
 use tachyk_store::{Store, StoreConfig, StoreError, WriteReceipt, WriteReplicator};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
@@ -209,4 +208,20 @@ async fn k8s_http_shim_rejects_mutations_with_503_when_quorum_lost() {
 
     let _ = tx.send(());
     let _ = srv.await;
+}
+
+async fn serve_k8s_http_on_listener<F>(
+    listener: tokio::net::TcpListener,
+    store: std::sync::Arc<tachyk_store::Store>,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    let mut config = tachyk_compat::http_shim::HttpShimConfig::default();
+    config.auth = None;
+    tachyk_compat::http_shim::serve_k8s_http_on_listener_with_config(
+        listener, store, config, shutdown,
+    )
+    .await
 }

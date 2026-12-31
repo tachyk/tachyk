@@ -57,7 +57,10 @@ async fn wg_mesh_http_api_is_disabled_by_default() {
         let _ = serve_k8s_http_on_listener_with_config(
             listener,
             store,
-            HttpShimConfig::default(),
+            HttpShimConfig {
+                auth: None,
+                ..HttpShimConfig::default()
+            },
             async {
                 let _ = rx.await;
             },

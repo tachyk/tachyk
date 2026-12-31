@@ -86,7 +86,7 @@ async fn node_projector_preserves_provider_id_and_external_ip() {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let st_srv = Arc::clone(&store);
     let srv = tokio::spawn(async move {
-        let _ = tachyk_compat::http_shim::serve_k8s_http_shim(addr, st_srv, async move {
+        let _ = serve_k8s_http_shim(addr, st_srv, async move {
             let _ = rx.await;
         })
         .await;
@@ -478,4 +478,18 @@ pools:
     assert!(servers.lock().is_empty());
 
     mock.abort();
+}
+
+async fn serve_k8s_http_shim<F>(
+    bind_addr: std::net::SocketAddr,
+    store: std::sync::Arc<tachyk_store::Store>,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    let mut config = tachyk_compat::http_shim::HttpShimConfig::default();
+    config.auth = None;
+    tachyk_compat::http_shim::serve_k8s_http_shim_with_config(bind_addr, store, config, shutdown)
+        .await
 }

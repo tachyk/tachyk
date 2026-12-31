@@ -1,7 +1,6 @@
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tachyk_compat::http_shim::serve_k8s_http_on_listener;
 use tachyk_store::{Store, StoreConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -818,4 +817,20 @@ async fn openapi_v2_covers_builtins_and_dynamic_crds() {
 
     let _ = tx.send(());
     let _ = handle.await;
+}
+
+async fn serve_k8s_http_on_listener<F>(
+    listener: tokio::net::TcpListener,
+    store: std::sync::Arc<tachyk_store::Store>,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    let mut config = tachyk_compat::http_shim::HttpShimConfig::default();
+    config.auth = None;
+    tachyk_compat::http_shim::serve_k8s_http_on_listener_with_config(
+        listener, store, config, shutdown,
+    )
+    .await
 }

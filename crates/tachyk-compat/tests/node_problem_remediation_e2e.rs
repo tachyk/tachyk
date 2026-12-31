@@ -38,6 +38,7 @@ async fn http_npd_conditions_events_remediation_pipeline_and_prometheus_metrics(
             auto_uncordon_on_recovery: true,
             ..NodeRemediationConfig::default()
         },
+        auth: None,
         ..HttpShimConfig::default()
     };
 

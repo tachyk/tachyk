@@ -493,6 +493,7 @@ async fn failing_siem_sink_never_blocks_api_requests_and_records_errors_and_drop
     let (api_stop_tx, api_stop_rx) = oneshot::channel::<()>();
     let shim_cfg = HttpShimConfig {
         audit_stream: Some(Arc::clone(&dispatcher)),
+        auth: None,
         ..HttpShimConfig::default()
     };
     let api_task = tokio::spawn(async move {

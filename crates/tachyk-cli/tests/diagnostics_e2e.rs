@@ -660,7 +660,10 @@ async fn spawn_api() -> (String, Arc<Store>, TempDir) {
         let _ = serve_k8s_http_on_listener_with_config(
             listener,
             srv_store,
-            HttpShimConfig::default(),
+            HttpShimConfig {
+                auth: None,
+                ..HttpShimConfig::default()
+            },
             std::future::pending(),
         )
         .await;
