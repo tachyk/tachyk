@@ -8,8 +8,14 @@ on:
 permissions:
   contents: read
 
+# Serialize monitor runs for the same ref without interrupting an active audit.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   monitor:
+    name: Monitor Rekor transparency log
     runs-on: [self-hosted, Linux, X64, hetzner, tachyk] # zizmor: ignore[self-hosted-runner]
     timeout-minutes: 15
     steps:
@@ -20,4 +26,4 @@ jobs:
       - name: Audit Rekor transparency log entries for tachyk release identity
         env:
           GH_TOKEN: ${{ github.token }}
-        run: cargo xtask rekor-monitor --repo "${{ github.repository }}"
+        run: cargo xtask rekor-monitor --repo "$GITHUB_REPOSITORY"
