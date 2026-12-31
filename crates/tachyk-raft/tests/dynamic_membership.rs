@@ -120,7 +120,13 @@ async fn dynamic_membership_add_remove_voter_and_persist() {
             true,
         )
         .await
-        .unwrap();
+        .unwrap_or_else(|e| {
+            panic!(
+                "write after adding voter failed: {e}; leader: {}; new voter: {}",
+                node1.status().format_summary(),
+                node2.status().format_summary()
+            )
+        });
 
     for _ in 0..150 {
         if store2.get(b"k/dyn").is_some() {

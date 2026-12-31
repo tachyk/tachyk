@@ -99,6 +99,8 @@ impl RaftInner {
     }
 }
 
+const PROPOSAL_TIMEOUT: Duration = Duration::from_millis(1500);
+
 const RAFT_TLS_REQUIRED: &str = "Raft peer RPCs require mutual TLS: configure --tls-cert, --tls-key, and --tls-client-ca (or pass --insecure-raft-plaintext only on an isolated network)";
 
 pub struct RaftNode {
@@ -595,7 +597,7 @@ impl RaftNode {
         if matches!(cmd, RaftCommand::AddVoter { .. }) && self.plaintext_peers_refused() {
             return Err(RaftError::InvalidMembership(RAFT_TLS_REQUIRED.to_string()));
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        let deadline = tokio::time::Instant::now() + PROPOSAL_TIMEOUT;
         let mut last_err = RaftError::NoLeader;
 
         loop {
@@ -1122,7 +1124,61 @@ impl RaftNode {
         any_durable: bool,
     ) {
         // Replicate to peers in parallel until majority ACKs >= end_idx (or quorum failure).
-        let committed = self.replicate_to_quorum(term, end_idx, any_durable).await;
+        let retry_deadline = tokio::time::Instant::now() + PROPOSAL_TIMEOUT;
+        let mut committed = self.replicate_to_quorum(term, end_idx, any_durable).await;
+        // A failed replication round does not mean that the cluster lost quorum.
+        // The first write after adding a voter also catches that voter up, and
+        // its RPC may time out or queue behind a concurrent heartbeat. Retransmit
+        // the same log entries while still leader in the same term; never append
+        // the proposal again.
+        while !committed {
+            {
+                let g = self.inner.lock();
+                if self.isolated.load(Ordering::SeqCst)
+                    || g.role != Role::Leader
+                    || g.storage.hard_state.current_term != term
+                {
+                    break;
+                }
+                let snap = g.storage.snapshot_meta.last_included_index;
+                let intact = (start_idx..=end_idx)
+                    .all(|idx| idx < snap || g.storage.term_at(idx) == Some(term));
+                if !intact {
+                    break;
+                }
+                // A concurrent heartbeat or a later batch may have committed
+                // these entries in the meantime.
+                if g.commit_index >= end_idx {
+                    committed = true;
+                    break;
+                }
+            }
+            let remaining = retry_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() || batch.iter().all(|p| p.resp_tx.is_closed()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20).min(remaining)).await;
+            let remaining = retry_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                continue;
+            }
+            let leader_unchanged = {
+                let g = self.inner.lock();
+                !self.isolated.load(Ordering::SeqCst)
+                    && g.role == Role::Leader
+                    && g.storage.hard_state.current_term == term
+                    && g.commit_index < end_idx
+            };
+            if !leader_unchanged {
+                continue;
+            }
+            committed = tokio::time::timeout(
+                remaining,
+                self.replicate_to_quorum(term, end_idx, any_durable),
+            )
+            .await
+            .unwrap_or(false);
+        }
         if !committed {
             // A leadership change while this batch was replicating does not mean the
             // entries were lost: the previous round may already have reached a quorum,
@@ -1825,9 +1881,11 @@ impl RaftNode {
                         let next_idx = g.storage.last_index() + 1;
                         g.next_index.entry(id).or_insert(next_idx);
                         g.match_index.entry(id).or_insert(0);
-                        g.peer_last_ack.insert(id, Instant::now());
                         let peers_copy = g.peers.clone();
                         let _ = g.storage.save_peers(&peers_copy);
+                        // Start the new voter's grace period after persisting the
+                        // membership, so a slow disk write does not consume it.
+                        g.peer_last_ack.insert(id, Instant::now());
                     }
                     if g.pending_conf_change_index == Some(next) {
                         g.pending_conf_change_index = None;
@@ -2208,6 +2266,209 @@ mod peer_rpc_stream_tests {
         assert_eq!(rc, 0);
         assert_ne!(value, 0);
     }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PeerBehavior {
+        DelayFirstReplication,
+        NeverRespond,
+        DropConnections,
+    }
+
+    struct ReplicationFixture {
+        _raft_dir: tempfile::TempDir,
+        _store_dir: tempfile::TempDir,
+        store: Arc<Store>,
+        node: Arc<RaftNode>,
+        server: tokio::task::JoinHandle<()>,
+        requests: Arc<AtomicUsize>,
+    }
+
+    impl Drop for ReplicationFixture {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    async fn replication_fixture(behavior: PeerBehavior) -> ReplicationFixture {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let seen = Arc::clone(&seen);
+                connections.spawn(async move {
+                    while let Ok(msg) = read_rpc_frame(&mut stream).await {
+                        let RaftRpc::AppendEntriesReq {
+                            term,
+                            prev_log_index,
+                            entries,
+                            ..
+                        } = msg
+                        else {
+                            break;
+                        };
+                        let n = seen.fetch_add(1, Ordering::SeqCst);
+                        match behavior {
+                            PeerBehavior::DropConnections => break,
+                            PeerBehavior::NeverRespond => continue,
+                            PeerBehavior::DelayFirstReplication if n == 0 => {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                break;
+                            }
+                            PeerBehavior::DelayFirstReplication => {}
+                        }
+                        let match_index = entries.last().map_or(prev_log_index, |e| e.index);
+                        let resp = RaftRpc::AppendEntriesResp {
+                            term,
+                            success: true,
+                            match_index,
+                        };
+                        if write_rpc_frame(&mut stream, &resp).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let raft_dir = tempfile::TempDir::new().unwrap();
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let store =
+            Arc::new(Store::open(store_dir.path(), tachyk_store::StoreConfig::default()).unwrap());
+        let cfg = RaftConfig {
+            node_id: 1,
+            data_dir: raft_dir.path().to_path_buf(),
+            raft_addr: "127.0.0.1:0".parse().unwrap(),
+            peers: Vec::new(),
+            heartbeat_interval_ms: 40,
+            election_timeout_min_ms: 120,
+            election_timeout_max_ms: 200,
+            max_batch_size: 64,
+            lease_duration_ms: 0,
+            max_in_flight_appends: 4,
+            ktls_mode: tachyk_security::KtlsMode::Off,
+        };
+        let node = RaftNode::open(cfg, Arc::clone(&store)).unwrap();
+        {
+            let mut g = node.inner.lock();
+            g.storage
+                .persist_hard_state(HardState {
+                    current_term: 1,
+                    voted_for: Some(1),
+                })
+                .unwrap();
+            g.role = Role::Leader;
+            g.leader_id = Some(1);
+            g.storage
+                .append_entries(
+                    &[LogEntry {
+                        index: 1,
+                        term: 1,
+                        cmd: RaftCommand::AddVoter {
+                            id: 2,
+                            raft_addr: peer_addr,
+                        },
+                    }],
+                    true,
+                )
+                .unwrap();
+            g.commit_index = 1;
+            node.apply_committed_locked(&mut g, true);
+            g.applied_revs.clear();
+            // The follower in this fixture acknowledges every request that it
+            // answers, so start replication at the beginning of its empty log.
+            g.next_index.insert(2, 1);
+        }
+        ReplicationFixture {
+            _raft_dir: raft_dir,
+            _store_dir: store_dir,
+            store,
+            node,
+            server,
+            requests,
+        }
+    }
+
+    async fn replicate_fixture_write(
+        f: &ReplicationFixture,
+    ) -> (Result<(u64, u64), RaftError>, u64) {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let batch = vec![PendingProposal {
+            cmd: RaftCommand::Put {
+                key: Bytes::from_static(b"k/retry"),
+                value: Bytes::from_static(b"v1"),
+            },
+            durable: true,
+            resp_tx,
+        }];
+        let (term, start, end, durable) = f.node.append_leader_batch_local(&batch).unwrap();
+        f.node
+            .replicate_and_complete_batch(batch, term, start, end, durable)
+            .await;
+        let result = resp_rx.await.unwrap();
+        (result, f.node.status().last_log_index)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn write_after_adding_voter_retries_after_replication_timeout() {
+        let f = replication_fixture(PeerBehavior::DelayFirstReplication).await;
+        let (result, last_log_index) = replicate_fixture_write(&f).await;
+        result.expect("a transient replication timeout must not fail the write");
+        assert!(f.requests.load(Ordering::SeqCst) >= 2);
+        assert_eq!(last_log_index, 2, "the write must be appended only once");
+        assert_eq!(f.node.status().commit_index, 2);
+        assert_eq!(
+            f.store.get(b"k/retry").unwrap().value,
+            Bytes::from_static(b"v1")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn write_after_adding_voter_retries_dropped_replication() {
+        let f = replication_fixture(PeerBehavior::DropConnections).await;
+        let node = Arc::clone(&f.node);
+        // Lose leadership while the leader is retrying. The unreachable peer
+        // never acknowledged the entry, so the original proposal must fail.
+        let transition = tokio::spawn({
+            let requests = Arc::clone(&f.requests);
+            async move {
+                while requests.load(Ordering::SeqCst) < 2 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                node.set_isolated(true);
+            }
+        });
+        let (result, _) = tokio::time::timeout(Duration::from_secs(5), replicate_fixture_write(&f))
+            .await
+            .expect("replication retries must stop");
+        transition.abort();
+        assert!(
+            matches!(result, Err(RaftError::NoQuorum)),
+            "unexpected result: {result:?}"
+        );
+        assert!(f.requests.load(Ordering::SeqCst) >= 2);
+        assert_eq!(f.node.status().commit_index, 1);
+        assert!(f.store.get(b"k/retry").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn write_without_quorum_fails_after_bounded_replication_retries() {
+        let f = replication_fixture(PeerBehavior::NeverRespond).await;
+        let (result, last_log_index) =
+            tokio::time::timeout(Duration::from_secs(5), replicate_fixture_write(&f))
+                .await
+                .expect("replication retries must be bounded");
+        assert!(
+            matches!(result, Err(RaftError::NoQuorum)),
+            "unexpected result: {result:?}"
+        );
+        assert_eq!(last_log_index, 2);
+        assert_eq!(f.node.status().commit_index, 1);
+        assert!(f.store.get(b"k/retry").is_none());
+    }
+
     #[tokio::test]
     async fn vote_requests_persist_term_and_single_vote() {
         let raft_dir = tempfile::TempDir::new().unwrap();
