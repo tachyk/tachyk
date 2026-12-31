@@ -131,6 +131,7 @@ tachyk maintains machine-readable coverage tracking under `security/cve-coverage
 All Linux GitHub Actions workflows run on self-hosted Hetzner Cloud infrastructure with strict separation between trusted and untrusted workloads:
 
 - **Trusted events** (`push` to `main`, release tags `v*`, scheduled jobs, maintainer `workflow_dispatch`) run on persistent hardened Hetzner runners (`[self-hosted, Linux, X64, hetzner, tachyk]`).
+- The development metrics workflow also requires `tachyk-metrics-writer`, which is assigned only to the dedicated runners `hetzner-4` through `hetzner-8` that the metrics firewall allows.
 - **Pull requests** run exclusively on disposable per-job Hetzner VMs (`[self-hosted, Linux, X64, hetzner, tachyk-ephemeral]`) provisioned on demand with single-use GitHub JIT tokens behind an inbound-closed firewall, and destroyed immediately upon job completion.
 - **macOS release exception**: Only `build-macos` in `.github/workflows/release.yml` runs on GitHub-hosted `macos-latest` runners. It is tag-triggered only (never pull requests), and its artifacts are signed and verified before publication.
 

@@ -9,6 +9,8 @@ tachyk executes all Linux GitHub Actions workflows on self-hosted Hetzner Cloud 
 | Persistent trusted pool (`hetzner-1` .. `hetzner-5`) | `[self-hosted, Linux, X64, hetzner, tachyk]` | `Default` | `push` to `main`, release tags (`v*`), scheduled jobs, maintainer `workflow_dispatch` | Long-lived hardened Linux hosts, non-root `runner` user, no sudo, no Docker daemon |
 | Ephemeral PR pool (`eph-<job_id>`) | `[self-hosted, Linux, X64, hetzner, tachyk-ephemeral]` (and `ARM64` variant on `cax21`) | `tachyk-ephemeral` | `pull_request` across all tachyk repositories | Single-job disposable Hetzner VM (`cx33` x86 or `cax21` ARM64), powered off and deleted immediately after job completion |
 
+The `Dev Metrics & Dashboards` workflow requires the additional `tachyk-metrics-writer` label on top of the persistent trusted pool labels. Only `hetzner-4` through `hetzner-8` have this label and access to the metrics endpoint. See [Observability](observability.md#engineering-and-ci-dashboards).
+
 ### macOS Release Exception
 
 The `build-macos` job in `.github/workflows/release.yml` is the sole workflow job permitted to run on GitHub-hosted runners (`macos-latest`). It runs exclusively on signed release tag pushes (`v*`), never on pull requests or untrusted code, and its build outputs are signed and verified before publication.
