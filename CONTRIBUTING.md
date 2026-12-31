@@ -29,6 +29,8 @@ source and recorded evidence. See the
 [documentation update matrix](docs/maintenance/docs-update-matrix.md) for the
 artifacts that each kind of change must update.
 
+Pull request workflows run on disposable per-job Hetzner VMs (`tachyk-ephemeral`); see [CI Runners and Isolation](docs/ci-runners.md).
+
 Pull requests that change only documentation or static files (`*.md`,
 `docs/`, `assets/`, `LICENSE*`, `NOTICE`) take the CI fast path: the required
 `check` job runs `cargo xtask hygiene` and `cargo xtask docs-check` and skips
