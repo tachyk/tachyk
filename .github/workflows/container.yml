@@ -8,6 +8,7 @@ on:
     # Application code is built into images on main and tags. Pull requests
     # build an image only when they change the packaging itself.
     paths:
+      - .github/actions/isolate-cargo-home/**
       - Dockerfile
       - .dockerignore
       - .github/workflows/container.yml
@@ -49,7 +50,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
 
       # The self-hosted runners have no Docker daemon, no sudo, and no system
       # Python. The image is therefore assembled without a daemon: the binary is

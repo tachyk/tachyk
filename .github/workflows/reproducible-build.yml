@@ -24,7 +24,11 @@ jobs:
         with:
           path: build-a-src
           persist-credentials: false
+      - name: Isolate Cargo home
+        uses: ./build-a-src/.github/actions/isolate-cargo-home
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
       - name: Deterministic build A
         working-directory: build-a-src
         env:
@@ -34,7 +38,7 @@ jobs:
           set -euo pipefail
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           export SOURCE_DATE_EPOCH
-          RUSTFLAGS="--remap-path-prefix=$(pwd)=/src --remap-path-prefix=${HOME}/.cargo=/cargo"
+          RUSTFLAGS="--remap-path-prefix=$(pwd)=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
           export RUSTFLAGS
           cargo build --release --locked -p tachyk-cli
           sha256sum target/release/tachyk | awk '{print $1}' > ../sha-a.txt
@@ -52,7 +56,11 @@ jobs:
         with:
           path: completely-different-workspace-b
           persist-credentials: false
+      - name: Isolate Cargo home
+        uses: ./completely-different-workspace-b/.github/actions/isolate-cargo-home
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
       - name: Deterministic build B
         working-directory: completely-different-workspace-b
         env:
@@ -62,7 +70,7 @@ jobs:
           set -euo pipefail
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           export SOURCE_DATE_EPOCH
-          RUSTFLAGS="--remap-path-prefix=$(pwd)=/src --remap-path-prefix=${HOME}/.cargo=/cargo"
+          RUSTFLAGS="--remap-path-prefix=$(pwd)=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
           export RUSTFLAGS
           cargo build --release --locked -p tachyk-cli
           sha256sum target/release/tachyk | awk '{print $1}' > ../sha-b.txt

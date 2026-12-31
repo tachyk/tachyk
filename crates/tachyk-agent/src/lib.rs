@@ -5,10 +5,13 @@ pub mod csi;
 pub mod env;
 pub mod gpu;
 pub mod idmap;
+pub mod image_signature;
 pub mod metrics;
 pub mod node_problem_detector;
 pub mod oci_image;
 pub mod overlay_sync;
+#[cfg(target_os = "linux")]
+pub mod pod_netlink;
 pub mod pod_netns;
 pub mod probes;
 pub mod psi_eviction;
@@ -4692,9 +4695,21 @@ mod image_pull_backoff_tests {
 
         agent.sweep_orphaned_pod_workdirs(&live).await;
         let target = std::fs::read_link(volumes_dir.join("volume")).unwrap();
+        let expected_manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "layers": [{
+                "digest": format!("sha256:{}", "b".repeat(64)),
+                "mediaType": "application/vnd.oci.image.layer.v1.tar"
+            }]
+        }))
+        .unwrap();
+        let expected_hex = crate::image_signature::manifest_digest(&expected_manifest)
+            .strip_prefix("sha256:")
+            .unwrap()
+            .to_string();
         assert_eq!(
             target,
-            dir.path().join("oci-cache/rootfs").join("a".repeat(64))
+            dir.path().join("oci-cache/rootfs").join(expected_hex)
         );
         assert_eq!(
             std::fs::read(volumes_dir.join("volume/data.txt")).unwrap(),

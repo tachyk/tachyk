@@ -23,7 +23,59 @@ The `build-macos` job in `.github/workflows/release.yml` is the sole workflow jo
 
 The redundant GitHub `CodeQL - Code Quality` dynamic workflow is disabled on `tachyk/tachyk` because `.github/workflows/codeql.yml` already runs CodeQL on tachyk-managed runners. GitHub Dependabot Updates and Dependency Graph remain GitHub-managed platform services.
 
+## Cargo Home Isolation
+
+Several persistent runners can share one host and the same default Cargo home, `~/.cargo`. Before saving a cache, `Swatinem/rust-cache` removes dependency sources, downloaded crates, and Git checkouts that the finished job did not use. Restoring a cache also writes into the Cargo home. Neither operation is safe while another job on that host is compiling from the same directory.
+
+Before setting up Rust, every Linux job that uses Rust runs [.github/actions/isolate-cargo-home](../.github/actions/isolate-cargo-home/action.yml). The CodeQL workflow runs it for Rust analysis. The action creates a private directory (mode `0700`) at `$RUNNER_TEMP/tachyk-cargo-home` and sets `CARGO_HOME` to it. Each runner has its own temporary directory and executes one job at a time, so concurrent jobs do not share downloaded dependencies. The cache action also removes Rustup itself when Rustup is installed in the shared Cargo bin directory, which makes the shared `cargo` and `rustc` proxies unusable. Each job therefore receives an independent copy of Rustup and its proxies in a private directory outside `CARGO_HOME`. If Rustup is unavailable on the host, the action downloads Rustup 1.29.4 for Linux x86_64 or ARM64 over HTTPS and verifies its pinned SHA-256 checksum before using it as a private executable. A checksum mismatch, failed download, or unsupported architecture stops the job without exporting the private environment. The action does not modify shell profiles. These private proxies and `CARGO_HOME/bin` are added to `PATH`; the action does not add the shared Cargo bin directory.
+
+The action removes any directory left by the previous job on that runner, including after cancellation. It does not delete the directory at the end of the job's normal steps, because the cache action still needs it in its post-job step. The stable path keeps cache keys stable for later jobs on the same runner. Because rust-cache includes `CARGO_HOME` in its cache key, runners with different temporary directories use separate caches. The new directory does not copy configuration or credentials from the host's Cargo home.
+
+The checkout action removes ignored build output, including `target/`, at the beginning of each job. Build artifacts remain in the job's workspace so existing artifact paths continue to work. The macOS release job is unchanged. `cargo test --locked -p xtask --test cargo_home_isolation` checks that every Linux Rust job uses this isolation and tests the action itself.
+
+The covered workflows are `ci.yml`, `cflite.yml`, `codeql.yml`,
+`conformance-history.yml`, `container.yml`, `defensive-security.yml`,
+`dev-metrics.yml`, `helm-matrix.yml`, `release.yml`,
+`rekor-monitor.yml`, `security-gates.yml`,
+`reproducible-build.yml`,
+`terraform-module-sync.yml`, and `upstream-cve-check.yml`. New Linux Rust
+jobs must run the isolation action after checkout and before any Rust setup,
+cache restoration, or Cargo command.
+
+`Swatinem/rust-cache` includes the job identifier in its cache key, unless the
+job defines a dedicated `shared-key`; the fuzzing jobs also restrict their
+caches to the `fuzz` workspace. Restored data and all subsequent cache pruning
+stay inside the current job's private directories and workspace. No workflow
+deletes the host's shared Cargo or Rustup home. The CodeQL Rust job starts with
+the private compiler and command proxies provided by the isolation action.
+
+The reproducible-build jobs check out the repository into subdirectories and
+load the same action from those directories. Release and reproducible builds
+remap the private Cargo home to `/cargo`, so dependency paths are removed from
+the resulting binaries.
+
+### Rustup Home Isolation
+
+The same action creates a private `RUSTUP_HOME` (mode `0700`) at
+`$RUNNER_TEMP/tachyk-rustup-home`. It copies the complete compiler toolchain
+pinned in `rust-toolchain.toml` and, for fuzzing jobs, the pinned nightly
+toolchain from the host. These are independent copies, not hard links or
+symbolic links. Incomplete toolchains and the floating `stable` and `nightly`
+channels are not copied. If a required toolchain cannot be copied, Rustup
+installs it into the private directory. Every later Rustup installation,
+component change, and default-toolchain change affects only that job.
+
+All Linux Rust setup steps install the compiler pinned in `rust-toolchain.toml`
+or the pinned fuzzing nightly. The dependency audit and fuzzing jobs use these
+same pinned compilers. The previous job's private Rustup home is removed when
+the runner starts its next isolated job. macOS release builds keep their
+existing setup.
+
 The CodeQL workflow installs the pinned Rust toolchain from `rust-toolchain.toml` before analyzing Rust, because the Rust extractor needs `cargo` to load the workspace even with `build-mode: none`. Ephemeral pull request VMs do not ship Rust, and the persistent runners do not reliably put `cargo` on `PATH`. A script step uses rustup from `PATH` or from the runner user's Cargo home. If neither provides a working rustup, the step downloads rustup 1.29.4 over HTTPS, verifies its pinned SHA-256 checksum, and installs job-private Rust proxies. The CodeQL checkout does not persist credentials. After the analysis, the Rust job fails if no Rust file was extracted without error, so a broken extraction cannot pass as a successful scan.
+
+## Test Server Ports
+
+The API contract and cluster posture jobs in `defensive-security` start their loopback servers with `scripts/ci-start-test-server.sh`. The script selects available ports for the native and HTTP listeners and verifies through `/proc` that the job's own server process owns both listeners before running tests. If a port is taken during startup, it stops only its own process and retries. It fails if no server becomes ready. This prevents concurrent jobs on the same host from connecting to another job's server, while preserving each job's authentication settings. Run `python3 scripts/test-ci-start-test-server.py` to test this behavior.
 
 ## Ephemeral Runner Controller
 
@@ -44,6 +96,10 @@ The ephemeral runner controller lives in `infra/runner-controller/` and runs as 
 | Controller webhook endpoint | Forged `workflow_job` requests spawning VMs or exhausting quota | Constant-time HMAC-SHA256 verification on raw request body (`401` on mismatch), org prefix check (`tachyk/`), idempotency by `gh_job_id`, and a cap of 19 concurrent ephemeral VMs and a shared-core budget check. |
 | Leaked controller credentials | Exposure of GitHub or Hetzner API tokens in git | Zero secrets are stored in the repository. `GITHUB_TOKEN`, `HCLOUD_TOKEN`, and `WEBHOOK_SECRET` exist only as encrypted Cloudflare Worker secrets. |
 | Runaway or orphaned VMs | Unbounded cloud spend from stuck jobs or missed webhooks | Wrapper enforces a 110-minute job timeout followed by `poweroff -f`, and the 2-minute scheduled reaper deletes any VM older than 2 hours. |
+| Shared Cargo home on persistent hosts | One job deleting or overwriting dependency sources while another job builds | Every Linux Rust job uses a fresh private `CARGO_HOME` under its runner's temporary directory; cache restoration and pruning affect only that directory. |
+| Shared Rustup home on persistent hosts | One job changing or removing a compiler or changing the default compiler used by another job | Every Linux Rust job uses a private `RUSTUP_HOME` and pinned compilers; only complete pinned toolchains are copied into it. |
+| Shared Rustup proxies on persistent hosts | Cache cleanup deleting Rustup or concurrent Rustup installations making `cargo` and `rustc` unavailable | Every Linux Rust job uses private Rustup, Cargo, and compiler proxies that cache restoration and cleanup do not modify. |
+| Shared loopback ports on persistent hosts | One test job sending requests to another job's server | Each defensive CI job selects its own ports and verifies listener ownership before testing. |
 
 ## Controller credentials and deletion guard
 
