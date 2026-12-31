@@ -816,7 +816,6 @@ fn volume_is_host_backed(vol: &PodVolumeSpec) -> bool {
     vol.kind == "hostPath" || vol.kind == "persistentVolumeClaim"
 }
 
-
 fn path_is_mountpoint(path: &Path) -> bool {
     let Ok(canon) = fs::canonicalize(path) else {
         return false;
@@ -2525,7 +2524,6 @@ pub fn idmap_rootfs_for_userns(_rootfs: &Path, _dest: &Path) -> io::Result<()> {
     Err(io::Error::other("user namespaces require Linux"))
 }
 
-
 /// The pod network namespace is created by the host, so it is owned by the
 /// initial user namespace. Container root inside hostUsers=false therefore
 /// lacks CAP_NET_BIND_SERVICE over that network namespace and cannot bind
@@ -2608,7 +2606,10 @@ pub fn write_oci_config_with_template_and_store(
             .get("TACHYK_HOST_NETWORK")
             .is_some_and(|v| v == "true");
         if !host_network
-            && let Some(netns) = pod_owned.runtime_spec.env.get(crate::pod_netns::POD_NETNS_ENV)
+            && let Some(netns) = pod_owned
+                .runtime_spec
+                .env
+                .get(crate::pod_netns::POD_NETNS_ENV)
         {
             let _ = allow_privileged_port_bind_in_pod_netns(netns);
         }
@@ -5796,7 +5797,10 @@ mod traversable_dir_tests {
         let outside_after = fs::metadata(&outside).unwrap();
         assert_eq!(outside_before.uid(), outside_after.uid());
         assert_eq!(outside_before.gid(), outside_after.gid());
-        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o440);
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o440
+        );
         if unsafe { libc::geteuid() } == 0 && before_uid < POD_USERNS_SIZE {
             assert_eq!(
                 fs::metadata(&file).unwrap().uid(),
