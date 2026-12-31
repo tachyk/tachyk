@@ -17,9 +17,9 @@ concurrency:
 
 jobs:
   check:
-    # Untrusted pull_request workflows run on ephemeral GitHub-hosted runners
+    # Untrusted pull_request workflows run on ephemeral per-job Hetzner VMs
     # so they never execute on persistent self-hosted release hosts.
-    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '"ubuntu-latest"' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }}
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }}
     steps:
       - name: Harden runner egress (GitHub-hosted PR runners)
         if: runner.environment == 'github-hosted'
@@ -76,8 +76,8 @@ jobs:
 
   dco:
     if: github.event_name == 'pull_request'
-    # pull_request-only job: always run on an ephemeral GitHub-hosted runner.
-    runs-on: ubuntu-latest
+    # pull_request-only job: always run on a disposable per-job Hetzner VM.
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk-ephemeral]
     steps:
       - name: Harden runner egress
         if: runner.environment == 'github-hosted'

@@ -11,7 +11,7 @@ tachyk release binaries are built deterministically so independent builders can 
 
 ## Independent Verification Workflow
 
-`.github/workflows/reproducible-build.yml` executes two independent build jobs (`build-a` and `build-b`) on separate ephemeral runners in different workspace paths, then compares their `SHA256` digests in a third `compare` job. Any mismatch fails CI.
+`.github/workflows/reproducible-build.yml` executes two independent build jobs (`build-a` and `build-b`) in different workspace paths (on ephemeral Hetzner VMs for pull requests and persistent Hetzner runners for trusted events), then compares their `SHA256` digests in a third `compare` job. Any mismatch fails CI.
 
 ## SLSA Level 3 Progress
 
