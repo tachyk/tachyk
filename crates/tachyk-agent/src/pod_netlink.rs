@@ -18,12 +18,16 @@ const NLMSG_HDRLEN: usize = 16;
 const IFINFOMSG_LEN: usize = 16;
 const IFADDRMSG_LEN: usize = 8;
 const RTMSG_LEN: usize = 12;
+const NDMSG_LEN: usize = 12;
 
 const RTM_NEWLINK: u16 = 16;
 const RTM_DELLINK: u16 = 17;
+const RTM_GETLINK: u16 = 18;
 const RTM_NEWADDR: u16 = 20;
 const RTM_GETADDR: u16 = 22;
 const RTM_NEWROUTE: u16 = 24;
+const RTM_NEWNEIGH: u16 = 28;
+const RTM_DELNEIGH: u16 = 29;
 
 const NLM_F_REQUEST: u16 = 0x01;
 const NLM_F_ACK: u16 = 0x04;
@@ -37,6 +41,7 @@ const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
 
+const IFLA_ADDRESS: u16 = 1;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
 const IFLA_MASTER: u16 = 10;
@@ -53,6 +58,11 @@ const IFA_LOCAL: u16 = 2;
 
 const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
+
+const NDA_DST: u16 = 1;
+const NDA_LLADDR: u16 = 2;
+const NUD_REACHABLE: u16 = 0x02;
+const RTN_UNICAST: u8 = 1;
 
 const IFF_UP: u32 = 0x1;
 const NLA_F_NESTED: u16 = 0x8000;
@@ -429,10 +439,88 @@ impl Nl {
         msg[NLMSG_HDRLEN] = libc::AF_INET as u8;
         msg[NLMSG_HDRLEN + 4] = 254; // RT_TABLE_MAIN
         msg[NLMSG_HDRLEN + 5] = 4; // RTPROT_STATIC
-        msg[NLMSG_HDRLEN + 7] = 1; // RTN_UNICAST
+        msg[NLMSG_HDRLEN + 7] = RTN_UNICAST;
         push_u32(&mut msg, RTA_OIF, idx);
         push_bytes(&mut msg, RTA_GATEWAY, &gateway.octets());
         self.request(msg, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE)
+    }
+
+    /// Reads the 6-byte hardware MAC address of `link` in the socket's network namespace.
+    pub fn get_link_mac(&mut self, link: &str) -> io::Result<[u8; 6]> {
+        let idx = self.link_index(link)?;
+        let seq = self.next_seq();
+        let mut msg = Self::ifinfo(idx as i32);
+        let len = msg.len() as u32;
+        msg[0..4].copy_from_slice(&len.to_ne_bytes());
+        msg[4..6].copy_from_slice(&RTM_GETLINK.to_ne_bytes());
+        msg[6..8].copy_from_slice(&NLM_F_REQUEST.to_ne_bytes());
+        msg[8..12].copy_from_slice(&seq.to_ne_bytes());
+        self.send(&msg)?;
+        let mut buf = vec![0u8; 16384];
+        let n = self.recv(&mut buf)?;
+        let mut off = 0;
+        while off + NLMSG_HDRLEN <= n {
+            let mlen = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+            let mtype = u16::from_ne_bytes(buf[off + 4..off + 6].try_into().unwrap());
+            if mlen < NLMSG_HDRLEN || off + mlen > n {
+                break;
+            }
+            if mtype == NLMSG_ERROR {
+                let errno = i32::from_ne_bytes(
+                    buf[off + NLMSG_HDRLEN..off + NLMSG_HDRLEN + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                if errno != 0 {
+                    return Err(io::Error::from_raw_os_error(-errno));
+                }
+            }
+            if mtype == RTM_NEWLINK && mlen >= NLMSG_HDRLEN + IFINFOMSG_LEN {
+                let mut mac: Option<[u8; 6]> = None;
+                parse_attrs(
+                    &buf[off + NLMSG_HDRLEN + IFINFOMSG_LEN..off + mlen],
+                    |k, v| {
+                        if k == IFLA_ADDRESS && v.len() == 6 {
+                            mac = Some([v[0], v[1], v[2], v[3], v[4], v[5]]);
+                        }
+                    },
+                );
+                if let Some(m) = mac {
+                    return Ok(m);
+                }
+            }
+            off += align(mlen);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no MAC address found for link {link}"),
+        ))
+    }
+
+    /// Replaces the IPv4 ARP neighbor entry for `addr` on `link` with `mac` (`NUD_REACHABLE`).
+    pub fn replace_neigh_v4(&mut self, link: &str, addr: Ipv4Addr, mac: [u8; 6]) -> io::Result<()> {
+        let idx = self.link_index(link)?;
+        let mut msg = vec![0u8; NLMSG_HDRLEN + NDMSG_LEN];
+        msg[NLMSG_HDRLEN] = libc::AF_INET as u8;
+        msg[NLMSG_HDRLEN + 4..NLMSG_HDRLEN + 8].copy_from_slice(&(idx as i32).to_ne_bytes());
+        msg[NLMSG_HDRLEN + 8..NLMSG_HDRLEN + 10].copy_from_slice(&NUD_REACHABLE.to_ne_bytes());
+        msg[NLMSG_HDRLEN + 11] = RTN_UNICAST;
+        push_bytes(&mut msg, NDA_DST, &addr.octets());
+        push_bytes(&mut msg, NDA_LLADDR, &mac);
+        self.request(msg, RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE)
+    }
+
+    /// Removes any IPv4 ARP neighbor entry for `addr` on `link`.
+    pub fn del_neigh_v4(&mut self, link: &str, addr: Ipv4Addr) -> io::Result<bool> {
+        let idx = match self.link_index(link) {
+            Ok(i) => i,
+            Err(_) => return Ok(false),
+        };
+        let mut msg = vec![0u8; NLMSG_HDRLEN + NDMSG_LEN];
+        msg[NLMSG_HDRLEN] = libc::AF_INET as u8;
+        msg[NLMSG_HDRLEN + 4..NLMSG_HDRLEN + 8].copy_from_slice(&(idx as i32).to_ne_bytes());
+        push_bytes(&mut msg, NDA_DST, &addr.octets());
+        self.request_tolerant(msg, RTM_DELNEIGH, 0, &[libc::ENOENT, libc::ENODEV])
     }
 }
 

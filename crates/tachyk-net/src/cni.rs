@@ -294,6 +294,7 @@ pub struct IpamAllocator {
 struct IpamState {
     by_container: BTreeMap<String, Ipv4Addr>,
     used: BTreeSet<u32>,
+    next_candidate: u32,
 }
 
 impl IpamAllocator {
@@ -325,6 +326,7 @@ impl IpamAllocator {
             leases: Mutex::new(IpamState {
                 by_container: BTreeMap::new(),
                 used: BTreeSet::new(),
+                next_candidate: host_start,
             }),
         })
     }
@@ -341,15 +343,27 @@ impl IpamAllocator {
         format!("{}/{}", Ipv4Addr::from(self.network), self.prefix_len)
     }
 
-    /// Allocates (or returns existing) deterministic IPv4 address for `container_id`.
+    /// Returns the currently allocated IPv4 address for `container_id`, if any.
+    pub fn lookup(&self, container_id: &str) -> Option<Ipv4Addr> {
+        self.leases.lock().by_container.get(container_id).copied()
+    }
+
+    /// Allocates (or returns existing) IPv4 address for `container_id`, rotating
+    /// through the subnet before reusing recently released addresses.
     pub fn allocate(&self, container_id: &str) -> Result<Ipv4Addr, CniError> {
         let mut st = self.leases.lock();
         if let Some(&existing) = st.by_container.get(container_id) {
             return Ok(existing);
         }
-        for cand in self.host_start..=self.host_end {
+        let start = st.next_candidate.clamp(self.host_start, self.host_end);
+        for cand in (start..=self.host_end).chain(self.host_start..start) {
             if !st.used.contains(&cand) {
                 st.used.insert(cand);
+                st.next_candidate = if cand == self.host_end {
+                    self.host_start
+                } else {
+                    cand + 1
+                };
                 let ip = Ipv4Addr::from(cand);
                 st.by_container.insert(container_id.to_string(), ip);
                 return Ok(ip);
@@ -1240,5 +1254,43 @@ mod tests {
             formatted,
             "K8S_POD_INFRA_CONTAINER_ID=cid-42;K8S_POD_NAME=web-0;K8S_POD_NAMESPACE=prod;K8S_POD_UID=uid-1234"
         );
+    }
+
+    #[test]
+    fn ipam_rotates_allocations_before_reusing_released_address() {
+        // /29 has usable host addresses .2, .3, .4, .5, .6 (5 slots; .1 is gateway).
+        let alloc = IpamAllocator::from_cidr("10.244.0.0/29").unwrap();
+        let ip1 = alloc.allocate("pod-1").unwrap();
+        assert_eq!(ip1, Ipv4Addr::new(10, 244, 0, 2));
+        assert_eq!(alloc.lookup("pod-1"), Some(ip1));
+
+        // Release pod-1 immediately; the next pod should receive .3 rather than
+        // immediately colliding with the just-freed .2.
+        assert_eq!(alloc.release("pod-1"), Some(ip1));
+        assert_eq!(alloc.lookup("pod-1"), None);
+
+        let ip2 = alloc.allocate("pod-2").unwrap();
+        assert_eq!(ip2, Ipv4Addr::new(10, 244, 0, 3));
+        assert_eq!(
+            alloc.allocate("pod-3").unwrap(),
+            Ipv4Addr::new(10, 244, 0, 4)
+        );
+        assert_eq!(
+            alloc.allocate("pod-4").unwrap(),
+            Ipv4Addr::new(10, 244, 0, 5)
+        );
+        assert_eq!(
+            alloc.allocate("pod-5").unwrap(),
+            Ipv4Addr::new(10, 244, 0, 6)
+        );
+        // Wrapping around reclaims .2 once all other slots are occupied.
+        assert_eq!(
+            alloc.allocate("pod-6").unwrap(),
+            Ipv4Addr::new(10, 244, 0, 2)
+        );
+        assert!(matches!(
+            alloc.allocate("pod-7"),
+            Err(CniError::SubnetExhausted)
+        ));
     }
 }

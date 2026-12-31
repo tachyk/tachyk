@@ -1189,9 +1189,10 @@ impl NodeAgent {
                 .await;
             }
         } else if self.use_builtin_pod_netns() {
+            let pod_ip = self.pod_ipam.allocator().lookup(key);
             let key_net = key.to_string();
             let _ = tokio::task::spawn_blocking(move || {
-                crate::pod_netns::teardown_builtin_pod_netns(&key_net);
+                crate::pod_netns::teardown_builtin_pod_netns_with_ip(&key_net, pod_ip);
             })
             .await;
             if self.pod_ipam.allocator().release(key).is_some() {

@@ -879,7 +879,7 @@ fn prepare_userns_volume_views(volumes_root: &Path, volumes: &[PodVolumeSpec]) -
         let view = userns_volume_view_dir(volumes_root, &vol.name);
         #[cfg(target_os = "linux")]
         {
-            if idmap_rootfs_for_userns(&vol_dir, &view).is_ok() {
+            if path_is_mountpoint(&view) || idmap_rootfs_for_userns(&vol_dir, &view).is_ok() {
                 continue;
             }
         }
