@@ -700,6 +700,12 @@ fn remove_existing_path(path: &Path) -> io::Result<()> {
 #[cfg(unix)]
 fn apply_mode_best_effort(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        // chmod follows symlinks; never change the mode of a target outside the unpack root.
+        return;
+    }
     let perm = fs::Permissions::from_mode(mode & 0o7777);
     if fs::set_permissions(path, perm).is_err() {
         // Unprivileged extraction may reject setuid/setgid/sticky bits; retry with basic 0o777.
@@ -936,6 +942,44 @@ mod tests {
         h.set_size(0);
         h.set_mode(0o755);
         b.append_link(&mut h, path, target).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cve_2021_32760_deferred_directory_chmod_does_not_follow_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&rootfs).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let layer = tmp.path().join("chmod.tar");
+        {
+            let mut b = Builder::new(File::create(&layer).unwrap());
+            let mut h = Header::new_gnu();
+            h.set_entry_type(EntryType::Directory);
+            h.set_size(0);
+            h.set_mode(0o500);
+            h.set_cksum();
+            b.append_data(&mut h, "restricted", std::io::empty())
+                .unwrap();
+
+            let mut hs = Header::new_gnu();
+            hs.set_entry_type(EntryType::Symlink);
+            hs.set_size(0);
+            hs.set_mode(0o777);
+            hs.set_cksum();
+            b.append_link(&mut hs, "restricted", &outside).unwrap();
+            b.finish().unwrap();
+        }
+        unpack_layer_tar(&layer, &rootfs, false).unwrap();
+        let mode = fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "deferred directory chmod must not follow a symlink outside the unpack root"
+        );
     }
 
     #[test]

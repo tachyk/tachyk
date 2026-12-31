@@ -22,7 +22,7 @@ State lives in memory and is made durable by an async group-commit WAL on
 - Group-commit WAL with `io_uring` (`SQPOLL`, `DEFER_TASKRUN`, `RWF_DONTCACHE`, `RWF_ATOMIC`), `fdatasync` barrier per batch, `MADV_HUGEPAGE` staging buffers, S3-compatible PITR backups, read-only WAL timeline replay (`tachyk replay`), and live node/cluster state migration (`tachyk migrate`)
 - 3-node Raft HA with quorum-lease reads, sub-second leader failover, and dynamic `tachyk join` / `tachyk leave` membership changes
 - Kubernetes 1.38 HTTP/1.1 + HTTP/2 shim (JSON and Kubernetes Protobuf requests): core/`apps/v1`/`batch/v1` resources, dynamic CRDs (`apiextensions.k8s.io/v1`), Server-Side Apply, `/status`, `/openapi/v2`, admission webhooks + in-process Rust CEL, and 58/58 live API conformance checks passing
-- OCI runtime support (`crun`, `runc`) with a pure-Rust `composefs`/`EROFS` content-addressed image store (`--image-store auto|composefs|overlayfs`, SHA-256 deduplication, `fs-verity`, automatic `overlayfs` fallback), built-in OCI Distribution v2 pull-through registry mirror (`tachyk registry serve`, `--registry-mirror`, `--offline`, and air-gapped `tachyk image export`/`import` bundles), standard volumes, CSI lifecycle, `initContainers`, probes, `logs`/`exec`/`port-forward`, `NetworkPolicy`, Gateway API, and eBPF `SOCKMAP` dataplane
+- OCI runtime support (`crun`) with a pure-Rust `composefs`/`EROFS` content-addressed image store (`--image-store auto|composefs|overlayfs`, SHA-256 deduplication, `fs-verity`, automatic `overlayfs` fallback), built-in OCI Distribution v2 pull-through registry mirror (`tachyk registry serve`, `--registry-mirror`, `--offline`, and air-gapped `tachyk image export`/`import` bundles), standard volumes, CSI lifecycle, `initContainers`, probes, `logs`/`exec`/`port-forward`, `NetworkPolicy`, Gateway API, and eBPF `SOCKMAP` dataplane
 - Advanced scheduler constraints: node/pod affinities, `PreferNoSchedule` taints, topology spread, and GPU resource accounting (`nvidia.com/gpu`, `amd.com/gpu`)
 - Horizontal Pod Autoscaling & Cluster Node Autoscaler: active `HorizontalPodAutoscaler` reconciler (`autoscaling/v1`/`v2`, `metrics.k8s.io/v1beta1`) plus a pure-Rust cloud Node Autoscaler (`tachyk autoscaler`) with blank-OS Cloud-Init bootstrapping, Hetzner Cloud provisioning, OpenStack Nova provisioning, and cooldown-based cordon/drain/scale-down
 - Pod networking: built-in `tachyk-net` (`--cni=builtin`, default) with deterministic IPAM, pure-Rust `AF_NETLINK` VXLAN/WireGuard overlays (`--overlay-mode vxlan|wireguard`) with optional node-to-node WireGuard auto-mesh and NAT relay fallback (`--wg-auto-mesh`, `--wg-relay`), atomic `nf_tables` service proxy, eBPF `SOCKMAP`/`SK_MSG` (`--sockmap`), eBPF ClusterIP/NodePort LB (`--ebpf-lb`), automatic pod and overlay [MTU sizing](docs/networking.md#pod-and-overlay-mtu) from the uplink MTU (overrides: `--pod-mtu`, `--overlay-mtu`), opt-in XDP NodePort/ClusterIP ingress fast path (`tachyk net --xdp-nodeport [--xdp-iface <iface>]`, native/generic detection with proxy fallback), eBPF TCX/TC/cgroup `NetworkPolicy` (`--ebpf-policy`), Kubernetes DNS 1.1.0 / CoreDNS-compatible in-memory UDP+TCP DNS (EDNS0, dual-stack, stub domains, hot-reloaded ConfigMap, LRU+TTL cache), `NetworkPolicy`, and Gateway API, or Bring-Your-Own-CNI (`--cni=external`) with full CNI 1.0.0 `.conflist` chaining for Cilium, Calico (BGP), Flannel, and Multus/SR-IOV (see [Networking](docs/networking.md))
@@ -67,7 +67,7 @@ flowchart TD
     store <-->|HA only| raft["Raft, typically 3 or 5 voters"]
     store --> wal["Group-commit WAL and snapshots"]
     sched["Scheduler and controllers"] <-->|Watch and update| store
-    agent["Node agent<br/>crun / runc, network namespaces"] <-->|Watch pods, report status| bin
+    agent["Node agent<br/>crun, network namespaces"] <-->|Watch pods, report status| bin
     net["Networking<br/>CNI, overlays, services, DNS"] <-->|Watch services and pods| bin
 ```
 
@@ -240,7 +240,7 @@ sudo tachyk agent --node node-1 --addr 127.0.0.1:7443 --runtime oci --work-dir /
 kubectl --server https://127.0.0.1:6443 --certificate-authority /var/lib/tachyk/pki/ca.crt --client-certificate /var/lib/tachyk/pki/admin.crt --client-key /var/lib/tachyk/pki/admin.key get pods
 ```
 
-`tachyk dev` and rootless `tachyk agent` run unprivileged (mapping `/etc/subuid` and `/etc/subgid` ranges via `newuidmap`/`newgidmap` when available so multi-UID OCI images run without root). Isolated per-pod Linux network namespaces (`tachyk-br0`), cgroups v2, and host ClusterIP Service NAT require Linux with `crun` or `runc` and root privileges (`sudo`).
+`tachyk dev` and rootless `tachyk agent` run unprivileged (mapping `/etc/subuid` and `/etc/subgid` ranges via `newuidmap`/`newgidmap` when available so multi-UID OCI images run without root). Isolated per-pod Linux network namespaces (`tachyk-br0`), cgroups v2, and host ClusterIP Service NAT require Linux with `crun` and root privileges (`sudo`).
 
 Apply manifests and pull images on the mutual TLS server above:
 

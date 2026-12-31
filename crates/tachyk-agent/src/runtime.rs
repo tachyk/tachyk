@@ -85,9 +85,10 @@ pub struct RuntimeCapabilities {
 impl RuntimeCapabilities {
     /// Probes host container/isolation capabilities non-fatally. Never panics or requires root.
     pub fn probe() -> Self {
-        let oci_binary = find_in_path("crun")
-            .map(|p| ("crun".to_string(), p))
-            .or_else(|| find_in_path("runc").map(|p| ("runc".to_string(), p)));
+        // Do not fall back to a host runc binary. tachyk ships crun in the appliance
+        // and otherwise uses its built-in namespace runtime, so unpinned runc CVEs
+        // are not executed by the agent.
+        let oci_binary = find_in_path("crun").map(|p| ("crun".to_string(), p));
 
         #[cfg(target_os = "linux")]
         let (linux_user_pid_ns, linux_uts_ipc_ns) = {

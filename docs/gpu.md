@@ -57,7 +57,7 @@ spec:
 The scheduler enforces strict extended-resource bin-packing across both the native binary scheduler (`tachyk-scheduler`) and the Kubernetes HTTP API shim (`tachyk-compat`):
 - Pods requesting `nvidia.com/gpu` are scheduled only onto Ready nodes with sufficient unallocated GPU slots.
 - When all GPU slots are allocated, additional GPU Pods remain `Pending` with `PodScheduled=False` (`Insufficient nvidia.com/gpu`) until capacity frees up.
-- When a container starts on an OCI runtime (`crun`/`runc`), `tachyk-agent` injects the resolved CDI `linux.devices`, `linux.resources.devices` cgroup allow rules, bind `mounts`, lifecycle `hooks`, and environment variables (`NVIDIA_VISIBLE_DEVICES`, `NVIDIA_DRIVER_CAPABILITIES`, etc.) directly into `config.json`.
+- When a container starts on an OCI runtime (`crun`), `tachyk-agent` injects the resolved CDI `linux.devices`, `linux.resources.devices` cgroup allow rules, bind `mounts`, lifecycle `hooks`, and environment variables (`NVIDIA_VISIBLE_DEVICES`, `NVIDIA_DRIVER_CAPABILITIES`, etc.) directly into `config.json`.
 - When the Pod exits or is deleted, its allocated GPU slots are released automatically via an RAII guard.
 
 ## GPU Time-Slicing
