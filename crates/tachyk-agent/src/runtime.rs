@@ -3648,6 +3648,34 @@ fn apply_runtime_default_seccomp(cfg: &mut String, sec_ctx: &ContainerSecurityCo
     cfg.insert_str(insert_at, &block);
 }
 
+/// Directory whose inodes can be created by the host agent.
+///
+/// An idmapped user-namespace view lives at `volumes-userns/<name>`. Creating a
+/// child there from the host user namespace fails with EOVERFLOW because host
+/// root is not mapped by that mount. The underlying `volumes/<name>` directory
+/// is the same inode tree and accepts the mkdir. The bind source stays on the
+/// idmapped view so the container sees the mapped ownership.
+fn subpath_creation_root(root: &Path) -> PathBuf {
+    let Some(parent) = root.parent() else {
+        return root.to_path_buf();
+    };
+    if parent.file_name().and_then(|n| n.to_str()) != Some("volumes-userns") {
+        return root.to_path_buf();
+    }
+    let Some(name) = root.file_name() else {
+        return root.to_path_buf();
+    };
+    let Some(pod_dir) = parent.parent() else {
+        return root.to_path_buf();
+    };
+    let underlying = pod_dir.join("volumes").join(name);
+    if underlying.exists() {
+        underlying
+    } else {
+        root.to_path_buf()
+    }
+}
+
 pub(crate) fn ensure_world_writable_dir(root: &Path, sub_path: Option<&str>) -> PathBuf {
     let _ = fs::create_dir_all(root);
     #[cfg(unix)]
@@ -3658,21 +3686,38 @@ pub(crate) fn ensure_world_writable_dir(root: &Path, sub_path: Option<&str>) -> 
     let Some(sp) = sub_path.filter(|s| !s.is_empty()) else {
         return root.to_path_buf();
     };
-    let mut cur = root.to_path_buf();
+    let create_root = subpath_creation_root(root);
+    let mut created = create_root.clone();
+    let mut view = root.to_path_buf();
     for comp in Path::new(sp).components() {
-        if let std::path::Component::Normal(part) = comp {
-            cur.push(part);
-            if !cur.exists() {
-                let _ = fs::create_dir(&cur);
+        match comp {
+            std::path::Component::Normal(part) => {
+                created.push(part);
+                view.push(part);
+                let meta = fs::symlink_metadata(&created);
+                if let Ok(meta) = meta {
+                    if meta.file_type().is_symlink() {
+                        // Do not create or descend through a symlink inside the volume.
+                        break;
+                    }
+                    continue;
+                }
+                let _ = fs::create_dir(&created);
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&cur, fs::Permissions::from_mode(0o777));
+                    let _ = fs::set_permissions(&created, fs::Permissions::from_mode(0o777));
                 }
             }
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                break;
+            }
+            std::path::Component::CurDir => {}
         }
     }
-    cur
+    view
 }
 
 /// Sanitizes a pod name into a valid Linux/RFC 1123 hostname (`<= 63` ASCII bytes,
@@ -5829,6 +5874,67 @@ mod traversable_dir_tests {
             before.uid(),
             "refresh shifted the volume file owner"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn userns_subpath_is_created_on_underlying_volume_not_idmapped_view() {
+        use std::os::unix::fs::MetadataExt;
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let volumes = tmp.path().join("volumes");
+        fs::create_dir(&volumes).unwrap();
+        let work = volumes.join("workdir1");
+        fs::create_dir(&work).unwrap();
+        let vols = vec![PodVolumeSpec {
+            name: "workdir1".into(),
+            kind: "emptyDir".into(),
+            ..Default::default()
+        }];
+        prepare_userns_volume_views(&volumes, &vols).unwrap();
+        let view = userns_volume_view_dir(&volumes, "workdir1");
+        if !path_is_mountpoint(&view) {
+            return;
+        }
+
+        let mounted = ensure_world_writable_dir(&view, Some("mypath/foo"));
+        let underlying = work.join("mypath").join("foo");
+        let created = underlying.is_dir();
+        let view_visible = mounted.is_dir();
+        let owner = fs::metadata(&underlying)
+            .map(|m| m.uid())
+            .unwrap_or(u32::MAX);
+
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("escape")).unwrap();
+        let _ = ensure_world_writable_dir(&view, Some("escape/pwn"));
+        let escaped = outside.join("pwn").exists();
+        let traversal = ensure_world_writable_dir(&view, Some("../outside/pwn2"));
+        let escaped_parent = outside.join("pwn2").exists();
+        detach_mount_path(&view);
+
+        assert_eq!(mounted, view.join("mypath").join("foo"));
+        assert!(
+            created,
+            "subpath directory was not created on the underlying volume"
+        );
+        assert!(
+            view_visible,
+            "subpath directory is not visible through the idmapped view"
+        );
+        assert_eq!(owner, 0, "subpath directory owner changed");
+        assert!(
+            !escaped,
+            "subpath creation followed a symlink out of the volume"
+        );
+        assert!(
+            !escaped_parent,
+            "subpath creation traversed parent directory"
+        );
+        assert!(!traversal.starts_with(&outside));
     }
 
     #[test]
