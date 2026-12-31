@@ -7,7 +7,7 @@ account_id = "293beb255ccb1c0ff4cfa04a14b8e895"
 GITHUB_ORG = "tachyk"
 RUNNER_GROUP_ID = "3"
 HETZNER_FIREWALL_ID = "12541428"
-MAX_CONCURRENT_VMS = "40"
+MAX_CONCURRENT_VMS = "38"
 MAX_VM_LIFETIME_SECS = "7200"
 WATCHED_REPOS = "tachyk,terraform-null-tachyk,tachyk-com,tachyk-enterprise,tachyk-crm,tavrend-site"
 

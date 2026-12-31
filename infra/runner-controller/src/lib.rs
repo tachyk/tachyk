@@ -691,6 +691,10 @@ async fn spawn_ephemeral_vm(
         "image": "ubuntu-24.04",
         "location": location,
         "firewalls": [{ "firewall": cfg.hetzner_firewall_id }],
+        "public_net": {
+            "enable_ipv4": true,
+            "enable_ipv6": false
+        },
         "labels": {
             "role": EPHEMERAL_ROLE,
             "gh_job_id": job_id_str,
@@ -700,7 +704,7 @@ async fn spawn_ephemeral_vm(
         "user_data": user_data
     });
 
-    let (status, _text) = http_json(
+    let (status, text) = http_json(
         Method::Post,
         "https://api.hetzner.cloud/v1/servers",
         &cfg.hcloud_token,
@@ -710,8 +714,8 @@ async fn spawn_ephemeral_vm(
     .await?;
     if status != 201 {
         return Err(Error::RustError(format!(
-            "hetzner create server failed for job {}: status={}",
-            job_id, status
+            "hetzner create server failed for job {}: status={} body={}",
+            job_id, status, text.chars().take(300).collect::<String>()
         )));
     }
     Ok("spawned")
