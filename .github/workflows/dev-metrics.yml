@@ -5,9 +5,9 @@ on:
     - cron: "*/15 * * * *"
   workflow_run:
     workflows:
-      - CI
-      - Release
-      - Defensive Security
+      - ci
+      - release
+      - defensive-security
     types:
       - completed
   push:
@@ -20,7 +20,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: dev-metrics-${{ github.ref }}
+  group: ${{ (github.event_name == 'workflow_run' && (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'pull_request_target' || github.event.workflow_run.head_repository.full_name != github.repository)) && format('dev-metrics-skipped-{0}', github.run_id) || 'dev-metrics-main' }}
   cancel-in-progress: false
 
 permissions:
@@ -31,16 +31,23 @@ permissions:
 jobs:
   collect-and-provision:
     name: Collect dev metrics and provision dashboards
-    if: github.event_name != 'pull_request' && github.repository == 'tachyk/tachyk'
+    if: >-
+      github.repository == 'tachyk/tachyk' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.event != 'pull_request' &&
+        github.event.workflow_run.event != 'pull_request_target'))
     runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     environment: observability
     timeout-minutes: 15
     steps:
       - name: Checkout main
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Collect and push engineering metrics
         env:
