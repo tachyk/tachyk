@@ -37,6 +37,7 @@ async fn k8s_https_api_and_watch_fanout_with_ktls_auto_and_metrics() {
     let cfg = HttpShimConfig {
         tls_config: Some(server_tls),
         ktls_mode: KtlsMode::Auto,
+        auth: None,
         ..HttpShimConfig::default()
     };
     let srv_task = tokio::spawn(async move {

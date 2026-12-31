@@ -156,6 +156,7 @@ async fn metrics_api_discovery_and_endpoints_with_label_selector() {
     let (tx, rx) = oneshot::channel::<()>();
     let cfg = HttpShimConfig {
         metrics_registry: Arc::clone(&metrics_reg),
+        auth: None,
         ..HttpShimConfig::default()
     };
     let srv = tokio::spawn(async move {
@@ -835,6 +836,7 @@ async fn hpa_background_loop_scales_deployment_via_http_shim() {
     let cfg = HttpShimConfig {
         metrics_registry: Arc::clone(&metrics_reg),
         hpa_sync_interval: Duration::from_millis(50),
+        auth: None,
         ..HttpShimConfig::default()
     };
     let srv = tokio::spawn(async move {

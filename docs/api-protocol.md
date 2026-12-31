@@ -68,6 +68,7 @@
 - **Rust APIs:**
   - `tachyk_api`: `Endpoint::Tcp` / `Endpoint::Unix`, `Server::bind`, `Server::bind_with_backend`, `Client::connect`, `ClientPool`.
   - `tachyk_compat`: `HttpShimConfig`, `HttpAuthConfig`, `AdmissionRegistry`, `parse_cel`, `eval_cel`.
+    The default `HttpShimConfig` requires authentication and rejects requests without valid credentials. Callers must explicitly set `auth` to `None` to disable authentication for tests or local development.
 - **CLI commands:**
   - `tachyk serve --data-dir <PATH> --listen <unix:///path | host:port> [--k8s-http <host:port>] [--rbac] [--k8s-token <token=user>]`
   - Global flag `--addr <unix:///path | host:port>` (env `TACHYK_ADDR`) for `put`, `get`, `delete`, `list`, `watch`, `status`, `snapshot`, and `bench`.

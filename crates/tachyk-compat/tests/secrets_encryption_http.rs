@@ -2,7 +2,6 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use tachyk_compat::http_shim::serve_k8s_http_on_listener;
 use tachyk_security::{
     CipherSuite, DEFAULT_SECRETS_PREFIX, LocalKekProvider, SecretKeyBytes, SecretsEncryptor,
 };
@@ -134,4 +133,22 @@ async fn k8s_http_secret_roundtrip_has_zero_plaintext_on_disk() {
 
     let _ = tx.send(());
     let _ = handle.await;
+}
+
+async fn serve_k8s_http_on_listener<F>(
+    listener: tokio::net::TcpListener,
+    store: std::sync::Arc<tachyk_store::Store>,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    let config = tachyk_compat::http_shim::HttpShimConfig {
+        auth: None,
+        ..tachyk_compat::http_shim::HttpShimConfig::default()
+    };
+    tachyk_compat::http_shim::serve_k8s_http_on_listener_with_config(
+        listener, store, config, shutdown,
+    )
+    .await
 }

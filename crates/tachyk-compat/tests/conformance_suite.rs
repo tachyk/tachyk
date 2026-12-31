@@ -153,7 +153,11 @@ async fn read_watch_until(reader: &mut BufReader<TcpStream>, needle: &str) -> St
 
 #[tokio::test]
 async fn conformance_01_api_discovery_health_and_openapi_v2() {
-    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig::default()).await;
+    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig {
+        auth: None,
+        ..HttpShimConfig::default()
+    })
+    .await;
 
     // Health endpoints
     for ep in ["/healthz", "/livez", "/readyz"] {
@@ -267,7 +271,11 @@ async fn conformance_01_api_discovery_health_and_openapi_v2() {
 
 #[tokio::test]
 async fn conformance_02_resource_lifecycle_selectors_and_validation() {
-    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig::default()).await;
+    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig {
+        auth: None,
+        ..HttpShimConfig::default()
+    })
+    .await;
 
     // Lifecycle matrix across core, apps, batch resources
     let cases = [
@@ -487,6 +495,7 @@ async fn conformance_02_resource_lifecycle_selectors_and_validation() {
 async fn conformance_03_optimistic_concurrency_rv_monotonicity_and_watch() {
     let cfg = HttpShimConfig {
         bookmark_interval: Duration::from_millis(80),
+        auth: None,
         ..HttpShimConfig::default()
     };
     let (_dir, addr, stop, handle) = spawn_shim(cfg).await;
@@ -680,7 +689,11 @@ async fn conformance_03_optimistic_concurrency_rv_monotonicity_and_watch() {
 
 #[tokio::test]
 async fn conformance_04_status_isolation_patches_and_ssa_conflicts() {
-    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig::default()).await;
+    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig {
+        auth: None,
+        ..HttpShimConfig::default()
+    })
+    .await;
 
     let dep = json!({
         "metadata": { "name": "api-srv", "labels": { "app": "api" } },
@@ -860,7 +873,11 @@ async fn conformance_04_status_isolation_patches_and_ssa_conflicts() {
 
 #[tokio::test]
 async fn conformance_05_dynamic_crd_discovery_crud_and_openapi() {
-    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig::default()).await;
+    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig {
+        auth: None,
+        ..HttpShimConfig::default()
+    })
+    .await;
 
     let crd = json!({
         "apiVersion": "apiextensions.k8s.io/v1",
@@ -1171,7 +1188,11 @@ async fn conformance_06_rbac_cel_admission_and_webhooks() {
 
 #[tokio::test]
 async fn conformance_07_networkpolicy_gateway_api_and_prometheus_metrics() {
-    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig::default()).await;
+    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig {
+        auth: None,
+        ..HttpShimConfig::default()
+    })
+    .await;
 
     // NetworkPolicy CRUD
     let np = json!({
@@ -1371,7 +1392,11 @@ async fn conformance_07_networkpolicy_gateway_api_and_prometheus_metrics() {
 
 #[tokio::test]
 async fn conformance_08_http2_h2c_multiplexed_client_compatibility() {
-    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig::default()).await;
+    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig {
+        auth: None,
+        ..HttpShimConfig::default()
+    })
+    .await;
 
     let stream = TcpStream::connect(addr).await.unwrap();
     let io = TokioIo::new(stream);
@@ -1432,7 +1457,11 @@ async fn conformance_08_http2_h2c_multiplexed_client_compatibility() {
 
 #[tokio::test]
 async fn conformance_09_finalizers_and_deletion_timestamp_lifecycle() {
-    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig::default()).await;
+    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig {
+        auth: None,
+        ..HttpShimConfig::default()
+    })
+    .await;
 
     let (st, created) = http_req(
         addr,
@@ -1522,7 +1551,11 @@ async fn conformance_09_finalizers_and_deletion_timestamp_lifecycle() {
 
 #[tokio::test]
 async fn conformance_10_owner_references_gc_and_propagation_policy() {
-    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig::default()).await;
+    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig {
+        auth: None,
+        ..HttpShimConfig::default()
+    })
+    .await;
 
     // 1. Background cascade respecting dependent finalizers
     let (st, p1) = http_req(
@@ -1731,7 +1764,11 @@ async fn conformance_10_owner_references_gc_and_propagation_policy() {
 
 #[tokio::test]
 async fn conformance_11_namespace_deletion_lifecycle_and_protection() {
-    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig::default()).await;
+    let (_dir, addr, stop, handle) = spawn_shim(HttpShimConfig {
+        auth: None,
+        ..HttpShimConfig::default()
+    })
+    .await;
 
     // Protected system namespaces cannot be deleted
     for sys_ns in ["default", "kube-system", "kube-public", "kube-node-lease"] {
@@ -1892,6 +1929,7 @@ async fn conformance_12_pod_log_exec_v5_websocket_portforward_and_proxy() {
 
     let cfg = HttpShimConfig {
         log_registry: logs,
+        auth: None,
         ..HttpShimConfig::default()
     };
     let (_dir, addr, stop, handle) = spawn_shim(cfg).await;
@@ -2139,6 +2177,7 @@ async fn conformance_13_service_clusterip_endpointslice_and_cluster_dns() {
     let registry = EndpointRegistry::new();
     let cfg = HttpShimConfig {
         endpoint_registry: std::sync::Arc::clone(&registry),
+        auth: None,
         ..HttpShimConfig::default()
     };
     let (_dir, addr, stop, handle) = spawn_shim(cfg).await;
@@ -2298,7 +2337,11 @@ async fn conformance_13_service_clusterip_endpointslice_and_cluster_dns() {
 
 #[tokio::test]
 async fn conformance_14_deployment_rolling_update_rollback_scale_and_cascade_delete() {
-    let (_tmp, addr, _tx, _handle) = spawn_shim(HttpShimConfig::default()).await;
+    let (_tmp, addr, _tx, _handle) = spawn_shim(HttpShimConfig {
+        auth: None,
+        ..HttpShimConfig::default()
+    })
+    .await;
 
     // 1. Discovery and OpenAPI v2 advertise /scale, ReplicationController, and ControllerRevision.
     let (st, v1_res) = http_req(addr, "GET", "/api/v1", None, None, None).await;
@@ -2622,7 +2665,11 @@ async fn conformance_14_deployment_rolling_update_rollback_scale_and_cascade_del
 
 #[tokio::test]
 async fn conformance_15_statefulset_ordinals_controllerrevision_pvc_and_reverse_scaledown() {
-    let (_tmp, addr, _tx, _handle) = spawn_shim(HttpShimConfig::default()).await;
+    let (_tmp, addr, _tx, _handle) = spawn_shim(HttpShimConfig {
+        auth: None,
+        ..HttpShimConfig::default()
+    })
+    .await;
 
     let sts = json!({
         "apiVersion": "apps/v1",
@@ -2795,7 +2842,11 @@ async fn conformance_15_statefulset_ordinals_controllerrevision_pvc_and_reverse_
 
 #[tokio::test]
 async fn conformance_16_daemonset_per_node_scheduling_and_replicationcontroller_scale() {
-    let (_tmp, addr, _tx, _handle) = spawn_shim(HttpShimConfig::default()).await;
+    let (_tmp, addr, _tx, _handle) = spawn_shim(HttpShimConfig {
+        auth: None,
+        ..HttpShimConfig::default()
+    })
+    .await;
 
     // Register 3 nodes: 2 workers + 1 edge.
     for (name, role) in [
@@ -2944,7 +2995,11 @@ async fn conformance_16_daemonset_per_node_scheduling_and_replicationcontroller_
 
 #[tokio::test]
 async fn conformance_17_job_completions_parallelism_and_cronjob_concurrency_policies() {
-    let (_tmp, addr, _tx, _handle) = spawn_shim(HttpShimConfig::default()).await;
+    let (_tmp, addr, _tx, _handle) = spawn_shim(HttpShimConfig {
+        auth: None,
+        ..HttpShimConfig::default()
+    })
+    .await;
 
     let job = json!({
         "apiVersion": "batch/v1",
@@ -3456,7 +3511,11 @@ async fn http_req_with_accept(
 
 #[tokio::test]
 async fn conformance_19_token_request_subject_access_review_and_certificates() {
-    let (_dir, addr, shutdown, handle) = spawn_shim(HttpShimConfig::default()).await;
+    let (_dir, addr, shutdown, handle) = spawn_shim(HttpShimConfig {
+        auth: None,
+        ..HttpShimConfig::default()
+    })
+    .await;
 
     // 1. Create ServiceAccount and request a signed JWT via /token
     let sa = json!({
@@ -3678,7 +3737,11 @@ async fn conformance_19_token_request_subject_access_review_and_certificates() {
 
 #[tokio::test]
 async fn conformance_20_mutating_admission_policy_and_binding() {
-    let (_dir, addr, shutdown, handle) = spawn_shim(HttpShimConfig::default()).await;
+    let (_dir, addr, shutdown, handle) = spawn_shim(HttpShimConfig {
+        auth: None,
+        ..HttpShimConfig::default()
+    })
+    .await;
 
     // 1. Register ApplyConfiguration MutatingAdmissionPolicy + Binding for ConfigMaps
     let map_policy = json!({
@@ -3810,7 +3873,11 @@ async fn conformance_20_mutating_admission_policy_and_binding() {
 
 #[tokio::test]
 async fn conformance_21_openapi_v3_aggregated_discovery_table_dryrun_strict_and_pagination() {
-    let (_dir, addr, shutdown, handle) = spawn_shim(HttpShimConfig::default()).await;
+    let (_dir, addr, shutdown, handle) = spawn_shim(HttpShimConfig {
+        auth: None,
+        ..HttpShimConfig::default()
+    })
+    .await;
 
     // 1. OpenAPI v3 index and per-GV documents
     let (st, body) = http_req(addr, "GET", "/openapi/v3", None, None, None).await;
@@ -4019,7 +4086,11 @@ async fn conformance_21_openapi_v3_aggregated_discovery_table_dryrun_strict_and_
 
 #[tokio::test]
 async fn conformance_22_resource_quota_and_limit_range_enforcement() {
-    let (_dir, addr, shutdown, handle) = spawn_shim(HttpShimConfig::default()).await;
+    let (_dir, addr, shutdown, handle) = spawn_shim(HttpShimConfig {
+        auth: None,
+        ..HttpShimConfig::default()
+    })
+    .await;
 
     // 1. Create ResourceQuota limiting configmaps to 1 and pods to 2
     let quota = json!({
@@ -4199,7 +4270,11 @@ async fn conformance_22_resource_quota_and_limit_range_enforcement() {
 
 #[tokio::test]
 async fn conformance_23_pdb_eviction_priority_class_and_lease() {
-    let (_dir, addr, shutdown, handle) = spawn_shim(HttpShimConfig::default()).await;
+    let (_dir, addr, shutdown, handle) = spawn_shim(HttpShimConfig {
+        auth: None,
+        ..HttpShimConfig::default()
+    })
+    .await;
 
     // 1. PriorityClass resolution (explicit + globalDefault + missing -> 403)
     let pc_default = json!({

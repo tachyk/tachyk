@@ -132,6 +132,7 @@ async fn k8s_http_shim_serves_requests_and_exposes_io_uring_net_metrics() {
     let addr = listener.local_addr().unwrap();
     let cfg = HttpShimConfig {
         io_uring_net: Some(Arc::clone(&reactor)),
+        auth: None,
         ..HttpShimConfig::default()
     };
 

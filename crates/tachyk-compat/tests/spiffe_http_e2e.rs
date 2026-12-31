@@ -30,6 +30,7 @@ async fn spawn_shim(
     let cfg = HttpShimConfig {
         spiffe_ca: Some(spiffe_ca),
         enable_pod_mtls,
+        auth: None,
         ..HttpShimConfig::default()
     };
     tokio::spawn(async move {

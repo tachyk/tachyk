@@ -70,6 +70,7 @@ async fn spawn_shim(
     let cfg = HttpShimConfig {
         endpoint_registry: Arc::clone(&registry),
         multi_tenancy_isolation,
+        auth: None,
         ..HttpShimConfig::default()
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

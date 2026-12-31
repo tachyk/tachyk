@@ -43,6 +43,7 @@ async fn start_shim(
     let (tx, rx) = oneshot::channel::<()>();
     let cfg = HttpShimConfig {
         local_storage: storage_cfg,
+        auth: None,
         ..HttpShimConfig::default()
     };
     let st_clone = Arc::clone(&store);
