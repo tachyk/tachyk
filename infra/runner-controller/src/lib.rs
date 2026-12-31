@@ -120,6 +120,7 @@ struct Config {
     github_org: String,
     runner_group_id: u64,
     hetzner_firewall_id: u64,
+    hetzner_ssh_key_id: u64,
     max_concurrent_vms: usize,
     max_vm_lifetime_secs: u64,
     watched_repos: Vec<String>,
@@ -144,6 +145,9 @@ impl Config {
             .to_string()
             .parse()
             .map_err(|_| Error::RustError("invalid HETZNER_FIREWALL_ID".into()))?;
+        let hetzner_ssh_key_id =
+            parse_nologin_ssh_key(&env.var("HETZNER_NOLOGIN_SSH_KEY_ID")?.to_string())
+                .map_err(Error::RustError)?;
         let max_concurrent_vms: usize = env
             .var("MAX_CONCURRENT_VMS")?
             .to_string()
@@ -178,6 +182,7 @@ impl Config {
             github_org,
             runner_group_id,
             hetzner_firewall_id,
+            hetzner_ssh_key_id,
             max_concurrent_vms,
             max_vm_lifetime_secs,
             watched_repos,
@@ -386,6 +391,8 @@ fn build_ephemeral_cloud_init(arch: Arch, jit_config: &str) -> String {
     };
     format!(
         r#"#cloud-config
+disable_root: true
+ssh_pwauth: false
 package_update: true
 packages:
   - ca-certificates
@@ -414,6 +421,12 @@ packages:
   - npm
 
 write_files:
+  - path: /etc/ssh/sshd_config.d/00-tachyk-hardening.conf
+    permissions: '0644'
+    content: |
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin no
   - path: /etc/sysctl.d/99-tachyk-runner-hardening.conf
     permissions: '0644'
     content: |
@@ -439,8 +452,9 @@ write_files:
       timeout 6600 su - runner -c "umask 022 && cd /home/runner/actions-runner && ./run.sh --jitconfig '$JIT_VAL'" || true
 
 runcmd:
-  - sysctl --system
   - systemctl disable --now ssh.service ssh.socket || true
+  - passwd --lock root
+  - sysctl --system
   - useradd -m -s /bin/bash runner
   - chmod 0750 /home/runner
   - mkdir -p /home/runner/actions-runner
@@ -843,24 +857,15 @@ async fn spawn_ephemeral_vm(
     let server_types = server_types_for(arch, light);
     let server_type = server_types[0];
     let location = if job_id % 2 == 0 { "fsn1" } else { "nbg1" };
-    let mut payload = serde_json::json!({
-        "name": runner_name,
-        "server_type": server_type,
-        "image": "ubuntu-24.04",
-        "location": location,
-        "firewalls": [{ "firewall": cfg.hetzner_firewall_id }],
-        "public_net": {
-            "enable_ipv4": true,
-            "enable_ipv6": false
-        },
-        "labels": {
-            "role": EPHEMERAL_ROLE,
-            "gh_job_id": job_id_str,
-            "gh_repo": sanitize_label_value(repo_name),
-            "managed_by": "tachyk-runner-controller"
-        },
-        "user_data": user_data
-    });
+    let mut payload = build_server_payload(
+        &runner_name,
+        server_type,
+        location,
+        cfg,
+        &job_id_str,
+        repo_name,
+        &user_data,
+    );
 
     let mut attempt = 0;
     let (status, text) = loop {
@@ -903,7 +908,72 @@ async fn spawn_ephemeral_vm(
             text.chars().take(300).collect::<String>()
         )));
     }
+    // Log only whether a password was returned, never the response contents.
+    if root_password_is_null(&text) {
+        console_log!(
+            "created {} with ssh_key={} root_password=null",
+            runner_name,
+            cfg.hetzner_ssh_key_id
+        );
+    } else {
+        console_error!(
+            "created {} but the create response did not confirm root_password=null; ssh_key={}",
+            runner_name,
+            cfg.hetzner_ssh_key_id
+        );
+    }
     Ok("spawned")
+}
+
+/// Only a dedicated no-login key may be attached to ephemeral VMs. Fail closed
+/// if the key is missing or refers to an existing personal or host key.
+fn parse_nologin_ssh_key(value: &str) -> std::result::Result<u64, String> {
+    let id: u64 = value
+        .parse()
+        .map_err(|_| "invalid HETZNER_NOLOGIN_SSH_KEY_ID".to_string())?;
+    if id == 0 || [10_681_403, 16_366_118, 134_412_143, 134_563_451].contains(&id) {
+        return Err("HETZNER_NOLOGIN_SSH_KEY_ID must be the dedicated no-login key".into());
+    }
+    Ok(id)
+}
+
+fn build_server_payload(
+    runner_name: &str,
+    server_type: &str,
+    location: &str,
+    cfg: &Config,
+    job_id_str: &str,
+    repo_name: &str,
+    user_data: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "name": runner_name,
+        "server_type": server_type,
+        "image": "ubuntu-24.04",
+        "location": location,
+        // Supplying a public key whose private key was discarded prevents
+        // Hetzner from generating and emailing a root password.
+        "ssh_keys": [cfg.hetzner_ssh_key_id],
+        "firewalls": [{ "firewall": cfg.hetzner_firewall_id }],
+        "public_net": {
+            "enable_ipv4": true,
+            "enable_ipv6": false
+        },
+        "labels": {
+            "role": EPHEMERAL_ROLE,
+            "gh_job_id": job_id_str,
+            "gh_repo": sanitize_label_value(repo_name),
+            "managed_by": "tachyk-runner-controller",
+            "ssh_key": cfg.hetzner_ssh_key_id.to_string()
+        },
+        "user_data": user_data
+    })
+}
+
+fn root_password_is_null(response: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(response)
+        .ok()
+        .is_some_and(|v| v.get("root_password").is_some_and(|p| p.is_null()))
 }
 
 async fn delete_vm_for_completed_job(cfg: &Config, runner_name: Option<&str>) -> Result<usize> {
@@ -1921,5 +1991,74 @@ mod fresh_capacity_and_fifo_tests {
             409,
             r#"{"error":{"code":"uniqueness_error"}}"#
         ));
+    }
+}
+
+#[cfg(test)]
+mod no_login_tests {
+    use super::*;
+
+    #[test]
+    fn server_payload_attaches_nologin_ssh_key() {
+        let cfg = Config {
+            github_org: "tachyk".into(),
+            runner_group_id: 3,
+            hetzner_firewall_id: 12_541_428,
+            hetzner_ssh_key_id: parse_nologin_ssh_key("134579073").unwrap(),
+            max_concurrent_vms: 38,
+            max_vm_lifetime_secs: 7200,
+            watched_repos: vec![],
+            github_token: String::new(),
+            github_app_id: None,
+            github_app_installation_id: None,
+            github_app_private_key: None,
+            hcloud_token: String::new(),
+            webhook_secret: String::new(),
+        };
+        for server_type in ["cx33", "cpx32", "cx23", "cpx22", "cax21"] {
+            let cloud_init = build_ephemeral_cloud_init(Arch::X64, "test");
+            let payload = build_server_payload(
+                "eph-1-1",
+                server_type,
+                "fsn1",
+                &cfg,
+                "1",
+                "tachyk",
+                &cloud_init,
+            );
+            assert_eq!(payload["ssh_keys"], serde_json::json!([134579073u64]));
+        }
+        for invalid in [
+            "",
+            "0",
+            "invalid",
+            "10681403",
+            "16366118",
+            "134412143",
+            "134563451",
+        ] {
+            assert!(parse_nologin_ssh_key(invalid).is_err(), "{invalid}");
+        }
+        assert!(root_password_is_null(r#"{"root_password":null}"#));
+        assert!(!root_password_is_null(r#"{"root_password":"generated"}"#));
+        assert!(!root_password_is_null("{}"));
+    }
+
+    #[test]
+    fn cloud_init_disables_ssh_passwords_and_root_login() {
+        for arch in [Arch::X64, Arch::Arm64] {
+            let cloud_init = build_ephemeral_cloud_init(arch, "test");
+            for expected in [
+                "disable_root: true",
+                "ssh_pwauth: false",
+                "PasswordAuthentication no",
+                "KbdInteractiveAuthentication no",
+                "PermitRootLogin no",
+                "passwd --lock root",
+                "systemctl disable --now ssh.service ssh.socket",
+            ] {
+                assert!(cloud_init.contains(expected), "{expected}");
+            }
+        }
     }
 }

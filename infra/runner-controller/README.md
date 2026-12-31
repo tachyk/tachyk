@@ -4,7 +4,7 @@ Pure-Rust Cloudflare Worker (WebAssembly) that provisions disposable per-job Het
 
 ## Configuration
 
-Non-secret configuration lives in `wrangler.toml`. The following encrypted Worker secrets must be provisioned via `wrangler secret put` and are never committed:
+Non-secret configuration lives in `wrangler.toml`. `HETZNER_NOLOGIN_SSH_KEY_ID` is the required id of the `tachyk-ephemeral-nologin` public key; its private key was discarded after creation. The following encrypted Worker secrets must be provisioned via `wrangler secret put` and are never committed:
 
 - `GITHUB_TOKEN`: Organization Actions runner administration token (for `generate-jitconfig` and job status checks).
 - `HCLOUD_TOKEN`: Hetzner Cloud API token scoped to the tachyk project.
