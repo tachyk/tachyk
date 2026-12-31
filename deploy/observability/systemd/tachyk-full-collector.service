@@ -1,0 +1,46 @@
+[Unit]
+Description=tachyk Engineering Metrics Collector
+After=network-online.target victoriametrics.service
+Wants=network-online.target victoriametrics.service
+
+[Service]
+Type=oneshot
+User=tachyk-full-collector
+Group=tachyk-full-collector
+EnvironmentFile=/etc/tachyk-full-collector/collector.env
+EnvironmentFile=-/etc/tachyk-full-collector/github-readonly.env
+Environment=TACHYK_GITHUB_CACHE_DIR=/var/cache/tachyk-full-collector
+Environment=GIT_TERMINAL_PROMPT=0
+Environment=HOME=/var/lib/tachyk-full-collector
+WorkingDirectory=/var/lib/tachyk-full-collector
+ExecStart=/usr/local/libexec/tachyk-full-collector
+StateDirectory=tachyk-full-collector
+StateDirectoryMode=0700
+CacheDirectory=tachyk-full-collector
+CacheDirectoryMode=0700
+TimeoutStartSec=240
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+MemoryDenyWriteExecute=true
+LockPersonality=true
+InaccessiblePaths=-/etc/tachyk-metrics
+CapabilityBoundingSet=
+AmbientCapabilities=

@@ -848,7 +848,7 @@
         "id": 13,
         "type": "timeseries",
         "title": "Collector Data Freshness (Seconds Since Last Sample)",
-        "description": "Seconds since each collector last wrote its heartbeat: runner_load every 30 seconds, costs_uptime every minute, crm_analytics every 5 minutes, full about every 15 minutes.",
+        "description": "Seconds since each collector last wrote its heartbeat: runner_load every 30 seconds, costs_uptime every minute, crm_analytics every 5 minutes, full every 5 minutes.",
         "datasource": {
           "type": "prometheus",
           "uid": "tachyk-dev-vm"

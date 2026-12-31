@@ -591,11 +591,11 @@
     "ruleGroup": "Observability Freshness Alerts",
     "orgID": 1,
     "condition": "C",
-    "for": "10m",
+    "for": "1m",
     "noDataState": "Alerting",
     "execErrState": "Alerting",
     "annotations": {
-      "summary": "At least one development metrics collector (runner_load, costs_uptime, crm_analytics, full) has not written data for more than 30 minutes. Check the tachyk-metrics collectors and the Dev Metrics & Dashboards workflow."
+      "summary": "The development metrics collector {{ $labels.collector }} has not written data for more than 10 minutes. Check the tachyk-metrics collectors."
     },
     "labels": {
       "project": "tachyk",
@@ -611,7 +611,7 @@
         },
         "datasourceUid": "tachyk-dev-vm",
         "model": {
-          "expr": "max(time() - max by (collector) (tlast_over_time(tachyk_dev_metrics_collector_up[1d])))",
+          "expr": "time() - max by (collector) (tlast_over_time(tachyk_dev_metrics_collector_up[7d])) or label_replace(absent(last_over_time(tachyk_dev_metrics_collector_up{collector=\"runner_load\"}[7d])) * 86400, \"collector\", \"runner_load\", \"\", \"\") or label_replace(absent(last_over_time(tachyk_dev_metrics_collector_up{collector=\"costs_uptime\"}[7d])) * 86400, \"collector\", \"costs_uptime\", \"\", \"\") or label_replace(absent(last_over_time(tachyk_dev_metrics_collector_up{collector=\"crm_analytics\"}[7d])) * 86400, \"collector\", \"crm_analytics\", \"\", \"\") or label_replace(absent(last_over_time(tachyk_dev_metrics_collector_up{collector=\"full\"}[7d])) * 86400, \"collector\", \"full\", \"\", \"\")",
           "instant": true,
           "intervalMs": 1000,
           "maxDataPoints": 43200,
@@ -671,7 +671,7 @@
             {
               "evaluator": {
                 "params": [
-                  1800
+                  600
                 ],
                 "type": "gt"
               },
@@ -699,7 +699,17 @@
           "type": "threshold"
         }
       }
-    ]
+    ],
+    "notification_settings": {
+      "receiver": "tachyk-owner-email",
+      "group_by": [
+        "grafana_folder",
+        "alertname"
+      ],
+      "group_wait": "30s",
+      "group_interval": "5m",
+      "repeat_interval": "4h"
+    }
   },
   {
     "uid": "tachyk-alert-shared-cores",
