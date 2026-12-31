@@ -31,7 +31,7 @@ installer.
 
 ## CI/CD Runner Isolation
 
-Pull-request workflows (`pull_request` / `pull_request_target`) in `tachyk/tachyk`, `tachyk/terraform-null-tachyk`, and `tachyk/tachyk-com` run on disposable per-job Hetzner VMs labeled `tachyk-ephemeral`, so untrusted code does not execute on persistent build infrastructure. Trusted `push` builds on protected `main`, signed `v*` release tags (`release.yml`), and scheduled or maintainer-dispatched checks run on the persistent self-hosted Linux runner pool. The private repositories `tachyk-enterprise`, `tachyk-crm`, and `tavrend-site` still schedule `pull_request` jobs on the persistent pool; that is a remaining isolation gap. See [CI Runner Isolation](#ci-runner-isolation).
+Pull-request workflows (`pull_request` / `pull_request_target`) in the tachyk repositories run on disposable per-job Hetzner VMs labeled `tachyk-ephemeral`, so untrusted code does not execute on persistent build infrastructure. Trusted `push` builds on protected `main`, signed `v*` release tags (`release.yml`), and scheduled or maintainer-dispatched checks run on the persistent self-hosted Linux runner pool. The private repositories `tachyk-enterprise`, `tachyk-crm`, and `tavrend-site` also run `pull_request` jobs on those ephemeral VMs. See [CI Runner Isolation](#ci-runner-isolation).
 
 ## Kubernetes API and Cells Defaults
 
