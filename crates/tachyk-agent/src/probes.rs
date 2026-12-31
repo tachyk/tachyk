@@ -1013,7 +1013,7 @@ fn format_url_host(host: &str) -> String {
 fn kubelet_compatible_unverified_https_probe_client(
     timeout: Duration,
 ) -> Result<reqwest::Client, String> {
-    // nosemgrep: semgrep.blocking.tachyk-no-disabled-tls-verification -- Kubernetes kubelet HTTPS probes skip TLS cert verification by spec
+    // Intentional: kubelet parity for the default HTTPS probe. Opt-in verification is available per probe (code scanning alert #4).
     reqwest::Client::builder()
         .timeout(timeout)
         .danger_accept_invalid_certs(true)

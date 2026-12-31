@@ -8,6 +8,8 @@ Like the Kubernetes kubelet, tachyk does not verify the server certificate of an
 
 Without verification, the probe still uses TLS encryption, but a network-adjacent attacker who can intercept the connection between the node agent and the pod could spoof probe results. If a probe sends custom `httpHeaders`, those headers are exposed to such an attacker. Enable verification for probes that need protection against this.
 
+The unverified default is confined to one function in the node agent, `kubelet_compatible_unverified_https_probe_client`. Static analysis allows this single exception; see [Static analysis exception for default HTTPS probes](defensive-security-ci.md#static-analysis-exception-for-default-https-probes).
+
 ## Opt-in certificate verification per probe
 
 Each HTTPS probe or lifecycle hook can opt in to full certificate verification through pod annotations in the `probes.tachyk.dev/` namespace. When verification is enabled, rustls checks that:
