@@ -780,7 +780,7 @@ pub(crate) async fn run_costs_uptime_once(
     vm_client: &reqwest::Client,
 ) -> Result<usize, String> {
     let ts_ms = now_ms();
-    let gh_token = env::var("GITHUB_TOKEN").unwrap_or_default();
+    let gh_token = super::configured_github_token();
     let hcloud_token = env::var("HCLOUD_TOKEN").unwrap_or_default();
     let scw_key = env::var("SCW_SECRET_KEY").unwrap_or_default();
     let fly_token = env::var("FLY_API_TOKEN").unwrap_or_default();

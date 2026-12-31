@@ -19,9 +19,11 @@
 mod crm;
 #[path = "dev_metrics_ext.rs"]
 mod ext;
+#[path = "github_cache.rs"]
+mod github_cache;
 
 use base64::Engine;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::env;
@@ -73,6 +75,13 @@ pub fn run(root: &Path, args: &[String]) -> bool {
             }
         }
     })
+}
+
+pub(crate) fn configured_github_token() -> String {
+    env::var("METRICS_GITHUB_TOKEN")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| env::var("GITHUB_TOKEN").unwrap_or_default())
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -230,33 +239,7 @@ pub(crate) async fn gh_get_json(
     token: &str,
     url: &str,
 ) -> Result<Value, String> {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        USER_AGENT,
-        HeaderValue::from_static("tachyk-dev-metrics/1.0"),
-    );
-    headers.insert(
-        "Accept",
-        HeaderValue::from_static("application/vnd.github+json"),
-    );
-    if !token.is_empty() {
-        let val = HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|_| "invalid GITHUB_TOKEN header".to_string())?;
-        headers.insert(AUTHORIZATION, val);
-    }
-    let resp = client
-        .get(url)
-        .headers(headers)
-        .send()
-        .await
-        .map_err(|e| format!("GET {url} failed: {e}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("GET {url} returned HTTP {}", status.as_u16()));
-    }
-    resp.json::<Value>()
-        .await
-        .map_err(|e| format!("invalid JSON from {url}: {e}"))
+    github_cache::get(client, token, url).await
 }
 
 pub(crate) async fn hcloud_get_json(
@@ -724,7 +707,7 @@ async fn run_runner_load(args: &[String]) -> bool {
         i += 1;
     }
 
-    let gh_token = env::var("GITHUB_TOKEN").unwrap_or_default();
+    let gh_token = configured_github_token();
     let hcloud_token = env::var("HCLOUD_TOKEN").unwrap_or_default();
     let ca_pem = match load_ca_cert_pem() {
         Ok(c) => c,
@@ -778,7 +761,7 @@ async fn run_collect(root: &Path, args: &[String]) -> bool {
         i += 1;
     }
 
-    let gh_token = env::var("GITHUB_TOKEN").unwrap_or_default();
+    let gh_token = configured_github_token();
     let hcloud_token = env::var("HCLOUD_TOKEN").unwrap_or_default();
     let ca_pem = match load_ca_cert_pem() {
         Ok(c) => c,
