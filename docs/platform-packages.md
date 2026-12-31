@@ -25,6 +25,10 @@ tachyk platform catalog --json
 tachyk platform catalog --latest
 ```
 
+The rendered Argo CD monitoring `Application` ignores differences in the generated Grafana admin password and the `checksum/secret` annotation derived from it. Argo CD renders Helm charts offline, so Helm `lookup` cannot read the existing Secret and the chart would otherwise generate a new password on every comparison.
+
+The rendered Kyverno values pin `admissionController`, `backgroundController`, `cleanupController`, and `reportsController` to one replica. The chart leaves the last three replica values unset, and Argo CD server-side apply would otherwise remove `spec.replicas` from those Deployments and report the policies application as `OutOfSync`.
+
 ## Quick Start
 
 1. Scaffold a configuration file (for Argo CD or Flux, with an optional Cell target):

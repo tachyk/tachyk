@@ -115,3 +115,5 @@ Integration tests in `crates/tachyk-compat/tests/gitops_compat.rs` exercise both
 ## Versioned Platform Packages
 
 To manage Argo CD or Flux for one cluster or a fleet from a single declarative file, use [`tachyk platform`](platform-packages.md). It renders deterministic, version-pinned GitOps repositories with per-cluster and per-Cell package versions, drift checks, and CI templates for validation and upgrade pull requests. The core CLI, schema, base package, and CI templates are licensed under Apache-2.0. See [Platform package editions](platform-packages.md#editions) for the features added by the Enterprise Edition.
+
+Live reconciliation of the rendered platform packages depends on the Kubernetes API compatibility fixes in this repository: `/openapi/v2` serves the protobuf document that client-go requests, `ObjectMeta` declares `finalizers`, and built-in schemas preserve unknown fields. Without those, Argo CD reports applications as `Unknown` during server-side diff. See [Platform packages](platform-packages.md).
