@@ -27,7 +27,18 @@ fn validate(file: &str, name: &str, workflow: &Value) -> Result<bool, String> {
     let uses = |s: &Value| s["uses"].as_str().unwrap_or("").to_string();
     let first_rust = steps.iter().position(|s| {
         let u = uses(s);
-        u.starts_with("dtolnay/rust-toolchain@")
+        let run = s["run"].as_str().unwrap_or("");
+        let direct = run
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .flat_map(|line| {
+                line.split(|c: char| {
+                    !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '/' || c == '.')
+                })
+            })
+            .any(|word| matches!(word, "cargo" | "rustup" | "rustc"));
+        direct
+            || u.starts_with("dtolnay/rust-toolchain@")
             || u.starts_with("Swatinem/rust-cache@")
             || (file == "codeql.yml" && u.starts_with("github/codeql-action/init@"))
     });
@@ -102,6 +113,24 @@ fn validate(file: &str, name: &str, workflow: &Value) -> Result<bool, String> {
             return Err(format!(
                 "{file} job {name}: path remapping must use the isolated Cargo home"
             ));
+        }
+        for shared in [
+            "$HOME/.cargo",
+            "${HOME}/.cargo",
+            "~/.cargo",
+            "$HOME/.rustup",
+            "${HOME}/.rustup",
+            "~/.rustup",
+        ] {
+            let deleting = run.lines().any(|line| {
+                let line = line.trim_start();
+                line.contains(shared) && (line.starts_with("rm ") || line.contains(" rm "))
+            });
+            if deleting {
+                return Err(format!(
+                    "{file} job {name}: cleanup must not delete a shared Cargo or Rustup home"
+                ));
+            }
         }
         if uses(s).starts_with("dtolnay/rust-toolchain@") {
             let toolchain = s["with"]["toolchain"].as_str().unwrap_or("");
@@ -497,6 +526,18 @@ fn fuzz_lockfile_audits_use_the_pinned_project_compiler() {
         .collect();
     assert_eq!(audits.len(), 2);
     for step in audits {
+        assert_eq!(step["env"]["RUSTUP_TOOLCHAIN"], "1.100.1");
+    }
+
+    let gates = yaml(&root().join(".github/workflows/security-gates.yml"));
+    let gate_audits: Vec<&Value> = gates["jobs"]["dependency-audit-gate"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["working-directory"] == "fuzz")
+        .collect();
+    assert_eq!(gate_audits.len(), 2);
+    for step in gate_audits {
         assert_eq!(step["env"]["RUSTUP_TOOLCHAIN"], "1.100.1");
     }
 }

@@ -32,6 +32,21 @@ The action removes any directory left by the previous job on that runner, includ
 
 The checkout action removes ignored build output, including `target/`, at the beginning of each job. Build artifacts remain in the job's workspace so existing artifact paths continue to work. The macOS release job is unchanged. `cargo test --locked -p xtask --test cargo_home_isolation` checks that every Linux Rust job uses this isolation and tests the action itself.
 
+The covered workflows are `ci.yml`, `cflite.yml`, `codeql.yml`,
+`conformance-history.yml`, `container.yml`, `defensive-security.yml`,
+`dev-metrics.yml`, `helm-matrix.yml`, `release.yml`,
+`reproducible-build.yml`, `security-gates.yml`,
+`terraform-module-sync.yml`, and `upstream-cve-check.yml`. New Linux Rust
+jobs must run the isolation action after checkout and before any Rust setup,
+cache restoration, or Cargo command.
+
+`Swatinem/rust-cache` includes the job identifier in its cache key, unless the
+job defines a dedicated `shared-key`; the fuzzing jobs also restrict their
+caches to the `fuzz` workspace. Restored data and all subsequent cache pruning
+stay inside the current job's private directories and workspace. No workflow
+deletes the host's shared Cargo or Rustup home. The CodeQL Rust job starts with
+the private compiler and command proxies provided by the isolation action.
+
 The reproducible-build jobs check out the repository into subdirectories and
 load the same action from those directories. Release and reproducible builds
 remap the private Cargo home to `/cargo`, so dependency paths are removed from
