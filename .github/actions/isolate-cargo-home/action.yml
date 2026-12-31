@@ -1,0 +1,48 @@
+name: Isolate Cargo home
+description: >-
+  Give this Linux job a fresh, private Cargo home so restoring and pruning
+  caches cannot modify dependencies used by concurrent jobs on the same host.
+
+runs:
+  using: composite
+  steps:
+    - name: Create private Cargo home
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
+        case "$RUNNER_TEMP" in
+          /*) ;;
+          *)
+            echo "RUNNER_TEMP must be an absolute path" >&2
+            exit 1
+            ;;
+        esac
+
+        original="${CARGO_HOME:-$HOME/.cargo}"
+        # A runner executes one job at a time, and each runner has its own
+        # temporary directory. Keep the path stable so cache keys remain stable.
+        isolated="$RUNNER_TEMP/tachyk-cargo-home"
+        case "$original" in
+          "$isolated"|"$isolated"/*)
+            echo "The existing Cargo home overlaps the isolated Cargo home" >&2
+            exit 1
+            ;;
+        esac
+
+        # Remove data left by the previous job, including a cancelled one.
+        # Do not touch the host's shared Cargo home.
+        rm -rf -- "$isolated"
+        mkdir -m 700 -- "$isolated"
+        mkdir -m 700 -- "$isolated/bin"
+
+        # Keep rustup and Cargo available on runners where they are installed
+        # in the original Cargo home but that directory is absent from PATH.
+        if [ -d "$original/bin" ]; then
+          if ! command -v rustup >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
+            printf '%s\n' "$original/bin" >> "$GITHUB_PATH"
+          fi
+        fi
+        printf '%s\n' "$isolated/bin" >> "$GITHUB_PATH"
+        printf 'CARGO_HOME=%s\n' "$isolated" >> "$GITHUB_ENV"

@@ -17,6 +17,20 @@ The `build-macos` job in `.github/workflows/release.yml` is the sole workflow jo
 
 The redundant GitHub `CodeQL - Code Quality` dynamic workflow is disabled on `tachyk/tachyk` because `.github/workflows/codeql.yml` already runs CodeQL on tachyk-managed runners. GitHub Dependabot Updates and Dependency Graph remain GitHub-managed platform services.
 
+## Cargo Home Isolation
+
+Several persistent runners can share one host and the same default Cargo home, `~/.cargo`. Before saving a cache, `Swatinem/rust-cache` removes dependency sources, downloaded crates, and Git checkouts that the finished job did not use. Restoring a cache also writes into the Cargo home. Neither operation is safe while another job on that host is compiling from the same directory.
+
+Before setting up Rust, every Linux job that uses Rust runs [.github/actions/isolate-cargo-home](../.github/actions/isolate-cargo-home/action.yml). The CodeQL workflow runs it for Rust analysis. The action creates a private directory (mode `0700`) at `$RUNNER_TEMP/tachyk-cargo-home` and sets `CARGO_HOME` to it. Each runner has its own temporary directory and executes one job at a time, so concurrent jobs do not share downloaded dependencies. Rustup and Cargo remain available through `PATH`, and `CARGO_HOME/bin` is added to `PATH` for tools installed by the job.
+
+The action removes any directory left by the previous job on that runner, including after cancellation. It does not delete the directory at the end of the job's normal steps, because the cache action still needs it in its post-job step. The stable path keeps cache keys stable for later jobs on the same runner. Because rust-cache includes `CARGO_HOME` in its cache key, runners with different temporary directories use separate caches. The new directory does not copy configuration or credentials from the host's Cargo home.
+
+The checkout action removes ignored build output, including `target/`, at the beginning of each job. Build artifacts remain in the job's workspace so existing artifact paths continue to work. The macOS release job is unchanged. `cargo test --locked -p xtask --test cargo_home_isolation` checks that every Linux Rust job uses this isolation and tests the action itself.
+
+## Test Server Ports
+
+The API contract and cluster posture jobs in `defensive-security` start their loopback servers with `scripts/ci-start-test-server.sh`. The script selects available ports for the native and HTTP listeners and verifies through `/proc` that the job's own server process owns both listeners before running tests. If a port is taken during startup, it stops only its own process and retries. It fails if no server becomes ready. This prevents concurrent jobs on the same host from connecting to another job's server, while preserving each job's authentication settings. Run `python3 scripts/test-ci-start-test-server.py` to test this behavior.
+
 ## Ephemeral Runner Controller
 
 The ephemeral runner controller lives in `infra/runner-controller/` and runs as a pure-Rust Cloudflare Worker compiled to WebAssembly (`tachyk-runner-controller`).
@@ -36,3 +50,5 @@ The ephemeral runner controller lives in `infra/runner-controller/` and runs as 
 | Controller webhook endpoint | Forged `workflow_job` requests spawning VMs or exhausting quota | Constant-time HMAC-SHA256 verification on raw request body (`401` on mismatch), org prefix check (`tachyk/`), idempotency by `gh_job_id`, and a hard cap of 20 concurrent VMs. |
 | Leaked controller credentials | Exposure of GitHub or Hetzner API tokens in git | Zero secrets are stored in the repository. `GITHUB_TOKEN`, `HCLOUD_TOKEN`, and `WEBHOOK_SECRET` exist only as encrypted Cloudflare Worker secrets. |
 | Runaway or orphaned VMs | Unbounded cloud spend from stuck jobs or missed webhooks | Wrapper enforces a 110-minute job timeout followed by `poweroff -f`, and the 2-minute scheduled reaper deletes any VM older than 2 hours. |
+| Shared Cargo home on persistent hosts | One job deleting or overwriting dependency sources while another job builds | Every Linux Rust job uses a fresh private `CARGO_HOME` under its runner's temporary directory; cache restoration and pruning affect only that directory. |
+| Shared loopback ports on persistent hosts | One test job sending requests to another job's server | Each defensive CI job selects its own ports and verifies listener ownership before testing. |
