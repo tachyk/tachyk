@@ -35,8 +35,10 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: ${{ github.event_name == 'pull_request' && 'thin' || 'fat' }}
         run: |
           set -euo pipefail
-          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-          export RUSTFLAGS="--remap-path-prefix=$(pwd)=/src --remap-path-prefix=${HOME}/.cargo=/cargo"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          RUSTFLAGS="--remap-path-prefix=$(pwd)=/src --remap-path-prefix=${HOME}/.cargo=/cargo"
+          export RUSTFLAGS
           cargo build --release --locked -p tachyk-cli
           sha256sum target/release/tachyk | awk '{print $1}' > ../sha-a.txt
           cat ../sha-a.txt
@@ -59,8 +61,10 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: ${{ github.event_name == 'pull_request' && 'thin' || 'fat' }}
         run: |
           set -euo pipefail
-          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-          export RUSTFLAGS="--remap-path-prefix=$(pwd)=/src --remap-path-prefix=${HOME}/.cargo=/cargo"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          RUSTFLAGS="--remap-path-prefix=$(pwd)=/src --remap-path-prefix=${HOME}/.cargo=/cargo"
+          export RUSTFLAGS
           cargo build --release --locked -p tachyk-cli
           sha256sum target/release/tachyk | awk '{print $1}' > ../sha-b.txt
           cat ../sha-b.txt

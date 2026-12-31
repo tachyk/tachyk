@@ -53,7 +53,8 @@ jobs:
       - name: deterministic release build
         run: |
           set -euo pipefail
-          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
           export CARGO_INCREMENTAL=0
           export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${HOME}/.cargo=/cargo"
           cargo zigbuild --release --locked --target ${{ matrix.target }}.2.36 -p tachyk-cli
