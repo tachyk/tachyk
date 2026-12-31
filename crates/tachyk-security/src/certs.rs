@@ -74,6 +74,9 @@ pub fn generate_cluster_tls_bundle(
     let ca_cert_pem = ca_cert.pem();
 
     let mut srv_params = CertificateParams::default();
+    // Python 3.13+ and other strict verifiers reject chains whose leaf lacks the
+    // Authority Key Identifier extension (RFC 5280 section 4.2.1.1).
+    srv_params.use_authority_key_identifier_extension = true;
     let mut srv_dn = DistinguishedName::new();
     srv_dn.push(DnType::CommonName, "kube-apiserver");
     srv_params.distinguished_name = srv_dn;
@@ -127,6 +130,9 @@ pub fn generate_cluster_tls_bundle(
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
     let mut fp_params = CertificateParams::default();
+    // Python 3.13+ and other strict verifiers reject chains whose leaf lacks the
+    // Authority Key Identifier extension (RFC 5280 section 4.2.1.1).
+    fp_params.use_authority_key_identifier_extension = true;
     let mut fp_dn = DistinguishedName::new();
     fp_dn.push(DnType::CommonName, "front-proxy-client");
     fp_params.distinguished_name = fp_dn;
@@ -296,6 +302,9 @@ pub fn init_cluster_certs(out_dir: &Path) -> Result<(), SecurityError> {
 
     // Server certificate
     let mut srv_params = CertificateParams::default();
+    // Python 3.13+ and other strict verifiers reject chains whose leaf lacks the
+    // Authority Key Identifier extension (RFC 5280 section 4.2.1.1).
+    srv_params.use_authority_key_identifier_extension = true;
     let mut srv_dn = DistinguishedName::new();
     srv_dn.push(DnType::CommonName, "tachyk-server");
     srv_params.distinguished_name = srv_dn;
@@ -352,6 +361,9 @@ fn issue_with_ca(
     out_dir: &Path,
 ) -> Result<(), SecurityError> {
     let mut params = CertificateParams::default();
+    // Python 3.13+ and other strict verifiers reject chains whose leaf lacks the
+    // Authority Key Identifier extension (RFC 5280 section 4.2.1.1).
+    params.use_authority_key_identifier_extension = true;
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, cn);
     if let Some(r) = role {
@@ -571,6 +583,9 @@ pub fn issue_pod_certificate_pem(
     let ca_cert = ca_params.self_signed(&ca_key)?;
 
     let mut params = CertificateParams::default();
+    // Python 3.13+ and other strict verifiers reject chains whose leaf lacks the
+    // Authority Key Identifier extension (RFC 5280 section 4.2.1.1).
+    params.use_authority_key_identifier_extension = true;
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, format!("{namespace}/{pod_name}"));
     if !signer_name.is_empty() {

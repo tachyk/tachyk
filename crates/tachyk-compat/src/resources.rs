@@ -686,6 +686,33 @@ pub(crate) const BUILTIN_RESOURCES: &[BuiltinResource] = &[
         has_scale: false,
         short_names: &[],
     },
+    // gateway.networking.k8s.io ReferenceGrant (v1 and v1beta1)
+    BuiltinResource {
+        group: "gateway.networking.k8s.io",
+        version: "v1",
+        api_version: "gateway.networking.k8s.io/v1",
+        plural: "referencegrants",
+        singular: "referencegrant",
+        kind: "ReferenceGrant",
+        list_kind: "ReferenceGrantList",
+        namespaced: true,
+        has_status: false,
+        has_scale: false,
+        short_names: &["refgrant"],
+    },
+    BuiltinResource {
+        group: "gateway.networking.k8s.io",
+        version: "v1beta1",
+        api_version: "gateway.networking.k8s.io/v1beta1",
+        plural: "referencegrants",
+        singular: "referencegrant",
+        kind: "ReferenceGrant",
+        list_kind: "ReferenceGrantList",
+        namespaced: true,
+        has_status: false,
+        has_scale: false,
+        short_names: &["refgrant"],
+    },
     // Core v1 PodTemplate
     BuiltinResource {
         group: "",

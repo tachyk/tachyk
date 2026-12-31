@@ -5,13 +5,13 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+    # Application code is built into images on main and tags. Pull requests
+    # build an image only when they change the packaging itself.
     paths:
+      - .github/actions/isolate-cargo-home/**
       - Dockerfile
       - .dockerignore
       - .github/workflows/container.yml
-      - Cargo.toml
-      - Cargo.lock
-      - crates/**
   workflow_dispatch:
 
 permissions:
@@ -31,7 +31,7 @@ env:
   CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -50,7 +50,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
 
       # The self-hosted runners have no Docker daemon, no sudo, and no system
       # Python. The image is therefore assembled without a daemon: the binary is

@@ -20,7 +20,7 @@ State lives in memory and is made durable by an async group-commit WAL using
 
 - Sub-millisecond reads (38 µs p50 over UDS, 8 threads) and 17.8 MiB idle RSS
 - Group-commit WAL with `pwrite` + `fdatasync` by default and opt-in `io_uring` (`--enable-io-uring`; `SQPOLL`, `DEFER_TASKRUN`, `RWF_DONTCACHE`, `RWF_ATOMIC`), `fdatasync` barrier per batch, `MADV_HUGEPAGE` staging buffers, S3-compatible PITR backups, read-only WAL timeline replay (`tachyk replay`), and live node/cluster state migration (`tachyk migrate`)
-- 3-node Raft HA with quorum-lease reads, sub-second leader failover, and dynamic `tachyk join` / `tachyk leave` membership changes
+- 3-node Raft HA with mutual TLS between peers by default, quorum-lease reads, sub-second leader failover, and dynamic `tachyk join` / `tachyk leave` membership changes
 - Kubernetes 1.38 HTTP/1.1 + HTTP/2 shim (JSON and Kubernetes Protobuf requests): core/`apps/v1`/`batch/v1` resources, dynamic CRDs (`apiextensions.k8s.io/v1`), Server-Side Apply, `/status`, `/openapi/v2`, admission webhooks + in-process Rust CEL, and 58/58 live API conformance checks passing
 - OCI runtime support (`crun`) with a pure-Rust `composefs`/`EROFS` content-addressed image store (`--image-store auto|composefs|overlayfs`, SHA-256 deduplication, `fs-verity`, automatic `overlayfs` fallback), built-in OCI Distribution v2 pull-through registry mirror (`tachyk registry serve`, `--registry-mirror`, `--offline`, and air-gapped `tachyk image export`/`import` bundles), standard volumes, CSI lifecycle, `initContainers`, probes, `logs`/`exec`/`port-forward`, `NetworkPolicy`, Gateway API, and eBPF `SOCKMAP` dataplane
 - Advanced scheduler constraints: node/pod affinities, `PreferNoSchedule` taints, topology spread, and GPU resource accounting (`nvidia.com/gpu`, `amd.com/gpu`)
@@ -29,9 +29,10 @@ State lives in memory and is made durable by an async group-commit WAL using
 - Encryption at rest (enabled by default; auto-generates `<data-dir>/secrets.key` mode `0600` on first start): per-secret envelope encryption (AES-256-GCM / ChaCha20-Poly1305) for Kubernetes `Secret` objects with resource-bound AAD, Kubernetes `EncryptionConfiguration` YAML/JSON, KMS v2 Unix socket provider, zero-downtime `tachyk secrets rotate` CLI, plus WAL/snapshot KMS encryption (Vault Transit, cloud KMS, PKCS#11 HSM)
 - Secure workload defaults in v0.6.0: restricted Pod Security Admission, default seccomp and user namespaces, and a rotating security audit log. See [Secure Product Defaults](docs/security/secure-defaults.md) and [Breaking security defaults](docs/upgrades.md#breaking-security-defaults).
 - Storage and log limits (`/log` `limitBytes`, PV/PVC status, `fsGroup`, shared `emptyDir`), scheduling predicates, `LimitRange` defaulting and preemption, and `metrics.k8s.io/v1beta1` node and pod resource metrics
-- mTLS (TLS 1.3 via `aws-lc-rs`) with automatic certificate hot-rotation (`CertRotator`) and two-phase CA rotation (`tachyk cert rotate-ca`), optional FIPS 140-3 build profiles (`--features fips` / `--features fips-module`), K8s RBAC, Linux Landlock (`--landlock`) + Seccomp-BPF (`--seccomp`) self-sandboxing, `memfd_secret(2)` key storage for long-lived private keys with an automatic, logged locked-memory fallback (`--secret-memory`, reported by `tachyk doctor`), pure-Rust cgroup v2 enforcement, Prometheus `/metrics`, Cosign/SLSA signed releases, and a read-only `tachyk OS` UKI + `composefs` appliance (`appliance/`)
+- mTLS (TLS 1.3 via `aws-lc-rs`), required by default between multi-member Raft peers, with automatic certificate hot-rotation (`CertRotator`) and two-phase CA rotation (`tachyk cert rotate-ca`), optional FIPS 140-3 build profiles (`--features fips` / `--features fips-module`), K8s RBAC, Linux Landlock (`--landlock`) + Seccomp-BPF (`--seccomp`) self-sandboxing, `memfd_secret(2)` key storage for long-lived private keys with an automatic, logged locked-memory fallback (`--secret-memory`, reported by `tachyk doctor`), pure-Rust cgroup v2 enforcement, Prometheus `/metrics`, Cosign/SLSA signed releases, and a read-only `tachyk OS` UKI + `composefs` appliance (`appliance/`)
 - Opt-in [OpenStack Nova and Keystone integration](docs/openstack.md#9-native-nova-and-keystone-integration) (`--cloud-provider openstack`, default `none`): node metadata, removal of nodes whose Nova servers were deleted, and worker autoscaling. Available on main, in next release.
 - Optional [Linux kernel TLS](docs/ktls-offload.md) (`--ktls off|auto|on`, default `off`): offloads TLS records after a userspace `rustls` handshake, with fallback to userspace `rustls`. Disabled in FIPS builds. In the measured software-only benchmark, kTLS reduced userspace CPU but increased total CPU and lowered throughput. Available on main, in next release.
+- Signed installation and upgrades: Cosign verification by default in `install.sh`, offline `tachyk verify`, and `tachyk upgrade` that refuses unsigned or tampered artifacts. Available on main, in next release.
 
 > Status: v0.5.1. APIs and on-disk formats may change before 1.0.
 
@@ -40,6 +41,8 @@ State lives in memory and is made durable by an async group-commit WAL using
 [![Live rolling upgrade of a three-node tachyk cluster](assets/tachyk-live-upgrade.jpg)](https://tachyk.dev/#rolling-upgrade)
 
 [Watch the live rolling upgrade](https://tachyk.dev/#rolling-upgrade) of a three-node cluster from `v0.5.0` to `main` (`6d99f963`): all 7 steps succeeded; in-cluster load generators recorded 0 failed requests out of 4,538 API requests and 0 out of 4,538 Service requests during the upgrade, and 0 out of 586 for each afterwards, when all 3 nodes reported both peers as up.
+
+Live terminal recordings from 2026-12-31 show [Argo CD and Flux deploying versioned platform packages](docs/platform-packages.md#live-argo-cd-and-flux-recordings): both engines deploy package 1.0.0, upgrade it to 1.1.0, and correct drift. See [Versioned Platform Packages](docs/platform-packages.md) for the guide.
 
 ## CLI walkthrough
 
@@ -56,7 +59,7 @@ binary check, control-plane start (29 ms, 18.4 MiB RSS), durable Kubernetes YAML
 The `tachyk` binary contains two API front ends that share one in-memory store.
 `kubectl` and Helm use the Kubernetes HTTP API; the `tachyk` CLI, node agents,
 and networking process use a binary protocol. The store is made durable by a
-write-ahead log and, in a high-availability cluster, replicated with Raft.
+write-ahead log and, in a high-availability cluster, replicated with Raft over mutual TLS by default.
 Scheduler, node agents, and networking react to changes in that store.
 
 ```mermaid
@@ -212,8 +215,20 @@ In a separate single-core `BPF_PROG_TEST_RUN` microbenchmark on a dedicated-CPU 
 ## Quickstart
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/install.sh | sh
+# Download and verify the signed release installer, then install with Cosign verification:
+curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh &&
+curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh.sigstore.json &&
+cosign verify-blob \
+  --bundle install.sh.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.1$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  install.sh &&
+sh install.sh --version v0.5.1 --verify-cosign
 ```
+
+The `--verify-cosign` flag is required by the installer published with `v0.5.1`.
+The installer on `main` and in later releases built from it verifies Cosign
+signatures by default and installs nothing if verification fails.
 
 Other installation methods, including Homebrew, Debian and RPM packages, Nix,
 and Cosign verification of the install script, are in [Installation](docs/installation.md).
@@ -257,10 +272,12 @@ unset TACHYK_TLS_CA TACHYK_TLS_CERT TACHYK_TLS_KEY
 3-node Raft cluster:
 
 ```sh
-tachyk serve --node-id 1 --raft-addr 10.0.0.1:7400 --peers 1=10.0.0.1:7400,2=10.0.0.2:7400,3=10.0.0.3:7400
-tachyk serve --node-id 2 --raft-addr 10.0.0.2:7400 --peers 1=10.0.0.1:7400,2=10.0.0.2:7400,3=10.0.0.3:7400
-tachyk serve --node-id 3 --raft-addr 10.0.0.3:7400 --peers 1=10.0.0.1:7400,2=10.0.0.2:7400,3=10.0.0.3:7400
+tachyk serve --node-id 1 --raft-addr 10.0.0.1:7400 --peers 1=10.0.0.1:7400,2=10.0.0.2:7400,3=10.0.0.3:7400 --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt
+tachyk serve --node-id 2 --raft-addr 10.0.0.2:7400 --peers 1=10.0.0.1:7400,2=10.0.0.2:7400,3=10.0.0.3:7400 --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt
+tachyk serve --node-id 3 --raft-addr 10.0.0.3:7400 --peers 1=10.0.0.1:7400,2=10.0.0.2:7400,3=10.0.0.3:7400 --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt
 ```
+
+Multi-member Raft clusters require mutual TLS on peer connections. Deploy certificates from the same CA to every server and add `--tls-cert`, `--tls-key`, and `--tls-client-ca` to each server. Each certificate must include `localhost` in its SAN and allow server and client authentication; see [Raft peer transport security](docs/raft-ha.md#5-cli-flags--subcommands).
 
 Add `--failure-domain <domain>` to each server and joining node to record its zone.
 See [failure domains and voter placement](docs/raft-ha.md#7-failure-domains-and-voter-placement).
@@ -287,7 +304,7 @@ gh attestation verify oci://ghcr.io/tachyk/tachyk:main --repo tachyk/tachyk
 
 ## Fuzzing
 
-`fuzz/` contains `cargo-fuzz` targets for Kubernetes YAML parsing, WAL and snapshot decoding, and quantity parsing. ClusterFuzzLite builds and runs them on every pull request and on a daily schedule. The [defensive security CI suite](docs/defensive-security-ci.md) also runs a bounded `cargo-fuzz` smoke test of each target. To run a target locally:
+`fuzz/` contains `cargo-fuzz` targets for Kubernetes YAML parsing, WAL and snapshot decoding, and quantity parsing. ClusterFuzzLite builds and runs them on every push to `main`, on a daily schedule, and on pull requests that change the fuzzing setup. See [Defensive Security CI](docs/defensive-security-ci.md). To run a target locally:
 
 ```sh
 cargo +nightly fuzz run parse_k8s_yaml
@@ -319,6 +336,16 @@ sha256sum -c SHA256SUMS
 
 A release artifact that fails any of these checks did not come from the official tachyk release pipeline. Do not run it, and report it as described in SECURITY.md.
 
+
+On `main` and in releases built from it, verify a release artifact offline without
+`cosign` (download the artifact, `SHA256SUMS`, `SHA256SUMS.sigstore.json`,
+`tachyk-0.5.1.intoto.jsonl`, and `tachyk-0.5.1.intoto.jsonl.sigstore.json` first):
+
+```sh
+tachyk verify tachyk-v0.5.1-linux-x86_64.tar.gz \
+  --checksums SHA256SUMS \
+  --provenance tachyk-0.5.1.intoto.jsonl
+```
 
 ## Building
 
@@ -360,11 +387,12 @@ The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted 
 - Start a local cluster and use it in CI: [Local Development and CI](docs/local-dev.md).
 - Provision a cluster with [Terraform and OpenTofu modules](https://github.com/tachyk/terraform-null-tachyk), or follow the guides for [OpenStack](docs/openstack.md) and [Cozystack](docs/cozystack.md).
 - Deploy applications with GitOps and Helm: [Argo CD, Flux, and Helm](docs/gitops.md) and the [Helm Compatibility Matrix](docs/helm-compatibility.md).
-- Generate version-pinned GitOps repositories for a fleet: [Versioned Platform Packages](docs/platform-packages.md) (`tachyk platform init|validate|catalog|render|diff|upgrade` for Argo CD and Flux).
+- Generate version-pinned GitOps repositories for a fleet: [Versioned Platform Packages](docs/platform-packages.md) and [live Argo CD and Flux recordings](docs/evidence/platform-packages-gitops/README.md) (`tachyk platform init|validate|catalog|render|diff|upgrade` for Argo CD and Flux).
 
 ### Operate
 
 - Run containers and choose an image store: [Node Agent and Runtime](docs/node-agent.md).
+- Configure startup, liveness, and readiness probes, including opt-in HTTPS certificate verification: [Container Probes](docs/probes.md).
 - Set up a highly available control plane: [Raft High Availability](docs/raft-ha.md).
 - Control workload placement and use GPUs: [Scheduler](docs/scheduler.md) and [NVIDIA GPU Scheduling](docs/gpu.md).
 - Scale workloads and nodes automatically: [Autoscaling](docs/autoscaling.md).
@@ -385,6 +413,7 @@ The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted 
 - Connect single sign-on and map users to roles: [OIDC and RBAC](docs/oidc-sso.md).
 - Isolate teams and tenants: [Cells](docs/cells.md) and [Multi-Tenancy](docs/multi-tenancy.md).
 - Isolate CI and release runners: [CI Runners and Isolation](docs/ci-runners.md).
+- Verify node container image signatures (breaking default for v0.6.0 for `ghcr.io/tachyk/*`): [Image signature policy](docs/image-signature-policy.md).
 - Encrypt secrets and rotate encryption keys: [Secrets Encryption at Rest](docs/secrets-encryption.md).
 - Encrypt traffic between workloads: [Pod-to-Pod mTLS and SPIFFE](docs/spiffe-mtls.md), or use [Linux Kernel TLS Offload](docs/ktls-offload.md).
 - Send audit logs to a SIEM: [SIEM Audit Log Streaming](docs/audit-streaming.md).

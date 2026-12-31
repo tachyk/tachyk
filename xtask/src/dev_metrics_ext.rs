@@ -716,13 +716,36 @@ pub(crate) async fn run_provision_alerts(root: &Path, args: &[String]) -> bool {
         return false;
     };
 
-    let client = match super::build_http_client(None) {
+    let grafana_url = match super::grafana::validate_url(&grafana_url) {
+        Ok(url) => url,
+        Err(e) => {
+            eprintln!("provision-alerts: {e}");
+            return false;
+        }
+    };
+    let redact = super::grafana::Redactor::new(&grafana_url, &token);
+    let client = match super::grafana::client() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("provision-alerts: {e}");
             return false;
         }
     };
+
+    for (index, rule) in rules.iter().enumerate() {
+        if let Some(uid) = rule.get("uid")
+            && !uid.is_null()
+            && !uid
+                .as_str()
+                .is_some_and(|u| super::grafana::valid_alert_uid(u) || u.is_empty())
+        {
+            eprintln!(
+                "provision-alerts: alert rule {} has an invalid uid",
+                index + 1
+            );
+            return false;
+        }
+    }
 
     for rule in rules {
         let uid = rule.get("uid").and_then(Value::as_str).unwrap_or("unknown");
@@ -757,16 +780,24 @@ pub(crate) async fn run_provision_alerts(root: &Path, args: &[String]) -> bool {
 
         match resp {
             Ok(r) if r.status().is_success() => {
-                println!("provisioned alert rule: {uid}");
+                println!("provisioned alert rule: {}", redact.text(uid));
             }
             Ok(r) => {
                 let st = r.status().as_u16();
                 let txt = r.text().await.unwrap_or_default();
-                eprintln!("provision-alerts: {uid} returned HTTP {st}: {txt}");
+                eprintln!(
+                    "provision-alerts: {} returned HTTP {st}: {}",
+                    redact.text(uid),
+                    redact.text(&txt)
+                );
                 return false;
             }
             Err(e) => {
-                eprintln!("provision-alerts: {uid} failed: {e}");
+                eprintln!(
+                    "provision-alerts: {} failed: {}",
+                    redact.text(uid),
+                    redact.error(e)
+                );
                 return false;
             }
         }

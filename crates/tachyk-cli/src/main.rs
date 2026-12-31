@@ -26,6 +26,7 @@ mod support_bundle;
 mod tenant_cli;
 mod upgrade;
 mod upgrade_preflight;
+mod verify_cli;
 
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
@@ -187,6 +188,9 @@ enum Commands {
         /// Private key for --raft-mtls-client-cert (defaults to --tls-key).
         #[arg(long, env = "TACHYK_RAFT_MTLS_CLIENT_KEY")]
         raft_mtls_client_key: Option<PathBuf>,
+        /// Allow plaintext (no TLS) Raft peer RPCs on a multi-member cluster. Insecure: peer traffic, including membership changes, is unauthenticated and unencrypted. Single-node servers without peers are unaffected.
+        #[arg(long, env = "TACHYK_INSECURE_RAFT_PLAINTEXT")]
+        insecure_raft_plaintext: bool,
         /// Linux io_uring network receive with provided buffer rings (auto, on, or off).
         /// Default off: the dedicated-CPU A/B measurement did not show a receive-throughput gain.
         #[arg(long, env = "TACHYK_IO_URING_NET", default_value = "off")]
@@ -980,6 +984,8 @@ enum Commands {
         #[command(subcommand)]
         cmd: upgrade::UpgradeCmd,
     },
+    /// Verify release artifacts (SHA-256 checksums, Sigstore/Cosign bundles, and SLSA provenance).
+    Verify(verify_cli::VerifyArgs),
     /// Benchmark 3-node Raft HA quorum writes and reads.
     BenchRaft {
         /// Comma-separated API endpoints of the Raft cluster nodes.
@@ -1344,6 +1350,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             raft_mtls,
             raft_mtls_client_cert,
             raft_mtls_client_key,
+            insecure_raft_plaintext,
             io_uring_net,
             node_id,
             raft_addr,
@@ -1609,6 +1616,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let mut raft_shutdown_tx: Option<tokio::sync::oneshot::Sender<()>> = None;
             let mut raft_for_brake: Option<Arc<tachyk_raft::RaftNode>> = None;
             let mut raft_handle: Option<tokio::task::JoinHandle<()>> = None;
+            let mut raft_exit_rx: Option<tokio::sync::oneshot::Receiver<String>> = None;
             let cert_poll_ms: u64 = std::env::var("TACHYK_CERT_POLL_MS")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
@@ -1733,6 +1741,23 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let mut active_raft: Option<Arc<tachyk_raft::RaftNode>> = None;
             let server = if let (Some(nid), Some(raddr)) = (node_id, raft_addr) {
                 let peer_list = raft_cli::parse_peers(&peers, nid)?;
+                let persisted_remote_peers =
+                    tachyk_raft::storage::RaftStorage::open(&cli.data_dir)?
+                        .persisted_peers
+                        .is_some_and(|ps| ps.iter().any(|p| p.id != nid));
+                let has_remote_peers =
+                    peer_list.iter().any(|p| p.id != nid) || persisted_remote_peers;
+                if has_remote_peers && raft_tls_cfg.is_none() {
+                    if insecure_raft_plaintext {
+                        eprintln!(
+                            "tachyk: WARNING: --insecure-raft-plaintext is set; Raft peer RPCs are plaintext and unauthenticated. Configure --tls-cert, --tls-key, and --tls-client-ca so peers use mutual TLS."
+                        );
+                    } else {
+                        return Err(
+                            "Raft peer RPCs require mutual TLS: configure --tls-cert, --tls-key, and --tls-client-ca (or pass --insecure-raft-plaintext only on an isolated network)".into(),
+                        );
+                    }
+                }
                 let rcfg = tachyk_raft::RaftConfig {
                     node_id: nid,
                     data_dir: cli.data_dir.clone(),
@@ -1748,17 +1773,46 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let raft =
                     tachyk_raft::RaftNode::open_with_tls(rcfg, Arc::clone(&store), raft_tls_cfg)?;
+                if !insecure_raft_plaintext {
+                    raft.require_peer_tls();
+                }
                 raft.set_io_uring_net(io_uring_net_reactor.clone());
                 raft.attach_store_replicator(false);
                 active_raft = Some(Arc::clone(&raft));
+                let raft_listener = raft.bind_listener().map_err(|e| {
+                    let kind = match &e {
+                        tachyk_raft::RaftError::Io(io) => io.kind(),
+                        _ => std::io::ErrorKind::Other,
+                    };
+                    std::io::Error::new(kind, format!("cannot bind Raft listener on {raddr}: {e}"))
+                })?;
                 let (rtx, rrx) = tokio::sync::oneshot::channel::<()>();
+                let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<String>();
+                raft_exit_rx = Some(exit_rx);
                 let raft_bg = Arc::clone(&raft);
                 let rh = tokio::spawn(async move {
-                    let _ = raft_bg
-                        .run(async {
+                    // Report every exit, including panics and cancellation.
+                    struct ReportExit(Option<tokio::sync::oneshot::Sender<String>>);
+                    impl Drop for ReportExit {
+                        fn drop(&mut self) {
+                            if let Some(tx) = self.0.take() {
+                                let _ = tx.send("Raft task terminated unexpectedly".to_string());
+                            }
+                        }
+                    }
+                    let mut report = ReportExit(Some(exit_tx));
+                    let result = raft_bg
+                        .run_with_listener(raft_listener, async {
                             let _ = rrx.await;
                         })
                         .await;
+                    let message = match result {
+                        Ok(()) => "Raft task stopped unexpectedly".to_string(),
+                        Err(e) => format!("Raft task failed: {e}"),
+                    };
+                    if let Some(tx) = report.0.take() {
+                        let _ = tx.send(message);
+                    }
                 });
                 raft_shutdown_tx = Some(rtx);
                 raft_handle = Some(rh);
@@ -2560,9 +2614,27 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = stop_tx_sig.send(());
             });
 
+            let raft_failure = Arc::new(std::sync::Mutex::new(None::<String>));
+            let reported_failure = Arc::clone(&raft_failure);
             server
                 .serve(async move {
-                    let _ = rx_srv.recv().await;
+                    tokio::select! {
+                        biased;
+                        failure = async move {
+                            match raft_exit_rx {
+                                Some(rx) => rx.await.unwrap_or_else(|_| {
+                                    "Raft task terminated unexpectedly".to_string()
+                                }),
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            let mut slot = reported_failure
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            *slot = Some(failure);
+                        }
+                        _ = rx_srv.recv() => {}
+                    }
                 })
                 .await?;
             let _ = stop_tx.send(());
@@ -2574,6 +2646,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(h) = raft_handle {
                 let _ = h.await;
+            }
+            let failure = raft_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(failure) = failure {
+                return Err(failure.into());
             }
             return Ok(());
         }
@@ -3192,6 +3271,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Upgrade { cmd } => {
             upgrade::run_upgrade_cmd(&cli.data_dir, cli.addr.as_deref(), cmd).await?;
+        }
+        Commands::Verify(args) => {
+            verify_cli::run_verify_cmd(args)?;
         }
         Commands::BenchRaft {
             addrs,

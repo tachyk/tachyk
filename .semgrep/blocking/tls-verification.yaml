@@ -7,7 +7,15 @@ rules:
     severity: ERROR
     languages: [rust]
     pattern-either:
-      - pattern: $CLIENT.danger_accept_invalid_certs(true)
+      - patterns:
+          - pattern: $CLIENT.danger_accept_invalid_certs(true)
+          # Kubernetes kubelet skips certificate verification for HTTPS probes.
+          # Only this documented compatibility function is exempt; verified
+          # probes and every other caller remain covered.
+          - pattern-not-inside: |
+              fn kubelet_compatible_unverified_https_probe_client(...) {
+                ...
+              }
       - pattern: $CLIENT.danger_accept_invalid_hostnames(true)
     paths:
       exclude:

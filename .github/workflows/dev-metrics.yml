@@ -19,6 +19,7 @@ on:
       - "deploy/observability/**"
       - "xtask/src/dev_metrics*.rs"
       - "xtask/src/crm_analytics.rs"
+      - "xtask/src/grafana_security.rs"
       - "xtask/src/github_cache.rs"
       - ".github/workflows/dev-metrics.yml"
   workflow_dispatch:
@@ -29,8 +30,8 @@ concurrency:
 
 permissions:
   contents: read
-  actions: read
-  security-events: read
+  actions: read # Read workflow runs and job results for CI metrics.
+  security-events: read # Read open code scanning alerts for security metrics.
 
 jobs:
   collect-and-provision:
@@ -53,8 +54,13 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

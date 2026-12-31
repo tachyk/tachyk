@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -31,16 +31,15 @@ env:
   CARGO_DENY_SHA256: "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
   TRIVY_VERSION: "0.77.0"
   TRIVY_SHA256: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
-  SEMGREP_VERSION: "1.158.0"
 
 jobs:
   workflow-lint:
     name: Workflow security lint (zizmor, actionlint)
-    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral-light"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     timeout-minutes: 15
     permissions:
       contents: read
-      security-events: write
+      security-events: write # Upload security analysis results to GitHub code scanning.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,6 +58,12 @@ jobs:
           tar xzf actionlint.tar.gz -C bin actionlint
           echo "$RUNNER_TEMP/wf-tools/bin" >> "$GITHUB_PATH"
 
+      # Some persistent runners do not provide Python on PATH.
+      - name: Set up Python for workflow linting
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
       - name: Run actionlint with ShellCheck
         env:
           SHELLCHECK_VERSION: "0.11.0"
@@ -73,7 +78,7 @@ jobs:
             tar -xJf "$dir/shellcheck.tar.xz" -C "$dir"
             export PATH="$dir/shellcheck-v${SHELLCHECK_VERSION}:$PATH"
           fi
-          actionlint
+          python3 -B scripts/actionlint-workflows.py
 
       - name: Run zizmor SARIF export (auditor persona, online audits)
         env:
@@ -100,7 +105,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-      security-events: write
+      security-events: write # Upload security analysis results to GitHub code scanning.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -126,7 +131,15 @@ jobs:
           LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" python3 -c 'import sqlite3; print(sqlite3.sqlite_version)'
 
       - name: Install pinned Semgrep
-        run: python3 -m pip install --disable-pip-version-check "semgrep==${SEMGREP_VERSION}"
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
+          venv="$RUNNER_TEMP/semgrep-venv"
+          rm -rf -- "$venv"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install --disable-pip-version-check --require-hashes -r .github/workflows/semgrep-requirements.txt
+          echo "$venv/bin" >> "$GITHUB_PATH"
 
       - name: Verify Semgrep rule unit tests
         run: semgrep --test .semgrep
@@ -145,14 +158,18 @@ jobs:
 
   dependency-audit-gate:
     name: Dependency audit gate (cargo-audit, cargo-deny)
-    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral-light"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
 
       - name: Install pinned cargo-audit and cargo-deny
         run: |
@@ -173,6 +190,9 @@ jobs:
 
       - name: cargo-audit (fuzz targets)
         working-directory: fuzz
+        env:
+          # Auditing the fuzz lockfile uses the pinned project compiler.
+          RUSTUP_TOOLCHAIN: 1.100.1
         run: cargo audit --deny warnings
 
       - name: cargo-deny (advisories, licenses, bans, sources)
@@ -180,6 +200,9 @@ jobs:
 
       - name: cargo-deny (fuzz targets)
         working-directory: fuzz
+        env:
+          # Auditing the fuzz lockfile uses the pinned project compiler.
+          RUSTUP_TOOLCHAIN: 1.100.1
         run: cargo deny --locked check advisories licenses bans sources
 
   trivy-scan:
@@ -188,7 +211,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-      security-events: write
+      security-events: write # Upload security analysis results to GitHub code scanning.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -243,7 +266,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 

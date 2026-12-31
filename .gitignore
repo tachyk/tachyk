@@ -16,3 +16,6 @@
 /fuzz/corpus/
 /fuzz/artifacts/
 /fuzz/coverage/
+
+# Local CLI runtime data created by tests
+.tachyk-data/
