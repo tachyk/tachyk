@@ -32,7 +32,7 @@ installer.
 
 ## CI/CD Runner Isolation
 
-Pull-request workflows (`pull_request` / `pull_request_target`) run exclusively on ephemeral GitHub-hosted `ubuntu-latest` runners so untrusted code never executes on persistent build infrastructure. Trusted `push` builds on protected `main`, signed `v*` release tags (`release.yml`), and scheduled/maintainer-dispatched checks run on the isolated self-hosted Linux runner pool.
+Pull-request workflows (`pull_request` / `pull_request_target`) run exclusively on ephemeral per-job Hetzner VMs (`[self-hosted, Linux, X64, hetzner, tachyk-ephemeral]`) so untrusted code never executes on persistent build infrastructure. Trusted `push` builds on protected `main`, signed `v*` release tags (`release.yml`), and scheduled/maintainer-dispatched checks run on the isolated self-hosted Linux runner pool.
 
 ## Kubernetes API and Cells Defaults
 
@@ -77,12 +77,22 @@ spctl --assess --type execute --verbose tachyk
 
 The `spctl` output should report `accepted` with `source=Notarized Developer ID`.
 
+## Release Protection, Egress Controls, and Supply Chain
+
+- **Protected release environment & tag rulesets**: `release.yml` jobs require the `release` GitHub environment, restricted exclusively to `v*` tags. Repository tag rulesets prevent non-admin creation, movement, or deletion of `v*` tags.
+- **Runner egress allowlists**: New cargo vet and reproducible-build jobs run on ephemeral Hetzner VMs for pull requests and on persistent Hetzner runners for trusted events. The `check` and `dco` jobs also define pinned `step-security/harden-runner` (`egress-policy: block`) steps that run only on GitHub-hosted runners and are skipped on Hetzner. Self-hosted Hetzner release runners have a documented `nftables` egress allowlist that is not applied by this change ([Runner Egress Controls](docs/security/runner-egress.md)).
+- **Reproducible builds**: `rust-toolchain.toml` pins the compiler toolchain; release builds set `SOURCE_DATE_EPOCH`, `--remap-path-prefix`, `CARGO_INCREMENTAL=0`, and `--locked`. `.github/workflows/reproducible-build.yml` verifies identical SHA-256 digests across two independent builders ([Reproducible Builds](docs/security/reproducible-builds.md)).
+- **Dependency auditing**: `cargo vet` (`supply-chain/`) imports public audit sets (Mozilla, Google, Bytecode Alliance, Embark Studios) and runs in CI on every pull request.
+
 ## Kubernetes and Upstream CVE Coverage
 
 tachyk maintains machine-readable coverage tracking under `security/cve-coverage/` across the official Kubernetes CVE feed and 15 mapped upstream projects/subsystems (`containerd`, `runc`, `etcd`, `coredns`, `cni-plugins`, `gateway-api`, `cert-manager`, `spegel`, `spire`, `dex`, `vcluster`, `kyverno`, `k3s`, `velero`, and `linux-kernel` subsystems).
 
 - **Offline consistency gate (PR check):** `cargo xtask upstream-cve-check --offline` validates every coverage file under `security/cve-coverage/` and verifies that every `protected` or `fixed` entry references an existing Rust regression test under `crates/`.
-- **Daily upstream feed & chart scan:** `.github/workflows/upstream-cve-check.yml` runs `cargo xtask upstream-cve-check` (and `cargo xtask k8s-cve-check`) daily against the official Kubernetes CVE feed and OSV.dev, plus a Trivy scan of pinned Helm charts. A scheduled failure serves as the internal alert.
+- **Daily upstream feed & chart scan:** [.github/workflows/upstream-cve-check.yml](.github/workflows/upstream-cve-check.yml) runs `cargo xtask upstream-cve-check` against the official Kubernetes CVE feed and OSV.dev, followed by a Trivy configuration scan. It runs daily, on relevant pushes to `main`, and on manual dispatch on `main`. A scheduled failure serves as the internal alert. Pull requests run the same Trivy scan in a separate job on an ephemeral runner.
+  - [scripts/scan-upstream-trivy.sh](scripts/scan-upstream-trivy.sh) downloads Trivy 0.77.0 directly from the official GitHub release. Before extracting it, the script verifies the archive against the SHA-256 pinned in this repository and verifies its Cosign signature against the Trivy release workflow identity for that exact tag. Cosign itself is installed by the checksum-verifying [.github/actions/install-cosign](.github/actions/install-cosign/action.yml) action.
+  - Trivy scans `docs/helm-compatibility-matrix.json` and the root `Dockerfile`, and fails on high and critical findings, download errors, or verification errors. Trivy does not recognize the Helm matrix JSON file as a configuration format, so that scan does not analyze the Helm chart archives listed in it or their container images; the root `Dockerfile` scan provides configuration coverage. The Helm compatibility workflow separately verifies the SHA-256 of each chart archive.
+  - Run `python3 scripts/test-scan-upstream-trivy.py` or `cargo test -p xtask --test upstream_trivy --locked` to test the scan without network access.
 
 ### Covered Kubernetes & Kernel Regression Tests
 

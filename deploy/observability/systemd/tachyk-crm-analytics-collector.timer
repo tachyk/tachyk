@@ -1,0 +1,10 @@
+[Unit]
+Description=Run tachyk CRM Cloudflare Analytics Collector every 5 minutes
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=5min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
