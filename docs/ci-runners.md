@@ -45,7 +45,7 @@ The controller deletes a Hetzner server only when all of the following are true:
 - the server name does not start with `hetzner-`;
 - the label `managed_by` is `tachyk-runner-controller`;
 - the label `role` is `tachyk-ephemeral-runner`;
-- the server ID is not one of the protected IDs `42307980`, `183209323`, `183885362`, `183885369`, `183892402`, `183892411`, or `183892414`.
+- the server ID is not one of the protected IDs `42307980`, `183209323`, `183885362`, `183885369`, `183892402`, `183892411`, `183892414`, or `183893356` (`tachyk-metrics`). The controller also refuses deletion when the server is named `tachyk-metrics`, or when it carries `permanent=true` or `role=tachyk-metrics`. It never deletes or modifies firewall `tachyk-metrics-fw` (`12541856`), and it refuses to attach that firewall to an ephemeral VM.
 
 Unit tests cover the allow path and each deny path.
 

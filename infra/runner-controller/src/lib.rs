@@ -449,7 +449,14 @@ const PROTECTED_SERVER_IDS: &[u64] = &[
     183_892_402, // hetzner-6
     183_892_411, // hetzner-7
     183_892_414, // hetzner-8
+    183_893_356, // tachyk-metrics (permanent)
 ];
+
+/// Hetzner firewall IDs the controller must never delete, modify, or attach.
+const PROTECTED_FIREWALL_IDS: &[u64] = &[
+    12_541_856, // tachyk-metrics-fw (permanent)
+];
+const PROTECTED_SERVER_NAMES: &[&str] = &["tachyk-metrics"];
 const CONTROLLER_MANAGER: &str = "tachyk-runner-controller";
 const EPHEMERAL_NAME_PREFIX: &str = "eph-";
 
@@ -458,6 +465,15 @@ const EPHEMERAL_NAME_PREFIX: &str = "eph-";
 /// name prefix eph-, and an ID and name outside the protected set.
 fn may_delete_server(server: &HcloudServer) -> bool {
     if PROTECTED_SERVER_IDS.contains(&server.id) {
+        return false;
+    }
+    if PROTECTED_SERVER_NAMES.contains(&server.name.as_str()) {
+        return false;
+    }
+    if server.labels.get("permanent").map(String::as_str) == Some("true") {
+        return false;
+    }
+    if server.labels.get("role").map(String::as_str) == Some("tachyk-metrics") {
         return false;
     }
     if server.name.starts_with("hetzner-") {
@@ -555,6 +571,11 @@ async fn spawn_ephemeral_vm(
         return Ok("at-capacity");
     }
 
+    if PROTECTED_FIREWALL_IDS.contains(&cfg.hetzner_firewall_id) {
+        return Err(Error::RustError(
+            "refusing to attach a protected firewall".into(),
+        ));
+    }
     let arch = detect_arch(labels);
     let suffix = Date::now().as_millis() % 10000;
     let runner_name = format!("eph-{}-{}", job_id, suffix);
@@ -881,6 +902,7 @@ mod delete_guard_tests {
             183_892_402,
             183_892_411,
             183_892_414,
+            183_893_356,
         ] {
             let s = server(
                 id,
@@ -890,6 +912,45 @@ mod delete_guard_tests {
             );
             assert!(!may_delete_server(&s), "protected id {id} must be denied");
         }
+    }
+
+    #[test]
+    fn denies_tachyk_metrics_server_even_with_ephemeral_labels() {
+        let by_id = server(
+            183_893_356,
+            "eph-9-9",
+            Some("tachyk-runner-controller"),
+            Some("tachyk-ephemeral-runner"),
+        );
+        assert!(!may_delete_server(&by_id));
+        let by_name = server(
+            183_999_010,
+            "tachyk-metrics",
+            Some("tachyk-runner-controller"),
+            Some("tachyk-ephemeral-runner"),
+        );
+        assert!(!may_delete_server(&by_name));
+        let mut permanent = server(
+            183_999_011,
+            "eph-10-10",
+            Some("tachyk-runner-controller"),
+            Some("tachyk-ephemeral-runner"),
+        );
+        permanent.labels.insert("permanent".to_string(), "true".to_string());
+        assert!(!may_delete_server(&permanent));
+        let metrics_role = server(
+            183_999_012,
+            "eph-11-11",
+            Some("tachyk-runner-controller"),
+            Some("tachyk-metrics"),
+        );
+        assert!(!may_delete_server(&metrics_role));
+    }
+
+    #[test]
+    fn denies_protected_metrics_firewall() {
+        assert!(PROTECTED_FIREWALL_IDS.contains(&12_541_856));
+        assert!(!PROTECTED_FIREWALL_IDS.contains(&12_541_428));
     }
 
     #[test]
