@@ -147,6 +147,7 @@ tachyk Enterprise Edition is a separate, proprietary commercial product that bui
 - **Compliance profile packages**: packages for the NIS2, SOC 2, and ISO 27001 compliance profiles.
 - **Enterprise component packages**: packages for runtime security, SAML and SCIM, and signed audit.
 - **Air-gapped offline bundles**: offline bundles for installing platform packages in environments without internet access.
+- **Offline LTS bundles**: signed Enterprise LTS bundles containing binaries, container images, SPDX and CycloneDX SBOMs, and VEX statements. Air-gapped sites can verify the Enterprise signatures, Cosign signatures, and Rekor inclusion proofs without network access and reject rollback to an older bundle.
 
 See [Licensing](../LICENSING.md) and the [Enterprise License Addendum](../LICENSE-ENTERPRISE.md) for details. For commercial licensing or evaluation, contact [licensing@tachyk.dev](mailto:licensing@tachyk.dev).
 
