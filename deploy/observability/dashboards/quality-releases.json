@@ -298,8 +298,8 @@
               "lineInterpolation": "smooth",
               "lineWidth": 2,
               "fillOpacity": 15,
-              "showPoints": "auto",
-              "pointSize": 5,
+              "showPoints": "always",
+              "pointSize": 8,
               "spanNulls": true,
               "stacking": {
                 "mode": "none",
@@ -315,7 +315,7 @@
               "type": "prometheus",
               "uid": "tachyk-dev-vm"
             },
-            "expr": "tachyk_conformance_tests{outcome=\"passed\"}",
+            "expr": "max_over_time(tachyk_conformance_tests{outcome=\"passed\"}[$__interval])",
             "legendFormat": "Passed ({{version}})",
             "refId": "A"
           },
@@ -324,7 +324,7 @@
               "type": "prometheus",
               "uid": "tachyk-dev-vm"
             },
-            "expr": "tachyk_conformance_tests{outcome=\"failed\"}",
+            "expr": "max_over_time(tachyk_conformance_tests{outcome=\"failed\"}[$__interval])",
             "legendFormat": "Failed ({{version}})",
             "refId": "B"
           }
@@ -369,8 +369,8 @@
               "lineInterpolation": "smooth",
               "lineWidth": 2,
               "fillOpacity": 15,
-              "showPoints": "auto",
-              "pointSize": 5,
+              "showPoints": "always",
+              "pointSize": 8,
               "spanNulls": true,
               "stacking": {
                 "mode": "none",
@@ -386,7 +386,7 @@
               "type": "prometheus",
               "uid": "tachyk-dev-vm"
             },
-            "expr": "tachyk_release_signed",
+            "expr": "max_over_time(tachyk_release_signed[$__interval])",
             "legendFormat": "{{tag}}",
             "refId": "A"
           }
@@ -430,8 +430,8 @@
               "lineInterpolation": "smooth",
               "lineWidth": 2,
               "fillOpacity": 15,
-              "showPoints": "auto",
-              "pointSize": 5,
+              "showPoints": "always",
+              "pointSize": 8,
               "spanNulls": true,
               "stacking": {
                 "mode": "none",
@@ -447,7 +447,7 @@
               "type": "prometheus",
               "uid": "tachyk-dev-vm"
             },
-            "expr": "tachyk_release_binary_size_bytes",
+            "expr": "max_over_time(tachyk_release_binary_size_bytes[$__interval])",
             "legendFormat": "{{tag}}",
             "refId": "A"
           }
