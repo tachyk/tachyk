@@ -283,7 +283,7 @@ fn write_pki_file(path: &Path, data: &[u8], private: bool) -> std::io::Result<()
 
 /// Generates a self-contained cluster PKI in `out_dir` with zero external `openssl` dependency:
 /// - `ca.crt` / `ca.key` (Root CA)
-/// - `server.crt` / `server.key` (SANs: localhost, 127.0.0.1, ::1, tachyk.local)
+/// - `server.crt` / `server.key` (SANs: localhost, tachyk.local, kubernetes, kubernetes.default, kubernetes.default.svc, kubernetes.default.svc.cluster.local, 127.0.0.1, ::1, 10.96.0.1)
 /// - `admin.crt` / `admin.key` (CN=admin)
 /// - `viewer.crt` / `viewer.key` (CN=viewer)
 pub fn init_cluster_certs(out_dir: &Path) -> Result<(), SecurityError> {
@@ -311,8 +311,13 @@ pub fn init_cluster_certs(out_dir: &Path) -> Result<(), SecurityError> {
     srv_params.subject_alt_names = vec![
         SanType::DnsName("localhost".try_into()?),
         SanType::DnsName("tachyk.local".try_into()?),
+        SanType::DnsName("kubernetes".try_into()?),
+        SanType::DnsName("kubernetes.default".try_into()?),
+        SanType::DnsName("kubernetes.default.svc".try_into()?),
+        SanType::DnsName("kubernetes.default.svc.cluster.local".try_into()?),
         SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         SanType::IpAddress(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+        SanType::IpAddress(IpAddr::V4(Ipv4Addr::new(10, 96, 0, 1))),
     ];
     srv_params.key_usages = vec![
         KeyUsagePurpose::DigitalSignature,
