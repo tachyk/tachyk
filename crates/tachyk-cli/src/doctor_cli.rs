@@ -2592,6 +2592,12 @@ mod mtu_doctor_tests {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn has_plaintext_raft_flag(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| a == "--insecure-raft-plaintext" || a == "--insecure-raft-plaintext=true")
+}
+
 /// Returns true when a local `tachyk serve` process was started with `--insecure-raft-plaintext`.
 #[cfg(target_os = "linux")]
 fn raft_plaintext_opt_in_running() -> bool {
@@ -2617,13 +2623,19 @@ fn raft_plaintext_opt_in_running() -> bool {
             .and_then(|a| std::path::Path::new(a).file_name())
             .and_then(|n| n.to_str())
             .is_some_and(|n| n == "tachyk");
-        if is_tachyk
-            && args.iter().any(|a| a == "serve")
-            && args.iter().any(|a| {
-                a == "--insecure-raft-plaintext" || a.starts_with("--insecure-raft-plaintext=")
-            })
-        {
-            return true;
+        if is_tachyk && args.iter().any(|a| a == "serve") {
+            if has_plaintext_raft_flag(&args) {
+                return true;
+            }
+            let explicit_flag = args
+                .iter()
+                .any(|a| a.starts_with("--insecure-raft-plaintext="));
+            if !explicit_flag
+                && fs::read(entry.path().join("environ"))
+                    .is_ok_and(|env| crate::doctor_security::raft_plaintext_env(&env))
+            {
+                return true;
+            }
         }
     }
     false

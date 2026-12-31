@@ -70,6 +70,7 @@ With `--data-dir`:
 | `cluster.certificate.<file>` | Subject, expiry date, and days remaining for every certificate in `<data-dir>/pki` (`*.crt`, `*.pem`). Warns when fewer than 30 days remain, fails when expired or not yet valid. Private key files are never read. |
 | `cluster.wal_integrity` | Read-only WAL replay and CRC verification, including torn-tail detection. |
 | `cluster.raft_integrity` | Read-only CRC verification of `raft_log.wal`, `raft_hard_state.bin`, `raft_meta.bin`, and `raft_peers.bin`. |
+| `cluster.raft_peer_transport` | Warns when a running local `tachyk serve` process enables plaintext Raft peer RPCs with `--insecure-raft-plaintext` or `TACHYK_INSECURE_RAFT_PLAINTEXT=true` (Linux). |
 
 With `--api`:
 

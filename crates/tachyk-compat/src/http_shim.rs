@@ -3666,6 +3666,34 @@ async fn handle_wg_mesh_request(
     }
 }
 
+/// Returns the first impersonated UID or extra attribute that the caller may not impersonate.
+fn denied_impersonation_attribute(
+    headers: &hyper::HeaderMap,
+    mut allowed: impl FnMut(&str, &str) -> bool,
+) -> Option<String> {
+    for value in headers.get_all("impersonate-uid") {
+        match value.to_str().map(str::trim) {
+            Ok("") => {}
+            Ok(uid) if allowed("uids", uid) => {}
+            _ => return Some("uids".to_string()),
+        }
+    }
+    for (name, value) in headers {
+        let Some(key) = name.as_str().strip_prefix("impersonate-extra-") else {
+            continue;
+        };
+        if key.is_empty() {
+            continue;
+        }
+        let resource = format!("userextras/{key}");
+        match value.to_str() {
+            Ok(v) if allowed(&resource, v) => {}
+            _ => return Some(resource),
+        }
+    }
+    None
+}
+
 /// Builds the admission userInfo from the authenticated (or impersonated) caller resolved
 /// earlier in request dispatch. When authentication is disabled, dispatch records the local
 /// operator identity; an empty subject is reported as anonymous rather than as an administrator.
@@ -4256,6 +4284,30 @@ async fn dispatch_request(
                     "Forbidden",
                     &format!(
                         "users \"{imp_user}\" is forbidden: User \"{caller_subject}\" cannot impersonate resource \"users\" in API group \"\" at the cluster scope"
+                    ),
+                );
+                return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+            }
+            if !is_cluster_admin
+                && let Some(denied) =
+                    denied_impersonation_attribute(req.headers(), |resource, name| {
+                        evaluate_k8s_rbac_from_store(
+                            &state.store,
+                            &caller_subject,
+                            &caller_groups,
+                            "authentication.k8s.io",
+                            resource,
+                            "impersonate",
+                            None,
+                            name,
+                        )
+                    })
+            {
+                let err = k8s_status_error(
+                    403,
+                    "Forbidden",
+                    &format!(
+                        "{caller_subject} is forbidden: cannot impersonate resource \"{denied}\" in API group \"authentication.k8s.io\" at the cluster scope"
                     ),
                 );
                 return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
@@ -16993,6 +17045,43 @@ Connection: close
         assert_eq!(
             extra["authentication.kubernetes.io/credential-id"],
             vec!["JTI=jti-1".to_string()]
+        );
+    }
+}
+
+#[cfg(test)]
+mod impersonation_attribute_tests {
+    use super::*;
+
+    #[test]
+    fn impersonated_uid_and_extra_require_separate_permissions() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("impersonate-user", "alice".parse().unwrap());
+        assert_eq!(denied_impersonation_attribute(&headers, |_, _| false), None);
+
+        headers.insert("impersonate-uid", "alice-uid".parse().unwrap());
+        assert_eq!(
+            denied_impersonation_attribute(&headers, |_, _| false).as_deref(),
+            Some("uids")
+        );
+        assert_eq!(
+            denied_impersonation_attribute(&headers, |resource, name| {
+                resource == "uids" && name == "alice-uid"
+            }),
+            None
+        );
+
+        headers.insert("impersonate-extra-team", "builders".parse().unwrap());
+        assert_eq!(
+            denied_impersonation_attribute(&headers, |resource, _| resource == "uids").as_deref(),
+            Some("userextras/team")
+        );
+        assert_eq!(
+            denied_impersonation_attribute(&headers, |resource, name| {
+                (resource == "uids" && name == "alice-uid")
+                    || (resource == "userextras/team" && name == "builders")
+            }),
+            None
         );
     }
 }

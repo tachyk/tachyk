@@ -119,6 +119,13 @@ fn detect_serve_cmdline() -> Option<Vec<String>> {
                 .map(|p| String::from_utf8_lossy(p).into_owned())
                 .collect();
             if args.len() >= 2 && args[0].ends_with("tachyk") && args.iter().any(|a| a == "serve") {
+                let mut args = args;
+                if !has_flag(&args, "--insecure-raft-plaintext")
+                    && fs::read(entry.path().join("environ"))
+                        .is_ok_and(|env| raft_plaintext_env(&env))
+                {
+                    args.push("--insecure-raft-plaintext".to_string());
+                }
                 return Some(args);
             }
         }
@@ -128,6 +135,13 @@ fn detect_serve_cmdline() -> Option<Vec<String>> {
     {
         None
     }
+}
+
+/// Returns true only when the process environment enables plaintext Raft peer RPCs.
+#[cfg(target_os = "linux")]
+pub(crate) fn raft_plaintext_env(env: &[u8]) -> bool {
+    env.split(|&b| b == 0)
+        .any(|item| item == b"TACHYK_INSECURE_RAFT_PLAINTEXT=true")
 }
 
 fn has_flag(args: &[String], flag: &str) -> bool {
@@ -163,9 +177,13 @@ pub fn evaluate(ctx: &SecurityContext) -> SecurityReport {
         "--insecure-cleartext-http",
         "--no-audit-log",
         "--allow-plaintext-raft",
+        "--insecure-raft-plaintext",
         "--insecure-skip-verify",
         "--insecure-plaintext-secrets",
     ] {
+        if flag == "--insecure-raft-plaintext" && flag_value(args, flag) == Some("false") {
+            continue;
+        }
         if has_flag(args, flag) {
             bad_flags.push(flag);
         }
@@ -334,6 +352,9 @@ pub fn evaluate(ctx: &SecurityContext) -> SecurityReport {
     // 7. Raft transport mTLS
     let raft_enabled = has_flag(args, "--raft-addr");
     let raft_plaintext = has_flag(args, "--allow-plaintext-raft")
+        || (has_flag(args, "--insecure-raft-plaintext")
+            && flag_value(args, "--insecure-raft-plaintext") != Some("false")
+            && !has_flag(args, "--tls-client-ca"))
         || (raft_enabled && !has_flag(args, "--raft-mtls") && !has_flag(args, "--tls-client-ca"));
     if raft_plaintext {
         findings.push(SecurityFinding {

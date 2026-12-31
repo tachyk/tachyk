@@ -601,8 +601,16 @@ impl GatewayRouter {
         ] {
             for entry in store.list_prefix(prefix) {
                 if let Ok(v) = serde_json::from_slice::<Value>(&entry.value)
-                    && let Some(grant) = parse_k8s_reference_grant(&v)
+                    && let Some(mut grant) = parse_k8s_reference_grant(&v)
+                    && let Some((namespace, name)) = entry
+                        .key
+                        .strip_prefix(prefix)
+                        .and_then(|rest| std::str::from_utf8(rest).ok())
+                        .and_then(|rest| rest.split_once('/'))
                 {
+                    // Use the namespace and name under which the object was stored.
+                    grant.namespace = namespace.to_string();
+                    grant.name = name.to_string();
                     self.upsert_reference_grant(grant);
                 }
             }
@@ -2241,7 +2249,11 @@ fn parse_k8s_reference_grant(v: &Value) -> Option<ReferenceGrant> {
                     Some(ReferenceGrantTo {
                         group: t.get("group")?.as_str()?.to_string(),
                         kind: t.get("kind")?.as_str()?.to_string(),
-                        name: t.get("name").and_then(Value::as_str).map(str::to_string),
+                        name: match t.get("name") {
+                            None => None,
+                            Some(Value::String(name)) => Some(name.clone()),
+                            Some(_) => return None,
+                        },
                     })
                 })
                 .collect()

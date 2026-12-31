@@ -140,6 +140,20 @@ impl AdmissionUserInfo {
                     .collect(),
             ),
         );
+        m.insert(
+            "extra".to_string(),
+            CelValue::Map(
+                self.extra
+                    .iter()
+                    .map(|(k, values)| {
+                        (
+                            k.clone(),
+                            CelValue::List(values.iter().cloned().map(CelValue::String).collect()),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
         CelValue::Map(m)
     }
 }

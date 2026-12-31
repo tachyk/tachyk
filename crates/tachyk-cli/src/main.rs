@@ -1596,10 +1596,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let mut active_raft: Option<Arc<tachyk_raft::RaftNode>> = None;
             let server = if let (Some(nid), Some(raddr)) = (node_id, raft_addr) {
                 let peer_list = raft_cli::parse_peers(&peers, nid)?;
-                let persisted_remote_peers = tachyk_raft::storage::RaftStorage::open(&cli.data_dir)
-                    .ok()
-                    .and_then(|st| st.persisted_peers)
-                    .is_some_and(|ps| ps.iter().any(|p| p.id != nid));
+                let persisted_remote_peers =
+                    tachyk_raft::storage::RaftStorage::open(&cli.data_dir)?
+                        .persisted_peers
+                        .is_some_and(|ps| ps.iter().any(|p| p.id != nid));
                 let has_remote_peers =
                     peer_list.iter().any(|p| p.id != nid) || persisted_remote_peers;
                 if has_remote_peers && raft_tls_cfg.is_none() {
@@ -1628,6 +1628,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let raft =
                     tachyk_raft::RaftNode::open_with_tls(rcfg, Arc::clone(&store), raft_tls_cfg)?;
+                if !insecure_raft_plaintext {
+                    raft.require_peer_tls();
+                }
                 raft.set_io_uring_net(io_uring_net_reactor.clone());
                 raft.attach_store_replicator(false);
                 active_raft = Some(Arc::clone(&raft));

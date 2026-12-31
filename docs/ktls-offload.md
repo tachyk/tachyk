@@ -56,7 +56,7 @@ The `/metrics` endpoint exposes kTLS runtime status and connection counters:
 
 ## Raft Peer mTLS
 
-Raft peer traffic automatically uses mutual TLS 1.3 whenever `tachyk serve` runs with `--tls-cert`, `--tls-key`, and `--tls-client-ca`. Certificates are hot-reloadable. `--raft-mtls` explicitly requires this configuration. Outgoing connections can present a separate client certificate with `--raft-mtls-client-cert` and `--raft-mtls-client-key`.
+Multi-member Raft clusters require mutual TLS by default; single-node servers without peers do not need it. Raft peer traffic automatically uses mutual TLS 1.3 whenever `tachyk serve` runs with `--tls-cert`, `--tls-key`, and `--tls-client-ca`. Certificates are hot-reloadable. `--raft-mtls` explicitly requires this configuration. Outgoing connections can present a separate client certificate with `--raft-mtls-client-cert` and `--raft-mtls-client-key`.
 
 Requirements:
 

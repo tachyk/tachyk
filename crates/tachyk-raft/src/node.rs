@@ -99,6 +99,8 @@ impl RaftInner {
     }
 }
 
+const RAFT_TLS_REQUIRED: &str = "Raft peer RPCs require mutual TLS: configure --tls-cert, --tls-key, and --tls-client-ca (or pass --insecure-raft-plaintext only on an isolated network)";
+
 pub struct RaftNode {
     cfg: RaftConfig,
     store: Arc<Store>,
@@ -111,6 +113,7 @@ pub struct RaftNode {
     /// Optional `io_uring` network receive reactor for incoming Raft peer connections.
     io_uring_net: SyncMutex<Option<Arc<tachyk_api::IoUringNetReactor>>>,
     tls: Option<RaftTlsConfig>,
+    require_peer_tls: AtomicBool,
 }
 
 enum BatchFate {
@@ -173,7 +176,18 @@ impl RaftNode {
             isolated: AtomicBool::new(false),
             io_uring_net: SyncMutex::new(None),
             tls,
+            require_peer_tls: AtomicBool::new(false),
         }))
+    }
+
+    /// Refuses plaintext peer RPCs, including membership changes that add the first peer.
+    /// Call before running the node.
+    pub fn require_peer_tls(&self) {
+        self.require_peer_tls.store(true, Ordering::SeqCst);
+    }
+
+    fn plaintext_peers_refused(&self) -> bool {
+        self.tls.is_none() && self.require_peer_tls.load(Ordering::SeqCst)
     }
 
     /// Attaches an optional `io_uring` network receive reactor for incoming peer RPC streams.
@@ -575,6 +589,9 @@ impl RaftNode {
     /// Proposes a Put or Delete command. If this node is the Leader, commits via Raft quorum;
     /// if Follower, forwards transparently to the current Leader; if no quorum/leader, returns error.
     pub async fn propose(&self, cmd: RaftCommand, durable: bool) -> Result<(u64, u64), RaftError> {
+        if matches!(cmd, RaftCommand::AddVoter { .. }) && self.plaintext_peers_refused() {
+            return Err(RaftError::InvalidMembership(RAFT_TLS_REQUIRED.to_string()));
+        }
         let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
         let mut last_err = RaftError::NoLeader;
 
@@ -2002,7 +2019,23 @@ async fn serve_peer_rpc_stream<S>(
                         if node.isolated.load(Ordering::SeqCst) {
                             break;
                         }
-                        let resp = node.handle_rpc(msg).await;
+                        let refused = node.plaintext_peers_refused();
+                        let resp = if refused {
+                            if !matches!(msg, RaftRpc::MembershipChangeReq { .. }) {
+                                break;
+                            }
+                            RaftRpc::MembershipChangeResp {
+                                ok: false,
+                                leader_id: None,
+                                error: RAFT_TLS_REQUIRED.to_string(),
+                            }
+                        } else {
+                            node.handle_rpc(msg).await
+                        };
+                        if refused {
+                            let _ = write_rpc_frame(stream, &resp).await;
+                            break;
+                        }
                         if write_rpc_frame(stream, &resp).await.is_err() {
                             break;
                         }
@@ -2233,5 +2266,36 @@ mod peer_rpc_stream_tests {
                 want_vote.unwrap_or(0)
             );
         }
+    }
+    #[tokio::test]
+    async fn required_peer_tls_refuses_dynamic_plaintext_membership() {
+        let raft_dir = tempfile::TempDir::new().unwrap();
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let store =
+            Arc::new(Store::open(store_dir.path(), tachyk_store::StoreConfig::default()).unwrap());
+        let cfg = RaftConfig {
+            node_id: 1,
+            data_dir: raft_dir.path().to_path_buf(),
+            raft_addr: "127.0.0.1:0".parse().unwrap(),
+            peers: Vec::new(),
+            heartbeat_interval_ms: 30,
+            election_timeout_min_ms: 120,
+            election_timeout_max_ms: 240,
+            max_batch_size: 128,
+            lease_duration_ms: 60,
+            max_in_flight_appends: 4,
+            ktls_mode: tachyk_security::KtlsMode::Off,
+        };
+        let node = RaftNode::open(cfg, store).unwrap();
+        node.require_peer_tls();
+        let err = node
+            .add_voter(2, "127.0.0.1:7502".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Raft peer RPCs require mutual TLS")
+        );
+        assert!(node.peers().is_empty());
     }
 }

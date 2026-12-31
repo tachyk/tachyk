@@ -122,6 +122,8 @@ qemu-system-x86_64 \
 
 Pass custom node parameters via `--extra-cmdline` when building the UKI (for example, `tachyk.hostname=node-1 tachyk.data=/dev/vda tachyk.node_id=1 tachyk.raft_addr=10.0.0.1:7501`).
 
+For a multi-member Raft cluster, set `tachyk.peers` on the kernel command line and provision `pki/server.crt`, `pki/server.key`, and `pki/ca.crt` on the persistent data volume under `/var/lib/tachyk`. The launcher passes these files to `tachyk serve`, and Raft peers communicate over mutual TLS. If the certificates are missing, the clustered server does not start.
+
 ## Secure Boot & TPM 2.0 PCR Verification
 
 1. **Verify the PE Authenticode signature before deployment:**
