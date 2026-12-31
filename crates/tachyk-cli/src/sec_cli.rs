@@ -858,17 +858,29 @@ pub fn run_kubeconfig_cmd(
 }
 
 fn write_kubeconfig_file(path: &Path, yaml: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension(format!("tmp.kc.{}", std::process::id()));
-    fs::write(&tmp, yaml)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(yaml.as_bytes())?;
+        f.sync_all()?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
     }
     fs::rename(&tmp, path)?;
     Ok(())

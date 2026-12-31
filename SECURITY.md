@@ -116,3 +116,13 @@ tachyk maintains machine-readable coverage tracking under `security/cve-coverage
 | CVE-2026-126533 | `cve_2026_126533_crafted_owner_reference_path_traversal_rejected` |
 | Impersonation AuthN/RBAC | `impersonation_header_requires_authentication_and_rbac` |
 | Linux Kernel Subsystem CVEs (10) | `linux_kernel_cve_baseline_detects_vulnerable_versions` |
+
+## CI Runner Isolation
+
+All Linux GitHub Actions workflows run on self-hosted Hetzner Cloud infrastructure with strict separation between trusted and untrusted workloads:
+
+- **Trusted events** (`push` to `main`, release tags `v*`, scheduled jobs, maintainer `workflow_dispatch`) run on persistent hardened Hetzner runners (`[self-hosted, Linux, X64, hetzner, tachyk]`).
+- **Pull requests** run exclusively on disposable per-job Hetzner VMs (`[self-hosted, Linux, X64, hetzner, tachyk-ephemeral]`) provisioned on demand with single-use GitHub JIT tokens behind an inbound-closed firewall, and destroyed immediately upon job completion.
+- **macOS release exception**: Only `build-macos` in `.github/workflows/release.yml` runs on GitHub-hosted `macos-latest` runners. It is tag-triggered only (never pull requests), and its artifacts are signed and verified before publication.
+
+See [CI Runners and Isolation](docs/ci-runners.md) for the full threat model and controller design.
