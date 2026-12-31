@@ -916,6 +916,10 @@ fn job_is_covered_by_vm(labeled_job_queued: bool, runner: Option<&OrgRunner>, ag
     }
 }
 
+fn replacement_limit_reached(labeled_vm_count: usize) -> bool {
+    labeled_vm_count >= 2
+}
+
 fn should_reap_unregistered_runner(runner: Option<&OrgRunner>, age_secs: u64) -> bool {
     if age_secs < RUNNER_BOOT_GRACE_SECS {
         return false;
@@ -998,6 +1002,7 @@ async fn run_reaper_and_reconciler(cfg: &Config) -> Result<()> {
     order_queued_jobs_oldest_first(&mut candidates);
 
     let queued_ids: HashSet<String> = candidates.iter().map(|j| j.job_id.to_string()).collect();
+    let mut labeled_vm_counts: HashMap<String, usize> = HashMap::new();
     match list_org_runners(cfg).await {
         Ok(runners) => {
             let mut kept = Vec::new();
@@ -1021,13 +1026,21 @@ async fn run_reaper_and_reconciler(cfg: &Config) -> Result<()> {
                     continue;
                 }
                 if let Some(jid) = labeled {
-                    if labeled_still_queued && job_is_covered_by_vm(true, runner, age_secs) {
-                        active_job_ids.insert(jid);
+                    if labeled_still_queued {
+                        *labeled_vm_counts.entry(jid.clone()).or_insert(0) += 1;
+                        if job_is_covered_by_vm(true, runner, age_secs) {
+                            active_job_ids.insert(jid);
+                        }
                     }
                 }
                 kept.push(srv);
             }
             surviving = kept;
+            for (jid, count) in &labeled_vm_counts {
+                if replacement_limit_reached(*count) {
+                    active_job_ids.insert(jid.clone());
+                }
+            }
         }
         Err(e) => {
             console_error!("runner list failed, keeping label-based job coverage: {:?}", e);
@@ -1593,5 +1606,16 @@ mod stranded_job_tests {
         assert!(should_reap_unregistered_runner(None, RUNNER_BOOT_GRACE_SECS));
         let online = runner("online", true);
         assert!(!should_reap_unregistered_runner(Some(&online), RUNNER_BOOT_GRACE_SECS + 50));
+    }
+}
+
+#[cfg(test)]
+mod replacement_limit_tests {
+    use super::*;
+    #[test]
+    fn two_vms_for_one_queued_job_stop_further_replacements() {
+        assert!(!replacement_limit_reached(1));
+        assert!(replacement_limit_reached(2));
+        assert!(replacement_limit_reached(3));
     }
 }
