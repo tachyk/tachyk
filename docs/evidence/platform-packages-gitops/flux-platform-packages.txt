@@ -1,0 +1,319 @@
+
+Step 1: tachyk cluster and Flux
+
+$ tachyk --version
+tachyk 0.5.0
+$ kubectl get nodes
+NAME     STATUS   ROLES    AGE     VERSION
+node-1   Ready    <none>   6h37m   v1.38.0-tachyk
+$ flux --version
+flux version 2.10.2
+$ kubectl -n flux-system get pods
+NAME                                      READY   STATUS    RESTARTS   AGE
+helm-controller-rhtgrdh9b-bx57q           1/1     Running   0          1h
+kustomize-controller-p68cnj42q-w7jtk      1/1     Running   0          1h
+notification-controller-vldxqhkmw-vdxc4   1/1     Running   0          1h
+source-controller-bbsnh8xh5-9lk26         1/1     Running   0          1h
+
+Step 2: platform package 1.0.0 rendered for Flux
+
+$ grep -E engine|packageVersion tachyk-platform.yaml
+    engine: flux
+    packageVersion: "1.0.0"
+    packageVersion: "1.0.0"
+$ /usr/local/bin/tachyk platform validate --config tachyk-platform.yaml
+Configuration tachyk-platform.yaml is valid (engine=flux, targets=1).
+$ git log --oneline -1
+66620a0 Platform package 1.0.0 rendered with fixed CLI
+$ grep -n version: gitops/targets/production/flux/monitoring-helmrelease.yaml gitops/targets/production/flux/logging-helmrelease.yaml gitops/targets/production/flux/policies-helmrelease.yaml
+gitops/targets/production/flux/monitoring-helmrelease.yaml:9:    tachyk.dev/package-version: '1.0.0'
+gitops/targets/production/flux/monitoring-helmrelease.yaml:18:      version: '95.0.0'
+gitops/targets/production/flux/logging-helmrelease.yaml:9:    tachyk.dev/package-version: '1.0.0'
+gitops/targets/production/flux/logging-helmrelease.yaml:18:      version: '7.7.0'
+gitops/targets/production/flux/policies-helmrelease.yaml:9:    tachyk.dev/package-version: '1.0.0'
+gitops/targets/production/flux/policies-helmrelease.yaml:18:      version: '3.9.0'
+
+Step 3: Flux sync status for package 1.0.0
+
+$ fluxstat
+NAMESPACE  	NAME           	REVISION          	SUSPENDED	READY	MESSAGE                                           
+flux-system	tachyk-platform	main@sha1:66620a0c	False    	True 	stored artifact for revision 'main@sha1:66620a0c'	
+NAMESPACE  	NAME                      	REVISION          	SUSPENDED	READY	MESSAGE                              
+flux-system	production-manifests      	main@sha1:66620a0c	False    	True 	Applied revision: main@sha1:66620a0c	
+flux-system	tachyk-platform-production	main@sha1:66620a0c	False    	True 	Applied revision: main@sha1:66620a0c	
+NAMESPACE  	NAME                 	REVISION	SUSPENDED	READY	MESSAGE                                                                                                                   
+flux-system	production-logging   	7.7.0   	False    	True 	Helm upgrade succeeded for release logging/logging-production-logging.v3 with chart loki@7.7.0                           	
+flux-system	production-monitoring	95.0.0  	False    	True 	Helm upgrade succeeded for release monitoring/monitoring-production-monitoring.v5 with chart kube-prometheus-stack@95.0.0	
+flux-system	production-policies  	3.9.0   	False    	True 	Helm upgrade succeeded for release kyverno/kyverno-production-policies.v3 with chart kyverno@3.9.0                       	
+$ kubectl get pods -A -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,READY:.status.containerStatuses[*].ready,STATUS:.status.phase
+NAMESPACE     NAME                                                                  READY            STATUS
+flux-system   helm-controller-rhtgrdh9b-bx57q                                       true             Running
+flux-system   kustomize-controller-p68cnj42q-w7jtk                                  true             Running
+flux-system   notification-controller-vldxqhkmw-vdxc4                               true             Running
+flux-system   source-controller-bbsnh8xh5-9lk26                                     true             Running
+kyverno       kyverno-admission-controller-nm2tztg22-sj5rj                          true             Running
+kyverno       kyverno-background-controller-659qndcmv-hzxnc                         true             Running
+kyverno       kyverno-cleanup-controller-s7cvsxdkg-n5686                            true             Running
+kyverno       kyverno-production-policies-migrate-resources-s8c4h                   false            Succeeded
+kyverno       kyverno-reports-controller-6tprqsnnt-fjbzr                            true             Running
+logging       logging-production-logging-loki-0                                     true,true        Running
+logging       logging-production-logging-loki-chunks-cache-0                        true,true        Running
+logging       logging-production-logging-loki-gateway-69wdphv4v-gzdf5               true             Running
+logging       logging-production-logging-loki-results-cache-0                       true,true        Running
+logging       loki-canary-fqm74                                                     true             Running
+monitoring    alertmanager-monitoring-production-moni-alertmanager-0                true,true        Running
+monitoring    monitoring-production-moni-operator-jsfpsfz2j-mjlbj                   true             Running
+monitoring    monitoring-production-monitoring-grafana-mwrn66gbj-hqrk5              true,true,true   Running
+monitoring    monitoring-production-monitoring-kube-state-metrics-w98s7w27f-lq99x   true             Running
+monitoring    monitoring-production-monitoring-prometheus-node-exporter-clks5       true             Running
+monitoring    prometheus-monitoring-production-moni-prometheus-0                    true,true        Running
+
+Step 4: upgrade preview from 1.0.0 to 1.1.0
+
+$ /usr/local/bin/tachyk platform upgrade --config tachyk-platform.yaml --to-version 1.1.0 --dry-run
+Planned upgrade (1 target(s), 20 rendered file(s) changed):
+  production: 1.0.0 -> 1.1.0
+--- a/README.md
++++ b/README.md
+-| `production` | cluster | `1.0.0` | 95.0.0 | 7.7.0 | 3.9.0 | disabled | enabled |
++| `production` | cluster | `1.1.0` | 96.11.0 | 7.8.0 | 3.10.0 | disabled | enabled |
+--- a/bootstrap/flux-values.yaml
++++ b/bootstrap/flux-values.yaml
+-# Bootstrap Flux v2 on tachyk (chart flux2 2.19.0)
++# Bootstrap Flux v2 on tachyk (chart flux2 2.20.0)
+-# helm upgrade --install flux2 fluxcd-community/flux2 --namespace flux-system --create-namespace --version 2.19.0 -f bootstrap/flux-values.yaml
++# helm upgrade --install flux2 fluxcd-community/flux2 --namespace flux-system --create-namespace --version 2.20.0 -f bootstrap/flux-values.yaml
+--- a/platform-lock.json
++++ b/platform-lock.json
+-      "packageVersion": "1.0.0"
++      "packageVersion": "1.1.0"
+-    "README.md": "c5798ab29cf4ccc9ed3eb0f81a7fd1653f4bbd74c3e2cec772d52321ac060518",
++    "README.md": "3a639699a09073fd517478af7941cbfdad9444db1087b9e9a327b039f4d39569",
+-    "bootstrap/flux-values.yaml": "9d513139a7765ecadd4f07c70f184c5ba9b8b5a56fdc63e6d3191b140c3cb9db",
++    "bootstrap/flux-values.yaml": "149b40e86457e9dfcdfb73f69e2688a6c57b923384cefb302960cac1ce9c6b58",
+-    "targets/production/flux/logging-helmrelease.yaml": "244781175c21f7eaaade34303eb0fc526d03ea2c4083ba73c9c6e1363b29227c",
++    "targets/production/flux/logging-helmrelease.yaml": "fd83a830a69524dabf9fb8431cd86f28989536f927957854bb8c91d8023e8a11",
+-    "targets/production/flux/manifests-kustomization.yaml": "1f7ba7f2bc84f080ffc7577616033747b3f2bd935f736d4e350cd4df5b3c1083",
++    "targets/production/flux/manifests-kustomization.yaml": "56783e0da98e035a7b61aad5eaa732c402a26f288531f925e47b21d393830c99",
+-    "targets/production/flux/monitoring-helmrelease.yaml": "15a25b38d6db87b1f525c079006d91db037d043899bafce7c27509ad6d296fd4",
++    "targets/production/flux/monitoring-helmrelease.yaml": "69648d4fdcfa9ef4d9773565a30bb2bd042c244a03a5e83801eff5a82e1d76b9",
+-    "targets/production/flux/policies-helmrelease.yaml": "54744b3cc98eed48f4a30b18ac356e9b681ecb36404662f6bab8785085189b1f",
++    "targets/production/flux/policies-helmrelease.yaml": "2cedd67400223301528c55773c12e4a92fe12a1780e0fbda5c94a99d5f783253",
+-    "targets/production/manifests/dashboards/dashboard-control-plane-api-latency.yaml": "35d858c915d84c87a8a9d25b47703ab5267a9e15bbfa6811db0d0fe1b29fd0b7",
++    "targets/production/manifests/dashboards/dashboard-control-plane-api-latency.yaml": "a51ed0eb8f9f844289919462c22264b3dc2b503802586a0eb898a260442a6a53",
+-    "targets/production/manifests/dashboards/dashboard-networking-dns-ebpf-cni.yaml": "0d00c550755b160ba8e61819d94f73ba1e3d0aaf929e956dc496af2d77a004c2",
++    "targets/production/manifests/dashboards/dashboard-networking-dns-ebpf-cni.yaml": "6e34e6d04f25f2325198c4828e631826e9b6a67a0b3a8edfd5f6aeb2743e7438",
+-    "targets/production/manifests/dashboards/dashboard-node-autoscaler.yaml": "ebe8189473290c9bcd878af4ff093d76b19726ea23269dbdda4d1a7ea9a05e69",
++    "targets/production/manifests/dashboards/dashboard-node-autoscaler.yaml": "270bd078c15accd695f94cfba0119ef0cf9404d6593e46cb132813185db9a747",
+-    "targets/production/manifests/dashboards/dashboard-node-cgroup-v2-psi.yaml": "3e12c079d5b60549561b2a636a6f99af934355fe812d166669ce8e0982a2c832",
++    "targets/production/manifests/dashboards/dashboard-node-cgroup-v2-psi.yaml": "885366d673063da947718f07fe044d705ae15b36e67481a79c77f47b04a9af30",
+-    "targets/production/manifests/dashboards/dashboard-raft-io-uring-wal.yaml": "228ee766ec4a36bee77fac19f8de87a5c062c27bb6ad710aeeff9d977229ac02",
++    "targets/production/manifests/dashboards/dashboard-raft-io-uring-wal.yaml": "7a6d36e96bb80b0cc200f65a96c10fa18430215216dd96b97aec50ad79717ec5",
+-    "targets/production/manifests/dashboards/namespace.yaml": "87eb19409bb421787aab76e79fd9ffff194f8ec1de4fb0c3544c754b321dafa3",
++    "targets/production/manifests/dashboards/namespace.yaml": "0ce5cecf3000e7c067a27b49a11f4a939b1071b8d9ab41cfff3175b5b4160f13",
+-    "targets/production/manifests/gateway/gateway.yaml": "6e0dad6f838b6f8cc724e9a2d137321a28cb975bca6e2078d88b991e058e8508",
++    "targets/production/manifests/gateway/gateway.yaml": "f425696d2c192871ffc82ab706b61716eed0f122b1841684a5124bd957d05fb2",
+-    "targets/production/manifests/gateway/gatewayclass.yaml": "ac1647e0ce27d19f9ec16dd6bfd7521b4f469436e7e8855a5f43aa949fa538e1",
++    "targets/production/manifests/gateway/gatewayclass.yaml": "498153b5ec6d7af159924a2efe8000b1739e2b3dd625e6f4beec1ead87cd6d49",
+-    "targets/production/manifests/gateway/httproute-grafana.yaml": "61304d267bcf84927ae5e482aa68ce98af5dc10aa978c4c6fa0a1b909d57a62c",
++    "targets/production/manifests/gateway/httproute-grafana.yaml": "4eb1e37b8268cb50cef63c972ea92b45a927b9a73cda0db14db6db0f55e182fa",
+-    "targets/production/manifests/gateway/httproute-tachyk-ui.yaml": "e6e548c447f54b17d9f00add08918988c2e03e0fa6ea1583f51d577314ff383e",
++    "targets/production/manifests/gateway/httproute-tachyk-ui.yaml": "f122acc9890976ff1e9724ac1e0b8babd1aab50d16ebd249ad4740ef0df8c944",
+-    "targets/production/manifests/gateway/namespace.yaml": "33db766bd7eb3a6895f3f7fba538f282c30cfa443c0dc081658b485ff34f7ee6",
++    "targets/production/manifests/gateway/namespace.yaml": "dbab37cd68f6b8e0554be60248491ed661064b696661ebc61acd017d75b061ed",
+-    "targets/production/manifests/policies/disallow-privileged.yaml": "235aa24b660ce7fafce58ada7c786637b348eb0e5dedd8426e5f0c72f93c63a9",
++    "targets/production/manifests/policies/disallow-privileged.yaml": "2dc4462d84887806862f9a6b6703ea66e2fcc438701e210f020164843c12fe25",
+-    "targets/production/manifests/policies/require-resource-limits.yaml": "8c01a2550ec651eceda9474e142a0256834de17b98d4955cea0cfd4cd4a6a0e7"
++    "targets/production/manifests/policies/require-resource-limits.yaml": "ce5d7810cc956860f56a687e19612dc76396fde87035ab499da624f706b2c7a5"
+--- a/targets/production/flux/logging-helmrelease.yaml
++++ b/targets/production/flux/logging-helmrelease.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+-      version: '7.7.0'
++      version: '7.8.0'
+--- a/targets/production/flux/manifests-kustomization.yaml
++++ b/targets/production/flux/manifests-kustomization.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+--- a/targets/production/flux/monitoring-helmrelease.yaml
++++ b/targets/production/flux/monitoring-helmrelease.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+-      version: '95.0.0'
++      version: '96.11.0'
+--- a/targets/production/flux/policies-helmrelease.yaml
++++ b/targets/production/flux/policies-helmrelease.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+-      version: '3.9.0'
++      version: '3.10.0'
+--- a/targets/production/manifests/dashboards/dashboard-control-plane-api-latency.yaml
++++ b/targets/production/manifests/dashboards/dashboard-control-plane-api-latency.yaml
+-    tachyk.dev/package-version: "1.0.0"
++    tachyk.dev/package-version: "1.1.0"
+--- a/targets/production/manifests/dashboards/dashboard-networking-dns-ebpf-cni.yaml
++++ b/targets/production/manifests/dashboards/dashboard-networking-dns-ebpf-cni.yaml
+-    tachyk.dev/package-version: "1.0.0"
++    tachyk.dev/package-version: "1.1.0"
+--- a/targets/production/manifests/dashboards/dashboard-node-autoscaler.yaml
++++ b/targets/production/manifests/dashboards/dashboard-node-autoscaler.yaml
+-    tachyk.dev/package-version: "1.0.0"
++    tachyk.dev/package-version: "1.1.0"
+--- a/targets/production/manifests/dashboards/dashboard-node-cgroup-v2-psi.yaml
++++ b/targets/production/manifests/dashboards/dashboard-node-cgroup-v2-psi.yaml
+-    tachyk.dev/package-version: "1.0.0"
++    tachyk.dev/package-version: "1.1.0"
+--- a/targets/production/manifests/dashboards/dashboard-raft-io-uring-wal.yaml
++++ b/targets/production/manifests/dashboards/dashboard-raft-io-uring-wal.yaml
+-    tachyk.dev/package-version: "1.0.0"
++    tachyk.dev/package-version: "1.1.0"
+--- a/targets/production/manifests/dashboards/namespace.yaml
++++ b/targets/production/manifests/dashboards/namespace.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+--- a/targets/production/manifests/gateway/gateway.yaml
++++ b/targets/production/manifests/gateway/gateway.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+--- a/targets/production/manifests/gateway/gatewayclass.yaml
++++ b/targets/production/manifests/gateway/gatewayclass.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+--- a/targets/production/manifests/gateway/httproute-grafana.yaml
++++ b/targets/production/manifests/gateway/httproute-grafana.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+--- a/targets/production/manifests/gateway/httproute-tachyk-ui.yaml
++++ b/targets/production/manifests/gateway/httproute-tachyk-ui.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+--- a/targets/production/manifests/gateway/namespace.yaml
++++ b/targets/production/manifests/gateway/namespace.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+--- a/targets/production/manifests/policies/disallow-privileged.yaml
++++ b/targets/production/manifests/policies/disallow-privileged.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+--- a/targets/production/manifests/policies/require-resource-limits.yaml
++++ b/targets/production/manifests/policies/require-resource-limits.yaml
+-    tachyk.dev/package-version: '1.0.0'
++    tachyk.dev/package-version: '1.1.0'
+
+Step 5: apply the upgrade and publish it to the Git repository
+
+$ /usr/local/bin/tachyk platform upgrade --config tachyk-platform.yaml --to-version 1.1.0 --output gitops
+Rendered 29 platform files to gitops (engine=flux, written=20, unchanged=9, pruned=0).
+Upgraded (1 target(s), 20 rendered file(s) changed):
+  production: 1.0.0 -> 1.1.0
+$ git -c user.name=tachyk Contributors -c user.email=maintainers@tachyk.dev commit -qam Upgrade platform package to 1.1.0
+$ git push -q /root/platform.git main
+$ git log --oneline -3
+2863fa7 Upgrade platform package to 1.1.0
+66620a0 Platform package 1.0.0 rendered with fixed CLI
+e30606d Upgrade platform package to 1.1.0
+
+Step 6: Flux rolls out package 1.1.0
+
+$ fluxstat
+NAMESPACE  	NAME           	REVISION          	SUSPENDED	READY	MESSAGE                                           
+flux-system	tachyk-platform	main@sha1:2863fa75	False    	True 	stored artifact for revision 'main@sha1:2863fa75'	
+NAMESPACE  	NAME                      	REVISION          	SUSPENDED	READY	MESSAGE                              
+flux-system	production-manifests      	main@sha1:2863fa75	False    	True 	Applied revision: main@sha1:2863fa75	
+flux-system	tachyk-platform-production	main@sha1:2863fa75	False    	True 	Applied revision: main@sha1:2863fa75	
+NAMESPACE  	NAME                 	REVISION	SUSPENDED	READY	MESSAGE                                                                                                                    
+flux-system	production-logging   	7.8.0   	False    	True 	Helm upgrade succeeded for release logging/logging-production-logging.v4 with chart loki@7.8.0                            	
+flux-system	production-monitoring	96.11.0 	False    	True 	Helm upgrade succeeded for release monitoring/monitoring-production-monitoring.v6 with chart kube-prometheus-stack@96.11.0	
+flux-system	production-policies  	3.10.0  	False    	True 	Helm upgrade succeeded for release kyverno/kyverno-production-policies.v4 with chart kyverno@3.10.0                       	
+$ kubectl -n kyverno get deploy -o custom-columns=NAME:.metadata.name,IMAGE:.spec.template.spec.containers[0].image
+NAME                            IMAGE
+kyverno-admission-controller    reg.kyverno.io/kyverno/kyverno:v1.20.0
+kyverno-background-controller   reg.kyverno.io/kyverno/background-controller:v1.20.0
+kyverno-cleanup-controller      reg.kyverno.io/kyverno/cleanup-controller:v1.20.0
+kyverno-reports-controller      reg.kyverno.io/kyverno/reports-controller:v1.20.0
+$ kubectl -n logging get pods
+NAME                                                      READY   STATUS    RESTARTS   AGE
+logging-production-logging-loki-0                         2/2     Running   0          37m
+logging-production-logging-loki-chunks-cache-0            2/2     Running   0          23m
+logging-production-logging-loki-gateway-69wdphv4v-gzdf5   1/1     Running   0          37m
+logging-production-logging-loki-results-cache-0           2/2     Running   0          23m
+loki-canary-rwr7c                                         1/1     Running   0          1m24s
+$ grep packageVersion tachyk-platform.yaml
+    packageVersion: "1.1.0"
+    packageVersion: "1.1.0"
+
+Step 7: drift correction, scale Grafana to 3 replicas outside Git
+
+$ kubectl -n flux-system patch helmrelease production-monitoring --type=merge -p {"spec":{"driftDetection":{"mode":"enabled"}}}
+helmrelease.helm.toolkit.fluxcd.io/production-monitoring patched
+$ kubectl -n monitoring scale deployment monitoring-production-monitoring-grafana --replicas=3
+deployment.apps/monitoring-production-monitoring-grafana scaled
+$ kubectl -n monitoring get deployment monitoring-production-monitoring-grafana
+NAME                                       READY   UP-TO-DATE   AVAILABLE   AGE
+monitoring-production-monitoring-grafana   1/3     3            1           5h12m
+Waiting for Flux drift detection and correction
+$ kubectl -n monitoring get deployment monitoring-production-monitoring-grafana
+NAME                                       READY   UP-TO-DATE   AVAILABLE   AGE
+monitoring-production-monitoring-grafana   1/1     1            1           5h13m
+$ kubectl -n flux-system patch helmrelease production-monitoring --type=json -p [{"op":"remove","path":"/spec/driftDetection"}]
+helmrelease.helm.toolkit.fluxcd.io/production-monitoring patched
+Waiting for the monitoring HelmRelease to report Ready again
+$ fluxstat
+NAMESPACE  	NAME           	REVISION          	SUSPENDED	READY	MESSAGE                                           
+flux-system	tachyk-platform	main@sha1:2863fa75	False    	True 	stored artifact for revision 'main@sha1:2863fa75'	
+NAMESPACE  	NAME                      	REVISION          	SUSPENDED	READY	MESSAGE                              
+flux-system	production-manifests      	main@sha1:2863fa75	False    	True 	Applied revision: main@sha1:2863fa75	
+flux-system	tachyk-platform-production	main@sha1:2863fa75	False    	True 	Applied revision: main@sha1:2863fa75	
+NAMESPACE  	NAME                 	REVISION	SUSPENDED	READY	MESSAGE                                                                                                                    
+flux-system	production-logging   	7.8.0   	False    	True 	Helm upgrade succeeded for release logging/logging-production-logging.v4 with chart loki@7.8.0                            	
+flux-system	production-monitoring	96.11.0 	False    	True 	Helm upgrade succeeded for release monitoring/monitoring-production-monitoring.v6 with chart kube-prometheus-stack@96.11.0	
+flux-system	production-policies  	3.10.0  	False    	True 	Helm upgrade succeeded for release kyverno/kyverno-production-policies.v4 with chart kyverno@3.10.0                       	
+
+Demo complete
+
+
+Final status after Flux settled on package 1.1.0
+
+$ flux get sources git -A
+NAMESPACE  	NAME           	REVISION          	SUSPENDED	READY	MESSAGE                                           
+flux-system	tachyk-platform	main@sha1:2863fa75	False    	True 	stored artifact for revision 'main@sha1:2863fa75'	
+$ flux get kustomizations -A
+NAMESPACE  	NAME                      	REVISION          	SUSPENDED	READY	MESSAGE                              
+flux-system	production-manifests      	main@sha1:2863fa75	False    	True 	Applied revision: main@sha1:2863fa75	
+flux-system	tachyk-platform-production	main@sha1:2863fa75	False    	True 	Applied revision: main@sha1:2863fa75	
+$ flux get helmreleases -A
+NAMESPACE  	NAME                 	REVISION	SUSPENDED	READY	MESSAGE                                                                                                                    
+flux-system	production-logging   	7.8.0   	False    	True 	Helm upgrade succeeded for release logging/logging-production-logging.v4 with chart loki@7.8.0                            	
+flux-system	production-monitoring	96.11.0 	False    	True 	Helm upgrade succeeded for release monitoring/monitoring-production-monitoring.v6 with chart kube-prometheus-stack@96.11.0	
+flux-system	production-policies  	3.10.0  	False    	True 	Helm upgrade succeeded for release kyverno/kyverno-production-policies.v4 with chart kyverno@3.10.0                       	
+$ kubectl -n monitoring get deployment monitoring-production-monitoring-grafana
+NAME                                       READY   UP-TO-DATE   AVAILABLE   AGE
+monitoring-production-monitoring-grafana   1/1     1            1           5h16m
+$ kubectl -n kyverno get deploy
+NAME                            IMAGE                                                  READY
+kyverno-admission-controller    reg.kyverno.io/kyverno/kyverno:v1.20.0                 1
+kyverno-background-controller   reg.kyverno.io/kyverno/background-controller:v1.20.0   1
+kyverno-cleanup-controller      reg.kyverno.io/kyverno/cleanup-controller:v1.20.0      1
+kyverno-reports-controller      reg.kyverno.io/kyverno/reports-controller:v1.20.0      1
+$ kubectl get pods -A
+NAMESPACE     NAME                                                                  READY            STATUS
+flux-system   helm-controller-rhtgrdh9b-bx57q                                       true             Running
+flux-system   kustomize-controller-p68cnj42q-w7jtk                                  true             Running
+flux-system   notification-controller-vldxqhkmw-vdxc4                               true             Running
+flux-system   source-controller-bbsnh8xh5-9lk26                                     true             Running
+kyverno       kyverno-admission-controller-zxdq6r9gk-s5htt                          true             Running
+kyverno       kyverno-background-controller-6fxh46pvq-jxshx                         true             Running
+kyverno       kyverno-cleanup-controller-4kspn2bhd-mzknf                            true             Running
+kyverno       kyverno-production-policies-migrate-resources-tmk5n                   false            Succeeded
+kyverno       kyverno-reports-controller-7dwkf9wpl-pz5pf                            true             Running
+logging       logging-production-logging-loki-0                                     true,true        Running
+logging       logging-production-logging-loki-chunks-cache-0                        true,true        Running
+logging       logging-production-logging-loki-gateway-69wdphv4v-gzdf5               true             Running
+logging       logging-production-logging-loki-results-cache-0                       true,true        Running
+logging       loki-canary-rwr7c                                                     true             Running
+monitoring    alertmanager-monitoring-production-moni-alertmanager-0                true,true        Running
+monitoring    monitoring-production-moni-operator-fmztfzr8t-bjqnn                   true             Running
+monitoring    monitoring-production-monitoring-grafana-m59kjmqw8-9wzqh              true,true,true   Running
+monitoring    monitoring-production-monitoring-kube-state-metrics-jlg967v6c-9wm8l   true             Running
+monitoring    monitoring-production-monitoring-prometheus-node-exporter-662hj       true             Running
+monitoring    prometheus-monitoring-production-moni-prometheus-0                    true,true        Running
