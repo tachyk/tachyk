@@ -386,7 +386,7 @@ The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted 
 - Start a local cluster and use it in CI: [Local Development and CI](docs/local-dev.md).
 - Provision a cluster with [Terraform and OpenTofu modules](https://github.com/tachyk/terraform-null-tachyk), or follow the guides for [OpenStack](docs/openstack.md) and [Cozystack](docs/cozystack.md).
 - Deploy applications with GitOps and Helm: [Argo CD, Flux, and Helm](docs/gitops.md) and the [Helm Compatibility Matrix](docs/helm-compatibility.md).
-- Generate version-pinned GitOps repositories for a fleet: [Versioned Platform Packages](docs/platform-packages.md) and [live Argo CD and Flux recordings](docs/platform-packages.md#live-argo-cd-and-flux-recordings) (`tachyk platform init|validate|catalog|render|diff|upgrade` for Argo CD and Flux).
+- Generate version-pinned GitOps repositories for a fleet: [Versioned Platform Packages](docs/platform-packages.md) and [live Argo CD and Flux recordings](docs/evidence/platform-packages-gitops/README.md) (`tachyk platform init|validate|catalog|render|diff|upgrade` for Argo CD and Flux).
 
 ### Operate
 
