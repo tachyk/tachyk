@@ -28,6 +28,8 @@ pub enum ImageError {
     NoMatchingPlatform(String, String),
     #[error("unsafe tar entry path rejected: {0}")]
     UnsafePath(String),
+    #[error("image signature policy rejected {0}: {1}")]
+    SignaturePolicy(String, String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -388,12 +390,10 @@ async fn pull_image_from_endpoint(
     };
     let manifest_url = build_manifest_url(&parsed.reference);
     let resp = get_with_auth(&client, &manifest_url, Some(accept_manifest), &mut token).await?;
-    let mut manifest_digest = resp
-        .headers()
-        .get("docker-content-digest")
-        .and_then(|v| v.to_str().ok())
-        .map(ToString::to_string);
-    let mut doc: ManifestOrIndex = resp.json().await?;
+    let manifest_bytes = resp.bytes().await?;
+    let signed_digest = crate::image_signature::manifest_digest(&manifest_bytes);
+    let mut manifest_digest = Some(signed_digest.clone());
+    let mut doc: ManifestOrIndex = serde_json::from_slice(&manifest_bytes)?;
 
     // Resolve multi-arch index to linux/<host_arch>
     if let Some(list) = doc.manifests {
@@ -420,6 +420,14 @@ async fn pull_image_from_endpoint(
         .and_then(|d| d.strip_prefix("sha256:"))
         .map(ToString::to_string)
         .unwrap_or_else(|| parsed.cache_key());
+    enforce_image_signature(
+        &client,
+        &parsed,
+        mirror_url,
+        Some(signed_digest.as_str()),
+        &mut token,
+    )
+    .await?;
     let rootfs_dir = rootfs_base.join(&rootfs_key);
     let marker = rootfs_dir.join(UNPACKED_MARKER_FILE);
     if marker.exists() {
@@ -499,6 +507,118 @@ async fn pull_image_from_endpoint(
 
     finalize_staged_rootfs(&mut staging_guard, &rootfs_dir)?;
     Ok(rootfs_dir)
+}
+
+async fn enforce_image_signature(
+    client: &reqwest::Client,
+    parsed: &ImageRef,
+    mirror_url: Option<&str>,
+    manifest_digest: Option<&str>,
+    token: &mut Option<String>,
+) -> Result<(), ImageError> {
+    let policy = crate::image_signature::ImageSignaturePolicy::load()
+        .map_err(|e| ImageError::SignaturePolicy(parsed.repository.clone(), e))?;
+    let Some(rule) = policy.requirement(&parsed.registry, &parsed.repository) else {
+        return Ok(());
+    };
+    if !rule.require_signature {
+        return Ok(());
+    }
+    let Some(digest) = manifest_digest else {
+        return Err(ImageError::SignaturePolicy(
+            parsed.repository.clone(),
+            "image manifest digest is missing".to_string(),
+        ));
+    };
+    let tag = crate::image_signature::signature_tag(digest)
+        .map_err(|e| ImageError::SignaturePolicy(parsed.repository.clone(), e))?;
+    let scheme =
+        if parsed.registry.starts_with("localhost") || parsed.registry.starts_with("127.0.0.1") {
+            "http"
+        } else {
+            "https"
+        };
+    let sig_url = if let Some(mirror) = mirror_url {
+        format!(
+            "{}/v2/{}/manifests/{}?ns={}",
+            mirror.trim_end_matches('/'),
+            parsed.repository,
+            tag,
+            parsed.registry
+        )
+    } else {
+        format!(
+            "{scheme}://{}/v2/{}/manifests/{tag}",
+            parsed.registry, parsed.repository
+        )
+    };
+    let accept = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
+    let resp = get_with_auth(client, &sig_url, Some(accept), token)
+        .await
+        .map_err(|e| {
+            ImageError::SignaturePolicy(
+                parsed.repository.clone(),
+                format!("required Cosign signature is missing or unavailable: {e}"),
+            )
+        })?;
+    let sig_bytes = resp.bytes().await?;
+    let materials = crate::image_signature::signature_material(&sig_bytes)
+        .map_err(|e| ImageError::SignaturePolicy(parsed.repository.clone(), e))?;
+    let mut last_error = "no usable Cosign signature".to_string();
+    for material in materials {
+        let blob_url = if let Some(mirror) = mirror_url {
+            format!(
+                "{}/v2/{}/blobs/{}?ns={}",
+                mirror.trim_end_matches('/'),
+                parsed.repository,
+                material.payload_digest,
+                parsed.registry
+            )
+        } else {
+            format!(
+                "{scheme}://{}/v2/{}/blobs/{}",
+                parsed.registry, parsed.repository, material.payload_digest
+            )
+        };
+        let blob = match get_with_auth(client, &blob_url, None, token).await {
+            Ok(resp) => resp,
+            Err(e) => {
+                last_error = format!("signature payload download failed: {e}");
+                continue;
+            }
+        };
+        let payload = blob.bytes().await?;
+        if crate::image_signature::manifest_digest(&payload) != material.payload_digest {
+            last_error = "signature payload digest mismatch".to_string();
+            continue;
+        }
+        if let Err(e) = crate::image_signature::verify_payload_digest(&payload, digest) {
+            last_error = e;
+            continue;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "tachyk-image-sig-{}-{}",
+            std::process::id(),
+            digest.trim_start_matches("sha256:")
+        ));
+        fs::create_dir_all(&dir)?;
+        let payload_path = dir.join("payload.json");
+        fs::write(&payload_path, &payload)?;
+        let verified = crate::image_signature::verify_bundle_for_payload(
+            &payload_path,
+            &material.bundle_json,
+            &rule.identity_regexp,
+        );
+        let _ = fs::remove_dir_all(&dir);
+        match verified {
+            Ok(()) => return Ok(()),
+            Err(e) => last_error = e,
+        }
+    }
+    Err(ImageError::SignaturePolicy(
+        format!("{}/{}", parsed.registry, parsed.repository),
+        last_error,
+    ))
 }
 
 /// Atomically finalizes a staged rootfs directory into `rootfs_dir`, tolerating
