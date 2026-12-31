@@ -1732,6 +1732,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "parking_lot",
+ "rcgen",
  "reqwest",
  "rustls",
  "serde",

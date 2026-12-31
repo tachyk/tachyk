@@ -2159,12 +2159,73 @@ mod tests {
 
     // HTTPS probe TLS verification tests.
     //
-    // Test certificates were generated with OpenSSL for these tests only. The
-    // issuing CA "ca1" is valid until 2027-01-02; "good" and "wronghost" are
-    // valid for the same period. Regenerate them if the tests start failing
-    // because the CA expired.
-    const TEST_CA1_PEM: &str = include_str!("testdata/probe_tls/ca1.crt");
-    const TEST_CA2_PEM: &str = include_str!("testdata/probe_tls/ca2.crt");
+    // Certificates are generated at test runtime so the tests never depend on
+    // stored private keys or expire with fixed certificate validity periods.
+    struct ProbeTlsFixtures {
+        ca1: String,
+        ca2: String,
+        good: (String, String),
+        wronghost: (String, String),
+        expired: (String, String),
+    }
+
+    fn probe_tls_fixtures() -> &'static ProbeTlsFixtures {
+        static FIXTURES: std::sync::OnceLock<ProbeTlsFixtures> = std::sync::OnceLock::new();
+        FIXTURES.get_or_init(|| {
+            use rcgen::{
+                BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer,
+                KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
+            };
+
+            let epoch = std::time::SystemTime::UNIX_EPOCH;
+            let day = Duration::from_secs(86_400);
+            let now = std::time::SystemTime::now();
+
+            let make_ca = |name: &str| {
+                let mut params = CertificateParams::default();
+                params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+                params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+                let mut dn = DistinguishedName::new();
+                dn.push(DnType::CommonName, name);
+                params.distinguished_name = dn;
+                params.not_before = (epoch + day * 365).into();
+                params.not_after = (now + day * 2).into();
+                let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+                let cert = params.self_signed(&key).unwrap();
+                (cert.pem(), Issuer::new(params, key))
+            };
+            let (ca1, issuer) = make_ca("probe-test-ca1");
+            let (ca2, _) = make_ca("probe-test-ca2");
+
+            let make_leaf = |names: Vec<String>, expired: bool| {
+                let mut params = CertificateParams::new(names).unwrap();
+                if expired {
+                    params.not_before = (epoch + day * 18_262).into();
+                    params.not_after = (epoch + day * 18_263).into();
+                } else {
+                    params.not_before = (now - day).into();
+                    params.not_after = (now + day).into();
+                }
+                let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+                let cert = params.signed_by(&key, &issuer).unwrap();
+                (cert.pem(), key.serialize_pem())
+            };
+
+            ProbeTlsFixtures {
+                ca1,
+                ca2,
+                good: make_leaf(
+                    vec!["probe.test".to_string(), "127.0.0.1".to_string()],
+                    false,
+                ),
+                wronghost: make_leaf(vec!["other.test".to_string()], false),
+                expired: make_leaf(
+                    vec!["probe.test".to_string(), "127.0.0.1".to_string()],
+                    true,
+                ),
+            }
+        })
+    }
 
     fn pem_certs(pem: &str) -> Vec<rustls::pki_types::CertificateDer<'static>> {
         use rustls::pki_types::pem::PemObject;
@@ -2237,11 +2298,9 @@ mod tests {
 
     #[tokio::test]
     async fn https_probe_default_skips_certificate_verification_like_kubelet() {
-        let port = spawn_https_probe_server(
-            include_str!("testdata/probe_tls/good.crt"),
-            include_str!("testdata/probe_tls/good.key"),
-        )
-        .await;
+        let port =
+            spawn_https_probe_server(&probe_tls_fixtures().good.0, &probe_tls_fixtures().good.1)
+                .await;
         // Default policy: no verification, so an untrusted certificate passes.
         let out = execute_probe(
             &https_action(port, ProbeTls::default()),
@@ -2272,13 +2331,11 @@ mod tests {
 
     #[tokio::test]
     async fn https_probe_verify_accepts_certificate_from_trusted_ca() {
-        let port = spawn_https_probe_server(
-            include_str!("testdata/probe_tls/good.crt"),
-            include_str!("testdata/probe_tls/good.key"),
-        )
-        .await;
+        let port =
+            spawn_https_probe_server(&probe_tls_fixtures().good.0, &probe_tls_fixtures().good.1)
+                .await;
         let out = execute_probe(
-            &https_action(port, verify_with_ca(TEST_CA1_PEM)),
+            &https_action(port, verify_with_ca(&probe_tls_fixtures().ca1)),
             Duration::from_secs(5),
         )
         .await;
@@ -2287,13 +2344,11 @@ mod tests {
 
     #[tokio::test]
     async fn https_probe_verify_rejects_wrong_ca() {
-        let port = spawn_https_probe_server(
-            include_str!("testdata/probe_tls/good.crt"),
-            include_str!("testdata/probe_tls/good.key"),
-        )
-        .await;
+        let port =
+            spawn_https_probe_server(&probe_tls_fixtures().good.0, &probe_tls_fixtures().good.1)
+                .await;
         let out = execute_probe(
-            &https_action(port, verify_with_ca(TEST_CA2_PEM)),
+            &https_action(port, verify_with_ca(&probe_tls_fixtures().ca2)),
             Duration::from_secs(5),
         )
         .await;
@@ -2321,25 +2376,25 @@ mod tests {
     #[tokio::test]
     async fn https_probe_verify_rejects_wrong_hostname() {
         let port = spawn_https_probe_server(
-            include_str!("testdata/probe_tls/wronghost.crt"),
-            include_str!("testdata/probe_tls/wronghost.key"),
+            &probe_tls_fixtures().wronghost.0,
+            &probe_tls_fixtures().wronghost.1,
         )
         .await;
         let out = execute_probe(
-            &https_action(port, verify_with_ca(TEST_CA1_PEM)),
+            &https_action(port, verify_with_ca(&probe_tls_fixtures().ca1)),
             Duration::from_secs(5),
         )
         .await;
         assert!(!out.success, "host name mismatch must fail: {out:?}");
 
         // With the matching server name, SNI and host name verification succeed.
-        let mut tls = verify_with_ca(TEST_CA1_PEM);
+        let mut tls = verify_with_ca(&probe_tls_fixtures().ca1);
         tls.server_name = Some("other.test".to_string());
         let out = execute_probe(&https_action(port, tls), Duration::from_secs(5)).await;
         assert!(out.success, "matching server name should pass: {out:?}");
 
         // A server name that does not match the certificate still fails.
-        let mut tls = verify_with_ca(TEST_CA1_PEM);
+        let mut tls = verify_with_ca(&probe_tls_fixtures().ca1);
         tls.server_name = Some("probe.test".to_string());
         let out = execute_probe(&https_action(port, tls), Duration::from_secs(5)).await;
         assert!(!out.success, "wrong server name must fail: {out:?}");
@@ -2348,12 +2403,12 @@ mod tests {
     #[tokio::test]
     async fn https_probe_verify_rejects_expired_certificate() {
         let port = spawn_https_probe_server(
-            include_str!("testdata/probe_tls/expired.crt"),
-            include_str!("testdata/probe_tls/expired.key"),
+            &probe_tls_fixtures().expired.0,
+            &probe_tls_fixtures().expired.1,
         )
         .await;
         let out = execute_probe(
-            &https_action(port, verify_with_ca(TEST_CA1_PEM)),
+            &https_action(port, verify_with_ca(&probe_tls_fixtures().ca1)),
             Duration::from_secs(5),
         )
         .await;
@@ -2370,11 +2425,9 @@ mod tests {
 
     #[tokio::test]
     async fn https_probe_configuration_error_fails_closed() {
-        let port = spawn_https_probe_server(
-            include_str!("testdata/probe_tls/good.crt"),
-            include_str!("testdata/probe_tls/good.key"),
-        )
-        .await;
+        let port =
+            spawn_https_probe_server(&probe_tls_fixtures().good.0, &probe_tls_fixtures().good.1)
+                .await;
         let tls = ProbeTls {
             verify: true,
             config_error: Some("CA bundle configmap 'missing' not found".to_string()),
