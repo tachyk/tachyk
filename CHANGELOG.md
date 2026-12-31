@@ -6,6 +6,19 @@ All notable changes are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-31
+
+### Security
+- **Kubernetes HTTP API impersonation authentication bypass (GHSA-2v4j-hp5v-4ch7, Critical, CVSS 9.8)**: Require caller authentication and impersonation RBAC authorization before honoring `Impersonate-User`, `Impersonate-Group`, `Impersonate-Uid`, or `Impersonate-Extra-*` headers, and harden Kubernetes API compatibility validation against known Kubernetes CVEs (ephemeral container Pod Security enforcement, cluster-scoped resource namespace-path rejection, JSON/strategic-merge patch validation, and 23 regression tests).
+- **Kubernetes HTTP API shim auth and TLS defaults (GHSA-xj57-gv5x-wj4m, Critical)**: Require TLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`) and RBAC/OIDC authentication (`--rbac` or `--oidc-issuer-url`/`--oidc-client-id`) when `--k8s-http` is enabled, default `trust_remote_user` to `false` (opt-in only via `--k8s-trust-proxy-headers` with mTLS client CA verification), and redact static bearer tokens from startup join instructions.
+  - **Migration note**: Isolated local development or test setups that previously started `tachyk serve --k8s-http` without TLS or RBAC must either supply TLS + `--rbac`/OIDC flags or explicitly pass `--insecure-cleartext-http`. Reverse proxies forwarding `X-Remote-User`/`X-Remote-Group` headers must pass `--k8s-trust-proxy-headers` together with `--tls-cert`, `--tls-key`, and `--tls-client-ca`.
+- **Multi-tenant Cell pod mirroring and API authentication (GHSA-5cc7-76px-x36q, Critical)**: Sanitize and reject host-escape Pod fields (`hostNetwork`, `hostPID`, `hostIPC`, `hostPath`, `privileged`, `allowPrivilegeEscalation`, `nodeName`, host `serviceAccountName`, unsafe capabilities) before mirroring tenant Pods to the host cluster, and require per-Cell mTLS/RBAC authentication with random per-Cell admin tokens instead of unauthenticated `HttpShimConfig::default()`.
+- **CI/CD runner isolation (GHSA-6x98-7vmx-pg79, Critical)**: Isolate untrusted `pull_request` workflows from the persistent self-hosted release runner pool and run trusted Linux release jobs on self-hosted Hetzner runners.
+- **Volume `subPath`, admission webhooks, registry mirror, and Gateway routing**: Reject `subPath` path traversal and symlink escapes, block SSRF to link-local/IMDS/private addresses in admission webhooks and registry mirrors, and enforce Gateway API `ReferenceGrant` checks for cross-namespace backend references.
+- **Browser Playground hardening**: Enforce per-session object and replica quotas, request body size limits, and a strict `Content-Security-Policy` without `unsafe-inline`.
+
+_Note: New secure-by-default posture changes (PSA restricted default, default-on secrets encryption at rest, Raft mTLS default, kernel hardening defaults) are scheduled for v0.6.0 to avoid breaking existing v0.5.x deployments._
+
 ## [0.5.0] - 2026-12-28
 
 ### Added
