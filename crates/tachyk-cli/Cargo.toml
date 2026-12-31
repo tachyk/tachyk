@@ -71,6 +71,7 @@ assets = [
 ]
 
 [dev-dependencies]
+rustls.workspace = true
 aws-lc-rs.workspace = true
 rcgen.workspace = true
 flate2.workspace = true

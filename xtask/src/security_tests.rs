@@ -208,6 +208,40 @@ fn run_compat_test(root: &Path, test_name: &str, ignored: bool) -> Result<String
     }
 }
 
+fn run_cli_test(root: &Path, test_target: &str, test_name: &str) -> Result<String, String> {
+    let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cmd.current_dir(root).args([
+        "test",
+        "--locked",
+        "-p",
+        "tachyk-cli",
+        "--test",
+        test_target,
+        test_name,
+        "--",
+        "--exact",
+        "--nocapture",
+    ]);
+    let out = cmd.output().map_err(|e| format!("spawn cargo test: {e}"))?;
+    if out.status.success() {
+        return Ok(format!("{test_name} passed"));
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let snippet = stdout
+        .lines()
+        .chain(stderr.lines())
+        .filter(|l| l.contains("panicked") || l.contains("assertion") || l.contains("case "))
+        .take(4)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    Err(if snippet.is_empty() {
+        format!("{test_name} failed (exit {:?})", out.status.code())
+    } else {
+        snippet
+    })
+}
+
 struct LiveServer {
     child: Child,
     log_path: PathBuf,
@@ -518,6 +552,23 @@ pub fn run(root: &Path, args: &[String]) -> bool {
         blocking: true,
         passed: r_mtls.is_ok(),
         detail: r_mtls.unwrap_or_else(|e| e),
+    });
+
+    // 9. Kubernetes HTTPS listener with optional client certificates (BLOCKING):
+    //    no anonymous access, untrusted or expired client certificates rejected at
+    //    the handshake, RBAC enforced for certificates and bearer tokens, TLS 1.2
+    //    and plaintext refused, spoofed identity headers rejected, native API
+    //    listener still requires a client certificate.
+    let r_k8s_tls = run_cli_test(
+        root,
+        "k8s_http_optional_mtls_attack",
+        "k8s_https_optional_client_cert_attack_regressions",
+    );
+    outcomes.push(CheckOutcome {
+        name: "k8s-https-optional-client-cert-attack-regressions",
+        blocking: true,
+        passed: r_k8s_tls.is_ok(),
+        detail: r_k8s_tls.unwrap_or_else(|e| e),
     });
 
     let mut blocking_failures = 0usize;
