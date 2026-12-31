@@ -105,10 +105,11 @@ jobs:
         with:
           persist-credentials: false
 
-      # The self-hosted runners have no Docker daemon, so the pinned official
-      # Semgrep image is exported with crane and Semgrep runs from its root
-      # filesystem inside an unprivileged user namespace. The image reference
-      # is pinned by digest in .github/semgrep-image/Dockerfile.
+      # The self-hosted runners have no Docker daemon, and unprivileged user
+      # namespaces are not permitted on the ephemeral runners. The pinned
+      # official Semgrep image is exported with crane and Semgrep runs from
+      # its root filesystem through PRoot. The image reference is pinned by
+      # digest in .github/semgrep-image/Dockerfile.
       - name: Run custom Semgrep rule unit tests in the pinned Semgrep image
         run: scripts/run-semgrep-image.sh --test .semgrep
 

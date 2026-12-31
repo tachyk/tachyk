@@ -269,6 +269,8 @@ fn semgrep_runs_from_the_digest_pinned_official_image() {
     assert!(script.contains("set -euo pipefail"));
     assert!(script.contains("sha256sum -c -"));
     assert!(script.contains("crane export --platform linux/amd64"));
+    assert!(script.contains("proot_sha256="));
+    assert!(!script.contains("unshare"));
     assert!(script.contains("@sha256:[0-9a-f]{64}$"));
     assert!(!script.contains("pip install"));
 
@@ -282,7 +284,7 @@ fn semgrep_runs_from_the_digest_pinned_official_image() {
     let (name, digest) = reference
         .split_once("@sha256:")
         .expect("Semgrep image must be pinned by digest");
-    assert!(name.starts_with("docker.io/semgrep/semgrep:"), "{name}");
+    assert!(name.starts_with("docker.io/semgrep/semgrep:") && name.ends_with("-nonroot"), "{name}");
     assert_eq!(digest.len(), 64, "{digest}");
     assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()), "{digest}");
 
