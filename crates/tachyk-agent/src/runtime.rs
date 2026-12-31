@@ -576,6 +576,26 @@ fn apply_fs_group(path: &Path, fs_group: Option<u32>, is_dir: bool) {
     let _ = crate::idmap::apply_fs_group_idmap_or_chown(path, gid, is_dir);
 }
 
+/// Adds read and execute permission for group and other on a directory the agent
+/// created for pod workloads, so non-root containers can traverse it even when
+/// the agent inherited a restrictive umask such as 0077. Existing owner bits and
+/// special bits are kept. Secret volume directories keep their explicit 0700 mode.
+#[cfg(unix)]
+pub(crate) fn ensure_container_traversable_dir(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(dir)
+        && meta.is_dir()
+    {
+        let mode = meta.permissions().mode();
+        if mode & 0o055 != 0o055 {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o055));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn ensure_container_traversable_dir(_dir: &Path) {}
+
 pub fn materialize_pod_volumes(volumes_root: &Path, volumes: &[PodVolumeSpec]) -> io::Result<()> {
     materialize_pod_volumes_with_fs_group(volumes_root, volumes, None)
 }
@@ -586,6 +606,7 @@ pub fn materialize_pod_volumes_with_fs_group(
     fs_group: Option<u32>,
 ) -> io::Result<()> {
     fs::create_dir_all(volumes_root)?;
+    ensure_container_traversable_dir(volumes_root);
     for vol in volumes {
         let vol_dir = volumes_root.join(sanitize_path_component(&vol.name));
         if vol.kind == "image" {
@@ -652,6 +673,12 @@ pub fn materialize_pod_volumes_with_fs_group(
             continue;
         }
         fs::create_dir_all(&vol_dir)?;
+        // Projected, ConfigMap, Secret and DownwardAPI volumes share kind "files".
+        // Their directory must be traversable by the container user regardless of
+        // the agent umask. File modes stay as projected.
+        if vol.kind == "files" || vol.kind == "projected" {
+            ensure_container_traversable_dir(&vol_dir);
+        }
         if vol.kind == "emptyDir" {
             #[cfg(unix)]
             {
@@ -673,6 +700,7 @@ pub fn materialize_pod_volumes_with_fs_group(
             let target = vol_dir.join(rel);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
+                ensure_container_traversable_dir(parent);
                 apply_fs_group(parent, fs_group, true);
             }
             let bytes = BASE64_STD
@@ -850,6 +878,7 @@ pub fn spawn_pod_process_in_workdir_with_isolation(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| sanitize_path_component(&pod.name));
     fs::create_dir_all(workdir)?;
+    ensure_container_traversable_dir(workdir);
     materialize_volumes_from_env(volumes_dir, &pod.runtime_spec.env)?;
 
     let combined_log = pod
@@ -5427,5 +5456,37 @@ mod linux_ns_mount_plan_tests {
             plan_linux_ns_mounts(tmp.path(), &p).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod traversable_dir_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn adds_group_and_other_traversal_to_restrictive_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("pod");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_container_traversable_dir(&dir);
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+    }
+
+    #[test]
+    fn keeps_existing_owner_bits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("pod");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+        ensure_container_traversable_dir(&dir);
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        ensure_container_traversable_dir(&dir);
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o555);
     }
 }

@@ -344,6 +344,10 @@ async fn pull_image_from_endpoint(
     let rootfs_base = cache_dir.join("rootfs");
     fs::create_dir_all(&blobs_dir)?;
     fs::create_dir_all(&rootfs_base)?;
+    // Image layers keep their archive modes; the cache directories must stay
+    // traversable for non-root containers regardless of the agent umask.
+    crate::runtime::ensure_container_traversable_dir(cache_dir);
+    crate::runtime::ensure_container_traversable_dir(&rootfs_base);
 
     let scheme =
         if parsed.registry.starts_with("localhost") || parsed.registry.starts_with("127.0.0.1") {
@@ -475,6 +479,9 @@ async fn pull_image_from_endpoint(
     let staging = rootfs_base.join(format!("{rootfs_key}.tmp-{}-{seq}", std::process::id()));
     let mut staging_guard = StagingGuard::new(staging.clone());
     fs::create_dir_all(&staging)?;
+    // The staging directory becomes the image rootfs; its own mode must not
+    // depend on the agent umask, or non-root containers cannot load libraries.
+    crate::runtime::ensure_container_traversable_dir(&staging);
 
     let layers = doc.layers.unwrap_or_default();
     for layer in &layers {
