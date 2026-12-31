@@ -2438,11 +2438,11 @@ pub fn write_oci_config_with_template_and_store(
         == Some("1")
         && let Err(err) = ensure_userns_bind_mount_targets(&root_path, &config_json)
     {
-            detach_user_namespace_mounts(workdir);
-            if overlay.mounted_overlay {
-                unmount_overlay_rootfs(&overlay.root_path);
-            }
-            return Err(err);
+        detach_user_namespace_mounts(workdir);
+        if overlay.mounted_overlay {
+            unmount_overlay_rootfs(&overlay.root_path);
+        }
+        return Err(err);
     }
     if let Err(err) = fs::write(workdir.join("config.json"), config_json) {
         detach_user_namespace_mounts(workdir);
