@@ -64,6 +64,8 @@ struct WorkflowRunsResponse {
 #[derive(Debug, Deserialize)]
 struct WorkflowRunItem {
     id: u64,
+    #[serde(default)]
+    created_at: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -78,6 +80,10 @@ struct WorkflowJobDetail {
     status: String,
     #[serde(default)]
     labels: Vec<String>,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    started_at: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -693,83 +699,159 @@ async fn run_reaper_and_reconciler(cfg: &Config) -> Result<()> {
         }
     }
 
-    // Reconcile any queued ephemeral jobs that missed a webhook or waited on capacity
-    let mut current_count = surviving.len();
+    // Reconcile queued ephemeral jobs across every page of queued and
+    // in-progress runs, oldest job first, so older jobs are not starved by
+    // the newest page when the queue is long.
+    let mut candidates: Vec<QueuedEphemeralJob> = Vec::new();
     for repo in &cfg.watched_repos {
-        if current_count >= cfg.max_concurrent_vms {
-            break;
-        }
         for run_status in ["queued", "in_progress"] {
-            if current_count >= cfg.max_concurrent_vms {
-                break;
-            }
-            let runs_url = format!(
-                "https://api.github.com/repos/{}/{}/actions/runs?status={}&per_page=20",
-                cfg.github_org, repo, run_status
-            );
-            let Ok((200, runs_text)) = http_json(
-                Method::Get,
-                &runs_url,
-                &cfg.github_token,
-                "tachyk-runner-controller/0.1",
-                None,
-            )
-            .await
-            else {
-                continue;
-            };
-            let Ok(runs) = serde_json::from_str::<WorkflowRunsResponse>(&runs_text) else {
-                continue;
-            };
-            for run in runs.workflow_runs {
-                if current_count >= cfg.max_concurrent_vms {
-                    break;
+            let runs = match list_workflow_runs(cfg, repo, run_status).await {
+                Ok(runs) => runs,
+                Err(e) => {
+                    console_error!("reconciler list runs failed for {} {}: {:?}", repo, run_status, e);
+                    continue;
                 }
-                let jobs_url = format!(
-                    "https://api.github.com/repos/{}/{}/actions/runs/{}/jobs?per_page=30",
-                    cfg.github_org, repo, run.id
-                );
-                let Ok((200, jobs_text)) = http_json(
-                    Method::Get,
-                    &jobs_url,
-                    &cfg.github_token,
-                    "tachyk-runner-controller/0.1",
-                    None,
-                )
-                .await
-                else {
-                    continue;
-                };
-                let Ok(jobs) = serde_json::from_str::<WorkflowJobsResponse>(&jobs_text) else {
-                    continue;
-                };
-                for job in jobs.jobs {
-                    if current_count >= cfg.max_concurrent_vms {
-                        break;
+            };
+            for run in runs {
+                let jobs = match list_workflow_jobs(cfg, repo, run.id).await {
+                    Ok(jobs) => jobs,
+                    Err(e) => {
+                        console_error!("reconciler list jobs failed for {}/{}: {:?}", repo, run.id, e);
+                        continue;
                     }
+                };
+                for job in jobs {
                     if job.status != "queued" || !has_ephemeral_label(&job.labels) {
                         continue;
                     }
-                    let jid_str = job.id.to_string();
-                    if active_job_ids.contains(&jid_str) {
-                        continue;
-                    }
-                    match spawn_ephemeral_vm(cfg, repo, job.id, &job.labels, &surviving).await {
-                        Ok("spawned") => {
-                            console_log!("reconciler spawned ephemeral VM for {}/{}", repo, job.id);
-                            active_job_ids.insert(jid_str);
-                            current_count += 1;
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            console_error!("reconciler spawn failed for {}: {:?}", job.id, e);
-                        }
-                    }
+                    let queued_at = if !job.created_at.is_empty() {
+                        job.created_at
+                    } else if !job.started_at.is_empty() {
+                        job.started_at
+                    } else {
+                        run.created_at.clone()
+                    };
+                    candidates.push(QueuedEphemeralJob {
+                        repo: repo.clone(),
+                        job_id: job.id,
+                        labels: job.labels,
+                        queued_at,
+                    });
                 }
             }
         }
     }
+    order_queued_jobs_oldest_first(&mut candidates);
+
+    let mut current_count = surviving.len();
+    for job in candidates {
+        if current_count >= cfg.max_concurrent_vms {
+            break;
+        }
+        let jid_str = job.job_id.to_string();
+        if active_job_ids.contains(&jid_str) {
+            continue;
+        }
+        match spawn_ephemeral_vm(cfg, &job.repo, job.job_id, &job.labels, &surviving).await {
+            Ok("spawned") => {
+                console_log!("reconciler spawned ephemeral VM for {}/{}", job.repo, job.job_id);
+                active_job_ids.insert(jid_str);
+                current_count += 1;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                console_error!("reconciler spawn failed for {}: {:?}", job.job_id, e);
+            }
+        }
+    }
     Ok(())
+}
+
+const GITHUB_PAGE_SIZE: usize = 100;
+const GITHUB_MAX_PAGES: u32 = 30;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueuedEphemeralJob {
+    repo: String,
+    job_id: u64,
+    labels: Vec<String>,
+    queued_at: String,
+}
+
+fn order_queued_jobs_oldest_first(jobs: &mut [QueuedEphemeralJob]) {
+    jobs.sort_by(|a, b| {
+        let by_time = match (a.queued_at.is_empty(), b.queued_at.is_empty()) {
+            (false, false) => a.queued_at.cmp(&b.queued_at),
+            _ => std::cmp::Ordering::Equal,
+        };
+        by_time.then(a.job_id.cmp(&b.job_id))
+    });
+}
+
+async fn list_workflow_runs(
+    cfg: &Config,
+    repo: &str,
+    run_status: &str,
+) -> Result<Vec<WorkflowRunItem>> {
+    let mut all = Vec::new();
+    for page in 1..=GITHUB_MAX_PAGES {
+        let url = format!(
+            "https://api.github.com/repos/{}/{}/actions/runs?status={}&per_page={}&page={}",
+            cfg.github_org, repo, run_status, GITHUB_PAGE_SIZE, page
+        );
+        let (status, text) = http_json(
+            Method::Get,
+            &url,
+            &cfg.github_token,
+            "tachyk-runner-controller/0.1",
+            None,
+        )
+        .await?;
+        if status != 200 {
+            return Err(Error::RustError(format!(
+                "github list runs failed: status={status}"
+            )));
+        }
+        let parsed: WorkflowRunsResponse =
+            serde_json::from_str(&text).map_err(|e| Error::RustError(e.to_string()))?;
+        let count = parsed.workflow_runs.len();
+        all.extend(parsed.workflow_runs);
+        if count < GITHUB_PAGE_SIZE {
+            break;
+        }
+    }
+    Ok(all)
+}
+
+async fn list_workflow_jobs(cfg: &Config, repo: &str, run_id: u64) -> Result<Vec<WorkflowJobDetail>> {
+    let mut all = Vec::new();
+    for page in 1..=GITHUB_MAX_PAGES {
+        let url = format!(
+            "https://api.github.com/repos/{}/{}/actions/runs/{}/jobs?per_page={}&page={}",
+            cfg.github_org, repo, run_id, GITHUB_PAGE_SIZE, page
+        );
+        let (status, text) = http_json(
+            Method::Get,
+            &url,
+            &cfg.github_token,
+            "tachyk-runner-controller/0.1",
+            None,
+        )
+        .await?;
+        if status != 200 {
+            return Err(Error::RustError(format!(
+                "github list jobs failed: status={status}"
+            )));
+        }
+        let parsed: WorkflowJobsResponse =
+            serde_json::from_str(&text).map_err(|e| Error::RustError(e.to_string()))?;
+        let count = parsed.jobs.len();
+        all.extend(parsed.jobs);
+        if count < GITHUB_PAGE_SIZE {
+            break;
+        }
+    }
+    Ok(all)
 }
 
 #[event(fetch)]
@@ -1055,5 +1137,40 @@ mod github_app_jwt_tests {
     #[test]
     fn jwt_rejects_invalid_private_key() {
         assert!(github_app_jwt("1", "not a pem", 1_800_000_000).is_err());
+    }
+}
+
+#[cfg(test)]
+mod reconcile_order_tests {
+    use super::*;
+
+    fn job(id: u64, queued_at: &str) -> QueuedEphemeralJob {
+        QueuedEphemeralJob {
+            repo: "tachyk".to_string(),
+            job_id: id,
+            labels: vec!["tachyk-ephemeral".to_string()],
+            queued_at: queued_at.to_string(),
+        }
+    }
+
+    #[test]
+    fn orders_queued_jobs_oldest_first_across_pages() {
+        let mut jobs = vec![
+            job(300, "2026-12-31T00:50:00Z"),
+            job(100, "2026-12-31T00:10:00Z"),
+            job(200, "2026-12-31T00:30:00Z"),
+            job(150, "2026-12-31T00:10:00Z"),
+        ];
+        order_queued_jobs_oldest_first(&mut jobs);
+        let ids: Vec<u64> = jobs.iter().map(|j| j.job_id).collect();
+        assert_eq!(ids, vec![100, 150, 200, 300]);
+    }
+
+    #[test]
+    fn falls_back_to_job_id_when_timestamps_are_missing() {
+        let mut jobs = vec![job(9, ""), job(2, ""), job(5, "")];
+        order_queued_jobs_oldest_first(&mut jobs);
+        let ids: Vec<u64> = jobs.iter().map(|j| j.job_id).collect();
+        assert_eq!(ids, vec![2, 5, 9]);
     }
 }

@@ -24,7 +24,7 @@ The ephemeral runner controller lives in `infra/runner-controller/` and runs as 
 1. **Webhook ingestion (`POST /webhook`)**: Verifies `X-Hub-Signature-256` with constant-time HMAC-SHA256 against the Worker secret `WEBHOOK_SECRET`, validates that `repository.full_name` belongs to the `tachyk/` organization, and handles `workflow_job` events carrying the `tachyk-ephemeral` label.
 2. **Just-in-time provisioning (`queued`)**: Requests a single-use JIT configuration from `POST /orgs/tachyk/actions/runners/generate-jitconfig` scoped to the `tachyk-ephemeral` runner group and creates a fresh Hetzner Cloud VM (`cx33` for x86_64, `cax21` for ARM64) behind the inbound-closed firewall `tachyk-runners-fw`.
 3. **Immediate teardown (`completed`)**: Deletes the Hetzner VM whose name equals the completed job's `runner_name`, and only if that server passes the deletion guard. The VM also powers itself off immediately when `./run.sh --jitconfig` exits.
-4. **Reaper and reconciler (2-minute cron)**: Deletes any ephemeral VM that is powered off or whose age exceeds the 2-hour maximum lifetime (`MAX_VM_LIFETIME_SECS = 7200`). Reconciles any queued `tachyk-ephemeral` jobs that were deferred while at the concurrency cap (`MAX_CONCURRENT_VMS = 20`).
+4. **Reaper and reconciler (2-minute cron)**: Deletes any ephemeral VM that is powered off or whose age exceeds the 2-hour maximum lifetime (`MAX_VM_LIFETIME_SECS = 7200`). Reconciles queued `tachyk-ephemeral` jobs that were deferred while at the concurrency cap (`MAX_CONCURRENT_VMS = 20`). It pages through every queued and in-progress run and every job page, then starts the oldest queued jobs first, so older jobs are not starved by the newest page.
 
 ## Threat Model
 
