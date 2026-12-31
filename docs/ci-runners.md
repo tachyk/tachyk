@@ -19,6 +19,8 @@ The `build-macos` job in `.github/workflows/release.yml` is the sole workflow jo
 
 The redundant GitHub `CodeQL - Code Quality` dynamic workflow is disabled on `tachyk/tachyk` because `.github/workflows/codeql.yml` already runs CodeQL on tachyk-managed runners. GitHub Dependabot Updates and Dependency Graph remain GitHub-managed platform services.
 
+The CodeQL workflow installs the pinned Rust toolchain from `rust-toolchain.toml` before analyzing Rust, because the Rust extractor needs `cargo` to load the workspace even with `build-mode: none`. Ephemeral pull request VMs do not ship Rust, and the persistent runners do not reliably put `cargo` on `PATH`. After the analysis, the Rust job fails if no Rust file was extracted without error, so a broken extraction cannot pass as a successful scan.
+
 ## Ephemeral Runner Controller
 
 The ephemeral runner controller lives in `infra/runner-controller/` and runs as a pure-Rust Cloudflare Worker compiled to WebAssembly (`tachyk-runner-controller`).
