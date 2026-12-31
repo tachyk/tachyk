@@ -102,7 +102,13 @@ Mount the volume before starting tachyk. Add `RequiresMountsFor=/var/lib/tachyk`
 Install tachyk as described in [Installation](installation.md), then record the VM's private address:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/packaging/install.sh | sudo sh
+curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh && \
+curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh.sigstore.json && \
+cosign verify-blob --bundle install.sh.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.1$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  install.sh && \
+sudo sh install.sh --version v0.5.1 --verify-cosign
 NODE_IP=$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -n1)
 echo "$NODE_IP"
 ```
@@ -157,6 +163,9 @@ If the control plane has no separate data volume, remove the `RequiresMountsFor`
 
 ## 5. Create workers with cloud-init
 
+The worker image must include `cosign`; the boot commands below verify both the
+installer and the release with it and stop if verification fails.
+
 Save the following as `worker-cloud-init.yaml`. Replace `10.20.0.10` with the private address of the control plane. The worker discovers its own private IPv4 address and host name at first boot. Treat any join token added to user data as a secret, because user data is available through the instance metadata service.
 
 ```yaml
@@ -201,7 +210,7 @@ write_files:
       WantedBy=multi-user.target
 
 runcmd:
-  - [sh, -c, "curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/packaging/install.sh | sh"]
+  - [sh, -c, "curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh && curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh.sigstore.json && cosign verify-blob --bundle install.sh.sigstore.json --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.1$' --certificate-oidc-issuer https://token.actions.githubusercontent.com install.sh && sh install.sh --version v0.5.1 --verify-cosign"]
   - [systemctl, daemon-reload]
   - [systemctl, enable, --now, tachyk-agent]
 ```

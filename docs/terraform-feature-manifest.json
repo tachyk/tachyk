@@ -431,6 +431,11 @@
       "flags": []
     },
     {
+      "name": "verify",
+      "doc": "Verify release artifacts (SHA-256 checksums, Sigstore/Cosign bundles, and SLSA provenance).",
+      "flags": []
+    },
+    {
       "name": "bench-raft",
       "doc": "Benchmark 3-node Raft HA quorum writes and reads.",
       "flags": [

@@ -72,11 +72,18 @@ Because `tachyk dev` needs no Docker daemon or nested container runtime, it work
 ```yaml
 jobs:
   integration:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Install tachyk
-        run: curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/install.sh | sh
+        run: |
+          curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh
+          curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh.sigstore.json
+          cosign verify-blob --bundle install.sh.sigstore.json \
+            --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.1$' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            install.sh
+          sh install.sh --version v0.5.1 --verify-cosign
       - name: Start ephemeral local cluster with test manifests
         run: |
           tachyk dev up \
