@@ -112,6 +112,8 @@ fn rekor_monitor_passes_repository_through_environment() {
     }
     assert_eq!(
         commands,
-        ["cargo xtask rekor-monitor --repo \"$GITHUB_REPOSITORY\""]
+        [
+            "cargo xtask rekor-monitor --repo \"$GITHUB_REPOSITORY\" --report rekor-monitor-report.json"
+        ]
     );
 }
