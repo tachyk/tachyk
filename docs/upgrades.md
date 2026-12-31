@@ -4,6 +4,7 @@
 
 ## Changes when upgrading to v0.6.0
 
+- **Breaking: node image signature policy enforced by default for `ghcr.io/tachyk/*`.** The node agent now requires a valid Cosign v3 Sigstore bundle v0.3 attached via OCI 1.1 Referrers (with `sha256-<hex>` tag-schema fallback) from `.github/workflows/container.yml` before unpacking or reusing cached `ghcr.io/tachyk/*` images. Unsigned or locally re-tagged images under `ghcr.io/tachyk/*` fail closed unless overridden via `TACHYK_IMAGE_POLICY` or `/etc/tachyk/image-policy.json`. See [Image signature policy](image-signature-policy.md).
 - **Breaking: `io_uring` is off by default.** The WAL uses `pwrite+fdatasync` after the upgrade. To keep the previous backend, start the server with `--enable-io-uring` or set `TACHYK_ENABLE_IO_URING=true` (Terraform: `enable_io_uring = true`). `--disable-io-uring` remains accepted.
 - **Breaking when enabled: host firewall.** `tachyk serve --host-firewall` installs a default-deny inbound nftables firewall. It is off unless enabled. Before enabling it, verify the SSH port and add any new joining nodes and other clients to `--host-firewall-peers`. See [Host Firewall](kernel-security.md#host-firewall).
 
@@ -13,7 +14,7 @@ Before upgrading to v0.6.0 or a newer development build from main, check workloa
 
 The mTLS API listener also renews its serving certificate automatically when the cluster CA private key is available. See [Short-Lived Credentials and Join Tokens](security/short-lived-credentials.md).
 
-For Terraform deployments, the module passes the new security flags only to binaries that support them. The module currently defaults to v0.5.1; set `tachyk_version` to `"0.6.0"` when v0.6.0 is released. All v0.6.0 breaking changes are listed in [CHANGELOG.md](../CHANGELOG.md#unreleased).
+For Terraform deployments, the module passes the new security flags only to binaries that support them. The module currently defaults to v0.5.1; set `tachyk_version` to `"0.6.0"` when v0.6.0 is released. All v0.6.0 breaking changes are listed in [CHANGELOG.md](../CHANGELOG.md#060---2026-12-31).
 
 ## Raft mutual TLS when upgrading to v0.6.0
 
