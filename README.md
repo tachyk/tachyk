@@ -343,6 +343,7 @@ cargo xtask changelog --check  # validate changelog fragments
 ## Documentation
 
 - [Secure Product Defaults](docs/security/secure-defaults.md) — default-on Pod Security `restricted`, Seccomp `RuntimeDefault`, user namespaces (`hostUsers: false`), and rotating audit log
+- [Optional KMS v2 Providers](docs/security/kms-providers.md) — HashiCorp Vault Transit (`kms-vault`) and PKCS#11/HSM (`kms-pkcs11`) envelope encryption providers
 - [Security Posture Check (`tachyk doctor --security`)](docs/security/doctor-security.md) — automated cluster audit against tachyk secure-default rules with severity ratings
 
 ### Get started
