@@ -1,21 +1,78 @@
 //! Real `tachyk serve` processes forming a 3-node Raft cluster with `--raft-mtls`.
 
 use std::fs;
+use std::future::Future;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tachyk_api::{Client, Endpoint};
 use tachyk_security::build_client_tls_config;
 use tempfile::TempDir;
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+// Slow CI runners can take much longer than a local machine to start servers
+// and complete TLS handshakes. Polling returns as soon as the condition holds.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn free_ports() -> [u16; 6] {
+    // Keep every listener open until all ports are allocated so they are distinct.
+    let listeners: Vec<TcpListener> = (0..6)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    std::array::from_fn(|i| listeners[i].local_addr().unwrap().port())
+}
+
+fn cluster_logs(nodes: &[Node]) -> String {
+    nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            format!(
+                "node {}: {}",
+                i + 1,
+                fs::read_to_string(&n.log).unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn wait_for<T, F, Fut>(nodes: &mut [Node], description: &str, mut probe: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero()
+            && let Ok(Some(value)) =
+                tokio::time::timeout(remaining.min(ATTEMPT_TIMEOUT), probe()).await
+        {
+            return value;
+        }
+        for (i, node) in nodes.iter_mut().enumerate() {
+            if let Some(status) = node.child.try_wait().unwrap() {
+                panic!(
+                    "node {} exited with {status} while waiting until {description}; logs:\n{}",
+                    i + 1,
+                    cluster_logs(nodes)
+                );
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            panic!(
+                "timed out after {:?} waiting until {description}; logs:\n{}",
+                WAIT_TIMEOUT,
+                cluster_logs(nodes)
+            );
+        }
+        tokio::time::sleep(POLL_INTERVAL.min(remaining)).await;
+    }
 }
 
 struct Node {
@@ -98,8 +155,9 @@ fn three_node_serve_raft_mtls_elects_leader_and_replicates() {
         TempDir::new().unwrap(),
         TempDir::new().unwrap(),
     ];
-    let api_ports = [free_port(), free_port(), free_port()];
-    let raft_ports = [free_port(), free_port(), free_port()];
+    let [a1, a2, a3, r1, r2, r3] = free_ports();
+    let api_ports = [a1, a2, a3];
+    let raft_ports = [r1, r2, r3];
     let peers = format!(
         "1=127.0.0.1:{},2=127.0.0.1:{},3=127.0.0.1:{}",
         raft_ports[0], raft_ports[1], raft_ports[2]
@@ -133,58 +191,77 @@ fn three_node_serve_raft_mtls_elects_leader_and_replicates() {
         .collect();
 
     rt.block_on(async {
-        let mut leader = None;
-        for _ in 0..400 {
-            for (i, ep) in eps.iter().enumerate() {
-                if let Ok(mut cli) =
-                    Client::connect_tls(ep, Arc::clone(&client_tls), "localhost").await
-                    && let Ok(st) = cli.cluster_status().await
-                    && st.contains("role=leader")
-                {
-                    leader = Some(i);
-                    break;
-                }
-            }
-            if leader.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        // Do not write until every node accepts authenticated TLS API requests.
+        for (i, ep) in eps.iter().enumerate() {
+            wait_for(
+                &mut nodes,
+                &format!("node {} API is ready", i + 1),
+                || async {
+                    let mut cli = Client::connect_tls(ep, Arc::clone(&client_tls), "localhost")
+                        .await
+                        .ok()?;
+                    cli.cluster_status().await.ok()?;
+                    Some(())
+                },
+            )
+            .await;
         }
-        let leader = leader.unwrap_or_else(|| {
-            let logs: Vec<String> = nodes
-                .iter()
-                .map(|n| fs::read_to_string(&n.log).unwrap_or_default())
-                .collect();
-            panic!("raft mTLS cluster did not elect a leader; logs: {logs:?}");
-        });
 
-        let mut wrote = false;
-        for _ in 0..100 {
-            if let Ok(mut cli) =
-                Client::connect_tls(&eps[leader], Arc::clone(&client_tls), "localhost").await
-                && cli.put(b"raft/mtls", b"ok", true).await.is_ok()
-            {
-                wrote = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(wrote, "leader accepted the durable write");
+        wait_for(
+            &mut nodes,
+            "the raft mTLS cluster elects a leader",
+            || async {
+                for (i, ep) in eps.iter().enumerate() {
+                    if let Ok(mut cli) =
+                        Client::connect_tls(ep, Arc::clone(&client_tls), "localhost").await
+                        && let Ok(st) = cli.cluster_status().await
+                        && st.contains("role=leader")
+                    {
+                        return Some(i);
+                    }
+                }
+                None
+            },
+        )
+        .await;
+
+        // Rediscover the leader on every attempt in case leadership changes.
+        wait_for(
+            &mut nodes,
+            "the leader accepts the durable write",
+            || async {
+                for ep in &eps {
+                    if let Ok(mut cli) =
+                        Client::connect_tls(ep, Arc::clone(&client_tls), "localhost").await
+                        && let Ok(st) = cli.cluster_status().await
+                        && st.contains("role=leader")
+                        && cli.put(b"raft/mtls", b"ok", true).await.is_ok()
+                    {
+                        return Some(());
+                    }
+                }
+                None
+            },
+        )
+        .await;
 
         for (i, ep) in eps.iter().enumerate() {
-            let mut seen = false;
-            for _ in 0..200 {
-                if let Ok(mut cli) =
-                    Client::connect_tls(ep, Arc::clone(&client_tls), "localhost").await
-                    && let Ok(Some(v)) = cli.get(b"raft/mtls").await
-                    && v.value.as_ref() == b"ok"
-                {
-                    seen = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            assert!(seen, "node {} replicated the raft mTLS write", i + 1);
+            wait_for(
+                &mut nodes,
+                &format!("node {} replicated the raft mTLS write", i + 1),
+                || async {
+                    if let Ok(mut cli) =
+                        Client::connect_tls(ep, Arc::clone(&client_tls), "localhost").await
+                        && let Ok(Some(v)) = cli.get(b"raft/mtls").await
+                        && v.value.as_ref() == b"ok"
+                    {
+                        Some(())
+                    } else {
+                        None
+                    }
+                },
+            )
+            .await;
         }
     });
 
