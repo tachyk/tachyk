@@ -6,6 +6,7 @@
 
 - **Breaking: `io_uring` is off by default.** The WAL uses `pwrite+fdatasync` after the upgrade. To keep the previous backend, start the server with `--enable-io-uring` or set `TACHYK_ENABLE_IO_URING=true` (Terraform: `enable_io_uring = true`). `--disable-io-uring` remains accepted.
 - **Breaking when enabled: host firewall.** `tachyk serve --host-firewall` installs a default-deny inbound nftables firewall. It is off unless enabled. Before enabling it, verify the SSH port and add any new joining nodes and other clients to `--host-firewall-peers`. See [Host Firewall](kernel-security.md#host-firewall).
+
 ## Breaking security defaults
 
 Before upgrading to v0.6.0 or a newer development build from main, check workloads against the new defaults: Pod Security Admission `restricted`, `hostUsers: false` where supported, and audit logging enabled. Migration options are listed in [Secure Product Defaults](security/secure-defaults.md#breaking-changes-when-upgrading).
