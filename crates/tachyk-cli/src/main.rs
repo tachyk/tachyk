@@ -2461,7 +2461,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let advertised_ip = tachyk_agent::detect_node_ip();
                 let join_port = listen.rsplit_once(':').map(|(_, p)| p).unwrap_or("7443");
-                println!("tachyk k8s HTTP(S)/JSON shim listening on {k8s_scheme}://{k8s_addr}");
+                // Bind before reporting so the message names the port the kernel assigned
+                // when `--k8s-http` requests port 0, and so a bind failure stops startup.
+                let k8s_listener = tokio::net::TcpListener::bind(k8s_addr)
+                    .await
+                    .map_err(|e| format!("failed to bind --k8s-http {k8s_addr}: {e}"))?;
+                let k8s_bound = k8s_listener.local_addr().unwrap_or(k8s_addr);
+                println!("tachyk k8s HTTP(S)/JSON shim listening on {k8s_scheme}://{k8s_bound}");
                 if has_configured_tokens {
                     println!(
                         "Join worker node: tachyk join --url {advertised_ip}:{join_port} --token <configured-token>"
@@ -2493,15 +2499,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
                 bg_tasks.push(tokio::spawn(async move {
-                    if let Err(e) = tachyk_compat::http_shim::serve_k8s_http_shim_with_config(
-                        k8s_addr,
-                        st_k8s,
-                        k8s_cfg,
-                        async move {
-                            let _ = rx_k8s.recv().await;
-                        },
-                    )
-                    .await
+                    if let Err(e) =
+                        tachyk_compat::http_shim::serve_k8s_http_on_listener_with_config(
+                            k8s_listener,
+                            st_k8s,
+                            k8s_cfg,
+                            async move {
+                                let _ = rx_k8s.recv().await;
+                            },
+                        )
+                        .await
                     {
                         eprintln!("k8s-http server error: {e}");
                     }

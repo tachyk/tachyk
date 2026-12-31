@@ -1119,7 +1119,15 @@ mod tests {
         };
         let batch = render_nftables_batch(&reg.snapshot(), &cfg);
         assert_eq!(batch.len() % 4, 0);
-        // Must contain BATCH_BEGIN, NEWTABLE, 3 base chains, masquerade, 4 DNS DNAT, 2 ClusterIP DNAT, 2 NodePort DNAT, BATCH_END = 15 messages
+        // Must contain BATCH_BEGIN, NEWTABLE, 3 base chains, masquerade, 4 DNS DNAT per DNS
+        // redirect IP, 2 ClusterIP DNAT, 2 NodePort DNAT, BATCH_END. The DNS redirect IPs are
+        // the cluster DNS IP plus the host's tachyk-br0 address when that bridge exists, so the
+        // expected count depends on the host and is computed the same way as the renderer.
+        let dns_ips = collect_dns_redirect_ips(
+            cfg.cluster_dns_ip,
+            discover_interface_ipv4(POD_BRIDGE_IFACE),
+        );
+        let expected = 11 + 4 * dns_ips.len();
         let mut offset = 0usize;
         let mut count = 0usize;
         while offset + crate::netlink::NLMSG_HDRLEN <= batch.len() {
@@ -1129,6 +1137,6 @@ mod tests {
             offset += crate::netlink::nlmsg_align(len);
         }
         assert_eq!(offset, batch.len());
-        assert_eq!(count, 15);
+        assert_eq!(count, expected);
     }
 }

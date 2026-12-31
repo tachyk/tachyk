@@ -2,7 +2,6 @@
 
 use serde_json::Value;
 use std::fs;
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
@@ -10,14 +9,6 @@ use tempfile::TempDir;
 
 fn tachyk_bin() -> &'static str {
     env!("CARGO_BIN_EXE_tachyk")
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn chmod(p: &Path, mode: u32) {
@@ -37,44 +28,70 @@ impl Drop for Server {
 }
 
 fn start(data_dir: &Path, cwd: &Path, extra: &[&str]) -> Server {
-    let listen = free_port();
-    let k8s_port = free_port();
     let mut cmd = Command::new(tachyk_bin());
     cmd.arg("--data-dir")
         .arg(data_dir)
         .arg("serve")
         .arg("--listen")
-        .arg(format!("127.0.0.1:{listen}"))
+        .arg("127.0.0.1:0")
         .arg("--k8s-http")
-        .arg(format!("127.0.0.1:{k8s_port}"))
+        .arg("127.0.0.1:0")
         .arg("--insecure-cleartext-http")
         .args(extra)
         .current_dir(cwd)
         .env_remove("TACHYK_DATA_DIR")
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let child = cmd.spawn().expect("start tachyk serve");
-    let mut server = Server { child, k8s_port };
-    for _ in 0..100 {
-        if std::net::TcpStream::connect(("127.0.0.1", k8s_port)).is_ok() {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            return server;
+    let mut child = cmd.spawn().expect("start tachyk serve");
+    // The server binds `--k8s-http 127.0.0.1:0`, so the kernel assigns a free port
+    // atomically and no other process can take it between allocation and bind. It
+    // reports the assigned port on stdout, which stays readable when a hardened
+    // server hides its /proc entries.
+    let stdout = child.stdout.take().expect("server stdout");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        const MARKER: &str = "k8s HTTP(S)/JSON shim listening on http://";
+        let mut reader = std::io::BufReader::new(stdout);
+        for line in (&mut reader).lines().map_while(Result::ok) {
+            if let Some(addr) = line.split(MARKER).nth(1)
+                && let Some((_, port)) = addr.trim().rsplit_once(':')
+                && let Ok(port) = port.parse::<u16>()
+                && port != 0
+            {
+                let _ = tx.send(port);
+                // Keep draining stdout until the server exits so later writes never hit a closed pipe.
+                for _ in reader.lines() {}
+                break;
+            }
         }
-        if let Ok(Some(status)) = server.child.try_wait() {
-            panic!("tachyk serve exited early: {status}");
+    });
+    let mut server = Server { child, k8s_port: 0 };
+    match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(port) => {
+            server.k8s_port = port;
+            server
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        Err(_) => {
+            if let Ok(Some(status)) = server.child.try_wait() {
+                panic!("tachyk serve exited early: {status}");
+            }
+            panic!("tachyk serve did not report its Kubernetes API listener");
+        }
     }
-    panic!("tachyk serve did not open port {k8s_port}");
 }
 
-fn doctor(data_dir: &Path, cwd: &Path, extra: &[&str]) -> Output {
+fn doctor(data_dir: &Path, cwd: &Path, k8s_port: u16, extra: &[&str]) -> Output {
     Command::new(tachyk_bin())
         .arg("doctor")
         .arg("--profile")
         .arg("hardening")
         .arg("--data-dir")
         .arg(data_dir)
+        // `--k8s-http` on the serve command line names port 0, so point doctor at the
+        // port the kernel actually assigned to this server.
+        .arg("--api")
+        .arg(format!("http://127.0.0.1:{k8s_port}"))
         .args(extra)
         .current_dir(cwd)
         .env_remove("TACHYK_DATA_DIR")
@@ -145,7 +162,7 @@ fn default_local_install_fails_critical_rules() {
     let server = start(&data, tmp.path(), &[]);
     create_secret(server.k8s_port, None);
 
-    let out = doctor(&data, tmp.path(), &["--format", "json"]);
+    let out = doctor(&data, tmp.path(), server.k8s_port, &["--format", "json"]);
     assert_eq!(out.status.code(), Some(1), "default install must exit 1");
     let r = report(&out);
     assert_eq!(r["profile"], "hardening");
@@ -220,7 +237,7 @@ fn hardened_local_install_passes_critical_rules() {
     );
     create_secret(server.k8s_port, Some("hardening-e2e-token"));
 
-    let out = doctor(&data, tmp.path(), &["--format", "json"]);
+    let out = doctor(&data, tmp.path(), server.k8s_port, &["--format", "json"]);
     let r = report(&out);
     for id in CRITICAL {
         assert_eq!(
@@ -249,16 +266,16 @@ fn hardened_local_install_passes_critical_rules() {
     assert!(enc.contains("with encryption envelope: 1"), "{enc}");
 
     // Warnings do not fail by default, but --fail-on warn turns them into exit code 2.
-    let warn = doctor(&data, tmp.path(), &["--fail-on", "warn"]);
+    let warn = doctor(&data, tmp.path(), server.k8s_port, &["--fail-on", "warn"]);
     if r["summary"]["warn"].as_u64().unwrap() > 0 {
         assert_eq!(warn.status.code(), Some(2));
     }
-    let none = doctor(&data, tmp.path(), &["--fail-on", "none"]);
+    let none = doctor(&data, tmp.path(), server.k8s_port, &["--fail-on", "none"]);
     assert_eq!(none.status.code(), Some(0));
 
     // The static token never appears in any output format.
     for format in ["text", "json", "sarif"] {
-        let o = doctor(&data, tmp.path(), &["--format", format]);
+        let o = doctor(&data, tmp.path(), server.k8s_port, &["--format", format]);
         let text = String::from_utf8_lossy(&o.stdout);
         assert!(
             !text.contains("hardening-e2e-token"),
@@ -266,12 +283,17 @@ fn hardened_local_install_passes_critical_rules() {
         );
         assert!(!text.contains("==="), "banner decoration in output");
     }
-    let sarif = report(&doctor(&data, tmp.path(), &["--format", "sarif"]));
+    let sarif = report(&doctor(
+        &data,
+        tmp.path(),
+        server.k8s_port,
+        &["--format", "sarif"],
+    ));
     assert_eq!(sarif["version"], "2.1.0");
     let results = sarif["runs"][0]["results"].as_array().unwrap();
     assert_eq!(results.len(), r["findings"].as_array().unwrap().len());
 
-    let text = doctor(&data, tmp.path(), &[]);
+    let text = doctor(&data, tmp.path(), server.k8s_port, &[]);
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(text.contains("profile hardening"));
     assert!(text.contains("tachyk equivalent"));
@@ -299,7 +321,7 @@ fn weakened_hardened_install_fails_again() {
     // RBAC enabled but no tokens or OIDC: client-supplied identity headers are trusted.
     let _server = start(&data, tmp.path(), &["--rbac"]);
     chmod(&pki.join("ca.key"), 0o644);
-    let out = doctor(&data, tmp.path(), &["--format", "json"]);
+    let out = doctor(&data, tmp.path(), _server.k8s_port, &["--format", "json"]);
     assert_eq!(out.status.code(), Some(1));
     let r = report(&out);
     assert_eq!(status(&r, "hardening.auth.rbac"), "pass");
@@ -336,7 +358,7 @@ fn insecure_plaintext_secrets_fails_doctor_check() {
     fs::create_dir_all(&data).unwrap();
     let server = start(&data, tmp.path(), &["--insecure-plaintext-secrets"]);
     create_secret(server.k8s_port, None);
-    let out = doctor(&data, tmp.path(), &["--format", "json"]);
+    let out = doctor(&data, tmp.path(), server.k8s_port, &["--format", "json"]);
     assert_eq!(out.status.code(), Some(1));
     let r = report(&out);
     assert_eq!(
