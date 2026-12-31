@@ -1616,6 +1616,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let mut raft_shutdown_tx: Option<tokio::sync::oneshot::Sender<()>> = None;
             let mut raft_for_brake: Option<Arc<tachyk_raft::RaftNode>> = None;
             let mut raft_handle: Option<tokio::task::JoinHandle<()>> = None;
+            let mut raft_exit_rx: Option<tokio::sync::oneshot::Receiver<String>> = None;
             let cert_poll_ms: u64 = std::env::var("TACHYK_CERT_POLL_MS")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
@@ -1778,14 +1779,40 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 raft.set_io_uring_net(io_uring_net_reactor.clone());
                 raft.attach_store_replicator(false);
                 active_raft = Some(Arc::clone(&raft));
+                let raft_listener = raft.bind_listener().map_err(|e| {
+                    let kind = match &e {
+                        tachyk_raft::RaftError::Io(io) => io.kind(),
+                        _ => std::io::ErrorKind::Other,
+                    };
+                    std::io::Error::new(kind, format!("cannot bind Raft listener on {raddr}: {e}"))
+                })?;
                 let (rtx, rrx) = tokio::sync::oneshot::channel::<()>();
+                let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<String>();
+                raft_exit_rx = Some(exit_rx);
                 let raft_bg = Arc::clone(&raft);
                 let rh = tokio::spawn(async move {
-                    let _ = raft_bg
-                        .run(async {
+                    // Report every exit, including panics and cancellation.
+                    struct ReportExit(Option<tokio::sync::oneshot::Sender<String>>);
+                    impl Drop for ReportExit {
+                        fn drop(&mut self) {
+                            if let Some(tx) = self.0.take() {
+                                let _ = tx.send("Raft task terminated unexpectedly".to_string());
+                            }
+                        }
+                    }
+                    let mut report = ReportExit(Some(exit_tx));
+                    let result = raft_bg
+                        .run_with_listener(raft_listener, async {
                             let _ = rrx.await;
                         })
                         .await;
+                    let message = match result {
+                        Ok(()) => "Raft task stopped unexpectedly".to_string(),
+                        Err(e) => format!("Raft task failed: {e}"),
+                    };
+                    if let Some(tx) = report.0.take() {
+                        let _ = tx.send(message);
+                    }
                 });
                 raft_shutdown_tx = Some(rtx);
                 raft_handle = Some(rh);
@@ -2587,9 +2614,27 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = stop_tx_sig.send(());
             });
 
+            let raft_failure = Arc::new(std::sync::Mutex::new(None::<String>));
+            let reported_failure = Arc::clone(&raft_failure);
             server
                 .serve(async move {
-                    let _ = rx_srv.recv().await;
+                    tokio::select! {
+                        biased;
+                        failure = async move {
+                            match raft_exit_rx {
+                                Some(rx) => rx.await.unwrap_or_else(|_| {
+                                    "Raft task terminated unexpectedly".to_string()
+                                }),
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            let mut slot = reported_failure
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            *slot = Some(failure);
+                        }
+                        _ = rx_srv.recv() => {}
+                    }
                 })
                 .await?;
             let _ = stop_tx.send(());
@@ -2601,6 +2646,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(h) = raft_handle {
                 let _ = h.await;
+            }
+            let failure = raft_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(failure) = failure {
+                return Err(failure.into());
             }
             return Ok(());
         }

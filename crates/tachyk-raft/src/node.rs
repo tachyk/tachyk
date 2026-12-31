@@ -116,6 +116,9 @@ pub struct RaftNode {
     require_peer_tls: AtomicBool,
 }
 
+/// A Raft peer listener bound before the server starts serving clients.
+pub struct RaftListener(tokio::net::TcpListener);
+
 enum BatchFate {
     Committed(Vec<(u64, u64)>),
     LeadershipLost(Option<NodeId>),
@@ -682,13 +685,32 @@ impl RaftNode {
         }
     }
 
+    /// Binds the Raft peer listener so startup can fail before the client API is exposed.
+    pub fn bind_listener(&self) -> Result<RaftListener, RaftError> {
+        let (listener, _) = kernel_tune::bind_tuned_tcp_listener(self.cfg.raft_addr, false)?;
+        Ok(RaftListener(listener))
+    }
+
     /// Runs the Raft RPC listener, election/heartbeat loop, and batched leader replication loop
     /// until `shutdown` resolves.
     pub async fn run<F>(self: Arc<Self>, shutdown: F) -> Result<(), RaftError>
     where
         F: Future<Output = ()>,
     {
-        let (listener, _) = kernel_tune::bind_tuned_tcp_listener(self.cfg.raft_addr, false)?;
+        let listener = self.bind_listener()?;
+        self.run_with_listener(listener, shutdown).await
+    }
+
+    /// Runs Raft on a listener previously bound by [`Self::bind_listener`].
+    pub async fn run_with_listener<F>(
+        self: Arc<Self>,
+        listener: RaftListener,
+        shutdown: F,
+    ) -> Result<(), RaftError>
+    where
+        F: Future<Output = ()>,
+    {
+        let RaftListener(listener) = listener;
         let (stop_tx, _) = tokio::sync::broadcast::channel::<()>(1);
 
         // 1. Peer RPC server task

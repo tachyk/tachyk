@@ -54,6 +54,17 @@
     - The leader reports a peer as `up` when it has recently received a response from that peer. Followers periodically probe their peers with read-only PreVote requests, which older releases also understand, so the status is accurate from any node. A peer is reported as `down` when no recent contact has been recorded (within `2 * election_timeout_max`, 600 ms by default). These probes do not affect elections, replication, or leader leases.
   - `tachyk bench-raft --addrs <addr1,addr2,addr3> [--write-ops 4000] [--read-ops 40000] [--threads 8]`
 
+`tachyk serve` binds the Raft peer address before binding the client API. If the
+Raft address cannot be bound, the server exits with an error instead of starting
+a node that cannot communicate with its peers. If the Raft task stops
+unexpectedly while the server is running, the server also shuts down and returns
+an error, allowing a service manager to restart it.
+
+Before binding, the server checks the configured Raft peer transport. A
+multi-member cluster without mutual TLS still refuses to start unless
+`--insecure-raft-plaintext` is explicitly set. A bind failure never causes the
+server to use another address or change its peer transport.
+
 ## 6. Verification
 
 - Multi-node E2E and hardening tests in `crates/tachyk-raft/tests/raft_e2e.rs` and `crates/tachyk-cli/tests/cli_e2e.rs`: 3-node election/replication, leader `SIGKILL` failover under active load, `InstallSnapshot` catch-up, minority partition rejection and heal convergence, and live `add_voter`/`remove_voter` membership changes.

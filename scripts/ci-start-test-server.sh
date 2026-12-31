@@ -14,18 +14,8 @@ shift
 mkdir -p "$dir"
 rm -f -- "$dir/serve.pid"
 
-# Print the inodes of all TCP sockets listening on the given port.
-listeners() {
-  local hex
-  printf -v hex '%04X' "$1"
-  local files=(/proc/net/tcp)
-  if [ -r /proc/net/tcp6 ]; then
-    files+=(/proc/net/tcp6)
-  fi
-  awk -v suffix=":$hex" \
-    'FNR > 1 && $4 == "0A" && substr($2, length($2) - 4) == suffix { print $10 }' \
-    "${files[@]}"
-}
+# shellcheck source=scripts/test-server-ports.sh
+. "$(dirname "${BASH_SOURCE[0]}")/test-server-ports.sh"
 
 # Succeed only if this process owns every listener on the port. This prevents
 # a health check from accepting a server started by another job on the host.
@@ -61,13 +51,9 @@ trap stop_server EXIT
 trap 'exit 1' HUP INT TERM
 
 for attempt in $(seq 1 10); do
-  # Stay below the default Linux ephemeral port range and avoid the fixed
-  # ports used by older versions of these workflows.
-  native=$((20000 + RANDOM % 10000))
-  http=$((20000 + RANDOM % 10000))
-  while [ "$http" -eq "$native" ]; do
-    http=$((20000 + RANDOM % 10000))
-  done
+  select_test_server_ports 2
+  native="${test_server_ports[0]}"
+  http="${test_server_ports[1]}"
   if [ -n "$(listeners "$native")" ] || [ -n "$(listeners "$http")" ]; then
     continue
   fi
