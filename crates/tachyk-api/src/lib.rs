@@ -1471,8 +1471,29 @@ pub struct Client {
     wire_buf: BytesMut,
 }
 
+static DEFAULT_CLIENT_TLS: std::sync::RwLock<Option<(Arc<rustls::ClientConfig>, String)>> =
+    std::sync::RwLock::new(None);
+
+/// Configures the process-wide default TLS 1.3 mTLS client configuration used by
+/// `Client::connect` for TCP endpoints (e.g. when `--tls-ca`, `--tls-cert`, and
+/// `--tls-key` are passed to `tachyk agent`, `tachyk net`, or other client commands).
+pub fn set_default_client_tls(cfg: Option<(Arc<rustls::ClientConfig>, String)>) {
+    if let Ok(mut guard) = DEFAULT_CLIENT_TLS.write() {
+        *guard = cfg;
+    }
+}
+
+fn default_client_tls() -> Option<(Arc<rustls::ClientConfig>, String)> {
+    DEFAULT_CLIENT_TLS.read().ok().and_then(|g| g.clone())
+}
+
 impl Client {
     pub async fn connect(endpoint: &Endpoint) -> Result<Self, ApiError> {
+        if matches!(endpoint, Endpoint::Tcp(_))
+            && let Some((tls_cfg, server_name)) = default_client_tls()
+        {
+            return Self::connect_tls(endpoint, tls_cfg, &server_name).await;
+        }
         let stream = match endpoint {
             Endpoint::Tcp(addr) => {
                 let s = TcpStream::connect(addr).await?;

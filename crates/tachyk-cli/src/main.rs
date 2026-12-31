@@ -1327,6 +1327,40 @@ async fn send_membership_rpc(
 }
 
 async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let _client_cert_rotator = match &cli.command {
+        Commands::Agent { .. }
+        | Commands::BenchAgent { .. }
+        | Commands::Net { .. }
+        | Commands::Svc { .. }
+        | Commands::Get { .. }
+        | Commands::Put { .. }
+        | Commands::Delete { .. }
+        | Commands::List { .. }
+        | Commands::Watch { .. }
+        | Commands::Node { .. }
+        | Commands::Pod { .. }
+        | Commands::Deploy { .. }
+        | Commands::Apply { .. } => match (&cli.tls_ca, &cli.tls_cert, &cli.tls_key) {
+            (Some(ca), Some(cert), Some(key)) => {
+                let (cfg, resolver) =
+                    tachyk_security::build_reloadable_client_tls_config(ca, cert, key)?;
+                let rotator = tachyk_security::CertRotator::spawn(
+                    resolver,
+                    std::time::Duration::from_secs(30),
+                    None,
+                );
+                tachyk_api::set_default_client_tls(Some((cfg, cli.tls_server_name.clone())));
+                Some(rotator)
+            }
+            (None, None, None) => None,
+            _ => {
+                return Err(
+                    "mTLS client connections require --tls-ca, --tls-cert, and --tls-key".into(),
+                );
+            }
+        },
+        _ => None,
+    };
     match cli.command {
         Commands::Serve {
             listen,
