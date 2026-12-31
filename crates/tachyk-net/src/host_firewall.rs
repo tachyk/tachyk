@@ -103,15 +103,7 @@ pub fn render_host_firewall_nftables_rules(cfg: &HostFirewallConfig) -> String {
     if !public.is_empty() {
         out.push_str(&format!("    tcp dport {{ {public} }} accept\n"));
     }
-    let ssh = port_list(&cfg.ssh_tcp_ports);
-    if !ssh.is_empty() {
-        out.push_str(&format!("    tcp dport {{ {ssh} }} accept\n"));
-    }
-    if let Some((start, end)) = cfg.node_port_range {
-        let (start, end) = (start.min(end), start.max(end));
-        out.push_str(&format!("    tcp dport {start}-{end} accept\n"));
-        out.push_str(&format!("    udp dport {start}-{end} accept\n"));
-    }
+    // SSH and NodePort settings cannot expose cluster-internal ports to non-peers.
     let mut tcp_peer: Vec<String> = Vec::new();
     let peer_ports = port_list(&cfg.peer_tcp_ports);
     if !peer_ports.is_empty() {
@@ -128,6 +120,7 @@ pub fn render_host_firewall_nftables_rules(cfg: &HostFirewallConfig) -> String {
         out.push_str(&format!(
             "    tcp dport {{ {list} }} ip6 saddr @cluster_peers_v6 accept\n"
         ));
+        out.push_str(&format!("    tcp dport {{ {list} }} counter drop\n"));
     }
     let udp_peer = port_list(&cfg.peer_udp_ports);
     if !udp_peer.is_empty() {
@@ -137,6 +130,16 @@ pub fn render_host_firewall_nftables_rules(cfg: &HostFirewallConfig) -> String {
         out.push_str(&format!(
             "    udp dport {{ {udp_peer} }} ip6 saddr @cluster_peers_v6 accept\n"
         ));
+        out.push_str(&format!("    udp dport {{ {udp_peer} }} counter drop\n"));
+    }
+    let ssh = port_list(&cfg.ssh_tcp_ports);
+    if !ssh.is_empty() {
+        out.push_str(&format!("    tcp dport {{ {ssh} }} accept\n"));
+    }
+    if let Some((start, end)) = cfg.node_port_range {
+        let (start, end) = (start.min(end), start.max(end));
+        out.push_str(&format!("    tcp dport {start}-{end} accept\n"));
+        out.push_str(&format!("    udp dport {start}-{end} accept\n"));
     }
     out.push_str("    counter drop\n  }\n}\n");
     out
@@ -281,6 +284,31 @@ mod host_firewall_tests {
     }
 
     #[test]
+    fn overlapping_ssh_and_nodeports_do_not_expose_cluster_ports() {
+        let cfg = HostFirewallConfig {
+            ssh_tcp_ports: vec![22, 7443],
+            node_port_range: Some((7500, 51821)),
+            cluster_peers: vec!["10.0.0.2".parse().unwrap()],
+            ..Default::default()
+        };
+        let rules = render_host_firewall_nftables_rules(&cfg);
+        let pos = |text: &str| {
+            rules
+                .find(text)
+                .unwrap_or_else(|| panic!("missing {text}: {rules}"))
+        };
+        let tcp_deny = pos("tcp dport { 7443, 7500-7599 } counter drop");
+        let udp_deny = pos("udp dport { 51820, 51821 } counter drop");
+        assert!(pos("ip saddr @cluster_peers_v4 accept") < tcp_deny);
+        assert!(pos("tcp dport { 7443, 7500-7599 } ip6 saddr @cluster_peers_v6 accept") < tcp_deny);
+        assert!(pos("udp dport { 51820, 51821 } ip saddr @cluster_peers_v4 accept") < udp_deny);
+        assert!(tcp_deny < pos("tcp dport { 22, 7443 } accept"));
+        assert!(tcp_deny < pos("tcp dport 7500-51821 accept"));
+        assert!(udp_deny < pos("udp dport 7500-51821 accept"));
+        assert!(pos("tcp dport { 6443 } accept") < tcp_deny);
+    }
+
+    #[test]
     fn empty_peer_set_drops_all_cluster_port_traffic_from_remote_hosts() {
         let rules = render_host_firewall_nftables_rules(&HostFirewallConfig::default());
         assert!(!rules.contains("elements ="), "{rules}");
@@ -324,4 +352,43 @@ mod host_firewall_tests {
         let rendered: Vec<String> = peers.iter().map(ToString::to_string).collect();
         assert_eq!(rendered, vec!["10.0.0.1", "10.0.0.2", "10.0.0.4"]);
     }
+}
+
+/// Resolves the `nft` executable from PATH for the Landlock allowlist.
+pub fn host_firewall_landlock_paths() -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join("nft");
+            if candidate.is_file() {
+                if let Ok(canonical) = candidate.canonicalize() {
+                    paths.push(canonical);
+                }
+                paths.push(candidate);
+                break;
+            }
+        }
+    }
+    for p in [
+        "/lib",
+        "/lib64",
+        "/usr/lib",
+        "/usr/lib64",
+        "/etc/ld.so.cache",
+        "/etc/localtime",
+        "/etc/hosts",
+        "/etc/protocols",
+        "/usr/share/nftables",
+    ] {
+        let p = std::path::PathBuf::from(p);
+        if let Ok(canonical) = p.canonicalize() {
+            if !paths.contains(&canonical) {
+                paths.push(canonical);
+            }
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+    }
+    paths
 }

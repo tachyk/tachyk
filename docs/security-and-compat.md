@@ -116,3 +116,7 @@ For isolated Cells, pass `--cell <name>` to `tachyk cert rotate-ca start|status|
 Verification: in a test rotation on a 3-node mTLS cluster under load, 34 requests completed with 0 errors. CI for this change ran 860 tests with 0 failures (7 ignored).
 
 Terraform and OpenTofu: on clusters deployed with [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk), CA rotation is a manual operation and adds no module variables. Run it on a control-plane node that holds the local CA key. If the module supplies its own certificates through `tls_ca_pem`, `tls_server_cert_pem`, and `tls_client_cert_pem`, update those values as well so that new nodes receive the current certificates.
+
+## Linux kernel security and host firewall
+
+`tachyk serve` and `tachyk agent` support `--strict-kernel` and `--apply-kernel-sysctls`. The `io_uring` WAL backend is off by default. `tachyk serve --host-firewall` enables the default-deny nftables host firewall. See [Linux Kernel Security Hardening](kernel-security.md).

@@ -1,0 +1,30 @@
+tachyk serve listening on 127.0.0.1:17601 (data_dir=/tmp/tk-wal-on, raft=None, scheduler=false, durable_bindings=false, wal=io_uring, io_uring_net=tokio_epoll, fallocate=true, reuseport=true, quickack=true, timerslack=true, mlock=false, fips=false, ktls=off)
+--- WAL io_uring=ON ---
+tachyk remote bench | endpoint=127.0.0.1:17601 | ops=10000 | threads=4 | value_size=256B | durable_ops=4000
+
+Benchmark                                   Ops   Throughput   p50 (µs)   p95 (µs)   p99 (µs)  Time (s)
+-------------------------------------------------------------------------------------------------------
+remote_read (1T)                          10000      17535/s      55.20      89.29     126.50     0.570
+remote_read (MT)                          10000     109976/s      23.84      64.98     200.76     0.091
+remote_hot_write_async (1T)               10000      22532/s      42.88      66.50      85.48     0.444
+remote_hot_write_async (MT)               10000      71709/s      45.36     113.47     200.74     0.139
+remote_durable_write (1T)                  1000       8756/s     100.40     154.32     543.57     0.114
+remote_durable_write (MT)                  4000      35070/s     106.13     175.44     224.91     0.114
+remote_list_prefix (100/10k)               1000      13386/s      71.39      95.23     113.96     0.075
+
+Server summary: live_keys=10000 revision=35001 durable_rev=35001 wal_bytes=10815321
+tachyk serve listening on 127.0.0.1:17602 (data_dir=/tmp/tk-wal-off, raft=None, scheduler=false, durable_bindings=false, wal=pwrite_fdatasync, io_uring_net=tokio_epoll, fallocate=true, reuseport=true, quickack=true, timerslack=true, mlock=false, fips=false, ktls=off)
+--- WAL io_uring=OFF ---
+tachyk remote bench | endpoint=127.0.0.1:17602 | ops=10000 | threads=4 | value_size=256B | durable_ops=4000
+
+Benchmark                                   Ops   Throughput   p50 (µs)   p95 (µs)   p99 (µs)  Time (s)
+-------------------------------------------------------------------------------------------------------
+remote_read (1T)                          10000      14295/s      66.76     101.59     135.09     0.700
+remote_read (MT)                          10000      97866/s      28.82      79.77     144.88     0.102
+remote_hot_write_async (1T)               10000      22260/s      40.31      66.15      85.76     0.449
+remote_hot_write_async (MT)               10000     111544/s      23.03      75.48     176.22     0.090
+remote_durable_write (1T)                  1000      18955/s      47.87      82.59     100.57     0.053
+remote_durable_write (MT)                  4000      46567/s      81.19     137.38     176.97     0.086
+remote_list_prefix (100/10k)               1000      12219/s      79.43     114.96     149.82     0.082
+
+Server summary: live_keys=10000 revision=35001 durable_rev=35001 wal_bytes=10815321

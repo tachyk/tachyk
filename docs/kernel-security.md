@@ -7,7 +7,7 @@ tachyk enforces defense-in-depth using Linux kernel security primitives with run
 | Category | Feature | Min Kernel | Detection | tachyk Behavior |
 |---|---|---:|---|---|
 | **LSM** | Landlock FS (ABI v1–v3, v5) | 5.13–6.10 | `landlock_create_ruleset(VERSION)` | Filesystem allowlists for `serve`, `agent`, and workloads |
-| **LSM** | Landlock Network TCP bind/connect (ABI v4+) | 6.7 | ABI version >= 4 | `LandlockPolicy::with_network_ports` restricts TCP bind/connect |
+| **LSM** | Landlock Network TCP bind/connect (ABI v4+) | 6.7 | ABI version >= 4 | Optional library API `LandlockPolicy::with_network_ports` restricts TCP bind/connect; disabled in the default policies |
 | **LSM** | Landlock IPC Scoping (ABI v6+) | 6.12 | ABI version >= 6 | Scopes abstract UNIX sockets and signals by default |
 | **LSM** | Seccomp-BPF + `user_notif` | 3.5 / 5.0 | `PR_GET_SECCOMP`, `SECCOMP_GET_ACTION_AVAIL` | Per-component profiles blocking `ptrace`, `bpf`, `init_module`, `kexec`, and `io_uring_*` |
 | **LSM** | BPF-LSM, AppArmor, SELinux, Yama, IPE, Lockdown | 2.6–6.12 | `/sys/kernel/security/*`, `/proc/sys/kernel/yama/*` | Probed by `tachyk doctor`; Yama `ptrace_scope >= 1` required by `--strict-kernel` |
@@ -18,7 +18,7 @@ tachyk enforces defense-in-depth using Linux kernel security primitives with run
 | **Process** | `openat2(2)` (`RESOLVE_BENEATH \| RESOLVE_NO_SYMLINKS \| RESOLVE_NO_MAGICLINKS`) | 5.6 | `SYS_openat2` | Enforced in volume `subPath` resolution to eliminate TOCTOU symlink escapes |
 | **Process** | `pidfd_open(2)`, `close_range(2)`, `O_CLOEXEC` | 5.3 / 5.9 | `SYS_pidfd_open`, `SYS_close_range` | Race-free process tracking and descriptor hygiene in node agent |
 | **Namespaces** | User namespaces, idmapped mounts, cgroup v2, time ns, masked `/proc` | 3.8–5.12 | `/proc/self/ns/*`, `/sys/fs/cgroup` | Masks `/proc/kcore`, `/proc/keys`, `/proc/sched_debug`, etc., and remounts `/proc/sys` and `/sys/firmware` read-only |
-| **Integrity** | `fs-verity`/`composefs`, `dm-verity`, IMA/EVM, TPM 2.0, UEFI Secure Boot | 3.4–6.6 | `FS_IOC_MEASURE_VERITY`, `/dev/tpmrm0`, EFI vars | Image blob `fs-verity` enforced in `composefs`; host posture reported in `tachyk doctor` |
+| **Integrity** | `fs-verity`/`composefs`, `dm-verity`, IMA/EVM, TPM 2.0, UEFI Secure Boot | 3.4–6.6 | `FS_IOC_MEASURE_VERITY`, `/dev/tpmrm0`, EFI vars | Image blob `fs-verity` used by `composefs` when supported; host posture reported in `tachyk doctor` |
 | **Network** | nftables default-deny host firewall, WireGuard, kTLS | 3.13 / 5.6 / 4.13 | Netlink, `/sys/module/wireguard`, `KtlsCapabilities` | `render_host_firewall_nftables_rules` generates `inet tachyk_host_fw` default-deny inbound policy |
 
 ## Kernel Hardening Sysctls
@@ -67,10 +67,14 @@ Live A/B benchmark on Hetzner `cx23` (2 vCPU, 4 GiB RAM, Debian 13, Linux `6.12.
 | Kubernetes-compatible API (TCP 6443) | Open to every source |
 | SSH (TCP 22 by default) | Configurable with `--host-firewall-ssh-ports` (comma-separated ports, or `off`) |
 | NodePort range (TCP/UDP 30000-32767 by default) | Configurable with `--host-firewall-node-ports` (`START-END`, or `off`) |
-| Native API (TCP 7443 and the `--listen` port), Raft (TCP 7500-7599), WireGuard (UDP 51820) and the WireGuard relay (UDP 51821) | Accepted only from the cluster peer sets |
+| Native API (TCP 7443 and the `--listen` port), Raft (TCP 7500-7599 and a custom `--raft-addr` port), WireGuard (UDP 51820) and the WireGuard relay (UDP 51821) | Accepted only from the cluster peer sets |
 | Everything else | Dropped and counted |
 
 The cluster peer sets `cluster_peers_v4` and `cluster_peers_v6` are maintained from Raft membership (`RaftNode::peers()`), the local listen and Raft addresses, the WireGuard mesh registry, and any addresses given with `--host-firewall-peers`. A background task refreshes the sets every 2 seconds, so members added or removed through membership changes are picked up without a restart. When the peer set is empty, remote hosts cannot reach the peer-only ports.
+
+The peer-only rules take precedence over the SSH and NodePort rules, so overlapping SSH or NodePort configuration cannot expose cluster-internal ports to non-peers. TCP 6443 remains open.
+
+`--host-firewall` applies only to the host running `tachyk serve`; `tachyk agent` on worker nodes does not install this firewall. It filters traffic addressed to the host itself (input hook), not forwarded traffic. It drops other services that listen on the host, such as VXLAN (UDP 4789), DNS (port 53), and a Kubernetes-compatible API or metrics server configured on a custom port. Add the address of a new node with `--host-firewall-peers` before that node joins through port 7443, because the node is not yet in Raft membership or the WireGuard mesh registry. If `--landlock` is also enabled, the server's Landlock policy allows read and execute access to the `nft` binary and its system libraries so that the firewall and its peer updates can run.
 
 The firewall is opt-in because enabling a default-deny input policy on a host that serves other workloads can block unrelated services. Review the allowed ports before enabling it on shared hosts. Remove it with `nft destroy table inet tachyk_host_fw`.
 

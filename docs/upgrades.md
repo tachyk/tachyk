@@ -2,6 +2,11 @@
 
 `tachyk upgrade` performs deterministic, zero-downtime rolling upgrades across control-plane (Raft HA or single-node) and worker nodes with operational pre-flight verification, Cell-aware suspension, SHA-256 artifact verification, atomic staged binary swaps, worker cordon/drain/uncordon, and automatic rollback if any node fails health or quorum checks.
 
+## Changes when upgrading to v0.6.0
+
+- **Breaking: `io_uring` is off by default.** The WAL uses `pwrite+fdatasync` after the upgrade. To keep the previous backend, start the server with `--enable-io-uring` or set `TACHYK_ENABLE_IO_URING=true` (Terraform: `enable_io_uring = true`). `--disable-io-uring` remains accepted.
+- **Breaking when enabled: host firewall.** `tachyk serve --host-firewall` installs a default-deny inbound nftables firewall. It is off unless enabled. Before enabling it, verify the SSH port and add any new joining nodes and other clients to `--host-firewall-peers`. See [Host Firewall](kernel-security.md#host-firewall).
+
 ## Recorded live upgrade
 
 The [live recording on tachyk.dev](https://tachyk.dev/#rolling-upgrade) shows a three-node cluster upgraded from `v0.5.0` to `main` (`6d99f963`) on 2026-12-29. All 7 upgrade steps succeeded. In-cluster load generators recorded 0 failed requests out of 4,538 API requests and 0 out of 4,538 Service requests during the upgrade, and 0 out of 586 requests of each type afterwards. After the upgrade, all 3 nodes reported both peers as up.

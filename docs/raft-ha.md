@@ -31,7 +31,7 @@
 ## 4. Durability & `InstallSnapshot` (`storage.rs`)
 
 - **Hard state (`raft_hard_state.bin`):** Atomic `tmp -> sync_all -> rename -> dir fsync` persistence of `(current_term, voted_for, crc32)` before every vote or term increment.
-- **Shared `WalIoBackend` & pre-zeroed log segments (`raft_log.wal`):** Uses the same `io_uring` / `pwrite+fdatasync` `WalIoBackend` and pre-zeroed segment strategy as `tachyk-wal`, with CRC32 framing and torn-tail truncation on recovery.
+- **Shared `WalIoBackend` & pre-zeroed log segments (`raft_log.wal`):** Uses the same `pwrite+fdatasync` (default) / opt-in `io_uring` `WalIoBackend` and pre-zeroed segment strategy as `tachyk-wal`, with CRC32 framing and torn-tail truncation on recovery.
 - **`InstallSnapshot`:** Brings lagging or fresh followers up to `snapshot_index` atomically before resuming incremental `AppendEntries`.
 
 ## 5. CLI Flags & Subcommands

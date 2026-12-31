@@ -1468,6 +1468,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(p) = &oidc_ca_file {
                     extra_ro.push(p.clone());
                 }
+                if host_firewall {
+                    extra_ro.extend(tachyk_net::host_firewall::host_firewall_landlock_paths());
+                }
                 let mut extra_rw = Vec::new();
                 if let Some(p) = &audit_log
                     && let Some(parent) = p.parent()
@@ -1768,6 +1771,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 let mut peer_tcp_ports = vec![7443];
                 if let Ok(addr) = listen.parse::<std::net::SocketAddr>()
                     && addr.port() != 6443
+                    && !peer_tcp_ports.contains(&addr.port())
+                {
+                    peer_tcp_ports.push(addr.port());
+                }
+                if let Some(addr) = raft_addr
+                    && addr.port() != 6443
+                    && !(7500..=7599).contains(&addr.port())
                     && !peer_tcp_ports.contains(&addr.port())
                 {
                     peer_tcp_ports.push(addr.port());

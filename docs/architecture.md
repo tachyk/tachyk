@@ -41,8 +41,9 @@ flowchart TD
 
 The store keeps current state and MVCC history in memory and notifies watchers
 of changes. A background writer appends changes to the WAL in batches and
-periodically writes snapshots. On Linux it first tries `io_uring` with
-`SQPOLL`, then plain `io_uring`, and finally `pwrite` with `fdatasync`.
+periodically writes snapshots. By default it uses `pwrite` with `fdatasync`.
+With `--enable-io-uring` on Linux, it first tries `io_uring` with `SQPOLL`,
+then plain `io_uring`, and falls back to `pwrite` with `fdatasync`.
 See [Store and WAL](store-and-wal.md), [Secrets Encryption](secrets-encryption.md),
 [Backup and Restore](backup-restore.md), and [Migrations](migrations.md).
 

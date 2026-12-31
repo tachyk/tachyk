@@ -5,7 +5,7 @@
 - Hardware: Hetzner Cloud `cx23` (2 shared vCPU, 4 GiB RAM), location nbg1
 - OS and kernel: Debian 13, Linux `6.12.122+deb13-cloud-amd64`
 - Conditions: single-node `tachyk serve` on loopback, release build, `tachyk bench --addr <endpoint> --ops 10000 --threads 4 --durable-ops 4000`, 256-byte values. One run per mode. `kernel.io_uring_disabled=0` during the WAL comparison so the io_uring backend could start. The network comparison kept the WAL on `pwrite+fdatasync`.
-- Raw logs: `live-debian13.log` and `io-uring-wal-bench.log` in this directory.
+- Raw logs: [live-debian13.log](live-debian13.log) and [io-uring-wal-bench.log](io-uring-wal-bench.log).
 
 ## WAL backend
 

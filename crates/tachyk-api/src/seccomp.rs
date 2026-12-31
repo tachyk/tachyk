@@ -69,7 +69,6 @@ pub struct SeccompEnforcementReport {
     pub reason: Option<String>,
 }
 
-/// Probes whether the running kernel supports `SECCOMP_MODE_FILTER`.
 /// Probes whether the running kernel supports `SECCOMP_RET_USER_NOTIF` (Linux 5.0+).
 pub fn probe_seccomp_user_notif() -> bool {
     #[cfg(all(
@@ -99,6 +98,7 @@ pub fn probe_seccomp_user_notif() -> bool {
     }
 }
 
+/// Probes whether the running kernel supports `SECCOMP_MODE_FILTER`.
 pub fn probe_seccomp_available() -> bool {
     #[cfg(all(
         target_os = "linux",
