@@ -19,7 +19,7 @@ on:
         default: true
 
 permissions:
-  contents: read
+  contents: read # Check out the repository without write access.
 
 concurrency:
   group: conformance-history
@@ -33,8 +33,8 @@ jobs:
     runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     timeout-minutes: 300
     permissions:
-      contents: write
-      pull-requests: write
+      contents: write # Push documentation branches containing updated conformance results.
+      pull-requests: write # Open documentation pull requests when conformance results change.
     env:
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
       RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}

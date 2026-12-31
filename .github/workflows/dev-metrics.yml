@@ -29,7 +29,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: read # Read observability files used to provision monitoring.
   actions: read # Read workflow runs and job results for CI metrics.
   security-events: read # Read open code scanning alerts for security metrics.
 

@@ -10,7 +10,7 @@ on:
     branches: [main]
   workflow_dispatch:
 
-permissions: {}
+permissions: {} # Grant no default permissions; each job declares its own.
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -32,7 +32,7 @@ jobs:
     permissions:
       security-events: write # Upload SARIF to GitHub code scanning.
       id-token: write # Sign results published to api.scorecard.dev.
-      contents: read
+      contents: read # Check out the repository without write access.
 
     steps:
       - name: Checkout code

@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: read # Check out the repository without write access.
 
 env:
   IMAGE: ghcr.io/tachyk/tachyk
@@ -41,10 +41,10 @@ jobs:
     # so they never execute on persistent self-hosted release hosts.
     runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     permissions:
-      contents: read
-      packages: write
-      id-token: write
-      attestations: write
+      contents: read # Check out the repository without write access.
+      packages: write # Publish container images to GitHub Container Registry.
+      id-token: write # Obtain the OIDC identity token for keyless Cosign signing and image provenance.
+      attestations: write # Create GitHub build provenance attestations for container images.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

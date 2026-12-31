@@ -12,7 +12,7 @@ on:
   schedule:
     - cron: '19 7 * * 1'
 
-permissions: {}
+permissions: {} # Grant no default permissions; each job declares its own.
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
@@ -25,10 +25,10 @@ jobs:
     # so they never execute on persistent self-hosted release hosts.
     runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     permissions:
-      actions: read
-      contents: read
-      packages: read
-      security-events: write
+      actions: read # Read GitHub Actions metadata for CodeQL analysis.
+      contents: read # Check out the repository without write access.
+      packages: read # Allow CodeQL to read packages needed for analysis.
+      security-events: write # Upload CodeQL analysis results to GitHub code scanning.
 
     strategy:
       fail-fast: false

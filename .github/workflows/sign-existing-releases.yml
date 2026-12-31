@@ -24,7 +24,7 @@ on:
           - v0.3.0
 
 permissions:
-  contents: read
+  contents: read # Check out the repository without write access.
 
 jobs:
   sign:
@@ -32,9 +32,9 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: write # Upload new signatures and provenance to existing releases.
+      id-token: write # Obtain the OIDC identity token for keyless Cosign signing and release provenance.
+      attestations: write # Create GitHub build provenance attestations for existing release files.
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ inputs.tag }}
