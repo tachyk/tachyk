@@ -12,7 +12,7 @@
 //!   (e.g. `http://127.0.0.1:8428/api/v1/import/prometheus` or `https://<host>/api/v1/import/prometheus`)
 //! - `METRICS_WRITE_USER` / `METRICS_WRITE_PASSWORD`: optional Basic Auth for remote write
 //! - `METRICS_CA_CERT_PEM` / `METRICS_CA_CERT_PATH`: optional PEM CA cert for TLS pinning
-//! - `GRAFANA_URL`: Grafana base URL (e.g. `https://obs.tachyk.dev`)
+//! - `GRAFANA_URL`: HTTPS Grafana base URL (e.g. `https://obs.tachyk.dev`)
 //! - `GRAFANA_TOKEN`: Grafana service account / API bearer token
 
 #[path = "crm_analytics.rs"]
@@ -21,6 +21,8 @@ mod crm;
 mod ext;
 #[path = "github_cache.rs"]
 mod github_cache;
+#[path = "grafana_security.rs"]
+mod grafana;
 
 use base64::Engine;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
@@ -1618,7 +1620,15 @@ async fn run_provision_dashboards(root: &Path, args: &[String]) -> bool {
         return false;
     }
 
-    let client = match build_http_client(None) {
+    let grafana_url = match grafana::validate_url(&grafana_url) {
+        Ok(url) => url,
+        Err(e) => {
+            eprintln!("provision-dashboards: {e}");
+            return false;
+        }
+    };
+    let redact = grafana::Redactor::new(&grafana_url, &token);
+    let client = match grafana::client() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("provision-dashboards: {e}");
@@ -1650,7 +1660,11 @@ async fn run_provision_dashboards(root: &Path, args: &[String]) -> bool {
                 .send()
                 .await;
             if let Err(e) = res {
-                eprintln!("provision-dashboards: failed creating folder {uid}: {e}");
+                eprintln!(
+                    "provision-dashboards: failed creating folder {}: {}",
+                    redact.text(uid),
+                    redact.error(e)
+                );
                 return false;
             }
         }
@@ -1704,8 +1718,9 @@ async fn run_provision_dashboards(root: &Path, args: &[String]) -> bool {
             Ok(r) => r,
             Err(e) => {
                 eprintln!(
-                    "provision-dashboards: POST failed for {}: {e}",
-                    path.display()
+                    "provision-dashboards: POST failed for {}: {}",
+                    path.display(),
+                    redact.error(e)
                 );
                 return false;
             }
@@ -1717,11 +1732,11 @@ async fn run_provision_dashboards(root: &Path, args: &[String]) -> bool {
                 "provision-dashboards: {} returned HTTP {}: {}",
                 path.display(),
                 status.as_u16(),
-                text
+                redact.text(&text)
             );
             return false;
         }
-        println!("provisioned: {} -> {}", path.display(), text);
+        println!("provisioned: {} -> {}", path.display(), redact.text(&text));
     }
     true
 }
