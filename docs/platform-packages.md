@@ -11,8 +11,8 @@ Every built-in package catalog version pins tested Helm chart versions from the 
 | Layer | Component | Notes |
 | --- | --- | --- |
 | Monitoring | `kube-prometheus-stack` + embedded tachyk dashboards | Renders all five dashboards from [`dashboards/`](../dashboards/README.md) as Grafana sidecar ConfigMaps (`grafana_dashboard: "1"`) |
-| Logging | `loki` | SingleBinary default with configurable retention |
-| Policies | `kyverno` + baseline `ClusterPolicy` rules | Disallow privileged containers and require memory limits in `audit` or `enforce` mode |
+| Logging | `loki` | SingleBinary default with configurable retention, filesystem storage, and a pinned TSDB schema |
+| Policies | `kyverno` + baseline `ValidatingPolicy` rules (`policies.kyverno.io/v1`, CEL) | Disallow privileged containers and require memory limits in `audit` or `enforce` mode |
 | Backups (optional) | `velero` | Off by default; enable per fleet or per target with cron schedule and retention days |
 | Ingress & TLS | Built-in tachyk [Gateway API + ACME](gateway-api-acme.md) | Uses `gateway.networking.k8s.io/v1` (`tachyk.dev/gateway-controller`) with automatic ACME TLS; no Traefik or cert-manager defaults |
 | Web UI | tachyk web UI | Optional `HTTPRoute` exposing the tachyk web UI through the platform Gateway |

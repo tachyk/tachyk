@@ -243,10 +243,10 @@ pub enum PolicyEnforcement {
 }
 
 impl PolicyEnforcement {
-    fn kyverno_action(self) -> &'static str {
+    fn kyverno_validation_action(self) -> &'static str {
         match self {
             Self::Audit => "Audit",
-            Self::Enforce => "Enforce",
+            Self::Enforce => "Deny",
         }
     }
 }
@@ -1734,7 +1734,7 @@ fn render_argocd_tree(
                     &t.components.logging.namespace,
                     &t.catalog.logging,
                     &format!(
-                        "          loki:\n            limits_config:\n              retention_period: {}\n          deploymentMode: SingleBinary\n",
+                        "          deploymentMode: SingleBinary\n          loki:\n            limits_config:\n              retention_period: {}\n            storage:\n              type: filesystem\n            schemaConfig:\n              configs:\n                - from: '2024-04-01'\n                  store: tsdb\n                  object_store: filesystem\n                  schema: v13\n                  index:\n                    prefix: index_\n                    period: 24h\n          singleBinary:\n            replicas: 1\n          backend:\n            replicas: 0\n          read:\n            replicas: 0\n          write:\n            replicas: 0\n",
                         t.components.logging.retention
                     ),
                 ),
@@ -1931,7 +1931,7 @@ fn render_flux_tree(
                     "grafana",
                     &t.catalog.logging,
                     &format!(
-                        "    loki:\n    limits_config:\n      retention_period: {}\n  deploymentMode: SingleBinary\n",
+                        "    deploymentMode: SingleBinary\n    loki:\n      limits_config:\n        retention_period: {}\n      storage:\n        type: filesystem\n      schemaConfig:\n        configs:\n          - from: '2024-04-01'\n            store: tsdb\n            object_store: filesystem\n            schema: v13\n            index:\n              prefix: index_\n              period: 24h\n    singleBinary:\n      replicas: 1\n    backend:\n      replicas: 0\n    read:\n      replicas: 0\n    write:\n      replicas: 0\n",
                         t.components.logging.retention
                     ),
                 ),
@@ -2072,22 +2072,29 @@ fn render_shared_manifests(
     if t.components.policies.enabled {
         top_resources.push("policies");
         let pol_dir = format!("{base}/policies");
-        let action = t.components.policies.enforcement.kyverno_action();
+        let action = t
+            .components
+            .policies
+            .enforcement
+            .kyverno_validation_action();
         files.insert(
             format!("{pol_dir}/kustomization.yaml"),
             "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - disallow-privileged.yaml\n  - require-resource-limits.yaml\n".into(),
         );
+        // Kyverno 1.20 (chart 3.10) no longer executes legacy kyverno.io ClusterPolicy
+        // resources and refuses to install or upgrade while they exist, so the baseline
+        // rules are CEL ValidatingPolicy resources (policies.kyverno.io/v1).
         files.insert(
             format!("{pol_dir}/disallow-privileged.yaml"),
             format!(
-                "apiVersion: kyverno.io/v1\nkind: ClusterPolicy\nmetadata:\n  name: tachyk-disallow-privileged\n  labels:\n    tachyk.dev/target: '{}'\n    tachyk.dev/package-version: '{}'\nspec:\n  validationFailureAction: {action}\n  background: true\n  rules:\n    - name: disallow-privileged-containers\n      match:\n        any:\n          - resources:\n              kinds:\n                - Pod\n      validate:\n        message: Privileged containers are not permitted by the tachyk platform baseline.\n        pattern:\n          spec:\n            containers:\n              - =(securityContext):\n                  =(privileged): false\n",
+                "apiVersion: policies.kyverno.io/v1\nkind: ValidatingPolicy\nmetadata:\n  name: tachyk-disallow-privileged\n  labels:\n    tachyk.dev/target: '{}'\n    tachyk.dev/package-version: '{}'\nspec:\n  validationActions:\n    - {action}\n  evaluation:\n    background:\n      enabled: true\n  matchConstraints:\n    resourceRules:\n      - apiGroups: ['']\n        apiVersions: ['v1']\n        operations: ['CREATE', 'UPDATE']\n        resources: ['pods']\n  variables:\n    - name: containers\n      expression: >-\n        object.spec.containers +\n        (has(object.spec.initContainers) ? object.spec.initContainers : []) +\n        (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])\n  validations:\n    - expression: >-\n        variables.containers.all(c,\n        !has(c.securityContext) || !has(c.securityContext.privileged) ||\n        c.securityContext.privileged == false)\n      message: Privileged containers are not permitted by the tachyk platform baseline.\n",
                 t.spec.name, t.package_version,
             ),
         );
         files.insert(
             format!("{pol_dir}/require-resource-limits.yaml"),
             format!(
-                "apiVersion: kyverno.io/v1\nkind: ClusterPolicy\nmetadata:\n  name: tachyk-require-resource-limits\n  labels:\n    tachyk.dev/target: '{}'\n    tachyk.dev/package-version: '{}'\nspec:\n  validationFailureAction: {action}\n  background: true\n  rules:\n    - name: require-cpu-memory-limits\n      match:\n        any:\n          - resources:\n              kinds:\n                - Pod\n      validate:\n        message: Containers should declare CPU and memory limits.\n        pattern:\n          spec:\n            containers:\n              - resources:\n                  limits:\n                    memory: '?*'\n",
+                "apiVersion: policies.kyverno.io/v1\nkind: ValidatingPolicy\nmetadata:\n  name: tachyk-require-resource-limits\n  labels:\n    tachyk.dev/target: '{}'\n    tachyk.dev/package-version: '{}'\nspec:\n  validationActions:\n    - {action}\n  evaluation:\n    background:\n      enabled: true\n  matchConstraints:\n    resourceRules:\n      - apiGroups: ['']\n        apiVersions: ['v1']\n        operations: ['CREATE', 'UPDATE']\n        resources: ['pods']\n  validations:\n    - expression: >-\n        object.spec.containers.all(c,\n        has(c.resources) && has(c.resources.limits) && 'memory' in c.resources.limits)\n      message: Containers should declare CPU and memory limits.\n",
                 t.spec.name, t.package_version,
             ),
         );

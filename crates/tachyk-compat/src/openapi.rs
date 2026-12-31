@@ -163,7 +163,11 @@ fn from_builtin(res: &BuiltinResource) -> OpenApiResource {
         required: Vec::new(),
         extra_properties: builtin_extra_properties(res),
         is_schemaless_crd: false,
-        preserve_unknown_fields: false,
+        // Built-in schemas here list only a subset of each resource's fields.
+        // Without this, typed clients (for example Argo CD server-side diff)
+        // reject real objects because fields such as ClusterRole.aggregationRule
+        // or ValidatingWebhookConfiguration.webhooks are "not declared in schema".
+        preserve_unknown_fields: true,
     }
 }
 
