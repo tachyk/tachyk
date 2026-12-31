@@ -1,33 +1,47 @@
 #!/bin/sh
-# Install tachyk from GitHub Releases.
+# Install tachyk from GitHub Releases with Cosign keyless verification on by default.
 #
-#   curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/packaging/install.sh | sh
-#   sh install.sh --version v0.5.1 --verify-cosign --install-dir /usr/local/bin
+# Recommended (signed release asset, pinned to a release tag):
+#   curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh
+#   curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh.sigstore.json
+#   cosign verify-blob \
+#     --bundle install.sh.sigstore.json \
+#     --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.1$' \
+#     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+#     install.sh
+#   sh install.sh --version v0.5.1
 #
-# The script always checks the downloaded tarball against the release
-# SHA256SUMS file (SHA256SUMS-darwin on macOS). --verify-cosign also checks
-# the Cosign keyless bundle for that checksum file. The certificate identity
-# is pinned to the tachyk/tachyk release workflow.
+# The script verifies the Cosign keyless bundle of SHA256SUMS (SHA256SUMS-darwin
+# on macOS) pinned to the tachyk/tachyk release workflow and the requested release tag, then checks
+# the downloaded tarball against that verified checksum manifest.
+#
+# Pass --sha256-only (or set TACHYK_SHA256_ONLY=1) only if cosign cannot be
+# installed; this disables signature verification and prints a warning.
 #
 # Environment (used when the matching flag is omitted):
-#   TACHYK_VERSION       release tag, or "latest" (default)
+#   TACHYK_VERSION       release tag (default: v0.5.1), or "latest"
 #   TACHYK_INSTALL_DIR   installation directory
+#   TACHYK_SHA256_ONLY   set to 1 to opt out of Cosign verification (not recommended)
 
 set -eu
 
-VERSION="${TACHYK_VERSION:-latest}"
+DEFAULT_VERSION="v0.5.1"
+VERSION="${TACHYK_VERSION:-$DEFAULT_VERSION}"
 INSTALL_DIR="${TACHYK_INSTALL_DIR:-}"
-VERIFY_COSIGN=0
+VERIFY_COSIGN=1
+if [ "${TACHYK_SHA256_ONLY:-0}" = "1" ]; then
+	VERIFY_COSIGN=0
+fi
 REPO="tachyk/tachyk"
-IDENTITY_REGEXP='^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v.+$'
 OIDC_ISSUER="https://token.actions.githubusercontent.com"
 
 usage() {
-	cat <<'EOF'
-usage: install.sh [--version <tag>] [--verify-cosign] [--install-dir <dir>]
+	cat <<EOF
+usage: install.sh [--version <tag|latest>] [--install-dir <dir>] [--sha256-only]
 
-  --version <tag>       Release tag to install, for example v0.5.1 (default: latest)
-  --verify-cosign       Verify the Cosign bundle of the checksum file
+  --version <tag>       Release tag to install, for example v0.5.1 (default: v0.5.1)
+  --verify-cosign       Verify the Cosign bundle of the checksum file (enabled by default)
+  --sha256-only         Skip Cosign signature verification and verify SHA-256 only (prints warning)
   --install-dir <dir>   Directory for the tachyk binary
   -h, --help            Show this help
 EOF
@@ -40,6 +54,23 @@ err() {
 
 need() {
 	command -v "$1" >/dev/null 2>&1 || err "missing required command: $1"
+}
+
+require_cosign() {
+	if ! command -v cosign >/dev/null 2>&1; then
+		cat >&2 <<'EOF'
+install.sh: Cosign signature verification is enabled by default, but 'cosign' is not installed on PATH.
+
+Install cosign and re-run:
+  - macOS / Homebrew: brew install cosign
+  - Linux / Go / packages: https://docs.sigstore.dev/cosign/system_config/installation/
+
+To opt out of Cosign verification and verify SHA-256 checksums only (not recommended), re-run with:
+  sh install.sh --sha256-only
+  (or set TACHYK_SHA256_ONLY=1)
+EOF
+		exit 1
+	fi
 }
 
 while [ "$#" -gt 0 ]; do
@@ -55,6 +86,10 @@ while [ "$#" -gt 0 ]; do
 		;;
 	--verify-cosign)
 		VERIFY_COSIGN=1
+		shift
+		;;
+	--sha256-only)
+		VERIFY_COSIGN=0
 		shift
 		;;
 	--install-dir)
@@ -80,6 +115,12 @@ need curl
 need tar
 need uname
 need mktemp
+
+if [ "$VERIFY_COSIGN" -eq 1 ]; then
+	require_cosign
+else
+	echo "install.sh: WARNING: Cosign signature verification is disabled (--sha256-only / TACHYK_SHA256_ONLY=1); verifying SHA-256 checksum only." >&2
+fi
 
 case "$(uname -s)" in
 Linux) OS=linux ;;
@@ -132,6 +173,9 @@ case "$VERSION" in
 *[!A-Za-z0-9._-]*) err "invalid version: $VERSION" ;;
 esac
 
+VERSION_REGEXP=$(printf '%s' "$VERSION" | sed 's/\./\\./g')
+IDENTITY_REGEXP="^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/$VERSION_REGEXP$"
+
 if [ -z "$INSTALL_DIR" ]; then
 	if [ "$(id -u)" -eq 0 ]; then
 		INSTALL_DIR=/usr/local/bin
@@ -148,7 +192,6 @@ download "${BASE}/${NAME}.tar.gz" "$TMP/${NAME}.tar.gz"
 download "${BASE}/${SUMS}" "$TMP/${SUMS}"
 
 if [ "$VERIFY_COSIGN" -eq 1 ]; then
-	need cosign
 	download "${BASE}/${SUMS}.sigstore.json" "$TMP/${SUMS}.sigstore.json"
 	cosign verify-blob \
 		--bundle "$TMP/${SUMS}.sigstore.json" \

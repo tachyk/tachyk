@@ -13,3 +13,17 @@ Non-secret configuration lives in `wrangler.toml`. The following encrypted Worke
 The controller does not register persistent runners and never assigns `tachyk-metrics-writer` to ephemeral runners. That label is reserved for the persistent runners allowed to write to the metrics server.
 
 See [CI Runners and Isolation](../../docs/ci-runners.md) for the full architecture and threat model.
+
+## GitHub credential
+
+Prefer these Worker secrets over a personal access token:
+
+- `GITHUB_APP_ID`
+- `GITHUB_APP_INSTALLATION_ID`
+- `GITHUB_APP_PRIVATE_KEY`
+
+When all three are set, the controller mints a short-lived installation token. `GITHUB_TOKEN` remains the fallback until the App is installed.
+
+## Capacity and scheduling
+
+`MAX_CONCURRENT_VMS = 19` fits the observed Hetzner shared-core limit of 120. Before every create, the controller counts shared cores across the whole project and counts the current ephemeral VMs. When no older workflow run is queued, a webhook can create a VM immediately. When older runs are queued, the two-minute reconciler serves the queue oldest first. Resource-limit errors stop the current pass and leave jobs queued. See [CI Runners and Isolation](../../docs/ci-runners.md) for the build and deployment commands.

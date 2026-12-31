@@ -248,6 +248,18 @@ exit 0
             }
         }
     }
+    for scan in &scans {
+        require(
+            scan.contains("--severity CRITICAL,HIGH"),
+            "severity threshold changed",
+        );
+        require(scan.contains("--exit-code 1"), "scan is not blocking");
+        require(
+            !scan.contains("--ignore-unfixed"),
+            "unfixed findings are ignored",
+        );
+    }
+
     println!("{case}: ok");
 }
 
