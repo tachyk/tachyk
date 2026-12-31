@@ -17,6 +17,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Isolate Cargo home
+        uses: ./.github/actions/isolate-cargo-home
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
+
       - name: Audit Rekor transparency log entries for tachyk release identity
         env:
           GH_TOKEN: ${{ github.token }}

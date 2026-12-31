@@ -35,7 +35,8 @@ The checkout action removes ignored build output, including `target/`, at the be
 The covered workflows are `ci.yml`, `cflite.yml`, `codeql.yml`,
 `conformance-history.yml`, `container.yml`, `defensive-security.yml`,
 `dev-metrics.yml`, `helm-matrix.yml`, `release.yml`,
-`reproducible-build.yml`, `security-gates.yml`,
+`rekor-monitor.yml`, `security-gates.yml`,
+`reproducible-build.yml`,
 `terraform-module-sync.yml`, and `upstream-cve-check.yml`. New Linux Rust
 jobs must run the isolation action after checkout and before any Rust setup,
 cache restoration, or Cargo command.
