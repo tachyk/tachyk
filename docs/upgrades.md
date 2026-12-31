@@ -6,6 +6,8 @@
 
 Before upgrading to v0.6.0 or a newer development build from main, check workloads against the new defaults: Pod Security Admission `restricted`, `hostUsers: false` where supported, and audit logging enabled. Migration options are listed in [Secure Product Defaults](security/secure-defaults.md#breaking-changes-when-upgrading).
 
+The mTLS API listener also renews its serving certificate automatically when the cluster CA private key is available. See [Short-Lived Credentials and Join Tokens](security/short-lived-credentials.md).
+
 ## Recorded live upgrade
 
 The [live recording on tachyk.dev](https://tachyk.dev/#rolling-upgrade) shows a three-node cluster upgraded from `v0.5.0` to `main` (`6d99f963`) on 2026-12-29. All 7 upgrade steps succeeded. In-cluster load generators recorded 0 failed requests out of 4,538 API requests and 0 out of 4,538 Service requests during the upgrade, and 0 out of 586 requests of each type afterwards. After the upgrade, all 3 nodes reported both peers as up.

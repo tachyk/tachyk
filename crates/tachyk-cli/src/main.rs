@@ -1549,10 +1549,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                             tachyk_security::build_reloadable_server_tls_config(c, k, ca)?;
                         api_cert_resolver = Some(Arc::clone(&resolver));
                         let tx_cb = ca_reload_tx.clone();
+                        let ca_dirs = [
+                            cli.data_dir.join("pki"),
+                            c.parent().unwrap_or(cli.data_dir.as_path()).to_path_buf(),
+                            cli.data_dir.clone(),
+                        ];
+                        let serving_renew =
+                            tachyk_security::serving_auto_renew_if_ca_available(c, &ca_dirs);
                         let rotator = tachyk_security::CertRotator::spawn_with_callback(
                             resolver,
                             cert_poll,
-                            None,
+                            serving_renew,
                             Some(Arc::new(move |_| {
                                 tx_cb.send_modify(|n| *n = n.wrapping_add(1));
                             })),
@@ -1573,6 +1580,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                                     ca, raft_cert, raft_key,
                                 )?;
                             raft_cert_resolver = Some(Arc::clone(&r_resolver));
+                            // The API rotator is the only writer of the serving certificate.
+                            // This watcher reloads that certificate from disk.
                             let r_rot =
                                 tachyk_security::CertRotator::spawn(r_resolver, cert_poll, None);
                             (

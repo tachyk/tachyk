@@ -344,6 +344,7 @@ The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted 
 
 ## Documentation
 
+- [Short-Lived Credentials and Join Tokens](docs/security/short-lived-credentials.md) — automatic serving certificate renewal, certificate presets, and single-use 24h join tokens
 - [Secure Product Defaults](docs/security/secure-defaults.md) — default-on Pod Security `restricted`, Seccomp `RuntimeDefault`, user namespaces (`hostUsers: false`), and rotating audit log
 - [Runner Egress Controls](docs/security/runner-egress.md) — StepSecurity harden-runner allowlists and self-hosted runner nftables egress policy
 - [Reproducible Builds](docs/security/reproducible-builds.md) — deterministic build flags, dual-builder SHA-256 verification, and SLSA Level 3 progress
