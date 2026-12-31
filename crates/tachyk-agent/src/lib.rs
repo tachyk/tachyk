@@ -217,6 +217,11 @@ pub struct NodeAgent {
     backend: RuntimeBackendKind,
     resources: HostResources,
     running: Mutex<HashMap<String, RunningPodEntry>>,
+    /// Pods whose stop has started but whose preStop hook and network namespace
+    /// teardown have not finished. A graceful Kubernetes delete removes the
+    /// native pod record immediately, so these keys are absent from the store
+    /// while the hook still needs the pod network namespace.
+    stopping: Mutex<std::collections::HashSet<String>>,
     status_client: Mutex<Option<Client>>,
     readiness: Arc<PodReadinessRegistry>,
     logs: Arc<PodLogRegistry>,
@@ -271,6 +276,7 @@ impl NodeAgent {
             backend,
             resources,
             running: Mutex::new(HashMap::new()),
+            stopping: Mutex::new(std::collections::HashSet::new()),
             status_client: Mutex::new(None),
             readiness: PodReadinessRegistry::new(),
             logs: PodLogRegistry::new(),
@@ -709,6 +715,16 @@ impl NodeAgent {
             }
         }
         // Drop leftover namespaces before IPAM assigns addresses to pods started below.
+        // Keep namespaces of pods that are still shutting down: graceful deletion
+        // removes the native pod from the store before preStop finishes, and the
+        // hook must be able to reach other pods until the grace period ends.
+        let stopping_keys = self.stopping.lock().await.clone();
+        for key in &stopping_keys {
+            live_keys.insert(key.clone());
+            if let Some(folder) = pod_key_workdir_folder(key) {
+                live_workdirs.insert(folder);
+            }
+        }
         if self.use_builtin_pod_netns() {
             let live = live_keys.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -1051,22 +1067,31 @@ impl NodeAgent {
     /// Cancels all specified pod tasks concurrently with a bounded shutdown timeout,
     /// then cleans up their OCI containers, workdirs, and container status records.
     async fn stop_pods(&self, keys: Vec<String>) {
-        let mut entries: Vec<(String, Option<RunningPodEntry>)> = Vec::with_capacity(keys.len());
+        let mut entries: Vec<(String, Option<RunningPodEntry>, bool)> =
+            Vec::with_capacity(keys.len());
         {
             let mut guard = self.running.lock().await;
+            let mut stopping = self.stopping.lock().await;
             for k in keys {
+                // Record the shutdown before dropping the running entry so a
+                // concurrent reconcile cannot treat the pod network namespace
+                // as orphaned while preStop is still running.
+                let already_stopping = stopping.contains(&k);
+                if guard.contains_key(&k) {
+                    stopping.insert(k.clone());
+                }
                 let entry = guard.remove(&k);
                 if let Some(ref e) = entry {
                     let _ = e.cancel_tx.send(true);
                 }
-                entries.push((k, entry));
+                entries.push((k, entry, already_stopping));
             }
         }
 
         let hook_budget = self.cfg.grace_period.max(Duration::from_secs(5));
         let wait_limit = hook_budget + self.cfg.grace_period + Duration::from_secs(3);
         let mut join_set = tokio::task::JoinSet::new();
-        for (k, entry) in entries {
+        for (k, entry, already_stopping) in entries {
             if let Some(mut e) = entry {
                 join_set.spawn(async move {
                     if tokio::time::timeout(wait_limit, &mut e.handle)
@@ -1075,20 +1100,28 @@ impl NodeAgent {
                     {
                         e.handle.abort();
                     }
-                    k
+                    (k, true)
                 });
+            } else if already_stopping {
+                // Another stop is still running preStop and owns cleanup.
+                // Cleaning up here would delete the pod network namespace
+                // while the hook is trying to use it.
+                continue;
             } else {
-                join_set.spawn(async move { k });
+                join_set.spawn(async move { (k, true) });
             }
         }
         let mut stopped_keys = Vec::new();
         while let Some(res) = join_set.join_next().await {
-            if let Ok(k) = res {
-                stopped_keys.push(k);
+            if let Ok((k, cleanup)) = res {
+                if cleanup {
+                    stopped_keys.push(k);
+                }
             }
         }
         for k in stopped_keys {
             self.cleanup_pod_artifacts(&k).await;
+            self.stopping.lock().await.remove(&k);
         }
     }
 
@@ -3710,6 +3743,16 @@ impl NodeAgent {
 /// Sweeps any pod workdir under `work_dir` that is not in `live_workdirs` (excluding
 /// `oci-cache` and internal dot-directories such as `.oci-state` and `.rootfs-template`),
 /// force-stopping recorded OCI containers and removing the orphaned directory.
+
+fn pod_key_workdir_folder(key: &str) -> Option<String> {
+    let rest = key.strip_prefix("pods/")?;
+    let (ns, name) = rest.split_once('/')?;
+    if ns.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some(crate::runtime::pod_workdir_folder_name(ns, name))
+}
+
 pub(crate) fn cleanup_orphaned_pod_workdirs_sync(
     backend: &RuntimeBackendKind,
     work_dir: &std::path::Path,
