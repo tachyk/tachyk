@@ -240,6 +240,17 @@ fn run_with_path(
     cargo_home: Option<&Path>,
     path: Option<&Path>,
 ) -> Output {
+    run_script(base, runner, temp, cargo_home, path, action_script())
+}
+
+fn run_script(
+    base: &Path,
+    runner: &Runner,
+    temp: Option<&Path>,
+    cargo_home: Option<&Path>,
+    path: Option<&Path>,
+    script: String,
+) -> Output {
     fs::write(&runner.env, "").unwrap();
     fs::write(&runner.path, "").unwrap();
     let tools = base.join("fixture-tools");
@@ -253,7 +264,7 @@ fn run_with_path(
     let mut command = Command::new("bash");
     command
         .args(["--noprofile", "--norc", "-e", "-o", "pipefail", "-c"])
-        .arg(action_script())
+        .arg(script)
         .env_clear()
         .env("PATH", search)
         .env("HOME", base.join("home"))
@@ -598,26 +609,56 @@ fn private_proxies_survive_removal_of_shared_rustup() {
             );
         }
 
-        // If Rustup is already absent, install only into private directories.
+        // If Rustup is already absent, reject a downloaded binary whose
+        // checksum does not match the pinned release.
         write_executable(
             &download.join("curl"),
             r#"#!/bin/sh
 while [ "$#" -gt 0 ]; do
-  if [ "$1" = "--output" ]; then
-    shift
-    out="$1"
-  fi
+  case "$1" in
+    --output)
+      shift
+      out="$1"
+      ;;
+    https://*) url="$1" ;;
+  esac
   shift
 done
-cat > "$out" <<'SCRIPT'
-set -eu
-mkdir -p "$CARGO_HOME/bin"
-printf '#!/bin/sh\nexit 0\n' > "$CARGO_HOME/bin/rustup"
-chmod 700 "$CARGO_HOME/bin/rustup"
-SCRIPT
+case "$url" in
+  https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init|https://static.rust-lang.org/rustup/archive/1.29.4/aarch64-unknown-linux-gnu/rustup-init) ;;
+  *) exit 1 ;;
+esac
+printf '#!/bin/sh\nexit 0\n' > "$out"
 "#,
         );
         let output = run_with_path(base, &runner, Some(&dir), None, Some(&download));
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("does not match the pinned SHA-256 checksum")
+        );
+        assert_eq!(fs::read_to_string(&runner.env).unwrap(), "");
+        assert_eq!(fs::read_to_string(&runner.path).unwrap(), "");
+        assert!(!proxies.join("rustup").exists());
+        assert!(!dir.join("tachyk-cargo-home/rustup-init").exists());
+
+        // Substitute the fixture's checksum to test a verified installation.
+        let fixture = base.join("rustup-fixture");
+        fs::write(&fixture, "#!/bin/sh\nexit 0\n").unwrap();
+        let hash = Command::new("sha256sum").arg(&fixture).output().unwrap();
+        assert!(hash.status.success());
+        let hash = String::from_utf8(hash.stdout).unwrap();
+        let hash = hash.split_whitespace().next().unwrap();
+        let script = action_script()
+            .replace(
+                "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13",
+                hash,
+            )
+            .replace(
+                "62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125",
+                hash,
+            );
+        let output = run_script(base, &runner, Some(&dir), None, Some(&download), script);
         assert!(
             output.status.success(),
             "{}",
@@ -625,7 +666,7 @@ SCRIPT
         );
         assert!(proxies.join("rustc").exists());
         assert!(!shared.join("rustup").exists());
-        assert!(!home.join("rustup-installer").exists());
+        assert!(!home.join("rustup-init").exists());
         let settings = fs::read_to_string(dir.join("tachyk-rustup-home/settings.toml")).unwrap();
         assert!(settings.contains("default_toolchain = "));
 

@@ -181,7 +181,7 @@ All Linux GitHub Actions workflows run on self-hosted Hetzner Cloud infrastructu
 - The development metrics workflow also requires `tachyk-metrics-writer`, which is assigned only to the dedicated runners `hetzner-4` through `hetzner-8` that the metrics firewall allows.
 - **Pull requests** run exclusively on disposable per-job Hetzner VMs (`[self-hosted, Linux, X64, hetzner, tachyk-ephemeral]`) provisioned on demand with single-use GitHub JIT tokens behind an inbound-closed firewall, and destroyed immediately upon job completion.
 - **Cargo dependencies**: Every Linux Rust job uses a fresh private Cargo home, preventing concurrent jobs on the same host from pruning or overwriting each other's dependencies. See [Cargo Home Isolation](docs/ci-runners.md#cargo-home-isolation).
-- **Rust compilers**: Every Linux Rust job also uses a private Rustup home containing independent copies of pinned compilers and private copies of the Rustup proxies.
+- **Rust compilers**: Every Linux Rust job also uses a private Rustup home containing independent copies of pinned compilers and private copies of the Rustup proxies. When the host has no usable Rustup, the isolation action verifies the pinned SHA-256 checksum of the downloaded Rustup binary before executing it.
 - **macOS release exception**: Only `build-macos` in `.github/workflows/release.yml` runs on GitHub-hosted `macos-latest` runners. It is tag-triggered only (never pull requests), and its artifacts are signed and verified before publication.
 
 See [CI Runners and Isolation](docs/ci-runners.md) for the full threat model and controller design.
