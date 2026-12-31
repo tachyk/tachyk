@@ -1,0 +1,3 @@
+section: Fixed
+
+- **User namespace pods can bind privileged ports and read projected volumes**: Pods with `hostUsers: false` now allow unprivileged binds below port 1024 only inside the pod network namespace, matching the containerd `enable_unprivileged_ports` default, and leave the host network namespace unchanged. Secret, ConfigMap, projected, and emptyDir volumes are exposed through an idmapped mount so host files are not chowned. If idmapped mounts are unavailable, ownership is shifted only for tachyk-created pod-private volume directories, never for `hostPath` or persistent volume claims. File modes, including `defaultMode` and `fsGroup`, are preserved.
