@@ -35,6 +35,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ORG: &str = "tachyk";
 
+/// Hetzner Cloud project limit for shared vCPUs (raised from 120 to 240 on 2026-12-31).
+const HETZNER_SHARED_CORE_LIMIT: u64 = 240;
+
 const TRACKED_REPOS: &[&str] = &[
     "tachyk",
     "terraform-null-tachyk",
@@ -674,11 +677,35 @@ async fn collect_runner_load_once(
         )
         .await
         {
-            let servers = sdata
+            let mut servers = sdata
                 .get("servers")
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            // Follow pagination so the shared-core budget counts every server.
+            let mut next_page = sdata
+                .pointer("/meta/pagination/next_page")
+                .and_then(Value::as_u64);
+            let mut pages = 1;
+            while let Some(page) = next_page {
+                if pages >= 20 {
+                    break;
+                }
+                pages += 1;
+                let url = format!("https://api.hetzner.cloud/v1/servers?per_page=50&page={page}");
+                match hcloud_get_json(gh_client, hcloud_token, &url).await {
+                    Ok(more) => {
+                        if let Some(list) = more.get("servers").and_then(Value::as_array) {
+                            servers.extend(list.iter().cloned());
+                        }
+                        next_page = more
+                            .pointer("/meta/pagination/next_page")
+                            .and_then(Value::as_u64);
+                    }
+                    Err(_) => break,
+                }
+            }
+            let mut shared_cores: BTreeMap<&str, u64> = BTreeMap::new();
             let start_iso = format_iso8601_utc(now_s - 300);
             let end_iso = format_iso8601_utc(now_s);
 
@@ -701,6 +728,25 @@ async fn collect_runner_load_once(
 
                 let is_eph = name.starts_with("eph-") || role == "tachyk-ephemeral-runner";
                 let is_pers = name.starts_with("hetzner-") || role == "tachyk-persistent-runner";
+
+                let cpu_type = srv
+                    .pointer("/server_type/cpu_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("shared");
+                if cpu_type == "shared" {
+                    let cores = srv
+                        .pointer("/server_type/cores")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let group = if is_eph {
+                        "ephemeral"
+                    } else if is_pers {
+                        "persistent"
+                    } else {
+                        "other"
+                    };
+                    *shared_cores.entry(group).or_insert(0) += cores;
+                }
 
                 if is_eph {
                     if arch_norm == "arm64" {
@@ -796,6 +842,21 @@ async fn collect_runner_load_once(
                 "tachyk_ci_persistent_vms",
                 &[("arch", "arm64")],
                 pers_arm as f64,
+                Some(ts_ms),
+            ));
+            // Hetzner project shared-core budget (limit raised to 240 on 2026-12-31).
+            for group in ["ephemeral", "persistent", "other"] {
+                lines.push(fmt_metric(
+                    "tachyk_hetzner_shared_cores",
+                    &[("group", group)],
+                    *shared_cores.get(group).unwrap_or(&0) as f64,
+                    Some(ts_ms),
+                ));
+            }
+            lines.push(fmt_metric(
+                "tachyk_hetzner_shared_cores_limit",
+                &[],
+                HETZNER_SHARED_CORE_LIMIT as f64,
                 Some(ts_ms),
             ));
         }

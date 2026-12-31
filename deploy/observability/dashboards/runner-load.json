@@ -958,6 +958,85 @@
             "refId": "B"
           }
         ]
+      },
+      {
+        "id": 15,
+        "type": "timeseries",
+        "title": "Hetzner Shared Cores vs Limit (240)",
+        "description": "Shared vCPUs of all servers in the Hetzner project. The controller stops creating ephemeral VMs when the 240 shared-core limit is reached.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 34,
+          "w": 24,
+          "h": 7
+        },
+        "options": {
+          "tooltip": {
+            "mode": "multi",
+            "sort": "desc"
+          },
+          "legend": {
+            "displayMode": "list",
+            "placement": "bottom",
+            "calcs": [
+              "lastNotNull",
+              "max"
+            ]
+          }
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "min": 0,
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "smooth",
+              "lineWidth": 2,
+              "fillOpacity": 15,
+              "showPoints": "auto",
+              "pointSize": 5,
+              "spanNulls": true,
+              "stacking": {
+                "mode": "none",
+                "group": "A"
+              }
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "sum(tachyk_hetzner_shared_cores)",
+            "legendFormat": "Shared cores used",
+            "refId": "A"
+          },
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "tachyk_hetzner_shared_cores{group=\"ephemeral\"}",
+            "legendFormat": "Ephemeral runner VMs",
+            "refId": "B"
+          },
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "tachyk_hetzner_shared_cores_limit",
+            "legendFormat": "Limit",
+            "refId": "C"
+          }
+        ]
       }
     ]
   }

@@ -735,6 +735,14 @@ pub(crate) async fn run() -> bool {
         let vm = super::build_http_client(ca.as_deref())?;
         let mut lines = Vec::new();
         let ok = collect(&http, &token, &mut lines).await;
+        if ok {
+            lines.push(fmt_metric(
+                "tachyk_dev_metrics_collector_up",
+                &[("collector", "crm_analytics")],
+                1.0,
+                Some(now_ms()),
+            ));
+        }
         for chunk in lines.chunks(1000) {
             push_metrics(&vm, chunk).await?;
         }
