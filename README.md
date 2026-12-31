@@ -367,6 +367,8 @@ The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted 
 
 ## Documentation
 
+- [Runner Egress Controls](docs/security/runner-egress.md) — StepSecurity harden-runner allowlists and self-hosted runner nftables egress policy
+- [Reproducible Builds](docs/security/reproducible-builds.md) — deterministic build flags, dual-builder SHA-256 verification, and SLSA Level 3 progress
 - [Optional KMS v2 Providers](docs/security/kms-providers.md) — HashiCorp Vault Transit (`kms-vault`) and PKCS#11/HSM (`kms-pkcs11`) envelope encryption providers
 - [Security Posture Check (`tachyk doctor --security`)](docs/security/doctor-security.md) — automated cluster audit against tachyk secure-default rules with severity ratings
 
@@ -389,6 +391,7 @@ The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted 
 - Configure cluster networking and expose applications: [Networking](docs/networking.md) and [Gateway API and ACME TLS](docs/gateway-api-acme.md).
 - Mirror container images or run air-gapped: [OCI Registry Mirror and Air-Gap Image Bundles](docs/registry-mirror.md).
 - Monitor the cluster and diagnose problems: [Observability](docs/observability.md), [Grafana dashboards](dashboards/README.md), and [Diagnostics](docs/diagnostics.md).
+- Maintain internal development dashboards for CI runners, code, security, releases, costs, service uptime, and CRM analytics: [Engineering and CI dashboards](docs/observability.md#engineering-and-ci-dashboards).
 - Detect and repair unhealthy nodes automatically: [Node Health and Remediation](docs/node-health-remediation.md).
 - Upgrade or roll back a running cluster: [Zero-Downtime Rolling Upgrades](docs/upgrades.md), [Maintenance Windows](docs/upgrades.md#maintenance-windows-and-opt-in-automatic-upgrades), and [Store Migrations](docs/migrations.md).
 - Back up and restore cluster state: [Encrypted S3 Backup and Disaster Recovery](docs/backup-restore.md), [Named Snapshots and Rollback](docs/rollback.md), and [Multi-Cluster DR Federation](docs/dr-federation.md).

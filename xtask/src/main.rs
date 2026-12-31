@@ -34,6 +34,7 @@ mod conformance;
 mod cve_check;
 mod dashboards;
 mod dco;
+mod dev_metrics;
 mod docs;
 mod drift;
 mod helm_matrix;
@@ -253,6 +254,7 @@ fn main() -> ExitCode {
         Some("changelog") => changelog::run(&root, &args[1..]),
         Some("ci-scope") => run_ci_scope(&root),
         Some("dco") => dco::run(&root, &args[1..]),
+        Some("dev-metrics") => dev_metrics::run(&root, &args[1..]),
         Some("terraform-manifest") => run_terraform_manifest(&root, &args[1..]),
         Some("conformance-report") => conformance::run(&root, &args[1..]),
         Some("conformance-lab") => conformance::run_lab(&root, &args[1..]),
