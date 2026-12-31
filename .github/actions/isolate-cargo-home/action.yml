@@ -1,14 +1,23 @@
 name: Isolate Cargo home
 description: >-
-  Give this Linux job a fresh, private Cargo home so restoring and pruning
-  caches cannot modify dependencies used by concurrent jobs on the same host.
+  Give this Linux job fresh, private Cargo and Rustup homes so concurrent jobs
+  on the same host cannot modify its dependencies or compiler toolchains.
+
+inputs:
+  additional-toolchain:
+    description: Additional pinned Rust toolchain needed by this job
+    required: false
+    default: ""
 
 runs:
   using: composite
   steps:
-    - name: Create private Cargo home
+    - name: Create private Cargo and Rustup homes
       if: runner.os == 'Linux'
       shell: bash
+      env:
+        SOURCE_ROOT: ${{ github.action_path }}
+        ADDITIONAL_TOOLCHAIN: ${{ inputs.additional-toolchain }}
       run: |
         set -euo pipefail
         : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
@@ -31,11 +40,68 @@ runs:
             ;;
         esac
 
+        original_rustup="${RUSTUP_HOME:-$HOME/.rustup}"
+        isolated_rustup="$RUNNER_TEMP/tachyk-rustup-home"
+        case "$original_rustup" in
+          "$isolated_rustup"|"$isolated_rustup"/*)
+            echo "The existing Rustup home overlaps the isolated Rustup home" >&2
+            exit 1
+            ;;
+        esac
+
+        source_root="$(cd "$SOURCE_ROOT/../../.." && pwd)"
+        pinned="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$source_root/rust-toolchain.toml")"
+        additional="${ADDITIONAL_TOOLCHAIN:-}"
+        for channel in "$pinned" $additional; do
+          if [[ ! "$channel" =~ ^([0-9]+\.[0-9]+\.[0-9]+|nightly-[0-9]{4}-[0-9]{2}-[0-9]{2})$ ]]; then
+            echo "Expected a pinned Rust toolchain, got: $channel" >&2
+            exit 1
+          fi
+        done
+        if [ -z "$pinned" ]; then
+          echo "No pinned Rust toolchain found in rust-toolchain.toml" >&2
+          exit 1
+        fi
+
         # Remove data left by the previous job, including a cancelled one.
-        # Do not touch the host's shared Cargo home.
-        rm -rf -- "$isolated"
-        mkdir -m 700 -- "$isolated"
-        mkdir -m 700 -- "$isolated/bin"
+        # Do not touch the host's shared Cargo or Rustup homes.
+        rm -rf -- "$isolated" "$isolated_rustup"
+        mkdir -m 700 -- "$isolated" "$isolated_rustup"
+        mkdir -m 700 -- "$isolated/bin" "$isolated_rustup/toolchains"
+
+        # Copy only complete pinned toolchains. Independent copies (not links)
+        # keep later installations and component changes private to this job.
+        for channel in "$pinned" $additional; do
+          for candidate in "$original_rustup"/toolchains/"$channel"-*; do
+            [ -d "$candidate" ] && [ ! -L "$candidate" ] || continue
+            name="${candidate##*/}"
+            suffix="${name#"$channel"-}"
+            case "$suffix" in
+              x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
+              *) continue ;;
+            esac
+            if [ ! -f "$candidate/lib/rustlib/multirust-channel-manifest.toml" ] || [ ! -x "$candidate/bin/rustc" ]; then
+              echo "Skipping incomplete host toolchain: $name"
+              continue
+            fi
+            destination="$isolated_rustup/toolchains/$name"
+            copied=false
+            if cp -a --reflink=auto -- "$candidate" "$destination" &&
+               [ -f "$candidate/lib/rustlib/multirust-channel-manifest.toml" ] &&
+               [ -f "$destination/lib/rustlib/multirust-channel-manifest.toml" ] &&
+               "$destination/bin/rustc" -vV >/dev/null 2>&1 &&
+               "$destination/bin/cargo" --version >/dev/null 2>&1; then
+              copied=true
+            fi
+            if [ "$copied" = false ]; then
+              echo "Could not copy host toolchain $name; the job will install it privately"
+              rm -rf -- "$destination"
+            fi
+          done
+        done
+
+        printf 'version = "12"\ndefault_toolchain = "%s"\nprofile = "minimal"\n\n[overrides]\n' "$pinned" > "$isolated_rustup/settings.toml"
+        chmod 600 -- "$isolated_rustup/settings.toml"
 
         # Keep rustup and Cargo available on runners where they are installed
         # in the original Cargo home but that directory is absent from PATH.
@@ -46,3 +112,4 @@ runs:
         fi
         printf '%s\n' "$isolated/bin" >> "$GITHUB_PATH"
         printf 'CARGO_HOME=%s\n' "$isolated" >> "$GITHUB_ENV"
+        printf 'RUSTUP_HOME=%s\n' "$isolated_rustup" >> "$GITHUB_ENV"

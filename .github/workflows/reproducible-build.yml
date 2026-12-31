@@ -6,6 +6,7 @@ on:
     tags: ["v*"]
   pull_request:
     paths:
+      - ".github/actions/isolate-cargo-home/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -27,7 +28,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: build-a-src
+      - name: Isolate Cargo home
+        uses: ./build-a-src/.github/actions/isolate-cargo-home
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
       - name: Deterministic build A
         working-directory: build-a-src
         env:
@@ -36,7 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-          export RUSTFLAGS="--remap-path-prefix=$(pwd)=/src --remap-path-prefix=${HOME}/.cargo=/cargo"
+          export RUSTFLAGS="--remap-path-prefix=$(pwd)=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
           cargo build --release --locked -p tachyk-cli
           sha256sum target/release/tachyk | awk '{print $1}' > ../sha-a.txt
           cat ../sha-a.txt
@@ -51,7 +56,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: completely-different-workspace-b
+      - name: Isolate Cargo home
+        uses: ./completely-different-workspace-b/.github/actions/isolate-cargo-home
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
       - name: Deterministic build B
         working-directory: completely-different-workspace-b
         env:
@@ -60,7 +69,7 @@ jobs:
         run: |
           set -euo pipefail
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-          export RUSTFLAGS="--remap-path-prefix=$(pwd)=/src --remap-path-prefix=${HOME}/.cargo=/cargo"
+          export RUSTFLAGS="--remap-path-prefix=$(pwd)=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
           cargo build --release --locked -p tachyk-cli
           sha256sum target/release/tachyk | awk '{print $1}' > ../sha-b.txt
           cat ../sha-b.txt

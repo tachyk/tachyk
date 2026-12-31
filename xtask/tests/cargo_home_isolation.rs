@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const ACTION: &str = "./.github/actions/isolate-cargo-home";
+const FUZZ_TOOLCHAIN: &str = "nightly-2026-12-25";
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -33,10 +34,20 @@ fn validate(file: &str, name: &str, workflow: &Value) -> Result<bool, String> {
     let Some(first_rust) = first_rust else {
         return Ok(false);
     };
+    let checkout = steps
+        .iter()
+        .position(|s| uses(s).starts_with("actions/checkout@"))
+        .ok_or_else(|| format!("{file} job {name}: missing checkout"))?;
+    let expected_action = match steps[checkout]["with"]["path"].as_str() {
+        Some(path) if !path.is_empty() && path != "." => {
+            format!("./{path}/.github/actions/isolate-cargo-home")
+        }
+        _ => ACTION.to_string(),
+    };
     let isolations: Vec<usize> = steps
         .iter()
         .enumerate()
-        .filter(|(_, s)| uses(s) == ACTION)
+        .filter(|(_, s)| uses(s) == expected_action)
         .map(|(i, _)| i)
         .collect();
     if isolations.len() != 1 {
@@ -50,10 +61,6 @@ fn validate(file: &str, name: &str, workflow: &Value) -> Result<bool, String> {
             "{file} job {name}: Cargo home must be isolated before setting up Rust or restoring caches"
         ));
     }
-    let checkout = steps
-        .iter()
-        .position(|s| uses(s).starts_with("actions/checkout@"))
-        .ok_or_else(|| format!("{file} job {name}: missing checkout"))?;
     if checkout >= index {
         return Err(format!("{file} job {name}: isolation must follow checkout"));
     }
@@ -76,20 +83,39 @@ fn validate(file: &str, name: &str, workflow: &Value) -> Result<bool, String> {
         .into_iter()
         .chain(steps.iter().map(|s| &s["env"]))
     {
-        if env.get("CARGO_HOME").is_some() {
-            return Err(format!(
-                "{file} job {name}: CARGO_HOME overrides the isolated directory"
-            ));
+        for key in ["CARGO_HOME", "RUSTUP_HOME"] {
+            if env.get(key).is_some() {
+                return Err(format!(
+                    "{file} job {name}: {key} overrides the isolated directory"
+                ));
+            }
         }
     }
     for s in steps {
-        if s["run"]
-            .as_str()
-            .is_some_and(|run| run.contains("CARGO_HOME="))
-        {
+        let run = s["run"].as_str().unwrap_or("");
+        if run.contains("CARGO_HOME=") || run.contains("RUSTUP_HOME=") {
             return Err(format!(
-                "{file} job {name}: a command overrides the isolated Cargo home"
+                "{file} job {name}: a command overrides the isolated Cargo or Rustup home"
             ));
+        }
+        if run.contains("--remap-path-prefix=${HOME}/.cargo") {
+            return Err(format!(
+                "{file} job {name}: path remapping must use the isolated Cargo home"
+            ));
+        }
+        if uses(s).starts_with("dtolnay/rust-toolchain@") {
+            let toolchain = s["with"]["toolchain"].as_str().unwrap_or("");
+            let project = fs::read_to_string(root().join("rust-toolchain.toml")).unwrap();
+            let pinned = project
+                .lines()
+                .find_map(|line| line.strip_prefix("channel = "))
+                .unwrap()
+                .trim_matches('"');
+            if toolchain != pinned && toolchain != FUZZ_TOOLCHAIN {
+                return Err(format!(
+                    "{file} job {name}: Linux Rust setup must use a pinned toolchain, got {toolchain:?}"
+                ));
+            }
         }
     }
     Ok(true)
@@ -115,7 +141,11 @@ fn linux_rust_jobs_isolate_cargo_before_setup_and_caching() {
                 changed["jobs"][name]["steps"]
                     .as_array_mut()
                     .unwrap()
-                    .retain(|s| s["uses"] != ACTION);
+                    .retain(|s| {
+                        !s["uses"]
+                            .as_str()
+                            .is_some_and(|u| u.ends_with(".github/actions/isolate-cargo-home"))
+                    });
                 assert!(
                     validate(file, name, &changed).is_err(),
                     "{file} job {name}: removing isolation must fail"
@@ -123,7 +153,7 @@ fn linux_rust_jobs_isolate_cargo_before_setup_and_caching() {
             }
         }
     }
-    assert!(checked >= 18, "only {checked} Rust jobs were checked");
+    assert!(checked >= 22, "only {checked} Rust jobs were checked");
 }
 
 struct Temp(PathBuf);
@@ -176,7 +206,12 @@ fn run(base: &Path, runner: &Runner, temp: Option<&Path>, cargo_home: Option<&Pa
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", base.join("home"))
         .env("GITHUB_ENV", &runner.env)
-        .env("GITHUB_PATH", &runner.path);
+        .env("GITHUB_PATH", &runner.path)
+        .env(
+            "SOURCE_ROOT",
+            root().join(".github/actions/isolate-cargo-home"),
+        )
+        .env("ADDITIONAL_TOOLCHAIN", FUZZ_TOOLCHAIN);
     if let Some(temp) = temp {
         command.env("RUNNER_TEMP", temp);
     }
@@ -321,4 +356,121 @@ fn defensive_servers_use_verified_job_specific_ports() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn rustup_homes_contain_independent_complete_pinned_toolchains() {
+    let temp = Temp::new();
+    let base = &temp.0;
+    let shared = base.join("home/.rustup/toolchains");
+    let names = [
+        "1.100.1-x86_64-unknown-linux-gnu",
+        "nightly-2026-12-25-x86_64-unknown-linux-gnu",
+        "nightly-x86_64-unknown-linux-gnu",
+        "stable-x86_64-unknown-linux-gnu",
+    ];
+    for name in names {
+        let dir = shared.join(name);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::create_dir_all(dir.join("lib/rustlib")).unwrap();
+        for binary in ["rustc", "cargo"] {
+            let path = dir.join("bin").join(binary);
+            fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(
+            dir.join("lib/rustlib/multirust-channel-manifest.toml"),
+            "manifest",
+        )
+        .unwrap();
+    }
+
+    let dir = base.join("runner");
+    fs::create_dir(&dir).unwrap();
+    let runner = Runner {
+        env: dir.join("env"),
+        path: dir.join("path"),
+        temp: dir.clone(),
+    };
+    let private = dir.join("tachyk-rustup-home");
+    let output = run(base, &runner, Some(&dir), None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let env = fs::read_to_string(&runner.env).unwrap();
+    assert!(
+        env.lines()
+            .any(|line| line == format!("RUSTUP_HOME={}", private.display()))
+    );
+    assert_eq!(
+        fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let mut copied: Vec<String> = fs::read_dir(private.join("toolchains"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    copied.sort();
+    assert_eq!(copied, vec![names[0].to_string(), names[1].to_string()]);
+
+    // Removing a private compiler does not modify the host's compiler.
+    fs::remove_file(private.join("toolchains").join(names[0]).join("bin/rustc")).unwrap();
+    assert!(shared.join(names[0]).join("bin/rustc").exists());
+
+    // An interrupted host installation is not copied into the next job.
+    fs::remove_file(
+        shared
+            .join(names[1])
+            .join("lib/rustlib/multirust-channel-manifest.toml"),
+    )
+    .unwrap();
+    let output = run(base, &runner, Some(&dir), None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        private
+            .join("toolchains")
+            .join(names[0])
+            .join("bin/rustc")
+            .exists()
+    );
+    assert!(!private.join("toolchains").join(names[1]).exists());
+
+    // A leftover symlink must not cause the shared Rustup home to be deleted.
+    fs::remove_dir_all(&private).unwrap();
+    symlink(base.join("home/.rustup"), &private).unwrap();
+    let output = run(base, &runner, Some(&dir), None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !fs::symlink_metadata(&private)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(shared.join(names[0]).join("bin/rustc").exists());
+}
+
+#[test]
+fn fuzz_lockfile_audits_use_the_pinned_project_compiler() {
+    let workflow = yaml(&root().join(".github/workflows/defensive-security.yml"));
+    let steps = workflow["jobs"]["dependency-audit"]["steps"]
+        .as_array()
+        .unwrap();
+    let audits: Vec<&Value> = steps
+        .iter()
+        .filter(|s| s["working-directory"] == "fuzz")
+        .collect();
+    assert_eq!(audits.len(), 2);
+    for step in audits {
+        assert_eq!(step["env"]["RUSTUP_TOOLCHAIN"], "1.100.1");
+    }
 }

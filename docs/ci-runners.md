@@ -29,6 +29,28 @@ The action removes any directory left by the previous job on that runner, includ
 
 The checkout action removes ignored build output, including `target/`, at the beginning of each job. Build artifacts remain in the job's workspace so existing artifact paths continue to work. The macOS release job is unchanged. `cargo test --locked -p xtask --test cargo_home_isolation` checks that every Linux Rust job uses this isolation and tests the action itself.
 
+The reproducible-build jobs check out the repository into subdirectories and
+load the same action from those directories. Release and reproducible builds
+remap the private Cargo home to `/cargo`, so dependency paths are removed from
+the resulting binaries.
+
+### Rustup Home Isolation
+
+The same action creates a private `RUSTUP_HOME` (mode `0700`) at
+`$RUNNER_TEMP/tachyk-rustup-home`. It copies the complete compiler toolchain
+pinned in `rust-toolchain.toml` and, for fuzzing jobs, the pinned nightly
+toolchain from the host. These are independent copies, not hard links or
+symbolic links. Incomplete toolchains and the floating `stable` and `nightly`
+channels are not copied. If a required toolchain cannot be copied, Rustup
+installs it into the private directory. Every later Rustup installation,
+component change, and default-toolchain change affects only that job.
+
+All Linux Rust setup steps install the compiler pinned in `rust-toolchain.toml`
+or the pinned fuzzing nightly. The dependency audit and fuzzing jobs use these
+same pinned compilers. The previous job's private Rustup home is removed when
+the runner starts its next isolated job. macOS release builds keep their
+existing setup.
+
 ## Test Server Ports
 
 The API contract and cluster posture jobs in `defensive-security` start their loopback servers with `scripts/ci-start-test-server.sh`. The script selects available ports for the native and HTTP listeners and verifies through `/proc` that the job's own server process owns both listeners before running tests. If a port is taken during startup, it stops only its own process and retries. It fails if no server becomes ready. This prevents concurrent jobs on the same host from connecting to another job's server, while preserving each job's authentication settings. Run `python3 scripts/test-ci-start-test-server.py` to test this behavior.
@@ -53,4 +75,5 @@ The ephemeral runner controller lives in `infra/runner-controller/` and runs as 
 | Leaked controller credentials | Exposure of GitHub or Hetzner API tokens in git | Zero secrets are stored in the repository. `GITHUB_TOKEN`, `HCLOUD_TOKEN`, and `WEBHOOK_SECRET` exist only as encrypted Cloudflare Worker secrets. |
 | Runaway or orphaned VMs | Unbounded cloud spend from stuck jobs or missed webhooks | Wrapper enforces a 110-minute job timeout followed by `poweroff -f`, and the 2-minute scheduled reaper deletes any VM older than 2 hours. |
 | Shared Cargo home on persistent hosts | One job deleting or overwriting dependency sources while another job builds | Every Linux Rust job uses a fresh private `CARGO_HOME` under its runner's temporary directory; cache restoration and pruning affect only that directory. |
+| Shared Rustup home on persistent hosts | One job changing or removing a compiler or changing the default compiler used by another job | Every Linux Rust job uses a private `RUSTUP_HOME` and pinned compilers; only complete pinned toolchains are copied into it. |
 | Shared loopback ports on persistent hosts | One test job sending requests to another job's server | Each defensive CI job selects its own ports and verifies listener ownership before testing. |

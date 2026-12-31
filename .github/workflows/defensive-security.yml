@@ -86,6 +86,8 @@ jobs:
       # cargo-audit and cargo-deny run as cargo subcommands, and the
       # self-hosted runners do not all have cargo on PATH.
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
 
       - name: Install cargo-audit and cargo-deny
         run: |
@@ -106,6 +108,9 @@ jobs:
 
       - name: cargo-audit (fuzz targets)
         working-directory: fuzz
+        env:
+          # Auditing the fuzz lockfile uses the pinned project compiler.
+          RUSTUP_TOOLCHAIN: 1.100.1
         run: cargo audit --deny warnings
 
       - name: cargo-deny (advisories, licenses, bans, sources)
@@ -113,6 +118,9 @@ jobs:
 
       - name: cargo-deny (fuzz targets)
         working-directory: fuzz
+        env:
+          # Auditing the fuzz lockfile uses the pinned project compiler.
+          RUSTUP_TOOLCHAIN: 1.100.1
         run: cargo deny --locked check advisories licenses bans sources
 
   fuzz-smoke:
@@ -128,6 +136,8 @@ jobs:
 
       - name: Isolate Cargo home
         uses: ./.github/actions/isolate-cargo-home
+        with:
+          additional-toolchain: nightly-2026-12-25
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: nightly-2026-12-25
@@ -142,15 +152,15 @@ jobs:
 
       - name: Build fuzz targets
         working-directory: fuzz
-        run: RUSTUP_TOOLCHAIN=nightly cargo fuzz build
+        run: RUSTUP_TOOLCHAIN=nightly-2026-12-25 cargo fuzz build
 
       - name: Run bounded fuzz smoke
         working-directory: fuzz
         run: |
           set -euo pipefail
           for target in parse_k8s_yaml decode_wal_frames parse_quantities; do
-            echo "::group::RUSTUP_TOOLCHAIN=nightly cargo fuzz run ${target}"
-            RUSTUP_TOOLCHAIN=nightly cargo fuzz run "$target" -- -max_total_time=30 -rss_limit_mb=4096 -timeout=10
+            echo "::group::RUSTUP_TOOLCHAIN=nightly-2026-12-25 cargo fuzz run ${target}"
+            RUSTUP_TOOLCHAIN=nightly-2026-12-25 cargo fuzz run "$target" -- -max_total_time=30 -rss_limit_mb=4096 -timeout=10
             echo "::endgroup::"
           done
 
@@ -179,6 +189,8 @@ jobs:
       - name: Isolate Cargo home
         uses: ./.github/actions/isolate-cargo-home
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Kernel sandbox support
@@ -213,6 +225,8 @@ jobs:
       - name: Isolate Cargo home
         uses: ./.github/actions/isolate-cargo-home
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build tachyk and xtask
@@ -306,6 +320,8 @@ jobs:
       - name: Isolate Cargo home
         uses: ./.github/actions/isolate-cargo-home
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build tachyk and xtask
