@@ -1123,6 +1123,7 @@ pub async fn download_verified_release(
     let trust_root_json: Option<String> = None;
     let policy = tachyk_security::VerifyPolicy {
         trust_root_json,
+        identity_regexp: tachyk_security::release_identity_regexp_for_tag(&release.tag),
         ..tachyk_security::VerifyPolicy::default()
     };
     let verified_sums =

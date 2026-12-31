@@ -6,13 +6,13 @@
 #   curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh.sigstore.json
 #   cosign verify-blob \
 #     --bundle install.sh.sigstore.json \
-#     --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v.+$' \
+#     --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.0$' \
 #     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
 #     install.sh
 #   sh install.sh --version v0.5.0
 #
 # The script verifies the Cosign keyless bundle of SHA256SUMS (SHA256SUMS-darwin
-# on macOS) pinned to the tachyk/tachyk release workflow identity, then checks
+# on macOS) pinned to the tachyk/tachyk release workflow and the requested release tag, then checks
 # the downloaded tarball against that verified checksum manifest.
 #
 # Pass --sha256-only (or set TACHYK_SHA256_ONLY=1) only if cosign cannot be
@@ -33,7 +33,6 @@ if [ "${TACHYK_SHA256_ONLY:-0}" = "1" ]; then
 	VERIFY_COSIGN=0
 fi
 REPO="tachyk/tachyk"
-IDENTITY_REGEXP='^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v.+$'
 OIDC_ISSUER="https://token.actions.githubusercontent.com"
 
 usage() {
@@ -173,6 +172,9 @@ esac
 case "$VERSION" in
 *[!A-Za-z0-9._-]*) err "invalid version: $VERSION" ;;
 esac
+
+VERSION_REGEXP=$(printf '%s' "$VERSION" | sed 's/\./\\./g')
+IDENTITY_REGEXP="^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/$VERSION_REGEXP$"
 
 if [ -z "$INSTALL_DIR" ]; then
 	if [ "$(id -u)" -eq 0 ]; then

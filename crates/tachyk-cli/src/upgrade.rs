@@ -1259,6 +1259,11 @@ where
             provenance,
             policy,
         } => {
+            let mut policy = policy.clone();
+            if policy.identity_regexp == DEFAULT_RELEASE_IDENTITY_REGEXP {
+                policy.identity_regexp =
+                    tachyk_security::release_identity_regexp_for_tag(&cfg.target_version);
+            }
             let req = VerifyRequest {
                 artifact: cfg.binary.clone(),
                 expected_sha256: cfg.expected_sha256.clone(),
@@ -1267,7 +1272,7 @@ where
                 bundle_path: bundle.clone(),
                 provenance_path: provenance.clone(),
                 provenance_bundle_path: None,
-                policy: policy.clone(),
+                policy,
             };
             verify_artifact_supply_chain(&req)
                 .map(|r| ArtifactVerification {

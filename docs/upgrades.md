@@ -1,6 +1,6 @@
 # Zero-Downtime Rolling Upgrades
 
-`tachyk upgrade` performs deterministic, zero-downtime rolling upgrades across control-plane (Raft HA or single-node) and worker nodes with operational pre-flight verification, Cell-aware suspension, SHA-256 artifact verification, atomic staged binary swaps, worker cordon/drain/uncordon, and automatic rollback if any node fails health or quorum checks.
+`tachyk upgrade` performs deterministic, zero-downtime rolling upgrades across control-plane (Raft HA or single-node) and worker nodes with operational pre-flight verification, Cell-aware suspension, Sigstore signature and SHA-256 artifact verification, atomic staged binary swaps, worker cordon/drain/uncordon, and automatic rollback if any node fails health or quorum checks.
 
 ## Recorded live upgrade
 
@@ -65,6 +65,15 @@ When `tachyk upgrade plan` or `apply` detects a single-node deployment (1 contro
 ### `tachyk upgrade apply`
 
 Executes the staged rolling upgrade with fail-closed operational pre-flight, optional Cell suspension/exclusion (`--suspend-cell`, `--exclude-cell`), SHA-256 verification, atomic binary backup and swap (staged temp file + `0755` permissions + `fsync` + `rename`), optional daemon reload hook (`--reload-cmd`), and automatic rollback enabled by default.
+
+Before changing any node, `tachyk upgrade apply` verifies the Sigstore signature
+of the binary. Use `--bundle` for the binary's bundle (auto-detected as
+`<binary>.sigstore.json`), `--checksums` for a checksum manifest with its adjacent
+bundle, or both, and optionally `--provenance` for signed SLSA provenance.
+The signature must come from the `tachyk/tachyk` release workflow for the
+`--target-version` release. Unsigned, tampered, or mismatched binaries are
+refused. These checks are available on `main` and in releases built from it;
+the published `v0.5.0` binary checks SHA-256 only.
 
 ```sh
 tachyk upgrade apply \
@@ -135,7 +144,7 @@ Runs one maintenance pass immediately, regardless of the window. It still honors
 Runs the controller loop (`--interval-secs`, default 30; `--once` evaluates a single time). On every tick it checks the stored window. Outside the window it does nothing. Inside the window it:
 
 1. Lists releases from the release source and selects the newest release allowed by the policy.
-2. Downloads the platform archive and the release `SHA256SUMS` file and rejects the release if the archive digest does not match, the same SHA-256 verification used by the installer and by `tachyk upgrade apply --sha256`.
+2. Downloads the platform archive, the release `SHA256SUMS` file, and `SHA256SUMS.sigstore.json`. It verifies the checksum file's Sigstore signature against the release workflow and the selected release tag, then rejects the release if the archive digest does not match. A missing or invalid signature stops the upgrade before extraction. The signature check is available on `main` and in releases built from it.
 3. Runs the existing staged rolling upgrade (`tachyk upgrade apply` logic): fail-closed operational pre-flight, snapshot, binary backup, control-plane followers first, leader step-down, workers one at a time with cordon, drain, and uncordon, and automatic rollback when a node fails its health or quorum check.
 4. Records the result (`succeeded`, `rolled_back`, `blocked`, `failed`, or `up_to_date`) in the cluster store and writes a Kubernetes Event in `kube-system` with reason `MaintenanceSucceeded`, `MaintenanceRolledBack`, `MaintenanceBlocked`, or `MaintenanceFailed`.
 

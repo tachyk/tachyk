@@ -109,6 +109,19 @@ pub enum SupplyChainError {
     ProvenanceInvalid(String),
 }
 
+/// Certificate identity regexp for one exact official release tag.
+pub fn release_identity_regexp_for_tag(tag: &str) -> String {
+    let tag = if tag.starts_with('v') {
+        tag.to_string()
+    } else {
+        format!("v{tag}")
+    };
+    format!(
+        r"^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/{}$",
+        regex::escape(&tag)
+    )
+}
+
 /// Verification policy pinning certificate identity, OIDC issuer, and Sigstore trust root.
 #[derive(Debug, Clone)]
 pub struct VerifyPolicy {
@@ -1082,7 +1095,9 @@ pub fn verify_slsa_provenance(
             verify_sigstore_bundle(provenance_path, &auto, policy)?;
             true
         } else {
-            false
+            return Err(SupplyChainError::MissingBundle {
+                path: provenance_path.display().to_string(),
+            });
         }
     };
 
@@ -1581,10 +1596,7 @@ mod tests {
             },
         };
         let err = verify_artifact_supply_chain(&req).unwrap_err();
-        assert!(
-            matches!(err, SupplyChainError::IdentityMismatch { .. }),
-            "got {err}"
-        );
+        assert!(matches!(err, SupplyChainError::IdentityMismatch { .. }));
     }
 
     #[test]
@@ -1607,10 +1619,7 @@ mod tests {
             },
         };
         let err = verify_artifact_supply_chain(&req).unwrap_err();
-        assert!(
-            matches!(err, SupplyChainError::IssuerMismatch { .. }),
-            "got {err}"
-        );
+        assert!(matches!(err, SupplyChainError::IssuerMismatch { .. }));
     }
 
     #[test]
@@ -1629,10 +1638,7 @@ mod tests {
             policy: VerifyPolicy::default(),
         };
         let err = verify_artifact_supply_chain(&req).unwrap_err();
-        assert!(
-            matches!(err, SupplyChainError::MissingBundle { .. }),
-            "got {err}"
-        );
+        assert!(matches!(err, SupplyChainError::MissingBundle { .. }));
     }
 
     #[test]
@@ -1651,9 +1657,34 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(
-            matches!(err, SupplyChainError::ProvenanceInvalid(_)),
-            "got {err}"
+        assert!(matches!(err, SupplyChainError::ProvenanceInvalid(_)));
+    }
+
+    #[test]
+    fn rejects_unsigned_slsa_provenance() {
+        let fx = create_synthetic_fixture(
+            "https://github.com/tachyk/tachyk/.github/workflows/release.yml@refs/tags/v0.5.0",
+            DEFAULT_OIDC_ISSUER,
         );
+        fs::remove_file(&fx.provenance_bundle_path).unwrap();
+        let (_, _, sha256) = compute_sha256(&fx.artifact_path).unwrap();
+        let policy = VerifyPolicy {
+            trust_root_json: Some(fx.trust_root_json),
+            ..VerifyPolicy::default()
+        };
+        assert!(matches!(
+            verify_slsa_provenance(&sha256, &fx.provenance_path, None, &policy),
+            Err(SupplyChainError::MissingBundle { .. })
+        ));
+    }
+
+    #[test]
+    fn release_identity_is_pinned_to_exact_tag() {
+        let re = Regex::new(&release_identity_regexp_for_tag("0.5.0")).unwrap();
+        let prefix = "https://github.com/tachyk/tachyk/.github/workflows/release.yml@refs/tags/";
+        assert!(re.is_match(&format!("{prefix}v0.5.0")));
+        assert!(!re.is_match(&format!("{prefix}v0.5.1")));
+        assert!(!re.is_match(&format!("{prefix}v0x5x0")));
+        assert!(!re.is_match(&format!("{prefix}v0.5.0-rc1")));
     }
 }

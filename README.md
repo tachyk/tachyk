@@ -31,6 +31,7 @@ State lives in memory and is made durable by an async group-commit WAL on
 - mTLS (TLS 1.3 via `aws-lc-rs`) with automatic certificate hot-rotation (`CertRotator`) and two-phase CA rotation (`tachyk cert rotate-ca`), optional FIPS 140-3 build profiles (`--features fips` / `--features fips-module`), K8s RBAC, Linux Landlock (`--landlock`) + Seccomp-BPF (`--seccomp`) self-sandboxing, `memfd_secret(2)` key storage for long-lived private keys with an automatic, logged locked-memory fallback (`--secret-memory`, reported by `tachyk doctor`), pure-Rust cgroup v2 enforcement, Prometheus `/metrics`, Cosign/SLSA signed releases, and a read-only `tachyk OS` UKI + `composefs` appliance (`appliance/`)
 - Opt-in [OpenStack Nova and Keystone integration](docs/openstack.md#9-native-nova-and-keystone-integration) (`--cloud-provider openstack`, default `none`): node metadata, removal of nodes whose Nova servers were deleted, and worker autoscaling. Available on main, in next release.
 - Optional [Linux kernel TLS](docs/ktls-offload.md) (`--ktls off|auto|on`, default `off`): offloads TLS records after a userspace `rustls` handshake, with fallback to userspace `rustls`. Disabled in FIPS builds. In the measured software-only benchmark, kTLS reduced userspace CPU but increased total CPU and lowered throughput. Available on main, in next release.
+- Signed installation and upgrades: Cosign verification by default in `install.sh`, offline `tachyk verify`, and `tachyk upgrade` that refuses unsigned or tampered artifacts. Available on main, in next release.
 
 > Status: v0.5.0. APIs and on-disk formats may change before 1.0.
 
@@ -211,16 +212,20 @@ In a separate single-core `BPF_PROG_TEST_RUN` microbenchmark on a dedicated-CPU 
 ## Quickstart
 
 ```sh
-# Download and verify the signed release installer (Cosign verification is on by default):
-curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh
-curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh.sigstore.json
+# Download and verify the signed release installer, then install with Cosign verification:
+curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh &&
+curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh.sigstore.json &&
 cosign verify-blob \
   --bundle install.sh.sigstore.json \
-  --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v.+$' \
+  --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.0$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  install.sh
-sh install.sh --version v0.5.0
+  install.sh &&
+sh install.sh --version v0.5.0 --verify-cosign
 ```
+
+The `--verify-cosign` flag is required by the installer published with `v0.5.0`.
+The installer on `main` and in later releases built from it verifies Cosign
+signatures by default and installs nothing if verification fails.
 
 Other installation methods, including Homebrew, Debian and RPM packages, Nix,
 and Cosign verification of the install script, are in [Installation](docs/installation.md).
@@ -326,6 +331,16 @@ sha256sum -c SHA256SUMS
 
 A release artifact that fails any of these checks did not come from the official tachyk release pipeline. Do not run it, and report it as described in SECURITY.md.
 
+
+On `main` and in releases built from it, verify a release artifact offline without
+`cosign` (download the artifact, `SHA256SUMS`, `SHA256SUMS.sigstore.json`,
+`tachyk-0.5.0.intoto.jsonl`, and `tachyk-0.5.0.intoto.jsonl.sigstore.json` first):
+
+```sh
+tachyk verify tachyk-v0.5.0-linux-x86_64.tar.gz \
+  --checksums SHA256SUMS \
+  --provenance tachyk-0.5.0.intoto.jsonl
+```
 
 ## Building
 

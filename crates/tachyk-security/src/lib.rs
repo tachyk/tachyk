@@ -81,5 +81,6 @@ pub use supply_chain::{
     BundleVerificationSummary, DEFAULT_OIDC_ISSUER, DEFAULT_RELEASE_IDENTITY_REGEXP,
     ProvenanceVerificationSummary, SIGSTORE_PUBLIC_GOOD_TRUSTED_ROOT_JSON, SupplyChainError,
     SupplyChainVerificationReport, VerifyPolicy, VerifyRequest, compute_sha256,
-    verify_artifact_supply_chain, verify_sigstore_bundle, verify_slsa_provenance,
+    release_identity_regexp_for_tag, verify_artifact_supply_chain, verify_sigstore_bundle,
+    verify_slsa_provenance,
 };
