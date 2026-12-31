@@ -37,6 +37,10 @@
   - Evaluates verbs (`Get`, `List`, `Watch`, `Put`, `Delete`, `Cluster`, `All`), resource prefixes, and namespaces without heap allocation; denied HTTP requests return standard Kubernetes `403 Forbidden` `Status` payloads.
 - **Non-blocking JSONL audit log (`AuditLogger`, `--audit-log <path>`):** Ships structured `(ts_ms, subject, verb, resource, decision)` records over a bounded `crossbeam-channel` to a background writer thread.
 
+## Workload Security Defaults
+
+`tachyk serve` applies Pod Security `restricted`, Seccomp `RuntimeDefault`, user namespaces where supported, and default-on audit logging. See [Secure Product Defaults](security/secure-defaults.md).
+
 ## Kubernetes API Defaults
 
 In builds from the current source, `tachyk serve --k8s-http <addr>` refuses to start unless mutual TLS (`--tls-cert`, `--tls-key`, and `--tls-client-ca`) and authentication (`--rbac` or OIDC) are configured.
@@ -53,7 +57,7 @@ Generate certificates only once for a new cluster; use the existing CA when the 
 
 The server ignores `X-Remote-User` and `X-Remote-Group` by default. `--k8s-trust-proxy-headers` accepts them only when `--tls-cert`, `--tls-key`, and `--tls-client-ca` are set, so the reverse proxy must present a certificate signed by that CA.
 
-`--insecure-cleartext-http` allows cleartext HTTP or operation without authentication. Use it only on an isolated local development machine or in automated tests. The released v0.5.0 does not include these defaults or the two new flags.
+`--insecure-cleartext-http` allows cleartext HTTP or operation without authentication. Use it only on an isolated local development machine or in automated tests. These defaults and flags were introduced in v0.5.1 (v0.5.0 did not include them).
 
 ## 4. Admission Webhooks & In-Process CEL (`tachyk-compat/src/admission.rs`)
 
@@ -71,6 +75,10 @@ The server ignores `X-Remote-User` and `X-Remote-Group` by default. `--k8s-trust
 - **Signed releases:** Every release tarball, `SHA256SUMS`, `SHA256SUMS-darwin`, the SPDX SBOM (`tachyk-<tag>-sbom.spdx.json`), the CycloneDX SBOM, and the SLSA provenance file (`tachyk-<version>.intoto.jsonl`) are signed with Sigstore Cosign keyless OIDC and ship with GitHub SLSA build provenance attestations (plus optional Apple Developer ID notarization for macOS). See [SECURITY.md](../SECURITY.md) for verification commands.
 - **Defensive security CI:** Every pull request and push to `main` that changes product files runs dependency auditing (`cargo-audit`, `cargo-deny`), a bounded `cargo-fuzz` smoke test, Schemathesis API contract fuzzing with a live unauthenticated-request rejection gate, RBAC, NetworkPolicy, Seccomp-BPF, Landlock, and mTLS regression tests, and Kubescape and kube-bench posture scans. See [Defensive Security CI](defensive-security-ci.md).
 - **Read-only UKI appliance:** For hardened immutable node deployments, see [appliance/README.md](../appliance/README.md) (`tachyk OS` UEFI Secure Boot UKI + `EROFS`/`composefs`/`fs-verity` + TPM 2.0 PCR 7/11).
+
+## CVE coverage gate
+
+`cargo xtask upstream-cve-check` checks the coverage files under `security/cve-coverage/`. Every non-Kubernetes advisory must have a recorded per-advisory assessment, and every protected Kubernetes CVE must reference a regression test named after that CVE. See [Security Policy](../SECURITY.md#kubernetes-and-upstream-cve-coverage) and [Defensive Security CI](defensive-security-ci.md#upstream-cve-coverage).
 
 ## 7. CLI Flags
 

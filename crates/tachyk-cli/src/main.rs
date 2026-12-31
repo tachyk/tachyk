@@ -188,9 +188,45 @@ enum Commands {
         /// Enable built-in in-memory RBAC enforcement (default admin + viewer roles).
         #[arg(long)]
         rbac: bool,
-        /// Path to non-blocking JSONL security audit log.
-        #[arg(long)]
+        /// Path to non-blocking JSONL security audit log (defaults to <data-dir>/audit.jsonl unless --no-audit-log is set).
+        #[arg(long, env = "TACHYK_AUDIT_LOG")]
         audit_log: Option<PathBuf>,
+        /// Disable the default-on JSONL security audit log.
+        #[arg(long, env = "TACHYK_NO_AUDIT_LOG")]
+        no_audit_log: bool,
+        /// Maximum audit log file size in MiB before rotation.
+        #[arg(long, env = "TACHYK_AUDIT_LOG_MAX_SIZE", default_value_t = tachyk_security::DEFAULT_AUDIT_MAX_SIZE_MB)]
+        audit_log_max_size: u64,
+        /// Maximum number of rotated audit log backup files to retain.
+        #[arg(long, env = "TACHYK_AUDIT_LOG_MAX_BACKUPS", default_value_t = tachyk_security::DEFAULT_AUDIT_MAX_BACKUPS)]
+        audit_log_max_backups: usize,
+        /// Maximum age in days for rotated audit log backup files.
+        #[arg(long, env = "TACHYK_AUDIT_LOG_MAX_AGE", default_value_t = tachyk_security::DEFAULT_AUDIT_MAX_AGE_DAYS)]
+        audit_log_max_age: u64,
+        /// Security audit policy level (none, metadata, request, request-response).
+        #[arg(long, env = "TACHYK_AUDIT_POLICY_LEVEL", default_value = "metadata")]
+        audit_policy_level: String,
+        /// Cluster-wide default Pod Security Admission level (restricted, baseline, privileged).
+        #[arg(
+            long,
+            env = "TACHYK_POD_SECURITY_DEFAULT_LEVEL",
+            default_value = "restricted"
+        )]
+        pod_security_default_level: String,
+        /// Comma-separated namespaces exempted from cluster-wide default Pod Security Admission.
+        #[arg(
+            long,
+            env = "TACHYK_POD_SECURITY_EXEMPT_NAMESPACES",
+            value_delimiter = ',',
+            default_value = "kube-system,kube-public,kube-node-lease,tachyk-system"
+        )]
+        pod_security_exempt_namespaces: Vec<String>,
+        /// Automatically apply seccompProfile.type=RuntimeDefault when a pod specifies none.
+        #[arg(long, env = "TACHYK_DEFAULT_SECCOMP_RUNTIME_DEFAULT", default_value_t = true, action = clap::ArgAction::Set)]
+        default_seccomp_runtime_default: bool,
+        /// Automatically set hostUsers=false on non-exempt pods when supported by the kernel (auto, always, never).
+        #[arg(long, env = "TACHYK_DEFAULT_USER_NAMESPACES", default_value = "auto")]
+        default_user_namespaces: String,
         /// Optional HTTP/1.1 + HTTP/2 Kubernetes API compatibility shim listen address (e.g. 127.0.0.1:6443).
         #[arg(long)]
         k8s_http: Option<std::net::SocketAddr>,
@@ -1282,6 +1318,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             tls_client_ca,
             rbac,
             audit_log,
+            no_audit_log,
+            audit_log_max_size,
+            audit_log_max_backups,
+            audit_log_max_age,
+            audit_policy_level,
+            pod_security_default_level,
+            pod_security_exempt_namespaces,
+            default_seccomp_runtime_default,
+            default_user_namespaces,
             k8s_http,
             k8s_tokens,
             k8s_trust_proxy_headers,
@@ -1567,9 +1612,20 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 None
             };
-            let audit = match audit_log {
-                Some(p) => Some(tachyk_security::AuditLogger::open(&p)?),
-                None => None,
+            let audit = if no_audit_log {
+                None
+            } else {
+                let audit_path = audit_log.unwrap_or_else(|| cli.data_dir.join("audit.jsonl"));
+                let policy_level: tachyk_security::AuditPolicyLevel =
+                    audit_policy_level.parse().map_err(|e: String| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+                    })?;
+                let audit_cfg = tachyk_security::AuditLogConfig::new(audit_path)
+                    .with_max_size_mb(audit_log_max_size)
+                    .with_max_backups(audit_log_max_backups)
+                    .with_max_age_days(audit_log_max_age)
+                    .with_policy_level(policy_level);
+                Some(tachyk_security::AuditLogger::open_with_config(audit_cfg)?)
             };
             let k8s_rbac = rbac_eng.clone();
             let k8s_tls_cfg = tls_cfg.clone();
@@ -2107,6 +2163,26 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     enable_pod_mtls,
                     node_remediation: node_remediation_cfg.clone(),
                     io_uring_net: io_uring_net_reactor.clone(),
+                    default_pod_security_level: pod_security_default_level.parse().map_err(
+                        |e: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, e),
+                    )?,
+                    pod_security_exempt_namespaces: pod_security_exempt_namespaces.clone(),
+                    default_seccomp_runtime_default,
+                    default_user_namespaces: match default_user_namespaces
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "auto" => tachyk_compat::http_shim::probe_user_namespaces_supported(),
+                        "always" | "true" | "on" => true,
+                        "never" | "false" | "off" => false,
+                        other => {
+                            return Err(format!(
+                                "invalid --default-user-namespaces '{other}' (expected auto, always, or never)"
+                            )
+                            .into());
+                        }
+                    },
                     ..tachyk_compat::http_shim::HttpShimConfig::default()
                 };
                 let advertised_ip = tachyk_agent::detect_node_ip();

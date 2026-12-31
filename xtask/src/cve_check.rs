@@ -126,11 +126,41 @@ pub fn run(root: &Path, args: &[String]) -> bool {
             if reason.is_empty() {
                 problems.push(format!("{name}: {id} missing non-empty `reason`"));
             }
+            if name != "kubernetes" {
+                let assessment = entry
+                    .get("assessment")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if assessment.is_empty() {
+                    problems.push(format!(
+                        "{name}: {id} missing recorded per-advisory `assessment`"
+                    ));
+                } else if !assessment.contains(id) {
+                    problems.push(format!(
+                        "{name}: {id} assessment must name this advisory id"
+                    ));
+                } else if assessment.contains("without sharing Go code") {
+                    problems.push(format!(
+                        "{name}: {id} assessment is the generic reimplementation note, not a per-advisory review"
+                    ));
+                }
+            }
             let test_name = entry
                 .get("test")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            if name == "kubernetes" && status == "protected" {
+                let slug = id.to_ascii_lowercase().replace('-', "_");
+                match test_name {
+                    Some(tn) if tn.contains(&slug) => {}
+                    Some(tn) => problems.push(format!(
+                        "{name}: {id} is protected but test `{tn}` is not named after the CVE"
+                    )),
+                    None => {}
+                }
+            }
             if matches!(status, "protected" | "fixed") {
                 match test_name {
                     None => {

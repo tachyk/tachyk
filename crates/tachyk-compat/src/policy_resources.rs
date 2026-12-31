@@ -1179,14 +1179,130 @@ const PSS_RESTRICTED_ALLOWED_VOLUMES: &[&str] = &[
     "secret",
 ];
 
+/// Default Kubernetes namespaces exempted from cluster-wide Pod Security Admission enforcement.
+pub const DEFAULT_PSA_EXEMPT_NAMESPACES: &[&str] = &[
+    "kube-system",
+    "kube-public",
+    "kube-node-lease",
+    "tachyk-system",
+];
+
+/// Cluster-wide Pod Security Standards enforcement profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PodSecurityLevel {
+    /// No cluster-wide Pod Security restriction unless a namespace sets an explicit label.
+    Privileged,
+    /// Prevent known privilege escalations while allowing common workloads.
+    Baseline,
+    /// Enforce current Pod hardening best practices (non-root, drop ALL capabilities, no privilege escalation).
+    #[default]
+    Restricted,
+}
+
+impl PodSecurityLevel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Privileged => "privileged",
+            Self::Baseline => "baseline",
+            Self::Restricted => "restricted",
+        }
+    }
+}
+
+impl std::str::FromStr for PodSecurityLevel {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "privileged" => Ok(Self::Privileged),
+            "baseline" => Ok(Self::Baseline),
+            "restricted" => Ok(Self::Restricted),
+            other => Err(format!(
+                "invalid pod security level '{other}' (expected restricted, baseline, or privileged)"
+            )),
+        }
+    }
+}
+
+/// Probes whether the current Linux kernel supports unprivileged user namespaces for pods.
+pub fn probe_user_namespaces_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if !std::path::Path::new("/proc/self/ns/user").exists() {
+            return false;
+        }
+        if let Ok(max_ns) = std::fs::read_to_string("/proc/sys/user/max_user_namespaces")
+            && max_ns.trim().parse::<u64>().unwrap_or(0) == 0
+        {
+            return false;
+        }
+        if let Ok(unpriv) = std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone")
+            && unpriv.trim() == "0"
+        {
+            return false;
+        }
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Applies secure pod admission defaults before Pod Security validation:
+/// - Sets `spec.securityContext.seccompProfile.type = "RuntimeDefault"` when no pod seccompProfile is set.
+/// - Sets `spec.hostUsers = false` on non-exempt namespaces when supported by the kernel and no host namespaces are requested.
+pub(crate) fn apply_pod_security_defaults(
+    pod: &mut Value,
+    ns: &str,
+    apply_seccomp_default: bool,
+    apply_userns_default: bool,
+    exempt_namespaces: &[String],
+) {
+    let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let is_exempt = exempt_namespaces.iter().any(|e| e == ns);
+
+    if apply_seccomp_default {
+        let has_pod_seccomp = spec
+            .get("securityContext")
+            .and_then(|sc| sc.get("seccompProfile"))
+            .is_some_and(|sp| !sp.is_null());
+        if !has_pod_seccomp {
+            let sc = spec
+                .entry("securityContext".to_string())
+                .or_insert_with(|| json!({}));
+            if let Some(sc_obj) = sc.as_object_mut() {
+                sc_obj.insert(
+                    "seccompProfile".to_string(),
+                    json!({ "type": "RuntimeDefault" }),
+                );
+            }
+        }
+    }
+
+    if apply_userns_default && !is_exempt {
+        let has_host_users = spec.get("hostUsers").is_some_and(|v| !v.is_null());
+        let uses_host_ns = spec.get("hostNetwork").and_then(Value::as_bool) == Some(true)
+            || spec.get("hostPID").and_then(Value::as_bool) == Some(true)
+            || spec.get("hostIPC").and_then(Value::as_bool) == Some(true);
+        if !has_host_users && !uses_host_ns {
+            spec.insert("hostUsers".to_string(), Value::Bool(false));
+        }
+    }
+}
+
 /// Enforces Kubernetes Pod Security Standards (`baseline` or `restricted`) based on the
-/// namespace's `pod-security.kubernetes.io/enforce` label, or defaults to `baseline` when
-/// strict multi-tenancy isolation is enabled (cluster-wide or via `tachyk.dev/tenant-isolation=strict`).
+/// namespace's `pod-security.kubernetes.io/enforce` label, cluster-wide `default_level`,
+/// or `baseline` when strict multi-tenancy isolation is enabled.
 pub(crate) fn validate_pod_security_standards(
     store: &Store,
     ns: &str,
     pod: &Value,
     cluster_multi_tenancy_isolation: bool,
+    default_level: PodSecurityLevel,
+    exempt_namespaces: &[String],
 ) -> Result<(), String> {
     let ns_key = format!("k8s/v1/namespaces/_cluster/{ns}");
     let ns_obj = store
@@ -1215,13 +1331,24 @@ pub(crate) fn validate_pod_security_standards(
         label_strict || ann_strict
     });
 
-    let is_system_ns = matches!(ns, "kube-system" | "kube-public" | "kube-node-lease");
+    let is_exempt =
+        exempt_namespaces.iter().any(|e| e == ns) || DEFAULT_PSA_EXEMPT_NAMESPACES.contains(&ns);
     let level = match explicit_level {
         Some("privileged") => return Ok(()),
         Some("baseline") => "baseline",
         Some("restricted") => "restricted",
-        _ if (cluster_multi_tenancy_isolation || ns_strict) && !is_system_ns => "baseline",
-        _ => return Ok(()),
+        _ if is_exempt => return Ok(()),
+        _ => match default_level {
+            PodSecurityLevel::Restricted => "restricted",
+            PodSecurityLevel::Baseline => "baseline",
+            PodSecurityLevel::Privileged => {
+                if cluster_multi_tenancy_isolation || ns_strict {
+                    "baseline"
+                } else {
+                    return Ok(());
+                }
+            }
+        },
     };
 
     let Some(spec) = pod.get("spec") else {
@@ -2428,6 +2555,105 @@ mod tests {
         assert!(
             err.contains("requests.example.com/dongle"),
             "expected extended resource quota error"
+        );
+    }
+}
+
+#[cfg(test)]
+mod psa_defaults_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn apply_pod_security_defaults_sets_seccomp_and_userns() {
+        let mut pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "demo" },
+            "spec": { "containers": [{ "name": "app", "image": "busybox" }] }
+        });
+        let exempt: Vec<String> = DEFAULT_PSA_EXEMPT_NAMESPACES
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        apply_pod_security_defaults(&mut pod, "default", true, true, &exempt);
+        assert_eq!(
+            pod["spec"]["securityContext"]["seccompProfile"]["type"],
+            "RuntimeDefault"
+        );
+        assert_eq!(pod["spec"]["hostUsers"], Value::Bool(false));
+    }
+
+    #[test]
+    fn apply_pod_security_defaults_respects_exempt_ns_and_explicit_seccomp() {
+        let mut pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "sys" },
+            "spec": {
+                "securityContext": { "seccompProfile": { "type": "Localhost", "localhostProfile": "custom.json" } },
+                "containers": [{ "name": "app", "image": "busybox" }]
+            }
+        });
+        let exempt: Vec<String> = DEFAULT_PSA_EXEMPT_NAMESPACES
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        apply_pod_security_defaults(&mut pod, "kube-system", true, true, &exempt);
+        assert_eq!(
+            pod["spec"]["securityContext"]["seccompProfile"]["type"],
+            "Localhost"
+        );
+        assert!(pod["spec"].get("hostUsers").is_none());
+    }
+
+    #[test]
+    fn cluster_default_restricted_enforced_and_system_ns_exempt() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+        let plain_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "plain" },
+            "spec": { "containers": [{ "name": "app", "image": "busybox" }] }
+        });
+        let exempt: Vec<String> = DEFAULT_PSA_EXEMPT_NAMESPACES
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let err = validate_pod_security_standards(
+            &store,
+            "default",
+            &plain_pod,
+            false,
+            PodSecurityLevel::Restricted,
+            &exempt,
+        )
+        .unwrap_err();
+        assert!(err.contains("restricted:latest"), "got: {err}");
+
+        // System namespaces are exempted by default.
+        assert!(
+            validate_pod_security_standards(
+                &store,
+                "kube-system",
+                &plain_pod,
+                false,
+                PodSecurityLevel::Restricted,
+                &exempt,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_pod_security_standards(
+                &store,
+                "tachyk-system",
+                &plain_pod,
+                false,
+                PodSecurityLevel::Restricted,
+                &exempt,
+            )
+            .is_ok()
         );
     }
 }
