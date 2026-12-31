@@ -953,6 +953,24 @@ mod tests {
         assert!(orphan_pod_netns_names(&[live_ns], &live).is_empty());
     }
 
+    #[test]
+    fn orphan_pod_netns_names_keeps_a_pod_that_is_still_running_prestop() {
+        // Graceful deletion removes the native pod record before preStop finishes.
+        // The sweep must still treat that pod as live while shutdown is in progress,
+        // otherwise the hook loses its network namespace and cannot deliver.
+        let terminating = "pods/lifecycle/pod-with-prestop-exec-hook".to_string();
+        let stale = "pods/default/deleted-pod".to_string();
+        let terminating_ns = pod_netns_names(&terminating).ns_name;
+        let stale_ns = pod_netns_names(&stale).ns_name;
+        let existing = vec![terminating_ns.clone(), stale_ns.clone()];
+        let store_live = std::collections::HashSet::new();
+        assert!(orphan_pod_netns_names(&existing, &store_live).contains(&terminating_ns));
+        let protected = std::collections::HashSet::from([terminating]);
+        let orphans = orphan_pod_netns_names(&existing, &protected);
+        assert_eq!(orphans, vec![stale_ns]);
+        assert!(!orphans.contains(&terminating_ns));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn builtin_pod_netns_keeps_isolation_firewall_and_idempotent_cleanup() {

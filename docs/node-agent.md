@@ -57,6 +57,8 @@ At startup `RuntimeCapabilities::probe()` selects the strongest working backend 
 
 OCI workload containers start with a soft `RLIMIT_NOFILE` of 4096 and a hard limit of 1048576, so workloads such as Memcached can raise their own open-file limit.
 
+A graceful pod deletion removes the native pod record before the `preStop` hook finishes. The agent keeps that pod's network namespace and work directory until shutdown completes, so the hook can still reach other pods and a concurrent orphan sweep or a second stop does not delete them early.
+
 When the agent restarts, it reserves pod addresses that existing `tachyk-*` pod network namespaces still hold. If a stored pod address is held by another pod namespace, the agent allocates a new address instead of reusing it.
 
 When a root agent starts a pod with `hostUsers: false` and the kernel cannot idmap the overlay mount itself, the agent idmaps the overlay lower layers and leaves the upper and work directories unmapped so the overlay remains writable. It creates missing bind-mount targets in that root filesystem before the container starts.
