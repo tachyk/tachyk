@@ -72,6 +72,10 @@ The server ignores `X-Remote-User` and `X-Remote-Group` by default. `--k8s-trust
 - **Defensive security CI:** Every pull request and push to `main` that changes product files runs dependency auditing (`cargo-audit`, `cargo-deny`), a bounded `cargo-fuzz` smoke test, Schemathesis API contract fuzzing with a live unauthenticated-request rejection gate, RBAC, NetworkPolicy, Seccomp-BPF, Landlock, and mTLS regression tests, and Kubescape and kube-bench posture scans. See [Defensive Security CI](defensive-security-ci.md).
 - **Read-only UKI appliance:** For hardened immutable node deployments, see [appliance/README.md](../appliance/README.md) (`tachyk OS` UEFI Secure Boot UKI + `EROFS`/`composefs`/`fs-verity` + TPM 2.0 PCR 7/11).
 
+## CVE coverage gate
+
+`cargo xtask upstream-cve-check` checks the coverage files under `security/cve-coverage/`. Every non-Kubernetes advisory must have a recorded per-advisory assessment, and every protected Kubernetes CVE must reference a regression test named after that CVE. See [Security Policy](../SECURITY.md#kubernetes-and-upstream-cve-coverage) and [Defensive Security CI](defensive-security-ci.md#upstream-cve-coverage).
+
 ## 7. CLI Flags
 
 - `tachyk serve ... [--tls-cert <p> --tls-key <p> --tls-client-ca <p>] [--k8s-http <addr>] [--rbac] [--k8s-token <token=user>] [--audit-log <p>]`

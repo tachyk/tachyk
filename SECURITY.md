@@ -83,6 +83,10 @@ tachyk maintains machine-readable coverage tracking under `security/cve-coverage
 - **Offline consistency gate (PR check):** `cargo xtask upstream-cve-check --offline` validates every coverage file under `security/cve-coverage/` and verifies that every `protected` or `fixed` entry references an existing Rust regression test under `crates/`, that every protected Kubernetes CVE names a test after that CVE, and that every non-Kubernetes advisory has a recorded per-advisory `assessment`.
 - **Daily upstream feed & chart scan:** `.github/workflows/upstream-cve-check.yml` runs `cargo xtask upstream-cve-check` (and `cargo xtask k8s-cve-check`) daily against the official Kubernetes CVE feed and OSV.dev, plus a Trivy scan of pinned Helm charts. A scheduled failure serves as the internal alert.
 
+Both modes fail when a non-Kubernetes advisory has no recorded assessment, when that assessment does not name its advisory ID, or when it is only the generic reimplementation note. Both modes also fail when an entry marked protected or fixed has no existing test, and when a protected Kubernetes CVE does not reference a test whose name contains that CVE. The online mode additionally fails when the official Kubernetes feed or OSV.dev reports an advisory that is missing from the coverage files. Entries in the Kubernetes coverage file record their review in the required `reason` field.
+
+Secret and ConfigMap projection, including projected volumes, rejects symlinked parent directories, replaces a symlink at the destination file, and opens the file without following symlinks on Unix. Use a data directory whose path contains no symlinks. OCI layer extraction does not change the permissions of a symlink target. The node agent uses `crun` as its external OCI runtime and does not fall back to a host `runc` binary.
+
 ### Covered Kubernetes & Kernel Regression Tests
 
 | Advisory / Baseline | Regression Test |

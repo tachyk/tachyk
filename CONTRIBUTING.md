@@ -37,6 +37,7 @@ Pull requests that change only documentation or static files (`*.md`,
 the Rust build, lint, and test steps, except for building `xtask` itself.
 
 - One logical change per PR. Keep refactors separate from behavior changes.
+- When adding or changing a CVE coverage entry under `security/cve-coverage/`, record a per-advisory `assessment` for every non-Kubernetes advisory and run `cargo xtask upstream-cve-check --offline`. The gate fails if an assessment is missing.
 - Add a test for every bug fix.
 - Changes to the WAL or snapshot format need a changelog fragment in
   `changelog.d/` and a migration path.

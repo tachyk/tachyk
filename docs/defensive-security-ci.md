@@ -42,3 +42,15 @@ schemathesis run http://127.0.0.1:6443/openapi/v2 -H "Authorization: Bearer ci-a
 kubescape scan framework nsa --kubeconfig ./kubeconfig --format json --output kubescape-nsa.json
 cargo xtask scan-report kubescape kubescape-nsa.json
 ```
+
+## Upstream CVE coverage
+
+[`.github/workflows/upstream-cve-check.yml`](../.github/workflows/upstream-cve-check.yml) runs `cargo xtask upstream-cve-check --offline` on pull requests that change the coverage files, `xtask/`, crate tests, the Helm compatibility matrix, or that workflow, and on pushes to `main` that change the coverage files, `xtask/`, the Helm compatibility matrix, or that workflow. The offline job also runs daily at 04:15 UTC. The online check runs daily, on manual dispatch, and on the same pushes to `main`, followed by a Trivy scan of the pinned Helm configuration.
+
+```sh
+cargo xtask upstream-cve-check --offline
+cargo xtask upstream-cve-check
+cargo test --locked -p tachyk-compat --test k8s_cve_protected
+```
+
+Both modes fail if any non-Kubernetes advisory under `security/cve-coverage/` lacks a recorded per-advisory `assessment`. Record the assessment in the same change that adds the advisory. If the gate reports a new advisory, review whether it affects tachyk, add its entry, and add or name a regression test when the entry is protected or fixed. See [Kubernetes and Upstream CVE Coverage](../SECURITY.md#kubernetes-and-upstream-cve-coverage) for the full rules.
