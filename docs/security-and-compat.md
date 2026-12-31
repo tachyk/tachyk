@@ -37,6 +37,10 @@
   - Evaluates verbs (`Get`, `List`, `Watch`, `Put`, `Delete`, `Cluster`, `All`), resource prefixes, and namespaces without heap allocation; denied HTTP requests return standard Kubernetes `403 Forbidden` `Status` payloads.
 - **Non-blocking JSONL audit log (`AuditLogger`, `--audit-log <path>`):** Ships structured `(ts_ms, subject, verb, resource, decision)` records over a bounded `crossbeam-channel` to a background writer thread.
 
+## Workload Security Defaults
+
+`tachyk serve` applies Pod Security `restricted`, Seccomp `RuntimeDefault`, user namespaces where supported, and default-on audit logging. See [Secure Product Defaults](security/secure-defaults.md).
+
 ## Kubernetes API Defaults
 
 In builds from the current source, `tachyk serve --k8s-http <addr>` refuses to start unless mutual TLS (`--tls-cert`, `--tls-key`, and `--tls-client-ca`) and authentication (`--rbac` or OIDC) are configured.

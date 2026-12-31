@@ -2446,7 +2446,12 @@ fn resolve_effective_security_context(pod: &Value, container: &Value) -> Option<
         .and_then(|s| s.get("securityContext"))
         .and_then(Value::as_object);
     let c_sc = container.get("securityContext").and_then(Value::as_object);
-    if pod_sc.is_none() && c_sc.is_none() {
+    let host_users_set = pod
+        .get("spec")
+        .and_then(|spec| spec.get("hostUsers"))
+        .and_then(Value::as_bool)
+        .is_some();
+    if pod_sc.is_none() && c_sc.is_none() && !host_users_set {
         return None;
     }
     let run_as_user = c_sc
@@ -2526,6 +2531,26 @@ fn resolve_effective_security_context(pod: &Value, container: &Value) -> Option<
         if !smap.is_empty() {
             out.insert("sysctls".to_string(), Value::Object(smap));
         }
+    }
+    let seccomp = c_sc
+        .and_then(|sc| sc.get("seccompProfile"))
+        .and_then(|sp| sp.get("type"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            pod_sc
+                .and_then(|sc| sc.get("seccompProfile"))
+                .and_then(|sp| sp.get("type"))
+                .and_then(Value::as_str)
+        });
+    if let Some(profile) = seccomp {
+        out.insert("seccomp_profile".to_string(), json!(profile));
+    }
+    if let Some(host_users) = pod
+        .get("spec")
+        .and_then(|spec| spec.get("hostUsers"))
+        .and_then(Value::as_bool)
+    {
+        out.insert("host_users".to_string(), json!(host_users));
     }
     if out.is_empty() {
         None

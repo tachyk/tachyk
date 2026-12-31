@@ -157,7 +157,10 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         working-directory: dist-release
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes ./*.tar.gz ./*.deb ./*.rpm ./SHA256SUMS ./*.spdx.json ./*.cdx.json ./*.intoto.jsonl ./*.sigstore.json
+        run: |
+          set -euo pipefail
+          python3 ../scripts/release-breaking-changes.py "$GITHUB_REF_NAME" > "$RUNNER_TEMP/breaking-changes.md"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/breaking-changes.md" --generate-notes ./*.tar.gz ./*.deb ./*.rpm ./SHA256SUMS ./*.spdx.json ./*.cdx.json ./*.intoto.jsonl ./*.sigstore.json
 
   build-macos:
     environment: release

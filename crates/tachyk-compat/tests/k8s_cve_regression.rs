@@ -411,7 +411,7 @@ async fn cve_2023_2431_seccomp_localhost_empty_and_restricted_enforced() {
     .await;
     assert_eq!(st, 403, "body: {body}");
 
-    // Missing seccompProfile in restricted namespace must be rejected.
+    // Missing seccompProfile in restricted namespace is defaulted to RuntimeDefault.
     let (st, body) = http_json(
         addr,
         "POST",
@@ -422,6 +422,38 @@ async fn cve_2023_2431_seccomp_localhost_empty_and_restricted_enforced() {
             "metadata": { "name": "missing-seccomp" },
             "spec": {
                 "securityContext": { "runAsNonRoot": true },
+                "containers": [{
+                    "name": "app",
+                    "image": "busybox",
+                    "securityContext": {
+                        "allowPrivilegeEscalation": false,
+                        "capabilities": { "drop": ["ALL"] }
+                    }
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, 201, "body: {body}");
+    assert_eq!(
+        body["spec"]["securityContext"]["seccompProfile"]["type"],
+        "RuntimeDefault"
+    );
+
+    // Explicit Unconfined seccomp in a restricted namespace must still be rejected.
+    let (st, body) = http_json(
+        addr,
+        "POST",
+        "/api/v1/namespaces/seccomp-restricted/pods",
+        Some(&json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "unconfined-seccomp" },
+            "spec": {
+                "securityContext": {
+                    "runAsNonRoot": true,
+                    "seccompProfile": { "type": "Unconfined" }
+                },
                 "containers": [{
                     "name": "app",
                     "image": "busybox",

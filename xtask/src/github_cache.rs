@@ -211,13 +211,27 @@ fn cached_result(entry: &Value, url: &str) -> Result<Value, String> {
     }
 }
 
-pub(crate) async fn get(client: &reqwest::Client, token: &str, url: &str) -> Result<Value, String> {
-    let dedicated = env::var("METRICS_GITHUB_TOKEN").unwrap_or_default();
-    let token = if dedicated.trim().is_empty() {
+fn scoped_token<'a>(token: &'a str, dedicated: &'a str, url: &str) -> &'a str {
+    // Never send GitHub credentials to other services, such as OpenSSF Scorecard.
+    let github = reqwest::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str() == Some("api.github.com")
+            && u.port_or_known_default() == Some(443)
+            && u.username().is_empty()
+            && u.password().is_none()
+    });
+    if !github {
+        ""
+    } else if dedicated.trim().is_empty() {
         token
     } else {
         dedicated.trim()
-    };
+    }
+}
+
+pub(crate) async fn get(client: &reqwest::Client, token: &str, url: &str) -> Result<Value, String> {
+    let dedicated = env::var("METRICS_GITHUB_TOKEN").unwrap_or_default();
+    let token = scoped_token(token, &dedicated, url);
     let dir: Option<PathBuf> = env::var_os("TACHYK_GITHUB_CACHE_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -376,6 +390,23 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
+
+    #[test]
+    fn github_tokens_are_only_sent_to_github() {
+        let gh = "https://api.github.com/orgs/tachyk/actions/runners";
+        assert_eq!(scoped_token("default", "", gh), "default");
+        assert_eq!(scoped_token("default", "dedicated", gh), "dedicated");
+        for url in [
+            "https://api.securityscorecards.dev/projects/github.com/tachyk/tachyk",
+            "http://api.github.com/user",
+            "https://api.github.com.example.org/user",
+            "https://api.github.com:8443/user",
+            "https://user@api.github.com/user",
+        ] {
+            assert_eq!(scoped_token("default", "dedicated", url), "");
+            assert_eq!(scoped_token("default", "", url), "");
+        }
+    }
 
     #[test]
     fn backoff_honors_github_limits() {

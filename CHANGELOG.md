@@ -8,9 +8,20 @@ All notable changes are documented here. Format follows
 
 ### Breaking Changes
 
+These changes are introduced in v0.6.0.
+
+
 - **Kubernetes HTTP shim (`--k8s-http`) requires TLS and RBAC by default**: `tachyk serve --k8s-http <addr>` now refuses to start in cleartext HTTP without TLS unless `--insecure-cleartext-http` is explicitly passed for local development. Reverse-proxy identity headers (`X-Remote-User`) are no longer trusted by default; pass `--k8s-trust-proxy-headers` together with mTLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`) when fronting with an authenticating proxy. Startup bearer tokens are no longer printed to stdout/stderr.
   - **Migration**: Pass `--tls-cert`, `--tls-key`, and `--tls-client-ca` (or generate certs via `tachyk cert init`) when running `tachyk serve --k8s-http`. For local development/CI without TLS, explicitly add `--insecure-cleartext-http`. Terraform users on `tachyk/terraform-null-tachyk` can opt in via `k8s_trust_proxy_headers` / `insecure_cleartext_http` (both default to `false`).
 - **Secrets encryption at rest enabled by default**: `tachyk serve` now automatically generates a local 256-bit AES-256-GCM key at `<data-dir>/secrets.key` (mode `0600`) on first start when neither `--encryption-provider-config` nor `--secrets-encryption-key-file` is supplied. Pass `--insecure-plaintext-secrets` to explicitly opt out (emits a startup warning and fails `tachyk doctor`).
+
+- **Pod Security Admission restricted is the cluster-wide default**: `tachyk serve` enforces Pod Security `restricted` by default, except in `kube-system`, `kube-public`, `kube-node-lease`, and `tachyk-system`. Pods that omit a seccomp profile receive `RuntimeDefault`, and the node agent applies that filter. Non-exempt pods that do not request host namespaces receive `hostUsers: false` when user namespaces are supported.
+  - **Migration**: Workloads that need a relaxed profile must label their namespace `pod-security.kubernetes.io/enforce: baseline` or `privileged`, or start the server with `--pod-security-default-level baseline|privileged`. Disable automatic user namespaces with `--default-user-namespaces never`.
+- **Security audit log is on by default**: `tachyk serve` writes a rotating `0600` JSONL audit log to `<data-dir>/audit.jsonl` unless `--no-audit-log` is set. Tune retention with `--audit-policy-level`, `--audit-log-max-size`, `--audit-log-max-backups`, and `--audit-log-max-age`.
+  - **Migration**: Ensure the data directory has space for audit logs, or pass `--no-audit-log` if audit logging must stay disabled.
+- **io_uring WAL backend is off by default**: Starting with v0.6.0, `tachyk serve` uses `pwrite+fdatasync` for the WAL backend, and `WalConfig::enable_io_uring` defaults to `false`, reducing the Linux kernel attack surface.
+  - **Migration**: To keep the previous backend, pass `--enable-io-uring` or set `TACHYK_ENABLE_IO_URING=true` (Terraform: `enable_io_uring = true`). `--disable-io-uring` remains accepted. See [Linux Kernel Security Hardening](docs/kernel-security.md).
+
 
 ### Security
 - Add `release` GitHub environment requirement to `release.yml`, expand `.github/CODEOWNERS` for security-critical paths, pin `rust-toolchain.toml`, and enable deterministic release builds (`SOURCE_DATE_EPOCH`, `--remap-path-prefix`, `--locked`) with dual-builder SHA-256 verification (`.github/workflows/reproducible-build.yml`).
