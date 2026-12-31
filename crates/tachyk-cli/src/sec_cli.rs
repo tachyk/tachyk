@@ -12,8 +12,9 @@ use tachyk_security::{
     CaRotationState, CipherSuite, NodeCaStatus, PolicyRule, RbacEngine, Role, RoleBinding,
     SecretsEncryptor, Verb, build_client_tls_config, build_server_tls_config,
     cell_ca_rotation_nodes_prefix, cell_ca_rotation_state_key, complete_ca_rotation,
-    generate_random_key, init_cluster_certs, inspect_ca_rotation_status, issue_client_cert,
-    load_local_rotation_state, prepare_ca_rotation, reissue_ca_rotation_leafs, write_key_file_0600,
+    generate_random_key, init_cluster_certs, init_cluster_certs_with_sans,
+    inspect_ca_rotation_status, issue_client_cert, load_local_rotation_state, prepare_ca_rotation,
+    reissue_ca_rotation_leafs, write_key_file_0600,
 };
 use tachyk_store::{Store, StoreConfig};
 use tempfile::TempDir;
@@ -26,6 +27,12 @@ pub enum CertCmd {
         /// Output directory for generated PEM certificates and keys.
         #[arg(long)]
         out: PathBuf,
+        /// Extra IP SAN(s) to include in server.crt (in addition to loopback, 10.96.0.1, and the detected host IP).
+        #[arg(long = "extra-san-ip")]
+        extra_san_ips: Vec<IpAddr>,
+        /// Extra DNS SAN(s) to include in server.crt.
+        #[arg(long = "extra-san-dns")]
+        extra_san_dns: Vec<String>,
     },
     /// Issue a new client/node certificate signed by an existing cluster CA.
     Issue {
@@ -520,8 +527,12 @@ pub async fn run_cert_cmd(
     tls_opts: &ClientTlsOpts,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
-        CertCmd::Init { out } => {
-            init_cluster_certs(&out)?;
+        CertCmd::Init {
+            out,
+            extra_san_ips,
+            extra_san_dns,
+        } => {
+            init_cluster_certs_with_sans(&out, &extra_san_ips, &extra_san_dns)?;
             println!("initialized cluster PKI in {}", out.display());
             println!("  CA:     ca.crt, ca.key");
             println!("  Server: server.crt, server.key");

@@ -283,10 +283,21 @@ fn write_pki_file(path: &Path, data: &[u8], private: bool) -> std::io::Result<()
 
 /// Generates a self-contained cluster PKI in `out_dir` with zero external `openssl` dependency:
 /// - `ca.crt` / `ca.key` (Root CA)
-/// - `server.crt` / `server.key` (SANs: localhost, tachyk.local, kubernetes, kubernetes.default, kubernetes.default.svc, kubernetes.default.svc.cluster.local, 127.0.0.1, ::1, 10.96.0.1)
+/// - `server.crt` / `server.key` (SANs: localhost, tachyk.local, kubernetes, kubernetes.default, kubernetes.default.svc, kubernetes.default.svc.cluster.local, 127.0.0.1, ::1, 10.96.0.1, plus detected host IP)
 /// - `admin.crt` / `admin.key` (CN=admin)
 /// - `viewer.crt` / `viewer.key` (CN=viewer)
 pub fn init_cluster_certs(out_dir: &Path) -> Result<(), SecurityError> {
+    init_cluster_certs_with_sans(out_dir, &[], &[])
+}
+
+/// Generates a self-contained cluster PKI in `out_dir`, adding any explicit
+/// `extra_ips` and `extra_dns` SANs (plus the detected primary host IP) to
+/// `server.crt` so strict TLS verification succeeds on advertised node addresses.
+pub fn init_cluster_certs_with_sans(
+    out_dir: &Path,
+    extra_ips: &[IpAddr],
+    extra_dns: &[String],
+) -> Result<(), SecurityError> {
     fs::create_dir_all(out_dir)?;
 
     let ca_params = build_ca_params();
@@ -308,17 +319,43 @@ pub fn init_cluster_certs(out_dir: &Path) -> Result<(), SecurityError> {
     let mut srv_dn = DistinguishedName::new();
     srv_dn.push(DnType::CommonName, "tachyk-server");
     srv_params.distinguished_name = srv_dn;
-    srv_params.subject_alt_names = vec![
-        SanType::DnsName("localhost".try_into()?),
-        SanType::DnsName("tachyk.local".try_into()?),
-        SanType::DnsName("kubernetes".try_into()?),
-        SanType::DnsName("kubernetes.default".try_into()?),
-        SanType::DnsName("kubernetes.default.svc".try_into()?),
-        SanType::DnsName("kubernetes.default.svc.cluster.local".try_into()?),
-        SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        SanType::IpAddress(IpAddr::V6(Ipv6Addr::LOCALHOST)),
-        SanType::IpAddress(IpAddr::V4(Ipv4Addr::new(10, 96, 0, 1))),
+    let mut dns_names: Vec<String> = vec![
+        "localhost".to_string(),
+        "tachyk.local".to_string(),
+        "kubernetes".to_string(),
+        "kubernetes.default".to_string(),
+        "kubernetes.default.svc".to_string(),
+        "kubernetes.default.svc.cluster.local".to_string(),
     ];
+    for raw in extra_dns {
+        let name = raw.trim();
+        if !name.is_empty() && !dns_names.iter().any(|d| d.eq_ignore_ascii_case(name)) {
+            dns_names.push(name.to_string());
+        }
+    }
+    let mut ips = vec![
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::new(10, 96, 0, 1)),
+    ];
+    if let Some(host_ip) = detect_host_ip()
+        && !ips.contains(&host_ip)
+    {
+        ips.push(host_ip);
+    }
+    for &ip in extra_ips {
+        if !ip.is_unspecified() && !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    let mut sans = Vec::with_capacity(dns_names.len() + ips.len());
+    for dns in dns_names {
+        sans.push(SanType::DnsName(dns.try_into()?));
+    }
+    for ip in ips {
+        sans.push(SanType::IpAddress(ip));
+    }
+    srv_params.subject_alt_names = sans;
     srv_params.key_usages = vec![
         KeyUsagePurpose::DigitalSignature,
         KeyUsagePurpose::KeyEncipherment,
@@ -727,5 +764,68 @@ mod pki_permission_tests {
         std::os::unix::fs::symlink(&target, dir.path().join("ca.crt")).unwrap();
         assert!(init_cluster_certs(dir.path()).is_err());
         assert_eq!(fs::read(target).unwrap(), b"unchanged");
+    }
+
+    #[test]
+    fn init_cluster_certs_with_sans_verifies_advertised_ip_and_rejects_unlisted() {
+        use rustls::client::danger::ServerCertVerifier;
+        install_default_crypto_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let advertise_ip: IpAddr = "49.12.98.185".parse().unwrap();
+        let unlisted_ip: IpAddr = "198.51.100.99".parse().unwrap();
+        init_cluster_certs_with_sans(
+            dir.path(),
+            &[
+                advertise_ip,
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            ],
+            &["api.example.internal".to_string(), "  ".to_string()],
+        )
+        .unwrap();
+
+        let ca_certs = load_certs(&dir.path().join("ca.crt")).unwrap();
+        let srv_certs = load_certs(&dir.path().join("server.crt")).unwrap();
+        let mut roots = RootCertStore::empty();
+        for c in ca_certs {
+            roots.add(c).unwrap();
+        }
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            aws_lc_rs_provider(),
+        )
+        .build()
+        .unwrap();
+        let now = rustls::pki_types::UnixTime::now();
+        let leaf = &srv_certs[0];
+        let inter = &srv_certs[1..];
+
+        let mut expected_names = vec![
+            "127.0.0.1".to_string(),
+            "10.96.0.1".to_string(),
+            "kubernetes.default.svc.cluster.local".to_string(),
+            advertise_ip.to_string(),
+            "api.example.internal".to_string(),
+        ];
+        if let Some(host_ip) = detect_host_ip() {
+            expected_names.push(host_ip.to_string());
+        }
+        for name in expected_names {
+            let sname = rustls::pki_types::ServerName::try_from(name.clone()).unwrap();
+            assert!(
+                verifier
+                    .verify_server_cert(leaf, inter, &sname, &[], now)
+                    .is_ok(),
+                "server.crt must strictly verify for SAN {name}"
+            );
+        }
+
+        let bad = rustls::pki_types::ServerName::try_from(unlisted_ip.to_string()).unwrap();
+        assert!(
+            verifier
+                .verify_server_cert(leaf, inter, &bad, &[], now)
+                .is_err(),
+            "server.crt must reject unlisted IP {unlisted_ip}"
+        );
     }
 }
