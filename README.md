@@ -410,7 +410,7 @@ See [Installation](docs/installation.md) for Homebrew, distribution packages, Ni
 
 The tachyk core in this repository is licensed under the [Apache License, Version 2.0](LICENSE), and will remain under Apache-2.0. The core never requires a license key.
 
-tachyk Enterprise Edition is a separate, proprietary commercial product. See [Licensing](LICENSING.md) for a list of its features and the [Enterprise Addendum](LICENSE-ENTERPRISE.md) for its terms.
+tachyk Enterprise Edition is a separate, proprietary commercial product. See [Licensing](LICENSING.md) for a list of its features and the [Enterprise Addendum](LICENSE-ENTERPRISE.md) for its terms. [Platform package editions](docs/platform-packages.md#editions) describes which platform package features belong to the Apache-2.0 core and which the Enterprise Edition adds.
 
 The tachyk™ name and logo are trademarks of Johann Helbling. See the [Trademark Policy](TRADEMARKS.md) for permitted use.
 
