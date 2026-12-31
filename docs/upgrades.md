@@ -13,6 +13,8 @@ Before upgrading to v0.6.0 or a newer development build from main, check workloa
 
 The mTLS API listener also renews its serving certificate automatically when the cluster CA private key is available. See [Short-Lived Credentials and Join Tokens](security/short-lived-credentials.md).
 
+For Terraform deployments, the module passes the new security flags only to binaries that support them. The module currently defaults to v0.5.1; set `tachyk_version` to `"0.6.0"` when v0.6.0 is released. All v0.6.0 breaking changes are listed in [CHANGELOG.md](../CHANGELOG.md#unreleased).
+
 ## Raft mutual TLS when upgrading to v0.6.0
 
 Starting with v0.6.0, multi-member Raft clusters refuse plaintext peer RPCs by default. Before upgrading a cluster that currently uses plaintext Raft traffic:
