@@ -332,7 +332,10 @@ fn upstream_cve_workflow_runs_verified_blocking_scans() {
         let steps = wf["jobs"][job]["steps"].as_array().unwrap();
         let cosign = steps
             .iter()
-            .position(|s| s["uses"] == "./.github/actions/install-cosign")
+            .position(|s| {
+                s["uses"] == "./.github/actions/install-cosign"
+                    || s["uses"] == "$/.github/actions/install-cosign"
+            })
             .expect("Cosign installation step");
         let scan = steps
             .iter()
