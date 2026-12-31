@@ -151,43 +151,89 @@ without touching the repository files. `--check` fails when this document and
 the history file disagree, and `cargo xtask check` runs it. `--render`
 regenerates this document from the history file.
 
-### Scheduled runs
+### Nightly and release runs
 
 The `conformance-history` workflow
 ([`.github/workflows/conformance-history.yml`](../.github/workflows/conformance-history.yml))
-runs the full suite once a week (Sunday 03:17 UTC), on every pushed release tag
-(`v*`), and on manual dispatch:
+runs the full suite every night on `main` (02:17 UTC daily), on every pushed
+release tag (`v*`), and on manual dispatch. It runs exclusively on the
+persistent trusted self-hosted runners (`[self-hosted, Linux, X64, hetzner, tachyk]`)
+with `concurrency: 1` and the `conformance` GitHub Environment:
 
-1. It builds `tachyk` from the checked-out commit.
-2. `cargo xtask conformance-lab provision` creates a temporary SSH key and
-   three Hetzner Cloud servers (shared-CPU `cpx32`, Ubuntu 24.04), all labeled
-   `tachyk-conformance=<run id>`.
-3. `cargo xtask conformance-lab run` installs the build, starts one control
-   plane and two workers with the VXLAN overlay, waits for three Ready nodes,
-   checks DNS with a preflight pod, and runs `hydrophone --conformance` with
+1. `cargo xtask conformance-lab sweep --max-age-hours 6` deletes any stale
+   `tachyk-conformance=nightly-*` servers older than 6 hours and orphaned
+   nightly SSH keys while enforcing deletion guards that refuse to touch
+   permanent hosts, runner hosts (`hetzner-*`, `eph-*`), manual release
+   clusters (`v060-rc-*`), or protected SSH keys.
+2. It builds `tachyk` from the checked-out commit.
+3. `cargo xtask conformance-lab provision` creates a temporary SSH key and
+   three Hetzner Cloud servers (`conformance-nightly-<run_id>-cp1/w1/w2`,
+   shared-CPU `cpx32`, Ubuntu 24.04), all labeled
+   `tachyk-conformance=nightly-<run_id>`.
+4. `cargo xtask conformance-lab run` installs the build, initializes cluster
+   PKI (`tachyk cert init`), secrets-at-rest encryption (`tachyk secrets keygen`),
+   and RBAC with a per-run random bearer token, starts one control plane and
+   two mTLS workers with the VXLAN overlay, waits for three Ready nodes, checks
+   DNS with a preflight pod, and runs `hydrophone --conformance` with
    `registry.k8s.io/conformance:v1.38.0`.
-4. `cargo xtask conformance-lab collect` downloads `junit_01.xml`, `e2e.log`,
+5. `cargo xtask conformance-lab collect` downloads `junit_01.xml`, `e2e.log`,
    and the hydrophone log, which are uploaded as workflow artifacts.
-5. `cargo xtask conformance-report` records the result. When the result
+6. `cargo xtask conformance-report` records the result. When the result
    (counts and failed or skipped spec names) differs from the latest recorded
    run, the workflow pushes a `docs/conformance-history-*` branch and opens a
    pull request against `main`. When the result is unchanged, no pull request
    is opened.
-6. `cargo xtask conformance-lab cleanup` always runs, including after failures
-   or cancellation. It deletes every server and SSH key with this run's label
-   through the Hetzner API and fails if any remain.
+7. If any conformance spec fails, the workflow opens or updates a single GitHub
+   issue titled `Nightly conformance failures` listing the commit, run URL, and
+   failed spec names. A subsequent passing run closes that issue automatically.
+8. `cargo xtask conformance-lab cleanup` always runs (`if: always()`),
+   including after failures or cancellation. It deletes every server and SSH
+   key carrying this run's label through the Hetzner API (subject to the same
+   deletion guards) and fails if any remain.
 
 A manual dispatch with `dry_run` enabled (the default for manual runs) creates
 no servers. It feeds the committed fixture
 `xtask/fixtures/junit_conformance_fixture.xml` through the report command in
 `--dry-run` mode and never opens a pull request.
 
+Estimated cloud cost: each full nightly run provisions 3 x `cpx32` servers in
+`fsn1` for approximately 2 hours (~EUR 0.34 net / ~EUR 0.41 gross per run at
+Hetzner hourly `cpx32` rates).
+
 Required configuration:
 
 | Name | Kind | Purpose |
 | --- | --- | --- |
-| `HCLOUD_TOKEN` | Repository secret | Hetzner Cloud API token with read and write access, used to create and delete the temporary cluster. |
-| `GITHUB_TOKEN` | Built-in token | Pushes the docs branch and opens the pull request. The repository setting "Allow GitHub Actions to create and approve pull requests" must be enabled. |
+| `HCLOUD_TOKEN` | Environment secret (`conformance`) | Hetzner Cloud API token scoped exclusively to the `conformance` GitHub Environment (deployment branch policy restricted to branch `main` and tags `v*`), never available to pull requests. |
+| `GITHUB_TOKEN` | Built-in token | Pushes the docs branch, opens the pull request when results change, and updates the `Nightly conformance failures` issue. |
+
+### Pull request conformance subset
+
+Untrusted `pull_request` workflows never receive `HCLOUD_TOKEN` and never run
+on persistent runners. When a pull request touches runtime, volume, networking,
+Kubernetes API compatibility, CLI, or security code, the `conformance-pr`
+workflow ([`.github/workflows/conformance-pr.yml`](../.github/workflows/conformance-pr.yml))
+runs on an ephemeral per-job Hetzner VM
+(`[self-hosted, Linux, X64, hetzner, tachyk-ephemeral]`) with zero cloud
+credentials.
+
+Running a rootful single-node `hydrophone` cluster directly on
+`tachyk-ephemeral` VMs is intentionally not feasible: the ephemeral runner
+image locks out `root` (`disable_root: true`, `passwd --lock root`, no
+`sudo`, no `crun`, no `CAP_SYS_ADMIN`/`CAP_NET_ADMIN`) to isolate
+untrusted PR code. Instead, `conformance-pr` executes the closest feasible
+unprivileged subset on the VM:
+
+- Live `tachyk serve` Kubernetes 1.38 HTTP/1.1 + HTTP/2 API conformance suite
+  (`./scripts/k8s-conformance-live.sh`)
+- `tachyk-compat` API, lifecycle, probe, CRD OpenAPI, and parity suites
+  (`conformance_suite`, `k8s_parity`)
+- `tachyk-agent` volume, `subPath`/variable expansion, lifecycle, and
+  workload isolation suites (`linux_ns_volumes`, `agent_e2e`,
+  `workload_isolation`, `p0_workloads`)
+- `tachyk-net` DNS, CNI, Service, and NetworkPolicy suites
+  (`dns_conformance`, `cni_conformance`, `network_policy_conformance`,
+  `net_e2e`)
 
 ## Measured Test Categories
 

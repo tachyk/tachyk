@@ -1,21 +1,26 @@
-//! Temporary three-node Hetzner Cloud cluster for scheduled conformance runs.
+//! Temporary three-node Hetzner Cloud cluster for nightly and release conformance runs.
 //!
-//! `cargo xtask conformance-lab provision` creates an SSH key and three
-//! servers, `run` installs the freshly built tachyk binary, starts a
-//! control plane with two workers on the VXLAN overlay, and runs
-//! `hydrophone --conformance`, `collect` downloads the JUnit report, and
-//! `cleanup` deletes every server and SSH key carrying this run's label.
-//! Cleanup selects resources by label through the Hetzner API, so it also
-//! removes resources that were created before the state file was written.
+//! `cargo xtask conformance-lab sweep` removes stale `tachyk-conformance=nightly-*`
+//! servers older than a configured threshold (default 6 hours) and orphaned nightly
+//! SSH keys while enforcing protected-resource guards.
+//! `cargo xtask conformance-lab provision` creates an SSH key and three servers,
+//! `run` installs the freshly built tachyk binary, initializes TLS PKI, secrets
+//! encryption, and RBAC, starts a control plane with two mTLS workers on the
+//! VXLAN overlay, and runs `hydrophone --conformance`, `collect` downloads the
+//! JUnit report, and `cleanup` deletes every server and SSH key carrying this
+//! run's label.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const API: &str = "https://api.hetzner.cloud/v1";
 const LABEL_KEY: &str = "tachyk-conformance";
+const NIGHTLY_LABEL_PREFIX: &str = "nightly-";
+const DEFAULT_SWEEP_MAX_AGE_HOURS: u64 = 6;
 const HYDROPHONE_VERSION: &str = "0.8.0";
 const HYDROPHONE_ARCHIVE_SHA256: &str =
     "873f75a701d22f0f59c62fd0153101e7a37155984bf497ae035eab226949bdf4";
@@ -24,7 +29,31 @@ const KUBECTL_SHA256: &str = "1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839
 const CONFORMANCE_IMAGE: &str = "registry.k8s.io/conformance:v1.38.0";
 const NODES: [&str; 3] = ["cp1", "w1", "w2"];
 
-const USAGE: &str = "usage: cargo xtask conformance-lab <provision|run|collect|cleanup> [--state-dir <dir>] [--out-dir <dir>] [--binary <path>] [--server-type <type>] [--location <name>]";
+/// Permanent and infrastructure server IDs that conformance automation must never delete.
+const PROTECTED_SERVER_IDS: &[i64] = &[
+    42307980,  // permanent non-tachyk host
+    183209323, // tachyk-obs
+    183893356, // tachyk-metrics
+    183885362, // hetzner-4
+    183885369, // hetzner-5
+    183892402, // hetzner-6
+    183892411, // hetzner-7
+    183892414, // hetzner-8
+];
+
+/// Name prefixes of hosts managed outside nightly conformance automation.
+const PROTECTED_NAME_PREFIXES: &[&str] = &["hetzner-", "tachyk-", "eph-", "v060-rc-"];
+
+/// Permanent and infrastructure SSH key IDs that conformance automation must never delete.
+const PROTECTED_SSH_KEY_IDS: &[i64] = &[
+    10681403,  // personal key
+    16366118,  // personal key
+    134412143, // tachyk-obs-key
+    134563451, // tachyk-metrics-key
+    134579073, // tachyk-ephemeral-nologin
+];
+
+const USAGE: &str = "usage: cargo xtask conformance-lab <sweep|provision|run|collect|cleanup> [--state-dir <dir>] [--out-dir <dir>] [--binary <path>] [--server-type <type>] [--location <name>] [--max-age-hours <hours>]";
 
 struct Lab {
     state_dir: PathBuf,
@@ -33,6 +62,7 @@ struct Lab {
     server_type: String,
     location: String,
     run_id: String,
+    max_age_hours: u64,
     token: String,
 }
 
@@ -42,6 +72,164 @@ fn sanitize_id(raw: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
         .collect();
     if s.is_empty() { "local".into() } else { s }
+}
+
+fn can_delete_server(id: i64, name: &str, labels: &Map<String, Value>) -> Result<(), String> {
+    if PROTECTED_SERVER_IDS.contains(&id) {
+        return Err(format!(
+            "refusing to delete protected server id {id} ({name})"
+        ));
+    }
+    if PROTECTED_NAME_PREFIXES.iter().any(|p| name.starts_with(p)) {
+        return Err(format!(
+            "refusing to delete protected server name `{name}` (id {id})"
+        ));
+    }
+    if labels.get("permanent").and_then(Value::as_str) == Some("true") {
+        return Err(format!(
+            "refusing to delete permanent server `{name}` (id {id})"
+        ));
+    }
+    let has_label = labels
+        .get(LABEL_KEY)
+        .and_then(Value::as_str)
+        .is_some_and(|v| !v.is_empty());
+    if !has_label {
+        return Err(format!(
+            "refusing to delete server `{name}` (id {id}) without {LABEL_KEY} label"
+        ));
+    }
+    Ok(())
+}
+
+fn can_delete_ssh_key(id: i64, name: &str, labels: &Map<String, Value>) -> Result<(), String> {
+    if PROTECTED_SSH_KEY_IDS.contains(&id) {
+        return Err(format!(
+            "refusing to delete protected SSH key id {id} ({name})"
+        ));
+    }
+    if PROTECTED_NAME_PREFIXES.iter().any(|p| name.starts_with(p)) {
+        return Err(format!(
+            "refusing to delete protected SSH key name `{name}` (id {id})"
+        ));
+    }
+    let has_label = labels
+        .get(LABEL_KEY)
+        .and_then(Value::as_str)
+        .is_some_and(|v| !v.is_empty());
+    if !has_label {
+        return Err(format!(
+            "refusing to delete SSH key `{name}` (id {id}) without {LABEL_KEY} label"
+        ));
+    }
+    Ok(())
+}
+
+/// Parses an RFC 3339 UTC timestamp such as `2026-12-31T14:52:50+00:00` or
+/// `2026-12-31T14:52:50Z` into Unix epoch seconds.
+fn parse_rfc3339_utc(ts: &str) -> Option<i64> {
+    let bytes = ts.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = ts[0..4].parse().ok()?;
+    let month: i64 = ts[5..7].parse().ok()?;
+    let day: i64 = ts[8..10].parse().ok()?;
+    let hour: i64 = ts[11..13].parse().ok()?;
+    let min: i64 = ts[14..16].parse().ok()?;
+    let sec: i64 = ts[17..19].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let mut rest = &ts[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        rest = &after_dot[digits..];
+    }
+    let tz_offset_secs: i64 = if rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() == 6
+        && (rest.starts_with('+') || rest.starts_with('-'))
+        && rest.as_bytes()[3] == b':'
+    {
+        let sign: i64 = if rest.starts_with('+') { 1 } else { -1 };
+        let th: i64 = rest[1..3].parse().ok()?;
+        let tm: i64 = rest[4..6].parse().ok()?;
+        sign * (th * 3600 + tm * 60)
+    } else {
+        return None;
+    };
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hour * 3600 + min * 60 + sec - tz_offset_secs)
+}
+
+fn is_stale_nightly_server(
+    server: &Value,
+    now_epoch_secs: i64,
+    max_age_secs: i64,
+    current_run_id: &str,
+) -> bool {
+    let Some(id) = server.get("id").and_then(Value::as_i64) else {
+        return false;
+    };
+    let name = server
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some(labels) = server.get("labels").and_then(Value::as_object) else {
+        return false;
+    };
+    if can_delete_server(id, name, labels).is_err() {
+        return false;
+    }
+    let Some(label_val) = labels.get(LABEL_KEY).and_then(Value::as_str) else {
+        return false;
+    };
+    if !label_val.starts_with(NIGHTLY_LABEL_PREFIX) || label_val == current_run_id {
+        return false;
+    }
+    let Some(created) = server.get("created").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(created_epoch) = parse_rfc3339_utc(created) else {
+        return false;
+    };
+    now_epoch_secs.saturating_sub(created_epoch) >= max_age_secs
+}
+
+fn is_stale_nightly_ssh_key(
+    key: &Value,
+    active_labels: &HashSet<String>,
+    current_run_id: &str,
+) -> bool {
+    let Some(id) = key.get("id").and_then(Value::as_i64) else {
+        return false;
+    };
+    let name = key.get("name").and_then(Value::as_str).unwrap_or_default();
+    let Some(labels) = key.get("labels").and_then(Value::as_object) else {
+        return false;
+    };
+    if can_delete_ssh_key(id, name, labels).is_err() {
+        return false;
+    }
+    let Some(label_val) = labels.get(LABEL_KEY).and_then(Value::as_str) else {
+        return false;
+    };
+    if !label_val.starts_with(NIGHTLY_LABEL_PREFIX) || label_val == current_run_id {
+        return false;
+    }
+    !active_labels.contains(label_val)
 }
 
 fn run_cmd(cmd: &mut Command, what: &str) -> Result<String, String> {
@@ -62,6 +250,13 @@ fn utc_now() -> String {
     run_cmd(Command::new("date").args(["-u", "+%Y-%m-%d %H:%M"]), "date")
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
+}
+
+fn now_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 impl Lab {
@@ -103,7 +298,7 @@ impl Lab {
             .stdin
             .take()
             .ok_or("curl stdin unavailable")?
-            .write_all(format!("header = \"Authorization: Bearer {}\"\n", self.token).as_bytes())
+            .write_all(format!("header = \"Authorization: Bearer {}\"", self.token).as_bytes())
             .map_err(|e| format!("curl stdin: {e}"))?;
         let out = child
             .wait_with_output()
@@ -235,6 +430,85 @@ impl Lab {
         Ok(out)
     }
 
+    fn sweep(&self) -> Result<(), String> {
+        let max_age_secs = (self.max_age_hours as i64).saturating_mul(3600);
+        let now = now_epoch_secs();
+        let res = self.api(
+            "GET",
+            &format!("/servers?label_selector={LABEL_KEY}&per_page=50"),
+            None,
+        )?;
+        let servers = res
+            .get("servers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut errors = Vec::new();
+        let mut deleted_servers = 0usize;
+        let mut active_labels: HashSet<String> = HashSet::new();
+
+        for s in &servers {
+            let id = s.get("id").and_then(Value::as_i64).unwrap_or_default();
+            let name = s.get("name").and_then(Value::as_str).unwrap_or_default();
+            let label_val = s
+                .pointer(&format!("/labels/{LABEL_KEY}"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if is_stale_nightly_server(s, now, max_age_secs, &self.run_id) {
+                println!("Sweeping stale nightly server {name} (id {id}, label {label_val})");
+                if let Err(e) = self.api("DELETE", &format!("/servers/{id}"), None) {
+                    errors.push(e);
+                    if !label_val.is_empty() {
+                        active_labels.insert(label_val);
+                    }
+                } else {
+                    deleted_servers += 1;
+                }
+            } else if !label_val.is_empty() {
+                active_labels.insert(label_val);
+            }
+        }
+
+        if deleted_servers > 0 {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+
+        let key_res = self.api(
+            "GET",
+            &format!("/ssh_keys?label_selector={LABEL_KEY}&per_page=50"),
+            None,
+        )?;
+        let keys = key_res
+            .get("ssh_keys")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut deleted_keys = 0usize;
+        for k in &keys {
+            let id = k.get("id").and_then(Value::as_i64).unwrap_or_default();
+            let name = k.get("name").and_then(Value::as_str).unwrap_or_default();
+            if is_stale_nightly_ssh_key(k, &active_labels, &self.run_id) {
+                println!("Sweeping orphaned nightly SSH key {name} (id {id})");
+                if let Err(e) = self.api("DELETE", &format!("/ssh_keys/{id}"), None) {
+                    errors.push(e);
+                } else {
+                    deleted_keys += 1;
+                }
+            }
+        }
+
+        println!(
+            "Stale nightly sweep (>{}h) complete: deleted {} server(s), {} SSH key(s)",
+            self.max_age_hours, deleted_servers, deleted_keys
+        );
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
     fn provision(&self) -> Result<(), String> {
         std::fs::create_dir_all(&self.state_dir).map_err(|e| format!("state dir: {e}"))?;
         let existing = self.list_servers()?;
@@ -258,7 +532,7 @@ impl Lab {
                     "-N",
                     "",
                     "-C",
-                    "tachyk-conformance",
+                    "conformance-lab",
                     "-f",
                 ])
                 .arg(&key),
@@ -270,7 +544,7 @@ impl Lab {
             "POST",
             "/ssh_keys",
             Some(json!({
-                "name": format!("tachyk-conformance-{}", self.run_id),
+                "name": format!("conformance-{}", self.run_id),
                 "public_key": public_key.trim(),
                 "labels": { LABEL_KEY: self.run_id },
             })),
@@ -295,7 +569,7 @@ impl Lab {
             self.location
         );
         for node in NODES {
-            let name = format!("tachyk-conformance-{}-{node}", self.run_id);
+            let name = format!("conformance-{}-{node}", self.run_id);
             let res = self.api(
                 "POST",
                 "/servers",
@@ -423,15 +697,34 @@ impl Lab {
             Ok(())
         })?;
 
-        println!("Starting the control plane");
+        println!("Starting the control plane with TLS, RBAC, and secrets encryption");
         self.ssh(
             &cp_ip,
             r#"set -euo pipefail
-mkdir -p /var/lib/tachyk-data /var/lib/tachyk-pods /var/log/tachyk /root/.kube /root/cncf-out
-nohup /usr/local/bin/tachyk serve --data-dir /var/lib/tachyk-data --listen 0.0.0.0:7443 --k8s-http 0.0.0.0:6443 --scheduler >/var/log/tachyk/serve.log 2>&1 &
-for i in $(seq 1 120); do curl -skf https://127.0.0.1:6443/healthz >/dev/null 2>&1 && break; sleep 0.5; done
-curl -skf https://127.0.0.1:6443/healthz >/dev/null
-CA_B64=$(curl -sk https://127.0.0.1:6443/api/v1/namespaces/default/configmaps/kube-root-ca.crt | jq -r '.data["ca.crt"]' | base64 -w0)
+mkdir -p /var/lib/tachyk-data /var/lib/tachyk-pki /var/lib/tachyk-pods /var/log/tachyk /root/.kube /root/cncf-out
+chmod 0700 /var/lib/tachyk-data /var/lib/tachyk-pki /root/.kube
+/usr/local/bin/tachyk cert init --out /var/lib/tachyk-pki
+/usr/local/bin/tachyk secrets keygen --out /var/lib/tachyk-data/secrets.kek
+ADMIN_TOKEN="$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')"
+nohup /usr/local/bin/tachyk \
+  --data-dir /var/lib/tachyk-data \
+  --tls-cert /var/lib/tachyk-pki/server.crt \
+  --tls-key /var/lib/tachyk-pki/server.key \
+  serve \
+  --listen 0.0.0.0:7443 \
+  --k8s-http 0.0.0.0:6443 \
+  --tls-client-ca /var/lib/tachyk-pki/ca.crt \
+  --rbac \
+  --k8s-token "${ADMIN_TOKEN}=admin" \
+  --secrets-encryption-key-file /var/lib/tachyk-data/secrets.kek \
+  --scheduler >/var/log/tachyk/serve.log 2>&1 &
+for i in $(seq 1 120); do
+  curl --cacert /var/lib/tachyk-pki/ca.crt -sf https://127.0.0.1:6443/healthz >/dev/null 2>&1 && break
+  sleep 0.5
+done
+curl --cacert /var/lib/tachyk-pki/ca.crt -sf https://127.0.0.1:6443/healthz >/dev/null
+CA_B64="$(base64 -w0 /var/lib/tachyk-pki/ca.crt)"
+umask 077
 cat >/root/.kube/config <<KCFG
 apiVersion: v1
 kind: Config
@@ -449,22 +742,61 @@ current-context: tachyk
 users:
 - name: admin
   user:
-    token: tachyk-admin
+    token: ${ADMIN_TOKEN}
 KCFG
+unset ADMIN_TOKEN
 NIC=$(ip route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}' | head -n1)
-nohup /usr/local/bin/tachyk agent --addr 127.0.0.1:7443 --node cp1 --work-dir /var/lib/tachyk-pods --overlay-mode vxlan --overlay-interface "$NIC" >/var/log/tachyk/agent.log 2>&1 &
-nohup /usr/local/bin/tachyk net --addr 127.0.0.1:7443 >/var/log/tachyk/net.log 2>&1 &
+nohup /usr/local/bin/tachyk \
+  --tls-ca /var/lib/tachyk-pki/ca.crt \
+  --tls-cert /var/lib/tachyk-pki/admin.crt \
+  --tls-key /var/lib/tachyk-pki/admin.key \
+  --tls-server-name localhost \
+  agent --addr 127.0.0.1:7443 --node cp1 --work-dir /var/lib/tachyk-pods --overlay-mode vxlan --overlay-interface "$NIC" >/var/log/tachyk/agent.log 2>&1 &
+nohup /usr/local/bin/tachyk \
+  --tls-ca /var/lib/tachyk-pki/ca.crt \
+  --tls-cert /var/lib/tachyk-pki/admin.crt \
+  --tls-key /var/lib/tachyk-pki/admin.key \
+  --tls-server-name localhost \
+  net --addr 127.0.0.1:7443 >/var/log/tachyk/net.log 2>&1 &
 "#,
         )?;
 
+        println!("Distributing mTLS client credentials to workers");
+        let pki_dir = self.state_dir.join("pki");
+        std::fs::create_dir_all(&pki_dir).map_err(|e| format!("pki dir: {e}"))?;
+        for f in ["ca.crt", "admin.crt", "admin.key"] {
+            self.scp_from(
+                &cp_ip,
+                &format!("/var/lib/tachyk-pki/{f}"),
+                &pki_dir.join(f),
+            )?;
+        }
+
         println!("Starting the workers");
         for (name, ip) in nodes.iter().skip(1) {
+            self.ssh(
+                ip,
+                "set -euo pipefail\nmkdir -p /var/lib/tachyk-pki /var/lib/tachyk-pods /var/log/tachyk\nchmod 0700 /var/lib/tachyk-pki\n",
+            )?;
+            for f in ["ca.crt", "admin.crt", "admin.key"] {
+                self.scp(&pki_dir.join(f), ip, &format!("/var/lib/tachyk-pki/{f}"))?;
+            }
             let script = format!(
                 r#"set -euo pipefail
-mkdir -p /var/lib/tachyk-pods /var/log/tachyk
+chmod 0600 /var/lib/tachyk-pki/admin.key
 NIC=$(ip route get 1.1.1.1 | awk '{{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}}' | head -n1)
-nohup /usr/local/bin/tachyk agent --addr {cp_ip}:7443 --node {name} --work-dir /var/lib/tachyk-pods --overlay-mode vxlan --overlay-interface "$NIC" >/var/log/tachyk/agent.log 2>&1 &
-nohup /usr/local/bin/tachyk net --addr {cp_ip}:7443 >/var/log/tachyk/net.log 2>&1 &
+nohup /usr/local/bin/tachyk \
+  --tls-ca /var/lib/tachyk-pki/ca.crt \
+  --tls-cert /var/lib/tachyk-pki/admin.crt \
+  --tls-key /var/lib/tachyk-pki/admin.key \
+  --tls-server-name localhost \
+  agent --addr {cp_ip}:7443 --node {name} --work-dir /var/lib/tachyk-pods --overlay-mode vxlan --overlay-interface "$NIC" >/var/log/tachyk/agent.log 2>&1 &
+nohup /usr/local/bin/tachyk \
+  --tls-ca /var/lib/tachyk-pki/ca.crt \
+  --tls-cert /var/lib/tachyk-pki/admin.crt \
+  --tls-key /var/lib/tachyk-pki/admin.key \
+  --tls-server-name localhost \
+  net --addr {cp_ip}:7443 >/var/log/tachyk/net.log 2>&1 &
 "#
             );
             self.ssh(ip, &script)?;
@@ -543,22 +875,19 @@ kubectl delete pod preflight-dns --wait=false >/dev/null 2>&1 || true
         let meta = json!({
             "startedAtUtc": state.get("startedAtUtc").cloned().unwrap_or(Value::Null),
             "finishedAtUtc": state.get("finishedAtUtc").cloned().unwrap_or(Value::Null),
-            "serverType": self.server_type,
-            "location": self.location,
-            "nodes": NODES.len(),
-            "conformanceImage": CONFORMANCE_IMAGE,
-            "hydrophone": HYDROPHONE_VERSION,
+            "serverType": state.get("serverType").cloned().unwrap_or(Value::Null),
+            "location": state.get("location").cloned().unwrap_or(Value::Null),
         });
         std::fs::write(
             self.out_dir.join("run-metadata.json"),
             serde_json::to_string_pretty(&meta).unwrap_or_default() + "\n",
         )
-        .map_err(|e| format!("cannot write run metadata: {e}"))?;
+        .map_err(|e| format!("cannot write run-metadata.json: {e}"))?;
         println!("Collected results into {}", self.out_dir.display());
         Ok(())
     }
 
-    fn list_servers(&self) -> Result<Vec<i64>, String> {
+    fn list_servers(&self) -> Result<Vec<Value>, String> {
         let res = self.api(
             "GET",
             &format!(
@@ -570,15 +899,11 @@ kubectl delete pod preflight-dns --wait=false >/dev/null 2>&1 || true
         Ok(res
             .get("servers")
             .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|s| s.get("id").and_then(Value::as_i64))
-                    .collect()
-            })
+            .cloned()
             .unwrap_or_default())
     }
 
-    fn list_keys(&self) -> Result<Vec<i64>, String> {
+    fn list_keys(&self) -> Result<Vec<Value>, String> {
         let res = self.api(
             "GET",
             &format!(
@@ -590,25 +915,43 @@ kubectl delete pod preflight-dns --wait=false >/dev/null 2>&1 || true
         Ok(res
             .get("ssh_keys")
             .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|s| s.get("id").and_then(Value::as_i64))
-                    .collect()
-            })
+            .cloned()
             .unwrap_or_default())
     }
 
     fn cleanup(&self) -> Result<(), String> {
         let mut errors = Vec::new();
-        for id in self.list_servers()? {
-            println!("Deleting server {id}");
+        for s in self.list_servers()? {
+            let id = s.get("id").and_then(Value::as_i64).unwrap_or_default();
+            let name = s.get("name").and_then(Value::as_str).unwrap_or_default();
+            let empty_labels = Map::new();
+            let labels = s
+                .get("labels")
+                .and_then(Value::as_object)
+                .unwrap_or(&empty_labels);
+            if let Err(reason) = can_delete_server(id, name, labels) {
+                errors.push(reason);
+                continue;
+            }
+            println!("Deleting server {name} (id {id})");
             if let Err(e) = self.api("DELETE", &format!("/servers/{id}"), None) {
                 errors.push(e);
             }
         }
         std::thread::sleep(Duration::from_secs(5));
-        for id in self.list_keys()? {
-            println!("Deleting SSH key {id}");
+        for k in self.list_keys()? {
+            let id = k.get("id").and_then(Value::as_i64).unwrap_or_default();
+            let name = k.get("name").and_then(Value::as_str).unwrap_or_default();
+            let empty_labels = Map::new();
+            let labels = k
+                .get("labels")
+                .and_then(Value::as_object)
+                .unwrap_or(&empty_labels);
+            if let Err(reason) = can_delete_ssh_key(id, name, labels) {
+                errors.push(reason);
+                continue;
+            }
+            println!("Deleting SSH key {name} (id {id})");
             if let Err(e) = self.api("DELETE", &format!("/ssh_keys/{id}"), None) {
                 errors.push(e);
             }
@@ -645,6 +988,7 @@ pub fn run(root: &Path, args: &[String]) -> bool {
     let mut binary = None;
     let mut server_type = "cpx32".to_string();
     let mut location = "fsn1".to_string();
+    let mut max_age_hours = DEFAULT_SWEEP_MAX_AGE_HOURS;
     let mut i = 1;
     while i < args.len() {
         let value = args.get(i + 1).cloned();
@@ -654,6 +998,13 @@ pub fn run(root: &Path, args: &[String]) -> bool {
             ("--binary", Some(v)) => binary = Some(v),
             ("--server-type", Some(v)) => server_type = v,
             ("--location", Some(v)) => location = v,
+            ("--max-age-hours", Some(v)) => match v.parse::<u64>() {
+                Ok(h) if h > 0 => max_age_hours = h,
+                _ => {
+                    eprintln!("conformance-lab: invalid --max-age-hours `{v}`");
+                    return false;
+                }
+            },
             (other, _) => {
                 eprintln!("conformance-lab: unknown option or missing value for `{other}`");
                 eprintln!("{USAGE}");
@@ -692,9 +1043,11 @@ pub fn run(root: &Path, args: &[String]) -> bool {
         server_type,
         location,
         run_id,
+        max_age_hours,
         token,
     };
     let result = match action {
+        "sweep" => lab.sweep(),
         "provision" => lab.provision(),
         "run" => lab.run_suite(),
         "collect" => lab.collect(),
@@ -718,10 +1071,134 @@ pub fn run(root: &Path, args: &[String]) -> bool {
 mod tests {
     use super::*;
 
+    fn labels_map(entries: &[(&str, &str)]) -> Map<String, Value> {
+        let mut m = Map::new();
+        for (k, v) in entries {
+            m.insert((*k).to_string(), Value::String((*v).to_string()));
+        }
+        m
+    }
+
     #[test]
     fn run_ids_are_label_safe() {
-        assert_eq!(sanitize_id("12345"), "12345");
+        assert_eq!(sanitize_id("nightly-12345"), "nightly-12345");
         assert_eq!(sanitize_id("a b/c"), "abc");
         assert_eq!(sanitize_id(""), "local");
+    }
+
+    #[test]
+    fn server_deletion_guard_allows_labeled_conformance_servers() {
+        let labels = labels_map(&[(LABEL_KEY, "nightly-12345")]);
+        assert!(can_delete_server(999999, "conformance-nightly-12345-cp1", &labels).is_ok());
+    }
+
+    #[test]
+    fn server_deletion_guard_blocks_protected_ids_and_prefixes() {
+        let labels = labels_map(&[(LABEL_KEY, "nightly-12345")]);
+        for &id in PROTECTED_SERVER_IDS {
+            assert!(
+                can_delete_server(id, "conformance-nightly-12345-cp1", &labels).is_err(),
+                "must block protected server id {id}"
+            );
+        }
+        for name in [
+            "hetzner-4",
+            "tachyk-obs",
+            "tachyk-metrics",
+            "eph-12345-1",
+            "v060-rc-cp1",
+        ] {
+            assert!(
+                can_delete_server(999999, name, &labels).is_err(),
+                "must block protected prefix {name}"
+            );
+        }
+        let permanent = labels_map(&[(LABEL_KEY, "nightly-12345"), ("permanent", "true")]);
+        assert!(can_delete_server(999999, "conformance-nightly-12345-cp1", &permanent).is_err());
+        let unlabeled = Map::new();
+        assert!(can_delete_server(999999, "conformance-nightly-12345-cp1", &unlabeled).is_err());
+    }
+
+    #[test]
+    fn ssh_key_deletion_guard_blocks_protected_keys() {
+        let labels = labels_map(&[(LABEL_KEY, "nightly-12345")]);
+        assert!(can_delete_ssh_key(999999, "conformance-nightly-12345", &labels).is_ok());
+        for &id in PROTECTED_SSH_KEY_IDS {
+            assert!(
+                can_delete_ssh_key(id, "conformance-nightly-12345", &labels).is_err(),
+                "must block protected ssh key id {id}"
+            );
+        }
+        assert!(can_delete_ssh_key(999999, "tachyk-obs-key", &labels).is_err());
+        assert!(can_delete_ssh_key(999999, "conformance-nightly-12345", &Map::new()).is_err());
+    }
+
+    #[test]
+    fn rfc3339_utc_parsing_and_stale_nightly_filter() {
+        let t0 = parse_rfc3339_utc("2026-12-31T10:00:00+00:00").expect("valid +00:00");
+        let t1 = parse_rfc3339_utc("2026-12-31T16:00:00Z").expect("valid Z");
+        assert_eq!(t1 - t0, 6 * 3600);
+
+        let stale = json!({
+            "id": 999901,
+            "name": "conformance-nightly-100-cp1",
+            "created": "2026-12-31T09:59:59+00:00",
+            "labels": { LABEL_KEY: "nightly-100" },
+        });
+        assert!(is_stale_nightly_server(&stale, t1, 6 * 3600, "nightly-200"));
+        assert!(!is_stale_nightly_server(
+            &stale,
+            t1,
+            6 * 3600,
+            "nightly-100"
+        ));
+
+        let fresh = json!({
+            "id": 999902,
+            "name": "conformance-nightly-101-cp1",
+            "created": "2026-12-31T12:00:00+00:00",
+            "labels": { LABEL_KEY: "nightly-101" },
+        });
+        assert!(!is_stale_nightly_server(
+            &fresh,
+            t1,
+            6 * 3600,
+            "nightly-200"
+        ));
+
+        let manual_rc = json!({
+            "id": 999903,
+            "name": "v060-rc-cp1",
+            "created": "2026-12-30T00:00:00+00:00",
+            "labels": { LABEL_KEY: "v060-rc-20261231" },
+        });
+        assert!(!is_stale_nightly_server(
+            &manual_rc,
+            t1,
+            6 * 3600,
+            "nightly-200"
+        ));
+
+        let active = HashSet::from(["nightly-101".to_string()]);
+        let orphan_key = json!({
+            "id": 888801,
+            "name": "conformance-nightly-100",
+            "labels": { LABEL_KEY: "nightly-100" },
+        });
+        let active_key = json!({
+            "id": 888802,
+            "name": "conformance-nightly-101",
+            "labels": { LABEL_KEY: "nightly-101" },
+        });
+        assert!(is_stale_nightly_ssh_key(
+            &orphan_key,
+            &active,
+            "nightly-200"
+        ));
+        assert!(!is_stale_nightly_ssh_key(
+            &active_key,
+            &active,
+            "nightly-200"
+        ));
     }
 }

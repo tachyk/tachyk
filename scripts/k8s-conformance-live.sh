@@ -67,6 +67,7 @@ BASE="http://127.0.0.1:$PORT_K8S"
 "$BIN" --data-dir "$TMPDIR_ROOT/data1" serve \
   --listen "127.0.0.1:$PORT_RPC" \
   --k8s-http "127.0.0.1:$PORT_K8S" \
+  --insecure-cleartext-http \
   >"$TMPDIR_ROOT/serve1.log" 2>&1 &
 PIDS+=($!)
 wait_ready "$BASE"
@@ -86,7 +87,7 @@ done
 http_req GET "$BASE/openapi/v2"; expect_status_jq "GET /openapi/v2 returns Swagger 2.0" 200 '.swagger=="2.0" and (.paths["/api/v1/namespaces/{namespace}/pods"]!=null)'
 
 echo "2. CRUD, Selectors, Optimistic Concurrency & Validation"
-POD_JSON='{"metadata":{"name":"live-pod","labels":{"app":"web","env":"prod"}},"spec":{"containers":[{"name":"app","image":"nginx:1.25"}]}}'
+POD_JSON='{"metadata":{"name":"live-pod","labels":{"app":"web","env":"prod"}},"spec":{"securityContext":{"runAsNonRoot":true,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"app","image":"nginx:1.25","securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}'
 http_req POST "$BASE/api/v1/namespaces/default/pods" application/json "$POD_JSON"; expect_status "POST Pod -> 201" 201
 RV1="$(jq -r ".metadata.resourceVersion" "$TMPDIR_ROOT/resp.body")"
 UID1="$(jq -r ".metadata.uid" "$TMPDIR_ROOT/resp.body")"
@@ -97,7 +98,7 @@ http_req POST "$BASE/api/v1/namespaces/ns1/configmaps" application/json '{"metad
 http_req PUT "$BASE/api/v1/namespaces/default/pods/missing" application/json '{"metadata":{"name":"missing"}}'; expect_status "PUT missing resource -> 404" 404
 http_req PUT "$BASE/api/v1/namespaces/default/pods/live-pod" application/json '{"metadata":{"name":"other"}}'; expect_status "PUT name mismatch -> 400" 400
 
-POD_V2="{\"metadata\":{\"name\":\"live-pod\",\"resourceVersion\":\"$RV1\",\"labels\":{\"app\":\"web\",\"rev\":\"2\"}},\"spec\":{\"containers\":[{\"name\":\"app\",\"image\":\"nginx:1.26\"}]}}"
+POD_V2="{\"metadata\":{\"name\":\"live-pod\",\"resourceVersion\":\"$RV1\",\"labels\":{\"app\":\"web\",\"rev\":\"2\"}},\"spec\":{\"securityContext\":{\"runAsNonRoot\":true,\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},\"containers\":[{\"name\":\"app\",\"image\":\"nginx:1.26\",\"securityContext\":{\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]}}}]}}"
 http_req PUT "$BASE/api/v1/namespaces/default/pods/live-pod" application/json "$POD_V2"; expect_status_jq "PUT Pod with matching RV -> 200 + UID preserved" 200 ".metadata.uid==\"$UID1\""
 RV2="$(jq -r ".metadata.resourceVersion" "$TMPDIR_ROOT/resp.body")"
 if [ "$RV2" -gt "$RV1" ]; then pass "resourceVersion strictly monotonic ($RV1 -> $RV2)"; else fail "resourceVersion not monotonic ($RV1 -> $RV2)"; fi
@@ -122,7 +123,9 @@ http_req POST "$BASE/apis/live.example.io/v1/namespaces/default/gadgets" applica
 
 VAP_JSON='{"metadata":{"name":"require-team"},"spec":{"matchConstraints":{"resourceRules":[{"apiGroups":[""],"apiVersions":["v1"],"operations":["CREATE"],"resources":["secrets"]}]},"validations":[{"expression":"has(object.metadata.labels) && has(object.metadata.labels.team)","message":"team label required"}]}}'
 http_req POST "$BASE/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies" application/json "$VAP_JSON"; expect_status "POST ValidatingAdmissionPolicy -> 201" 201
-http_req POST "$BASE/api/v1/namespaces/default/secrets" application/json '{"metadata":{"name":"bad-sec"}}'; expect_status "CEL denies non-compliant Secret -> 403" 403
+VAPB_JSON='{"metadata":{"name":"require-team-binding"},"spec":{"policyName":"require-team","validationActions":["Deny"]}}'
+http_req POST "$BASE/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicybindings" application/json "$VAPB_JSON" >/dev/null || true
+http_req POST "$BASE/api/v1/namespaces/default/secrets" application/json '{"metadata":{"name":"bad-sec"}}'; expect_status "CEL denies non-compliant Secret -> 422" 422
 http_req POST "$BASE/api/v1/namespaces/default/secrets" application/json '{"metadata":{"name":"ok-sec","labels":{"team":"core"}}}'; expect_status "CEL allows compliant Secret -> 201" 201
 
 http_req POST "$BASE/apis/networking.k8s.io/v1/namespaces/default/networkpolicies" application/json '{"metadata":{"name":"np1"},"spec":{"podSelector":{}}}'; expect_status "POST NetworkPolicy -> 201" 201
@@ -158,6 +161,7 @@ BASE2="http://127.0.0.1:$PORT_K8S2"
 "$BIN" --data-dir "$TMPDIR_ROOT/data2" serve \
   --listen "127.0.0.1:$PORT_RPC2" \
   --k8s-http "127.0.0.1:$PORT_K8S2" \
+  --insecure-cleartext-http \
   --rbac \
   --k8s-token "viewer-tok=viewer" \
   --k8s-token "admin-tok=admin" \

@@ -9,8 +9,7 @@ rules:
       - scorecard.yml
   secrets-outside-env:
     ignore:
-      # Trusted automated release, conformance, and module-sync workflows that
+      # Trusted automated release and module-sync workflows that
       # intentionally read repository secrets without interactive environment gates.
       - release.yml
-      - conformance-history.yml
       - terraform-module-sync.yml
