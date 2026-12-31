@@ -46,7 +46,7 @@ Pass `--apply-kernel-sysctls` (or `TACHYK_APPLY_KERNEL_SYSCTLS=true`, requires `
 
 Because `io_uring` has historically been a high-density Linux kernel exploit surface (disabled across ChromeOS, Android apps, and Google production servers), tachyk disables `io_uring` by default for both the WAL backend and the network receive path (`--io-uring-net off`).
 
-The measurement record is in [docs/evidence/io-uring-benchmark.md](evidence/io-uring-benchmark.md). Operators who explicitly require `io_uring` for the WAL backend can opt in via `--enable-io-uring` (`TACHYK_ENABLE_IO_URING=true`). Otherwise, set `sysctl -w kernel.io_uring_disabled=2` on Linux 6.6+ hosts.
+The measurement record is in [docs/evidence/io-uring-benchmark.md](evidence/io-uring-benchmark.md). The before-and-after benchmark of #186 and #193 is in [docs/evidence/pr-186-193-benchmark.md](evidence/pr-186-193-benchmark.md). Operators who explicitly require `io_uring` for the WAL backend can opt in via `--enable-io-uring` (`TACHYK_ENABLE_IO_URING=true`). Otherwise, set `sysctl -w kernel.io_uring_disabled=2` on Linux 6.6+ hosts.
 
 Live A/B benchmark on Hetzner `cx23` (2 vCPU, 4 GiB RAM, Debian 13, Linux `6.12.122+deb13-cloud-amd64`, 2026-12-30, 10,000 ops, 4 threads, 4,000 durable ops):
 

@@ -1,0 +1,1 @@
+tachyk_agent_sequential | endpoint=unix:///root/work.dFzS/agent/api.sock pods=50 | throughput=15.5 pods/s | p50=34.77 ms | p95=249.99 ms | p99=533.04 ms | total=3.231s

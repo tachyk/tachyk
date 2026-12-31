@@ -1,0 +1,1 @@
+tachyk_agent_sequential | endpoint=unix:///root/work.KaLX/agent/api.sock pods=50 | throughput=9.7 pods/s | p50=102.64 ms | p95=123.75 ms | p99=134.03 ms | total=5.150s

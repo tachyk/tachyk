@@ -1,0 +1,1 @@
+tachyk_agent_burst | endpoint=unix:///root/work.Rxyd/agentns/api.sock pods=100 | throughput=8.6 pods/s | p50=6597.81 ms | p95=11076.51 ms | p99=11478.70 ms | total=11.587s

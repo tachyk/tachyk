@@ -1,0 +1,1 @@
+tachyk_agent_sequential | endpoint=unix:///root/work.LCYf/agentns/api.sock pods=50 | throughput=5.6 pods/s | p50=98.06 ms | p95=140.05 ms | p99=4012.29 ms | total=8.979s

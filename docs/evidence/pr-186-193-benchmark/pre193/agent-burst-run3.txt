@@ -1,0 +1,1 @@
+tachyk_agent_burst | endpoint=unix:///root/work.bI4t/agent/api.sock pods=100 | throughput=8.2 pods/s | p50=6971.91 ms | p95=11628.97 ms | p99=12040.75 ms | total=12.143s

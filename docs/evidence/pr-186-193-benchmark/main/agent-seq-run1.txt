@@ -1,0 +1,1 @@
+tachyk_agent_sequential | endpoint=unix:///root/work.URo4/agent/api.sock pods=50 | throughput=22.9 pods/s | p50=27.82 ms | p95=135.65 ms | p99=177.10 ms | total=2.180s

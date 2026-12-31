@@ -1,0 +1,1 @@
+tachyk_agent_burst | endpoint=unix:///root/work.jcRd/agentns/api.sock pods=100 | throughput=10.1 pods/s | p50=4818.09 ms | p95=9327.62 ms | p99=9751.49 ms | total=9.890s

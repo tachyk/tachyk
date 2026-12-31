@@ -1,0 +1,1 @@
+tachyk_agent_sequential | endpoint=unix:///root/work.Rxyd/agentns/api.sock pods=50 | throughput=1.4 pods/s | p50=113.78 ms | p95=2286.08 ms | p99=3956.02 ms | total=34.573s

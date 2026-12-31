@@ -1,0 +1,1 @@
+wc: /root/work.IX3C/k8s/audit.jsonl: No such file or directory

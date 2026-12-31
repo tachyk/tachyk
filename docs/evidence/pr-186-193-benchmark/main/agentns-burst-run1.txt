@@ -1,0 +1,1 @@
+tachyk_agent_burst | endpoint=unix:///root/work.URo4/agentns/api.sock pods=100 | throughput=28.7 pods/s | p50=1780.82 ms | p95=3261.88 ms | p99=3382.51 ms | total=3.487s

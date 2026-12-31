@@ -1,0 +1,1 @@
+tachyk_agent_burst | endpoint=unix:///root/work.ruvt/agentns/api.sock pods=100 | throughput=9.9 pods/s | p50=5130.27 ms | p95=9582.84 ms | p99=9985.39 ms | total=10.090s

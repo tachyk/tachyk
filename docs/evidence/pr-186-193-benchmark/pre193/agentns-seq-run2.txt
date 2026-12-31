@@ -1,0 +1,1 @@
+tachyk_agent_sequential | endpoint=unix:///root/work.Puqn/agentns/api.sock pods=50 | throughput=0.6 pods/s | p50=1887.42 ms | p95=2718.02 ms | p99=4272.15 ms | total=84.887s

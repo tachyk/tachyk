@@ -1,0 +1,1 @@
+tachyk_agent_burst | endpoint=unix:///root/work.QKYB/agent/api.sock pods=100 | throughput=8.7 pods/s | p50=6642.51 ms | p95=11006.56 ms | p99=11399.37 ms | total=11.538s

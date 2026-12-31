@@ -1,0 +1,1 @@
+tachyk_agent_burst | endpoint=unix:///root/work.dFzS/agent/api.sock pods=100 | throughput=27.5 pods/s | p50=1856.35 ms | p95=3463.05 ms | p99=3605.41 ms | total=3.638s

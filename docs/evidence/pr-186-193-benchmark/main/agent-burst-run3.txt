@@ -1,0 +1,1 @@
+tachyk_agent_burst | endpoint=unix:///root/work.PzOG/agent/api.sock pods=100 | throughput=29.7 pods/s | p50=1652.92 ms | p95=3187.59 ms | p99=3293.92 ms | total=3.364s

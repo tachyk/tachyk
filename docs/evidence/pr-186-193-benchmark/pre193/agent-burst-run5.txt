@@ -1,0 +1,1 @@
+tachyk_agent_burst | endpoint=unix:///root/work.UlrC/agent/api.sock pods=100 | throughput=8.6 pods/s | p50=6799.49 ms | p95=11082.22 ms | p99=11464.72 ms | total=11.567s

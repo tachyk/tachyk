@@ -1,0 +1,1 @@
+tachyk_agent_burst | endpoint=unix:///root/work.FUJw/agentns/api.sock pods=100 | throughput=10.1 pods/s | p50=5112.91 ms | p95=9362.65 ms | p99=9782.71 ms | total=9.889s

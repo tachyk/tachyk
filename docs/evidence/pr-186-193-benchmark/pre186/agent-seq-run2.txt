@@ -1,0 +1,1 @@
+tachyk_agent_sequential | endpoint=unix:///root/work.IX3C/agent/api.sock pods=50 | throughput=9.9 pods/s | p50=100.34 ms | p95=116.02 ms | p99=126.29 ms | total=5.074s

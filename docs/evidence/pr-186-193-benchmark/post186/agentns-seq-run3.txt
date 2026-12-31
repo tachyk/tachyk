@@ -1,0 +1,1 @@
+tachyk_agent_sequential | endpoint=unix:///root/work.QKYB/agentns/api.sock pods=50 | throughput=5.3 pods/s | p50=102.36 ms | p95=126.84 ms | p99=4444.92 ms | total=9.454s

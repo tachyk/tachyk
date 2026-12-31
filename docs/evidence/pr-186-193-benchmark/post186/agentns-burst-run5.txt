@@ -1,0 +1,1 @@
+tachyk_agent_burst | endpoint=unix:///root/work.LCYf/agentns/api.sock pods=100 | throughput=9.6 pods/s | p50=5177.14 ms | p95=9785.61 ms | p99=10278.57 ms | total=10.391s

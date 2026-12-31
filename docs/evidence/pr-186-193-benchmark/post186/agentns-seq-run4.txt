@@ -1,0 +1,1 @@
+tachyk_agent_sequential | endpoint=unix:///root/work.jcRd/agentns/api.sock pods=50 | throughput=5.5 pods/s | p50=101.15 ms | p95=129.26 ms | p99=4025.88 ms | total=9.081s

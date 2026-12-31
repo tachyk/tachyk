@@ -1,0 +1,1 @@
+tachyk_agent_sequential | endpoint=unix:///root/work.ruvt/agentns/api.sock pods=50 | throughput=5.7 pods/s | p50=98.35 ms | p95=120.29 ms | p99=4001.04 ms | total=8.839s

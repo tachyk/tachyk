@@ -1,0 +1,1 @@
+tachyk_agent_burst | endpoint=unix:///root/work.SkQI/agent/api.sock pods=100 | throughput=8.1 pods/s | p50=7495.07 ms | p95=11890.78 ms | p99=12275.24 ms | total=12.374s

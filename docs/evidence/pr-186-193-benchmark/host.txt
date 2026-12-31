@@ -1,0 +1,9 @@
+2026-12-31T16:16:11+00:00
+Linux gb380-bench 6.12.122+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.122-1 (2026-12-15) x86_64 GNU/Linux
+CPU(s):                                  2
+Model name:                              AMD EPYC-Rome Processor
+Thread(s) per core:                      1
+               total        used        free      shared  buff/cache   available
+Mem:            3826         473        2605           0        1011        3352
+13.8
+kernel.io_uring_disabled = 0
