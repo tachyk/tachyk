@@ -120,6 +120,8 @@ These dashboards are private and must remain behind the Grafana login. Their JSO
 
 The pure-Rust collector `cargo xtask dev-metrics` supports `runner-load [--daemon] [--interval-secs 30]`, `costs-uptime`, `crm-analytics`, `collect [--backfill-days 30]`, `provision-dashboards [--dir deploy/observability/dashboards]`, and `provision-alerts [--file deploy/observability/alerts/rules.json]`. Metrics are pushed over TLS with a pinned CA and separate write-only Basic Auth credentials to the dedicated `tachyk-metrics` VictoriaMetrics instance. Only the dedicated runners `hetzner-4` through `hetzner-8` carry the `tachyk-metrics-writer` label, and the `tachyk-metrics-fw` firewall allows HTTPS from their IP addresses and from `tachyk-obs`. Shared hosts cannot reach the metrics endpoint. When adding or replacing a dedicated runner for this workflow, add its IP address to the firewall and add the same label to the runner.
 
+The release signing panels report whether a GitHub release contains a signature file (`.sig`, `.bundle`, or `.sigstore.json`). They do not verify the signature itself. Conformance and release panels show individual points and use `max_over_time` across each graph interval so that isolated historical samples remain visible.
+
 ### CRM analytics from Cloudflare
 
 The collector in `xtask/src/crm_analytics.rs` runs as part of `collect` and as the standalone `crm-analytics` command. It filters Cloudflare `httpRequestsAdaptiveGroups` and `firewallEventsAdaptive` by the host `crm.tachyk.com`, and Cloudflare `workersInvocationsAdaptive` by the Worker `tachyk-crm`. The token needs **Zone > Analytics > Read** for `tachyk.com` and **Account > Account Analytics > Read** for the CRM account.

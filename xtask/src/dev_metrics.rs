@@ -1472,6 +1472,24 @@ fn collect_cve_matrix_metrics(root: &Path, ts_ms: i64, lines: &mut Vec<String>) 
     }
 }
 
+fn conformance_label(ver: &str) -> String {
+    // Drop Markdown link syntax from development-build descriptions.
+    let mut label = String::new();
+    let mut rest = ver;
+    while let Some(start) = rest.find('[') {
+        let after = &rest[start + 1..];
+        let Some(mid) = after.find("](") else { break };
+        let Some(end) = after[mid + 2..].find(')') else {
+            break;
+        };
+        label.push_str(&rest[..start]);
+        label.push_str(&after[..mid]);
+        rest = &after[mid + 2 + end + 1..];
+    }
+    label.push_str(rest);
+    label.chars().take(64).collect()
+}
+
 fn collect_conformance_metrics(root: &Path, lines: &mut Vec<String>) {
     let path = root.join("docs/conformance-history.json");
     let Ok(content) = fs::read_to_string(&path) else {
@@ -1488,7 +1506,7 @@ fn collect_conformance_metrics(root: &Path, lines: &mut Vec<String>) {
             .get("version")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
-        let short_ver = if ver.len() > 24 { &ver[..24] } else { ver };
+        let short_ver = conformance_label(ver);
         let date_str = run.get("date").and_then(Value::as_str).unwrap_or("");
         let ts_ms = parse_iso8601_secs(date_str)
             .map(|s| s * 1000)
@@ -1497,13 +1515,20 @@ fn collect_conformance_metrics(root: &Path, lines: &mut Vec<String>) {
             if let Some(n) = run.get(field).and_then(Value::as_u64) {
                 lines.push(fmt_metric(
                     "tachyk_conformance_tests",
-                    &[("version", short_ver), ("outcome", field)],
+                    &[("version", short_ver.as_str()), ("outcome", field)],
                     n as f64,
                     Some(ts_ms),
                 ));
             }
         }
     }
+}
+
+fn is_release_signature(name: &str) -> bool {
+    name.ends_with(".sig")
+        || name.ends_with(".bundle")
+        || name.ends_with(".sigstore.json")
+        || name.contains("cosign")
 }
 
 async fn collect_release_metrics(
@@ -1541,7 +1566,7 @@ async fn collect_release_metrics(
             .unwrap_or_default();
         let has_sig = assets.iter().any(|a| {
             let n = a.get("name").and_then(Value::as_str).unwrap_or("");
-            n.ends_with(".sig") || n.ends_with(".bundle") || n.contains("cosign")
+            is_release_signature(n)
         });
         lines.push(fmt_metric(
             "tachyk_release_signed",
@@ -1775,6 +1800,19 @@ mod tests {
                 .as_deref()
                 .map(|e| e as &(dyn std::error::Error + 'static))
         }
+    }
+
+    #[test]
+    fn detects_release_signatures_and_cleans_conformance_labels() {
+        assert!(is_release_signature("SHA256SUMS.sigstore.json"));
+        assert!(is_release_signature("tachyk.tar.gz.sig"));
+        assert!(is_release_signature("tachyk.tar.gz.bundle"));
+        assert!(!is_release_signature("SHA256SUMS"));
+        assert!(!is_release_signature("tachyk.cdx.json"));
+        assert_eq!(
+            conformance_label("development build with fixes from [PR #80](https://example.org/80)"),
+            "development build with fixes from PR #80"
+        );
     }
 
     #[test]
