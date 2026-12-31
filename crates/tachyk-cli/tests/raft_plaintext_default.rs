@@ -4,12 +4,27 @@ use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+// Port 0 makes the server bind an address chosen by the operating system and
+// keep that listener open. No other process can take the port between
+// selecting it and starting the server.
+const OS_ASSIGNED: &str = "127.0.0.1:0";
+
+/// A remote peer address. The test keeps the listener open so the
+/// operating system cannot assign this address to another server.
+fn remote_peer() -> (TcpListener, String) {
+    let listener = TcpListener::bind(OS_ASSIGNED).unwrap();
+    let peer = format!("2={}", listener.local_addr().unwrap());
+    (listener, peer)
+}
+
+fn assert_listening(text: &str) {
+    let addr = text
+        .lines()
+        .find_map(|line| line.strip_prefix("tachyk serve listening on "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("server did not report its listening address: {text}"));
+    let addr: std::net::SocketAddr = addr.parse().unwrap();
+    assert!(addr.ip().is_loopback() && addr.port() != 0, "{text}");
 }
 
 fn run_serve(args: &[String], wait: Duration) -> (Option<i32>, String) {
@@ -47,18 +62,19 @@ fn run_serve(args: &[String], wait: Duration) -> (Option<i32>, String) {
 #[test]
 fn multi_member_raft_refuses_plaintext_without_explicit_opt_in() {
     let dir = tempfile::tempdir().unwrap();
+    let (_peer, peer) = remote_peer();
     let args: Vec<String> = vec![
         "--data-dir".into(),
         dir.path().display().to_string(),
         "serve".into(),
         "--listen".into(),
-        format!("127.0.0.1:{}", free_port()),
+        OS_ASSIGNED.into(),
         "--node-id".into(),
         "1".into(),
         "--raft-addr".into(),
-        format!("127.0.0.1:{}", free_port()),
+        OS_ASSIGNED.into(),
         "--peers".into(),
-        format!("2=127.0.0.1:{}", free_port()),
+        peer,
     ];
     let (status, text) = run_serve(&args, Duration::from_secs(20));
     assert!(
@@ -79,17 +95,18 @@ fn single_node_raft_without_peers_starts_without_tls() {
         dir.path().display().to_string(),
         "serve".into(),
         "--listen".into(),
-        format!("127.0.0.1:{}", free_port()),
+        OS_ASSIGNED.into(),
         "--node-id".into(),
         "1".into(),
         "--raft-addr".into(),
-        format!("127.0.0.1:{}", free_port()),
+        OS_ASSIGNED.into(),
     ];
     let (status, text) = run_serve(&args, Duration::from_secs(6));
     assert!(
         status.is_none(),
         "single node should keep running, exited {status:?}: {text}"
     );
+    assert_listening(&text);
     assert!(
         !text.contains("Raft peer RPCs require mutual TLS"),
         "{text}"
@@ -99,18 +116,19 @@ fn single_node_raft_without_peers_starts_without_tls() {
 #[test]
 fn explicit_plaintext_opt_in_starts_with_warning() {
     let dir = tempfile::tempdir().unwrap();
+    let (_peer, peer) = remote_peer();
     let args: Vec<String> = vec![
         "--data-dir".into(),
         dir.path().display().to_string(),
         "serve".into(),
         "--listen".into(),
-        format!("127.0.0.1:{}", free_port()),
+        OS_ASSIGNED.into(),
         "--node-id".into(),
         "1".into(),
         "--raft-addr".into(),
-        format!("127.0.0.1:{}", free_port()),
+        OS_ASSIGNED.into(),
         "--peers".into(),
-        format!("2=127.0.0.1:{}", free_port()),
+        peer,
         "--insecure-raft-plaintext".into(),
     ];
     let (status, text) = run_serve(&args, Duration::from_secs(6));
@@ -118,5 +136,6 @@ fn explicit_plaintext_opt_in_starts_with_warning() {
         status.is_none(),
         "opt-in should keep running, exited {status:?}: {text}"
     );
+    assert_listening(&text);
     assert!(text.contains("--insecure-raft-plaintext is set"), "{text}");
 }
