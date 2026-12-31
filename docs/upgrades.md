@@ -73,7 +73,7 @@ bundle, or both, and optionally `--provenance` for signed SLSA provenance.
 The signature must come from the `tachyk/tachyk` release workflow for the
 `--target-version` release. Unsigned, tampered, or mismatched binaries are
 refused. These checks are available on `main` and in releases built from it;
-the published `v0.5.0` binary checks SHA-256 only.
+the published `v0.5.1` binary checks SHA-256 only.
 
 ```sh
 tachyk upgrade apply \

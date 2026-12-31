@@ -31,7 +31,7 @@ installer.
 
 ## CI/CD Runner Isolation
 
-Pull-request workflows (`pull_request` / `pull_request_target`) run exclusively on ephemeral per-job self-hosted Hetzner VMs (`tachyk-ephemeral`) so untrusted code never executes on persistent build infrastructure. Trusted `push` builds on protected `main`, signed `v*` release tags (`release.yml`), and scheduled/maintainer-dispatched checks run on the isolated self-hosted Linux runner pool.
+Pull-request workflows (`pull_request` / `pull_request_target`) run exclusively on ephemeral per-job Hetzner VMs (`[self-hosted, Linux, X64, hetzner, tachyk-ephemeral]`) so untrusted code never executes on persistent build infrastructure. Trusted `push` builds on protected `main`, signed `v*` release tags (`release.yml`), and scheduled/maintainer-dispatched checks run on the isolated self-hosted Linux runner pool.
 
 ## Kubernetes API and Cells Defaults
 
@@ -69,7 +69,7 @@ You can also verify any release artifact in pure Rust with `tachyk verify` (no `
 tachyk verify tachyk-<tag>-linux-x86_64.tar.gz --checksums SHA256SUMS --provenance tachyk-<version>.intoto.jsonl
 ```
 
-Both `install.sh` (Cosign enabled by default on `main` and later releases built from it, pinned to the exact release tag and workflow identity; the published `v0.5.0` installer requires `--verify-cosign`) and `tachyk upgrade apply` refuse unsigned, tampered, or wrong-identity artifacts by default. A scheduled Rekor transparency monitor (`.github/workflows/rekor-monitor.yml`, running `cargo xtask rekor-monitor` on the persistent self-hosted Hetzner runners) audits published release artifacts against the public Rekor transparency log every 6 hours.
+Both `install.sh` (Cosign enabled by default on `main` and later releases built from it, pinned to the exact release tag and workflow identity; the published `v0.5.1` installer requires `--verify-cosign`) and `tachyk upgrade apply` refuse unsigned, tampered, or wrong-identity artifacts by default. A scheduled Rekor transparency monitor (`.github/workflows/rekor-monitor.yml`, running `cargo xtask rekor-monitor` on the persistent self-hosted Hetzner runners) audits published release artifacts against the public Rekor transparency log every 6 hours.
 
 A release artifact that fails any of these checks did not come from the official tachyk release pipeline. Do not run it, and report it as described in this file.
 
@@ -89,7 +89,10 @@ The `spctl` output should report `accepted` with `source=Notarized Developer ID`
 tachyk maintains machine-readable coverage tracking under `security/cve-coverage/` across the official Kubernetes CVE feed and 15 mapped upstream projects/subsystems (`containerd`, `runc`, `etcd`, `coredns`, `cni-plugins`, `gateway-api`, `cert-manager`, `spegel`, `spire`, `dex`, `vcluster`, `kyverno`, `k3s`, `velero`, and `linux-kernel` subsystems).
 
 - **Offline consistency gate (PR check):** `cargo xtask upstream-cve-check --offline` validates every coverage file under `security/cve-coverage/` and verifies that every `protected` or `fixed` entry references an existing Rust regression test under `crates/`.
-- **Daily upstream feed & chart scan:** `.github/workflows/upstream-cve-check.yml` runs `cargo xtask upstream-cve-check` (and `cargo xtask k8s-cve-check`) daily against the official Kubernetes CVE feed and OSV.dev, plus a Trivy scan of pinned Helm charts. A scheduled failure serves as the internal alert.
+- **Daily upstream feed & chart scan:** [.github/workflows/upstream-cve-check.yml](.github/workflows/upstream-cve-check.yml) runs `cargo xtask upstream-cve-check` against the official Kubernetes CVE feed and OSV.dev, followed by a Trivy configuration scan. It runs daily, on relevant pushes to `main`, and on manual dispatch on `main`. A scheduled failure serves as the internal alert. Pull requests run the same Trivy scan in a separate job on an ephemeral runner.
+  - [scripts/scan-upstream-trivy.sh](scripts/scan-upstream-trivy.sh) downloads Trivy 0.77.0 directly from the official GitHub release. Before extracting it, the script verifies the archive against the SHA-256 pinned in this repository and verifies its Cosign signature against the Trivy release workflow identity for that exact tag. Cosign itself is installed by the checksum-verifying [.github/actions/install-cosign](.github/actions/install-cosign/action.yml) action.
+  - Trivy scans `docs/helm-compatibility-matrix.json` and the root `Dockerfile`, and fails on high and critical findings, download errors, or verification errors. Trivy does not recognize the Helm matrix JSON file as a configuration format, so that scan does not analyze the Helm chart archives listed in it or their container images; the root `Dockerfile` scan provides configuration coverage. The Helm compatibility workflow separately verifies the SHA-256 of each chart archive.
+  - Run `python3 scripts/test-scan-upstream-trivy.py` or `cargo test -p xtask --test upstream_trivy --locked` to test the scan without network access.
 
 ### Covered Kubernetes & Kernel Regression Tests
 

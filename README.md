@@ -213,17 +213,17 @@ In a separate single-core `BPF_PROG_TEST_RUN` microbenchmark on a dedicated-CPU 
 
 ```sh
 # Download and verify the signed release installer, then install with Cosign verification:
-curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh &&
-curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh.sigstore.json &&
+curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh &&
+curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh.sigstore.json &&
 cosign verify-blob \
   --bundle install.sh.sigstore.json \
-  --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.0$' \
+  --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.1$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   install.sh &&
-sh install.sh --version v0.5.0 --verify-cosign
+sh install.sh --version v0.5.1 --verify-cosign
 ```
 
-The `--verify-cosign` flag is required by the installer published with `v0.5.0`.
+The `--verify-cosign` flag is required by the installer published with `v0.5.1`.
 The installer on `main` and in later releases built from it verifies Cosign
 signatures by default and installs nothing if verification fails.
 
@@ -334,12 +334,12 @@ A release artifact that fails any of these checks did not come from the official
 
 On `main` and in releases built from it, verify a release artifact offline without
 `cosign` (download the artifact, `SHA256SUMS`, `SHA256SUMS.sigstore.json`,
-`tachyk-0.5.0.intoto.jsonl`, and `tachyk-0.5.0.intoto.jsonl.sigstore.json` first):
+`tachyk-0.5.1.intoto.jsonl`, and `tachyk-0.5.1.intoto.jsonl.sigstore.json` first):
 
 ```sh
-tachyk verify tachyk-v0.5.0-linux-x86_64.tar.gz \
+tachyk verify tachyk-v0.5.1-linux-x86_64.tar.gz \
   --checksums SHA256SUMS \
-  --provenance tachyk-0.5.0.intoto.jsonl
+  --provenance tachyk-0.5.1.intoto.jsonl
 ```
 
 ## Building
@@ -362,6 +362,8 @@ cargo xtask docs-cli    # regenerate the CLI command reference
 cargo xtask dco --range origin/main..HEAD  # verify commit sign-offs
 cargo xtask changelog --check  # validate changelog fragments
 ```
+
+The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted jobs use the persistent pool, and pull request jobs use disposable per-job VMs. The only GitHub-hosted job is the macOS release build. See [CI/CD Runner Isolation](SECURITY.md#cicd-runner-isolation).
 
 ## Documentation
 
@@ -431,7 +433,7 @@ See [Installation](docs/installation.md) for Homebrew, distribution packages, Ni
 
 The tachyk core in this repository is licensed under the [Apache License, Version 2.0](LICENSE), and will remain under Apache-2.0. The core never requires a license key.
 
-tachyk Enterprise Edition is a separate, proprietary commercial product. See [Licensing](LICENSING.md) for a list of its features and the [Enterprise Addendum](LICENSE-ENTERPRISE.md) for its terms.
+tachyk Enterprise Edition is a separate, proprietary commercial product. See [Licensing](LICENSING.md) for a list of its features and the [Enterprise Addendum](LICENSE-ENTERPRISE.md) for its terms. [Platform package editions](docs/platform-packages.md#editions) describes which platform package features belong to the Apache-2.0 core and which the Enterprise Edition adds.
 
 The tachyk™ name and logo are trademarks of Johann Helbling. See the [Trademark Policy](TRADEMARKS.md) for permitted use.
 

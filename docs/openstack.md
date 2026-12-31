@@ -102,13 +102,13 @@ Mount the volume before starting tachyk. Add `RequiresMountsFor=/var/lib/tachyk`
 Install tachyk as described in [Installation](installation.md), then record the VM's private address:
 
 ```bash
-curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh && \
-curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh.sigstore.json && \
+curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh && \
+curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh.sigstore.json && \
 cosign verify-blob --bundle install.sh.sigstore.json \
-  --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.0$' \
+  --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.1$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   install.sh && \
-sudo sh install.sh --version v0.5.0 --verify-cosign
+sudo sh install.sh --version v0.5.1 --verify-cosign
 NODE_IP=$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -n1)
 echo "$NODE_IP"
 ```
@@ -210,7 +210,7 @@ write_files:
       WantedBy=multi-user.target
 
 runcmd:
-  - [sh, -c, "curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh && curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh.sigstore.json && cosign verify-blob --bundle install.sh.sigstore.json --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.0$' --certificate-oidc-issuer https://token.actions.githubusercontent.com install.sh && sh install.sh --version v0.5.0 --verify-cosign"]
+  - [sh, -c, "curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh && curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh.sigstore.json && cosign verify-blob --bundle install.sh.sigstore.json --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.1$' --certificate-oidc-issuer https://token.actions.githubusercontent.com install.sh && sh install.sh --version v0.5.1 --verify-cosign"]
   - [systemctl, daemon-reload]
   - [systemctl, enable, --now, tachyk-agent]
 ```

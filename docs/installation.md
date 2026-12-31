@@ -15,28 +15,28 @@ The install script is published as a signed release asset (`install.sh` and
 on `main`, which will ship with the next release built from `main`, has Cosign
 keyless signature verification **enabled by default**. It pins the signature to
 the `tachyk/tachyk` release workflow and the requested release tag, and defaults
-to the release tag `v0.5.0` rather than tracking `main`.
+to the release tag `v0.5.1` rather than tracking `main`.
 
-The installer already published with `v0.5.0` verifies SHA-256 checksums only
+The installer already published with `v0.5.1` verifies SHA-256 checksums only
 unless you pass `--verify-cosign`. The commands below therefore pass
 `--verify-cosign`, which works with both the published installer and newer ones.
 
 Download, verify, and run the signed installer:
 
 ```sh
-curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh &&
-curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh.sigstore.json &&
+curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh &&
+curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh.sigstore.json &&
 cosign verify-blob \
   --bundle install.sh.sigstore.json \
-  --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.0$' \
+  --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.1$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   install.sh &&
-sh install.sh --version v0.5.0 --verify-cosign --install-dir "$HOME/.local/bin"
+sh install.sh --version v0.5.1 --verify-cosign --install-dir "$HOME/.local/bin"
 ```
 
 | Option | Meaning |
 | --- | --- |
-| `--version <tag\|latest>` | Release tag to install (default: `v0.5.0`). |
+| `--version <tag\|latest>` | Release tag to install (default: `v0.5.1`). |
 | `--verify-cosign` | Verify the Cosign keyless bundle of the checksum file (enabled by default). |
 | `--sha256-only` | Explicit opt-out that skips Cosign verification and verifies SHA-256 checksums only (prints a warning; also via `TACHYK_SHA256_ONLY=1`). |
 | `--install-dir <dir>` | Directory that receives the `tachyk` binary. The default is `/usr/local/bin` for root and `$HOME/.local/bin` otherwise. |
@@ -50,7 +50,7 @@ requested release tag, and the GitHub Actions OIDC issuer:
 ```sh
 cosign verify-blob \
   --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.0$' \
+  --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.1$' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
   SHA256SUMS
 ```
@@ -69,12 +69,12 @@ Once `tachyk` is installed, verify any release artifact (binary, tarball,
 `cosign`:
 
 `tachyk verify` and signed upgrades are available on `main` and in releases built
-from it; the published `v0.5.0` binary does not include these commands.
+from it; the published `v0.5.1` binary does not include these commands.
 
 ```sh
-tachyk verify tachyk-v0.5.0-linux-x86_64.tar.gz \
+tachyk verify tachyk-v0.5.1-linux-x86_64.tar.gz \
   --checksums SHA256SUMS \
-  --provenance tachyk-0.5.0.intoto.jsonl
+  --provenance tachyk-0.5.1.intoto.jsonl
 ```
 
 `tachyk verify` validates the SHA-256 digest, the Sigstore/Cosign v0.3 bundle

@@ -2,14 +2,14 @@
 # Install tachyk from GitHub Releases with Cosign keyless verification on by default.
 #
 # Recommended (signed release asset, pinned to a release tag):
-#   curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh
-#   curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh.sigstore.json
+#   curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh
+#   curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh.sigstore.json
 #   cosign verify-blob \
 #     --bundle install.sh.sigstore.json \
 #     --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.0$' \
 #     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
 #     install.sh
-#   sh install.sh --version v0.5.0
+#   sh install.sh --version v0.5.1
 #
 # The script verifies the Cosign keyless bundle of SHA256SUMS (SHA256SUMS-darwin
 # on macOS) pinned to the tachyk/tachyk release workflow and the requested release tag, then checks
@@ -19,13 +19,13 @@
 # installed; this disables signature verification and prints a warning.
 #
 # Environment (used when the matching flag is omitted):
-#   TACHYK_VERSION       release tag (default: v0.5.0), or "latest"
+#   TACHYK_VERSION       release tag (default: v0.5.1), or "latest"
 #   TACHYK_INSTALL_DIR   installation directory
 #   TACHYK_SHA256_ONLY   set to 1 to opt out of Cosign verification (not recommended)
 
 set -eu
 
-DEFAULT_VERSION="v0.5.0"
+DEFAULT_VERSION="v0.5.1"
 VERSION="${TACHYK_VERSION:-$DEFAULT_VERSION}"
 INSTALL_DIR="${TACHYK_INSTALL_DIR:-}"
 VERIFY_COSIGN=1
@@ -39,7 +39,7 @@ usage() {
 	cat <<EOF
 usage: install.sh [--version <tag|latest>] [--install-dir <dir>] [--sha256-only]
 
-  --version <tag>       Release tag to install, for example v0.5.0 (default: v0.5.0)
+  --version <tag>       Release tag to install, for example v0.5.0 (default: v0.5.1)
   --verify-cosign       Verify the Cosign bundle of the checksum file (enabled by default)
   --sha256-only         Skip Cosign signature verification and verify SHA-256 only (prints warning)
   --install-dir <dir>   Directory for the tachyk binary
