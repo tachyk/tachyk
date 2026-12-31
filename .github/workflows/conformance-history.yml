@@ -1,14 +1,15 @@
 name: conformance-history
 
 # Runs the full Kubernetes conformance suite on a temporary three-node
-# cluster once a week and on every release tag, records the result in
-# docs/conformance-history.json and docs/conformance.md, and opens a
-# documentation pull request when the result changed.
+# Hetzner Cloud cluster every night on main and on every release tag,
+# records the result in docs/conformance-history.json and docs/conformance.md,
+# opens a documentation pull request when the result changed, and maintains a
+# single "Nightly conformance failures" issue whenever any spec fails.
 # See docs/conformance.md, section "Automated conformance history".
 
 on:
   schedule:
-    - cron: "17 3 * * 0"
+    - cron: "17 2 * * *"
   push:
     tags: ["v*"]
   workflow_dispatch:
@@ -31,14 +32,17 @@ env:
 jobs:
   conformance:
     name: Record conformance history
+    environment: conformance
     runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     timeout-minutes: 300
     permissions:
       contents: write # Push documentation branches containing updated conformance results.
       pull-requests: write # Open documentation pull requests when conformance results change.
+      issues: write # Open or update the "Nightly conformance failures" issue when specs fail.
     env:
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
       RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
+      CONFORMANCE_RUN_ID: nightly-${{ github.run_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -102,9 +106,15 @@ jobs:
           HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
         run: |
           if [ -z "${HCLOUD_TOKEN}" ]; then
-            echo "The HCLOUD_TOKEN repository secret is not configured." >&2
+            echo "The HCLOUD_TOKEN secret is not configured in the conformance environment." >&2
             exit 1
           fi
+
+      - name: Sweep stale nightly conformance resources older than 6 hours
+        if: env.DRY_RUN != 'true'
+        env:
+          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+        run: cargo xtask conformance-lab sweep --max-age-hours 6
 
       - name: Build tachyk
         if: env.DRY_RUN != 'true'
@@ -156,6 +166,8 @@ jobs:
             --trigger "$META_TRIGGER" \
             --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           cargo xtask conformance-report --changed-since "$RUNNER_TEMP/conformance-history-before.json"
+          failed="$(jq -r '.runs[-1].failed // 0' docs/conformance-history.json)"
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
 
       - name: Open a documentation pull request when the result changed
         if: env.DRY_RUN != 'true' && steps.record.outputs.changed == 'true'
@@ -183,6 +195,42 @@ jobs:
             --head "$branch" \
             --title "docs: record conformance result for ${short}" \
             --body-file "$RUNNER_TEMP/conformance-pr-body.md"
+
+      - name: Report nightly conformance failures in GitHub issue
+        if: env.DRY_RUN != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          META_COMMIT: ${{ steps.meta.outputs.commit }}
+          META_VERSION: ${{ steps.meta.outputs.version }}
+          FAILED_COUNT: ${{ steps.record.outputs.failed }}
+        run: |
+          title="Nightly conformance failures"
+          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"${title}\"" --json number,title --jq '.[] | select(.title == "Nightly conformance failures") | .number' | head -n1)"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          summary="$(jq -r '.runs[-1] | "\(.passed)/\(.total) passed, \(.failed) failed, \(.skipped) skipped"' docs/conformance-history.json)"
+
+          if [ "${FAILED_COUNT:-0}" -gt 0 ]; then
+            {
+              echo "Latest nightly Kubernetes conformance run reported failing specs."
+              echo
+              echo "- Commit: ${META_COMMIT}"
+              echo "- Build: ${META_VERSION}"
+              echo "- Result: ${summary}"
+              echo "- Workflow run: ${run_url}"
+              echo
+              echo "### Failed specs"
+              echo
+              jq -r '.runs[-1].failedTests[] | "- `\(.)`"' docs/conformance-history.json
+            } > "$RUNNER_TEMP/conformance-issue.md"
+            if [ -n "$existing" ]; then
+              gh issue edit "$existing" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/conformance-issue.md"
+              gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "Updated from run ${run_url}: ${summary} (commit ${META_COMMIT})."
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$RUNNER_TEMP/conformance-issue.md"
+            fi
+          elif [ -n "$existing" ]; then
+            gh issue close "$existing" --repo "$GITHUB_REPOSITORY" --comment "Resolved by passing conformance run ${run_url}: ${summary} (commit ${META_COMMIT})."
+          fi
 
       - name: Delete the temporary cluster
         if: always() && env.DRY_RUN != 'true'

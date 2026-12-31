@@ -1,0 +1,59 @@
+name: conformance-pr
+
+# Runs a fast conformance subset on ephemeral per-job Hetzner VMs when a pull
+# request modifies container runtime, volume, networking, Kubernetes API
+# compatibility, or security code. Uses zero cloud credentials and never runs
+# on persistent runners.
+# See docs/conformance.md, section "Pull request conformance subset".
+
+on:
+  pull_request:
+    paths:
+      - "crates/tachyk-agent/**"
+      - "crates/tachyk-net/**"
+      - "crates/tachyk-compat/**"
+      - "crates/tachyk-cli/**"
+      - "crates/tachyk-security/**"
+      - "scripts/k8s-conformance-live.sh"
+      - ".github/workflows/conformance-pr.yml"
+
+permissions:
+  contents: read # Check out the pull request without write access.
+
+concurrency:
+  group: conformance-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  conformance-subset:
+    name: PR conformance subset
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk-ephemeral] # zizmor: ignore[self-hosted-runner]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Isolate Cargo home
+        uses: $/.github/actions/isolate-cargo-home
+      - name: Install pinned Rust toolchain
+        uses: $/.github/actions/install-rust
+        with:
+          toolchain: 1.100.1
+
+      - name: Build tachyk binary
+        run: cargo build --locked --bin tachyk
+
+      - name: Run live Kubernetes 1.38 API conformance suite
+        run: ./scripts/k8s-conformance-live.sh target/debug/tachyk
+
+      - name: Run API, lifecycle, and volume parity tests
+        run: |
+          cargo test --locked -p tachyk-compat --test conformance_suite --test k8s_parity
+          cargo test --locked -p tachyk-agent --test linux_ns_volumes --test agent_e2e --test workload_isolation --test p0_workloads
+
+      - name: Run DNS, CNI, Service, and NetworkPolicy conformance tests
+        run: cargo test --locked -p tachyk-net --test dns_conformance --test cni_conformance --test network_policy_conformance --test net_e2e

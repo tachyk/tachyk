@@ -107,6 +107,11 @@ The ephemeral runner controller lives in `infra/runner-controller/` and runs as 
 | Shared Rustup proxies on persistent hosts | Cache cleanup deleting Rustup or concurrent Rustup installations making `cargo` and `rustc` unavailable | Every Linux Rust job uses private Rustup, Cargo, and compiler proxies that cache restoration and cleanup do not modify. |
 | Shared loopback ports on persistent hosts | One test job sending requests to another job's server | Each defensive CI job selects its own ports and verifies listener ownership before testing. |
 
+## Conformance workflows
+
+- `.github/workflows/conformance-history.yml` runs nightly (02:17 UTC) on `main`, on release tags (`v*`), and on manual dispatch on the persistent trusted pool (`[self-hosted, Linux, X64, hetzner, tachyk]`). It reads `HCLOUD_TOKEN` exclusively from the `conformance` GitHub Environment (restricted to branch `main` and tags `v*`), sweeps stale `tachyk-conformance=nightly-*` resources older than 6 hours before provisioning, and always deletes its cluster in an `if: always()` cleanup step.
+- `.github/workflows/conformance-pr.yml` runs on `pull_request` changes under `crates/tachyk-agent`, `crates/tachyk-net`, `crates/tachyk-compat`, `crates/tachyk-cli`, and `crates/tachyk-security` on the ephemeral PR pool (`[self-hosted, Linux, X64, hetzner, tachyk-ephemeral]`) with `contents: read` and no cloud credentials. Because ephemeral PR VMs intentionally disable `root`, `sudo`, and `crun`, the PR job runs the live `tachyk serve` API suite and focused `tachyk-compat`, `tachyk-agent`, and `tachyk-net` conformance tests rather than a rootful `hydrophone` cluster.
+
 ## Controller credentials and deletion guard
 
 The controller deletes a Hetzner server only when all of the following are true:
