@@ -4,6 +4,8 @@ In builds from the current source, `--k8s-http` requires mutual TLS (`--tls-cert
 
 The workflow [`.github/workflows/defensive-security.yml`](../.github/workflows/defensive-security.yml) runs a defensive security suite on every pull request and every push to `main` that changes product files: `crates/`, `xtask/`, `fuzz/`, `.clusterfuzzlite/`, `appliance/`, `templates/`, `scripts/`, `Cargo.toml`, `Cargo.lock`, `deny.toml`, `Dockerfile`, `.dockerignore`, `install.sh`, the `ci`, `cflite`, and `defensive-security` workflows, and the hash-locked Schemathesis requirements file `.github/workflows/schemathesis-requirements.txt`. Documentation-only changes do not trigger it. A daily schedule (02:23 UTC) reruns the suite so newly published RustSec advisories are caught without a code change.
 
+The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted jobs use the persistent pool, and pull request jobs use disposable per-job VMs. The only GitHub-hosted job is the macOS release build. See [CI/CD Runner Isolation](../SECURITY.md#cicd-runner-isolation).
+
 The suite is defensive only: dependency auditing, bounded fuzzing, API contract and authentication checks, hardening regression tests, and Kubernetes posture scans. Every job fails closed when a tool cannot run, a report is missing, or a check finds a regression.
 
 | Job | What it checks | Fails when |
@@ -45,7 +47,7 @@ cargo xtask scan-report kubescape kubescape-nsa.json
 
 ## Upstream CVE coverage
 
-[`.github/workflows/upstream-cve-check.yml`](../.github/workflows/upstream-cve-check.yml) runs `cargo xtask upstream-cve-check --offline` on pull requests that change the coverage files, `xtask/`, crate tests, the Helm compatibility matrix, or that workflow, and on pushes to `main` that change the coverage files, `xtask/`, the Helm compatibility matrix, or that workflow. The offline job also runs daily at 04:15 UTC. The online check runs daily, on manual dispatch, and on the same pushes to `main`, followed by a Trivy scan of the pinned Helm configuration.
+[`.github/workflows/upstream-cve-check.yml`](../.github/workflows/upstream-cve-check.yml) runs `cargo xtask upstream-cve-check --offline` on pull requests that change the coverage files, `xtask/`, crate tests, the Helm compatibility matrix, or that workflow, and on pushes to `main` that change the coverage files, `xtask/`, the Helm compatibility matrix, or that workflow. The offline job also runs daily at 04:15 UTC. The online check runs daily, on manual dispatch, and on the same pushes to `main`, followed by a verified Trivy configuration scan. Pull requests run that Trivy scan in a separate job.
 
 ```sh
 cargo xtask upstream-cve-check --offline
