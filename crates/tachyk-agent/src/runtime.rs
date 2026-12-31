@@ -2258,12 +2258,16 @@ pub fn idmap_rootfs_for_userns(rootfs: &Path, dest: &Path) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     use std::os::unix::fs::OpenOptionsExt;
+    // A restarted container reuses its bundle directory.
+    // Detach before opening dest. Opening first pins the existing idmapped
+    // mount, and move_mount onto that detached mount fails with ENOENT.
+    // The caller then treats idmap as failed and shifts volume ownership,
+    // which makes the next successful idmap show overflow uid 65534.
+    detach_mount_path(dest);
     let target = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(dest)?;
-    // A restarted container reuses its bundle directory.
-    detach_mount_path(dest);
     let rc = unsafe {
         libc::syscall(
             libc::SYS_move_mount,
@@ -5779,6 +5783,52 @@ mod traversable_dir_tests {
             assert_eq!(on_disk.uid(), host_before.uid());
             assert_eq!(on_disk.gid(), host_before.gid());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn userns_volume_idmap_refresh_does_not_shift_private_owners() {
+        use std::os::unix::fs::MetadataExt;
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let volumes = tmp.path().join("volumes");
+        fs::create_dir(&volumes).unwrap();
+        let secret = volumes.join("sec");
+        fs::create_dir(&secret).unwrap();
+        let secret_file = secret.join("data-1");
+        fs::write(&secret_file, b"s").unwrap();
+        let before = fs::metadata(&secret).unwrap();
+
+        let vols = vec![PodVolumeSpec {
+            name: "sec".into(),
+            kind: "files".into(),
+            ..Default::default()
+        }];
+        prepare_userns_volume_views(&volumes, &vols).unwrap();
+        let view = userns_volume_view_dir(&volumes, "sec");
+        if !path_is_mountpoint(&view) {
+            return;
+        }
+        // Live projected-volume refresh prepares the same view again.
+        prepare_userns_volume_views(&volumes, &vols).unwrap();
+        prepare_userns_volume_views(&volumes, &vols).unwrap();
+        let mounted = path_is_mountpoint(&view);
+        let dir_uid = fs::metadata(&secret).unwrap().uid();
+        let file_uid = fs::metadata(&secret_file).unwrap().uid();
+        detach_mount_path(&view);
+        assert!(mounted, "refreshed idmapped volume view was detached");
+        assert_eq!(
+            dir_uid,
+            before.uid(),
+            "refresh shifted the volume directory owner"
+        );
+        assert_eq!(
+            file_uid,
+            before.uid(),
+            "refresh shifted the volume file owner"
+        );
     }
 
     #[test]
