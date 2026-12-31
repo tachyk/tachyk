@@ -120,7 +120,19 @@ pub(crate) fn cluster_tls_bundle() -> &'static tachyk_security::ClusterTlsBundle
     })
 }
 
+static CONFIGURED_ROOT_CA_PEM: OnceLock<String> = OnceLock::new();
+
+/// Sets the PEM-encoded cluster Root CA published in every namespace's
+/// `kube-root-ca.crt` ConfigMap and mounted into pods at
+/// `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt`.
+pub fn set_cluster_root_ca_pem(ca_pem: String) {
+    let _ = CONFIGURED_ROOT_CA_PEM.set(ca_pem);
+}
+
 pub(crate) fn cluster_root_ca_pem() -> &'static str {
+    if let Some(pem) = CONFIGURED_ROOT_CA_PEM.get() {
+        return pem.as_str();
+    }
     cluster_tls_bundle().ca_cert_pem.as_str()
 }
 

@@ -2351,6 +2351,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                             .into(),
                     );
                 }
+                if let Some(ca_path) = &tls_client_ca {
+                    let ca_pem = std::fs::read_to_string(ca_path)?;
+                    tachyk_compat::set_cluster_root_ca_pem(ca_pem);
+                }
                 let k8s_scheme = if k8s_tls_cfg.is_some() {
                     "https"
                 } else {
