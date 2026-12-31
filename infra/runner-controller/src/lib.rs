@@ -45,6 +45,14 @@ struct HcloudServersResponse {
     servers: Vec<HcloudServer>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct HcloudServerType {
+    #[serde(default)]
+    cores: u32,
+    #[serde(default)]
+    cpu_type: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct HcloudServer {
     id: u64,
@@ -53,7 +61,16 @@ struct HcloudServer {
     created: String,
     #[serde(default)]
     labels: HashMap<String, String>,
+    #[serde(default)]
+    server_type: HcloudServerType,
 }
+
+/// Observed project shared-core ceiling. At 119 shared cores in use, creating
+/// another cx33 (4 cores) or cx23 (2 cores) returns resource_limit_exceeded
+/// for server_shared_cores_limit. 120 is the smallest round limit consistent
+/// with that observation: one core can remain unused because no plan uses it.
+const SHARED_CORE_LIMIT: u32 = 120;
+const EPHEMERAL_X64_CORES: u32 = 4;
 
 #[derive(Debug, Deserialize)]
 struct WorkflowRunsResponse {
@@ -517,6 +534,57 @@ async fn list_ephemeral_servers(cfg: &Config) -> Result<Vec<HcloudServer>> {
     Ok(parsed.servers)
 }
 
+async fn list_all_servers(cfg: &Config) -> Result<Vec<HcloudServer>> {
+    let mut all = Vec::new();
+    for page in 1..=10 {
+        let url = format!(
+            "https://api.hetzner.cloud/v1/servers?per_page=50&page={}",
+            page
+        );
+        let (status, text) = http_json(
+            Method::Get,
+            &url,
+            &cfg.hcloud_token,
+            "tachyk-runner-controller/0.1",
+            None,
+        )
+        .await?;
+        if status != 200 {
+            return Err(Error::RustError(format!(
+                "hetzner list servers failed: status={}",
+                status
+            )));
+        }
+        let parsed: HcloudServersResponse =
+            serde_json::from_str(&text).map_err(|e| Error::RustError(e.to_string()))?;
+        let count = parsed.servers.len();
+        all.extend(parsed.servers);
+        if count < 50 {
+            break;
+        }
+    }
+    Ok(all)
+}
+
+fn shared_cores_in_use(servers: &[HcloudServer]) -> u32 {
+    servers
+        .iter()
+        .filter(|s| s.server_type.cpu_type == "shared")
+        .map(|s| s.server_type.cores)
+        .sum()
+}
+
+fn shared_core_budget_allows(servers: &[HcloudServer], needed_cores: u32) -> bool {
+    shared_cores_in_use(servers).saturating_add(needed_cores) <= SHARED_CORE_LIMIT
+}
+
+fn is_hetzner_limit_error(status: u16, body: &str) -> bool {
+    status == 403
+        && (body.contains("resource_limit_exceeded")
+            || body.contains("limit exceeded")
+            || body.contains("server_shared_cores_limit"))
+}
+
 /// Hetzner server IDs the controller must never delete: protected project
 /// servers and the dedicated persistent runner servers.
 const PROTECTED_SERVER_IDS: &[u64] = &[
@@ -665,6 +733,18 @@ async fn spawn_ephemeral_vm(
     if existing_servers.len() >= cfg.max_concurrent_vms {
         return Ok("at-capacity");
     }
+    // Callers pass only ephemeral servers. Shared-core usage includes the
+    // persistent runners and every other server in the project.
+    let project_servers = list_all_servers(cfg).await?;
+    if !shared_core_budget_allows(&project_servers, EPHEMERAL_X64_CORES) {
+        console_log!(
+            "shared core budget exhausted: used={} limit={}; leaving job {} queued",
+            shared_cores_in_use(&project_servers),
+            SHARED_CORE_LIMIT,
+            job_id
+        );
+        return Ok("at-capacity");
+    }
 
     // tachyk-runners-fw is the inbound-closed firewall attached to new ephemeral
     // VMs. Attaching it does not change firewall rules. Never attach the metrics
@@ -713,6 +793,13 @@ async fn spawn_ephemeral_vm(
     )
     .await?;
     if status != 201 {
+        if is_hetzner_limit_error(status, &text) {
+            console_error!(
+                "hetzner resource limit reached while creating job {}; leaving queued jobs queued",
+                job_id
+            );
+            return Ok("limit-exceeded");
+        }
         return Err(Error::RustError(format!(
             "hetzner create server failed for job {}: status={} body={}",
             job_id, status, text.chars().take(300).collect::<String>()
@@ -854,6 +941,13 @@ async fn run_reaper_and_reconciler(cfg: &Config) -> Result<()> {
                 active_job_ids.insert(jid_str);
                 current_count += 1;
             }
+            Ok("at-capacity") | Ok("limit-exceeded") => {
+                console_log!(
+                    "reconciler stopping this pass at job {}; remaining queued jobs stay queued",
+                    job.job_id
+                );
+                break;
+            }
             Ok(_) => {}
             Err(e) => {
                 console_error!("reconciler spawn failed for {}: {:?}", job.job_id, e);
@@ -990,8 +1084,13 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     match payload.action.as_deref() {
         Some("queued") => {
             let servers = list_ephemeral_servers(&cfg).await?;
-            let outcome =
-                spawn_ephemeral_vm(&cfg, &repo.name, job.id, &job.labels, &servers).await?;
+            let outcome = match spawn_ephemeral_vm(&cfg, &repo.name, job.id, &job.labels, &servers).await {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    console_error!("webhook spawn failed for {}: {:?}", job.id, e);
+                    "spawn-failed"
+                }
+            };
             Response::from_json(
                 &serde_json::json!({ "ok": true, "job_id": job.id, "outcome": outcome }),
             )
@@ -1042,6 +1141,7 @@ mod delete_guard_tests {
             status: "running".to_string(),
             created: "2026-12-31T00:00:00+00:00".to_string(),
             labels,
+            server_type: HcloudServerType::default(),
         }
     }
 
@@ -1278,5 +1378,63 @@ mod github_backoff_tests {
         assert!(is_github_rate_limited(403));
         assert!(is_github_rate_limited(429));
         assert!(!is_github_rate_limited(200));
+    }
+}
+
+#[cfg(test)]
+mod shared_core_tests {
+    use super::*;
+
+    fn typed(name: &str, cores: u32, cpu_type: &str) -> HcloudServer {
+        HcloudServer {
+            id: 1,
+            name: name.to_string(),
+            status: "running".to_string(),
+            created: "2026-12-31T00:00:00+00:00".to_string(),
+            labels: HashMap::new(),
+            server_type: HcloudServerType {
+                cores,
+                cpu_type: cpu_type.to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn shared_core_budget_counts_persistent_and_ephemeral_cores() {
+        let servers = vec![
+            typed("hetzner-4", 4, "shared"),
+            typed("cloud.eu.fastnetworks.biz", 3, "shared"),
+            typed("gb353-flux-live", 4, "dedicated"),
+            typed("eph-1", 4, "shared"),
+        ];
+        assert_eq!(shared_cores_in_use(&servers), 11);
+    }
+
+    #[test]
+    fn refuses_cx33_when_remaining_shared_cores_are_below_four() {
+        let mut servers = Vec::new();
+        // 119 shared cores observed while creates fail.
+        for _ in 0..29 {
+            servers.push(typed("eph", 4, "shared"));
+        }
+        servers.push(typed("cloud.eu.fastnetworks.biz", 3, "shared"));
+        assert_eq!(shared_cores_in_use(&servers), 119);
+        assert!(!shared_core_budget_allows(&servers, EPHEMERAL_X64_CORES));
+        servers.retain(|s| s.name != "cloud.eu.fastnetworks.biz");
+        servers.push(typed("replacement", 1, "shared"));
+        // 116 + 4 = 120, exactly at the limit, still allowed.
+        assert_eq!(shared_cores_in_use(&servers), 117);
+        servers.pop();
+        servers.push(typed("replacement", 0, "shared"));
+        assert_eq!(shared_cores_in_use(&servers), 116);
+        assert!(shared_core_budget_allows(&servers, EPHEMERAL_X64_CORES));
+    }
+
+    #[test]
+    fn detects_shared_core_limit_errors() {
+        let body = r#"{"error":{"code":"resource_limit_exceeded","message":"shared core limit exceeded","details":{"limits":[{"name":"server_shared_cores_limit"}]}}}"#;
+        assert!(is_hetzner_limit_error(403, body));
+        assert!(!is_hetzner_limit_error(412, "resource_unavailable"));
+        assert!(!is_hetzner_limit_error(201, body));
     }
 }
