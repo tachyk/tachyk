@@ -722,12 +722,16 @@ async fn spawn_ephemeral_vm(
     job_id: u64,
     labels: &[String],
     existing_servers: &[HcloudServer],
+    covered_job_ids: Option<&HashSet<String>>,
 ) -> Result<&'static str> {
     let job_id_str = job_id.to_string();
-    if existing_servers
-        .iter()
-        .any(|s| s.labels.get("gh_job_id").map(String::as_str) == Some(job_id_str.as_str()))
-    {
+    let already_covered = match covered_job_ids {
+        Some(covered) => covered.contains(&job_id_str),
+        None => existing_servers
+            .iter()
+            .any(|s| s.labels.get("gh_job_id").map(String::as_str) == Some(job_id_str.as_str())),
+    };
+    if already_covered {
         return Ok("already-exists");
     }
     if existing_servers.len() >= cfg.max_concurrent_vms {
@@ -853,6 +857,76 @@ fn parse_rfc3339_epoch_secs(iso: &str) -> Option<u64> {
     }
 }
 
+
+const RUNNER_BOOT_GRACE_SECS: u64 = 600;
+
+#[derive(Debug, Clone, Deserialize)]
+struct OrgRunner {
+    name: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    busy: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct OrgRunnersResponse {
+    #[serde(default)]
+    runners: Vec<OrgRunner>,
+}
+
+async fn list_org_runners(cfg: &Config) -> Result<HashMap<String, OrgRunner>> {
+    let mut all = HashMap::new();
+    for page in 1..=40 {
+        let url = format!(
+            "https://api.github.com/orgs/{}/actions/runners?per_page=100&page={}",
+            cfg.github_org, page
+        );
+        let (status, text) = github_get(&url, &cfg.github_token).await?;
+        if status != 200 {
+            return Err(Error::RustError(format!(
+                "github list runners failed: status={status}"
+            )));
+        }
+        let parsed: OrgRunnersResponse =
+            serde_json::from_str(&text).map_err(|e| Error::RustError(e.to_string()))?;
+        let count = parsed.runners.len();
+        for runner in parsed.runners {
+            all.insert(runner.name.clone(), runner);
+        }
+        if count < 100 {
+            break;
+        }
+    }
+    Ok(all)
+}
+
+/// A VM covers its labeled job only while that job can still be taken by it.
+/// JIT runners are not bound to the job they were created for. If the labeled
+/// job is still queued and the runner is busy, the runner is executing a
+/// different job, so the labeled job must be eligible for another VM.
+fn job_is_covered_by_vm(labeled_job_queued: bool, runner: Option<&OrgRunner>, age_secs: u64) -> bool {
+    if !labeled_job_queued {
+        return false;
+    }
+    match runner {
+        Some(r) if r.status == "online" && r.busy => false,
+        Some(r) if r.status == "online" => true,
+        _ => age_secs < RUNNER_BOOT_GRACE_SECS,
+    }
+}
+
+fn should_reap_unregistered_runner(runner: Option<&OrgRunner>, age_secs: u64) -> bool {
+    if age_secs < RUNNER_BOOT_GRACE_SECS {
+        return false;
+    }
+    match runner {
+        Some(r) if r.status == "online" => false,
+        Some(_) => true,
+        None => true,
+    }
+}
+
 async fn run_reaper_and_reconciler(cfg: &Config) -> Result<()> {
     let now_secs = (Date::now().as_millis() / 1000) as u64;
     let servers = list_ephemeral_servers(cfg).await?;
@@ -875,9 +949,6 @@ async fn run_reaper_and_reconciler(cfg: &Config) -> Result<()> {
             );
             let _ = delete_hcloud_server(cfg, &srv).await;
         } else {
-            if let Some(jid) = srv.labels.get("gh_job_id") {
-                active_job_ids.insert(jid.clone());
-            }
             surviving.push(srv);
         }
     }
@@ -926,6 +997,48 @@ async fn run_reaper_and_reconciler(cfg: &Config) -> Result<()> {
     }
     order_queued_jobs_oldest_first(&mut candidates);
 
+    let queued_ids: HashSet<String> = candidates.iter().map(|j| j.job_id.to_string()).collect();
+    match list_org_runners(cfg).await {
+        Ok(runners) => {
+            let mut kept = Vec::new();
+            for srv in surviving {
+                let age_secs = parse_rfc3339_epoch_secs(&srv.created)
+                    .map(|c| now_secs.saturating_sub(c))
+                    .unwrap_or(0);
+                let runner = runners.get(&srv.name);
+                let labeled = srv.labels.get("gh_job_id").cloned();
+                let labeled_still_queued = labeled
+                    .as_ref()
+                    .map(|jid| queued_ids.contains(jid))
+                    .unwrap_or(false);
+                if should_reap_unregistered_runner(runner, age_secs) {
+                    console_log!(
+                        "reaping ephemeral server {} ({}) because its runner is offline or missing",
+                        srv.name,
+                        srv.id
+                    );
+                    let _ = delete_hcloud_server(cfg, &srv).await;
+                    continue;
+                }
+                if let Some(jid) = labeled {
+                    if labeled_still_queued && job_is_covered_by_vm(true, runner, age_secs) {
+                        active_job_ids.insert(jid);
+                    }
+                }
+                kept.push(srv);
+            }
+            surviving = kept;
+        }
+        Err(e) => {
+            console_error!("runner list failed, keeping label-based job coverage: {:?}", e);
+            for srv in &surviving {
+                if let Some(jid) = srv.labels.get("gh_job_id") {
+                    active_job_ids.insert(jid.clone());
+                }
+            }
+        }
+    }
+
     let mut current_count = surviving.len();
     for job in candidates {
         if current_count >= cfg.max_concurrent_vms {
@@ -935,7 +1048,7 @@ async fn run_reaper_and_reconciler(cfg: &Config) -> Result<()> {
         if active_job_ids.contains(&jid_str) {
             continue;
         }
-        match spawn_ephemeral_vm(cfg, &job.repo, job.job_id, &job.labels, &surviving).await {
+        match spawn_ephemeral_vm(cfg, &job.repo, job.job_id, &job.labels, &surviving, Some(&active_job_ids)).await {
             Ok("spawned") => {
                 console_log!("reconciler spawned ephemeral VM for {}/{}", job.repo, job.job_id);
                 active_job_ids.insert(jid_str);
@@ -1084,7 +1197,7 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     match payload.action.as_deref() {
         Some("queued") => {
             let servers = list_ephemeral_servers(&cfg).await?;
-            let outcome = match spawn_ephemeral_vm(&cfg, &repo.name, job.id, &job.labels, &servers).await {
+            let outcome = match spawn_ephemeral_vm(&cfg, &repo.name, job.id, &job.labels, &servers, None).await {
                 Ok(outcome) => outcome,
                 Err(e) => {
                     console_error!("webhook spawn failed for {}: {:?}", job.id, e);
@@ -1436,5 +1549,49 @@ mod shared_core_tests {
         assert!(is_hetzner_limit_error(403, body));
         assert!(!is_hetzner_limit_error(412, "resource_unavailable"));
         assert!(!is_hetzner_limit_error(201, body));
+    }
+}
+
+#[cfg(test)]
+mod stranded_job_tests {
+    use super::*;
+
+    fn runner(status: &str, busy: bool) -> OrgRunner {
+        OrgRunner {
+            name: "eph-1".into(),
+            status: status.into(),
+            busy,
+        }
+    }
+
+    #[test]
+    fn busy_runner_does_not_cover_its_still_queued_labeled_job() {
+        let busy = runner("online", true);
+        assert!(!job_is_covered_by_vm(true, Some(&busy), 30));
+    }
+
+    #[test]
+    fn idle_online_runner_still_covers_its_queued_labeled_job() {
+        let idle = runner("online", false);
+        assert!(job_is_covered_by_vm(true, Some(&idle), 30));
+    }
+
+    #[test]
+    fn booting_runner_covers_job_until_grace_expires() {
+        assert!(job_is_covered_by_vm(true, None, 60));
+        assert!(!job_is_covered_by_vm(true, None, RUNNER_BOOT_GRACE_SECS));
+        let offline = runner("offline", false);
+        assert!(job_is_covered_by_vm(true, Some(&offline), 60));
+        assert!(!job_is_covered_by_vm(true, Some(&offline), RUNNER_BOOT_GRACE_SECS + 1));
+    }
+
+    #[test]
+    fn reaps_offline_or_missing_runner_only_after_boot_grace() {
+        let offline = runner("offline", false);
+        assert!(!should_reap_unregistered_runner(Some(&offline), 60));
+        assert!(should_reap_unregistered_runner(Some(&offline), RUNNER_BOOT_GRACE_SECS));
+        assert!(should_reap_unregistered_runner(None, RUNNER_BOOT_GRACE_SECS));
+        let online = runner("online", true);
+        assert!(!should_reap_unregistered_runner(Some(&online), RUNNER_BOOT_GRACE_SECS + 50));
     }
 }
