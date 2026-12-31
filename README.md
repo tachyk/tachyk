@@ -408,7 +408,7 @@ The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted 
 - Detect and repair unhealthy nodes automatically: [Node Health and Remediation](docs/node-health-remediation.md).
 - Upgrade or roll back a running cluster: [Zero-Downtime Rolling Upgrades](docs/upgrades.md), [Maintenance Windows](docs/upgrades.md#maintenance-windows-and-opt-in-automatic-upgrades), and [Store Migrations](docs/migrations.md).
 - Back up and restore cluster state: [Encrypted S3 Backup and Disaster Recovery](docs/backup-restore.md), [Named Snapshots and Rollback](docs/rollback.md), and [Multi-Cluster DR Federation](docs/dr-federation.md).
-- Tune the host for performance: [Linux Kernel Tuning](docs/kernel-tuning.md). See also the [io_uring benchmark record](docs/evidence/io-uring-benchmark.md).
+- Tune the host for performance: [Linux Kernel Tuning](docs/kernel-tuning.md). See also the [io_uring benchmark record](docs/evidence/io-uring-benchmark.md) and the [before-and-after benchmark of #186 and #193](docs/evidence/pr-186-193-benchmark.md).
 
 ### Secure
 
