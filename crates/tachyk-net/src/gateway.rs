@@ -23,6 +23,10 @@ pub const K8S_GATEWAYS_PREFIX: &[u8] = b"k8s/gateway.networking.k8s.io/v1/gatewa
 pub const K8S_HTTP_ROUTES_PREFIX: &[u8] = b"k8s/gateway.networking.k8s.io/v1/httproutes/";
 pub const K8S_TLS_ROUTES_PREFIX: &[u8] = b"k8s/gateway.networking.k8s.io/v1/tlsroutes/";
 pub const K8S_GRPC_ROUTES_PREFIX: &[u8] = b"k8s/gateway.networking.k8s.io/v1/grpcroutes/";
+pub const K8S_REFERENCE_GRANTS_V1_PREFIX: &[u8] =
+    b"k8s/gateway.networking.k8s.io/v1/referencegrants/";
+pub const K8S_REFERENCE_GRANTS_V1BETA1_PREFIX: &[u8] =
+    b"k8s/gateway.networking.k8s.io/v1beta1/referencegrants/";
 
 /// Default controller name for tachyk's built-in Gateway API implementation.
 pub const TACHYK_GATEWAY_CONTROLLER: &str = "tachyk.dev/gateway-controller";
@@ -591,6 +595,26 @@ impl GatewayRouter {
                 self.upsert_gateway(gw);
             }
         }
+        for prefix in [
+            K8S_REFERENCE_GRANTS_V1_PREFIX,
+            K8S_REFERENCE_GRANTS_V1BETA1_PREFIX,
+        ] {
+            for entry in store.list_prefix(prefix) {
+                if let Ok(v) = serde_json::from_slice::<Value>(&entry.value)
+                    && let Some(mut grant) = parse_k8s_reference_grant(&v)
+                    && let Some((namespace, name)) = entry
+                        .key
+                        .strip_prefix(prefix)
+                        .and_then(|rest| std::str::from_utf8(rest).ok())
+                        .and_then(|rest| rest.split_once('/'))
+                {
+                    // Use the namespace and name under which the object was stored.
+                    grant.namespace = namespace.to_string();
+                    grant.name = name.to_string();
+                    self.upsert_reference_grant(grant);
+                }
+            }
+        }
         for entry in store.list_prefix(K8S_HTTP_ROUTES_PREFIX) {
             if let Ok(v) = serde_json::from_slice::<Value>(&entry.value)
                 && let Some(route) = parse_k8s_http_route(&v)
@@ -835,6 +859,46 @@ impl GatewayRouter {
 /// Reconciles `status.conditions` on `GatewayClass`, `Gateway`, and `HTTPRoute` resources in `store`.
 pub fn reconcile_gateway_status(store: &Store, programmed_address: Option<&str>) -> usize {
     let mut updated = 0usize;
+
+    for entry in store.list_prefix(K8S_GATEWAY_CLASSES_PREFIX) {
+        let Ok(mut obj) = serde_json::from_slice::<Value>(&entry.value) else {
+            continue;
+        };
+        if obj.pointer("/spec/controllerName").and_then(Value::as_str)
+            != Some(TACHYK_GATEWAY_CONTROLLER)
+        {
+            continue;
+        }
+        let already_accepted = obj
+            .pointer("/status/conditions")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|c| {
+                    c.get("type").and_then(Value::as_str) == Some("Accepted")
+                        && c.get("status").and_then(Value::as_str) == Some("True")
+                })
+            });
+        if already_accepted {
+            continue;
+        }
+        if let Some(map) = obj.as_object_mut() {
+            map.insert(
+                "status".to_string(),
+                serde_json::json!({
+                    "conditions": [{
+                        "type": "Accepted",
+                        "status": "True",
+                        "reason": "Accepted",
+                        "message": "GatewayClass accepted by tachyk gateway controller"
+                    }]
+                }),
+            );
+            if let Ok(bytes) = serde_json::to_vec(&obj) {
+                let _ = store.put(entry.key.clone(), bytes);
+                updated += 1;
+            }
+        }
+    }
 
     for entry in store.list_prefix(K8S_GATEWAYS_PREFIX) {
         let Ok(mut obj) = serde_json::from_slice::<Value>(&entry.value) else {
@@ -2114,7 +2178,28 @@ mod tests {
         );
 
         let updated = reconcile_gateway_status(&store, Some("127.0.0.1"));
-        assert_eq!(updated, 2);
+        // GatewayClass, Gateway, and HTTPRoute each receive reconciled status.
+        assert_eq!(updated, 3);
+        let class_json: Value = serde_json::from_slice(
+            &store
+                .get(b"k8s/gateway.networking.k8s.io/v1/gatewayclasses/tachyk")
+                .unwrap()
+                .value,
+        )
+        .unwrap();
+        assert_eq!(
+            class_json
+                .pointer("/status/conditions/0/type")
+                .and_then(Value::as_str),
+            Some("Accepted")
+        );
+        assert_eq!(
+            class_json
+                .pointer("/status/conditions/0/status")
+                .and_then(Value::as_str),
+            Some("True")
+        );
+        assert_eq!(reconcile_gateway_status(&store, Some("127.0.0.1")), 0);
         let gw_json: Value = serde_json::from_slice(
             &store
                 .get(b"k8s/gateway.networking.k8s.io/v1/gateways/default/edge")
@@ -2188,5 +2273,178 @@ mod reference_grant_security_tests {
             resolved,
             Some(b) if b.service_namespace == "kube-system" && b.service_name == "internal-admin"
         ));
+    }
+}
+
+/// Parses a Gateway API `ReferenceGrant` (`gateway.networking.k8s.io/v1` or `v1beta1`).
+/// Entries missing the required `group`, `kind`, or `namespace` fields are skipped.
+fn parse_k8s_reference_grant(v: &Value) -> Option<ReferenceGrant> {
+    let name = v.pointer("/metadata/name")?.as_str()?.to_string();
+    let namespace = v
+        .pointer("/metadata/namespace")
+        .and_then(Value::as_str)
+        .unwrap_or("default")
+        .to_string();
+    let spec = v.get("spec")?;
+    let from = spec
+        .get("from")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|f| {
+                    Some(ReferenceGrantFrom {
+                        group: f.get("group")?.as_str()?.to_string(),
+                        kind: f.get("kind")?.as_str()?.to_string(),
+                        namespace: f.get("namespace")?.as_str()?.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let to = spec
+        .get("to")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    Some(ReferenceGrantTo {
+                        group: t.get("group")?.as_str()?.to_string(),
+                        kind: t.get("kind")?.as_str()?.to_string(),
+                        name: match t.get("name") {
+                            None => None,
+                            Some(Value::String(name)) => Some(name.clone()),
+                            Some(_) => return None,
+                        },
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ReferenceGrant {
+        namespace,
+        name,
+        from,
+        to,
+    })
+}
+
+#[cfg(test)]
+mod reference_grant_store_sync_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn put_json(store: &Store, key: &str, v: Value) {
+        store
+            .put(key.as_bytes().to_vec(), serde_json::to_vec(&v).unwrap())
+            .unwrap();
+    }
+
+    fn cross_ns_route() -> HttpRoute {
+        HttpRoute {
+            namespace: "tenant-a".to_string(),
+            name: "route-a".to_string(),
+            parent_refs: vec![],
+            hostnames: vec!["app.example.com".to_string()],
+            rules: vec![HttpRouteRule {
+                matches: vec![],
+                filters: vec![],
+                backend_refs: vec![HttpBackendRef {
+                    name: "svc-b".to_string(),
+                    namespace: Some("tenant-b".to_string()),
+                    port: 8080,
+                    weight: 1,
+                }],
+                timeouts: None,
+            }],
+        }
+    }
+
+    fn grant(api_version: &str, from_ns: &str) -> Value {
+        json!({
+            "apiVersion": api_version,
+            "kind": "ReferenceGrant",
+            "metadata": { "name": "allow-a", "namespace": "tenant-b" },
+            "spec": {
+                "from": [{ "group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "namespace": from_ns }],
+                "to": [{ "group": "", "kind": "Service", "name": "svc-b" }]
+            }
+        })
+    }
+
+    fn resolved(router: &GatewayRouter) -> bool {
+        let headers = BTreeMap::new();
+        let req = RouteRequest {
+            host: "app.example.com",
+            method: "GET",
+            path: "/",
+            headers: &headers,
+        };
+        matches!(router.resolve(&req), Some(b) if b.service_namespace == "tenant-b")
+    }
+
+    #[test]
+    fn reference_grants_sync_from_store_for_v1_and_v1beta1() {
+        for (prefix, api_version) in [
+            (
+                "k8s/gateway.networking.k8s.io/v1/referencegrants/",
+                "gateway.networking.k8s.io/v1",
+            ),
+            (
+                "k8s/gateway.networking.k8s.io/v1beta1/referencegrants/",
+                "gateway.networking.k8s.io/v1beta1",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+            put_json(
+                &store,
+                "k8s/gateway.networking.k8s.io/v1/httproutes/tenant-a/route-a",
+                serde_json::to_value(cross_ns_route()).unwrap_or(Value::Null),
+            );
+            // Store the route in Kubernetes JSON form.
+            put_json(
+                &store,
+                "k8s/gateway.networking.k8s.io/v1/httproutes/tenant-a/route-a",
+                json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "HTTPRoute",
+                    "metadata": { "name": "route-a", "namespace": "tenant-a" },
+                    "spec": {
+                        "hostnames": ["app.example.com"],
+                        "rules": [{ "backendRefs": [{ "name": "svc-b", "namespace": "tenant-b", "port": 8080 }] }]
+                    }
+                }),
+            );
+            let mut router = GatewayRouter::new();
+            router.load_from_store(&store);
+            assert!(
+                !resolved(&router),
+                "cross-namespace backend must be denied without a grant ({api_version})"
+            );
+
+            // A grant from an unrelated namespace must not authorize tenant-a.
+            put_json(
+                &store,
+                &format!("{prefix}tenant-b/allow-a"),
+                grant(api_version, "tenant-c"),
+            );
+            router.load_from_store(&store);
+            assert!(
+                !resolved(&router),
+                "grant for another namespace must not authorize tenant-a"
+            );
+
+            put_json(
+                &store,
+                &format!("{prefix}tenant-b/allow-a"),
+                grant(api_version, "tenant-a"),
+            );
+            router.load_from_store(&store);
+            assert_eq!(router.reference_grants().len(), 1);
+            assert!(
+                resolved(&router),
+                "YAML-applied {api_version} ReferenceGrant must authorize the route"
+            );
+        }
     }
 }

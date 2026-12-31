@@ -188,6 +188,9 @@ enum Commands {
         /// Private key for --raft-mtls-client-cert (defaults to --tls-key).
         #[arg(long, env = "TACHYK_RAFT_MTLS_CLIENT_KEY")]
         raft_mtls_client_key: Option<PathBuf>,
+        /// Allow plaintext (no TLS) Raft peer RPCs on a multi-member cluster. Insecure: peer traffic, including membership changes, is unauthenticated and unencrypted. Single-node servers without peers are unaffected.
+        #[arg(long, env = "TACHYK_INSECURE_RAFT_PLAINTEXT")]
+        insecure_raft_plaintext: bool,
         /// Linux io_uring network receive with provided buffer rings (auto, on, or off).
         /// Default off: the dedicated-CPU A/B measurement did not show a receive-throughput gain.
         #[arg(long, env = "TACHYK_IO_URING_NET", default_value = "off")]
@@ -1347,6 +1350,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             raft_mtls,
             raft_mtls_client_cert,
             raft_mtls_client_key,
+            insecure_raft_plaintext,
             io_uring_net,
             node_id,
             raft_addr,
@@ -1736,6 +1740,23 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let mut active_raft: Option<Arc<tachyk_raft::RaftNode>> = None;
             let server = if let (Some(nid), Some(raddr)) = (node_id, raft_addr) {
                 let peer_list = raft_cli::parse_peers(&peers, nid)?;
+                let persisted_remote_peers =
+                    tachyk_raft::storage::RaftStorage::open(&cli.data_dir)?
+                        .persisted_peers
+                        .is_some_and(|ps| ps.iter().any(|p| p.id != nid));
+                let has_remote_peers =
+                    peer_list.iter().any(|p| p.id != nid) || persisted_remote_peers;
+                if has_remote_peers && raft_tls_cfg.is_none() {
+                    if insecure_raft_plaintext {
+                        eprintln!(
+                            "tachyk: WARNING: --insecure-raft-plaintext is set; Raft peer RPCs are plaintext and unauthenticated. Configure --tls-cert, --tls-key, and --tls-client-ca so peers use mutual TLS."
+                        );
+                    } else {
+                        return Err(
+                            "Raft peer RPCs require mutual TLS: configure --tls-cert, --tls-key, and --tls-client-ca (or pass --insecure-raft-plaintext only on an isolated network)".into(),
+                        );
+                    }
+                }
                 let rcfg = tachyk_raft::RaftConfig {
                     node_id: nid,
                     data_dir: cli.data_dir.clone(),
@@ -1751,6 +1772,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let raft =
                     tachyk_raft::RaftNode::open_with_tls(rcfg, Arc::clone(&store), raft_tls_cfg)?;
+                if !insecure_raft_plaintext {
+                    raft.require_peer_tls();
+                }
                 raft.set_io_uring_net(io_uring_net_reactor.clone());
                 raft.attach_store_replicator(false);
                 active_raft = Some(Arc::clone(&raft));

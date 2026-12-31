@@ -62,6 +62,100 @@ pub struct AdmissionRequest {
     pub name: String,
     pub object: Value,
     pub old_object: Option<Value>,
+    /// Authenticated caller identity forwarded to admission webhooks and CEL policies.
+    /// Never populated with a hardcoded privileged identity.
+    pub user_info: AdmissionUserInfo,
+}
+
+/// Kubernetes AdmissionRequest userInfo for the authenticated caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmissionUserInfo {
+    pub username: String,
+    pub uid: String,
+    pub groups: Vec<String>,
+    pub extra: BTreeMap<String, Vec<String>>,
+}
+
+impl Default for AdmissionUserInfo {
+    /// Requests without a resolved caller are treated as anonymous, never as an administrator.
+    fn default() -> Self {
+        Self {
+            username: "system:anonymous".to_string(),
+            uid: String::new(),
+            groups: vec!["system:unauthenticated".to_string()],
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+impl AdmissionUserInfo {
+    pub fn new(username: impl Into<String>, groups: Vec<String>) -> Self {
+        Self {
+            username: username.into(),
+            uid: String::new(),
+            groups,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let mut m = Map::new();
+        m.insert("username".into(), Value::String(self.username.clone()));
+        if !self.uid.is_empty() {
+            m.insert("uid".into(), Value::String(self.uid.clone()));
+        }
+        m.insert(
+            "groups".into(),
+            Value::Array(self.groups.iter().cloned().map(Value::String).collect()),
+        );
+        if !self.extra.is_empty() {
+            let extra: Map<String, Value> = self
+                .extra
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        Value::Array(v.iter().cloned().map(Value::String).collect()),
+                    )
+                })
+                .collect();
+            m.insert("extra".into(), Value::Object(extra));
+        }
+        Value::Object(m)
+    }
+
+    fn to_cel(&self) -> CelValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "username".to_string(),
+            CelValue::String(self.username.clone()),
+        );
+        m.insert("uid".to_string(), CelValue::String(self.uid.clone()));
+        m.insert(
+            "groups".to_string(),
+            CelValue::List(
+                self.groups
+                    .iter()
+                    .map(|g| CelValue::String(g.clone()))
+                    .collect(),
+            ),
+        );
+        m.insert(
+            "extra".to_string(),
+            CelValue::Map(
+                self.extra
+                    .iter()
+                    .map(|(k, values)| {
+                        (
+                            k.clone(),
+                            CelValue::List(values.iter().cloned().map(CelValue::String).collect()),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+        CelValue::Map(m)
+    }
 }
 
 /// Result of running the admission chain (mutating + validating).
@@ -1861,10 +1955,7 @@ async fn call_webhook(
             "name": req.name,
             "namespace": req.namespace.as_deref().unwrap_or(""),
             "operation": req.operation.as_str(),
-            "userInfo": {
-                "username": "system:admin",
-                "groups": ["system:masters", "system:authenticated"]
-            },
+            "userInfo": req.user_info.to_json(),
             "object": req.object,
             "oldObject": req.old_object,
             "dryRun": false
@@ -2598,6 +2689,7 @@ impl CelEnv {
         );
         req_map.insert("group".to_string(), CelValue::String(req.group.clone()));
         req_map.insert("version".to_string(), CelValue::String(req.version.clone()));
+        req_map.insert("userInfo".to_string(), req.user_info.to_cel());
         env.bind("request", CelValue::Map(req_map));
         env
     }
@@ -3682,6 +3774,7 @@ mod tests {
                 "metadata": { "name": "web-1" },
                 "spec": { "replicas": 2 }
             })),
+            user_info: Default::default(),
         }
     }
 
@@ -3887,6 +3980,7 @@ mod tests {
             name: "web".to_string(),
             object: json!({ "spec": { "replicas": 10 } }),
             old_object: None,
+            user_info: Default::default(),
         };
         let dec = reg.admit_with_store(deny_req, Some(&store)).await;
         assert!(
@@ -4252,6 +4346,7 @@ mod tests {
             name: "cm1".to_string(),
             object: json!({ "metadata": { "name": "cm1", "labels": { "app": "ok" } } }),
             old_object: None,
+            user_info: Default::default(),
         };
         assert!(wh.matches_with_store(&matching_req, Some(&store)));
 
@@ -4565,6 +4660,7 @@ mod tests {
             name: "slow-cm".to_string(),
             object: json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "slow-cm"}}),
             old_object: None,
+            user_info: Default::default(),
         };
         let err = match call_webhook(&wh, &req, None).await {
             Err(e) => e,
@@ -4592,6 +4688,7 @@ mod tests {
             name: "p1".to_string(),
             object: json!({"kind": "PodAttachOptions"}),
             old_object: None,
+            user_info: Default::default(),
         };
         let rule_exact = RuleWithOperations {
             api_groups: vec![String::new()],
@@ -4726,5 +4823,121 @@ mod webhook_ssrf_tests {
                 .is_ok()
         );
         assert!(resolve_webhook_target(&cfg_url("http://127.0.0.1:18443/validate"), None).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod admission_user_info_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn capture_webhook_review(user_info: AdmissionUserInfo) -> Value {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let body = br#"{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","response":{"uid":"u","allowed":true}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.write_all(body).await.unwrap();
+            let pos = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            serde_json::from_slice::<Value>(&buf[pos + 4..]).unwrap()
+        });
+        let wh = WebhookConfig {
+            name: "capture.example.com".to_string(),
+            rules: vec![],
+            failure_policy: Some("Fail".to_string()),
+            match_policy: Some("Equivalent".to_string()),
+            side_effects: Some("None".to_string()),
+            reinvocation_policy: Some("Never".to_string()),
+            namespace_selector: None,
+            object_selector: None,
+            match_conditions: vec![],
+            client_config: WebhookClientConfig {
+                url: Some(format!("http://{addr}/validate")),
+                service: None,
+                ca_bundle: None,
+            },
+            admission_review_versions: vec!["v1".to_string()],
+            timeout_seconds: Some(5),
+        };
+        let mut req = AdmissionRequest {
+            uid: "userinfo-uid".to_string(),
+            operation: AdmissionOperation::Create,
+            group: String::new(),
+            version: "v1".to_string(),
+            resource: "pods".to_string(),
+            namespace: Some("prod".to_string()),
+            name: "web-1".to_string(),
+            object: json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "web-1"}}),
+            old_object: None,
+            user_info: Default::default(),
+        };
+        req.user_info = user_info;
+        let _ = call_webhook(&wh, &req, None).await;
+        server.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn webhook_receives_real_caller_user_info() {
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "authentication.kubernetes.io/pod-name".to_string(),
+            vec!["web-1".to_string()],
+        );
+        let review = capture_webhook_review(AdmissionUserInfo {
+            username: "system:serviceaccount:prod:builder".to_string(),
+            uid: "sa-uid-1".to_string(),
+            groups: vec![
+                "system:serviceaccounts".to_string(),
+                "system:serviceaccounts:prod".to_string(),
+                "system:authenticated".to_string(),
+            ],
+            extra,
+        })
+        .await;
+        let ui = &review["request"]["userInfo"];
+        assert_eq!(ui["username"], "system:serviceaccount:prod:builder");
+        assert_eq!(ui["uid"], "sa-uid-1");
+        assert_eq!(ui["groups"][1], "system:serviceaccounts:prod");
+        assert_eq!(
+            ui["extra"]["authentication.kubernetes.io/pod-name"][0],
+            "web-1"
+        );
+        let text = review.to_string();
+        assert!(!text.contains("system:masters"), "{text}");
+        assert!(!text.contains("system:admin"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn webhook_without_resolved_caller_is_anonymous() {
+        let review = capture_webhook_review(AdmissionUserInfo::default()).await;
+        let ui = &review["request"]["userInfo"];
+        assert_eq!(ui["username"], "system:anonymous");
+        assert_eq!(ui["groups"][0], "system:unauthenticated");
+        assert!(!review.to_string().contains("system:masters"));
     }
 }

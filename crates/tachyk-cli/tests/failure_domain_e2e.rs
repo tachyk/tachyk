@@ -98,9 +98,12 @@ fn start_cluster_with_pki(domains: [&str; 3], pki: Option<&std::path::Path>) -> 
             &raft[i].to_string(),
             "--peers",
             &peers,
-            "--failure-domain",
-            domains[i],
         ]);
+        if pki.is_none() {
+            // Local test cluster without certificates; opt in to the plaintext peer transport.
+            cmd.arg("--insecure-raft-plaintext");
+        }
+        cmd.args(["--failure-domain", domains[i]]);
         if let Some(pki) = pki {
             cmd.args(["--tls-client-ca", &pki_arg(pki, "ca.crt"), "--rbac"]);
         }

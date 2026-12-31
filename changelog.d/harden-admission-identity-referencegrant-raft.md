@@ -1,0 +1,4 @@
+section: Security
+
+- **Admission caller identity**: Admission webhooks and CEL policies now receive the authenticated (or impersonated) caller's `userInfo` (username, uid, groups, extra). Requests without a resolved caller are reported as `system:anonymous`; no hardcoded administrator identity is sent. Impersonation headers are honored only for an authenticated caller that is allowed to impersonate the requested user and groups. Impersonating a UID or extra attribute also requires `impersonate` permission on `uids` or `userextras/<key>` in the `authentication.k8s.io` API group.
+- **Gateway API `ReferenceGrant`**: `ReferenceGrant` is registered for `gateway.networking.k8s.io/v1` and `v1beta1`, and grants applied as YAML are loaded from the store so authorized cross-namespace backend references work. Cross-namespace backends without a matching grant stay denied.

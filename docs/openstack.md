@@ -159,6 +159,8 @@ sudo systemctl enable --now tachyk-server
 sudo systemctl enable --now tachyk-agent
 ```
 
+For a highly available control plane, add `--node-id`, `--raft-addr`, and `--peers` to each server and keep `--tls-cert`, `--tls-key`, and `--tls-client-ca` so Raft peers use mutual TLS. Multi-member clusters refuse to start without mutual TLS unless `--insecure-raft-plaintext` is explicitly set for an isolated network. See [Raft High Availability](raft-ha.md#5-cli-flags--subcommands).
+
 If the control plane has no separate data volume, remove the `RequiresMountsFor` lines. To use encrypted WireGuard, add `--wg-auto-mesh` to the `tachyk serve` command and replace the `TACHYK_OVERLAY_MODE` line on every node with `TACHYK_OVERLAY_MODE=wireguard` and `TACHYK_WG_AUTO_MESH=true`. All nodes must use the same mode.
 
 ## 5. Create workers with cloud-init
