@@ -78,3 +78,7 @@ Both modes fail if any non-Kubernetes advisory under `security/cve-coverage/` la
 ## Workflow credential and dependency protections
 
 The CI, release, reproducible-build, and Terraform sync workflows set `persist-credentials: false` for every checkout, so later steps do not find the GitHub token stored in the local Git configuration. The required Semgrep gate installs Semgrep and all of its Python dependencies from [`.github/workflows/semgrep-requirements.txt`](../.github/workflows/semgrep-requirements.txt) with `pip install --require-hashes`. Release scripts receive build matrix values through environment variables. `cargo test -p xtask --test workflow_hardening --locked` checks these protections.
+
+## Static analysis exception for default HTTPS probes
+
+The blocking Semgrep rule [`.semgrep/blocking/tls-verification.yaml`](../.semgrep/blocking/tls-verification.yaml) rejects disabled TLS certificate and host name verification in production code. Its only production exception is certificate verification in the function `kubelet_compatible_unverified_https_probe_client`, which implements the kubelet-compatible default for HTTPS probes and HTTP lifecycle hooks that do not opt in to verification. Opt-in verification, any other function, and disabling host name verification remain subject to the rule. See [Container Probes and HTTPS Certificate Verification](probes.md).

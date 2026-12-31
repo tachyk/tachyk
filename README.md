@@ -391,6 +391,7 @@ The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted 
 ### Operate
 
 - Run containers and choose an image store: [Node Agent and Runtime](docs/node-agent.md).
+- Configure startup, liveness, and readiness probes, including opt-in HTTPS certificate verification: [Container Probes](docs/probes.md).
 - Set up a highly available control plane: [Raft High Availability](docs/raft-ha.md).
 - Control workload placement and use GPUs: [Scheduler](docs/scheduler.md) and [NVIDIA GPU Scheduling](docs/gpu.md).
 - Scale workloads and nodes automatically: [Autoscaling](docs/autoscaling.md).
