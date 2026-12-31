@@ -238,6 +238,12 @@ static pid_t spawn_tachyk(const struct boot_config *cfg) {
         if (cfg->peers[0] != '\0') {
             argv[argc++] = "--peers";
             argv[argc++] = cfg->peers;
+            argv[argc++] = "--tls-cert";
+            argv[argc++] = DATA_DIR "/pki/server.crt";
+            argv[argc++] = "--tls-key";
+            argv[argc++] = DATA_DIR "/pki/server.key";
+            argv[argc++] = "--tls-client-ca";
+            argv[argc++] = DATA_DIR "/pki/ca.crt";
         }
     }
     argv[argc] = NULL;

@@ -6,7 +6,8 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SECTIONS: [&str; 6] = [
+const SECTIONS: [&str; 7] = [
+    "Breaking Changes",
     "Added",
     "Changed",
     "Deprecated",
@@ -727,7 +728,9 @@ mod tests {
         for section in ["Fixedd", "fixed", "", "Security issues"] {
             let e = parse("bad.md", &format!("section: {section}\n\n- Entry.\n")).unwrap_err();
             assert!(e.contains(&format!("invalid section '{section}'")), "{e}");
-            assert!(e.contains("Added, Changed, Deprecated, Removed, Fixed, Security"));
+            assert!(e.contains(
+                "Breaking Changes, Added, Changed, Deprecated, Removed, Fixed, Security"
+            ));
         }
     }
 

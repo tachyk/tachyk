@@ -6,7 +6,7 @@
 
 | Check ID | Severity | What It Verifies |
 | --- | --- | --- |
-| `sec.insecure-flags` | `CRITICAL` | Rejects `--insecure-cleartext-http`, `--no-audit-log`, `--allow-plaintext-raft`, and unauthenticated proxy header trust |
+| `sec.insecure-flags` | `CRITICAL` | Rejects `--insecure-cleartext-http`, `--no-audit-log`, `--allow-plaintext-raft`, `--insecure-raft-plaintext`, and unauthenticated proxy header trust |
 | `sec.k8s-http-tls` | `CRITICAL` | Verifies `--k8s-http` uses TLS and authentication (RBAC/OIDC/tokens) |
 | `sec.raft-mtls` | `CRITICAL` | Verifies Raft peer transport requires mTLS |
 | `sec.privileged-cells` | `CRITICAL` | Verifies Cells enforce Pod Security `restricted` and mTLS |

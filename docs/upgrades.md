@@ -13,6 +13,16 @@ Before upgrading to v0.6.0 or a newer development build from main, check workloa
 
 The mTLS API listener also renews its serving certificate automatically when the cluster CA private key is available. See [Short-Lived Credentials and Join Tokens](security/short-lived-credentials.md).
 
+## Raft mutual TLS when upgrading to v0.6.0
+
+Starting with v0.6.0, multi-member Raft clusters refuse plaintext peer RPCs by default. Before upgrading a cluster that currently uses plaintext Raft traffic:
+
+1. Deploy certificates from the same CA to every control-plane member. Each certificate must include `localhost` in its SAN and allow server and client authentication.
+2. Configure mutual TLS with `--tls-cert`, `--tls-key`, and `--tls-client-ca` on every member. Enabling TLS on one member while others still use plaintext interrupts communication between them, so coordinate the switch across all members.
+3. If certificates are not yet deployed, temporarily add `--insecure-raft-plaintext` (or set `TACHYK_INSECURE_RAFT_PLAINTEXT=true`) to every member on an isolated network. Remove the opt-in after deploying certificates.
+
+Terraform and OpenTofu modules now default `raft_mtls` to `true`. Clusters already using Raft mutual TLS and single-node servers need no changes.
+
 ## Recorded live upgrade
 
 The [live recording on tachyk.dev](https://tachyk.dev/#rolling-upgrade) shows a three-node cluster upgraded from `v0.5.0` to `main` (`6d99f963`) on 2026-12-29. All 7 upgrade steps succeeded. In-cluster load generators recorded 0 failed requests out of 4,538 API requests and 0 out of 4,538 Service requests during the upgrade, and 0 out of 586 requests of each type afterwards. After the upgrade, all 3 nodes reported both peers as up.

@@ -30,6 +30,10 @@ When `--default-user-namespaces=auto` (the default) and the Linux kernel support
 | `--audit-log-max-age` | `TACHYK_AUDIT_LOG_MAX_AGE` | `30` | Max age in days for rotated backups |
 
 
+## Raft mutual TLS
+
+Multi-member Raft clusters require mutual TLS for peer traffic. Configure `--tls-cert`, `--tls-key`, and `--tls-client-ca` on every control-plane member. Plaintext peer RPCs, including membership changes that add the first peer, are refused unless `--insecure-raft-plaintext` (or `TACHYK_INSECURE_RAFT_PLAINTEXT`) is explicitly set. Single-node servers without peers are unchanged.
+
 ## Runtime enforcement
 
 Admission writes the defaults into the pod spec. The node agent applies them when it starts the container:
@@ -44,3 +48,4 @@ The restricted Pod Security default, the default `hostUsers: false`, and default
 - Before upgrading, give non-system workloads a non-root user, set `allowPrivilegeEscalation: false`, and drop all capabilities. During a migration, a namespace can use the label `pod-security.kubernetes.io/enforce: baseline` or `privileged`, or the server can be started with `--pod-security-default-level baseline` or `privileged`.
 - If a workload must share the host user namespace, set `spec.hostUsers: true` for that pod, or start the server with `--default-user-namespaces never`.
 - Make sure the data directory has space for `audit.jsonl` and its rotated files. Use `--no-audit-log` only if audit logging must be disabled.
+- Multi-member Raft clusters now require mutual TLS by default. Before upgrading, follow the [Raft mutual TLS upgrade steps](../upgrades.md#raft-mutual-tls-when-upgrading-to-v060).

@@ -161,6 +161,10 @@ docker run --rm ghcr.io/tachyk/tachyk:main --help
 Images are signed with Cosign keyless OIDC. See
 [Container Image](../README.md#container-image).
 
+## Raft high availability
+
+When installing a multi-member Raft cluster, start each control-plane server with `--tls-cert`, `--tls-key`, and `--tls-client-ca`. Raft peers require mutual TLS by default. See [Raft High Availability](raft-ha.md#5-cli-flags--subcommands) and, for existing clusters, the [upgrade instructions](upgrades.md#raft-mutual-tls-when-upgrading-to-v060).
+
 ## Terraform and OpenTofu
 
 [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk)
