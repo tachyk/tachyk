@@ -24,6 +24,7 @@
 
 - Supports live voting membership updates without restarting the cluster via Raft single-server membership change safety (one membership change committed at a time):
   - `add_voter(node_id, raft_addr)`: commits a membership entry adding a voting peer, updates the active peer set and quorum calculation, and replicates log/snapshot state to the new node.
+  - If a replication round fails while the leader remains in the same term, the leader retransmits the same log entries until a quorum commits them or the 1,500 ms retry deadline expires. It also succeeds if a concurrent heartbeat has already committed those entries. A write is never acknowledged without a quorum, and persistent quorum loss still returns `NoQuorum`.
   - `remove_voter(node_id)`: commits a membership entry removing a voting peer (stepping down cleanly if the leader removes itself).
 - Updated peer lists are persisted durably in `RaftStorage` so restarted nodes rejoin with the latest cluster configuration.
 - When `tachyk serve` runs with `--tls-cert`, `--tls-key` and `--tls-client-ca`, all Raft connections (replication, forwarding, peer health probes and membership changes) require mTLS. Use global `--tls-ca`, `--tls-cert` and `--tls-key` with `tachyk join` and `tachyk leave` for such a cluster.
