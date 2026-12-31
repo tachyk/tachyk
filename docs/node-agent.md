@@ -10,7 +10,7 @@
 ## 2. Runtime Backends & `overlayfs` Rootfs (`runtime.rs`, `oci_image.rs`)
 
 At startup `RuntimeCapabilities::probe()` selects the strongest working backend when `--runtime auto` is set:
-1. **`oci` (`crun` / `runc`):** Generates an OCI runtime bundle (`config.json` + rootfs + volume bind mounts) and manages container lifecycle through `crun` or `runc`. Unprivileged runs use rootless user namespaces and automatically map `/etc/subuid` and `/etc/subgid` ranges when `newuidmap`/`newgidmap` are installed (so multi-UID images such as `nginx` can `chown`/`setuid`, falling back to single-UID mapping when unavailable) while skipping kernel netns/NAT setup. Isolated per-pod Linux network namespaces (`tachyk-br0` + veth), cgroups v2 limits, and built-in ClusterIP/NodePort Service NAT (`TACHYK-SERVICES`) require Linux root privileges (`sudo`); set `TACHYK_AGENT_BUILTIN_NETNS=0` or `TACHYK_AGENT_SERVICE_PROXY=0` to disable either built-in networking component when delegating to an external CNI or standalone `tachyk net`.
+1. **`oci` (`crun`):** Generates an OCI runtime bundle (`config.json` + rootfs + volume bind mounts) and manages container lifecycle through `crun`. The agent does not fall back to a host `runc` binary; without `crun`, automatic selection uses one of the built-in backends below. Unprivileged runs use rootless user namespaces and automatically map `/etc/subuid` and `/etc/subgid` ranges when `newuidmap`/`newgidmap` are installed (so multi-UID images such as `nginx` can `chown`/`setuid`, falling back to single-UID mapping when unavailable) while skipping kernel netns/NAT setup. Isolated per-pod Linux network namespaces (`tachyk-br0` + veth), cgroups v2 limits, and built-in ClusterIP/NodePort Service NAT (`TACHYK-SERVICES`) require Linux root privileges (`sudo`); set `TACHYK_AGENT_BUILTIN_NETNS=0` or `TACHYK_AGENT_SERVICE_PROXY=0` to disable either built-in networking component when delegating to an external CNI or standalone `tachyk net`.
 2. **`linux-ns`:** Runs pods in unprivileged user/PID/UTS/IPC namespaces via `unshare -r -p -f --mount-proc` with sanitized environment, `setrlimit` (`RLIMIT_AS`/`RLIMIT_NOFILE`), `PR_SET_PDEATHSIG(SIGKILL)`, and dedicated process groups (`setsid`).
 3. **`sandbox`:** Portable process-group fallback with per-pod workdir and resource limits for hosts without user namespaces.
 
@@ -23,6 +23,7 @@ At startup `RuntimeCapabilities::probe()` selects the strongest working backend 
   - `hostPath` (with `HostPathType` validation)
   - `configMap` and `secret` (materialized files with `KeyToPath` item mapping)
   - `projected` and `downwardAPI` volume sources
+- **Symlink handling:** Projected Secret and ConfigMap files are written only through directories that contain no symlinks. A symlink at the destination file is removed and replaced. Configure the node data directory as a path without symlinks. Deferred permission changes during OCI image extraction skip symlinks.
 - **CSI driver lifecycle (`csi.rs`):**
   - Models `PersistentVolume` and `PersistentVolumeClaim` (`AccessMode`, `ReclaimPolicy`, `VolumePhase`).
   - Defines the `CsiDriver` trait (`NodeStageRequest`, `NodePublishRequest`, `NodeUnpublishRequest`, `NodeUnstageRequest`) with `LocalPathCsiDriver` and `VolumeManager` managing bind, stage, publish, unpublish, and unstage transitions.

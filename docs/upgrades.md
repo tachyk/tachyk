@@ -2,9 +2,22 @@
 
 `tachyk upgrade` performs deterministic, zero-downtime rolling upgrades across control-plane (Raft HA or single-node) and worker nodes with operational pre-flight verification, Cell-aware suspension, SHA-256 artifact verification, atomic staged binary swaps, worker cordon/drain/uncordon, and automatic rollback if any node fails health or quorum checks.
 
+## Breaking security defaults
+
+Before upgrading to v0.6.0 or a newer development build from main, check workloads against the new defaults: Pod Security Admission `restricted`, `hostUsers: false` where supported, and audit logging enabled. Migration options are listed in [Secure Product Defaults](security/secure-defaults.md#breaking-changes-when-upgrading).
+
 ## Recorded live upgrade
 
 The [live recording on tachyk.dev](https://tachyk.dev/#rolling-upgrade) shows a three-node cluster upgraded from `v0.5.0` to `main` (`6d99f963`) on 2026-12-29. All 7 upgrade steps succeeded. In-cluster load generators recorded 0 failed requests out of 4,538 API requests and 0 out of 4,538 Service requests during the upgrade, and 0 out of 586 requests of each type afterwards. After the upgrade, all 3 nodes reported both peers as up.
+
+## Upgrading to v0.5.1
+
+[v0.5.1](https://github.com/tachyk/tachyk/releases/tag/v0.5.1) is a security release published on 2026-12-31. Upgrade from v0.5.0 or earlier. Before upgrading:
+
+- If you use `tachyk serve --k8s-http`, configure TLS and authentication with RBAC or OIDC. Reverse proxies that forward identity headers must use verified mutual TLS.
+- Cell API clients must authenticate using the per-Cell admin token or a mutual TLS client certificate. Pods that request host privileges are rejected when a Cell mirrors them to the host cluster.
+
+See the security advisories [GHSA-6x98-7vmx-pg79](https://github.com/tachyk/tachyk/security/advisories/GHSA-6x98-7vmx-pg79), [GHSA-5cc7-76px-x36q](https://github.com/tachyk/tachyk/security/advisories/GHSA-5cc7-76px-x36q), [GHSA-xj57-gv5x-wj4m](https://github.com/tachyk/tachyk/security/advisories/GHSA-xj57-gv5x-wj4m), [GHSA-2v4j-hp5v-4ch7](https://github.com/tachyk/tachyk/security/advisories/GHSA-2v4j-hp5v-4ch7), and the [changelog](../CHANGELOG.md#051---2026-12-31) for details.
 
 ## Subcommands
 

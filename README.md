@@ -11,8 +11,8 @@ RAM-first, Kubernetes-compatible container orchestrator in Rust.
 
 A single binary that contains the
 control plane, scheduler, node agent, service networking and Raft replication.
-The published v0.5.0 Linux x86_64 executable is 22,370,960 bytes (21.33 MiB);
-its tar.gz download is 8,995,719 bytes (8.58 MiB). The Linux binaries are
+The published v0.5.1 Linux x86_64 executable is 22,394,608 bytes (21.36 MiB);
+its tar.gz download is 8,989,467 bytes (8.57 MiB). The Linux binaries are
 dynamically linked against glibc. The earlier 6.7 MiB release + LTO measurement
 describes a different build, not this published artifact.
 State lives in memory and is made durable by an async group-commit WAL on
@@ -22,7 +22,7 @@ State lives in memory and is made durable by an async group-commit WAL on
 - Group-commit WAL with `io_uring` (`SQPOLL`, `DEFER_TASKRUN`, `RWF_DONTCACHE`, `RWF_ATOMIC`), `fdatasync` barrier per batch, `MADV_HUGEPAGE` staging buffers, S3-compatible PITR backups, read-only WAL timeline replay (`tachyk replay`), and live node/cluster state migration (`tachyk migrate`)
 - 3-node Raft HA with quorum-lease reads, sub-second leader failover, and dynamic `tachyk join` / `tachyk leave` membership changes
 - Kubernetes 1.38 HTTP/1.1 + HTTP/2 shim (JSON and Kubernetes Protobuf requests): core/`apps/v1`/`batch/v1` resources, dynamic CRDs (`apiextensions.k8s.io/v1`), Server-Side Apply, `/status`, `/openapi/v2`, admission webhooks + in-process Rust CEL, and 58/58 live API conformance checks passing
-- OCI runtime support (`crun`, `runc`) with a pure-Rust `composefs`/`EROFS` content-addressed image store (`--image-store auto|composefs|overlayfs`, SHA-256 deduplication, `fs-verity`, automatic `overlayfs` fallback), built-in OCI Distribution v2 pull-through registry mirror (`tachyk registry serve`, `--registry-mirror`, `--offline`, and air-gapped `tachyk image export`/`import` bundles), standard volumes, CSI lifecycle, `initContainers`, probes, `logs`/`exec`/`port-forward`, `NetworkPolicy`, Gateway API, and eBPF `SOCKMAP` dataplane
+- OCI runtime support (`crun`) with a pure-Rust `composefs`/`EROFS` content-addressed image store (`--image-store auto|composefs|overlayfs`, SHA-256 deduplication, `fs-verity`, automatic `overlayfs` fallback), built-in OCI Distribution v2 pull-through registry mirror (`tachyk registry serve`, `--registry-mirror`, `--offline`, and air-gapped `tachyk image export`/`import` bundles), standard volumes, CSI lifecycle, `initContainers`, probes, `logs`/`exec`/`port-forward`, `NetworkPolicy`, Gateway API, and eBPF `SOCKMAP` dataplane
 - Advanced scheduler constraints: node/pod affinities, `PreferNoSchedule` taints, topology spread, and GPU resource accounting (`nvidia.com/gpu`, `amd.com/gpu`)
 - Horizontal Pod Autoscaling & Cluster Node Autoscaler: active `HorizontalPodAutoscaler` reconciler (`autoscaling/v1`/`v2`, `metrics.k8s.io/v1beta1`) plus a pure-Rust cloud Node Autoscaler (`tachyk autoscaler`) with blank-OS Cloud-Init bootstrapping, Hetzner Cloud provisioning, OpenStack Nova provisioning, and cooldown-based cordon/drain/scale-down
 - Pod networking: built-in `tachyk-net` (`--cni=builtin`, default) with deterministic IPAM, pure-Rust `AF_NETLINK` VXLAN/WireGuard overlays (`--overlay-mode vxlan|wireguard`) with optional node-to-node WireGuard auto-mesh and NAT relay fallback (`--wg-auto-mesh`, `--wg-relay`), atomic `nf_tables` service proxy, eBPF `SOCKMAP`/`SK_MSG` (`--sockmap`), eBPF ClusterIP/NodePort LB (`--ebpf-lb`), automatic pod and overlay [MTU sizing](docs/networking.md#pod-and-overlay-mtu) from the uplink MTU (overrides: `--pod-mtu`, `--overlay-mtu`), opt-in XDP NodePort/ClusterIP ingress fast path (`tachyk net --xdp-nodeport [--xdp-iface <iface>]`, native/generic detection with proxy fallback), eBPF TCX/TC/cgroup `NetworkPolicy` (`--ebpf-policy`), Kubernetes DNS 1.1.0 / CoreDNS-compatible in-memory UDP+TCP DNS (EDNS0, dual-stack, stub domains, hot-reloaded ConfigMap, LRU+TTL cache), `NetworkPolicy`, and Gateway API, or Bring-Your-Own-CNI (`--cni=external`) with full CNI 1.0.0 `.conflist` chaining for Cilium, Calico (BGP), Flannel, and Multus/SR-IOV (see [Networking](docs/networking.md))
@@ -32,7 +32,7 @@ State lives in memory and is made durable by an async group-commit WAL on
 - Opt-in [OpenStack Nova and Keystone integration](docs/openstack.md#9-native-nova-and-keystone-integration) (`--cloud-provider openstack`, default `none`): node metadata, removal of nodes whose Nova servers were deleted, and worker autoscaling. Available on main, in next release.
 - Optional [Linux kernel TLS](docs/ktls-offload.md) (`--ktls off|auto|on`, default `off`): offloads TLS records after a userspace `rustls` handshake, with fallback to userspace `rustls`. Disabled in FIPS builds. In the measured software-only benchmark, kTLS reduced userspace CPU but increased total CPU and lowered throughput. Available on main, in next release.
 
-> Status: v0.5.0. APIs and on-disk formats may change before 1.0.
+> Status: v0.5.1. APIs and on-disk formats may change before 1.0.
 
 ## See it in action
 
@@ -42,7 +42,7 @@ State lives in memory and is made durable by an async group-commit WAL on
 
 ## CLI walkthrough
 
-Real 23-second terminal recording, captured on `tachyk 0.2.0` (`6.3 MB` release binary, Linux x86_64, 8 vCPU, `io_uring` SQPOLL). The current release is `v0.5.0`. The recording shows:
+Real 23-second terminal recording, captured on `tachyk 0.2.0` (`6.3 MB` release binary, Linux x86_64, 8 vCPU, `io_uring` SQPOLL). The current release is `v0.5.1`. The recording shows:
 binary check, control-plane start (29 ms, 18.4 MiB RSS), durable Kubernetes YAML apply (6.6 ms),
 8-thread UDS benchmark (335k reads/s, 81.9k durable writes/s), and `SIGTERM` WAL recovery (215,006 frames in 204 ms).
 
@@ -67,7 +67,7 @@ flowchart TD
     store <-->|HA only| raft["Raft, typically 3 or 5 voters"]
     store --> wal["Group-commit WAL and snapshots"]
     sched["Scheduler and controllers"] <-->|Watch and update| store
-    agent["Node agent<br/>crun / runc, network namespaces"] <-->|Watch pods, report status| bin
+    agent["Node agent<br/>crun, network namespaces"] <-->|Watch pods, report status| bin
     net["Networking<br/>CNI, overlays, services, DNS"] <-->|Watch services and pods| bin
 ```
 
@@ -240,7 +240,7 @@ sudo tachyk agent --node node-1 --addr 127.0.0.1:7443 --runtime oci --work-dir /
 kubectl --server https://127.0.0.1:6443 --certificate-authority /var/lib/tachyk/pki/ca.crt --client-certificate /var/lib/tachyk/pki/admin.crt --client-key /var/lib/tachyk/pki/admin.key get pods
 ```
 
-`tachyk dev` and rootless `tachyk agent` run unprivileged (mapping `/etc/subuid` and `/etc/subgid` ranges via `newuidmap`/`newgidmap` when available so multi-UID OCI images run without root). Isolated per-pod Linux network namespaces (`tachyk-br0`), cgroups v2, and host ClusterIP Service NAT require Linux with `crun` or `runc` and root privileges (`sudo`).
+`tachyk dev` and rootless `tachyk agent` run unprivileged (mapping `/etc/subuid` and `/etc/subgid` ranges via `newuidmap`/`newgidmap` when available so multi-UID OCI images run without root). Isolated per-pod Linux network namespaces (`tachyk-br0`), cgroups v2, and host ClusterIP Service NAT require Linux with `crun` and root privileges (`sudo`).
 
 Apply manifests and pull images on the mutual TLS server above:
 
@@ -344,6 +344,9 @@ The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted 
 
 ## Documentation
 
+- [Secure Product Defaults](docs/security/secure-defaults.md) — default-on Pod Security `restricted`, Seccomp `RuntimeDefault`, user namespaces (`hostUsers: false`), and rotating audit log
+- [Runner Egress Controls](docs/security/runner-egress.md) — StepSecurity harden-runner allowlists and self-hosted runner nftables egress policy
+- [Reproducible Builds](docs/security/reproducible-builds.md) — deterministic build flags, dual-builder SHA-256 verification, and SLSA Level 3 progress
 - [Optional KMS v2 Providers](docs/security/kms-providers.md) — HashiCorp Vault Transit (`kms-vault`) and PKCS#11/HSM (`kms-pkcs11`) envelope encryption providers
 - [Security Posture Check (`tachyk doctor --security`)](docs/security/doctor-security.md) — automated cluster audit against tachyk secure-default rules with severity ratings
 
@@ -366,6 +369,7 @@ The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted 
 - Configure cluster networking and expose applications: [Networking](docs/networking.md) and [Gateway API and ACME TLS](docs/gateway-api-acme.md).
 - Mirror container images or run air-gapped: [OCI Registry Mirror and Air-Gap Image Bundles](docs/registry-mirror.md).
 - Monitor the cluster and diagnose problems: [Observability](docs/observability.md), [Grafana dashboards](dashboards/README.md), and [Diagnostics](docs/diagnostics.md).
+- Maintain internal development dashboards for CI runners, code, security, releases, costs, service uptime, and CRM analytics: [Engineering and CI dashboards](docs/observability.md#engineering-and-ci-dashboards).
 - Detect and repair unhealthy nodes automatically: [Node Health and Remediation](docs/node-health-remediation.md).
 - Upgrade or roll back a running cluster: [Zero-Downtime Rolling Upgrades](docs/upgrades.md), [Maintenance Windows](docs/upgrades.md#maintenance-windows-and-opt-in-automatic-upgrades), and [Store Migrations](docs/migrations.md).
 - Back up and restore cluster state: [Encrypted S3 Backup and Disaster Recovery](docs/backup-restore.md), [Named Snapshots and Rollback](docs/rollback.md), and [Multi-Cluster DR Federation](docs/dr-federation.md).

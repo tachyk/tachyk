@@ -127,7 +127,7 @@ named conditions. Without `--format json`, the text output is unchanged.
 {
   "schemaVersion": 1,
   "kind": "TachykStatus",
-  "tachykVersion": "0.5.0",
+  "tachykVersion": "0.5.1",
   "target": "127.0.0.1:7443",
   "store": {
     "revision": 42,

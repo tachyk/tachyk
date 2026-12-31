@@ -96,3 +96,55 @@ invalid JSON, unknown metrics, and duplicate uids.
 - `.github/PULL_REQUEST_TEMPLATE.md` is the pull request checklist.
 - `.github/workflows/reusable-deploy-tachyk.yml` is a reusable workflow (`workflow_call`) for projects that deploy `tachyk`. It installs a release, verifies the Cosign signature of `SHA256SUMS` and the tarball checksum, starts `tachyk serve --k8s-http`, and checks `/healthz`, `/readyz`, and `/metrics`.
 - `templates/ci/deploy-tachyk.yml` and `templates/ci/deploy-tachyk-manifests.yml` are caller workflows. See [templates/ci/README.md](../templates/ci/README.md).
+
+## Engineering and CI dashboards
+
+Internal development dashboards live as JSON under `deploy/observability/dashboards/` and are provisioned into the private Grafana instance (`obs.tachyk.dev`, behind login) by `.github/workflows/dev-metrics.yml` on self-hosted Hetzner runners (`[self-hosted, Linux, X64, hetzner, tachyk, tachyk-metrics-writer]`, environment `observability`, protected `main` branch only):
+
+- **Runner Load** (`deploy/observability/dashboards/runner-load.json`): 30-second live runner busy/idle state (`hetzner-1..8`, ephemeral `eph-*`), queue depth, queue wait time, ephemeral VM counts by architecture, and read-only Hetzner Cloud API host CPU, disk, and network metrics.
+- **CI & Runners** (`deploy/observability/dashboards/ci-runners.json`): workflow durations, historical queue wait times, conclusion rates, rerun counts, and self-hosted vs GitHub-hosted runner minutes.
+- **Code & PRs** (`deploy/observability/dashboards/code-prs.json`): daily commits and merged PRs across organization repositories, open PR counts, PR lead time to merge, Rust LOC and test counts per crate, `Cargo.lock` package count, and release archive sizes.
+- **Security** (`deploy/observability/dashboards/security.json`): open code-scanning, Dependabot, and secret-scanning alert counts by severity, upstream CVE coverage matrix (`security/cve-coverage/*.json`), and OpenSSF Scorecard score.
+- **Quality & Releases** (`deploy/observability/dashboards/quality-releases.json`): internal Kubernetes conformance run history (`docs/conformance-history.json`), published releases, Cosign signature presence, and archive size trend.
+
+- **Costs** (`deploy/observability/dashboards/costs.json`): derived Hetzner monthly run rate, month-to-date cost, and ephemeral PR VM hourly burn rate from `/v1/pricing` + `/v1/servers`, Scaleway billing consumptions, and GitHub organization billing usage by SKU.
+- **Services & Uptime** (`deploy/observability/dashboards/services-uptime.json`): external HTTP availability and latency for `tachyk.dev`, `tachyk.com`, `play.tachyk.dev`, `crm.tachyk.com`, `install.sh`, and latest release artifacts/`SHA256SUMS`, plus Fly.io Playground HTTP responses (including 429/403), Cloudflare requests and 5xx, 403, and 429 responses for `crm.tachyk.com`, and main-branch CI status.
+- **CRM Analytics** (`deploy/observability/dashboards/crm-analytics.json`): Cloudflare traffic, cache, status codes, countries, paths, user agents, ASNs, and firewall events for `crm.tachyk.com`, plus invocations, errors, and CPU time of the `tachyk-crm` Worker.
+- **Alert Rules** (`deploy/observability/alerts/rules.json`): Grafana Unified Alerting rules for persistent runner offline, CI queue wait > 15m, main branch CI failure, open critical/high code-scanning alerts, and open upstream CVE findings.
+
+The `Dev Metrics & Dashboards` workflow runs every 15 minutes, on changes to the collector or dashboards on `main`, manually, and after `ci`, `release`, or `defensive-security` completes for a trusted run (not a pull request). Before building the collector, the workflow installs the pinned Rust toolchain and restores the build cache, because some self-hosted runners do not have Cargo on their default path. It pushes metrics and provisions the dashboards and alert rules. On the `tachyk-metrics` server, `tachyk-runner-load-collector.service` collects runner and host data every 30 seconds after each completed cycle, `tachyk-costs-uptime-collector.timer` collects costs and availability every minute, and `tachyk-crm-analytics-collector.timer` collects CRM analytics every five minutes.
+
+The workflow requires the custom organization runner label `tachyk-metrics-writer`. Assign it only to persistent trusted runners whose public IPv4 addresses the `tachyk-metrics-fw` firewall allows to reach `tachyk-metrics` on TCP 443. Currently these are `hetzner-4` through `hetzner-8`. The runners on shared hosts (`hetzner-1` through `hetzner-3` and `kogge-runner-2-tachyk-9` through `kogge-runner-2-tachyk-11`) and ephemeral pull request runners must not receive this label. When registering a replacement for an allowed runner, restore the label, either with `--labels` during registration or with `POST /orgs/tachyk/actions/runners/{runner_id}/labels`. If no runner has the label, the job stays queued; do not widen the firewall to unknown addresses. A failed metrics push fails the workflow and reports the underlying error chain with the endpoint URL and credentials redacted.
+
+These dashboards are private and must remain behind the Grafana login. Their JSON files contain no credentials. When adding a metric source, add or update the corresponding dashboard panels, any alert rules, and this page in the same pull request, as listed in the [documentation update matrix](maintenance/docs-update-matrix.md).
+
+The pure-Rust collector `cargo xtask dev-metrics` supports `runner-load [--daemon] [--interval-secs 30]`, `costs-uptime`, `crm-analytics`, `collect [--backfill-days 30]`, `provision-dashboards [--dir deploy/observability/dashboards]`, and `provision-alerts [--file deploy/observability/alerts/rules.json]`. Metrics are pushed over TLS with a pinned CA and separate write-only Basic Auth credentials to the dedicated `tachyk-metrics` VictoriaMetrics instance. Only the dedicated runners `hetzner-4` through `hetzner-8` carry the `tachyk-metrics-writer` label, and the `tachyk-metrics-fw` firewall allows HTTPS from their IP addresses and from `tachyk-obs`. Shared hosts cannot reach the metrics endpoint. When adding or replacing a dedicated runner for this workflow, add its IP address to the firewall and add the same label to the runner.
+
+The release signing panels report whether a GitHub release contains a signature file (`.sig`, `.bundle`, or `.sigstore.json`). They do not verify the signature itself. Conformance and release panels show individual points and use `max_over_time` across each graph interval so that isolated historical samples remain visible.
+
+### CRM analytics from Cloudflare
+
+The collector in `xtask/src/crm_analytics.rs` runs as part of `collect` and as the standalone `crm-analytics` command. It filters Cloudflare `httpRequestsAdaptiveGroups` and `firewallEventsAdaptive` by the host `crm.tachyk.com`, and Cloudflare `workersInvocationsAdaptive` by the Worker `tachyk-crm`. The token needs **Zone > Analytics > Read** for `tachyk.com` and **Account > Account Analytics > Read** for the CRM account.
+
+- The top panels show rolling 24-hour values. Each collection reconstructs two days of hourly history for the sparklines; earlier sparkline points are based on hourly buckets.
+- Unique visitors are distinct client IP addresses. The collector counts them in memory and stores only the aggregate count.
+- Numeric, encoded, and long identifier-like path segments are replaced with `:id`. Query strings are not collected.
+- Cached requests are those with Cloudflare cache status `hit`, `stale`, `updating`, or `revalidated`.
+- Firewall event counts are weighted by Cloudflare's sampling interval.
+- ASN breakdowns are collected when Cloudflare permits access. On the Free plan currently used by `tachyk.com`, Cloudflare denies access to the ASN dimensions, and the panel displays that the data is unavailable. A separate security panel shows ASNs for firewall events only. Aggregated security events from `firewallEventsAdaptiveGroups` require Pro, Business, or Enterprise; this dashboard instead aggregates `firewallEventsAdaptive`, which is available on Free.
+- `httpRequests1hGroups` cannot filter by host. The collector retains separate zone-wide counters from that dataset; the CRM dashboard uses only host-filtered data.
+- Collection availability for each dataset is exported as `tachyk_crm_analytics_available`.
+
+The five-minute timer is defined in `deploy/observability/systemd/`. Its service reads `/etc/tachyk-metrics/crm-collector.env` (mode 0600), containing only `CLOUDFLARE_API_TOKEN` and the metrics write settings.
+
+### GitHub API polling and credentials
+
+All GitHub REST requests from the collector pass through `xtask/src/github_cache.rs`. GitHub tokens are sent only to `https://api.github.com`; the public OpenSSF Scorecard API is queried without credentials. Each specific endpoint URL, including its query parameters, is requested at most once per minute; calls within that minute reuse the cached response. Billing and organization membership requests are cached for 15 minutes. The collector serializes GitHub requests across processes and leaves at least 250 milliseconds between requests.
+
+When a response has an ETag, the next request sends `If-None-Match`. A `304 Not Modified` response reuses the cached body. On HTTP 429 or a rate-limit HTTP 403, all GitHub requests pause with exponential backoff starting at one minute, up to one hour, or longer if `Retry-After` or `X-RateLimit-Reset` requires it. Other permission errors are cached for 15 minutes for the affected endpoint.
+
+On `tachyk-metrics`, install `deploy/observability/systemd/github-cache.conf` as a drop-in named `github-cache.conf` in `tachyk-runner-load-collector.service.d` and `tachyk-costs-uptime-collector.service.d` under `/etc/systemd/system/`. Both services then share `/var/cache/tachyk-dev-metrics`, which is readable only by `tachyk-collector`. Cached responses are removed after 24 hours when they are no longer updated. Cache files do not contain tokens.
+
+`METRICS_GITHUB_TOKEN` takes precedence over `GITHUB_TOKEN`. Store a dedicated read-only token in the root-owned `/etc/tachyk-metrics/github-readonly.env` file (mode 0600) as `METRICS_GITHUB_TOKEN=...`.
+
+In GitHub Actions, store the dedicated token as the optional `OBS_GITHUB_READONLY_TOKEN` secret in the protected `observability` environment. When that secret is absent, the workflow uses `OBS_GITHUB_TOKEN`.

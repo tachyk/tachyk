@@ -8,11 +8,22 @@ All notable changes are documented here. Format follows
 
 ### Breaking Changes
 
+These changes are introduced in v0.6.0.
+
+
 - **Kubernetes HTTP shim (`--k8s-http`) requires TLS and RBAC by default**: `tachyk serve --k8s-http <addr>` now refuses to start in cleartext HTTP without TLS unless `--insecure-cleartext-http` is explicitly passed for local development. Reverse-proxy identity headers (`X-Remote-User`) are no longer trusted by default; pass `--k8s-trust-proxy-headers` together with mTLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`) when fronting with an authenticating proxy. Startup bearer tokens are no longer printed to stdout/stderr.
   - **Migration**: Pass `--tls-cert`, `--tls-key`, and `--tls-client-ca` (or generate certs via `tachyk cert init`) when running `tachyk serve --k8s-http`. For local development/CI without TLS, explicitly add `--insecure-cleartext-http`. Terraform users on `tachyk/terraform-null-tachyk` can opt in via `k8s_trust_proxy_headers` / `insecure_cleartext_http` (both default to `false`).
 - **Secrets encryption at rest enabled by default**: `tachyk serve` now automatically generates a local 256-bit AES-256-GCM key at `<data-dir>/secrets.key` (mode `0600`) on first start when neither `--encryption-provider-config` nor `--secrets-encryption-key-file` is supplied. Pass `--insecure-plaintext-secrets` to explicitly opt out (emits a startup warning and fails `tachyk doctor`).
 
+- **Pod Security Admission restricted is the cluster-wide default**: `tachyk serve` enforces Pod Security `restricted` by default, except in `kube-system`, `kube-public`, `kube-node-lease`, and `tachyk-system`. Pods that omit a seccomp profile receive `RuntimeDefault`, and the node agent applies that filter. Non-exempt pods that do not request host namespaces receive `hostUsers: false` when user namespaces are supported.
+  - **Migration**: Workloads that need a relaxed profile must label their namespace `pod-security.kubernetes.io/enforce: baseline` or `privileged`, or start the server with `--pod-security-default-level baseline|privileged`. Disable automatic user namespaces with `--default-user-namespaces never`.
+- **Security audit log is on by default**: `tachyk serve` writes a rotating `0600` JSONL audit log to `<data-dir>/audit.jsonl` unless `--no-audit-log` is set. Tune retention with `--audit-policy-level`, `--audit-log-max-size`, `--audit-log-max-backups`, and `--audit-log-max-age`.
+  - **Migration**: Ensure the data directory has space for audit logs, or pass `--no-audit-log` if audit logging must stay disabled.
+
 ### Security
+- Add `release` GitHub environment requirement to `release.yml`, expand `.github/CODEOWNERS` for security-critical paths, pin `rust-toolchain.toml`, and enable deterministic release builds (`SOURCE_DATE_EPOCH`, `--remap-path-prefix`, `--locked`) with dual-builder SHA-256 verification (`.github/workflows/reproducible-build.yml`).
+- Run cargo vet and reproducible-build checks on Hetzner runners (ephemeral VMs for pull requests), add StepSecurity `harden-runner` (`egress-policy: block`) steps to CI that activate only on GitHub-hosted runners (all current Linux jobs run on Hetzner), and document `nftables` egress allowlists for self-hosted release runners.
+- Initialize `cargo vet` (`supply-chain/`) with Mozilla, Google, Bytecode Alliance, and Embark Studios audit imports and enforce `cargo vet --locked` in CI.
 - Add optional KMS v2 providers for Secrets envelope encryption behind feature flags in `tachyk-security`: HashiCorp Vault Transit (`kms-vault`) with AAD context binding and HTTPS/SSRF enforcement, and PKCS#11/HSM (`kms-pkcs11`) with dynamic module loading and software token test backend.
 - Add `tachyk doctor --security` (`--format text|json`, `--strict`) to audit running clusters against tachyk secure-default rules (insecure flags, cleartext listeners, `--k8s-http` TLS/auth, PSA default level, audit log, secrets encryption, Raft mTLS, Cells isolation, and key permissions) with severity ratings.
 
@@ -116,6 +127,19 @@ All notable changes are documented here. Format follows
   - `PATCH /api/v1/nodes/{name}/status` mirrors extended resources between `status.capacity` and `status.allocatable` and triggers `schedule_pending_pods`, and the scheduler's extended-resource quantity parser now handles full Kubernetes SI quantities (`"1k"`, `"2M"`, `"1Ki"`, `"1e3"`), fixing `PreemptionExecutionPath`.
 - **macOS release CycloneDX SBOM**: the `publish-macos` job uploaded its CycloneDX SBOM as `tachyk-<version>.cdx.json` with `--clobber`, which replaced the Linux CycloneDX SBOM already published by the `publish` job and left the Linux SLSA provenance pointing at a digest that was no longer on the release. The macOS SBOM is now renamed to `tachyk-<version>-darwin.cdx.json` before signing, matching the existing `tachyk-<version>-darwin.intoto.jsonl` naming, so both SBOMs are published side by side.
 - **Cell kubeconfig YAML**: `tachyk cell kubeconfig <name>` and the on-disk `cells/<name>/kubeconfig.yaml` now emit valid YAML. The previous renderer kept the source indentation of its multi-line string literal on every line after the first and wrote `client-key-data` at a lower indentation than its siblings, so `kubectl` rejected the file with `yaml: line 2: mapping values are not allowed in this context`. The kubeconfig is now produced by a YAML serializer with consistent indentation and correctly quoted scalars.
+
+## [0.5.1] - 2026-12-31
+
+This security-only release fixes four critical vulnerabilities published as GitHub security advisories. CVE identifiers have been requested from GitHub.
+
+### Security
+- **Kubernetes HTTP API impersonation authentication bypass ([GHSA-2v4j-hp5v-4ch7](https://github.com/tachyk/tachyk/security/advisories/GHSA-2v4j-hp5v-4ch7), Critical, CVSS 9.8)**: Require caller authentication and impersonation RBAC authorization before honoring `Impersonate-User`, `Impersonate-Group`, `Impersonate-Uid`, or `Impersonate-Extra-*` headers, and harden Kubernetes API compatibility validation against known Kubernetes CVEs (ephemeral container Pod Security enforcement, cluster-scoped resource namespace-path rejection, JSON/strategic-merge patch validation, and 23 regression tests).
+- **Kubernetes HTTP API shim auth and TLS defaults ([GHSA-xj57-gv5x-wj4m](https://github.com/tachyk/tachyk/security/advisories/GHSA-xj57-gv5x-wj4m), Critical)**: Require TLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`) and RBAC/OIDC authentication (`--rbac` or `--oidc-issuer-url`/`--oidc-client-id`) when `--k8s-http` is enabled, default `trust_remote_user` to `false` (opt-in only via `--k8s-trust-proxy-headers` with mTLS client CA verification), and redact static bearer tokens from startup join instructions.
+  - **Migration note**: Isolated local development or test setups that previously started `tachyk serve --k8s-http` without TLS or RBAC must either supply TLS + `--rbac`/OIDC flags or explicitly pass `--insecure-cleartext-http`. Reverse proxies forwarding `X-Remote-User`/`X-Remote-Group` headers must pass `--k8s-trust-proxy-headers` together with `--tls-cert`, `--tls-key`, and `--tls-client-ca`.
+- **Multi-tenant Cell pod mirroring and API authentication ([GHSA-5cc7-76px-x36q](https://github.com/tachyk/tachyk/security/advisories/GHSA-5cc7-76px-x36q), Critical)**: Sanitize and reject host-escape Pod fields (`hostNetwork`, `hostPID`, `hostIPC`, `hostPath`, `privileged`, `allowPrivilegeEscalation`, `nodeName`, host `serviceAccountName`, unsafe capabilities) before mirroring tenant Pods to the host cluster, and require per-Cell mTLS/RBAC authentication with random per-Cell admin tokens.
+- **CI/CD runner isolation ([GHSA-6x98-7vmx-pg79](https://github.com/tachyk/tachyk/security/advisories/GHSA-6x98-7vmx-pg79), Critical)**: Isolate untrusted `pull_request` workflows from persistent self-hosted release runners and run trusted Linux release jobs on self-hosted Hetzner runners.
+- **Volume `subPath`, admission webhooks, registry mirror, and Gateway routing**: Reject `subPath` path traversal and symlink escapes, block SSRF to link-local/IMDS/private addresses in admission webhooks and registry mirrors, and enforce Gateway API `ReferenceGrant` checks for cross-namespace backend references.
+- **Browser Playground hardening**: Enforce per-session object and replica quotas, request body size limits, and a strict `Content-Security-Policy` without `unsafe-inline`.
 
 ## [0.5.0] - 2026-12-28
 

@@ -16,7 +16,7 @@ flowchart TD
     sched["Scheduler and controllers"] <-->|Watch and write state| store
     agent["Node agent (tachyk-agent)"] <-->|Binary protocol| bin
     net["Networking (tachyk-net)"] <-->|Watch services and pods| bin
-    agent -->|crun / runc, network namespaces| pods["Pods"]
+    agent -->|crun, network namespaces| pods["Pods"]
     net --> pods
 ```
 
@@ -60,7 +60,7 @@ linearizable reads while it holds a quorum lease. Members change with
   not send requests to the scheduler for individual workloads.
   See [Scheduler](scheduler.md).
 - Each node agent watches pods through the binary API, runs the pods assigned
-  to its node with `crun` or `runc` (or a fallback runtime), and reports
+  to its node with `crun` (or a fallback runtime), and reports
   status back through the same API. See [Node Agent](node-agent.md).
 - Pod networking uses per-pod Linux network namespaces, a host bridge, and
   optional VXLAN or WireGuard overlays. External CNI plugins are also
