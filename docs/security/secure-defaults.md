@@ -35,4 +35,12 @@ When `--default-user-namespaces=auto` (the default) and the Linux kernel support
 Admission writes the defaults into the pod spec. The node agent applies them when it starts the container:
 
 - `seccompProfile.type=RuntimeDefault` installs a default-allow seccomp filter that returns `EPERM` for kernel module loading, `kexec`, `reboot`, `ptrace`, `bpf`, `mount`, namespace changes, keyring calls, and related dangerous syscalls. Privileged containers are not filtered. OCI runtimes receive the filter in `config.json`; the sandbox and linux-ns backends install the same denylist before exec.
-- `hostUsers: false` starts the container in a user namespace that maps container uid 0 to host uid 100000 for 65536 ids, and serves the root filesystem through an idmapped mount so image files owned by root remain readable. If the kernel cannot create that idmapped mount, the agent logs the failure and starts the container without the user namespace rather than leaving the root filesystem unreadable.
+- `hostUsers: false` starts the container in a user namespace that maps container uid 0 to host uid 100000 for 65536 ids, and serves the root filesystem through an idmapped mount so image files owned by root remain readable. A rootful agent refuses to start the OCI container if it cannot create that idmapped mount. The idmapped mount is removed when the container stops. A rootless agent uses its own user namespace. Direct process workloads using the sandbox and linux-ns backends do not create this OCI user namespace.
+
+## Breaking changes when upgrading
+
+The restricted Pod Security default, the default `hostUsers: false`, and default audit logging change behavior for existing deployments.
+
+- Before upgrading, give non-system workloads a non-root user, set `allowPrivilegeEscalation: false`, and drop all capabilities. During a migration, a namespace can use the label `pod-security.kubernetes.io/enforce: baseline` or `privileged`, or the server can be started with `--pod-security-default-level baseline` or `privileged`.
+- If a workload must share the host user namespace, set `spec.hostUsers: true` for that pod, or start the server with `--default-user-namespaces never`.
+- Make sure the data directory has space for `audit.jsonl` and its rotated files. Use `--no-audit-log` only if audit logging must be disabled.

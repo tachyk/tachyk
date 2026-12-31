@@ -33,6 +33,10 @@ installer.
 
 Pull-request workflows (`pull_request` / `pull_request_target`) run exclusively on ephemeral GitHub-hosted `ubuntu-latest` runners so untrusted code never executes on persistent build infrastructure. Trusted `push` builds on protected `main`, signed `v*` release tags (`release.yml`), and scheduled/maintainer-dispatched checks run on the isolated self-hosted Linux runner pool.
 
+## Secure Product Defaults
+
+In builds from the current source, `tachyk serve` enforces Pod Security `restricted` outside system namespaces, defaults pods to Seccomp `RuntimeDefault` and, where supported, `hostUsers: false`, and enables a rotating audit log. See [Secure Product Defaults](docs/security/secure-defaults.md) for details and migration options.
+
 ## Kubernetes API and Cells Defaults
 
 In builds from the current source, `tachyk serve --k8s-http` requires TLS and authentication through RBAC or OIDC. The server ignores `X-Remote-User` and `X-Remote-Group` headers unless `--k8s-trust-proxy-headers` is set together with a TLS client CA for the authenticating reverse proxy. `--insecure-cleartext-http` disables the default requirement and is only for isolated local development and automated tests. See [Security and Kubernetes Compatibility](docs/security-and-compat.md#kubernetes-api-defaults).
