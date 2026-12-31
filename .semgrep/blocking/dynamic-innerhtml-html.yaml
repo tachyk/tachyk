@@ -1,0 +1,13 @@
+rules:
+  - id: tachyk-no-dynamic-innerhtml-html
+    message: >-
+      Avoid assigning dynamic values to innerHTML inside shipped HTML files to
+      prevent XSS. Use textContent or safe DOM construction.
+    severity: ERROR
+    languages: [generic]
+    pattern-regex: '\.innerHTML\s*\+?=(?!\s*["'']\s*["''])\s*[^"'';\n]+'
+    paths:
+      include:
+        - "**/*.html"
+      exclude:
+        - "**/tests/**"

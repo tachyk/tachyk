@@ -2329,6 +2329,28 @@ fn secret_memory_check(checks: &mut Vec<Check>) {
     );
 }
 
+fn kernel_security_checks(checks: &mut Vec<Check>) {
+    const CAT: &str = "kernel-security";
+    let inv = tachyk_api::KernelSecurityInventory::probe();
+    for feat in inv.checks {
+        let status = match feat.status {
+            tachyk_api::FeatureStatus::Enforced | tachyk_api::FeatureStatus::Available => {
+                CheckStatus::Pass
+            }
+            tachyk_api::FeatureStatus::NotConfigured => CheckStatus::Warn,
+            tachyk_api::FeatureStatus::Unsupported => CheckStatus::Skip,
+        };
+        check(
+            checks,
+            CAT,
+            &format!("kernel.{}", feat.id),
+            status,
+            format!("{} (min kernel {})", feat.summary, feat.min_kernel),
+            feat.remediation.as_deref(),
+        );
+    }
+}
+
 /// Runs all diagnostic checks and builds the report.
 pub async fn run_checks(opts: &DoctorOptions) -> DoctorReport {
     let mut checks = Vec::new();
@@ -2338,6 +2360,7 @@ pub async fn run_checks(opts: &DoctorOptions) -> DoctorReport {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
     host_checks(&mut checks, &disk_probe);
     secret_memory_check(&mut checks);
+    kernel_security_checks(&mut checks);
     mtu_checks(&mut checks);
     if let Some(dir) = &opts.data_dir {
         data_dir_checks(&mut checks, dir);

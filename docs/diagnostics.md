@@ -59,6 +59,7 @@ configured.
 | `host.memory` | `MemAvailable` from `/proc/meminfo`; warns below 512 MiB, fails below 128 MiB. |
 | `host.port_*` | TCP 6443 and 2379, UDP 51820 (WireGuard) and 53 (DNS): reports whether each port is bound by a listener or available. |
 | `host.wireguard` | WireGuard kernel module loaded or installed, or `wireguard-go` present. |
+| `kernel.*` | Linux kernel security inventory: LSMs, seccomp, process hardening, namespaces, integrity features, hardening sysctls, and WireGuard. Enforced or available features pass, features that are not configured warn, and unsupported features are skipped. See [Linux Kernel Security Hardening](kernel-security.md). |
 | `host.nvidia_cdi` | When an NVIDIA GPU is present, an NVIDIA CDI specification in `/etc/cdi` or `/var/run/cdi`. |
 
 ### Cluster and runtime checks

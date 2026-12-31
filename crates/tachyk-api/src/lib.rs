@@ -1,4 +1,5 @@
 pub mod io_uring_net;
+pub mod kernel_security;
 pub mod kernel_tune;
 pub mod protocol;
 pub mod seccomp;
@@ -9,6 +10,14 @@ pub use io_uring_net::{
     wrap_optional_tcp_stream,
 };
 
+pub use kernel_security::{
+    FeatureStatus, KERNEL_HARDENING_SYSCTLS, KernelFeatureCheck, KernelSecurityInventory,
+    KernelSysctlSpec, ShadowStackStatus, StrictKernelEvaluation, SysctlApplyResult,
+    apply_kernel_hardening_sysctls, apply_mdwe, apply_no_new_privs, probe_mdwe_supported,
+    probe_no_new_privs, probe_openat2_supported, probe_shadow_stack, try_enable_shadow_stack,
+};
+#[cfg(target_os = "linux")]
+pub use kernel_security::{drop_all_capabilities_including_ambient, openat2_beneath};
 pub use kernel_tune::{
     KernelCapabilities, LandlockEnforcementReport, LandlockPolicy, PreparedLandlockRuleset,
     TcpListenerTuneOptions, apply_landlock_sandbox, apply_process_non_dumpable,
@@ -26,7 +35,8 @@ pub use rustls;
 pub use seccomp::{
     SeccompAction, SeccompEnforcementReport, SeccompProfile, SockFilter, apply_seccomp_profile,
     compile_bpf_program, install_precompiled_seccomp_bpf, is_agent_seccomp_enforced,
-    is_serve_seccomp_enforced, probe_seccomp_available, record_seccomp_enforced,
+    is_serve_seccomp_enforced, probe_seccomp_available, probe_seccomp_user_notif,
+    record_seccomp_enforced,
 };
 
 use bytes::{Buf, BytesMut};

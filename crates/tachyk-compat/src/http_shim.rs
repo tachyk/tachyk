@@ -211,6 +211,7 @@ pub struct HttpShimConfig {
     pub default_user_namespaces: bool,
 }
 
+// nosemgrep: semgrep.blocking.tachyk-no-default-auth-none -- low-level struct default; CLI and Cell entrypoints enforce auth/TLS
 impl Default for HttpShimConfig {
     fn default() -> Self {
         Self {
@@ -10543,6 +10544,7 @@ Host: localhost
         tokens.insert("tok-alice".to_string(), "alice".to_string());
 
         let cfg = HttpShimConfig {
+            // nosemgrep: semgrep.blocking.tachyk-no-trust-remote-user-default -- unit test explicitly exercising opt-in proxy header auth
             auth: Some(HttpAuthConfig {
                 rbac,
                 bearer_tokens: tokens,

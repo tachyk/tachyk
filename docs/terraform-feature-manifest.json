@@ -24,7 +24,14 @@
         { "flag": "--landlock", "doc": "Enable Linux Landlock LSM self-sandboxing + PR_SET_NO_NEW_PRIVS after startup." },
         { "flag": "--seccomp", "doc": "Enable Linux Seccomp-BPF syscall filtering (default-allow / deny dangerous syscalls)." },
         { "flag": "--no-dumpable", "doc": "Mark the server process non-dumpable (PR_SET_DUMPABLE=0) to block ptrace and core dumps." },
-        { "flag": "--disable-io-uring", "doc": "Disable Linux io_uring WAL backend (forces pwrite+fdatasync for A/B testing)." },
+        { "flag": "--strict-kernel", "doc": "Refuse to start if required Linux kernel security features (cgroups v2, seccomp, Landlock, openat2, KSPP sysctls) are missing." },
+        { "flag": "--apply-kernel-sysctls", "doc": "Apply KSPP and Kubernetes-compatible kernel hardening sysctls at startup (requires CAP_SYS_ADMIN)." },
+        { "flag": "--host-firewall", "doc": "Install the nftables default-deny inbound host firewall (requires CAP_NET_ADMIN and nft). 6443 stays open; the native API (7443), Raft (7500-7599), and WireGuard (51820/51821) ports accept only cluster peers from Raft membership and the WireGuard mesh registry." },
+        { "flag": "--host-firewall-ssh-ports", "doc": "Comma-separated SSH TCP ports allowed by --host-firewall, or \"off\" to block SSH (default 22)." },
+        { "flag": "--host-firewall-node-ports", "doc": "NodePort range allowed by --host-firewall as START-END, or \"off\" to block NodePorts (default 30000-32767)." },
+        { "flag": "--host-firewall-peers", "doc": "Additional cluster peer IP addresses allowed to reach peer-only ports through --host-firewall (comma-separated)." },
+        { "flag": "--enable-io-uring", "doc": "Opt in to the Linux io_uring WAL backend (default off for security; pwrite+fdatasync is used by default)." },
+        { "flag": "--disable-io-uring", "doc": "Legacy compatibility flag: io_uring WAL backend is now off by default." },
         { "flag": "--ktls", "doc": "Linux kernel TLS (kTLS) offload mode for API, watch fan-out, and Raft mTLS: off | auto | on (always off in FIPS builds)." },
         { "flag": "--raft-mtls", "doc": "Require mutual TLS on Raft peer connections (peers present --tls-cert/--tls-key, or --raft-mtls-client-cert/--raft-mtls-client-key, and verify peers against --tls-client-ca). Mutual TLS is also enabled automatically when these TLS options are set. Requires certificates whose SAN covers localhost and that allow both server and client authentication." },
         { "flag": "--raft-mtls-client-cert", "doc": "Client certificate presented on outgoing Raft peer connections when --raft-mtls is set (defaults to --tls-cert)." },
@@ -298,7 +305,9 @@
         { "flag": "--npd-pid-pressure-pct", "doc": "PID usage percentage threshold triggering PIDPressure (0..=100)." },
         { "flag": "--npd-oom-burst-threshold", "doc": "Number of OOM kills within the sliding window triggering FrequentOOM." },
         { "flag": "--cloud-provider", "doc": "Opt-in cloud provider metadata discovery (`none` or `openstack`; default: `none`)." },
-        { "flag": "--failure-domain", "doc": "Failure domain (zone, site, or rack) of this node, stored as the node label topology.kubernetes.io/zone. Falls back to TACHYK_FAILURE_DOMAIN; never queried from a cloud metadata service." }
+        { "flag": "--failure-domain", "doc": "Failure domain (zone, site, or rack) of this node, stored as the node label topology.kubernetes.io/zone. Falls back to TACHYK_FAILURE_DOMAIN; never queried from a cloud metadata service." },
+        { "flag": "--strict-kernel", "doc": "Refuse to start if required Linux kernel security features are missing." },
+        { "flag": "--apply-kernel-sysctls", "doc": "Apply KSPP and Kubernetes-compatible kernel hardening sysctls at startup (requires CAP_SYS_ADMIN)." }
       ]
     },
     {

@@ -1,0 +1,3 @@
+section: Security
+
+- **Linux kernel security hardening**: Added Landlock ABI v4+ TCP port rules and ABI v6+ IPC scoping, `PR_SET_MDWE` (Memory-Deny-Write-Execute), ambient capability clearing and locked securebits, `openat2(2)` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`) for volume `subPath` resolution, masked `/proc` and read-only `/sys/firmware` paths in container mount namespaces, nftables default-deny host firewall ruleset rendering, KSPP/Kubernetes-compatible sysctl verification and `--apply-kernel-sysctls`, `--strict-kernel` startup enforcement, and full kernel security probing in `tachyk doctor`. See [Linux Kernel Security Hardening](docs/kernel-security.md).
