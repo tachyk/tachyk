@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -516,28 +516,173 @@ fn cli_hardening_agent_sigkill_kills_children_and_recovers_on_restart() {
     let _ = server.wait();
 }
 
+// Allocate outside the kernel's ephemeral range on Linux so that outgoing
+// connections are less likely to claim a port before the server binds it.
+fn allocate_cluster_ports() -> [u16; 6] {
+    let ephemeral = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|s| {
+            let mut parts = s.split_whitespace();
+            Some((
+                parts.next()?.parse::<u16>().ok()?,
+                parts.next()?.parse::<u16>().ok()?,
+            ))
+        });
+    let mut listeners = Vec::new();
+    if let Some((low, high)) = ephemeral {
+        let candidates: Vec<u16> = (10_000..60_000).filter(|p| *p < low || *p > high).collect();
+        if !candidates.is_empty() {
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos() as usize)
+                .wrapping_add(std::process::id() as usize);
+            for offset in 0..candidates.len() {
+                let port = candidates[(seed % candidates.len() + offset) % candidates.len()];
+                if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+                    listeners.push(listener);
+                }
+                if listeners.len() == 6 {
+                    break;
+                }
+            }
+        }
+    }
+    while listeners.len() < 6 {
+        listeners.push(std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    }
+    // All listeners remain open until every port has been selected, so no two
+    // listeners in this cluster can receive the same port.
+    std::array::from_fn(|i| listeners[i].local_addr().unwrap().port())
+}
+
+struct FailoverProcesses {
+    nodes: Vec<Option<std::process::Child>>,
+    logs: Vec<std::path::PathBuf>,
+}
+
+impl std::ops::Deref for FailoverProcesses {
+    type Target = Vec<Option<std::process::Child>>;
+    fn deref(&self) -> &Self::Target {
+        &self.nodes
+    }
+}
+
+impl std::ops::DerefMut for FailoverProcesses {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.nodes
+    }
+}
+
+impl FailoverProcesses {
+    fn check_running(&mut self) {
+        for (i, node) in self.nodes.iter_mut().enumerate() {
+            if let Some(p) = node
+                && let Some(status) = p.try_wait().unwrap()
+            {
+                panic!("node {} exited unexpectedly: {status}", i + 1);
+            }
+        }
+    }
+}
+
+impl Drop for FailoverProcesses {
+    fn drop(&mut self) {
+        let failed = std::thread::panicking();
+        for (i, node) in self.nodes.iter_mut().enumerate() {
+            if failed {
+                if let Some(p) = node {
+                    eprintln!("node {} process status: {:?}", i + 1, p.try_wait());
+                }
+                let log = std::fs::read(&self.logs[i]).unwrap_or_default();
+                let log = String::from_utf8_lossy(&log);
+                let chars: Vec<char> = log.chars().collect();
+                let tail: String = chars[chars.len().saturating_sub(8000)..].iter().collect();
+                eprintln!("node {} log:\n{tail}", i + 1);
+            }
+            if let Some(p) = node {
+                let _ = p.kill();
+                let _ = p.wait();
+            }
+        }
+    }
+}
+
+fn reports_leader(status: &str, idx: usize) -> bool {
+    let fields: Vec<&str> = status.split_whitespace().collect();
+    fields.contains(&"role=leader") && fields.contains(&format!("node_id={}", idx + 1).as_str())
+}
+
+async fn read_node_status(ep: &Endpoint, timeout: Duration) -> Option<String> {
+    tokio::time::timeout(timeout, async {
+        let mut cli = Client::connect(ep).await.ok()?;
+        cli.cluster_status().await.ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn wait_for_cluster_leader(
+    eps: &[Endpoint],
+    procs: &mut FailoverProcesses,
+    skip: Option<usize>,
+    failure: &str,
+) -> usize {
+    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+    let mut last = vec![String::from("unavailable"); eps.len()];
+    loop {
+        procs.check_running();
+        for (i, ep) in eps.iter().enumerate() {
+            if Some(i) == skip {
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                panic!("{failure}; last status: {last:?}");
+            }
+            if let Some(st) = read_node_status(ep, remaining.min(Duration::from_secs(1))).await {
+                if reports_leader(&st, i) {
+                    procs.check_running();
+                    return i;
+                }
+                last[i] = st;
+            } else {
+                last[i] = String::from("unavailable");
+            }
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            panic!("{failure}; last status: {last:?}");
+        }
+        tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
+    }
+}
+
 #[test]
 fn cli_hardening_3node_leader_sigkill_under_live_load_zero_data_loss() {
-    let free_port = || {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
     let dirs = [
         TempDir::new().unwrap(),
         TempDir::new().unwrap(),
         TempDir::new().unwrap(),
     ];
-    let api_ports = [free_port(), free_port(), free_port()];
-    let raft_ports = [free_port(), free_port(), free_port()];
+    let ports = allocate_cluster_ports();
+    let api_ports = [ports[0], ports[1], ports[2]];
+    let raft_ports = [ports[3], ports[4], ports[5]];
+    let logs: Vec<std::path::PathBuf> = dirs
+        .iter()
+        .map(|d| d.path().join("failover-test.log"))
+        .collect();
     let peers_arg = format!(
         "1=127.0.0.1:{},2=127.0.0.1:{},3=127.0.0.1:{}",
         raft_ports[0], raft_ports[1], raft_ports[2]
     );
 
     let spawn_node = |idx: usize| {
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&logs[idx])
+            .unwrap();
         Command::new(env!("CARGO_BIN_EXE_tachyk"))
             .args([
                 "--data-dir",
@@ -553,17 +698,21 @@ fn cli_hardening_3node_leader_sigkill_under_live_load_zero_data_loss() {
                 &peers_arg,
                 "--insecure-raft-plaintext",
             ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log))
             .spawn()
             .unwrap()
     };
 
-    let mut procs = vec![
-        Some(spawn_node(0)),
-        Some(spawn_node(1)),
-        Some(spawn_node(2)),
-    ];
+    // Declared after the data directories so that every exit path, including
+    // panics, stops the servers and reports their logs before removing data.
+    let mut procs = FailoverProcesses {
+        nodes: vec![None, None, None],
+        logs: logs.clone(),
+    };
+    for i in 0..3 {
+        procs[i] = Some(spawn_node(i));
+    }
     let eps: Vec<Endpoint> = api_ports
         .iter()
         .map(|p| Endpoint::Tcp(format!("127.0.0.1:{p}").parse().unwrap()))
@@ -588,12 +737,23 @@ fn cli_hardening_3node_leader_sigkill_under_live_load_zero_data_loss() {
                 .filter(|&i| Some(i) != skip_idx)
                 .collect();
             for idx in order {
-                match Client::connect(&eps[idx]).await {
-                    Ok(mut cli) => match cli.put(key, val, true).await {
-                        Ok(_) => return,
-                        Err(e) => last_err = format!("node {idx} put: {e}"),
-                    },
-                    Err(e) => last_err = format!("node {idx} connect: {e}"),
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let attempt = async {
+                    let mut cli = Client::connect(&eps[idx])
+                        .await
+                        .map_err(|e| format!("node {idx} connect: {e}"))?;
+                    cli.put(key, val, true)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| format!("node {idx} put: {e}"))
+                };
+                match tokio::time::timeout(remaining.min(Duration::from_secs(3)), attempt).await {
+                    Ok(Ok(())) => return,
+                    Ok(Err(e)) => last_err = e,
+                    Err(_) => last_err = format!("node {idx} durable put timed out"),
                 }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -604,21 +764,13 @@ fn cli_hardening_3node_leader_sigkill_under_live_load_zero_data_loss() {
         );
     }
 
-    // Wait for a leader to be elected (generous timeout for busy 2-vCPU CI runners)
-    let leader_idx = rt.block_on(async {
-        for _ in 0..300 {
-            for (i, ep) in eps.iter().enumerate() {
-                if let Ok(mut cli) = Client::connect(ep).await
-                    && let Ok(st) = cli.cluster_status().await
-                    && st.contains("role=leader")
-                {
-                    return i;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("3-node cluster failed to elect a leader");
-    });
+    // Wait for a leader to be elected, allowing for busy CI runners.
+    let leader_idx = rt.block_on(wait_for_cluster_leader(
+        &eps,
+        &mut procs,
+        None,
+        "3-node cluster failed to elect a leader",
+    ));
 
     // External oracle records every ACKed durable write
     let oracle: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -638,25 +790,14 @@ fn cli_hardening_3node_leader_sigkill_under_live_load_zero_data_loss() {
         p.kill().unwrap();
         let _ = p.wait();
     }
-
     // Remaining 2 nodes must elect a new leader automatically & commit post-failover writes
-    let new_leader = rt.block_on(async {
-        for _ in 0..300 {
-            for (i, ep) in eps.iter().enumerate() {
-                if i == leader_idx {
-                    continue;
-                }
-                if let Ok(mut cli) = Client::connect(ep).await
-                    && let Ok(st) = cli.cluster_status().await
-                    && st.contains("role=leader")
-                {
-                    return i;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("remaining 2 nodes failed to elect new leader after SIGKILL");
-    });
+    let new_leader = rt.block_on(wait_for_cluster_leader(
+        &eps,
+        &mut procs,
+        Some(leader_idx),
+        "remaining 2 nodes failed to elect new leader after SIGKILL",
+    ));
+    assert_ne!(new_leader, leader_idx);
 
     rt.block_on(async {
         for i in 0..50usize {
@@ -679,14 +820,37 @@ fn cli_hardening_3node_leader_sigkill_under_live_load_zero_data_loss() {
     rt.block_on(async {
         let expected = oracle.lock().await.clone();
         assert_eq!(expected.len(), 100);
-        // Wait for restarted node to catch up
-        for _ in 0..300 {
-            if let Ok(mut cli) = Client::connect(&eps[leader_idx]).await
-                && cli.get(b"post/049").await.ok().flatten().is_some()
-            {
+        // Wait until every node has caught up, then verify the same oracle again.
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        loop {
+            procs.check_running();
+            let mut converged = true;
+            'nodes: for ep in &eps {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let check = async {
+                    let Ok(mut cli) = Client::connect(ep).await else {
+                        return false;
+                    };
+                    for (k, v) in &expected {
+                        match cli.get(k.as_bytes()).await {
+                            Ok(Some(got)) if got.value.as_ref() == v.as_bytes() => {}
+                            _ => return false,
+                        }
+                    }
+                    true
+                };
+                if !tokio::time::timeout(remaining.min(Duration::from_secs(3)), check)
+                    .await
+                    .unwrap_or(false)
+                {
+                    converged = false;
+                    break 'nodes;
+                }
+            }
+            if converged || std::time::Instant::now() >= deadline {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         // Verify ALL 3 nodes match the external oracle 100%
         for (i, ep) in eps.iter().enumerate() {
@@ -702,11 +866,22 @@ fn cli_hardening_3node_leader_sigkill_under_live_load_zero_data_loss() {
         }
     });
 
-    for p in procs.into_iter().flatten() {
-        let mut p = p;
-        let _ = p.kill();
-        let _ = p.wait();
-    }
+    procs.check_running();
+    drop(procs);
+}
+
+#[test]
+fn failover_test_allocates_distinct_ports_and_checks_leader_identity() {
+    let ports = allocate_cluster_ports();
+    let unique: HashSet<u16> = ports.into_iter().collect();
+    assert_eq!(unique.len(), 6);
+    assert!(!unique.contains(&0));
+    assert!(reports_leader("mode=raft node_id=2 role=leader term=3", 1));
+    assert!(!reports_leader(
+        "mode=raft node_id=2 role=follower term=3",
+        1
+    ));
+    assert!(!reports_leader("mode=raft node_id=1 role=leader term=3", 1));
 }
 
 #[test]
