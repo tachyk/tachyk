@@ -81,6 +81,8 @@ The API contract and cluster posture jobs in `defensive-security` start their lo
 
 The Raft transport tests in `crates/tachyk-cli/tests/raft_plaintext_default.rs` start their servers with port 0, so each server binds and retains an address chosen by the operating system. The mTLS cluster test in `crates/tachyk-cli/tests/raft_mtls_cli.rs` does the same for API listeners and uses the shared port allocator for Raft listeners, whose addresses must be known before startup. That cluster test retries only when startup fails because an address is already in use, for up to ten attempts.
 
+The Kubernetes API authentication tests in `crates/tachyk-cli/tests/k8s_http_auth_hardening.rs` and the doctor hardening tests in `crates/tachyk-cli/tests/doctor_hardening_e2e.rs` start `tachyk serve` with port 0 for both the native and Kubernetes API listeners. They read the bound Kubernetes API port from their own server output.
+
 ## Ephemeral Runner Controller
 
 The ephemeral runner controller lives in `infra/runner-controller/` and runs as a pure-Rust Cloudflare Worker compiled to WebAssembly (`tachyk-runner-controller`).
