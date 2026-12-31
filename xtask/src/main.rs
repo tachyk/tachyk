@@ -41,6 +41,7 @@ mod helm_matrix;
 mod hygiene;
 mod packages;
 mod scanreport;
+mod security_tests;
 mod terraform;
 
 use std::env;
@@ -49,7 +50,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo xtask <check|dco|hygiene [dir]|docs-check|docs-cli|changelog|ci-scope|api-auth-check|helm-matrix|terraform-manifest|dashboards-check|render-packages|packages-check|conformance-report|conformance-lab|upstream-cve-check|k8s-cve-check>";
+const USAGE: &str = "usage: cargo xtask <check|dco|hygiene [dir]|docs-check|docs-cli|changelog|ci-scope|api-auth-check|security-tests|helm-matrix|terraform-manifest|dashboards-check|render-packages|packages-check|conformance-report|conformance-lab|upstream-cve-check|k8s-cve-check>";
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -261,6 +262,7 @@ fn main() -> ExitCode {
         Some("packages-check") => packages::check(&root),
         Some("render-packages") => packages::render_packages(&root, &args[1..]),
         Some("api-auth-check") => apiauth::check(&args[1..]),
+        Some("security-tests") => security_tests::run(&root, &args[1..]),
         Some("upstream-cve-check") => cve_check::run(&root, &args[1..]),
         Some("k8s-cve-check") => {
             let mut forwarded = vec!["--upstream".to_string(), "kubernetes".to_string()];

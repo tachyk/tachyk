@@ -768,14 +768,51 @@ fn write_atomic_projected_tree(
 
 fn write_projected_file(path: &Path, contents: &[u8], mode: u32) -> Result<(), VolumeError> {
     if let Some(parent) = path.parent() {
+        reject_symlink_components(parent)?;
         fs::create_dir_all(parent)?;
+        reject_symlink_components(parent)?;
     }
-    if path.exists() {
-        // Ensure read-only secret files from a previous projection can be replaced cleanly.
-        let _ = set_file_mode(path, 0o600);
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            // Never write or chmod through a symlink planted in the volume directory.
+            fs::remove_file(path)?;
+        }
+        Ok(_) => {
+            // Ensure read-only secret files from a previous projection can be replaced cleanly.
+            let _ = set_file_mode(path, 0o600);
+        }
+        Err(_) => {}
     }
-    fs::write(path, contents)?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        file.write_all(contents)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, contents)?;
+    }
     set_file_mode(path, mode)?;
+    Ok(())
+}
+
+fn reject_symlink_components(path: &Path) -> Result<(), VolumeError> {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp.as_os_str());
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(VolumeError::PathTraversal(path.display().to_string()));
+        }
+    }
     Ok(())
 }
 
@@ -1024,6 +1061,46 @@ mod tests {
             .prepare_volume("pod-3", &bad_spec, &mount)
             .unwrap_err();
         assert!(matches!(err, VolumeError::PathTraversal(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cve_2017_1002102_secret_projection_does_not_follow_symlink_outside_volume() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempdir().unwrap();
+        let outside = tmp.path().join("outside-secret");
+        fs::write(&outside, b"original-outside").unwrap();
+        let mounter = VolumeMounter::new(tmp.path().join("vols"));
+        let mut data = BTreeMap::new();
+        data.insert("token".to_string(), b"projected".to_vec());
+        let spec = VolumeSpec {
+            name: "creds".to_string(),
+            source: VolumeSource::Secret {
+                secret_name: "api-secret".to_string(),
+                items: vec![],
+                default_mode: 0o644,
+                optional: false,
+                data,
+            },
+        };
+        let mount = VolumeMount {
+            name: "creds".to_string(),
+            mount_path: PathBuf::from("/var/run/secrets"),
+            sub_path: None,
+            read_only: true,
+        };
+        let prepared = mounter
+            .prepare_volume("pod-symlink", &spec, &mount)
+            .unwrap();
+        let projected = prepared.host_path.join("token");
+        let _ = fs::remove_file(&projected);
+        symlink(&outside, &projected).unwrap();
+        let _ = mounter.prepare_volume("pod-symlink", &spec, &mount);
+        let outside_after = fs::read(&outside).unwrap();
+        assert_eq!(
+            outside_after, b"original-outside",
+            "secret projection must not write through a symlink outside the volume"
+        );
     }
 
     #[test]
@@ -1326,6 +1403,26 @@ fn resolve_safe_subpath(volume_root: &Path, sub: &str) -> Result<PathBuf, Volume
         }
     }
     if cur.exists() {
+        #[cfg(target_os = "linux")]
+        {
+            // Kernel-enforced TOCTOU-free resolution via openat2(2) (Linux 5.6+):
+            // rejects symlinks, magic links, and any escape outside volume_root.
+            match tachyk_api::openat2_beneath(&canon_root, Path::new(sub), libc::O_PATH as u64) {
+                Ok(_fd) => {}
+                Err(err) if err.raw_os_error() == Some(libc::ENOSYS) => {}
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::EXDEV | libc::ELOOP | libc::EPERM | libc::EACCES)
+                    ) =>
+                {
+                    return Err(VolumeError::PathTraversal(format!(
+                        "subPath '{sub}' blocked by openat2 RESOLVE_BENEATH/NO_SYMLINKS: {err}"
+                    )));
+                }
+                Err(err) => return Err(VolumeError::Io(err)),
+            }
+        }
         let canon_target = fs::canonicalize(&cur)?;
         if !canon_target.starts_with(&canon_root) {
             return Err(VolumeError::PathTraversal(format!(

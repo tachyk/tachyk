@@ -17,6 +17,7 @@
 - **Built-in CA and certificate issuance (`rcgen`, no external `openssl`):**
   - `tachyk cert init --out <dir>`: generates cluster CA (`ca.crt`, `ca.key`), server cert (`server.crt`, `server.key`), and default client certs (`admin`, `viewer`).
   - `tachyk cert issue --ca-dir <dir> --cn <subject> [--role <role>] --out <dir>`: signs client/node certificates with the cluster CA.
+  - Both commands write private keys with mode `0600` and certificates with mode `0644` or more restrictive permissions, independently of the process umask.
 
 ### 2.1 Automatic mTLS Certificate Rotation (`tachyk-security/src/rotation.rs`)
 
@@ -76,6 +77,10 @@ The server ignores `X-Remote-User` and `X-Remote-Group` by default. `--k8s-trust
 - **Defensive security CI:** Every pull request and push to `main` that changes product files runs dependency auditing (`cargo-audit`, `cargo-deny`), a bounded `cargo-fuzz` smoke test, Schemathesis API contract fuzzing with a live unauthenticated-request rejection gate, RBAC, NetworkPolicy, Seccomp-BPF, Landlock, and mTLS regression tests, and Kubescape and kube-bench posture scans. See [Defensive Security CI](defensive-security-ci.md).
 - **Read-only UKI appliance:** For hardened immutable node deployments, see [appliance/README.md](../appliance/README.md) (`tachyk OS` UEFI Secure Boot UKI + `EROFS`/`composefs`/`fs-verity` + TPM 2.0 PCR 7/11).
 
+## CVE coverage gate
+
+`cargo xtask upstream-cve-check` checks the coverage files under `security/cve-coverage/`. Every non-Kubernetes advisory must have a recorded per-advisory assessment, and every protected Kubernetes CVE must reference a regression test named after that CVE. See [Security Policy](../SECURITY.md#kubernetes-and-upstream-cve-coverage) and [Defensive Security CI](defensive-security-ci.md#upstream-cve-coverage).
+
 ## 7. CLI Flags
 
 - `tachyk serve ... [--tls-cert <p> --tls-key <p> --tls-client-ca <p>] [--k8s-http <addr>] [--rbac] [--k8s-token <token=user>] [--audit-log <p>]`
@@ -120,3 +125,7 @@ For isolated Cells, pass `--cell <name>` to `tachyk cert rotate-ca start|status|
 Verification: in a test rotation on a 3-node mTLS cluster under load, 34 requests completed with 0 errors. CI for this change ran 860 tests with 0 failures (7 ignored).
 
 Terraform and OpenTofu: on clusters deployed with [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk), CA rotation is a manual operation and adds no module variables. Run it on a control-plane node that holds the local CA key. If the module supplies its own certificates through `tls_ca_pem`, `tls_server_cert_pem`, and `tls_client_cert_pem`, update those values as well so that new nodes receive the current certificates.
+
+## Linux kernel security and host firewall
+
+`tachyk serve` and `tachyk agent` support `--strict-kernel` and `--apply-kernel-sysctls`. The `io_uring` WAL backend is off by default. `tachyk serve --host-firewall` enables the default-deny nftables host firewall. See [Linux Kernel Security Hardening](kernel-security.md).

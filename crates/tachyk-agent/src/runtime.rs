@@ -85,9 +85,10 @@ pub struct RuntimeCapabilities {
 impl RuntimeCapabilities {
     /// Probes host container/isolation capabilities non-fatally. Never panics or requires root.
     pub fn probe() -> Self {
-        let oci_binary = find_in_path("crun")
-            .map(|p| ("crun".to_string(), p))
-            .or_else(|| find_in_path("runc").map(|p| ("runc".to_string(), p)));
+        // Do not fall back to a host runc binary. tachyk ships crun in the appliance
+        // and otherwise uses its built-in namespace runtime, so unpinned runc CVEs
+        // are not executed by the agent.
+        let oci_binary = find_in_path("crun").map(|p| ("crun".to_string(), p));
 
         #[cfg(target_os = "linux")]
         let (linux_user_pid_ns, linux_uts_ipc_ns) = {
@@ -1485,6 +1486,51 @@ fn linux_ns_setup_pre_exec(
         ) != 0
         {
             return Err(last_errno());
+        }
+        // Best-effort OCI-standard masked /proc and /sys paths to prevent host info leaks
+        // inside the container mount namespace.
+        let masked_files: &[&std::ffi::CStr] = &[
+            c"/proc/kcore",
+            c"/proc/keys",
+            c"/proc/latency_stats",
+            c"/proc/timer_list",
+            c"/proc/sched_debug",
+            c"/proc/scsi",
+        ];
+        for path in masked_files {
+            let _ = mount(
+                c"/dev/null".as_ptr(),
+                path.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND,
+                std::ptr::null(),
+            );
+        }
+        let readonly_paths: &[&std::ffi::CStr] = &[
+            c"/proc/bus",
+            c"/proc/fs",
+            c"/proc/irq",
+            c"/proc/sys",
+            c"/proc/sysrq-trigger",
+            c"/sys/firmware",
+        ];
+        for path in readonly_paths {
+            if mount(
+                path.as_ptr(),
+                path.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND | libc::MS_REC,
+                std::ptr::null(),
+            ) == 0
+            {
+                let _ = mount(
+                    std::ptr::null(),
+                    path.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_REC,
+                    std::ptr::null(),
+                );
+            }
         }
         for m in &mounts {
             if m.tmpfs {

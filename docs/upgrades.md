@@ -2,9 +2,16 @@
 
 `tachyk upgrade` performs deterministic, zero-downtime rolling upgrades across control-plane (Raft HA or single-node) and worker nodes with operational pre-flight verification, Cell-aware suspension, SHA-256 artifact verification, atomic staged binary swaps, worker cordon/drain/uncordon, and automatic rollback if any node fails health or quorum checks.
 
+## Changes when upgrading to v0.6.0
+
+- **Breaking: `io_uring` is off by default.** The WAL uses `pwrite+fdatasync` after the upgrade. To keep the previous backend, start the server with `--enable-io-uring` or set `TACHYK_ENABLE_IO_URING=true` (Terraform: `enable_io_uring = true`). `--disable-io-uring` remains accepted.
+- **Breaking when enabled: host firewall.** `tachyk serve --host-firewall` installs a default-deny inbound nftables firewall. It is off unless enabled. Before enabling it, verify the SSH port and add any new joining nodes and other clients to `--host-firewall-peers`. See [Host Firewall](kernel-security.md#host-firewall).
+
 ## Breaking security defaults
 
 Before upgrading to v0.6.0 or a newer development build from main, check workloads against the new defaults: Pod Security Admission `restricted`, `hostUsers: false` where supported, and audit logging enabled. Migration options are listed in [Secure Product Defaults](security/secure-defaults.md#breaking-changes-when-upgrading).
+
+The mTLS API listener also renews its serving certificate automatically when the cluster CA private key is available. See [Short-Lived Credentials and Join Tokens](security/short-lived-credentials.md).
 
 ## Recorded live upgrade
 

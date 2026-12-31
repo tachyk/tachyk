@@ -16,7 +16,7 @@ flowchart TD
     sched["Scheduler and controllers"] <-->|Watch and write state| store
     agent["Node agent (tachyk-agent)"] <-->|Binary protocol| bin
     net["Networking (tachyk-net)"] <-->|Watch services and pods| bin
-    agent -->|crun / runc, network namespaces| pods["Pods"]
+    agent -->|crun, network namespaces| pods["Pods"]
     net --> pods
 ```
 
@@ -41,8 +41,9 @@ flowchart TD
 
 The store keeps current state and MVCC history in memory and notifies watchers
 of changes. A background writer appends changes to the WAL in batches and
-periodically writes snapshots. On Linux it first tries `io_uring` with
-`SQPOLL`, then plain `io_uring`, and finally `pwrite` with `fdatasync`.
+periodically writes snapshots. By default it uses `pwrite` with `fdatasync`.
+With `--enable-io-uring` on Linux, it first tries `io_uring` with `SQPOLL`,
+then plain `io_uring`, and falls back to `pwrite` with `fdatasync`.
 See [Store and WAL](store-and-wal.md), [Secrets Encryption](secrets-encryption.md),
 [Backup and Restore](backup-restore.md), and [Migrations](migrations.md).
 
@@ -60,7 +61,7 @@ linearizable reads while it holds a quorum lease. Members change with
   not send requests to the scheduler for individual workloads.
   See [Scheduler](scheduler.md).
 - Each node agent watches pods through the binary API, runs the pods assigned
-  to its node with `crun` or `runc` (or a fallback runtime), and reports
+  to its node with `crun` (or a fallback runtime), and reports
   status back through the same API. See [Node Agent](node-agent.md).
 - Pod networking uses per-pod Linux network namespaces, a host bridge, and
   optional VXLAN or WireGuard overlays. External CNI plugins are also
