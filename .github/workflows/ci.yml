@@ -19,7 +19,7 @@ jobs:
   check:
     # Untrusted pull_request workflows run on ephemeral per-job Hetzner VMs
     # so they never execute on persistent self-hosted release hosts.
-    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }}
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     steps:
       - name: Harden runner egress (GitHub-hosted PR runners)
         if: runner.environment == 'github-hosted'
@@ -80,7 +80,7 @@ jobs:
   dco:
     if: github.event_name == 'pull_request'
     # pull_request-only job: always run on a disposable per-job Hetzner VM.
-    runs-on: [self-hosted, Linux, X64, hetzner, tachyk-ephemeral]
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk-ephemeral] # zizmor: ignore[self-hosted-runner]
     steps:
       - name: Harden runner egress
         if: runner.environment == 'github-hosted'
@@ -120,7 +120,7 @@ jobs:
           cargo xtask dco --range "$BASE_SHA..$HEAD_SHA" "${opts[@]}"
 
   cargo-vet:
-    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }}
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Isolate Cargo home

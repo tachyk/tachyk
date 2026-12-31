@@ -474,6 +474,16 @@ pub struct LandlockPolicy {
     pub ro_paths: Vec<PathBuf>,
     /// Directories or files allowed for full read-write access (WAL, data dir, sockets, tmp).
     pub rw_paths: Vec<PathBuf>,
+    /// When true (ABI v4+, Linux 6.7+), restrict TCP `bind(2)` and `connect(2)` to the
+    /// explicit port allowlists below; all other TCP ports are denied by the kernel.
+    pub restrict_network: bool,
+    /// Allowed TCP bind ports when `restrict_network` is enabled.
+    pub allowed_tcp_bind_ports: Vec<u16>,
+    /// Allowed TCP outbound connect ports when `restrict_network` is enabled.
+    pub allowed_tcp_connect_ports: Vec<u16>,
+    /// When true (ABI v6+, Linux 6.12+), scope abstract UNIX sockets and signals
+    /// (`LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL`).
+    pub scope_ipc: bool,
 }
 
 impl LandlockPolicy {
@@ -495,7 +505,14 @@ impl LandlockPolicy {
 
         let mut rw_paths = vec![data_dir];
         rw_paths.extend(extra_rw);
-        Self { ro_paths, rw_paths }
+        Self {
+            ro_paths,
+            rw_paths,
+            restrict_network: false,
+            allowed_tcp_bind_ports: Vec::new(),
+            allowed_tcp_connect_ports: Vec::new(),
+            scope_ipc: true,
+        }
     }
 
     /// Builds a default Landlock policy for `tachyk agent`, allowing read-write access
@@ -514,7 +531,14 @@ impl LandlockPolicy {
 
         let mut rw_paths = vec![work_dir];
         rw_paths.extend(extra_rw);
-        Self { ro_paths, rw_paths }
+        Self {
+            ro_paths,
+            rw_paths,
+            restrict_network: false,
+            allowed_tcp_bind_ports: Vec::new(),
+            allowed_tcp_connect_ports: Vec::new(),
+            scope_ipc: true,
+        }
     }
 
     /// Builds a strict per-workload Landlock policy for spawned pod processes.
@@ -566,7 +590,32 @@ impl LandlockPolicy {
         rw_paths.push(PathBuf::from("/dev/random"));
         rw_paths.extend(extra_rw);
 
-        Self { ro_paths, rw_paths }
+        Self {
+            ro_paths,
+            rw_paths,
+            restrict_network: false,
+            allowed_tcp_bind_ports: Vec::new(),
+            allowed_tcp_connect_ports: Vec::new(),
+            scope_ipc: true,
+        }
+    }
+
+    /// Enables Landlock ABI v4+ TCP network port filtering (`BIND_TCP` / `CONNECT_TCP`).
+    pub fn with_network_ports(
+        mut self,
+        allowed_tcp_bind_ports: Vec<u16>,
+        allowed_tcp_connect_ports: Vec<u16>,
+    ) -> Self {
+        self.restrict_network = true;
+        self.allowed_tcp_bind_ports = allowed_tcp_bind_ports;
+        self.allowed_tcp_connect_ports = allowed_tcp_connect_ports;
+        self
+    }
+
+    /// Controls Landlock ABI v6+ IPC scoping (abstract UNIX sockets and signals).
+    pub fn with_ipc_scoping(mut self, scope_ipc: bool) -> Self {
+        self.scope_ipc = scope_ipc;
+        self
     }
 }
 
@@ -780,7 +829,25 @@ pub unsafe fn apply_workload_process_hardening_pre_exec(
             let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
         }
     }
+    // Best-effort PR_SET_MDWE (Linux 6.3+): deny writable+executable mappings.
+    // SAFETY: Async-signal-safe prctl with scalar arguments; ignored on <6.3 kernels.
+    unsafe {
+        const PR_SET_MDWE: libc::c_int = 65;
+        const PR_MDWE_REFUSE_EXEC_GAIN: libc::c_ulong = 1 << 0;
+        let _ = libc::prctl(PR_SET_MDWE, PR_MDWE_REFUSE_EXEC_GAIN, 0, 0, 0);
+    }
     if drop_bounding_caps {
+        // Clear ambient capabilities and lock securebits before dropping bounding caps.
+        // SAFETY: Async-signal-safe prctl calls.
+        unsafe {
+            const PR_CAP_AMBIENT: libc::c_int = 47;
+            const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
+            const PR_SET_SECUREBITS: libc::c_int = 28;
+            const LOCKED_SECUREBITS: libc::c_ulong =
+                (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5);
+            let _ = libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+            let _ = libc::prctl(PR_SET_SECUREBITS, LOCKED_SECUREBITS, 0, 0, 0);
+        }
         for &cap in WORKLOAD_DROPPED_CAPS {
             // SAFETY: Async-signal-safe prctl; EPERM is expected and harmless when unprivileged.
             unsafe {
@@ -799,6 +866,13 @@ fn create_and_populate_landlock_ruleset(
 
     // Landlock UAPI constants from <linux/landlock.h>.
     const LANDLOCK_RULE_PATH_BENEATH: libc::c_uint = 1;
+    const LANDLOCK_RULE_NET_PORT: libc::c_uint = 2;
+    // ABI v4+ network rights
+    const NET_BIND_TCP: u64 = 1 << 0;
+    const NET_CONNECT_TCP: u64 = 1 << 1;
+    // ABI v6+ IPC scoping
+    const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+    const SCOPE_SIGNAL: u64 = 1 << 1;
 
     const FS_EXECUTE: u64 = 1 << 0;
     const FS_WRITE_FILE: u64 = 1 << 1;
@@ -823,12 +897,20 @@ fn create_and_populate_landlock_ruleset(
     #[repr(C)]
     struct LandlockRulesetAttr {
         handled_access_fs: u64,
+        handled_access_net: u64,
+        scoped: u64,
     }
 
     #[repr(C, packed)]
     struct LandlockPathBeneathAttr {
         allowed_access: u64,
         parent_fd: i32,
+    }
+
+    #[repr(C)]
+    struct LandlockNetPortAttr {
+        allowed_access: u64,
+        port: u64,
     }
 
     let abi_version = probe_landlock_abi_version();
@@ -865,15 +947,35 @@ fn create_and_populate_landlock_ruleset(
     let rw_file_access =
         (FS_EXECUTE | FS_READ_FILE | FS_WRITE_FILE | FS_TRUNCATE | FS_IOCTL_DEV) & handled_fs;
 
+    let handled_net: u64 = if abi_version >= 4 && policy.restrict_network {
+        NET_BIND_TCP | NET_CONNECT_TCP
+    } else {
+        0
+    };
+    let scoped: u64 = if abi_version >= 6 && policy.scope_ipc {
+        SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL
+    } else {
+        0
+    };
     let attr = LandlockRulesetAttr {
         handled_access_fs: handled_fs,
+        handled_access_net: handled_net,
+        scoped,
     };
-    // SAFETY: `attr` is a valid LandlockRulesetAttr struct matching the kernel ABI.
+    // Kernel ABI requires passing only the prefix size supported by the running ABI.
+    let attr_size: usize = if abi_version >= 6 {
+        24
+    } else if abi_version >= 4 {
+        16
+    } else {
+        8
+    };
+    // SAFETY: `attr` is a valid LandlockRulesetAttr prefix of `attr_size` bytes matching the kernel ABI.
     let ruleset_fd = unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
             (&raw const attr).cast::<libc::c_void>(),
-            std::mem::size_of::<LandlockRulesetAttr>(),
+            attr_size,
             0u32,
         )
     };
@@ -936,6 +1038,47 @@ fn create_and_populate_landlock_ruleset(
     }
     for p in &policy.rw_paths {
         add_path_rule(p, true);
+    }
+
+    if handled_net != 0 {
+        for &port in &policy.allowed_tcp_bind_ports {
+            let rule = LandlockNetPortAttr {
+                allowed_access: NET_BIND_TCP,
+                port: u64::from(port),
+            };
+            // SAFETY: `ruleset_fd` is valid and `rule` matches struct landlock_net_port_attr.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_landlock_add_rule,
+                    ruleset_fd,
+                    LANDLOCK_RULE_NET_PORT,
+                    (&raw const rule).cast::<libc::c_void>(),
+                    0u32,
+                )
+            };
+            if rc == 0 {
+                rules_added += 1;
+            }
+        }
+        for &port in &policy.allowed_tcp_connect_ports {
+            let rule = LandlockNetPortAttr {
+                allowed_access: NET_CONNECT_TCP,
+                port: u64::from(port),
+            };
+            // SAFETY: `ruleset_fd` is valid and `rule` matches struct landlock_net_port_attr.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_landlock_add_rule,
+                    ruleset_fd,
+                    LANDLOCK_RULE_NET_PORT,
+                    (&raw const rule).cast::<libc::c_void>(),
+                    0u32,
+                )
+            };
+            if rc == 0 {
+                rules_added += 1;
+            }
+        }
     }
 
     Ok((ruleset_fd, abi_version, rules_added, skipped_paths))
@@ -1039,6 +1182,7 @@ mod landlock_tests {
         let policy = LandlockPolicy {
             ro_paths: vec![],
             rw_paths: vec![allowed_rw.path().to_path_buf()],
+            ..Default::default()
         };
         let prepared = prepare_landlock_ruleset(&policy).expect("prepare ruleset");
         assert!(prepared.abi_version() >= 1);
@@ -1086,6 +1230,7 @@ mod landlock_tests {
         let policy = LandlockPolicy {
             ro_paths: vec![allowed_ro.path().to_path_buf()],
             rw_paths: vec![allowed_rw.path().to_path_buf()],
+            ..Default::default()
         };
         let rw_path = allowed_rw.path().join("wal.log");
 

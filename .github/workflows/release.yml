@@ -56,7 +56,8 @@ jobs:
       - name: deterministic release build
         run: |
           set -euo pipefail
-          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
           export CARGO_INCREMENTAL=0
           export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
           cargo zigbuild --release --locked --target ${{ matrix.target }}.2.36 -p tachyk-cli
@@ -203,7 +204,13 @@ jobs:
           security unlock-keychain -p "$kcpass" "$kc"
           security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$kc"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpass" "$kc" >/dev/null
-          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          existing_keychains=()
+          while IFS= read -r kc_line; do
+            kc_line="${kc_line//\"/}"
+            kc_line="${kc_line#"${kc_line%%[![:space:]]*}"}"
+            [ -n "$kc_line" ] && existing_keychains+=("$kc_line")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$kc" "${existing_keychains[@]}"
           rm -f "$RUNNER_TEMP/cert.p12"
       - name: codesign and notarize
         if: env.HAS_APPLE_CERT == 'true'

@@ -6,6 +6,7 @@ pub mod ebpf_lb;
 pub mod ebpf_policy;
 pub mod gateway;
 pub mod gateway_proxy;
+pub mod host_firewall;
 pub mod model;
 pub mod mtu;
 pub mod netlink;
@@ -67,6 +68,11 @@ pub use gateway::{
 pub use gateway_proxy::{
     GatewayMetrics, GatewayProxyConfig, GatewayProxyState, build_gateway_tls_config,
     render_global_prometheus, serve_gateway_proxy, serve_gateway_proxy_on_listeners,
+};
+pub use host_firewall::{
+    HOST_FIREWALL_TABLE, HostFirewallConfig, apply_host_firewall, cluster_peer_set,
+    remove_host_firewall, render_cluster_peers_update, render_host_firewall_nftables_rules,
+    update_cluster_peers,
 };
 pub use model::{
     AlignedAtomicUsize, EndpointTarget, LbPolicy, NetModelError, SERVICES_PREFIX, Service,

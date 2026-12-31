@@ -49,8 +49,6 @@ jobs:
         with:
           toolchain: 1.100.1
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
       - name: Resolve the tested commit and version
         id: meta
         run: |
@@ -58,7 +56,7 @@ jobs:
             echo "STATE_DIR=${RUNNER_TEMP}/conformance-lab-${RUN_KEY}"
             echo "RESULTS_DIR=${RUNNER_TEMP}/conformance-results-${RUN_KEY}"
           } >> "$GITHUB_ENV"
-          if [ "${{ github.ref_type }}" = "tag" ]; then
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             commit="$(git rev-list -n 1 "$GITHUB_SHA")"
             version="${GITHUB_REF_NAME}"
             trigger="release"
@@ -67,7 +65,7 @@ jobs:
             git checkout --detach origin/main
             commit="$(git rev-parse HEAD)"
             version="development build ($(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "tachyk-cli") | .version'))"
-            trigger="${{ github.event_name }}"
+            trigger="${GITHUB_EVENT_NAME}"
           fi
           {
             echo "commit=$commit"

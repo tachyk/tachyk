@@ -1,0 +1,17 @@
+rules:
+  - id: tachyk-no-disabled-tls-verification
+    message: >-
+      TLS certificate verification must not be disabled in production code.
+      Remove danger_accept_invalid_certs or gate it strictly inside test
+      modules.
+    severity: ERROR
+    languages: [rust]
+    pattern-either:
+      - pattern: $CLIENT.danger_accept_invalid_certs(true)
+      - pattern: $CLIENT.danger_accept_invalid_hostnames(true)
+    paths:
+      exclude:
+        - "**/tests/**"
+        - "**/*_test.rs"
+        - "**/*_tests.rs"
+        - "**/tests.rs"

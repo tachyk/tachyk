@@ -19,7 +19,7 @@ Roadmap items are goals, not release commitments. Dates and scope can change. Pe
 
 ## 1. Linux kernel performance and security
 
-`tachyk` already relies on several Linux kernel features: an `io_uring` write-ahead log (`SQPOLL`, registered buffers, `DEFER_TASKRUN`, `RWF_DSYNC`), `SO_REUSEPORT`, `TCP_NODELAY`, per-pod `overlayfs`, cgroup v2 sampling, and `MADV_HUGEPAGE`. The phases below extend that baseline. Every feature is probed at startup and falls back to the current behavior when the kernel, capabilities, or configuration do not support it. See [Linux Kernel Tuning](docs/kernel-tuning.md) for the current baseline.
+`tachyk` already relies on several Linux kernel features: a write-ahead log using `pwrite+fdatasync` by default with optional `io_uring` (`SQPOLL`, registered buffers, `DEFER_TASKRUN`, `RWF_DSYNC`), `SO_REUSEPORT`, `TCP_NODELAY`, per-pod `overlayfs`, cgroup v2 sampling, and `MADV_HUGEPAGE`. The phases below extend that baseline. Every feature is probed at startup and falls back to the current behavior when the kernel, capabilities, or configuration do not support it. See [Linux Kernel Tuning](docs/kernel-tuning.md) for the current baseline.
 
 ### Phase 1: Quick wins
 
@@ -118,6 +118,7 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 | SIEM audit log streaming | Kubernetes `audit.k8s.io/v1` policy engine, automatic Secret/token redaction, non-blocking bounded batch dispatcher, and pure-Rust Webhook, OpenTelemetry OTLP/HTTP JSON, and S3 SigV4 JSONL sinks with Prometheus metrics. See [SIEM Audit Log Streaming](docs/audit-streaming.md). | Shipped |
 | Zero-config NVIDIA CDI & GPU scheduling | Pure-Rust CDI JSON/YAML parser, host NVIDIA GPU auto-detection, MIG profile discovery, GPU time-slicing (`--gpu-time-slicing-replicas`), `nvidia.com/gpu` scheduling & exhaustion enforcement, OCI `config.json` device/mount/hook/env injection, and Prometheus GPU gauges. See [Zero-Config NVIDIA CDI & GPU Scheduling](docs/gpu.md). | Shipped |
 | OIDC / SSO for `kubectl` and Kubernetes API | Pure-Rust OIDC Discovery, JWKS caching with rate-limited live key rotation, `RS256`/`ES256`/`EdDSA` JWT verification, and Kubernetes RBAC User/Group claim mapping (`--oidc-*`). See [OIDC / SSO Authentication](docs/oidc-sso.md). | Shipped |
+| Linux kernel security hardening | Landlock ABI v4/v6 (FS, TCP network, IPC scoping), `PR_SET_MDWE`, ambient capability drop + locked securebits, `openat2` `RESOLVE_BENEATH` for volume `subPath`, masked `/proc` paths, KSPP sysctl verifier/applier (`--apply-kernel-sysctls`), `--strict-kernel` gate, `tachyk doctor` kernel security inventory, `io_uring` default-off, and the optional nftables host firewall (`--host-firewall`) ([docs/kernel-security.md](docs/kernel-security.md)). | Shipped |
 
 ## 4. Networking and node connectivity
 
@@ -140,4 +141,4 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 
 Proposals and bug reports go to [GitHub Issues](https://github.com/tachyk/tachyk/issues). See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
-- Automated Kubernetes and upstream CVE coverage gate (`cargo xtask upstream-cve-check`, `security/cve-coverage/`, daily feed/Trivy workflow with checksum- and signature-verified Trivy, and `tachyk doctor` Linux kernel subsystem CVE baseline)
+- Automated Kubernetes and upstream CVE coverage gate (`cargo xtask upstream-cve-check`, `security/cve-coverage/`, required per-advisory upstream assessments, daily feed/Trivy workflow with checksum- and signature-verified Trivy, and `tachyk doctor` Linux kernel subsystem CVE baseline)

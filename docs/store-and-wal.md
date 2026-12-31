@@ -3,7 +3,7 @@
 ## 1. Overview & Target Metrics
 
 - **`tachyk-store`:** 100% RAM-resident, 64-shard MVCC key-value and resource store with segmented prefix indexing, prefix-routed watch streams, and 2 MiB hugepage staging buffers.
-- **`tachyk-wal`:** Binary, CRC32-protected write-ahead log with a background group-commit `io_uring` writer, atomic snapshots, crash recovery with torn-tail truncation, and S3-compatible Point-in-Time Recovery (PITR) backups.
+- **`tachyk-wal`:** Binary, CRC32-protected write-ahead log with a background group-commit writer (`pwrite+fdatasync` by default, optional `io_uring`), atomic snapshots, crash recovery with torn-tail truncation, and S3-compatible Point-in-Time Recovery (PITR) backups.
 - **Target latency:** In-memory `get` p50 < 1 µs, hot-path `put` p50 < 5 µs, durable group-committed `put` bound only by storage sync latency.
 
 ## 2. Sharded In-Memory MVCC Store (`tachyk-store`)
@@ -25,7 +25,8 @@
   - Hot-path `put`/`delete` never performs disk I/O; records are pushed onto a lock-free `crossbeam-channel` and drained in batches (up to `max_batch_bytes`) by a dedicated writer thread.
   - Waiters block asynchronously via `wait_durable(rev).await` (`tokio::sync::watch`) until the batch sync completes.
 - **`WalIoBackend` (`io_uring` + portable fallback):**
-  - Probes `IoUringSqpoll` (`IORING_SETUP_SQPOLL`), then `IoUring` (with `IORING_SETUP_DEFER_TASKRUN` on Linux 6.1+), then `PwriteFdatasync`.
+  - Uses `PwriteFdatasync` by default (`WalConfig::enable_io_uring = false`). Only `--enable-io-uring` (`TACHYK_ENABLE_IO_URING=true`) or an equivalent library configuration opts in to `io_uring`; see [Linux Kernel Security Hardening](kernel-security.md).
+  - When opted in, probes `IoUringSqpoll` (`IORING_SETUP_SQPOLL`), then `IoUring` (with `IORING_SETUP_DEFER_TASKRUN` on Linux 6.1+), then `PwriteFdatasync`.
   - Uses pre-zeroed, `fallocate`-extended WAL segments, 1 MiB page-aligned registered buffers (`AlignedBuffer`, `IORING_OP_WRITE_FIXED`), linked `IORING_OP_FSYNC` (`IORING_FSYNC_DATASYNC`) SQEs, sector-aligned `O_DIRECT` (`DIRECT_IO_ALIGN = 4096`) with automatic buffered fallback, and runtime-probed `RWF_DSYNC`, `RWF_DONTCACHE`, and `RWF_ATOMIC` (`statx STATX_WRITE_ATOMIC`) reported via `WalKernelCaps`.
 - **Snapshots & crash recovery:**
   - Atomic binary snapshots (`b"TKSN"` header + payload CRC32) written via `snapshot.tmp -> sync_all -> rename -> dir sync_all`, followed by WAL compaction.
