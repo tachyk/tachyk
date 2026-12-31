@@ -40,6 +40,8 @@ Artifact columns:
 
 Pending security changes: Raft mTLS is currently enabled by configuring TLS on the server; when the change that makes Raft mTLS the default lands, update every artifact in the Raft row in the same pull request. For installation, the approved target is to download the signed release installer and verify release signatures with Cosign by default. Use the install path row whenever that path changes, including when the published release catches up with the current source.
 
+- CI runner pool or workflow runner label changes: update `docs/ci-runners.md`, `SECURITY.md`, `CONTRIBUTING.md`, and `infra/runner-controller/README.md`.
+
 When linking a new documentation page from the README, put it under the task that readers use it for: Get started, Operate, Secure, Extend, or Reference.
 
 ## Recording a published release
