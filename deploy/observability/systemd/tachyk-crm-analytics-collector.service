@@ -1,0 +1,25 @@
+[Unit]
+Description=tachyk CRM Cloudflare Analytics Collector
+After=network-online.target victoriametrics.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=tachyk-collector
+Group=tachyk-collector
+EnvironmentFile=/etc/tachyk-metrics/crm-collector.env
+ExecStart=/usr/local/bin/tachyk-dev-metrics dev-metrics crm-analytics
+TimeoutStartSec=120
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077

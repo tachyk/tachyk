@@ -1,0 +1,458 @@
+{
+  "folderUid": "tachyk-quality-releases",
+  "overwrite": true,
+  "dashboard": {
+    "id": null,
+    "uid": "tachyk-quality-releases",
+    "title": "Quality & Releases",
+    "description": "Internal Kubernetes conformance run history (from docs/conformance-history.json), published releases, Cosign signature coverage, and release archive sizes.",
+    "tags": [
+      "tachyk",
+      "engineering"
+    ],
+    "timezone": "browser",
+    "schemaVersion": 39,
+    "version": 2,
+    "refresh": "5m",
+    "time": {
+      "from": "now-30d",
+      "to": "now"
+    },
+    "editable": true,
+    "panels": [
+      {
+        "id": 1,
+        "type": "stat",
+        "title": "Published Releases",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 0,
+          "w": 6,
+          "h": 4
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "auto",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "color": {
+              "mode": "thresholds"
+            },
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                {
+                  "color": "green",
+                  "value": null
+                }
+              ]
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_releases_total{repo=\"tachyk\"}[24h]))",
+            "legendFormat": "__auto",
+            "refId": "A",
+            "instant": true
+          }
+        ]
+      },
+      {
+        "id": 2,
+        "type": "stat",
+        "title": "Signed Releases (Cosign)",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 6,
+          "y": 0,
+          "w": 6,
+          "h": 4
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "auto",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "color": {
+              "mode": "thresholds"
+            },
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                {
+                  "color": "green",
+                  "value": null
+                }
+              ]
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "sum(last_over_time(tachyk_release_signed[90d]))",
+            "legendFormat": "__auto",
+            "refId": "A",
+            "instant": true
+          }
+        ]
+      },
+      {
+        "id": 3,
+        "type": "stat",
+        "title": "Latest Conformance Passed",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 12,
+          "y": 0,
+          "w": 6,
+          "h": 4
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "auto",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "color": {
+              "mode": "thresholds"
+            },
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                {
+                  "color": "green",
+                  "value": null
+                }
+              ]
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_conformance_tests{outcome=\"passed\"}[90d]))",
+            "legendFormat": "__auto",
+            "refId": "A",
+            "instant": true
+          }
+        ]
+      },
+      {
+        "id": 4,
+        "type": "stat",
+        "title": "Latest Conformance Total",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 18,
+          "y": 0,
+          "w": 6,
+          "h": 4
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "auto",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "color": {
+              "mode": "thresholds"
+            },
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                {
+                  "color": "green",
+                  "value": null
+                }
+              ]
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_conformance_tests{outcome=\"total\"}[90d]))",
+            "legendFormat": "__auto",
+            "refId": "A",
+            "instant": true
+          }
+        ]
+      },
+      {
+        "id": 5,
+        "type": "timeseries",
+        "title": "Kubernetes Conformance History (Internal)",
+        "description": "Internal history from docs/conformance-history.json. Public websites display only full passes (467/467).",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 4,
+          "w": 12,
+          "h": 8
+        },
+        "options": {
+          "tooltip": {
+            "mode": "multi",
+            "sort": "desc"
+          },
+          "legend": {
+            "displayMode": "list",
+            "placement": "bottom",
+            "calcs": [
+              "lastNotNull",
+              "max"
+            ]
+          }
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "min": 0,
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "smooth",
+              "lineWidth": 2,
+              "fillOpacity": 15,
+              "showPoints": "auto",
+              "pointSize": 5,
+              "spanNulls": true,
+              "stacking": {
+                "mode": "none",
+                "group": "A"
+              }
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "tachyk_conformance_tests{outcome=\"passed\"}",
+            "legendFormat": "Passed ({{version}})",
+            "refId": "A"
+          },
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "tachyk_conformance_tests{outcome=\"failed\"}",
+            "legendFormat": "Failed ({{version}})",
+            "refId": "B"
+          }
+        ]
+      },
+      {
+        "id": 6,
+        "type": "timeseries",
+        "title": "Release Signing Status by Tag",
+        "description": "1 = Cosign signature/bundle present on GitHub Release.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 12,
+          "y": 4,
+          "w": 12,
+          "h": 8
+        },
+        "options": {
+          "tooltip": {
+            "mode": "multi",
+            "sort": "desc"
+          },
+          "legend": {
+            "displayMode": "list",
+            "placement": "bottom",
+            "calcs": [
+              "lastNotNull",
+              "max"
+            ]
+          }
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "min": 0,
+            "max": 1,
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "smooth",
+              "lineWidth": 2,
+              "fillOpacity": 15,
+              "showPoints": "auto",
+              "pointSize": 5,
+              "spanNulls": true,
+              "stacking": {
+                "mode": "none",
+                "group": "A"
+              }
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "tachyk_release_signed",
+            "legendFormat": "{{tag}}",
+            "refId": "A"
+          }
+        ]
+      },
+      {
+        "id": 7,
+        "type": "timeseries",
+        "title": "Release Archive Size Trend (linux-x86_64)",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 12,
+          "w": 24,
+          "h": 7
+        },
+        "options": {
+          "tooltip": {
+            "mode": "multi",
+            "sort": "desc"
+          },
+          "legend": {
+            "displayMode": "list",
+            "placement": "bottom",
+            "calcs": [
+              "lastNotNull",
+              "max"
+            ]
+          }
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "bytes",
+            "min": 0,
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "smooth",
+              "lineWidth": 2,
+              "fillOpacity": 15,
+              "showPoints": "auto",
+              "pointSize": 5,
+              "spanNulls": true,
+              "stacking": {
+                "mode": "none",
+                "group": "A"
+              }
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "tachyk_release_binary_size_bytes",
+            "legendFormat": "{{tag}}",
+            "refId": "A"
+          }
+        ]
+      }
+    ]
+  }
+}

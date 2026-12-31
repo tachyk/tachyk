@@ -68,3 +68,7 @@ not declared in the Rust sources under `crates/`. It also runs as part of
 `cargo xtask check`.
 
 See [Observability](../docs/observability.md) for the metric reference.
+
+## Internal development dashboards
+
+Separate private dashboards for development, CI runners, security, releases, costs, service availability, and CRM analytics are maintained in [`deploy/observability/dashboards/`](../deploy/observability/dashboards/). They are provisioned automatically by `.github/workflows/dev-metrics.yml`. See [Engineering and CI dashboards](../docs/observability.md#engineering-and-ci-dashboards).
