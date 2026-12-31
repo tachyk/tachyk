@@ -14,6 +14,7 @@ Status labels:
 - **Remaining**: part of a phase that has started, not merged yet.
 - **Planned**: not started.
 - **Gated**: only started when measurements show a real need.
+- **Target**: a measurable goal that has not been met yet.
 
 Roadmap items are goals, not release commitments. Dates and scope can change. Performance and security changes land only with tests and, where the change targets speed, a measured A/B comparison on the exact commit.
 
@@ -123,6 +124,7 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 | Zero-config NVIDIA CDI & GPU scheduling | Pure-Rust CDI JSON/YAML parser, host NVIDIA GPU auto-detection, MIG profile discovery, GPU time-slicing (`--gpu-time-slicing-replicas`), `nvidia.com/gpu` scheduling & exhaustion enforcement, OCI `config.json` device/mount/hook/env injection, and Prometheus GPU gauges. See [Zero-Config NVIDIA CDI & GPU Scheduling](docs/gpu.md). | Shipped |
 | OIDC / SSO for `kubectl` and Kubernetes API | Pure-Rust OIDC Discovery, JWKS caching with rate-limited live key rotation, `RS256`/`ES256`/`EdDSA` JWT verification, and Kubernetes RBAC User/Group claim mapping (`--oidc-*`). See [OIDC / SSO Authentication](docs/oidc-sso.md). | Shipped |
 | Linux kernel security hardening | Landlock ABI v4/v6 (FS, TCP network, IPC scoping), `PR_SET_MDWE`, ambient capability drop + locked securebits, `openat2` `RESOLVE_BENEATH` for volume `subPath`, masked `/proc` paths, KSPP sysctl verifier/applier (`--apply-kernel-sysctls`), `--strict-kernel` gate, `tachyk doctor` kernel security inventory, `io_uring` default-off, and the optional nftables host firewall (`--host-firewall`) ([docs/kernel-security.md](docs/kernel-security.md)). | Shipped |
+| Kubernetes and upstream CVE coverage gate | `cargo xtask upstream-cve-check`, `security/cve-coverage/`, required per-advisory upstream assessments, a daily feed and Trivy workflow with checksum- and signature-verified Trivy, and the `tachyk doctor` Linux kernel subsystem CVE baseline. | Shipped |
 
 ## 4. Networking and node connectivity
 
@@ -144,5 +146,3 @@ See [Store and WAL](docs/store-and-wal.md) and [Raft High Availability](docs/raf
 ## Contributing
 
 Proposals and bug reports go to [GitHub Issues](https://github.com/tachyk/tachyk/issues). See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
-
-- Automated Kubernetes and upstream CVE coverage gate (`cargo xtask upstream-cve-check`, `security/cve-coverage/`, required per-advisory upstream assessments, daily feed/Trivy workflow with checksum- and signature-verified Trivy, and `tachyk doctor` Linux kernel subsystem CVE baseline)
