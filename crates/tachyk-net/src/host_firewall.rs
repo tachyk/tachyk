@@ -231,6 +231,45 @@ pub fn cluster_peer_set(
     set.into_iter().collect()
 }
 
+/// Resolves the `nft` executable from PATH for the Landlock allowlist.
+pub fn host_firewall_landlock_paths() -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join("nft");
+            if candidate.is_file() {
+                if let Ok(canonical) = candidate.canonicalize() {
+                    paths.push(canonical);
+                }
+                paths.push(candidate);
+                break;
+            }
+        }
+    }
+    for p in [
+        "/lib",
+        "/lib64",
+        "/usr/lib",
+        "/usr/lib64",
+        "/etc/ld.so.cache",
+        "/etc/localtime",
+        "/etc/hosts",
+        "/etc/protocols",
+        "/usr/share/nftables",
+    ] {
+        let p = std::path::PathBuf::from(p);
+        if let Ok(canonical) = p.canonicalize() {
+            if !paths.contains(&canonical) {
+                paths.push(canonical);
+            }
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+    }
+    paths
+}
+
 #[cfg(test)]
 mod host_firewall_tests {
     use super::*;
@@ -352,43 +391,4 @@ mod host_firewall_tests {
         let rendered: Vec<String> = peers.iter().map(ToString::to_string).collect();
         assert_eq!(rendered, vec!["10.0.0.1", "10.0.0.2", "10.0.0.4"]);
     }
-}
-
-/// Resolves the `nft` executable from PATH for the Landlock allowlist.
-pub fn host_firewall_landlock_paths() -> Vec<std::path::PathBuf> {
-    let mut paths = Vec::new();
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let candidate = dir.join("nft");
-            if candidate.is_file() {
-                if let Ok(canonical) = candidate.canonicalize() {
-                    paths.push(canonical);
-                }
-                paths.push(candidate);
-                break;
-            }
-        }
-    }
-    for p in [
-        "/lib",
-        "/lib64",
-        "/usr/lib",
-        "/usr/lib64",
-        "/etc/ld.so.cache",
-        "/etc/localtime",
-        "/etc/hosts",
-        "/etc/protocols",
-        "/usr/share/nftables",
-    ] {
-        let p = std::path::PathBuf::from(p);
-        if let Ok(canonical) = p.canonicalize() {
-            if !paths.contains(&canonical) {
-                paths.push(canonical);
-            }
-            if !paths.contains(&p) {
-                paths.push(p);
-            }
-        }
-    }
-    paths
 }
