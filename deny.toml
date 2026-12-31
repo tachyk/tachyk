@@ -39,7 +39,10 @@ ignore = true
 [bans]
 multiple-versions = "warn"
 wildcards = "allow"
-deny = []
+deny = [
+ { crate = "sirocco", reason = "Pending supply-chain review; optional flate2 backend not needed by tachyk. flate2 stays on 1.1.x." },
+ { crate = "adler32furious", reason = "Pending supply-chain review; transitive dependency of sirocco, which tachyk does not use." },
+]
 
 [sources]
 unknown-registry = "deny"
