@@ -99,7 +99,7 @@ invalid JSON, unknown metrics, and duplicate uids.
 
 ## Engineering and CI dashboards
 
-Internal development dashboards live as JSON under `deploy/observability/dashboards/` and are provisioned into the private Grafana instance (`obs.tachyk.dev`, behind login) by `.github/workflows/dev-metrics.yml` on self-hosted Hetzner runners (`[self-hosted, Linux, X64, hetzner, tachyk]`, environment `observability`, protected `main` branch only):
+Internal development dashboards live as JSON under `deploy/observability/dashboards/` and are provisioned into the private Grafana instance (`obs.tachyk.dev`, behind login) by `.github/workflows/dev-metrics.yml` on self-hosted Hetzner runners (`[self-hosted, Linux, X64, hetzner, tachyk, tachyk-metrics-writer]`, environment `observability`, protected `main` branch only):
 
 - **Runner Load** (`deploy/observability/dashboards/runner-load.json`): 30-second live runner busy/idle state (`hetzner-1..8`, ephemeral `eph-*`), queue depth, queue wait time, ephemeral VM counts by architecture, and read-only Hetzner Cloud API host CPU, disk, and network metrics.
 - **CI & Runners** (`deploy/observability/dashboards/ci-runners.json`): workflow durations, historical queue wait times, conclusion rates, rerun counts, and self-hosted vs GitHub-hosted runner minutes.
@@ -116,7 +116,7 @@ The `Dev Metrics & Dashboards` workflow runs every 15 minutes, on changes to the
 
 These dashboards are private and must remain behind the Grafana login. Their JSON files contain no credentials. When adding a metric source, add or update the corresponding dashboard panels, any alert rules, and this page in the same pull request, as listed in the [documentation update matrix](maintenance/docs-update-matrix.md).
 
-The pure-Rust collector `cargo xtask dev-metrics` supports `runner-load [--daemon] [--interval-secs 30]`, `costs-uptime`, `crm-analytics`, `collect [--backfill-days 30]`, `provision-dashboards [--dir deploy/observability/dashboards]`, and `provision-alerts [--file deploy/observability/alerts/rules.json]`. Metrics are pushed over TLS with a pinned CA and separate write-only Basic Auth credentials to the dedicated `tachyk-metrics` VictoriaMetrics instance.
+The pure-Rust collector `cargo xtask dev-metrics` supports `runner-load [--daemon] [--interval-secs 30]`, `costs-uptime`, `crm-analytics`, `collect [--backfill-days 30]`, `provision-dashboards [--dir deploy/observability/dashboards]`, and `provision-alerts [--file deploy/observability/alerts/rules.json]`. Metrics are pushed over TLS with a pinned CA and separate write-only Basic Auth credentials to the dedicated `tachyk-metrics` VictoriaMetrics instance. Only the dedicated runners `hetzner-4` through `hetzner-8` carry the `tachyk-metrics-writer` label, and the `tachyk-metrics-fw` firewall allows HTTPS from their IP addresses and from `tachyk-obs`. Shared hosts cannot reach the metrics endpoint. When adding or replacing a dedicated runner for this workflow, add its IP address to the firewall and add the same label to the runner.
 
 ### CRM analytics from Cloudflare
 
@@ -135,7 +135,7 @@ The five-minute timer is defined in `deploy/observability/systemd/`. Its service
 
 ### GitHub API polling and credentials
 
-All GitHub REST requests from the collector pass through `xtask/src/github_cache.rs`. Each specific endpoint URL, including its query parameters, is requested at most once per minute; calls within that minute reuse the cached response. Billing and organization membership requests are cached for 15 minutes. The collector serializes GitHub requests across processes and leaves at least 250 milliseconds between requests.
+All GitHub REST requests from the collector pass through `xtask/src/github_cache.rs`. GitHub tokens are sent only to `https://api.github.com`; the public OpenSSF Scorecard API is queried without credentials. Each specific endpoint URL, including its query parameters, is requested at most once per minute; calls within that minute reuse the cached response. Billing and organization membership requests are cached for 15 minutes. The collector serializes GitHub requests across processes and leaves at least 250 milliseconds between requests.
 
 When a response has an ETag, the next request sends `If-None-Match`. A `304 Not Modified` response reuses the cached body. On HTTP 429 or a rate-limit HTTP 403, all GitHub requests pause with exponential backoff starting at one minute, up to one hour, or longer if `Retry-After` or `X-RateLimit-Reset` requires it. Other permission errors are cached for 15 minutes for the affected endpoint.
 
