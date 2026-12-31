@@ -70,7 +70,7 @@ same pinned compilers. The previous job's private Rustup home is removed when
 the runner starts its next isolated job. macOS release builds keep their
 existing setup.
 
-The CodeQL workflow installs the pinned Rust toolchain from `rust-toolchain.toml` before analyzing Rust, because the Rust extractor needs `cargo` to load the workspace even with `build-mode: none`. Ephemeral pull request VMs do not ship Rust, and the persistent runners do not reliably put `cargo` on `PATH`. After the analysis, the Rust job fails if no Rust file was extracted without error, so a broken extraction cannot pass as a successful scan.
+The CodeQL workflow installs the pinned Rust toolchain from `rust-toolchain.toml` before analyzing Rust, because the Rust extractor needs `cargo` to load the workspace even with `build-mode: none`. Ephemeral pull request VMs do not ship Rust, and the persistent runners do not reliably put `cargo` on `PATH`. A script step uses rustup from `PATH` or from the runner user's Cargo home. If neither provides a working rustup, the step downloads rustup 1.29.4 over HTTPS, verifies its pinned SHA-256 checksum, and installs job-private Rust proxies. The CodeQL checkout does not persist credentials. After the analysis, the Rust job fails if no Rust file was extracted without error, so a broken extraction cannot pass as a successful scan.
 
 ## Test Server Ports
 

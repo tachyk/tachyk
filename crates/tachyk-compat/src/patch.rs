@@ -123,6 +123,18 @@ fn is_replace_directive(val: &Value) -> bool {
 
 /// Kubernetes Strategic Merge Patch.
 pub(crate) fn apply_strategic_merge_patch(target: &mut Value, patch: &Value) {
+    apply_strategic_merge_patch_mode(target, patch, false);
+}
+
+/// Server-side apply merge. Lists whose items do not carry the strategic merge
+/// key (for example a toleration with `operator: Exists` and no `key`) are
+/// atomic under Kubernetes server-side apply, so the applied list replaces the
+/// live list instead of being appended to it on every sync.
+fn apply_server_side_merge(target: &mut Value, patch: &Value) {
+    apply_strategic_merge_patch_mode(target, patch, true);
+}
+
+fn apply_strategic_merge_patch_mode(target: &mut Value, patch: &Value, server_side: bool) {
     match (target, patch) {
         (Value::Object(t), Value::Object(p)) => {
             if is_replace_directive(patch) {
@@ -146,10 +158,23 @@ pub(crate) fn apply_strategic_merge_patch(target: &mut Value, patch: &Value) {
                 if let (Some(Value::Array(t_arr)), Value::Array(p_arr)) = (t.get_mut(k), v)
                     && let Some(merge_key) = strategic_merge_key(k, t_arr, p_arr)
                 {
-                    merge_keyed_array(t_arr, p_arr, merge_key);
+                    let keyless = server_side
+                        && t_arr
+                            .iter()
+                            .chain(p_arr.iter())
+                            .any(|item| item.is_object() && item.get(merge_key).is_none());
+                    if keyless {
+                        *t_arr = p_arr.iter().map(strip_patch_directives).collect();
+                    } else {
+                        merge_keyed_array(t_arr, p_arr, merge_key);
+                    }
                     continue;
                 }
-                apply_strategic_merge_patch(t.entry(k.clone()).or_insert(Value::Null), v);
+                apply_strategic_merge_patch_mode(
+                    t.entry(k.clone()).or_insert(Value::Null),
+                    v,
+                    server_side,
+                );
             }
         }
         (t, p) => *t = strip_patch_directives(p),
@@ -187,7 +212,7 @@ fn merge_keyed_array(target: &mut Vec<Value>, patch: &[Value], merge_key: &str) 
         if let Some(idx) = existing_idx {
             consumed[idx] = true;
             let mut item = target[idx].clone();
-            apply_strategic_merge_patch(&mut item, p_item);
+            apply_strategic_merge_patch_mode(&mut item, p_item, false);
             merged.push(item);
         } else {
             merged.push(strip_patch_directives(p_item));
@@ -574,7 +599,7 @@ pub(crate) fn apply_server_side(
         md.remove("uid");
         md.remove("creationTimestamp");
     }
-    apply_strategic_merge_patch(target, &sanitized_incoming);
+    apply_server_side_merge(target, &sanitized_incoming);
 
     manager_paths.insert(field_manager.to_string(), incoming_paths);
     manager_meta.insert(
@@ -826,5 +851,34 @@ mod tests {
         assert_eq!(obj["metadata"]["labels"]["app"], "web");
         assert!(obj["metadata"]["labels"].get("tier").is_none());
         assert_eq!(obj["spec"]["replicas"], 5);
+    }
+
+    #[test]
+    fn server_side_apply_replaces_keyless_tolerations_instead_of_appending() {
+        let mut obj = json!({
+            "spec": { "template": { "spec": { "tolerations": [
+                { "effect": "NoSchedule", "operator": "Exists" }
+            ] } } }
+        });
+        let desired = obj.clone();
+        for i in 0..3 {
+            apply_server_side(
+                &mut obj,
+                &desired,
+                "apps/v1",
+                "argocd",
+                true,
+                None,
+                &format!("2026-12-31T00:00:0{i}Z"),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            obj["spec"]["template"]["spec"]["tolerations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

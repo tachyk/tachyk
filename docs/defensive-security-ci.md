@@ -27,6 +27,22 @@ Notes:
 - Scanner and tool downloads are pinned by version and SHA-256 checksum.
 - Schemathesis 4.36.5 and all of its transitive dependencies are installed from [`.github/workflows/schemathesis-requirements.txt`](../.github/workflows/schemathesis-requirements.txt) with `pip install --require-hashes`, so every downloaded distribution is verified against a pinned SHA-256 hash.
 
+## Release and Semgrep workflow integrity
+
+Every checkout in [release.yml](../.github/workflows/release.yml) sets `persist-credentials: false`. Release publishing uses the step-scoped `GH_TOKEN` and does not push with the checkout credentials.
+
+The publish-macos and publish-packages jobs read the exact Rust version from [`rust-toolchain.toml`](../rust-toolchain.toml), install that version with `rustup`, and select it with `RUSTUP_TOOLCHAIN` for subsequent steps without changing the runner's default toolchain. Like the CodeQL workflow, these jobs use rustup from `PATH` or the runner's Cargo home, and otherwise download rustup 1.29.4 over HTTPS and verify its pinned SHA-256 checksum before using private proxies. A missing or unpinned version, or a failed installation, stops the job.
+
+The publishing jobs reference the repository's Cosign and GitHub CLI installation actions with `uses: $/.github/actions/<name>`. GitHub loads these actions from the exact commit of the running workflow, independently of the state of the workspace. This syntax requires GitHub Actions runner 2.336.0 or newer. Because actionlint 1.7.12 does not yet parse this syntax, [scripts/actionlint-workflows.py](../scripts/actionlint-workflows.py) verifies that each referenced action exists and passes an equivalent local reference to actionlint, preserving its checks of action inputs. Other workflows are passed to actionlint unchanged.
+
+The required [security gates workflow](../.github/workflows/security-gates.yml) creates a fresh virtual environment and installs Semgrep 1.158.0 and all of its transitive dependencies from [`semgrep-requirements.txt`](../.github/workflows/semgrep-requirements.txt) with `pip install --require-hashes`. Installation stops if a package is unpinned or its hash does not match.
+
+Run the regression tests for these workflows with:
+
+```sh
+cargo test --locked -p xtask --test workflow_supply_chain
+```
+
 ## Running the suite locally
 
 ```sh
@@ -58,3 +74,7 @@ cargo test --locked -p tachyk-compat --test k8s_cve_protected
 ```
 
 Both modes fail if any non-Kubernetes advisory under `security/cve-coverage/` lacks a recorded per-advisory `assessment`. Record the assessment in the same change that adds the advisory. If the gate reports a new advisory, review whether it affects tachyk, add its entry, and add or name a regression test when the entry is protected or fixed. See [Kubernetes and Upstream CVE Coverage](../SECURITY.md#kubernetes-and-upstream-cve-coverage) for the full rules.
+
+## Workflow credential and dependency protections
+
+The CI, release, reproducible-build, and Terraform sync workflows set `persist-credentials: false` for every checkout, so later steps do not find the GitHub token stored in the local Git configuration. The required Semgrep gate installs Semgrep and all of its Python dependencies from [`.github/workflows/semgrep-requirements.txt`](../.github/workflows/semgrep-requirements.txt) with `pip install --require-hashes`. Release scripts receive build matrix values through environment variables. `cargo test -p xtask --test workflow_hardening --locked` checks these protections.
