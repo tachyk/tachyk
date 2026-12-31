@@ -1,0 +1,60 @@
+name: Dev Metrics & Dashboards
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_run:
+    workflows:
+      - CI
+      - Release
+      - Defensive Security
+    types:
+      - completed
+  push:
+    branches:
+      - main
+    paths:
+      - "deploy/observability/dashboards/**"
+      - "xtask/src/dev_metrics.rs"
+      - ".github/workflows/dev-metrics.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: dev-metrics-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+  security-events: read
+
+jobs:
+  collect-and-provision:
+    name: Collect dev metrics and provision dashboards
+    if: github.event_name != 'pull_request' && github.repository == 'tachyk/tachyk'
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
+    environment: observability
+    timeout-minutes: 15
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Collect and push engineering metrics
+        env:
+          GITHUB_TOKEN: ${{ secrets.OBS_GITHUB_TOKEN }}
+          HCLOUD_TOKEN: ${{ secrets.OBS_HCLOUD_TOKEN }}
+          METRICS_WRITE_URL: ${{ secrets.METRICS_WRITE_URL }}
+          METRICS_WRITE_USER: ${{ secrets.METRICS_WRITE_USER }}
+          METRICS_WRITE_PASSWORD: ${{ secrets.METRICS_WRITE_PASSWORD }}
+          METRICS_CA_CERT_PEM: ${{ secrets.METRICS_CA_CERT_PEM }}
+        run: cargo xtask dev-metrics collect --backfill-days 30
+
+      - name: Provision Grafana dashboards on main
+        if: github.ref == 'refs/heads/main'
+        env:
+          GRAFANA_URL: ${{ secrets.GRAFANA_URL }}
+          GRAFANA_TOKEN: ${{ secrets.GRAFANA_OBS_TOKEN }}
+        run: cargo xtask dev-metrics provision-dashboards --dir deploy/observability/dashboards

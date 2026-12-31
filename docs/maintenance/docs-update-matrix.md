@@ -67,3 +67,4 @@ A release cannot record its own checksums before it is published. After the rele
 
 Historical benchmarks, released changelog entries, and recorded conformance runs keep the values that were true at the time. The automated check cannot see other repositories or decide whether prose accurately describes a design, so review this matrix for every change.
 | New upstream CVE or security regression test | `security/cve-coverage/*.json`, `SECURITY.md`, `crates/*/tests/k8s_cve_regression.rs` | `cargo xtask upstream-cve-check --offline` |
+| Engineering observability dashboard or collector change | `deploy/observability/dashboards/*.json`, `xtask/src/dev_metrics.rs`, `.github/workflows/dev-metrics.yml`, `docs/observability.md` | `cargo test -p xtask dev_metrics` |

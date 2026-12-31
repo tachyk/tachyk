@@ -96,3 +96,15 @@ invalid JSON, unknown metrics, and duplicate uids.
 - `.github/PULL_REQUEST_TEMPLATE.md` is the pull request checklist.
 - `.github/workflows/reusable-deploy-tachyk.yml` is a reusable workflow (`workflow_call`) for projects that deploy `tachyk`. It installs a release, verifies the Cosign signature of `SHA256SUMS` and the tarball checksum, starts `tachyk serve --k8s-http`, and checks `/healthz`, `/readyz`, and `/metrics`.
 - `templates/ci/deploy-tachyk.yml` and `templates/ci/deploy-tachyk-manifests.yml` are caller workflows. See [templates/ci/README.md](../templates/ci/README.md).
+
+## Engineering and CI dashboards
+
+Internal development dashboards live as JSON under `deploy/observability/dashboards/` and are provisioned into the private Grafana instance (`obs.tachyk.dev`, behind login) by `.github/workflows/dev-metrics.yml` on self-hosted Hetzner runners (`[self-hosted, Linux, X64, hetzner, tachyk]`, environment `observability`, protected `main` branch only):
+
+- **Runner Load** (`deploy/observability/dashboards/runner-load.json`): 30-second live runner busy/idle state (`hetzner-1..8`, ephemeral `eph-*`), queue depth, queue wait time, ephemeral VM counts by architecture, and read-only Hetzner Cloud API host CPU, disk, and network metrics.
+- **CI & Runners** (`deploy/observability/dashboards/ci-runners.json`): workflow durations, historical queue wait times, conclusion rates, rerun counts, and self-hosted vs GitHub-hosted runner minutes.
+- **Code & PRs** (`deploy/observability/dashboards/code-prs.json`): daily commits and merged PRs across organization repositories, open PR counts, PR lead time to merge, Rust LOC and test counts per crate, `Cargo.lock` package count, and release archive sizes.
+- **Security** (`deploy/observability/dashboards/security.json`): open code-scanning, Dependabot, and secret-scanning alert counts by severity, upstream CVE coverage matrix (`security/cve-coverage/*.json`), and OpenSSF Scorecard score.
+- **Quality & Releases** (`deploy/observability/dashboards/quality-releases.json`): internal Kubernetes conformance run history (`docs/conformance-history.json`), published releases, Cosign signature presence, and archive size trend.
+
+The pure-Rust collector `cargo xtask dev-metrics` supports `runner-load [--daemon] [--interval-secs 30]`, `collect [--backfill-days 30]`, and `provision-dashboards [--dir deploy/observability/dashboards]`. Metrics are pushed over TLS with a pinned CA and separate write-only Basic Auth credentials to the dedicated `tachyk-metrics` VictoriaMetrics instance.
