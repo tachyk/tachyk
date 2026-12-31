@@ -33,7 +33,7 @@ The publish-macos and publish-packages jobs read the exact Rust version from [`r
 
 The publishing jobs reference the repository's Cosign and GitHub CLI installation actions with `uses: $/.github/actions/<name>`. GitHub loads these actions from the exact commit of the running workflow, independently of the state of the workspace. This syntax requires GitHub Actions runner 2.336.0 or newer. Because actionlint 1.7.12 does not yet parse this syntax, [scripts/actionlint-workflows.py](../scripts/actionlint-workflows.py) verifies that each referenced action exists and passes an equivalent local reference to actionlint, preserving its checks of action inputs. Other workflows are passed to actionlint unchanged.
 
-The required [security gates workflow](../.github/workflows/security-gates.yml) creates a fresh virtual environment and installs Semgrep 1.158.0 and all of its transitive dependencies from [`semgrep-requirements.txt`](../.github/workflows/semgrep-requirements.txt) with `pip install --require-hashes`. Installation stops if a package is unpinned or its hash does not match.
+The required [security gates workflow](../.github/workflows/security-gates.yml) creates a fresh virtual environment and installs Semgrep 1.190.0 and all of its transitive dependencies from [`semgrep-requirements.txt`](../.github/workflows/semgrep-requirements.txt) with `pip install --require-hashes`. Installation stops if a package is unpinned or its hash does not match.
 
 Run the regression tests for these workflows with:
 
