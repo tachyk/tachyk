@@ -284,10 +284,14 @@ Profiles are pluggable: each profile is a ruleset (`Ruleset` trait) registered
 in `crates/tachyk-cli/src/doctor_hardening.rs`, and each rule implements the
 `Rule` trait, so additional profiles can be added without changing the command.
 
-A default local `tachyk serve` (loopback listeners, no extra flags) fails the
-critical rules for anonymous access, RBAC, data directory permissions, PKI key
-permissions, and Secrets encryption at rest, because those protections are
-opt-in. A hardened configuration passes them:
+In builds from the current source, a default `tachyk serve` encrypts Secrets at
+rest with an automatically generated key, and `tachyk cert init` writes private
+keys with mode `0600`. A local `tachyk serve` (loopback listeners, no extra
+flags) can still fail the critical rules for anonymous access and RBAC, because
+the native API does not enable authentication or RBAC unless configured. The
+data directory check fails when the directory is accessible to others, which
+depends on the process umask. Existing private keys with permissive modes also
+fail their check. A hardened configuration passes these rules:
 
 ```sh
 chmod 0700 /var/lib/tachyk /var/lib/tachyk/pki

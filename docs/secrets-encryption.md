@@ -19,6 +19,14 @@ The `--k8s-http` server examples on this page use mutual TLS and authentication.
 
 ## Quick Start
 
+In builds from the current source, `tachyk serve` enables AES-256-GCM Secrets
+encryption by default. If neither `--encryption-provider-config` nor
+`--secrets-encryption-key-file` is given, it generates
+`<data-dir>/secrets.key` (mode `0600`) on first start and reuses that key on
+later starts. Keep a secure copy of this key separately from your cluster data:
+encrypted Secrets cannot be read without it. Follow the steps below to use a key
+you generate yourself, an `EncryptionConfiguration`, or KMS v2 instead.
+
 ### 1. Generate a 256-bit KEK
 
 ```bash
