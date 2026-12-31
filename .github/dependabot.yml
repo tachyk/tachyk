@@ -1,4 +1,5 @@
 version: 2
+# Cooldowns apply to version updates only; Dependabot security updates are not delayed.
 updates:
   - package-ecosystem: cargo
     directories:
@@ -8,6 +9,15 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    ignore:
+      # Applies to the root workspace and /fuzz.
+      # Keep flate2 on 1.1.x pending supply-chain review of the new transitive crates.
+      - dependency-name: flate2
+        versions:
+          - ">=1.2.0"
     groups:
       cargo:
         patterns:
@@ -19,6 +29,8 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
     groups:
       github-actions:
         patterns:
@@ -34,6 +46,8 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
     groups:
       docker:
         patterns:
