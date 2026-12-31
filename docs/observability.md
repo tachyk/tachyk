@@ -135,7 +135,7 @@ The five-minute timer is defined in `deploy/observability/systemd/`. Its service
 
 ### GitHub API polling and credentials
 
-All GitHub REST requests from the collector pass through `xtask/src/github_cache.rs`. Each specific endpoint URL, including its query parameters, is requested at most once per minute; calls within that minute reuse the cached response. Billing and organization membership requests are cached for 15 minutes. The collector serializes GitHub requests across processes and leaves at least 250 milliseconds between requests.
+All GitHub REST requests from the collector pass through `xtask/src/github_cache.rs`. GitHub tokens are sent only to `https://api.github.com`; the public OpenSSF Scorecard API is queried without credentials. Each specific endpoint URL, including its query parameters, is requested at most once per minute; calls within that minute reuse the cached response. Billing and organization membership requests are cached for 15 minutes. The collector serializes GitHub requests across processes and leaves at least 250 milliseconds between requests.
 
 When a response has an ETag, the next request sends `If-None-Match`. A `304 Not Modified` response reuses the cached body. On HTTP 429 or a rate-limit HTTP 403, all GitHub requests pause with exponential backoff starting at one minute, up to one hour, or longer if `Retry-After` or `X-RateLimit-Reset` requires it. Other permission errors are cached for 15 minutes for the affected endpoint.
 
