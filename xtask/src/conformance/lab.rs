@@ -916,7 +916,31 @@ kubectl get nodes -o wide
             &cp_ip,
             r#"set -euo pipefail
 kubectl delete pod preflight-dns --ignore-not-found --wait=false >/dev/null 2>&1 || true
-kubectl run preflight-dns --image=registry.k8s.io/e2e-test-images/busybox:1.36.1-1 --restart=Never -- sh -c "nslookup kubernetes.default.svc.cluster.local && test -f /var/run/secrets/kubernetes.io/serviceaccount/token && echo PREFLIGHT_OK"
+cat <<'PREFLIGHT' | kubectl apply -f -
+apiVersion: v1
+kind: Pod
+metadata:
+  name: preflight-dns
+spec:
+  restartPolicy: Never
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+  - name: preflight-dns
+    image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+    command: ["sh", "-c", "nslookup kubernetes.default.svc.cluster.local && test -f /var/run/secrets/kubernetes.io/serviceaccount/token && echo PREFLIGHT_OK"]
+    securityContext:
+      allowPrivilegeEscalation: false
+      runAsNonRoot: true
+      runAsUser: 65534
+      capabilities:
+        drop: ["ALL"]
+      seccompProfile:
+        type: RuntimeDefault
+PREFLIGHT
 ph=""
 for i in $(seq 1 90); do
   ph=$(kubectl get pod preflight-dns -o jsonpath="{.status.phase}" 2>/dev/null || true)
