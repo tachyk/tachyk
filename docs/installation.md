@@ -181,7 +181,7 @@ Before tagging a release, preview the collected [changelog fragments](../changel
 version, and the Debian and RPM metadata from a release checksum file:
 
 ```sh
-cargo xtask render-packages --version v0.3.0 --checksums packaging/checksums.txt
+cargo xtask render-packages --version v0.5.1 --checksums packaging/checksums.txt
 cargo xtask packages-check
 ```
 

@@ -15,7 +15,10 @@ pub mod secret_signing;
 pub mod spiffe;
 pub mod supply_chain;
 
-pub use audit::AuditLogger;
+pub use audit::{
+    AuditLogConfig, AuditLogger, AuditPolicyLevel, DEFAULT_AUDIT_MAX_AGE_DAYS,
+    DEFAULT_AUDIT_MAX_BACKUPS, DEFAULT_AUDIT_MAX_SIZE_MB,
+};
 pub use ca_rotation::{
     CA_ROTATION_STALE_SECS, CA_ROTATION_STATE_FILE, CLUSTER_CA_ROTATION_NODES_PREFIX,
     CLUSTER_CA_ROTATION_STATE_KEY, CaCertSummary, CaRotationPhase, CaRotationState,

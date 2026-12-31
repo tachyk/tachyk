@@ -1,8 +1,8 @@
 {
-  "version": "0.5.0",
-  "published": "2026-12-28",
+  "version": "0.5.1",
+  "published": "2026-12-31",
   "linuxX86_64": {
-    "binaryBytes": 22370960,
-    "archiveBytes": 8995719
+    "binaryBytes": 22394608,
+    "archiveBytes": 8989467
   }
 }

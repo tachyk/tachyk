@@ -33,6 +33,10 @@ installer.
 
 Pull-request workflows (`pull_request` / `pull_request_target`) run exclusively on ephemeral per-job Hetzner VMs (`[self-hosted, Linux, X64, hetzner, tachyk-ephemeral]`) so untrusted code never executes on persistent build infrastructure. Trusted `push` builds on protected `main`, signed `v*` release tags (`release.yml`), and scheduled/maintainer-dispatched checks run on the isolated self-hosted Linux runner pool.
 
+## Secure Product Defaults
+
+In builds from the current source, `tachyk serve` enforces Pod Security `restricted` outside system namespaces, defaults pods to Seccomp `RuntimeDefault` and, where supported, `hostUsers: false`, and enables a rotating audit log. See [Secure Product Defaults](docs/security/secure-defaults.md) for details and migration options.
+
 ## Kubernetes API and Cells Defaults
 
 In builds from the current source, `tachyk serve --k8s-http` requires TLS and authentication through RBAC or OIDC. The server ignores `X-Remote-User` and `X-Remote-Group` headers unless `--k8s-trust-proxy-headers` is set together with a TLS client CA for the authenticating reverse proxy. `--insecure-cleartext-http` disables the default requirement and is only for isolated local development and automated tests. See [Security and Kubernetes Compatibility](docs/security-and-compat.md#kubernetes-api-defaults).
@@ -139,6 +143,7 @@ tachyk maintains machine-readable coverage tracking under `security/cve-coverage
 All Linux GitHub Actions workflows run on self-hosted Hetzner Cloud infrastructure with strict separation between trusted and untrusted workloads:
 
 - **Trusted events** (`push` to `main`, release tags `v*`, scheduled jobs, maintainer `workflow_dispatch`) run on persistent hardened Hetzner runners (`[self-hosted, Linux, X64, hetzner, tachyk]`).
+- The development metrics workflow also requires `tachyk-metrics-writer`, which is assigned only to the dedicated runners `hetzner-4` through `hetzner-8` that the metrics firewall allows.
 - **Pull requests** run exclusively on disposable per-job Hetzner VMs (`[self-hosted, Linux, X64, hetzner, tachyk-ephemeral]`) provisioned on demand with single-use GitHub JIT tokens behind an inbound-closed firewall, and destroyed immediately upon job completion.
 - **macOS release exception**: Only `build-macos` in `.github/workflows/release.yml` runs on GitHub-hosted `macos-latest` runners. It is tag-triggered only (never pull requests), and its artifacts are signed and verified before publication.
 

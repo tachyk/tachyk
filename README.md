@@ -11,8 +11,8 @@ RAM-first, Kubernetes-compatible container orchestrator in Rust.
 
 A single binary that contains the
 control plane, scheduler, node agent, service networking and Raft replication.
-The published v0.5.0 Linux x86_64 executable is 22,370,960 bytes (21.33 MiB);
-its tar.gz download is 8,995,719 bytes (8.58 MiB). The Linux binaries are
+The published v0.5.1 Linux x86_64 executable is 22,394,608 bytes (21.36 MiB);
+its tar.gz download is 8,989,467 bytes (8.57 MiB). The Linux binaries are
 dynamically linked against glibc. The earlier 6.7 MiB release + LTO measurement
 describes a different build, not this published artifact.
 State lives in memory and is made durable by an async group-commit WAL on
@@ -33,7 +33,7 @@ State lives in memory and is made durable by an async group-commit WAL on
 - Optional [Linux kernel TLS](docs/ktls-offload.md) (`--ktls off|auto|on`, default `off`): offloads TLS records after a userspace `rustls` handshake, with fallback to userspace `rustls`. Disabled in FIPS builds. In the measured software-only benchmark, kTLS reduced userspace CPU but increased total CPU and lowered throughput. Available on main, in next release.
 - Signed installation and upgrades: Cosign verification by default in `install.sh`, offline `tachyk verify`, and `tachyk upgrade` that refuses unsigned or tampered artifacts. Available on main, in next release.
 
-> Status: v0.5.0. APIs and on-disk formats may change before 1.0.
+> Status: v0.5.1. APIs and on-disk formats may change before 1.0.
 
 ## See it in action
 
@@ -43,7 +43,7 @@ State lives in memory and is made durable by an async group-commit WAL on
 
 ## CLI walkthrough
 
-Real 23-second terminal recording, captured on `tachyk 0.2.0` (`6.3 MB` release binary, Linux x86_64, 8 vCPU, `io_uring` SQPOLL). The current release is `v0.5.0`. The recording shows:
+Real 23-second terminal recording, captured on `tachyk 0.2.0` (`6.3 MB` release binary, Linux x86_64, 8 vCPU, `io_uring` SQPOLL). The current release is `v0.5.1`. The recording shows:
 binary check, control-plane start (29 ms, 18.4 MiB RSS), durable Kubernetes YAML apply (6.6 ms),
 8-thread UDS benchmark (335k reads/s, 81.9k durable writes/s), and `SIGTERM` WAL recovery (215,006 frames in 204 ms).
 
@@ -367,6 +367,7 @@ The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted 
 
 ## Documentation
 
+- [Secure Product Defaults](docs/security/secure-defaults.md) — default-on Pod Security `restricted`, Seccomp `RuntimeDefault`, user namespaces (`hostUsers: false`), and rotating audit log
 - [Runner Egress Controls](docs/security/runner-egress.md) — StepSecurity harden-runner allowlists and self-hosted runner nftables egress policy
 - [Reproducible Builds](docs/security/reproducible-builds.md) — deterministic build flags, dual-builder SHA-256 verification, and SLSA Level 3 progress
 - [Optional KMS v2 Providers](docs/security/kms-providers.md) — HashiCorp Vault Transit (`kms-vault`) and PKCS#11/HSM (`kms-pkcs11`) envelope encryption providers

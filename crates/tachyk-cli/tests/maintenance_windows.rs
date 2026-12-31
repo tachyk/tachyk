@@ -290,6 +290,18 @@ fn sign_test_sha256sums(dir: &Path, rel_dir: &Path, tag: &str, sums_bytes: &[u8]
     fs::write(rel_dir.join("SHA256SUMS.sigstore.json"), bundle).unwrap();
 }
 
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The next patch release, so the upgrade tests remain valid after version bumps.
+fn next_patch_version() -> String {
+    let major = env!("CARGO_PKG_VERSION_MAJOR");
+    let minor = env!("CARGO_PKG_VERSION_MINOR");
+    let patch: u64 = env!("CARGO_PKG_VERSION_PATCH")
+        .parse()
+        .expect("numeric package patch version");
+    format!("{major}.{minor}.{}", patch + 1)
+}
+
 /// Creates a local release source serving `version` whose binary is the current
 /// build with a trailer appended (still executable, different digest).
 fn make_release_source(dir: &Path, version: &str) -> String {
@@ -321,7 +333,7 @@ fn make_release_source(dir: &Path, version: &str) -> String {
     sign_test_sha256sums(dir, &rel_dir, &tag, sums_content.as_bytes());
     fs::write(
         dir.join("releases.json"),
-        format!("[{{\"tag_name\":\"v0.5.0\"}},{{\"tag_name\":\"{tag}\"}}]"),
+        format!("[{{\"tag_name\":\"v{CURRENT_VERSION}\"}},{{\"tag_name\":\"{tag}\"}}]"),
     )
     .unwrap();
     compute_file_sha256(&staged_bin).unwrap().1
@@ -452,7 +464,7 @@ fn maintenance_upgrades_inside_window_and_not_outside() {
     let cluster = start_cluster();
     let src = cluster.root.path().join("releases");
     fs::create_dir_all(&src).unwrap();
-    let new_bin_sha = make_release_source(&src, "0.5.1");
+    let new_bin_sha = make_release_source(&src, &next_patch_version());
     let (_, old_sha) = compute_file_sha256(&cluster.install_path).unwrap();
     let hook = write_reload_hook(&cluster);
     let src_s = src.to_str().unwrap().to_string();
@@ -562,9 +574,9 @@ fn maintenance_upgrades_inside_window_and_not_outside() {
     );
     assert_eq!(st["last_run"]["result"], "succeeded", "{st}");
     assert_eq!(st["last_run"]["trigger"], "window");
-    assert_eq!(st["last_run"]["from_version"], "0.5.0");
-    assert_eq!(st["last_run"]["target_version"], "0.5.1");
-    assert_eq!(st["installed_version"], "0.5.1");
+    assert_eq!(st["last_run"]["from_version"], CURRENT_VERSION);
+    assert_eq!(st["last_run"]["target_version"], next_patch_version());
+    assert_eq!(st["installed_version"], next_patch_version());
     assert_eq!(st["condition"]["status"], "True");
     let reloads = reload_log
         .lines()
@@ -595,9 +607,10 @@ fn maintenance_rejects_tampered_release_archive() {
     let cluster = start_cluster();
     let src = cluster.root.path().join("releases");
     fs::create_dir_all(&src).unwrap();
-    make_release_source(&src, "0.5.1");
-    let asset = format!("tachyk-v0.5.1-linux-{}.tar.gz", std::env::consts::ARCH);
-    let path = src.join("v0.5.1").join(&asset);
+    let next = next_patch_version();
+    make_release_source(&src, &next);
+    let asset = format!("tachyk-v{next}-linux-{}.tar.gz", std::env::consts::ARCH);
+    let path = src.join(format!("v{next}")).join(&asset);
     let mut bytes = fs::read(&path).unwrap();
     bytes.push(0);
     fs::write(&path, bytes).unwrap();
@@ -730,7 +743,7 @@ fn maintenance_upgrades_over_mtls() {
     }
     let src = root.path().join("releases");
     fs::create_dir_all(&src).unwrap();
-    let new_sha = make_release_source(&src, "0.5.1");
+    let new_sha = make_release_source(&src, &next_patch_version());
     let out = cli(&[
         "maintenance",
         "set",

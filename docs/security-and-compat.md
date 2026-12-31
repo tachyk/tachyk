@@ -37,6 +37,10 @@
   - Evaluates verbs (`Get`, `List`, `Watch`, `Put`, `Delete`, `Cluster`, `All`), resource prefixes, and namespaces without heap allocation; denied HTTP requests return standard Kubernetes `403 Forbidden` `Status` payloads.
 - **Non-blocking JSONL audit log (`AuditLogger`, `--audit-log <path>`):** Ships structured `(ts_ms, subject, verb, resource, decision)` records over a bounded `crossbeam-channel` to a background writer thread.
 
+## Workload Security Defaults
+
+`tachyk serve` applies Pod Security `restricted`, Seccomp `RuntimeDefault`, user namespaces where supported, and default-on audit logging. See [Secure Product Defaults](security/secure-defaults.md).
+
 ## Kubernetes API Defaults
 
 In builds from the current source, `tachyk serve --k8s-http <addr>` refuses to start unless mutual TLS (`--tls-cert`, `--tls-key`, and `--tls-client-ca`) and authentication (`--rbac` or OIDC) are configured.
@@ -53,7 +57,7 @@ Generate certificates only once for a new cluster; use the existing CA when the 
 
 The server ignores `X-Remote-User` and `X-Remote-Group` by default. `--k8s-trust-proxy-headers` accepts them only when `--tls-cert`, `--tls-key`, and `--tls-client-ca` are set, so the reverse proxy must present a certificate signed by that CA.
 
-`--insecure-cleartext-http` allows cleartext HTTP or operation without authentication. Use it only on an isolated local development machine or in automated tests. The released v0.5.0 does not include these defaults or the two new flags.
+`--insecure-cleartext-http` allows cleartext HTTP or operation without authentication. Use it only on an isolated local development machine or in automated tests. These defaults and flags were introduced in v0.5.1 (v0.5.0 did not include them).
 
 ## 4. Admission Webhooks & In-Process CEL (`tachyk-compat/src/admission.rs`)
 

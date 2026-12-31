@@ -6,7 +6,7 @@
 #   curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.1/install.sh.sigstore.json
 #   cosign verify-blob \
 #     --bundle install.sh.sigstore.json \
-#     --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.0$' \
+#     --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v0\.5\.1$' \
 #     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
 #     install.sh
 #   sh install.sh --version v0.5.1
@@ -39,7 +39,7 @@ usage() {
 	cat <<EOF
 usage: install.sh [--version <tag|latest>] [--install-dir <dir>] [--sha256-only]
 
-  --version <tag>       Release tag to install, for example v0.5.0 (default: v0.5.1)
+  --version <tag>       Release tag to install, for example v0.5.1 (default: v0.5.1)
   --verify-cosign       Verify the Cosign bundle of the checksum file (enabled by default)
   --sha256-only         Skip Cosign signature verification and verify SHA-256 only (prints warning)
   --install-dir <dir>   Directory for the tachyk binary
