@@ -421,6 +421,78 @@ async fn http_json(
     Ok((status, text))
 }
 
+
+fn github_backoff_ms(attempt: u32, retry_after_secs: Option<u64>) -> u64 {
+    if let Some(secs) = retry_after_secs {
+        return secs.saturating_mul(1000).min(30_000);
+    }
+    500u64.saturating_mul(1u64 << attempt.min(4)).min(8_000)
+}
+
+fn is_github_rate_limited(status: u16) -> bool {
+    status == 429 || status == 403
+}
+
+/// GET a GitHub API URL with ETag conditional requests and backoff on
+/// secondary rate limits (403/429). A 304 response reuses the cached body.
+async fn github_get(url: &str, bearer_token: &str) -> Result<(u16, String)> {
+    let cache = Cache::default();
+    let mut cached_etag: Option<String> = None;
+    let mut cached_body: Option<String> = None;
+    if let Ok(Some(mut hit)) = cache.get(url, false).await {
+        cached_etag = hit.headers().get("ETag").ok().flatten();
+        cached_body = hit.text().await.ok();
+    }
+
+    let mut attempt = 0u32;
+    loop {
+        let headers = Headers::new();
+        headers.set("Authorization", &format!("Bearer {}", bearer_token))?;
+        headers.set("Accept", "application/vnd.github+json")?;
+        headers.set("User-Agent", "tachyk-runner-controller/0.1")?;
+        headers.set("X-GitHub-Api-Version", "2022-11-28")?;
+        if let Some(etag) = cached_etag.as_deref() {
+            headers.set("If-None-Match", etag)?;
+        }
+        let mut init = RequestInit::new();
+        init.with_method(Method::Get);
+        init.with_headers(headers);
+        let req = Request::new_with_init(url, &init)?;
+        let mut resp = Fetch::Request(req).send().await?;
+        let status = resp.status_code();
+        if status == 304 {
+            if let Some(body) = cached_body.clone() {
+                return Ok((200, body));
+            }
+        }
+        if is_github_rate_limited(status) && attempt < 3 {
+            let retry_after = resp
+                .headers()
+                .get("Retry-After")
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse::<u64>().ok());
+            let wait = github_backoff_ms(attempt, retry_after);
+            console_error!("github rate limited status={} retry_in_ms={}", status, wait);
+            Delay::from(std::time::Duration::from_millis(wait)).await;
+            attempt += 1;
+            continue;
+        }
+        let etag = resp.headers().get("ETag").ok().flatten();
+        let text = resp.text().await?;
+        if status == 200 {
+            if let Some(etag) = etag {
+                if let Ok(mut stored) = Response::ok(text.clone()) {
+                    let _ = stored.headers_mut().set("ETag", &etag);
+                    let _ = stored.headers_mut().set("Cache-Control", "max-age=120");
+                    let _ = cache.put(url, stored).await;
+                }
+            }
+        }
+        return Ok((status, text));
+    }
+}
+
 async fn list_ephemeral_servers(cfg: &Config) -> Result<Vec<HcloudServer>> {
     let url = format!(
         "https://api.hetzner.cloud/v1/servers?label_selector=role%3D{}&per_page=50",
@@ -460,6 +532,7 @@ const PROTECTED_SERVER_IDS: &[u64] = &[
 
 /// Hetzner firewall IDs the controller must never delete, modify, or attach.
 const PROTECTED_FIREWALL_IDS: &[u64] = &[
+    12_541_428, // tachyk-runners-fw
     12_541_856, // tachyk-metrics-fw (permanent)
 ];
 const PROTECTED_SERVER_NAMES: &[&str] = &["tachyk-metrics"];
@@ -482,7 +555,10 @@ fn may_delete_server(server: &HcloudServer) -> bool {
     if server.labels.get("role").map(String::as_str) == Some("tachyk-metrics") {
         return false;
     }
-    if server.name.starts_with("hetzner-") {
+    if server.name.starts_with("hetzner-")
+        || server.name.starts_with("tachyk-")
+        || server.name.starts_with("gb")
+    {
         return false;
     }
     if !server.name.starts_with(EPHEMERAL_NAME_PREFIX) {
@@ -495,6 +571,19 @@ fn may_delete_server(server: &HcloudServer) -> bool {
         return false;
     }
     true
+}
+
+
+/// Protected firewalls are never deleted or modified by this controller.
+#[cfg_attr(not(test), allow(dead_code))]
+fn may_modify_firewall(firewall_id: u64) -> bool {
+    !PROTECTED_FIREWALL_IDS.contains(&firewall_id)
+}
+
+/// The runner firewall may be attached to a newly created ephemeral VM.
+/// The metrics firewall must never be attached, deleted, or modified.
+fn may_attach_firewall(firewall_id: u64) -> bool {
+    firewall_id != 12_541_856
 }
 
 async fn delete_hcloud_server(cfg: &Config, server: &HcloudServer) -> Result<()> {
@@ -577,7 +666,10 @@ async fn spawn_ephemeral_vm(
         return Ok("at-capacity");
     }
 
-    if PROTECTED_FIREWALL_IDS.contains(&cfg.hetzner_firewall_id) {
+    // tachyk-runners-fw is the inbound-closed firewall attached to new ephemeral
+    // VMs. Attaching it does not change firewall rules. Never attach the metrics
+    // firewall, and never delete or modify either protected firewall.
+    if cfg.hetzner_firewall_id == 12_541_856 || !may_attach_firewall(cfg.hetzner_firewall_id) {
         return Err(Error::RustError(
             "refusing to attach a protected firewall".into(),
         ));
@@ -799,14 +891,7 @@ async fn list_workflow_runs(
             "https://api.github.com/repos/{}/{}/actions/runs?status={}&per_page={}&page={}",
             cfg.github_org, repo, run_status, GITHUB_PAGE_SIZE, page
         );
-        let (status, text) = http_json(
-            Method::Get,
-            &url,
-            &cfg.github_token,
-            "tachyk-runner-controller/0.1",
-            None,
-        )
-        .await?;
+        let (status, text) = github_get(&url, &cfg.github_token).await?;
         if status != 200 {
             return Err(Error::RustError(format!(
                 "github list runs failed: status={status}"
@@ -830,14 +915,7 @@ async fn list_workflow_jobs(cfg: &Config, repo: &str, run_id: u64) -> Result<Vec
             "https://api.github.com/repos/{}/{}/actions/runs/{}/jobs?per_page={}&page={}",
             cfg.github_org, repo, run_id, GITHUB_PAGE_SIZE, page
         );
-        let (status, text) = http_json(
-            Method::Get,
-            &url,
-            &cfg.github_token,
-            "tachyk-runner-controller/0.1",
-            None,
-        )
-        .await?;
+        let (status, text) = github_get(&url, &cfg.github_token).await?;
         if status != 200 {
             return Err(Error::RustError(format!(
                 "github list jobs failed: status={status}"
@@ -1032,18 +1110,25 @@ mod delete_guard_tests {
     #[test]
     fn denies_protected_metrics_firewall() {
         assert!(PROTECTED_FIREWALL_IDS.contains(&12_541_856));
-        assert!(!PROTECTED_FIREWALL_IDS.contains(&12_541_428));
+        assert!(PROTECTED_FIREWALL_IDS.contains(&12_541_428));
+        assert!(!may_modify_firewall(12_541_856));
+        assert!(!may_modify_firewall(12_541_428));
+        assert!(may_modify_firewall(1));
+        assert!(!may_attach_firewall(12_541_856));
+        assert!(may_attach_firewall(12_541_428));
     }
 
     #[test]
     fn denies_persistent_runner_names() {
-        let s = server(
-            183_999_002,
-            "hetzner-4",
-            Some("tachyk-runner-controller"),
-            Some("tachyk-ephemeral-runner"),
-        );
-        assert!(!may_delete_server(&s));
+        for name in ["hetzner-4", "tachyk-metrics", "tachyk-obs", "gb353-platform-live", "gb366-bench-1"] {
+            let s = server(
+                183_999_002,
+                name,
+                Some("tachyk-runner-controller"),
+                Some("tachyk-ephemeral-runner"),
+            );
+            assert!(!may_delete_server(&s), "{name} must be denied");
+        }
     }
 
     #[test]
@@ -1172,5 +1257,22 @@ mod reconcile_order_tests {
         order_queued_jobs_oldest_first(&mut jobs);
         let ids: Vec<u64> = jobs.iter().map(|j| j.job_id).collect();
         assert_eq!(ids, vec![2, 5, 9]);
+    }
+}
+
+#[cfg(test)]
+mod github_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn backoff_honors_retry_after_and_caps_wait() {
+        assert_eq!(github_backoff_ms(0, Some(2)), 2000);
+        assert_eq!(github_backoff_ms(0, Some(120)), 30_000);
+        assert_eq!(github_backoff_ms(0, None), 500);
+        assert_eq!(github_backoff_ms(1, None), 1000);
+        assert_eq!(github_backoff_ms(8, None), 8000);
+        assert!(is_github_rate_limited(403));
+        assert!(is_github_rate_limited(429));
+        assert!(!is_github_rate_limited(200));
     }
 }
