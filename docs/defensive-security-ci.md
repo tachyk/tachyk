@@ -9,13 +9,14 @@ The suite is defensive only: dependency auditing, bounded fuzzing, API contract 
 | Job | What it checks | Fails when |
 | --- | --- | --- |
 | Dependency audit (cargo-audit, cargo-deny) | `cargo audit --deny warnings` on the workspace and on `fuzz/Cargo.lock`; `cargo deny check advisories licenses bans sources` with [`deny.toml`](../deny.toml) | A known vulnerability or warning-level advisory is found, a dependency uses a license outside the allow list, or a dependency comes from an unknown registry or git source |
-| Fuzz smoke (cargo-fuzz) | Builds the `fuzz/` targets with nightly and runs `parse_k8s_yaml`, `decode_wal_frames`, and `parse_quantities` for 30 seconds each | A target crashes, hangs, or exceeds the memory limit |
+| Fuzz smoke (cargo-fuzz) | Builds the `fuzz/` targets with `nightly-2026-12-25` and runs `parse_k8s_yaml`, `decode_wal_frames`, and `parse_quantities` for 30 seconds each | A target crashes, hangs, or exceeds the memory limit |
 | Hardening regression tests (RBAC, NetworkPolicy, Seccomp, Landlock, mTLS) | `security_and_compat_hardening`, `mtls_rotation`, `api_hardening`, `workload_isolation`, `cni_conformance` (including NetworkPolicy default-deny), and `conformance_suite` (including RBAC 401/403) | Any test fails, or the runner kernel lacks Seccomp-BPF or Landlock (`TACHYK_REQUIRE_SANDBOX=1` turns the otherwise silent skip into a failure) |
 | API contract and auth fuzzing (Schemathesis) | Starts `tachyk serve --rbac --k8s-token ci-admin-token=admin`; `cargo xtask api-auth-check` sends every operation in the served OpenAPI v2 document without credentials and with an invalid bearer token, then with the admin token; Schemathesis 4.36.5 fuzzes the same document with the admin token (fixed seed, 10 examples per operation, 5 minute budget); the auth gate runs again afterwards | Any documented operation accepts a request without valid credentials (anything other than 401 or 403), rejects the admin token, returns a 5xx response, or the server stops responding |
 | Cluster posture (Kubescape, kube-bench) | Starts a local single-node `tachyk serve` Kubernetes API, scans it with Kubescape 4.0.23 (NSA and MITRE frameworks), and runs kube-bench 0.17.0 (CIS Kubernetes Benchmark, `cis-1.24`) | Kubescape cannot collect cluster resources, evaluates no controls, or reports a failed high or critical control; kube-bench fails to run or writes an empty report |
 
 Notes:
 
+- Both cargo-fuzz jobs install the pinned `nightly-2026-12-25` toolchain and set `RUSTUP_TOOLCHAIN` to that version for installing cargo-fuzz and for building and running every fuzz target. This keeps the selected compiler independent of the global rustup default, which concurrent jobs on the same persistent runner host can change. The ClusterFuzzLite builder image uses the same nightly version.
 - ClusterFuzzLite ([`.github/workflows/cflite.yml`](../.github/workflows/cflite.yml)) keeps running the same fuzz targets on every pull request and push to `main`, and CodeQL and OpenSSF Scorecard keep running as before.
 - The Kubescape CLI does not send the bearer token from a kubeconfig, so the posture scan runs against a local API without bearer-token enforcement. Authentication enforcement is covered by the API contract and auth fuzzing job.
 - On a fresh single-node API, Kubescape reports the medium control "Cluster internal networking" as failed because the default namespaces have no NetworkPolicy. Medium and low findings are printed in the job log and uploaded with the report, but only high and critical failures fail the gate.
@@ -29,7 +30,8 @@ Notes:
 cargo audit
 cargo deny check advisories licenses bans sources
 
-(cd fuzz && cargo +nightly fuzz run parse_k8s_yaml -- -max_total_time=30)
+rustup toolchain install nightly-2026-12-25 --profile minimal
+(cd fuzz && RUSTUP_TOOLCHAIN=nightly-2026-12-25 cargo fuzz run parse_k8s_yaml -- -max_total_time=30)
 
 TACHYK_REQUIRE_SANDBOX=1 cargo test --locked -p tachyk-agent --test workload_isolation
 

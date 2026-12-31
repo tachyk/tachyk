@@ -289,7 +289,7 @@ gh attestation verify oci://ghcr.io/tachyk/tachyk:main --repo tachyk/tachyk
 `fuzz/` contains `cargo-fuzz` targets for Kubernetes YAML parsing, WAL and snapshot decoding, and quantity parsing. ClusterFuzzLite builds and runs them on every pull request and on a daily schedule. The [defensive security CI suite](docs/defensive-security-ci.md) also runs a bounded `cargo-fuzz` smoke test of each target. To run a target locally:
 
 ```sh
-cargo +nightly fuzz run parse_k8s_yaml
+(cd fuzz && RUSTUP_TOOLCHAIN=nightly-2026-12-25 cargo fuzz run parse_k8s_yaml)
 ```
 
 ## Verifying Release Signatures
