@@ -17,12 +17,49 @@ const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn free_ports() -> [u16; 6] {
+// Raft members must know each other's addresses before they start. Select
+// those addresses outside the default ephemeral range, so outgoing connections
+// do not take them. API listeners use port 0 and report their actual addresses.
+fn allocate_raft_ports() -> [u16; 3] {
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/test-server-ports.sh");
     // Keep every listener open until all ports are allocated so they are distinct.
-    let listeners: Vec<TcpListener> = (0..6)
-        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    std::array::from_fn(|i| listeners[i].local_addr().unwrap().port())
+    let mut listeners: Vec<TcpListener> = Vec::new();
+    for _ in 0..10 {
+        let out = Command::new("bash")
+            .arg(&script)
+            .arg((3 - listeners.len()).to_string())
+            .output()
+            .expect("run shared test server port allocator");
+        assert!(
+            out.status.success(),
+            "test server port allocation failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        for line in text.lines() {
+            let port: u16 = line.parse().expect("test server port");
+            if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+                listeners.push(listener);
+            }
+        }
+        if listeners.len() == 3 {
+            return std::array::from_fn(|i| listeners[i].local_addr().unwrap().port());
+        }
+    }
+    panic!("could not reserve three available Raft test ports");
+}
+
+fn reported_api_port(log: &str) -> Option<u16> {
+    log.lines().find_map(|line| {
+        let addr: std::net::SocketAddr = line
+            .strip_prefix("tachyk serve listening on ")?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()?;
+        (addr.port() != 0).then_some(addr.port())
+    })
 }
 
 fn cluster_logs(nodes: &[Node]) -> String {
@@ -92,7 +129,6 @@ fn spawn_node(
     bin: &str,
     data: &Path,
     log: PathBuf,
-    api_port: u16,
     raft_port: u16,
     node_id: u64,
     peers: &str,
@@ -113,7 +149,7 @@ fn spawn_node(
         certs.join("ca.crt").to_str().unwrap(),
         "serve",
         "--listen",
-        &format!("127.0.0.1:{api_port}"),
+        "127.0.0.1:0",
         "--tls-client-ca",
         certs.join("ca.crt").to_str().unwrap(),
         "--node-id",
@@ -150,32 +186,76 @@ fn three_node_serve_raft_mtls_elects_leader_and_replicates() {
         String::from_utf8_lossy(&init.stderr)
     );
 
-    let dirs = [
-        TempDir::new().unwrap(),
-        TempDir::new().unwrap(),
-        TempDir::new().unwrap(),
-    ];
-    let [a1, a2, a3, r1, r2, r3] = free_ports();
-    let api_ports = [a1, a2, a3];
-    let raft_ports = [r1, r2, r3];
-    let peers = format!(
-        "1=127.0.0.1:{},2=127.0.0.1:{},3=127.0.0.1:{}",
-        raft_ports[0], raft_ports[1], raft_ports[2]
-    );
+    let mut dirs: Vec<TempDir>;
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut raft_ports = [0u16; 3];
+    let mut api_ports = [0u16; 3];
+    // Another process can still take a Raft port before its server binds it.
+    // Restart the whole cluster with fresh directories only for that startup
+    // error. All other failures are left for the assertions below.
+    for attempt in 1..=10 {
+        dirs = (0..3).map(|_| TempDir::new().unwrap()).collect();
+        raft_ports = allocate_raft_ports();
+        let peers = format!(
+            "1=127.0.0.1:{},2=127.0.0.1:{},3=127.0.0.1:{}",
+            raft_ports[0], raft_ports[1], raft_ports[2]
+        );
 
-    let mut nodes = Vec::new();
-    for i in 0..3 {
-        nodes.push(spawn_node(
-            bin,
-            dirs[i].path(),
-            dirs[i].path().join("serve.log"),
-            api_ports[i],
-            raft_ports[i],
-            (i + 1) as u64,
-            &peers,
-            cert_dir.path(),
-            true,
-        ));
+        nodes = Vec::new();
+        for i in 0..3 {
+            nodes.push(spawn_node(
+                bin,
+                dirs[i].path(),
+                dirs[i].path().join("serve.log"),
+                raft_ports[i],
+                (i + 1) as u64,
+                &peers,
+                cert_dir.path(),
+                true,
+            ));
+        }
+
+        let deadline = Instant::now() + WAIT_TIMEOUT;
+        let mut collision = false;
+        loop {
+            let mut listening = true;
+            let mut exited = false;
+            for (i, node) in nodes.iter_mut().enumerate() {
+                let exit = node.child.try_wait().unwrap();
+                let log = fs::read_to_string(&node.log).unwrap_or_default();
+                let api = reported_api_port(&log);
+                if let Some(port) = api {
+                    api_ports[i] = port;
+                } else {
+                    listening = false;
+                }
+                if exit.is_some() {
+                    exited = true;
+                    if api.is_none()
+                        && (log.contains("Address already in use")
+                            || (cfg!(target_os = "macos") && log.contains("os error 48"))
+                            || (cfg!(windows) && log.contains("os error 10048")))
+                    {
+                        collision = true;
+                    }
+                }
+            }
+            if collision || exited || listening || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        if !collision {
+            break;
+        }
+        assert!(
+            attempt < 10,
+            "Raft test cluster could not bind its ports after 10 attempts; logs:\n{}",
+            cluster_logs(&nodes)
+        );
+        eprintln!("Raft test cluster port was taken during startup (attempt {attempt}/10)");
+        // Stop and reap every server before starting the next attempt.
+        nodes.clear();
     }
 
     let client_tls = build_client_tls_config(

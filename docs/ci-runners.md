@@ -79,6 +79,8 @@ The API contract and cluster posture jobs in `defensive-security` start their lo
 
 `scripts/test-server-ports.sh` is the shared port allocator for these CI jobs and the failure-domain end-to-end tests in `crates/tachyk-cli/tests/failure_domain_e2e.rs`. It selects distinct available ports from 20000 through 29999, below the default Linux ephemeral port range and the Kubernetes NodePort range. The failure-domain tests hold the selected listeners until every address is chosen and fail if no available ports can be reserved. If another process takes a port before the failure-domain cluster starts, the test stops its own servers and retries with fresh ports, for up to ten attempts.
 
+The Raft transport tests in `crates/tachyk-cli/tests/raft_plaintext_default.rs` start their servers with port 0, so each server binds and retains an address chosen by the operating system. The mTLS cluster test in `crates/tachyk-cli/tests/raft_mtls_cli.rs` does the same for API listeners and uses the shared port allocator for Raft listeners, whose addresses must be known before startup. That cluster test retries only when startup fails because an address is already in use, for up to ten attempts.
+
 ## Ephemeral Runner Controller
 
 The ephemeral runner controller lives in `infra/runner-controller/` and runs as a pure-Rust Cloudflare Worker compiled to WebAssembly (`tachyk-runner-controller`).
