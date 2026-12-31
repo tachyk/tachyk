@@ -3271,11 +3271,45 @@ fn classify_resource_label(path: &str) -> &'static str {
 async fn handle_node_health_and_remediation_request(
     req: Request<Incoming>,
     state: &Arc<ShimState>,
+    peer_subject: Option<&str>,
     method: &Method,
     path: &str,
     version: Version,
     keep_alive: bool,
 ) -> Response<ShimBody> {
+    if let Some(auth) = state.config.auth.as_ref() {
+        let Some(identity) =
+            authenticate_request(&req, auth, &state.token_signer, peer_subject).await
+        else {
+            let err = k8s_status_error(
+                401,
+                "Unauthorized",
+                "Unauthorized: missing or invalid credentials",
+            );
+            return json_value_response(StatusCode::UNAUTHORIZED, &err, version, keep_alive);
+        };
+        if let Some(verb) = map_http_verb(method, path != "/tachyk/v1/node-health", false)
+            && !auth.rbac.authorize_identity(
+                &identity.subject,
+                &identity.groups,
+                verb,
+                "nodes/",
+                None,
+            )
+        {
+            let err = k8s_status_error(
+                403,
+                "Forbidden",
+                &format!(
+                    "node-health/remediation is forbidden: User \"{}\" cannot {} resource \"nodes\"",
+                    identity.subject,
+                    verb.as_str()
+                ),
+            );
+            return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+        }
+    }
+
     if *method == Method::GET && path == "/tachyk/v1/node-health" {
         let reports = crate::node_remediation::list_node_health_reports(&state.store);
         let body = json!({
@@ -3596,7 +3630,13 @@ async fn dispatch_request(
     // Built-in Node Problem Detector & Automatic Node Remediation API
     if path.starts_with("/tachyk/v1/node-health") || path.starts_with("/tachyk/v1/remediation") {
         return handle_node_health_and_remediation_request(
-            req, &state, &method, &path, version, keep_alive,
+            req,
+            &state,
+            peer_subject.as_deref(),
+            &method,
+            &path,
+            version,
+            keep_alive,
         )
         .await;
     }
@@ -3620,6 +3660,50 @@ async fn dispatch_request(
     if method == Method::GET {
         match path.as_str() {
             "/metrics" => {
+                if let Some(auth) = state.config.auth.as_ref() {
+                    let Some(identity) = authenticate_request(
+                        &req,
+                        auth,
+                        &state.token_signer,
+                        peer_subject.as_deref(),
+                    )
+                    .await
+                    else {
+                        let err = k8s_status_error(
+                            401,
+                            "Unauthorized",
+                            "Unauthorized: missing or invalid credentials",
+                        );
+                        return json_value_response(
+                            StatusCode::UNAUTHORIZED,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    };
+                    if !auth.rbac.authorize_identity(
+                        &identity.subject,
+                        &identity.groups,
+                        Verb::Get,
+                        "metrics",
+                        None,
+                    ) {
+                        let err = k8s_status_error(
+                            403,
+                            "Forbidden",
+                            &format!(
+                                "metrics is forbidden: User \"{}\" cannot get \"/metrics\"",
+                                identity.subject
+                            ),
+                        );
+                        return json_value_response(
+                            StatusCode::FORBIDDEN,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                }
                 let body = state.metrics.render_prometheus(
                     &state.store,
                     &state.watch_hub,
