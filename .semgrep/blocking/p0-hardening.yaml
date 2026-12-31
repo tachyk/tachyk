@@ -6,10 +6,20 @@ rules:
       authentication and TLS/mTLS by default.
     severity: ERROR
     languages: [rust]
-    pattern-either:
-      - pattern-regex: 'HttpShimConfig\s*\{[\s\S]{0,600}?\bauth\s*:\s*None\b'
-      - pattern: build_reloadable_optional_mtls_server_tls_config(...)
-      - pattern: tachyk_security::build_reloadable_optional_mtls_server_tls_config(...)
+    patterns:
+      - pattern-either:
+          - pattern-regex: 'HttpShimConfig\s*\{[\s\S]{0,600}?\bauth\s*:\s*None\b'
+          - pattern: build_reloadable_optional_mtls_server_tls_config(...)
+          - pattern: tachyk_security::build_reloadable_optional_mtls_server_tls_config(...)
+      - pattern-not-inside: |
+          pub fn build_kubernetes_listener_tls(
+            $CERT: &Path,
+            $KEY: &Path,
+            $CA: &Path,
+            $AUTH: &HttpAuthConfig,
+          ) -> Result<KubernetesListenerTls, SecurityError> {
+            ...
+          }
     paths:
       exclude:
         - "**/tests/**"

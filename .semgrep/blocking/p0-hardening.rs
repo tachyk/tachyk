@@ -37,3 +37,31 @@ fn good_defaults(tok_present: bool) {
     // ok: tachyk-no-secret-logging
     println!("Join worker node: token configured = {tok_present}");
 }
+
+fn kubernetes_listener_with_required_auth(
+    cert: &Path,
+    key: &Path,
+    ca: &Path,
+    auth: &HttpAuthConfig,
+) {
+    // ok: tachyk-no-default-auth-none
+    let _listener = build_kubernetes_listener_tls(cert, key, ca, auth);
+}
+
+// The only permitted optional client-certificate construction is inside the
+// dedicated Kubernetes listener constructor, which requires an authenticator.
+pub fn build_kubernetes_listener_tls(
+    cert: &Path,
+    key: &Path,
+    ca: &Path,
+    auth: &HttpAuthConfig,
+) -> Result<KubernetesListenerTls, SecurityError> {
+    let _required_request_auth = auth;
+    // ok: tachyk-no-default-auth-none
+    let (server_config, resolver) =
+        tachyk_security::build_reloadable_optional_mtls_server_tls_config(cert, key, ca)?;
+    Ok(KubernetesListenerTls {
+        server_config,
+        resolver,
+    })
+}

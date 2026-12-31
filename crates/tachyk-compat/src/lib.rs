@@ -10,6 +10,7 @@ mod controllers;
 mod crd;
 pub mod hpa;
 pub mod http_shim;
+pub mod k8s_listener_tls;
 mod lifecycle;
 pub mod metrics_api;
 mod networking;

@@ -1751,10 +1751,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 Some(tachyk_security::AuditLogger::open_with_config(audit_cfg)?)
             };
             let k8s_rbac = rbac_eng.clone();
-            let k8s_tls_cfg = tls_cfg.clone();
             let security = if tls_cfg.is_some() || rbac_eng.is_some() || audit.is_some() {
                 Some(ServerSecurity {
-                    tls_config: tls_cfg,
+                    tls_config: tls_cfg.clone(),
                     rbac: rbac_eng,
                     audit,
                     ktls_mode: effective_ktls,
@@ -2358,7 +2357,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     (None, None) => None,
                 };
-                if k8s_trust_proxy_headers && (k8s_tls_cfg.is_none() || tls_client_ca.is_none()) {
+                if k8s_trust_proxy_headers
+                    && (cli.tls_cert.is_none() || cli.tls_key.is_none() || tls_client_ca.is_none())
+                {
                     return Err(
                         "--k8s-trust-proxy-headers requires --tls-cert, --tls-key, and --tls-client-ca to verify the authenticating reverse proxy"
                             .into(),
@@ -2378,7 +2379,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     None
                 };
                 if !insecure_cleartext_http
-                    && (k8s_tls_cfg.is_none() || effective_k8s_auth.is_none())
+                    && (cli.tls_cert.is_none()
+                        || cli.tls_key.is_none()
+                        || tls_client_ca.is_none()
+                        || effective_k8s_auth.is_none())
                 {
                     return Err(
                         "--k8s-http requires TLS (--tls-cert, --tls-key, --tls-client-ca) and RBAC/authentication (--rbac or --oidc-issuer-url/--oidc-client-id). Pass --insecure-cleartext-http only for isolated local development or tests."
@@ -2389,6 +2393,29 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     let ca_pem = std::fs::read_to_string(ca_path)?;
                     tachyk_compat::set_cluster_root_ca_pem(ca_pem);
                 }
+                // Optional client certificates are allowed only together with
+                // the required RBAC/OIDC authenticator. The native API keeps
+                // strict mutual TLS via tls_cfg.
+                let (k8s_tls_cfg, _k8s_cert_rotator) = match (
+                    &cli.tls_cert,
+                    &cli.tls_key,
+                    &tls_client_ca,
+                    effective_k8s_auth.as_ref(),
+                ) {
+                    (Some(c), Some(k), Some(ca), Some(auth)) => {
+                        let listener =
+                            tachyk_compat::k8s_listener_tls::build_kubernetes_listener_tls(
+                                c, k, ca, auth,
+                            )?;
+                        let rotator = tachyk_security::CertRotator::spawn(
+                            listener.resolver(),
+                            cert_poll,
+                            None,
+                        );
+                        (Some(listener.server_config()), Some(rotator))
+                    }
+                    _ => (tls_cfg.clone(), None),
+                };
                 let k8s_scheme = if k8s_tls_cfg.is_some() {
                     "https"
                 } else {
