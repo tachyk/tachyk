@@ -69,12 +69,13 @@ fn semgrep_image_is_pinned_by_digest() {
             .all(|run| !run.contains("pip install")),
         "Semgrep must not be installed with pip"
     );
-    assert!(steps.iter().any(|s| s["run"]
-        .as_str()
-        .is_some_and(|run| run.contains("scripts/run-semgrep-image.sh"))));
+    assert!(steps.iter().any(|s| {
+        s["run"]
+            .as_str()
+            .is_some_and(|run| run.contains("scripts/run-semgrep-image.sh"))
+    }));
 
-    let image =
-        fs::read_to_string(root().join(".github/semgrep-image/Dockerfile")).unwrap();
+    let image = fs::read_to_string(root().join(".github/semgrep-image/Dockerfile")).unwrap();
     let from = image
         .lines()
         .find(|l| l.starts_with("FROM "))

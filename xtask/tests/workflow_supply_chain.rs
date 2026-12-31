@@ -216,10 +216,7 @@ if [ "$FAIL_INSTALL" = 1 ]; then exit 42; fi
 fn semgrep_runs_from_the_digest_pinned_official_image() {
     let wf = workflow("security-gates.yml");
     let job_steps = steps(&wf["jobs"]["semgrep-rules"]);
-    let runs: Vec<&str> = job_steps
-        .iter()
-        .filter_map(|s| s["run"].as_str())
-        .collect();
+    let runs: Vec<&str> = job_steps.iter().filter_map(|s| s["run"].as_str()).collect();
     assert!(
         !runs.iter().any(|r| r.contains("pip install")),
         "Semgrep must not be installed with pip"
@@ -275,16 +272,16 @@ fn semgrep_runs_from_the_digest_pinned_official_image() {
     assert!(!script.contains("pip install"));
 
     let image = fs::read_to_string(root().join(".github/semgrep-image/Dockerfile")).unwrap();
-    let from: Vec<&str> = image
-        .lines()
-        .filter(|l| l.starts_with("FROM "))
-        .collect();
+    let from: Vec<&str> = image.lines().filter(|l| l.starts_with("FROM ")).collect();
     assert_eq!(from.len(), 1);
     let reference = from[0].trim_start_matches("FROM ").trim();
     let (name, digest) = reference
         .split_once("@sha256:")
         .expect("Semgrep image must be pinned by digest");
-    assert!(name.starts_with("docker.io/semgrep/semgrep:") && name.ends_with("-nonroot"), "{name}");
+    assert!(
+        name.starts_with("docker.io/semgrep/semgrep:") && name.ends_with("-nonroot"),
+        "{name}"
+    );
     assert_eq!(digest.len(), 64, "{digest}");
     assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()), "{digest}");
 
