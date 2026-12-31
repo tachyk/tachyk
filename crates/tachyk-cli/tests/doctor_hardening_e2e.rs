@@ -154,7 +154,6 @@ fn default_local_install_fails_critical_rules() {
         "hardening.auth.anonymous-requests",
         "hardening.auth.rbac",
         "hardening.files.data-dir-permissions",
-        "hardening.files.pki-key-permissions",
         "hardening.audit.enabled",
     ] {
         assert_eq!(
@@ -164,13 +163,15 @@ fn default_local_install_fails_critical_rules() {
             finding(&r, id)
         );
     }
+    assert_eq!(status(&r, "hardening.files.pki-key-permissions"), "pass");
+    assert_eq!(status(&r, "hardening.files.pki-cert-permissions"), "pass");
     assert_eq!(
         status(&r, "hardening.encryption.secrets-at-rest"),
         "pass",
         "secrets encryption at rest is enabled by default: {}",
         finding(&r, "hardening.encryption.secrets-at-rest")
     );
-    assert!(r["summary"]["critical_fail"].as_u64().unwrap() >= 4);
+    assert!(r["summary"]["critical_fail"].as_u64().unwrap() >= 3);
     let anon = finding(&r, "hardening.auth.anonymous-requests");
     assert!(anon["evidence"].as_str().unwrap().contains("HTTP 200"));
     assert_eq!(anon["cis"][0]["id"], "1.2.1");

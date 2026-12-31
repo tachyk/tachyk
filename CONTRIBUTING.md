@@ -4,7 +4,7 @@ Bug reports and patches are welcome.
 
 ## Before sending a PR
 
-The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted jobs use the persistent pool, and pull request jobs use disposable per-job VMs. The only GitHub-hosted job is the macOS release build. See [CI/CD Runner Isolation](SECURITY.md#cicd-runner-isolation).
+The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted jobs use the persistent pool, and pull request jobs use disposable per-job VMs. The development metrics workflow additionally requires the `tachyk-metrics-writer` label to run on persistent runners that can reach the metrics server. The only GitHub-hosted job is the macOS release build. See [CI/CD Runner Isolation](SECURITY.md#cicd-runner-isolation).
 
 ```sh
 cargo xtask check
@@ -39,6 +39,7 @@ Pull requests that change only documentation or static files (`*.md`,
 the Rust build, lint, and test steps, except for building `xtask` itself.
 
 - One logical change per PR. Keep refactors separate from behavior changes.
+- When adding or changing a CVE coverage entry under `security/cve-coverage/`, record a per-advisory `assessment` for every non-Kubernetes advisory and run `cargo xtask upstream-cve-check --offline`. The gate fails if an assessment is missing.
 - Add a test for every bug fix.
 - Changes to the WAL or snapshot format need a changelog fragment in
   `changelog.d/` and a migration path.

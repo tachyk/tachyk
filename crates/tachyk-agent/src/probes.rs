@@ -954,6 +954,7 @@ async fn http_get_tls(
         format!("/{path}")
     };
     let url = format!("https://{host}:{port}{req_path}");
+    // nosemgrep: semgrep.blocking.tachyk-no-disabled-tls-verification -- Kubernetes kubelet HTTPS probes skip TLS cert verification by spec
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .danger_accept_invalid_certs(true)

@@ -53,7 +53,8 @@ jobs:
       - name: deterministic release build
         run: |
           set -euo pipefail
-          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
           export CARGO_INCREMENTAL=0
           export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${HOME}/.cargo=/cargo"
           cargo zigbuild --release --locked --target ${{ matrix.target }}.2.36 -p tachyk-cli
@@ -102,6 +103,7 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: linux-*
@@ -123,6 +125,7 @@ jobs:
       - name: cyclonedx sbom and slsa provenance
         run: ./scripts/generate-sbom-provenance.sh --out-dir dist-release --version "$GITHUB_REF_NAME" dist-release/*.tar.gz dist-release/SHA256SUMS
       - uses: ./.github/actions/install-cosign
+      - uses: ./.github/actions/install-gh
       - name: sign
         working-directory: dist-release
         run: |
@@ -157,7 +160,10 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         working-directory: dist-release
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes ./*.tar.gz ./*.deb ./*.rpm ./SHA256SUMS ./*.spdx.json ./*.cdx.json ./*.intoto.jsonl ./*.sigstore.json
+        run: |
+          set -euo pipefail
+          python3 ../scripts/release-breaking-changes.py "$GITHUB_REF_NAME" > "$RUNNER_TEMP/breaking-changes.md"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/breaking-changes.md" --generate-notes ./*.tar.gz ./*.deb ./*.rpm ./SHA256SUMS ./*.spdx.json ./*.cdx.json ./*.intoto.jsonl ./*.sigstore.json
 
   build-macos:
     environment: release
@@ -191,7 +197,13 @@ jobs:
           security unlock-keychain -p "$kcpass" "$kc"
           security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$kc"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpass" "$kc" >/dev/null
-          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          existing_keychains=()
+          while IFS= read -r kc_line; do
+            kc_line="${kc_line//\"/}"
+            kc_line="${kc_line#"${kc_line%%[![:space:]]*}"}"
+            [ -n "$kc_line" ] && existing_keychains+=("$kc_line")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$kc" "${existing_keychains[@]}"
           rm -f "$RUNNER_TEMP/cert.p12"
       - name: codesign and notarize
         if: env.HAS_APPLE_CERT == 'true'
@@ -258,6 +270,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: darwin
@@ -269,6 +284,7 @@ jobs:
           mv "dist-darwin/tachyk-${GITHUB_REF_NAME#v}.intoto.jsonl" "dist-darwin/tachyk-${GITHUB_REF_NAME#v}-darwin.intoto.jsonl"
           mv "dist-darwin/tachyk-${GITHUB_REF_NAME#v}.cdx.json" "dist-darwin/tachyk-${GITHUB_REF_NAME#v}-darwin.cdx.json"
       - uses: ./.github/actions/install-cosign
+      - uses: ./.github/actions/install-gh
       - name: sign
         working-directory: dist-darwin
         run: |
@@ -313,6 +329,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: ./.github/actions/install-gh
       - name: download published checksums
         env:
           GH_TOKEN: ${{ github.token }}

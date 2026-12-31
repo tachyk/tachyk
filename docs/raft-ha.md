@@ -31,7 +31,7 @@
 ## 4. Durability & `InstallSnapshot` (`storage.rs`)
 
 - **Hard state (`raft_hard_state.bin`):** Atomic `tmp -> sync_all -> rename -> dir fsync` persistence of `(current_term, voted_for, crc32)` before every vote or term increment.
-- **Shared `WalIoBackend` & pre-zeroed log segments (`raft_log.wal`):** Uses the same `io_uring` / `pwrite+fdatasync` `WalIoBackend` and pre-zeroed segment strategy as `tachyk-wal`, with CRC32 framing and torn-tail truncation on recovery.
+- **Shared `WalIoBackend` & pre-zeroed log segments (`raft_log.wal`):** Uses the same `pwrite+fdatasync` (default) / opt-in `io_uring` `WalIoBackend` and pre-zeroed segment strategy as `tachyk-wal`, with CRC32 framing and torn-tail truncation on recovery.
 - **`InstallSnapshot`:** Brings lagging or fresh followers up to `snapshot_index` atomically before resuming incremental `AppendEntries`.
 
 ## 5. CLI Flags & Subcommands
@@ -127,7 +127,7 @@ named conditions. Without `--format json`, the text output is unchanged.
 {
   "schemaVersion": 1,
   "kind": "TachykStatus",
-  "tachykVersion": "0.5.0",
+  "tachykVersion": "0.5.1",
   "target": "127.0.0.1:7443",
   "store": {
     "revision": 42,

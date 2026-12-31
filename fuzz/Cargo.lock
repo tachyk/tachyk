@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-agent"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1519,7 +1519,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-api"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bytes",
  "io-uring",
@@ -1539,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-compat"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1576,7 +1576,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-net"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1605,7 +1605,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-scheduler"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bytes",
  "tachyk-store",
@@ -1615,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-security"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1638,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-store"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1662,7 +1662,7 @@ dependencies = [
 
 [[package]]
 name = "tachyk-wal"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",

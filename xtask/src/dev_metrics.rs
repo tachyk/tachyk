@@ -282,16 +282,133 @@ pub(crate) async fn push_metrics(client: &reqwest::Client, lines: &[String]) -> 
         req = req.header(AUTHORIZATION, hv);
     }
     let body = lines.join("\n") + "\n";
-    let resp = req
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| format!("push to metrics endpoint failed: {e}"))?;
+    let resp = req.body(body).send().await.map_err(|e| {
+        format!(
+            "push to metrics endpoint failed: {}",
+            metrics_push_error(&e.without_url(), &url, &user, &pass)
+        )
+    })?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("metrics push returned HTTP {}", status.as_u16()));
     }
     Ok(())
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                decoded.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn redact_urls(message: &str) -> String {
+    let mut result = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(pos) = rest.find("://") {
+        let before = &rest[..pos];
+        let start = before
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            .last()
+            .map(|(i, _)| i)
+            .unwrap_or(pos);
+        result.push_str(&rest[..start]);
+        result.push_str("[redacted]");
+        let after = &rest[pos + 3..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\''))
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    result.push_str(rest);
+    result
+}
+
+/// Report the error chain without exposing the metrics URL or credentials.
+fn metrics_push_error(error: &dyn std::error::Error, url: &str, user: &str, pass: &str) -> String {
+    let mut parts = vec![error.to_string()];
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !text.is_empty() && !parts.last().is_some_and(|last| last.ends_with(&text)) {
+            parts.push(text);
+        }
+        source = cause.source();
+    }
+
+    let mut secrets: Vec<String> = Vec::new();
+    let mut add = |value: &str| {
+        if !value.is_empty() {
+            secrets.push(value.to_string());
+            let decoded = percent_decode(value);
+            if !decoded.is_empty() {
+                secrets.push(decoded);
+            }
+        }
+    };
+    add(url);
+    add(user);
+    add(pass);
+    if !user.is_empty() || !pass.is_empty() {
+        add(&base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")));
+    }
+    if let Ok(parsed) = reqwest::Url::parse(url) {
+        add(parsed.as_str());
+        add(parsed.username());
+        if let Some(password) = parsed.password() {
+            add(password);
+        }
+        if let Some(host) = parsed.host_str() {
+            add(host);
+        }
+        if let Some(query) = parsed.query() {
+            add(query);
+            for pair in query.split('&') {
+                if let Some((_, value)) = pair.split_once('=') {
+                    add(value);
+                }
+            }
+        }
+        for (_, value) in parsed.query_pairs() {
+            add(&value);
+        }
+        if let Some(fragment) = parsed.fragment() {
+            add(fragment);
+        }
+    }
+
+    let message = redact_urls(&parts.join(": "));
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
+
+    let mut redacted = String::with_capacity(message.len());
+    let mut offset = 0;
+    while offset < message.len() {
+        let remaining = &message[offset..];
+        if let Some(secret) = secrets.iter().find(|s| remaining.starts_with(s.as_str())) {
+            redacted.push_str("[redacted]");
+            offset += secret.len();
+        } else if let Some(c) = remaining.chars().next() {
+            redacted.push(if c.is_control() { ' ' } else { c });
+            offset += c.len_utf8();
+        }
+    }
+    redacted
 }
 
 fn classify_runner_pool(name: &str, labels: &[String]) -> &'static str {
@@ -1355,6 +1472,24 @@ fn collect_cve_matrix_metrics(root: &Path, ts_ms: i64, lines: &mut Vec<String>) 
     }
 }
 
+fn conformance_label(ver: &str) -> String {
+    // Drop Markdown link syntax from development-build descriptions.
+    let mut label = String::new();
+    let mut rest = ver;
+    while let Some(start) = rest.find('[') {
+        let after = &rest[start + 1..];
+        let Some(mid) = after.find("](") else { break };
+        let Some(end) = after[mid + 2..].find(')') else {
+            break;
+        };
+        label.push_str(&rest[..start]);
+        label.push_str(&after[..mid]);
+        rest = &after[mid + 2 + end + 1..];
+    }
+    label.push_str(rest);
+    label.chars().take(64).collect()
+}
+
 fn collect_conformance_metrics(root: &Path, lines: &mut Vec<String>) {
     let path = root.join("docs/conformance-history.json");
     let Ok(content) = fs::read_to_string(&path) else {
@@ -1371,7 +1506,7 @@ fn collect_conformance_metrics(root: &Path, lines: &mut Vec<String>) {
             .get("version")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
-        let short_ver = if ver.len() > 24 { &ver[..24] } else { ver };
+        let short_ver = conformance_label(ver);
         let date_str = run.get("date").and_then(Value::as_str).unwrap_or("");
         let ts_ms = parse_iso8601_secs(date_str)
             .map(|s| s * 1000)
@@ -1380,13 +1515,20 @@ fn collect_conformance_metrics(root: &Path, lines: &mut Vec<String>) {
             if let Some(n) = run.get(field).and_then(Value::as_u64) {
                 lines.push(fmt_metric(
                     "tachyk_conformance_tests",
-                    &[("version", short_ver), ("outcome", field)],
+                    &[("version", short_ver.as_str()), ("outcome", field)],
                     n as f64,
                     Some(ts_ms),
                 ));
             }
         }
     }
+}
+
+fn is_release_signature(name: &str) -> bool {
+    name.ends_with(".sig")
+        || name.ends_with(".bundle")
+        || name.ends_with(".sigstore.json")
+        || name.contains("cosign")
 }
 
 async fn collect_release_metrics(
@@ -1424,7 +1566,7 @@ async fn collect_release_metrics(
             .unwrap_or_default();
         let has_sig = assets.iter().any(|a| {
             let n = a.get("name").and_then(Value::as_str).unwrap_or("");
-            n.ends_with(".sig") || n.ends_with(".bundle") || n.contains("cosign")
+            is_release_signature(n)
         });
         lines.push(fmt_metric(
             "tachyk_release_signed",
@@ -1638,5 +1780,143 @@ mod tests {
             classify_runner_pool("custom", &["tachyk-ephemeral".to_string()]),
             "ephemeral"
         );
+    }
+
+    #[derive(Debug)]
+    struct ChainedError {
+        message: &'static str,
+        source: Option<Box<ChainedError>>,
+    }
+
+    impl std::fmt::Display for ChainedError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.message)
+        }
+    }
+
+    impl std::error::Error for ChainedError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.source
+                .as_deref()
+                .map(|e| e as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    #[test]
+    fn detects_release_signatures_and_cleans_conformance_labels() {
+        assert!(is_release_signature("SHA256SUMS.sigstore.json"));
+        assert!(is_release_signature("tachyk.tar.gz.sig"));
+        assert!(is_release_signature("tachyk.tar.gz.bundle"));
+        assert!(!is_release_signature("SHA256SUMS"));
+        assert!(!is_release_signature("tachyk.cdx.json"));
+        assert_eq!(
+            conformance_label("development build with fixes from [PR #80](https://example.org/80)"),
+            "development build with fixes from PR #80"
+        );
+    }
+
+    #[test]
+    fn metrics_push_error_includes_sources_and_redacts_secrets() {
+        let error = ChainedError {
+            message: "error sending request for url (https://urluser:urlpass@metrics.example/api?token=querysecret)",
+            source: Some(Box::new(ChainedError {
+                message: "client error (Connect)",
+                source: Some(Box::new(ChainedError {
+                    message: "connection timed out for metrics.example: writer hunter2 p@ss querysecret",
+                    source: None,
+                })),
+            })),
+        };
+        let message = metrics_push_error(
+            &error,
+            "https://urluser:urlpass@metrics.example/api?token=querysecret&extra=p%40ss",
+            "writer",
+            "hunter2",
+        );
+        assert!(message.starts_with("error sending request"));
+        assert!(message.contains("client error (Connect): connection timed out"));
+        for secret in [
+            "urluser",
+            "urlpass",
+            "metrics.example",
+            "querysecret",
+            "writer",
+            "hunter2",
+            "p@ss",
+            "https://",
+        ] {
+            assert!(
+                !message.contains(secret),
+                "error exposed {secret}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn metrics_push_error_reports_connection_failure_without_url() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+        let addr = listener.local_addr().expect("listener address");
+        drop(listener);
+        let url = format!("http://localuser:localpass@{addr}/api?token=localtoken");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let error = rt.block_on(async {
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("client")
+                .post(&url)
+                .send()
+                .await
+                .expect_err("closed port must reject the connection")
+        });
+        let message = metrics_push_error(&error.without_url(), &url, "", "");
+        assert!(message.starts_with("error sending request: "), "{message}");
+        assert!(
+            message.contains("client error") || message.contains("tcp connect error"),
+            "{message}"
+        );
+        for secret in ["localuser", "localpass", "localtoken", "127.0.0.1"] {
+            assert!(
+                !message.contains(secret),
+                "error exposed {secret}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn metrics_push_error_redacts_basic_auth() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode("alice:swordfish");
+        let error = std::io::Error::other(format!("proxy rejected Basic {encoded}\nnext line"));
+        let message = metrics_push_error(&error, "not a url", "alice", "swordfish");
+        assert!(!message.contains(&encoded));
+        assert!(!message.contains('\n'));
+        assert!(message.contains("[redacted]"));
+    }
+
+    #[test]
+    fn metrics_workflow_runs_only_on_allowlisted_trusted_runners() {
+        let workflow: Value =
+            serde_saphyr::from_str(include_str!("../../.github/workflows/dev-metrics.yml"))
+                .expect("valid development metrics workflow");
+        let job = &workflow["jobs"]["collect-and-provision"];
+        assert_eq!(
+            job["runs-on"],
+            json!([
+                "self-hosted",
+                "Linux",
+                "X64",
+                "hetzner",
+                "tachyk",
+                "tachyk-metrics-writer"
+            ])
+        );
+        assert_eq!(job["environment"], "observability");
+        let condition = job["if"].as_str().expect("job condition");
+        assert!(condition.contains("github.ref == 'refs/heads/main'"));
+        assert!(condition.contains("github.event.workflow_run.event != 'pull_request'"));
     }
 }

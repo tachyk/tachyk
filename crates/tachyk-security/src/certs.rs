@@ -209,6 +209,78 @@ pub fn build_ca_mtls_client_tls_config(
     Ok(Arc::new(cfg))
 }
 
+/// Writes PKI files atomically with secure Unix permissions, independent of umask.
+/// Private keys are created as `0600` before any secret is written.
+fn write_pki_file(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut mode = if private { 0o600 } else { 0o644 };
+        match fs::symlink_metadata(path) {
+            Ok(md) => {
+                if !md.file_type().is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("PKI path is not a regular file: {}", path.display()),
+                    ));
+                }
+                // Preserve existing, more restrictive certificate permissions.
+                if !private {
+                    mode &= md.permissions().mode() & 0o644;
+                    mode |= 0o600;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+
+        let name = path.file_name().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "PKI path has no file name",
+            )
+        })?;
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(
+            ".tmp.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp = path.with_file_name(tmp_name);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        let result = (|| {
+            let created = file.metadata()?.permissions().mode() & 0o777;
+            // Remove any group or other write permissions without widening a restrictive umask.
+            let safe = if private { 0o600 } else { created & 0o644 };
+            if safe != created {
+                file.set_permissions(fs::Permissions::from_mode(safe))?;
+            }
+            file.write_all(data)?;
+            file.sync_all()?;
+            fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = private;
+        fs::write(path, data)
+    }
+}
+
 /// Generates a self-contained cluster PKI in `out_dir` with zero external `openssl` dependency:
 /// - `ca.crt` / `ca.key` (Root CA)
 /// - `server.crt` / `server.key` (SANs: localhost, 127.0.0.1, ::1, tachyk.local)
@@ -221,8 +293,12 @@ pub fn init_cluster_certs(out_dir: &Path) -> Result<(), SecurityError> {
     let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
     let ca_cert = ca_params.self_signed(&ca_key)?;
 
-    fs::write(out_dir.join("ca.crt"), ca_cert.pem())?;
-    fs::write(out_dir.join("ca.key"), ca_key.serialize_pem())?;
+    write_pki_file(&out_dir.join("ca.crt"), ca_cert.pem().as_bytes(), false)?;
+    write_pki_file(
+        &out_dir.join("ca.key"),
+        ca_key.serialize_pem().as_bytes(),
+        true,
+    )?;
 
     // Server certificate
     let mut srv_params = CertificateParams::default();
@@ -248,8 +324,16 @@ pub fn init_cluster_certs(out_dir: &Path) -> Result<(), SecurityError> {
     ];
     let srv_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
     let srv_cert = srv_params.signed_by(&srv_key, &Issuer::from_params(&ca_params, &ca_key))?;
-    fs::write(out_dir.join("server.crt"), srv_cert.pem())?;
-    fs::write(out_dir.join("server.key"), srv_key.serialize_pem())?;
+    write_pki_file(
+        &out_dir.join("server.crt"),
+        srv_cert.pem().as_bytes(),
+        false,
+    )?;
+    write_pki_file(
+        &out_dir.join("server.key"),
+        srv_key.serialize_pem().as_bytes(),
+        true,
+    )?;
 
     // Default admin & viewer client certificates
     issue_with_ca(&ca_key, "admin", Some("admin"), out_dir)?;
@@ -291,8 +375,16 @@ fn issue_with_ca(
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
     let ca_params = build_ca_params();
     let cert = params.signed_by(&key, &Issuer::from_params(&ca_params, ca_key))?;
-    fs::write(out_dir.join(format!("{cn}.crt")), cert.pem())?;
-    fs::write(out_dir.join(format!("{cn}.key")), key.serialize_pem())?;
+    write_pki_file(
+        &out_dir.join(format!("{cn}.crt")),
+        cert.pem().as_bytes(),
+        false,
+    )?;
+    write_pki_file(
+        &out_dir.join(format!("{cn}.key")),
+        key.serialize_pem().as_bytes(),
+        true,
+    )?;
     Ok(())
 }
 
@@ -592,4 +684,43 @@ pub fn generate_pod_certificate_keypair(
         pkix_public_key_der,
         proof_of_possession,
     })
+}
+#[cfg(all(test, unix))]
+mod pki_permission_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn generated_pki_files_have_secure_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("ca.key");
+        fs::write(&old, b"old key").unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o666)).unwrap();
+        let old_cert = dir.path().join("ca.crt");
+        fs::write(&old_cert, b"old cert").unwrap();
+        fs::set_permissions(&old_cert, fs::Permissions::from_mode(0o666)).unwrap();
+
+        init_cluster_certs(dir.path()).unwrap();
+        issue_client_cert(dir.path(), "extra", Some("viewer"), dir.path()).unwrap();
+        for name in ["ca", "server", "admin", "viewer", "extra"] {
+            assert_eq!(mode(&dir.path().join(format!("{name}.key"))), 0o600);
+            let cert_mode = mode(&dir.path().join(format!("{name}.crt")));
+            assert_eq!(cert_mode & 0o133, 0, "{name}.crt mode {cert_mode:o}");
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 10);
+    }
+
+    #[test]
+    fn generated_pki_files_reject_symlink_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, b"unchanged").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("ca.crt")).unwrap();
+        assert!(init_cluster_certs(dir.path()).is_err());
+        assert_eq!(fs::read(target).unwrap(), b"unchanged");
+    }
 }

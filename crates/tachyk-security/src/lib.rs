@@ -3,6 +3,7 @@ pub mod ca_rotation;
 pub mod certs;
 pub mod encryption;
 pub mod fips;
+pub mod join_tokens;
 #[cfg(feature = "kms-pkcs11")]
 pub mod kms_pkcs11;
 #[cfg(feature = "kms-vault")]
@@ -14,7 +15,10 @@ pub mod rotation;
 pub mod secret_signing;
 pub mod spiffe;
 
-pub use audit::AuditLogger;
+pub use audit::{
+    AuditLogConfig, AuditLogger, AuditPolicyLevel, DEFAULT_AUDIT_MAX_AGE_DAYS,
+    DEFAULT_AUDIT_MAX_BACKUPS, DEFAULT_AUDIT_MAX_SIZE_MB,
+};
 pub use ca_rotation::{
     CA_ROTATION_STALE_SECS, CA_ROTATION_STATE_FILE, CLUSTER_CA_ROTATION_NODES_PREFIX,
     CLUSTER_CA_ROTATION_STATE_KEY, CaCertSummary, CaRotationPhase, CaRotationState,
@@ -44,6 +48,10 @@ pub use fips::{
     active_protocol_versions, check_algorithm_allowed, check_algorithm_fips_strict,
     fips_crypto_provider, fips_status, validate_fips_startup,
 };
+pub use join_tokens::{
+    ConsumedJoinToken, DEFAULT_JOIN_TOKEN_TTL, IssuedJoinToken, JOIN_TOKEN_PREFIX, JoinTokenError,
+    JoinTokenRecord, JoinTokenStore,
+};
 #[cfg(feature = "kms-pkcs11")]
 pub use kms_pkcs11::{
     DynamicPkcs11Backend, Pkcs11Backend, Pkcs11Config, Pkcs11KmsProvider, SoftPkcs11Backend,
@@ -62,9 +70,12 @@ pub use oidc::{
 };
 pub use rbac::{PolicyRule, RbacEngine, Role, RoleBinding, Verb};
 pub use rotation::{
-    AutoRenewConfig, CertRotator, ReloadableCertResolver, ReloadableClientCertVerifier,
+    AutoRenewConfig, CertRotator, DEFAULT_CLIENT_CERT_RENEW_BEFORE, DEFAULT_CLIENT_CERT_TTL,
+    DEFAULT_NODE_CERT_RENEW_BEFORE, DEFAULT_NODE_CERT_TTL, DEFAULT_SERVING_CERT_RENEW_BEFORE,
+    DEFAULT_SERVING_CERT_TTL, ReloadableCertResolver, ReloadableClientCertVerifier,
     ReloadableServerCertVerifier, build_reloadable_client_tls_config,
     build_reloadable_optional_mtls_server_tls_config, build_reloadable_server_tls_config,
+    serving_auto_renew_if_ca_available,
 };
 
 pub use spiffe::{

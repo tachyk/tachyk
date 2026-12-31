@@ -14,7 +14,7 @@
 
 | Dimension | tachyk OS (UKI Appliance) | Talos Linux |
 | --- | --- | --- |
-| Core control plane | Single Rust binary (`tachyk`, 21.33 MiB for the v0.5.0 Linux x86_64 release, in-memory store + `io_uring` WAL + Raft) | Go Kubernetes stack (`kube-apiserver`, `etcd`, `kube-controller-manager`, `kube-scheduler`, `kubelet`) |
+| Core control plane | Single Rust binary (`tachyk`, 21.36 MiB for the v0.5.1 Linux x86_64 release, in-memory store + WAL + Raft) | Go Kubernetes stack (`kube-apiserver`, `etcd`, `kube-controller-manager`, `kube-scheduler`, `kubelet`) |
 | Rootfs contents | `/init`, `tachyk`, `crun`, CA bundle, sysctl config (zero shell, zero SSH) | `machined`, `containerd`, `runc`, Kubernetes binaries, systemd/udevd helpers (zero shell, zero SSH) |
 | Idle memory footprint | ~20 MiB control-plane RSS | ~400-800 MiB control-plane RSS |
 | Rootfs verification | `EROFS` + `composefs` + `fs-verity` root digest bound in UKI cmdline | SquashFS + `dm-verity` |

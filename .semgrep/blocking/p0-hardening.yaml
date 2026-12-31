@@ -1,0 +1,68 @@
+rules:
+  - id: tachyk-no-default-auth-none
+    message: >-
+      Listener or API server configuration must not default to auth: None or
+      optional mTLS outside explicitly insecure-named paths. Require
+      authentication and TLS/mTLS by default.
+    severity: ERROR
+    languages: [rust]
+    pattern-either:
+      - pattern-regex: 'HttpShimConfig\s*\{[\s\S]{0,600}?\bauth\s*:\s*None\b'
+      - pattern: build_reloadable_optional_mtls_server_tls_config(...)
+      - pattern: tachyk_security::build_reloadable_optional_mtls_server_tls_config(...)
+    paths:
+      exclude:
+        - "**/tests/**"
+        - "**/*_test.rs"
+        - "**/*_tests.rs"
+        - "**/tests.rs"
+        - "**/*insecure*.rs"
+        - "crates/tachyk-cli/src/dev_cli.rs"
+
+  - id: tachyk-no-trust-remote-user-default
+    message: >-
+      Identity headers (X-Remote-User / X-Remote-Group) must not be trusted by
+      default or enabled implicitly when tokens/OIDC are absent. Gate proxy
+      header trust behind an explicit flag and a verified proxy client CA.
+    severity: ERROR
+    languages: [rust]
+    pattern-either:
+      - pattern-regex: 'HttpAuthConfig\s*\{[\s\S]{0,300}?\btrust_remote_user\s*:\s*true\b'
+      - pattern: let trust_remote_user = $TOKENS.is_empty() && $OTHER;
+      - pattern: let trust_remote_user = true;
+    paths:
+      exclude:
+        - "**/tests/**"
+        - "**/*_test.rs"
+        - "**/*_tests.rs"
+        - "**/tests.rs"
+        - "**/*insecure*.rs"
+
+  - id: tachyk-no-secret-logging
+    message: >-
+      Do not log bearer tokens, passwords, secret keys, or license keys to
+      stdout, stderr, or structured logs. Redact sensitive values before
+      printing.
+    severity: ERROR
+    languages: [rust]
+    patterns:
+      - pattern-either:
+          - pattern: println!($FMT, ...)
+          - pattern: eprintln!($FMT, ...)
+          - pattern: info!($FMT, ...)
+          - pattern: warn!($FMT, ...)
+          - pattern: debug!($FMT, ...)
+          - pattern: error!($FMT, ...)
+          - pattern: tracing::info!($FMT, ...)
+          - pattern: tracing::warn!($FMT, ...)
+          - pattern: tracing::debug!($FMT, ...)
+          - pattern: tracing::error!($FMT, ...)
+      - metavariable-regex:
+          metavariable: $FMT
+          regex: '(?i).*(--token\s+\{|bearer\s+\{|bearer_token\s*=\s*\{|password\s*=\s*\{|secret_key\s*=\s*\{|license_key\s*=\s*\{|api_key\s*=\s*\{).*'
+    paths:
+      exclude:
+        - "**/tests/**"
+        - "**/*_test.rs"
+        - "**/*_tests.rs"
+        - "**/tests.rs"
