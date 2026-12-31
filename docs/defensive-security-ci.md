@@ -56,3 +56,7 @@ cargo test --locked -p tachyk-compat --test k8s_cve_protected
 ```
 
 Both modes fail if any non-Kubernetes advisory under `security/cve-coverage/` lacks a recorded per-advisory `assessment`. Record the assessment in the same change that adds the advisory. If the gate reports a new advisory, review whether it affects tachyk, add its entry, and add or name a regression test when the entry is protected or fixed. See [Kubernetes and Upstream CVE Coverage](../SECURITY.md#kubernetes-and-upstream-cve-coverage) for the full rules.
+
+## Workflow credential and dependency protections
+
+The CI, release, reproducible-build, and Terraform sync workflows set `persist-credentials: false` for every checkout, so later steps do not find the GitHub token stored in the local Git configuration. The required Semgrep gate installs Semgrep and all of its Python dependencies from [`.github/workflows/semgrep-requirements.txt`](../.github/workflows/semgrep-requirements.txt) with `pip install --require-hashes`. Release scripts receive build matrix values through environment variables. `cargo test -p xtask --test workflow_hardening --locked` checks these protections.

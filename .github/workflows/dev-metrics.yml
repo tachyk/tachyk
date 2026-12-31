@@ -29,8 +29,8 @@ concurrency:
 
 permissions:
   contents: read
-  actions: read
-  security-events: read
+  actions: read # Read workflow runs and job results for CI metrics.
+  security-events: read # Read open code scanning alerts for security metrics.
 
 jobs:
   collect-and-provision:
