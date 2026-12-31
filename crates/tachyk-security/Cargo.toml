@@ -10,6 +10,10 @@ default = []
 fips = []
 # Additionally compiles the validated AWS-LC FIPS C module (requires cmake, go, and bindgen).
 fips-module = ["fips", "rustls/fips"]
+# Optional HashiCorp Vault Transit KMS v2 provider for Secrets encryption at rest.
+kms-vault = []
+# Optional PKCS#11 / HSM KMS v2 provider for Secrets encryption at rest.
+kms-pkcs11 = []
 
 [dependencies]
 tachyk-wal = { path = "../tachyk-wal" }

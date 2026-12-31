@@ -3889,6 +3889,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pki = dir.path().join("pki");
         fs::create_dir_all(&pki).unwrap();
+        chmod(&pki, 0o755);
         fs::write(pki.join("ca.crt"), b"c").unwrap();
         // The directory mode depends on the runner's umask; set it explicitly.
         chmod(&pki, 0o700);
