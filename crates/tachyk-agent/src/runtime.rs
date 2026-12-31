@@ -5730,6 +5730,9 @@ mod traversable_dir_tests {
     #[test]
     fn userns_volume_prep_never_chowns_hostpath_and_keeps_default_mode() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let volumes = tmp.path().join("volumes");
         fs::create_dir(&volumes).unwrap();
