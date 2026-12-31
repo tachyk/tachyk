@@ -77,6 +77,8 @@ The CodeQL workflow installs the pinned Rust toolchain from `rust-toolchain.toml
 
 The API contract and cluster posture jobs in `defensive-security` start their loopback servers with `scripts/ci-start-test-server.sh`. The script selects available ports for the native and HTTP listeners and verifies through `/proc` that the job's own server process owns both listeners before running tests. If a port is taken during startup, it stops only its own process and retries. It fails if no server becomes ready. This prevents concurrent jobs on the same host from connecting to another job's server, while preserving each job's authentication settings. Run `python3 scripts/test-ci-start-test-server.py` to test this behavior.
 
+`scripts/test-server-ports.sh` is the shared port allocator for these CI jobs and the failure-domain end-to-end tests in `crates/tachyk-cli/tests/failure_domain_e2e.rs`. It selects distinct available ports from 20000 through 29999, below the default Linux ephemeral port range and the Kubernetes NodePort range. The failure-domain tests hold the selected listeners until every address is chosen and fail if no available ports can be reserved. If another process takes a port before the failure-domain cluster starts, the test stops its own servers and retries with fresh ports, for up to ten attempts.
+
 ## Ephemeral Runner Controller
 
 The ephemeral runner controller lives in `infra/runner-controller/` and runs as a pure-Rust Cloudflare Worker compiled to WebAssembly (`tachyk-runner-controller`).
