@@ -209,16 +209,63 @@ jobs:
       - name: Push image
         if: github.event_name != 'pull_request'
         id: push
+        shell: bash
         env:
           IMAGE_TAR: ${{ steps.build.outputs.image }}
         run: |
           set -euo pipefail
+          # crane prints the digest of each successfully pushed image to stdout.
+          # Use that digest instead of reading a mutable tag back from GHCR,
+          # where a newly written image may not be visible immediately.
+          local_digest="$(crane digest --tarball "$IMAGE_TAR")"
           digest=""
           while IFS= read -r tag; do
-            crane push "$IMAGE_TAR" "$tag"
-            digest="$(crane digest "$tag")"
+            published="$(crane push "$IMAGE_TAR" "$tag")"
+            echo "$published"
+            pushed="${published#"${IMAGE}@"}"
+            if [[ "$published" != "${IMAGE}@${pushed}" ]] || [[ ! "$pushed" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::crane push did not return a valid digest for $IMAGE" >&2
+              exit 1
+            fi
+            if [[ "$pushed" != "$local_digest" ]]; then
+              echo "::error::Published image digest does not match the verified local image" >&2
+              exit 1
+            fi
+            digest="$pushed"
           done < "$RUNNER_TEMP/image-tags"
           test -n "$digest"
+
+          # Wait until the immutable image is readable before signing and attesting it.
+          # Retry only when the registry reports that the manifest is not yet available.
+          lookup_errors="$RUNNER_TEMP/image-digest-errors"
+          verified=false
+          attempts=7
+          delay=2
+          for ((attempt = 1; attempt <= attempts; attempt++)); do
+            if observed="$(crane digest "${IMAGE}@${digest}" 2>"$lookup_errors")"; then
+              cat "$lookup_errors" >&2
+              if [[ "$observed" != "$digest" ]]; then
+                echo "::error::Registry returned a different digest for ${IMAGE}@${digest}" >&2
+                exit 1
+              fi
+              verified=true
+              break
+            fi
+            cat "$lookup_errors" >&2
+            if ! grep -Eq 'MANIFEST_UNKNOWN|unexpected status code 404' "$lookup_errors"; then
+              echo "::error::Could not read ${IMAGE}@${digest} from the registry" >&2
+              exit 1
+            fi
+            if (( attempt == attempts )); then
+              echo "::error::${IMAGE}@${digest} is still unavailable after $attempts attempts" >&2
+              exit 1
+            fi
+            echo "${IMAGE}@${digest} is not yet available; retrying in $delay seconds (attempt $attempt/$attempts)" >&2
+            sleep "$delay"
+            delay=$((delay * 2))
+          done
+          test "$verified" = true
+          rm -f "$lookup_errors"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "Pushed $IMAGE@$digest"
 

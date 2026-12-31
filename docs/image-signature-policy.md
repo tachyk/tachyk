@@ -38,3 +38,7 @@ Other images are not required to be signed unless a policy file says so. Set `TA
 Rules are matched from last to first, so a later rule can override the built-in `ghcr.io/tachyk/` rule. Setting `"require_signature": false` for `registry: "ghcr.io"`, `repository_prefix: "tachyk/"` disables the default requirement for matching images.
 
 Platform packages that are not pulled as container images are outside this node pull check. Their verification follows the same signature rules as release binaries when they are installed as signed artifacts.
+
+## Publishing and signing
+
+The [container workflow](../.github/workflows/container.yml) takes the image digest from each successful `crane push` and checks that it matches the verified local image. It then reads that immutable digest from the registry. If the registry temporarily reports the manifest as missing, the workflow retries up to seven attempts with exponential backoff. Other errors, digest mismatches, and exhausted retries stop the workflow before signing. Cosign signatures and provenance attestations use the same verified digest.
