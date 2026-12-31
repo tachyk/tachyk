@@ -128,6 +128,7 @@ fn extract_rekor_public_key_b64(body: &Value) -> Option<&str> {
 
 pub fn run(args: &[String]) -> bool {
     let mut repo = "tachyk/tachyk".to_string();
+    let mut report: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -140,8 +141,19 @@ pub fn run(args: &[String]) -> bool {
                     return false;
                 }
             }
+            "--report" => {
+                if let Some(v) = args.get(i + 1) {
+                    report = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("rekor-monitor: --report requires a value");
+                    return false;
+                }
+            }
             "--help" | "-h" => {
-                println!("usage: cargo xtask rekor-monitor [--repo <owner/repo>]");
+                println!(
+                    "usage: cargo xtask rekor-monitor [--repo <owner/repo>] [--report <path>]"
+                );
                 return true;
             }
             other => {
@@ -151,13 +163,31 @@ pub fn run(args: &[String]) -> bool {
         }
     }
 
-    match monitor_repo(&repo) {
-        Ok(()) => true,
+    let published = monitor_repo(&repo);
+    let identity = monitor_identities(&repo, report.as_deref());
+    let mut failed = false;
+    if let Err(e) = published {
+        eprintln!("rekor-monitor: {e}");
+        failed = true;
+    }
+    match identity {
+        Ok(anomalies) if anomalies.is_empty() => {}
+        Ok(anomalies) => {
+            for a in &anomalies {
+                eprintln!("rekor-monitor: ANOMALY: {a}");
+            }
+            eprintln!(
+                "rekor-monitor: {} identity anomaly/anomalies detected",
+                anomalies.len()
+            );
+            failed = true;
+        }
         Err(e) => {
             eprintln!("rekor-monitor: {e}");
-            false
+            failed = true;
         }
     }
+    !failed
 }
 
 fn monitor_repo(repo: &str) -> Result<(), String> {
@@ -332,4 +362,405 @@ fn monitor_repo(repo: &str) -> Result<(), String> {
     }
     println!("rekor-monitor: no unauthorized Rekor entries detected.");
     Ok(())
+}
+
+fn get_json_retry(client: &Client, url: &str) -> Result<Value, String> {
+    let mut delay = 2u64;
+    for attempt in 0..6 {
+        let resp = client
+            .get(url)
+            .send()
+            .map_err(|e| format!("GET {url}: {e}"))?;
+        if resp.status().as_u16() == 429 && attempt < 5 {
+            std::thread::sleep(Duration::from_secs(delay));
+            delay = (delay * 2).min(30);
+            continue;
+        }
+        return resp
+            .error_for_status()
+            .map_err(|e| format!("GET {url} status: {e}"))?
+            .json()
+            .map_err(|e| format!("parse {url}: {e}"));
+    }
+    Err(format!("GET {url}: rate limited"))
+}
+
+fn parse_rfc3339_unix(value: &str) -> Option<i64> {
+    let value = value.strip_suffix('Z')?;
+    let (date, time) = value.split_once('T')?;
+    let mut d = date.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: i64 = d.next()?.parse().ok()?;
+    let day: i64 = d.next()?.parse().ok()?;
+    let mut t = time.split(':');
+    let hour: i64 = t.next()?.parse().ok()?;
+    let minute: i64 = t.next()?.parse().ok()?;
+    let second: i64 = t.next()?.parse().ok()?;
+    Some(days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+struct IdentityFinding {
+    subject: String,
+    uuid: String,
+    digest: String,
+    kind: String,
+    status: String,
+}
+
+fn github_get(client: &Client, url: &str, token: &Option<String>) -> Result<Value, String> {
+    let mut req = client
+        .get(url)
+        .header("Accept", "application/vnd.github+json");
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    req.send()
+        .map_err(|e| format!("GET {url}: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("GET {url} status: {e}"))?
+        .json()
+        .map_err(|e| format!("parse {url}: {e}"))
+}
+
+fn list_names(
+    client: &Client,
+    url: &str,
+    token: &Option<String>,
+    field: &str,
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for page in 1..20 {
+        let sep = if url.contains('?') { "&" } else { "?" };
+        let value = github_get(
+            client,
+            &format!("{url}{sep}per_page=100&page={page}"),
+            token,
+        )?;
+        let Some(items) = value.as_array() else {
+            return Err(format!("expected array from {url}"));
+        };
+        if items.is_empty() {
+            break;
+        }
+        for item in items {
+            if let Some(name) = item.get(field).and_then(Value::as_str) {
+                out.push(name.to_string());
+            }
+        }
+        if items.len() < 100 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn subject_uuids(client: &Client, subject: &str) -> Result<Vec<String>, String> {
+    let resp = client
+        .post(format!("{REKOR_BASE}/index/retrieve"))
+        .json(&serde_json::json!({ "subject": subject }))
+        .send()
+        .map_err(|e| format!("Rekor subject search: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Rekor subject search status: {e}"))?;
+    let value: Value = resp
+        .json()
+        .map_err(|e| format!("parse Rekor subject search: {e}"))?;
+    let Some(items) = value.as_array() else {
+        return Err("Rekor subject search did not return an array".into());
+    };
+    Ok(items
+        .iter()
+        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .collect())
+}
+
+fn entry_digest_and_kind(body: &Value) -> (String, String) {
+    let kind = body
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let digest = body
+        .pointer("/spec/data/hash/value")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            body.pointer("/spec/payloadHash/value")
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    (digest, kind)
+}
+
+fn monitor_identities(repo: &str, report_path: Option<&str>) -> Result<Vec<String>, String> {
+    let client = Client::builder()
+        .user_agent("tachyk-rekor-monitor/1.0")
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("build HTTP client: {e}"))?;
+    let token = env::var("GH_TOKEN")
+        .or_else(|_| env::var("GITHUB_TOKEN"))
+        .ok()
+        .filter(|s| !s.is_empty());
+
+    let tags = list_names(
+        &client,
+        &format!("https://api.github.com/repos/{repo}/tags"),
+        &token,
+        "name",
+    )?;
+    let branches = list_names(
+        &client,
+        &format!("https://api.github.com/repos/{repo}/branches"),
+        &token,
+        "name",
+    )?;
+    let releases: Vec<Value> = github_get(
+        &client,
+        &format!("https://api.github.com/repos/{repo}/releases?per_page=100"),
+        &token,
+    )?
+    .as_array()
+    .cloned()
+    .ok_or_else(|| "expected release array".to_string())?;
+
+    let mut published = BTreeSet::new();
+    let mut published_at: BTreeMap<String, i64> = BTreeMap::new();
+    let mut published_digests: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for rel in &releases {
+        if rel.get("draft").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let Some(tag) = rel.get("tag_name").and_then(Value::as_str) else {
+            continue;
+        };
+        published.insert(tag.to_string());
+        if let Some(ts) = rel.get("published_at").and_then(Value::as_str)
+            && let Some(unix) = parse_rfc3339_unix(ts)
+        {
+            published_at.insert(tag.to_string(), unix);
+        }
+        let mut digests = BTreeSet::new();
+        if let Some(assets) = rel.get("assets").and_then(Value::as_array) {
+            for asset in assets {
+                let Some(name) = asset.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if name.ends_with(".sigstore.json") {
+                    continue;
+                }
+                let Some(url) = asset.get("browser_download_url").and_then(Value::as_str) else {
+                    continue;
+                };
+                let bytes = client
+                    .get(url)
+                    .send()
+                    .map_err(|e| format!("download {tag}/{name}: {e}"))?
+                    .error_for_status()
+                    .map_err(|e| format!("download status {tag}/{name}: {e}"))?
+                    .bytes()
+                    .map_err(|e| format!("read {tag}/{name}: {e}"))?;
+                digests.insert(to_lower_hex(&Sha256::digest(&bytes)));
+            }
+        }
+        published_digests.insert(tag.to_string(), digests);
+    }
+
+    let mut queries: Vec<(String, String)> = Vec::new();
+    for tag in &tags {
+        queries.push((
+            format!("https://github.com/{repo}/.github/workflows/release.yml@refs/tags/{tag}"),
+            format!("release-tag:{tag}"),
+        ));
+        queries.push((
+            format!("https://github.com/{repo}/.github/workflows/container.yml@refs/tags/{tag}"),
+            format!("container-tag:{tag}"),
+        ));
+    }
+    for branch in &branches {
+        queries.push((
+            format!("https://github.com/{repo}/.github/workflows/release.yml@refs/heads/{branch}"),
+            format!("release-branch:{branch}"),
+        ));
+        queries.push((
+            format!(
+                "https://github.com/{repo}/.github/workflows/container.yml@refs/heads/{branch}"
+            ),
+            format!("container-branch:{branch}"),
+        ));
+    }
+    queries.push((
+        format!(
+            "https://github.com/{repo}/.github/workflows/sign-existing-releases.yml@refs/heads/main"
+        ),
+        "retroactive-main".into(),
+    ));
+
+    let mut findings = Vec::new();
+    let mut anomalies = Vec::new();
+    for (subject, label) in &queries {
+        let uuids = subject_uuids(&client, subject)?;
+        for uuid in uuids {
+            let entry_value = get_json_retry(&client, &format!("{REKOR_BASE}/log/entries/{uuid}"))?;
+            let entry_map: BTreeMap<String, Value> = serde_json::from_value(entry_value)
+                .map_err(|e| format!("parse Rekor entry {uuid}: {e}"))?;
+            for entry in entry_map.values() {
+                let Some(body_b64) = entry.get("body").and_then(Value::as_str) else {
+                    anomalies.push(format!("{label}: entry {uuid} has no body"));
+                    continue;
+                };
+                let body_bytes = B64
+                    .decode(body_b64)
+                    .map_err(|e| format!("decode Rekor body: {e}"))?;
+                let body: Value = serde_json::from_slice(&body_bytes)
+                    .map_err(|e| format!("parse Rekor body: {e}"))?;
+                let (digest, kind) = entry_digest_and_kind(&body);
+                let mut status = "accepted".to_string();
+                if let Some(pub_b64) = extract_rekor_public_key_b64(&body) {
+                    let pem_bytes = B64
+                        .decode(pub_b64)
+                        .map_err(|e| format!("decode Rekor publicKey: {e}"))?;
+                    let (uris, issuer) = extract_cert_san_and_issuer(&pem_bytes)?;
+                    if issuer.as_deref() != Some(EXPECTED_ISSUER) {
+                        status = "anomaly".into();
+                        anomalies.push(format!(
+                            "{label}: unexpected OIDC issuer {issuer:?} on {uuid}"
+                        ));
+                    }
+                    if !uris.iter().any(|u| u == subject) {
+                        status = "anomaly".into();
+                        anomalies.push(format!(
+                            "{label}: certificate identity {uris:?} does not match queried subject"
+                        ));
+                    }
+                }
+                if let Some(tag) = label.strip_prefix("release-tag:") {
+                    if !published.contains(tag) {
+                        status = "anomaly".into();
+                        anomalies.push(format!(
+                            "release identity for unpublished tag {tag} has Rekor entry {uuid}"
+                        ));
+                    } else if kind == "dsse" {
+                        status = "attestation".into();
+                    } else if !digest.is_empty()
+                        && !published_digests
+                            .get(tag)
+                            .is_some_and(|set| set.contains(&digest))
+                    {
+                        let integrated = entry
+                            .get("integratedTime")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        let published_time = published_at.get(tag).copied().unwrap_or(i64::MAX);
+                        if integrated < published_time {
+                            status = "superseded".into();
+                        } else {
+                            status = "anomaly".into();
+                            anomalies.push(format!(
+                                "{tag}: Rekor entry {uuid} digest {digest} does not match a published release asset"
+                            ));
+                        }
+                    }
+                } else if let Some(tag) = label.strip_prefix("container-tag:") {
+                    if !published.contains(tag) {
+                        status = "anomaly".into();
+                        anomalies.push(format!(
+                            "container identity for unpublished tag {tag} has Rekor entry {uuid}"
+                        ));
+                    }
+                } else if let Some(branch) = label.strip_prefix("release-branch:") {
+                    status = "anomaly".into();
+                    anomalies.push(format!(
+                        "release workflow identity on branch {branch} has Rekor entry {uuid}"
+                    ));
+                } else if let Some(branch) = label.strip_prefix("container-branch:") {
+                    if branch != "main" {
+                        status = "anomaly".into();
+                        anomalies.push(format!(
+                            "container workflow identity on branch {branch} has Rekor entry {uuid}"
+                        ));
+                    }
+                } else if label == "retroactive-main" {
+                    // Retroactive signatures of legacy releases are expected.
+                }
+                findings.push(IdentityFinding {
+                    subject: subject.clone(),
+                    uuid: uuid.clone(),
+                    digest,
+                    kind,
+                    status,
+                });
+            }
+        }
+    }
+
+    let accepted = findings.iter().filter(|f| f.status == "accepted").count();
+    println!(
+        "rekor-monitor: identity search checked {} Rekor entries across {} subjects; {accepted} accepted.",
+        findings.len(),
+        queries.len()
+    );
+
+    if let Some(path) = report_path {
+        let mut json = String::from("{\n");
+        json.push_str(&format!(
+            "  \"repository\": {},\n",
+            serde_json::to_string(repo).unwrap()
+        ));
+        json.push_str(&format!("  \"entries_checked\": {},\n", findings.len()));
+        json.push_str(&format!("  \"anomalies\": {},\n", anomalies.len()));
+        json.push_str("  \"findings\": [\n");
+        for (i, f) in findings.iter().enumerate() {
+            let comma = if i + 1 == findings.len() { "" } else { "," };
+            json.push_str(&format!(
+                "    {{\"subject\": {}, \"uuid\": {}, \"digest\": {}, \"kind\": {}, \"status\": {}}}{comma}\n",
+                serde_json::to_string(&f.subject).unwrap(),
+                serde_json::to_string(&f.uuid).unwrap(),
+                serde_json::to_string(&f.digest).unwrap(),
+                serde_json::to_string(&f.kind).unwrap(),
+                serde_json::to_string(&f.status).unwrap(),
+            ));
+        }
+        json.push_str("  ]\n}\n");
+        std::fs::write(path, json).map_err(|e| format!("write report {path}: {e}"))?;
+
+        let md_path = format!("{path}.md");
+        let mut md = String::from("# Rekor transparency monitor\n\n");
+        md.push_str(&format!("Repository: {repo}\n\n"));
+        md.push_str(&format!("Entries checked: {}\n\n", findings.len()));
+        md.push_str(&format!("Anomalies: {}\n\n", anomalies.len()));
+        if anomalies.is_empty() {
+            md.push_str(
+                "No unexpected Rekor entries were found for the tachyk signing identities.\n",
+            );
+        } else {
+            md.push_str("Unexpected entries:\n\n");
+            for a in &anomalies {
+                md.push_str(&format!("- {a}\n"));
+            }
+        }
+        std::fs::write(&md_path, md).map_err(|e| format!("write report {md_path}: {e}"))?;
+        if let Ok(summary) = env::var("GITHUB_STEP_SUMMARY") {
+            let text = std::fs::read_to_string(&md_path).unwrap_or_default();
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(summary)
+                .and_then(|mut f| {
+                    use std::io::Write;
+                    f.write_all(text.as_bytes())
+                });
+        }
+    }
+    Ok(anomalies)
 }

@@ -17,7 +17,7 @@ jobs:
   monitor:
     name: Monitor Rekor transparency log
     runs-on: [self-hosted, Linux, X64, hetzner, tachyk] # zizmor: ignore[self-hosted-runner]
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,4 +32,14 @@ jobs:
       - name: Audit Rekor transparency log entries for tachyk release identity
         env:
           GH_TOKEN: ${{ github.token }}
-        run: cargo xtask rekor-monitor --repo "$GITHUB_REPOSITORY"
+        run: cargo xtask rekor-monitor --repo "$GITHUB_REPOSITORY" --report rekor-monitor-report.json
+
+      - name: Publish monitor report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rekor-monitor-report
+          path: |
+            rekor-monitor-report.json
+            rekor-monitor-report.json.md
+          if-no-files-found: warn
