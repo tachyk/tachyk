@@ -2096,6 +2096,34 @@
       })(i);
     }
 
+    // Renders built-in tutorial prose that may contain <strong> and <code> markup.
+    // Only those two tags are turned into elements; every other character is
+    // inserted as text, so no markup is parsed from strings.
+    function appendTutorialProse(target, text) {
+      var pattern = /<(\/?)(strong|code)>/g;
+      var stack = [target];
+      var last = 0;
+      var match;
+      while ((match = pattern.exec(text)) !== null) {
+        if (match.index > last) {
+          stack[stack.length - 1].appendChild(document.createTextNode(text.slice(last, match.index)));
+        }
+        if (match[1] === "/") {
+          if (stack.length > 1) {
+            stack.pop();
+          }
+        } else {
+          var el = document.createElement(match[2]);
+          stack[stack.length - 1].appendChild(el);
+          stack.push(el);
+        }
+        last = pattern.lastIndex;
+      }
+      if (last < text.length) {
+        stack[stack.length - 1].appendChild(document.createTextNode(text.slice(last)));
+      }
+    }
+
     var body = $("step-body");
     body.textContent = "";
     body.scrollTop = 0;
@@ -2107,8 +2135,7 @@
     step.blocks.forEach(function (blk) {
       if (blk.type === "p") {
         var p = document.createElement("p");
-        // nosemgrep: tachyk-no-dynamic-innerhtml-html -- static built-in tutorial prose
-        p.innerHTML = blk.text;
+        appendTutorialProse(p, blk.text);
         body.appendChild(p);
       } else if (blk.type === "note") {
         var n = document.createElement("div");

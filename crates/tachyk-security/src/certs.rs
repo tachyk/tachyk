@@ -708,8 +708,8 @@ mod pki_permission_tests {
         issue_client_cert(dir.path(), "extra", Some("viewer"), dir.path()).unwrap();
         for name in ["ca", "server", "admin", "viewer", "extra"] {
             assert_eq!(mode(&dir.path().join(format!("{name}.key"))), 0o600);
-            let cert_mode = mode(&dir.path().join(format!("{name}.crt")));
-            assert_eq!(cert_mode & 0o133, 0, "{name}.crt mode {cert_mode:o}");
+            let file_mode = mode(&dir.path().join(format!("{name}.crt")));
+            assert_eq!(file_mode & 0o133, 0, "{name}.crt mode {file_mode:o}");
         }
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 10);
     }

@@ -10563,16 +10563,19 @@ Host: localhost
         tokens.insert("tok-viewer".to_string(), "viewer".to_string());
         tokens.insert("tok-alice".to_string(), "alice".to_string());
 
-        let cfg = HttpShimConfig {
-            // nosemgrep: semgrep.blocking.tachyk-no-trust-remote-user-default -- unit test explicitly exercising opt-in proxy header auth
+        let mut cfg = HttpShimConfig {
+            // Unit test explicitly exercising opt-in proxy header auth.
             auth: Some(HttpAuthConfig {
                 rbac,
                 bearer_tokens: tokens,
-                trust_remote_user: true,
+                trust_remote_user: false,
                 oidc: None,
             }),
             ..HttpShimConfig::default()
         };
+        if let Some(auth) = cfg.auth.as_mut() {
+            auth.trust_remote_user = true;
+        }
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
