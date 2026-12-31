@@ -44,7 +44,7 @@ workflow.
 - `platform-upgrade-pr.yml`: runs on a weekly schedule or manual dispatch, upgrades pinned platform package versions via `tachyk platform upgrade`, and opens a pull request when changes exist. The latest catalog version comes from `tachyk platform catalog --latest`.
 - `gitlab/platform-gitlab-ci.yml`: GitLab CI pipeline template for configuration validation, drift detection, and scheduled/manual upgrade previews.
 
-See [Versioned Platform Packages](../../docs/platform-packages.md) for details.
+These CI templates are part of the Apache-2.0 core. See [Versioned Platform Packages](../../docs/platform-packages.md) and its [Editions](../../docs/platform-packages.md#editions) section for details.
 
 ## Repository templates
 

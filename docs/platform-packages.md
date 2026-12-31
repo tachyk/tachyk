@@ -105,6 +105,31 @@ tachyk platform upgrade --config tachyk-platform.yaml --output ./platform-gitops
 - **GitLab CI**:
   - `.gitlab-ci.yml` (template at `templates/ci/gitlab/platform-gitlab-ci.yml`) — validates configuration, checks drift, and provides a scheduled/manual upgrade preview job.
 
+## Editions
+
+Platform packages are available in the open-source core and in the Enterprise Edition.
+
+### Core
+
+The platform core is licensed under the [Apache License, Version 2.0](../LICENSE) and remains open source. It does not require a license key. It consists of:
+
+- The `tachyk platform` CLI, with the `init`, `validate`, `catalog`, `render`, `diff`, and `upgrade` commands.
+- The [platform configuration JSON Schema](../schemas/tachyk-platform.schema.json) for `tachyk-platform.yaml`.
+- The base package: kube-prometheus-stack, Loki, Kyverno, Gateway API with ACME, optional Velero, and the tachyk web UI.
+- The [CI templates](../templates/ci/README.md) for GitHub Actions and GitLab CI.
+
+### Enterprise Edition
+
+tachyk Enterprise Edition is a separate, proprietary commercial product that builds on the core. It adds:
+
+- **Signed LTS channel**: a signed, hardened package channel with long-term support and backported fixes, software bills of materials (SBOM), vulnerability exploitability exchange (VEX) statements, and FIPS builds.
+- **Staged fleet rollouts**: staged distribution of package versions across many clusters, with canary checks and rollback.
+- **Compliance profile packages**: packages for the NIS2, SOC 2, and ISO 27001 compliance profiles.
+- **Enterprise component packages**: packages for runtime security, SAML and SCIM, and signed audit.
+- **Air-gapped offline bundles**: offline bundles for installing platform packages in environments without internet access.
+
+See [Licensing](../LICENSING.md) and the [Enterprise License Addendum](../LICENSE-ENTERPRISE.md) for details. For commercial licensing or evaluation, contact [licensing@tachyk.dev](mailto:licensing@tachyk.dev).
+
 ## Related Documentation
 
 - [GitOps Compatibility (Argo CD, Flux, and Helm)](gitops.md)
