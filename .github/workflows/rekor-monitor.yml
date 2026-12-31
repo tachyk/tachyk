@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   monitor:
+    name: Monitor Rekor transparency log
     runs-on: [self-hosted, Linux, X64, hetzner, tachyk] # zizmor: ignore[self-hosted-runner]
     timeout-minutes: 15
     steps:
