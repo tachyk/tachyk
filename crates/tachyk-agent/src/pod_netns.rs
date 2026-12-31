@@ -549,19 +549,28 @@ pub fn setup_builtin_pod_netns(
         // Enable bridge hairpin mode so a pod can reach its own Service ClusterIP.
         let _ = nl.set_hairpin(&names.veth_host);
         let peer = names.veth_peer.clone();
-        nlx::in_netns(&names.ns_name, |pnl| {
+        let pod_mac = nlx::in_netns(&names.ns_name, |pnl| {
             pnl.set_up("lo")?;
             pnl.rename(&peer, "eth0")?;
             pnl.set_mtu("eth0", mtu32)?;
             pnl.add_addr_v4("eth0", pod_ip, prefix)?;
             pnl.set_up("eth0")?;
             pnl.replace_default_route_v4("eth0", gw)?;
-            Ok(())
+            pnl.get_link_mac("eth0")
         })
         .map_err(|e| format!("configure pod netns {}: {e}", names.ns_name))?;
+        // Immediately seed the host bridge ARP cache with the new pod's MAC so
+        // reused pod IPs never blackhole probes or routed traffic on a stale
+        // REACHABLE entry from a recently deleted pod.
+        if nl
+            .replace_neigh_v4(POD_BRIDGE_NAME, pod_ip, pod_mac)
+            .is_err()
+        {
+            let _ = nl.del_neigh_v4(POD_BRIDGE_NAME, pod_ip);
+        }
         Ok(())
     })() {
-        teardown_builtin_pod_netns_locked(pod_key);
+        teardown_builtin_pod_netns_locked(pod_key, Some(pod_ip));
         return Err(err);
     }
 
@@ -793,29 +802,43 @@ pub fn teardown_host_ports(_pod_key: &str) {}
 /// Best-effort teardown of the pod's host veth and Linux network namespace.
 #[cfg(target_os = "linux")]
 pub fn teardown_builtin_pod_netns(pod_key: &str) {
+    teardown_builtin_pod_netns_with_ip(pod_key, None);
+}
+
+/// Best-effort teardown of the pod's host veth, Linux network namespace, and
+/// host bridge ARP neighbor entry for `pod_ip` (when known).
+#[cfg(target_os = "linux")]
+pub fn teardown_builtin_pod_netns_with_ip(pod_key: &str, pod_ip: Option<Ipv4Addr>) {
     if unsafe { libc::geteuid() } != 0 {
         return;
     }
     teardown_host_ports(pod_key);
     let _guard = NODE_NET_LOCK.lock();
-    teardown_builtin_pod_netns_locked(pod_key);
+    teardown_builtin_pod_netns_locked(pod_key, pod_ip);
 }
 
 #[cfg(target_os = "linux")]
-fn teardown_builtin_pod_netns_locked(pod_key: &str) {
+fn teardown_builtin_pod_netns_locked(pod_key: &str, pod_ip: Option<Ipv4Addr>) {
     let names = pod_netns_names(pod_key);
+    let mut nl = crate::pod_netlink::Nl::open().ok();
     if crate::pod_netlink::link_exists(&names.veth_host)
-        && let Ok(mut nl) = crate::pod_netlink::Nl::open()
+        && let Some(ref mut sock) = nl
     {
-        let _ = nl.del_link(&names.veth_host);
+        let _ = sock.del_link(&names.veth_host);
     }
     if crate::pod_netlink::netns_exists(&names.ns_name) {
         let _ = crate::pod_netlink::netns_del(&names.ns_name);
+    }
+    if let (Some(ip), Some(sock)) = (pod_ip, nl.as_mut()) {
+        let _ = sock.del_neigh_v4(POD_BRIDGE_NAME, ip);
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 pub fn teardown_builtin_pod_netns(_pod_key: &str) {}
+
+#[cfg(not(target_os = "linux"))]
+pub fn teardown_builtin_pod_netns_with_ip(_pod_key: &str, _pod_ip: Option<Ipv4Addr>) {}
 
 /// Names of builtin pod network namespaces that do not belong to a live pod.
 ///
@@ -1072,14 +1095,46 @@ mod tests {
             "node firewall rules must not be duplicated per pod"
         );
 
-        // Recreating the same pod key must replace stale state without failing.
+        // Recreating the same pod key must replace stale state and update the host
+        // bridge ARP entry to the new pod eth0 MAC without failing.
         setup_builtin_pod_netns(key_a, Ipv4Addr::new(10, 244, 0, 21), "10.244.0.0/24")
             .expect("stale cleanup must not fail pod setup");
         assert!(std::path::Path::new(&path_a).exists());
+        let expected_mac =
+            crate::pod_netlink::in_netns(&names_a.ns_name, |pnl| pnl.get_link_mac("eth0"))
+                .expect("read pod eth0 MAC");
+        let expected_mac_str = format!(
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            expected_mac[0],
+            expected_mac[1],
+            expected_mac[2],
+            expected_mac[3],
+            expected_mac[4],
+            expected_mac[5]
+        );
+        let neigh = std::process::Command::new("ip")
+            .args(["neigh", "show", "10.244.0.21", "dev", POD_BRIDGE_NAME])
+            .output()
+            .expect("ip neigh show");
+        let neigh_out = String::from_utf8_lossy(&neigh.stdout);
+        assert!(
+            neigh_out.contains(&expected_mac_str),
+            "bridge ARP entry must match new pod eth0 MAC {expected_mac_str}: {neigh_out}"
+        );
 
-        teardown_builtin_pod_netns(key_a);
-        teardown_builtin_pod_netns(key_a);
-        teardown_builtin_pod_netns(key_b);
+        teardown_builtin_pod_netns_with_ip(key_a, Some(Ipv4Addr::new(10, 244, 0, 21)));
+        teardown_builtin_pod_netns_with_ip(key_a, Some(Ipv4Addr::new(10, 244, 0, 21)));
+        teardown_builtin_pod_netns_with_ip(key_b, Some(Ipv4Addr::new(10, 244, 0, 22)));
+        let neigh_after = std::process::Command::new("ip")
+            .args(["neigh", "show", "10.244.0.21", "dev", POD_BRIDGE_NAME])
+            .output()
+            .expect("ip neigh show after teardown");
+        assert!(
+            String::from_utf8_lossy(&neigh_after.stdout)
+                .trim()
+                .is_empty(),
+            "bridge ARP entry must be removed on teardown"
+        );
         assert!(!std::path::Path::new(&path_a).exists());
         assert!(!std::path::Path::new(&path_b).exists());
         assert!(!crate::pod_netlink::link_exists(&names_a.veth_host));
