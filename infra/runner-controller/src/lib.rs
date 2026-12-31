@@ -265,7 +265,7 @@ write_files:
       JIT_FILE="/run/tachyk-jitconfig"
       JIT_VAL="$(cat "$JIT_FILE")"
       rm -f "$JIT_FILE"
-      timeout 6600 su - runner -c "cd /home/runner/actions-runner && ./run.sh --jitconfig '$JIT_VAL'" || true
+      timeout 6600 su - runner -c "umask 022 && cd /home/runner/actions-runner && ./run.sh --jitconfig '$JIT_VAL'" || true
 
 runcmd:
   - sysctl --system
