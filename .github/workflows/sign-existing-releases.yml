@@ -23,6 +23,10 @@ on:
           - v0.2.1
           - v0.3.0
 
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
 permissions:
   contents: read # Check out the repository without write access.
 
@@ -146,7 +150,7 @@ jobs:
           PY
           cat new/*.intoto.jsonl
 
-      - uses: ./.github/actions/install-cosign
+      - uses: $/.github/actions/install-cosign
 
       - name: sign files that have no Cosign bundle yet
         run: |

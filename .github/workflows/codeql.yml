@@ -46,7 +46,7 @@ jobs:
           persist-credentials: false
 
       - name: Isolate Cargo home
-        uses: ./.github/actions/isolate-cargo-home
+        uses: $/.github/actions/isolate-cargo-home
         if: matrix.language == 'rust'
 
       # The CodeQL Rust extractor runs "cargo metadata" to load the workspace,

@@ -80,8 +80,9 @@ jobs:
           persist-credentials: false
 
       - name: Isolate Cargo home
-        uses: ./.github/actions/isolate-cargo-home
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        uses: $/.github/actions/isolate-cargo-home
+      - name: Install pinned Rust toolchain
+        uses: $/.github/actions/install-rust
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -116,8 +117,9 @@ jobs:
           persist-credentials: false
 
       - name: Isolate Cargo home
-        uses: ./.github/actions/isolate-cargo-home
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        uses: $/.github/actions/isolate-cargo-home
+      - name: Install pinned Rust toolchain
+        uses: $/.github/actions/install-rust
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -211,8 +213,9 @@ jobs:
           persist-credentials: false
 
       - name: Isolate Cargo home
-        uses: ./.github/actions/isolate-cargo-home
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        uses: $/.github/actions/isolate-cargo-home
+      - name: Install pinned Rust toolchain
+        uses: $/.github/actions/install-rust
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -263,7 +266,6 @@ jobs:
           sed -i 's/^          //' "$RUNNER_TEMP/tachyk-posture/kubeconfig"
 
       - name: Kubescape NSA and MITRE frameworks
-        working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
           tools="$RUNNER_TEMP/sectools"
@@ -276,13 +278,12 @@ jobs:
           done
 
       - name: kube-bench CIS Kubernetes Benchmark
-        working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/sectools"
           ./kube-bench run --config-dir ./cfg --benchmark cis-1.24 --json \
             --outputfile "$RUNNER_TEMP/tachyk-posture/kube-bench.json"
-          cd "${{ github.workspace }}"
+          cd "$GITHUB_WORKSPACE"
           cargo xtask scan-report kube-bench "$RUNNER_TEMP/tachyk-posture/kube-bench.json"
 
       - name: Upload posture reports

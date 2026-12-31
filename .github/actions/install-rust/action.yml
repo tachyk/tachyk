@@ -1,0 +1,128 @@
+name: Install pinned Rust toolchain
+description: >-
+  Install a pinned Rust toolchain with rustup from the runner, or with a
+  checksum-verified rustup when the runner has none. Replaces the third-party
+  dtolnay/rust-toolchain action.
+
+inputs:
+  toolchain:
+    description: Exact toolchain to install. Defaults to the channel pinned in rust-toolchain.toml.
+    required: false
+    default: ""
+  components:
+    description: Comma-separated components to add, for example "rustfmt, clippy".
+    required: false
+    default: ""
+  targets:
+    description: Comma-separated additional targets to add.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Install pinned Rust toolchain
+      shell: bash
+      env:
+        SOURCE_ROOT: ${{ github.action_path }}
+        INPUT_TOOLCHAIN: ${{ inputs.toolchain }}
+        INPUT_COMPONENTS: ${{ inputs.components }}
+        INPUT_TARGETS: ${{ inputs.targets }}
+      run: |
+        set -euo pipefail
+        source_root="$(cd "$SOURCE_ROOT/../../.." && pwd)"
+        toolchain="${INPUT_TOOLCHAIN:-}"
+        if [ -z "$toolchain" ]; then
+          toolchain="$(awk -F '"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2; exit }' "$source_root/rust-toolchain.toml")"
+        fi
+        if [[ ! "$toolchain" =~ ^([0-9]+\.[0-9]+\.[0-9]+|nightly-[0-9]{4}-[0-9]{2}-[0-9]{2})$ ]]; then
+          echo "::error::Expected an exact pinned Rust toolchain, got '$toolchain'"
+          exit 1
+        fi
+
+        rustup_bin=""
+        candidate="$(command -v rustup || true)"
+        if [ -n "$candidate" ] && RUSTUP_AUTO_INSTALL=0 "$candidate" --version >/dev/null 2>&1; then
+          rustup_bin="$candidate"
+        fi
+        if [ -z "$rustup_bin" ]; then
+          candidate="${CARGO_HOME:-$HOME/.cargo}/bin/rustup"
+          if [ -x "$candidate" ] && RUSTUP_AUTO_INSTALL=0 "$candidate" --version >/dev/null 2>&1; then
+            rustup_bin="$candidate"
+          fi
+        fi
+
+        if [ -z "$rustup_bin" ]; then
+          rustup_version=1.29.4
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64)
+              target=x86_64-unknown-linux-gnu
+              sha256=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
+              ;;
+            Linux-ARM64)
+              target=aarch64-unknown-linux-gnu
+              sha256=62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125
+              ;;
+            macOS-ARM64)
+              target=aarch64-apple-darwin
+              sha256=217d1f3386b158fa54c14e234bf59b060abfb955d511e2603e94ace0467796f8
+              ;;
+            macOS-X64)
+              target=x86_64-apple-darwin
+              sha256=f97e49b1b02ec47930267463c8f1167971e1cef8b664ef98eabb891cdd420d40
+              ;;
+            *)
+              echo "::error::Unsupported runner platform: $RUNNER_OS-$RUNNER_ARCH"
+              exit 1
+              ;;
+          esac
+          test -n "${RUNNER_TEMP:?RUNNER_TEMP is required}"
+          private="$(mktemp -d "$RUNNER_TEMP/tachyk-rustup.XXXXXX")"
+          installer="$private/rustup"
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 5 \
+            --location --silent --show-error --fail \
+            --output "$installer" \
+            "https://static.rust-lang.org/rustup/archive/$rustup_version/$target/rustup-init"
+          if command -v sha256sum >/dev/null; then
+            checksum_ok=false
+            echo "$sha256  $installer" | sha256sum -c - && checksum_ok=true
+          else
+            checksum_ok=false
+            echo "$sha256  $installer" | shasum -a 256 -c - && checksum_ok=true
+          fi
+          if [ "$checksum_ok" != true ]; then
+            rm -rf -- "$private"
+            echo "::error::The downloaded rustup binary does not match the pinned SHA-256 checksum."
+            exit 1
+          fi
+          chmod 0700 "$installer"
+          for proxy in cargo rustc rustdoc rustfmt clippy-driver cargo-clippy cargo-fmt; do
+            ln -s rustup "$private/$proxy"
+          done
+          rustup_bin="$installer"
+        fi
+
+        bin_dir="$(dirname "$rustup_bin")"
+        export PATH="$bin_dir:$PATH"
+
+        "$rustup_bin" toolchain install "$toolchain" --profile minimal --no-self-update
+        components="${INPUT_COMPONENTS//,/ }"
+        for component in $components; do
+          if [[ ! "$component" =~ ^[a-z0-9-]+$ ]]; then
+            echo "::error::Invalid component name '$component'"
+            exit 1
+          fi
+          "$rustup_bin" component add --toolchain "$toolchain" "$component"
+        done
+        targets="${INPUT_TARGETS//,/ }"
+        for t in $targets; do
+          if [[ ! "$t" =~ ^[a-z0-9_]+-[a-z0-9_.-]+$ ]]; then
+            echo "::error::Invalid target '$t'"
+            exit 1
+          fi
+          "$rustup_bin" target add --toolchain "$toolchain" "$t"
+        done
+        export RUSTUP_TOOLCHAIN="$toolchain"
+        echo "$bin_dir" >> "$GITHUB_PATH"
+        echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+        RUSTUP_TOOLCHAIN="$toolchain" rustc --version

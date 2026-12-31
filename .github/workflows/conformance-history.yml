@@ -30,6 +30,7 @@ env:
 
 jobs:
   conformance:
+    name: Record conformance history
     runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     timeout-minutes: 300
     permissions:
@@ -42,10 +43,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Isolate Cargo home
-        uses: ./.github/actions/isolate-cargo-home
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        uses: $/.github/actions/isolate-cargo-home
+      - name: Install pinned Rust toolchain
+        uses: $/.github/actions/install-rust
         with:
           toolchain: 1.100.1
 
@@ -77,12 +80,15 @@ jobs:
 
       - name: Dry run with the JUnit fixture
         if: env.DRY_RUN == 'true'
+        env:
+          META_COMMIT: ${{ steps.meta.outputs.commit }}
+          META_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           mkdir -p "$RESULTS_DIR"
           cargo xtask conformance-report \
             --junit xtask/fixtures/junit_conformance_fixture.xml \
-            --commit "${{ steps.meta.outputs.commit }}" \
-            --version "${{ steps.meta.outputs.version }}" \
+            --commit "$META_COMMIT" \
+            --version "$META_VERSION" \
             --date "$(date -u '+%Y-%m-%d %H:%M')" \
             --infra "dry run with xtask/fixtures/junit_conformance_fixture.xml" \
             --trigger dry-run \
@@ -125,6 +131,10 @@ jobs:
       - name: Record the result
         id: record
         if: env.DRY_RUN != 'true'
+        env:
+          META_COMMIT: ${{ steps.meta.outputs.commit }}
+          META_VERSION: ${{ steps.meta.outputs.version }}
+          META_TRIGGER: ${{ steps.meta.outputs.trigger }}
         run: |
           started="$(jq -r '.startedAtUtc // empty' "$RESULTS_DIR/run-metadata.json")"
           finished="$(jq -r '.finishedAtUtc // empty' "$RESULTS_DIR/run-metadata.json")"
@@ -139,11 +149,11 @@ jobs:
           fi
           cargo xtask conformance-report \
             --junit "$RESULTS_DIR/junit_01.xml" \
-            --commit "${{ steps.meta.outputs.commit }}" \
-            --version "${{ steps.meta.outputs.version }}" \
+            --commit "$META_COMMIT" \
+            --version "$META_VERSION" \
             --date "$date_range" \
             --infra "3-node Hetzner Cloud cpx32, Ubuntu 24.04, VXLAN overlay" \
-            --trigger "${{ steps.meta.outputs.trigger }}" \
+            --trigger "$META_TRIGGER" \
             --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           cargo xtask conformance-report --changed-since "$RUNNER_TEMP/conformance-history-before.json"
 
@@ -151,8 +161,10 @@ jobs:
         if: env.DRY_RUN != 'true' && steps.record.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          META_COMMIT: ${{ steps.meta.outputs.commit }}
+          META_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          short="$(echo '${{ steps.meta.outputs.commit }}' | cut -c1-12)"
+          short="$(echo "$META_COMMIT" | cut -c1-12)"
           branch="docs/conformance-history-${short}-${GITHUB_RUN_ID}"
           latest="$(jq -r '.runs[-1] | "\(.passed)/\(.total) passed, \(.failed) failed, \(.skipped) skipped"' docs/conformance-history.json)"
           git config user.name "tachyk Contributors"
@@ -162,7 +174,7 @@ jobs:
           git commit -s -m "docs: record conformance result for ${short}"
           git push origin "HEAD:refs/heads/$branch"
           {
-            echo "Records the conformance result for commit ${{ steps.meta.outputs.commit }} (${{ steps.meta.outputs.version }}): ${latest}."
+            echo "Records the conformance result for commit ${META_COMMIT} (${META_VERSION}): ${latest}."
             echo
             echo "Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           } > "$RUNNER_TEMP/conformance-pr-body.md"

@@ -66,6 +66,7 @@ permissions:
 
 jobs:
   deploy:
+    name: Deploy tachyk
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     outputs:
       version: ${{ steps.install.outputs.version }}

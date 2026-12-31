@@ -48,8 +48,9 @@ jobs:
           persist-credentials: false
 
       - name: Isolate Cargo home
-        uses: ./.github/actions/isolate-cargo-home
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        uses: $/.github/actions/isolate-cargo-home
+      - name: Install pinned Rust toolchain
+        uses: $/.github/actions/install-rust
         with:
           toolchain: 1.100.1
           components: rustfmt, clippy
@@ -111,8 +112,9 @@ jobs:
           persist-credentials: false
 
       - name: Isolate Cargo home
-        uses: ./.github/actions/isolate-cargo-home
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        uses: $/.github/actions/isolate-cargo-home
+      - name: Install pinned Rust toolchain
+        uses: $/.github/actions/install-rust
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -155,8 +157,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Isolate Cargo home
-        uses: ./.github/actions/isolate-cargo-home
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        uses: $/.github/actions/isolate-cargo-home
+      - name: Install pinned Rust toolchain
+        uses: $/.github/actions/install-rust
         with:
           toolchain: 1.100.1
       - name: Install pinned cargo-vet
