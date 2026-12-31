@@ -59,35 +59,32 @@ fn release_scripts_do_not_embed_workflow_expressions() {
 }
 
 #[test]
-fn semgrep_installation_requires_hashes() {
+fn semgrep_image_is_pinned_by_digest() {
     let wf = workflow("security-gates.yml");
     let steps = wf["jobs"]["semgrep-rules"]["steps"].as_array().unwrap();
-    let install = steps
-        .iter()
-        .filter_map(|s| s["run"].as_str())
-        .find(|run| run.contains("pip install"))
-        .expect("Semgrep installation step");
-    assert!(install.contains("--require-hashes"));
-    assert!(install.contains("-r .github/workflows/semgrep-requirements.txt"));
+    assert!(
+        steps
+            .iter()
+            .filter_map(|s| s["run"].as_str())
+            .all(|run| !run.contains("pip install")),
+        "Semgrep must not be installed with pip"
+    );
+    assert!(steps.iter().any(|s| {
+        s["run"]
+            .as_str()
+            .is_some_and(|run| run.contains("scripts/run-semgrep-image.sh"))
+    }));
 
-    let lock =
-        fs::read_to_string(root().join(".github/workflows/semgrep-requirements.txt")).unwrap();
-    let mut packages: Vec<String> = Vec::new();
-    let mut hashes = 0;
-    for line in lock.lines() {
-        if !line.is_empty() && !line.starts_with('#') && !line.starts_with(' ') {
-            if let Some(previous) = packages.last() {
-                assert!(hashes > 0, "missing hashes for {previous}");
-            }
-            assert!(line.contains("=="), "unpinned dependency: {line}");
-            packages.push(line.to_string());
-            hashes = 0;
-        } else if line.trim_start().starts_with("--hash=sha256:") {
-            hashes += 1;
-        }
-    }
-    assert!(packages.iter().any(|p| p.starts_with("semgrep==")));
-    assert!(hashes > 0);
+    let image = fs::read_to_string(root().join(".github/semgrep-image/Dockerfile")).unwrap();
+    let from = image
+        .lines()
+        .find(|l| l.starts_with("FROM "))
+        .expect("Semgrep image Dockerfile must have a FROM line");
+    let (_, digest) = from
+        .split_once("@sha256:")
+        .expect("Semgrep image must be pinned by digest");
+    assert_eq!(digest.trim().len(), 64);
+    assert!(digest.trim().bytes().all(|b| b.is_ascii_hexdigit()));
 }
 
 #[test]
