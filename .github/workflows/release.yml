@@ -115,6 +115,7 @@ jobs:
       - name: cyclonedx sbom and slsa provenance
         run: ./scripts/generate-sbom-provenance.sh --out-dir dist-release --version "$GITHUB_REF_NAME" dist-release/*.tar.gz dist-release/SHA256SUMS
       - uses: ./.github/actions/install-cosign
+      - uses: ./.github/actions/install-gh
       - name: sign
         working-directory: dist-release
         run: |
@@ -262,6 +263,7 @@ jobs:
           mv "dist-darwin/tachyk-${GITHUB_REF_NAME#v}.intoto.jsonl" "dist-darwin/tachyk-${GITHUB_REF_NAME#v}-darwin.intoto.jsonl"
           mv "dist-darwin/tachyk-${GITHUB_REF_NAME#v}.cdx.json" "dist-darwin/tachyk-${GITHUB_REF_NAME#v}-darwin.cdx.json"
       - uses: ./.github/actions/install-cosign
+      - uses: ./.github/actions/install-gh
       - name: sign
         working-directory: dist-darwin
         run: |
@@ -331,6 +333,7 @@ jobs:
           cp flake.nix dist-packages/flake.nix
           echo "skip=false" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/install-cosign
+      - uses: ./.github/actions/install-gh
         if: steps.render.outputs.skip != 'true'
       - name: sign package metadata
         if: steps.render.outputs.skip != 'true'
