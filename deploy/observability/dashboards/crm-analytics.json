@@ -1,0 +1,2869 @@
+{
+  "folderUid": "tachyk-crm",
+  "overwrite": true,
+  "dashboard": {
+    "id": null,
+    "uid": "tachyk-crm-analytics",
+    "title": "CRM Analytics",
+    "description": "Cloudflare traffic and security analytics for crm.tachyk.com, and analytics for the tachyk-crm Worker. Summary values cover rolling 24-hour periods.",
+    "tags": [
+      "tachyk",
+      "crm",
+      "cloudflare"
+    ],
+    "timezone": "browser",
+    "schemaVersion": 39,
+    "version": 1,
+    "refresh": "1m",
+    "time": {
+      "from": "now-24h",
+      "to": "now"
+    },
+    "editable": true,
+    "templating": {
+      "list": [
+        {
+          "name": "host",
+          "label": "Host",
+          "type": "custom",
+          "query": "crm.tachyk.com",
+          "current": {
+            "selected": true,
+            "text": "crm.tachyk.com",
+            "value": "crm.tachyk.com"
+          },
+          "options": [
+            {
+              "selected": true,
+              "text": "crm.tachyk.com",
+              "value": "crm.tachyk.com"
+            }
+          ],
+          "multi": false,
+          "includeAll": false,
+          "hide": 0
+        }
+      ]
+    },
+    "links": [
+      {
+        "title": "Services & Uptime",
+        "type": "link",
+        "url": "/d/tachyk-services-uptime",
+        "icon": "dashboard"
+      }
+    ],
+    "panels": [
+      {
+        "id": 1,
+        "type": "stat",
+        "title": "Total requests",
+        "description": "Requests to crm.tachyk.com over a rolling 24 hours. Hourly history is reconstructed from Cloudflare httpRequestsAdaptiveGroups.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 0,
+          "w": 5,
+          "h": 5
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "locale",
+            "min": 0,
+            "decimals": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "#3b82c4"
+            },
+            "noValue": "No data in the last 24 hours",
+            "custom": {}
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Total requests"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#3b82c4"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "value",
+          "colorMode": "value",
+          "graphMode": "area",
+          "justifyMode": "auto"
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "last_over_time(tachyk_crm_trend_requests{host=\"$host\"}[1h])",
+            "legendFormat": "Total requests",
+            "refId": "A",
+            "instant": false,
+            "range": true
+          }
+        ],
+        "interval": "1m"
+      },
+      {
+        "id": 2,
+        "type": "stat",
+        "title": "Unique visitors",
+        "description": "Distinct client IP addresses observed by Cloudflare for crm.tachyk.com over a rolling 24 hours. IP addresses are counted in memory and are not stored.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 5,
+          "y": 0,
+          "w": 5,
+          "h": 5
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "locale",
+            "min": 0,
+            "decimals": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "#3b82c4"
+            },
+            "noValue": "No data in the last 24 hours",
+            "custom": {}
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Unique visitors"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#3b82c4"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "value",
+          "colorMode": "value",
+          "graphMode": "area",
+          "justifyMode": "auto"
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "last_over_time(tachyk_crm_trend_unique_visitors{host=\"$host\"}[1h])",
+            "legendFormat": "Unique visitors",
+            "refId": "A",
+            "instant": false,
+            "range": true
+          }
+        ],
+        "interval": "1m"
+      },
+      {
+        "id": 3,
+        "type": "stat",
+        "title": "Total data served",
+        "description": "HTTP response bytes served by the Cloudflare edge for crm.tachyk.com over a rolling 24 hours.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 10,
+          "y": 0,
+          "w": 5,
+          "h": 5
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "decbytes",
+            "min": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "#3b82c4"
+            },
+            "noValue": "No data in the last 24 hours",
+            "custom": {}
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Total data served"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#3b82c4"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "value",
+          "colorMode": "value",
+          "graphMode": "area",
+          "justifyMode": "auto"
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "last_over_time(tachyk_crm_trend_data_served_bytes{host=\"$host\"}[1h])",
+            "legendFormat": "Total data served",
+            "refId": "A",
+            "instant": false,
+            "range": true
+          }
+        ],
+        "interval": "1m"
+      },
+      {
+        "id": 4,
+        "type": "stat",
+        "title": "Cached requests",
+        "description": "Share of requests served from Cloudflare cache (hit, stale, updating, or revalidated) over a rolling 24 hours.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 15,
+          "y": 0,
+          "w": 4,
+          "h": 5
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "percentunit",
+            "min": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "#3b82c4"
+            },
+            "noValue": "No data in the last 24 hours",
+            "custom": {}
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Cached requests"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#3b82c4"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "value",
+          "colorMode": "value",
+          "graphMode": "area",
+          "justifyMode": "auto"
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "last_over_time(tachyk_crm_trend_cached_ratio{host=\"$host\"}[1h])",
+            "legendFormat": "Cached requests",
+            "refId": "A",
+            "instant": false,
+            "range": true
+          }
+        ],
+        "interval": "1m"
+      },
+      {
+        "id": 5,
+        "type": "stat",
+        "title": "Threats mitigated",
+        "description": "Requests to crm.tachyk.com that Cloudflare blocked or challenged over a rolling 24 hours.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 19,
+          "y": 0,
+          "w": 5,
+          "h": 5
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "locale",
+            "min": 0,
+            "decimals": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "#e05d44"
+            },
+            "noValue": "No data in the last 24 hours",
+            "custom": {}
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Threats mitigated"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#e05d44"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "value",
+          "colorMode": "value",
+          "graphMode": "area",
+          "justifyMode": "auto"
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "last_over_time(tachyk_crm_trend_security_mitigated{host=\"$host\"}[1h])",
+            "legendFormat": "Threats mitigated",
+            "refId": "A",
+            "instant": false,
+            "range": true
+          }
+        ],
+        "interval": "1m"
+      },
+      {
+        "id": 6,
+        "type": "timeseries",
+        "title": "Requests per hour",
+        "description": "Hourly requests to crm.tachyk.com, separated by Cloudflare cache status. The latest hour is incomplete.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 5,
+          "w": 12,
+          "h": 8
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "min": 0,
+            "decimals": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "blue"
+            },
+            "noValue": "No data in the last 24 hours",
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "stepAfter",
+              "lineWidth": 2,
+              "fillOpacity": 25,
+              "showPoints": "never",
+              "spanNulls": false,
+              "stacking": {
+                "mode": "normal",
+                "group": "A"
+              }
+            }
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Cached"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#3b82c4"
+                  }
+                }
+              ]
+            },
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Uncached"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#f48120"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "tooltip": {
+            "mode": "multi",
+            "sort": "desc"
+          },
+          "legend": {
+            "displayMode": "list",
+            "placement": "bottom",
+            "calcs": []
+          }
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "last_over_time(tachyk_crm_hourly_requests{host=\"$host\",cache=\"cached\"}[1h])",
+            "legendFormat": "Cached",
+            "refId": "A",
+            "instant": false,
+            "range": true
+          },
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "last_over_time(tachyk_crm_hourly_requests{host=\"$host\",cache=\"uncached\"}[1h])",
+            "legendFormat": "Uncached",
+            "refId": "B",
+            "instant": false,
+            "range": true
+          }
+        ],
+        "interval": "1h"
+      },
+      {
+        "id": 7,
+        "type": "timeseries",
+        "title": "Data served per hour",
+        "description": "Hourly HTTP response bytes served for crm.tachyk.com, separated by Cloudflare cache status.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 12,
+          "y": 5,
+          "w": 12,
+          "h": 8
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "decbytes",
+            "min": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "blue"
+            },
+            "noValue": "No data in the last 24 hours",
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "stepAfter",
+              "lineWidth": 2,
+              "fillOpacity": 25,
+              "showPoints": "never",
+              "spanNulls": false,
+              "stacking": {
+                "mode": "normal",
+                "group": "A"
+              }
+            }
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Cached"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#3b82c4"
+                  }
+                }
+              ]
+            },
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Uncached"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#f48120"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "tooltip": {
+            "mode": "multi",
+            "sort": "desc"
+          },
+          "legend": {
+            "displayMode": "list",
+            "placement": "bottom",
+            "calcs": []
+          }
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "last_over_time(tachyk_crm_hourly_data_served_bytes{host=\"$host\",cache=\"cached\"}[1h])",
+            "legendFormat": "Cached",
+            "refId": "A",
+            "instant": false,
+            "range": true
+          },
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "last_over_time(tachyk_crm_hourly_data_served_bytes{host=\"$host\",cache=\"uncached\"}[1h])",
+            "legendFormat": "Uncached",
+            "refId": "B",
+            "instant": false,
+            "range": true
+          }
+        ],
+        "interval": "1h"
+      },
+      {
+        "id": 8,
+        "type": "row",
+        "title": "Traffic breakdown (last 24 hours)",
+        "collapsed": false,
+        "gridPos": {
+          "x": 0,
+          "y": 13,
+          "w": 24,
+          "h": 1
+        },
+        "panels": []
+      },
+      {
+        "id": 9,
+        "type": "stat",
+        "title": "HTTP 403",
+        "description": "Forbidden responses for crm.tachyk.com in the last 24 hours.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 14,
+          "w": 4,
+          "h": 5
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "min": 0,
+            "decimals": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "#e05d44"
+            },
+            "noValue": "No data in the last 24 hours",
+            "custom": {}
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "HTTP 403"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#e05d44"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "value",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_crm_host_http_403_24h{host=\"$host\"}[35m]))",
+            "legendFormat": "HTTP 403",
+            "refId": "A",
+            "instant": true,
+            "range": false
+          }
+        ]
+      },
+      {
+        "id": 10,
+        "type": "stat",
+        "title": "HTTP 429",
+        "description": "Too Many Requests responses for crm.tachyk.com in the last 24 hours.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 19,
+          "w": 4,
+          "h": 5
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "min": 0,
+            "decimals": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "#e5a000"
+            },
+            "noValue": "No data in the last 24 hours",
+            "custom": {}
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "HTTP 429"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#e5a000"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "value",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_crm_host_http_429_24h{host=\"$host\"}[35m]))",
+            "legendFormat": "HTTP 429",
+            "refId": "A",
+            "instant": true,
+            "range": false
+          }
+        ]
+      },
+      {
+        "id": 11,
+        "type": "table",
+        "title": "Responses by status class",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 4,
+          "y": 14,
+          "w": 8,
+          "h": 10
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "decimals": 0,
+            "noValue": "No data in the last 24 hours",
+            "custom": {
+              "align": "left",
+              "cellOptions": {
+                "type": "auto"
+              },
+              "filterable": false
+            },
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "blue"
+            }
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Requests"
+              },
+              "properties": [
+                {
+                  "id": "custom.width",
+                  "value": 260
+                },
+                {
+                  "id": "custom.cellOptions",
+                  "value": {
+                    "type": "gauge",
+                    "mode": "basic",
+                    "valueDisplayMode": "text"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "showHeader": true,
+          "cellHeight": "sm",
+          "footer": {
+            "show": false,
+            "reducer": [
+              "sum"
+            ],
+            "countRows": false,
+            "fields": ""
+          }
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "last_over_time(tachyk_crm_status_class_requests_24h{host=\"$host\"}[35m])",
+            "legendFormat": "{{class}}",
+            "refId": "A",
+            "instant": true,
+            "range": false,
+            "format": "table"
+          }
+        ],
+        "transformations": [
+          {
+            "id": "filterFieldsByName",
+            "options": {
+              "include": {
+                "names": [
+                  "class",
+                  "Value"
+                ]
+              }
+            }
+          },
+          {
+            "id": "merge",
+            "options": {}
+          },
+          {
+            "id": "organize",
+            "options": {
+              "excludeByName": {},
+              "indexByName": {
+                "class": 0,
+                "Value": 2
+              },
+              "renameByName": {
+                "class": "Status class",
+                "Value": "Requests"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": 12,
+        "type": "table",
+        "title": "Responses by status code",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 12,
+          "y": 14,
+          "w": 12,
+          "h": 10
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "decimals": 0,
+            "noValue": "No data in the last 24 hours",
+            "custom": {
+              "align": "left",
+              "cellOptions": {
+                "type": "auto"
+              },
+              "filterable": false
+            },
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "blue"
+            }
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Requests"
+              },
+              "properties": [
+                {
+                  "id": "custom.width",
+                  "value": 260
+                },
+                {
+                  "id": "custom.cellOptions",
+                  "value": {
+                    "type": "gauge",
+                    "mode": "basic",
+                    "valueDisplayMode": "text"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "showHeader": true,
+          "cellHeight": "sm",
+          "footer": {
+            "show": false,
+            "reducer": [
+              "sum"
+            ],
+            "countRows": false,
+            "fields": ""
+          }
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "sort_desc(last_over_time(tachyk_crm_status_requests_24h{host=\"$host\"}[35m]))",
+            "legendFormat": "HTTP {{status}}",
+            "refId": "A",
+            "instant": true,
+            "range": false,
+            "format": "table"
+          }
+        ],
+        "transformations": [
+          {
+            "id": "filterFieldsByName",
+            "options": {
+              "include": {
+                "names": [
+                  "status",
+                  "Value"
+                ]
+              }
+            }
+          },
+          {
+            "id": "merge",
+            "options": {}
+          },
+          {
+            "id": "organize",
+            "options": {
+              "excludeByName": {},
+              "indexByName": {
+                "status": 0,
+                "Value": 2
+              },
+              "renameByName": {
+                "status": "Status code",
+                "Value": "Requests"
+              }
+            }
+          },
+          {
+            "id": "sortBy",
+            "options": {
+              "sort": [
+                {
+                  "field": "Requests",
+                  "desc": true
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": 13,
+        "type": "table",
+        "title": "Top countries",
+        "description": "Countries with the most requests to crm.tachyk.com.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 24,
+          "w": 12,
+          "h": 12
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "decimals": 0,
+            "noValue": "No data in the last 24 hours",
+            "custom": {
+              "align": "left",
+              "cellOptions": {
+                "type": "auto"
+              },
+              "filterable": false
+            },
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "blue"
+            }
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Requests"
+              },
+              "properties": [
+                {
+                  "id": "custom.width",
+                  "value": 260
+                },
+                {
+                  "id": "custom.cellOptions",
+                  "value": {
+                    "type": "gauge",
+                    "mode": "basic",
+                    "valueDisplayMode": "text"
+                  }
+                }
+              ]
+            },
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Country"
+              },
+              "properties": [
+                {
+                  "id": "mappings",
+                  "value": [
+                    {
+                      "type": "value",
+                      "options": {
+                        "IE": {
+                          "text": "Ireland",
+                          "index": 0
+                        },
+                        "DE": {
+                          "text": "Germany",
+                          "index": 1
+                        },
+                        "CL": {
+                          "text": "Chile",
+                          "index": 2
+                        },
+                        "US": {
+                          "text": "United States",
+                          "index": 3
+                        },
+                        "BE": {
+                          "text": "Belgium",
+                          "index": 4
+                        },
+                        "NL": {
+                          "text": "Netherlands",
+                          "index": 5
+                        },
+                        "CA": {
+                          "text": "Canada",
+                          "index": 6
+                        },
+                        "FR": {
+                          "text": "France",
+                          "index": 7
+                        },
+                        "SG": {
+                          "text": "Singapore",
+                          "index": 8
+                        },
+                        "RU": {
+                          "text": "Russia",
+                          "index": 9
+                        },
+                        "GB": {
+                          "text": "United Kingdom",
+                          "index": 10
+                        },
+                        "CH": {
+                          "text": "Switzerland",
+                          "index": 11
+                        },
+                        "AT": {
+                          "text": "Austria",
+                          "index": 12
+                        },
+                        "IT": {
+                          "text": "Italy",
+                          "index": 13
+                        },
+                        "ES": {
+                          "text": "Spain",
+                          "index": 14
+                        },
+                        "PL": {
+                          "text": "Poland",
+                          "index": 15
+                        },
+                        "SE": {
+                          "text": "Sweden",
+                          "index": 16
+                        },
+                        "FI": {
+                          "text": "Finland",
+                          "index": 17
+                        },
+                        "CN": {
+                          "text": "China",
+                          "index": 18
+                        },
+                        "JP": {
+                          "text": "Japan",
+                          "index": 19
+                        },
+                        "IN": {
+                          "text": "India",
+                          "index": 20
+                        },
+                        "BR": {
+                          "text": "Brazil",
+                          "index": 21
+                        },
+                        "AU": {
+                          "text": "Australia",
+                          "index": 22
+                        },
+                        "LT": {
+                          "text": "Lithuania",
+                          "index": 23
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "showHeader": true,
+          "cellHeight": "sm",
+          "footer": {
+            "show": false,
+            "reducer": [
+              "sum"
+            ],
+            "countRows": false,
+            "fields": ""
+          }
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "sort_desc(last_over_time(tachyk_crm_top_requests_24h{host=\"$host\",dimension=\"country\"}[35m]))",
+            "legendFormat": "{{item}}",
+            "refId": "A",
+            "instant": true,
+            "range": false,
+            "format": "table"
+          }
+        ],
+        "transformations": [
+          {
+            "id": "filterFieldsByName",
+            "options": {
+              "include": {
+                "names": [
+                  "item",
+                  "Value"
+                ]
+              }
+            }
+          },
+          {
+            "id": "merge",
+            "options": {}
+          },
+          {
+            "id": "organize",
+            "options": {
+              "excludeByName": {},
+              "indexByName": {
+                "item": 0,
+                "Value": 2
+              },
+              "renameByName": {
+                "item": "Country",
+                "Value": "Requests"
+              }
+            }
+          },
+          {
+            "id": "sortBy",
+            "options": {
+              "sort": [
+                {
+                  "field": "Requests",
+                  "desc": true
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": 14,
+        "type": "table",
+        "title": "Top paths",
+        "description": "Requested paths. Identifiers and encoded path segments are replaced before storage; query strings are not collected.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 12,
+          "y": 24,
+          "w": 12,
+          "h": 12
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "decimals": 0,
+            "noValue": "No data in the last 24 hours",
+            "custom": {
+              "align": "left",
+              "cellOptions": {
+                "type": "auto"
+              },
+              "filterable": false
+            },
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "blue"
+            }
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Requests"
+              },
+              "properties": [
+                {
+                  "id": "custom.width",
+                  "value": 260
+                },
+                {
+                  "id": "custom.cellOptions",
+                  "value": {
+                    "type": "gauge",
+                    "mode": "basic",
+                    "valueDisplayMode": "text"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "showHeader": true,
+          "cellHeight": "sm",
+          "footer": {
+            "show": false,
+            "reducer": [
+              "sum"
+            ],
+            "countRows": false,
+            "fields": ""
+          }
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "sort_desc(last_over_time(tachyk_crm_top_requests_24h{host=\"$host\",dimension=\"path\"}[35m]))",
+            "legendFormat": "{{item}}",
+            "refId": "A",
+            "instant": true,
+            "range": false,
+            "format": "table"
+          }
+        ],
+        "transformations": [
+          {
+            "id": "filterFieldsByName",
+            "options": {
+              "include": {
+                "names": [
+                  "item",
+                  "Value"
+                ]
+              }
+            }
+          },
+          {
+            "id": "merge",
+            "options": {}
+          },
+          {
+            "id": "organize",
+            "options": {
+              "excludeByName": {},
+              "indexByName": {
+                "item": 0,
+                "Value": 2
+              },
+              "renameByName": {
+                "item": "Path",
+                "Value": "Requests"
+              }
+            }
+          },
+          {
+            "id": "sortBy",
+            "options": {
+              "sort": [
+                {
+                  "field": "Requests",
+                  "desc": true
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": 15,
+        "type": "table",
+        "title": "Top user agents",
+        "description": "Most frequent User-Agent headers.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 36,
+          "w": 12,
+          "h": 12
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "decimals": 0,
+            "noValue": "No data in the last 24 hours",
+            "custom": {
+              "align": "left",
+              "cellOptions": {
+                "type": "auto"
+              },
+              "filterable": false
+            },
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "blue"
+            }
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Requests"
+              },
+              "properties": [
+                {
+                  "id": "custom.width",
+                  "value": 260
+                },
+                {
+                  "id": "custom.cellOptions",
+                  "value": {
+                    "type": "gauge",
+                    "mode": "basic",
+                    "valueDisplayMode": "text"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "showHeader": true,
+          "cellHeight": "sm",
+          "footer": {
+            "show": false,
+            "reducer": [
+              "sum"
+            ],
+            "countRows": false,
+            "fields": ""
+          }
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "sort_desc(last_over_time(tachyk_crm_top_requests_24h{host=\"$host\",dimension=\"user_agent\"}[35m]))",
+            "legendFormat": "{{item}}",
+            "refId": "A",
+            "instant": true,
+            "range": false,
+            "format": "table"
+          }
+        ],
+        "transformations": [
+          {
+            "id": "filterFieldsByName",
+            "options": {
+              "include": {
+                "names": [
+                  "item",
+                  "Value"
+                ]
+              }
+            }
+          },
+          {
+            "id": "merge",
+            "options": {}
+          },
+          {
+            "id": "organize",
+            "options": {
+              "excludeByName": {},
+              "indexByName": {
+                "item": 0,
+                "Value": 2
+              },
+              "renameByName": {
+                "item": "User agent",
+                "Value": "Requests"
+              }
+            }
+          },
+          {
+            "id": "sortBy",
+            "options": {
+              "sort": [
+                {
+                  "field": "Requests",
+                  "desc": true
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": 16,
+        "type": "table",
+        "title": "Top autonomous systems (ASNs)",
+        "description": "Source autonomous systems. Access to the ASN dimensions depends on the Cloudflare plan of the tachyk.com zone.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 12,
+          "y": 36,
+          "w": 12,
+          "h": 12
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "decimals": 0,
+            "noValue": "Cloudflare does not provide ASN data for all traffic on this Free zone",
+            "custom": {
+              "align": "left",
+              "cellOptions": {
+                "type": "auto"
+              },
+              "filterable": false
+            },
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "blue"
+            }
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Requests"
+              },
+              "properties": [
+                {
+                  "id": "custom.width",
+                  "value": 260
+                },
+                {
+                  "id": "custom.cellOptions",
+                  "value": {
+                    "type": "gauge",
+                    "mode": "basic",
+                    "valueDisplayMode": "text"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "showHeader": true,
+          "cellHeight": "sm",
+          "footer": {
+            "show": false,
+            "reducer": [
+              "sum"
+            ],
+            "countRows": false,
+            "fields": ""
+          }
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "sort_desc(last_over_time(tachyk_crm_top_requests_24h{host=\"$host\",dimension=\"asn\"}[35m]))",
+            "legendFormat": "{{item}}",
+            "refId": "A",
+            "instant": true,
+            "range": false,
+            "format": "table"
+          }
+        ],
+        "transformations": [
+          {
+            "id": "filterFieldsByName",
+            "options": {
+              "include": {
+                "names": [
+                  "item",
+                  "Value"
+                ]
+              }
+            }
+          },
+          {
+            "id": "merge",
+            "options": {}
+          },
+          {
+            "id": "organize",
+            "options": {
+              "excludeByName": {},
+              "indexByName": {
+                "item": 0,
+                "Value": 2
+              },
+              "renameByName": {
+                "item": "Autonomous system",
+                "Value": "Requests"
+              }
+            }
+          },
+          {
+            "id": "sortBy",
+            "options": {
+              "sort": [
+                {
+                  "field": "Requests",
+                  "desc": true
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": 17,
+        "type": "row",
+        "title": "Security (last 24 hours)",
+        "collapsed": false,
+        "gridPos": {
+          "x": 0,
+          "y": 48,
+          "w": 24,
+          "h": 1
+        },
+        "panels": []
+      },
+      {
+        "id": 18,
+        "type": "stat",
+        "title": "Firewall events",
+        "description": "Number of Cloudflare firewall events for crm.tachyk.com in the last 24 hours, weighted by sampling interval.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 49,
+          "w": 8,
+          "h": 4
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "min": 0,
+            "decimals": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "blue"
+            },
+            "noValue": "No data in the last 24 hours",
+            "custom": {}
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Firewall events"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "blue"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "value",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_crm_firewall_events_24h{host=\"$host\"}[35m]))",
+            "legendFormat": "Firewall events",
+            "refId": "A",
+            "instant": true,
+            "range": false
+          }
+        ]
+      },
+      {
+        "id": 19,
+        "type": "stat",
+        "title": "Firewall blocked",
+        "description": "Firewall events with a blocking action in the last 24 hours.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 8,
+          "y": 49,
+          "w": 8,
+          "h": 4
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "min": 0,
+            "decimals": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "#e05d44"
+            },
+            "noValue": "No data in the last 24 hours",
+            "custom": {}
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Firewall blocked"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#e05d44"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "value",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_crm_firewall_blocked_24h{host=\"$host\"}[35m]))",
+            "legendFormat": "Firewall blocked",
+            "refId": "A",
+            "instant": true,
+            "range": false
+          }
+        ]
+      },
+      {
+        "id": 20,
+        "type": "timeseries",
+        "title": "Firewall events and rate-limit hits per hour",
+        "description": "Cloudflare security events filtered to crm.tachyk.com.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 53,
+          "w": 12,
+          "h": 8
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "min": 0,
+            "decimals": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "blue"
+            },
+            "noValue": "No data in the last 24 hours",
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "stepAfter",
+              "lineWidth": 2,
+              "fillOpacity": 12,
+              "showPoints": "never",
+              "spanNulls": false
+            }
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Firewall events"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#e05d44"
+                  }
+                }
+              ]
+            },
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Rate-limit hits"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#e5a000"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "tooltip": {
+            "mode": "multi",
+            "sort": "desc"
+          },
+          "legend": {
+            "displayMode": "list",
+            "placement": "bottom",
+            "calcs": []
+          }
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "last_over_time(tachyk_crm_firewall_hourly_events{host=\"$host\"}[1h])",
+            "legendFormat": "Firewall events",
+            "refId": "A",
+            "instant": false,
+            "range": true
+          },
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "last_over_time(tachyk_crm_firewall_hourly_rate_limited{host=\"$host\"}[1h])",
+            "legendFormat": "Rate-limit hits",
+            "refId": "B",
+            "instant": false,
+            "range": true
+          }
+        ],
+        "interval": "1h"
+      },
+      {
+        "id": 21,
+        "type": "table",
+        "title": "Firewall events by source and action",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 12,
+          "y": 53,
+          "w": 12,
+          "h": 8
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "decimals": 0,
+            "noValue": "No data in the last 24 hours",
+            "custom": {
+              "align": "left",
+              "cellOptions": {
+                "type": "auto"
+              },
+              "filterable": false
+            },
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "blue"
+            }
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Events"
+              },
+              "properties": [
+                {
+                  "id": "custom.width",
+                  "value": 260
+                },
+                {
+                  "id": "custom.cellOptions",
+                  "value": {
+                    "type": "gauge",
+                    "mode": "basic",
+                    "valueDisplayMode": "text"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "showHeader": true,
+          "cellHeight": "sm",
+          "footer": {
+            "show": false,
+            "reducer": [
+              "sum"
+            ],
+            "countRows": false,
+            "fields": ""
+          }
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "sort_desc(last_over_time(tachyk_crm_firewall_events_by_source_24h{host=\"$host\"}[35m]))",
+            "legendFormat": "{{source}} ({{action}})",
+            "refId": "A",
+            "instant": true,
+            "range": false,
+            "format": "table"
+          }
+        ],
+        "transformations": [
+          {
+            "id": "filterFieldsByName",
+            "options": {
+              "include": {
+                "names": [
+                  "source",
+                  "Value",
+                  "action"
+                ]
+              }
+            }
+          },
+          {
+            "id": "merge",
+            "options": {}
+          },
+          {
+            "id": "organize",
+            "options": {
+              "excludeByName": {},
+              "indexByName": {
+                "source": 0,
+                "action": 1,
+                "Value": 2
+              },
+              "renameByName": {
+                "source": "Source",
+                "Value": "Events",
+                "action": "Action"
+              }
+            }
+          },
+          {
+            "id": "sortBy",
+            "options": {
+              "sort": [
+                {
+                  "field": "Events",
+                  "desc": true
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": 22,
+        "type": "stat",
+        "title": "Rate-limit hits",
+        "description": "Firewall events originating from Cloudflare rate limiting in the last 24 hours. HTTP 429 responses are shown separately under traffic breakdown.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 16,
+          "y": 49,
+          "w": 8,
+          "h": 4
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "min": 0,
+            "decimals": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "#e5a000"
+            },
+            "noValue": "No data in the last 24 hours",
+            "custom": {}
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Rate-limit hits"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#e5a000"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "value",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_crm_firewall_rate_limited_24h{host=\"$host\"}[35m]))",
+            "legendFormat": "Rate-limit hits",
+            "refId": "A",
+            "instant": true,
+            "range": false
+          }
+        ]
+      },
+      {
+        "id": 23,
+        "type": "table",
+        "title": "Firewall events by rule",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 61,
+          "w": 12,
+          "h": 12
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "decimals": 0,
+            "noValue": "No data in the last 24 hours",
+            "custom": {
+              "align": "left",
+              "cellOptions": {
+                "type": "auto"
+              },
+              "filterable": false
+            },
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "blue"
+            }
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Events"
+              },
+              "properties": [
+                {
+                  "id": "custom.width",
+                  "value": 260
+                },
+                {
+                  "id": "custom.cellOptions",
+                  "value": {
+                    "type": "gauge",
+                    "mode": "basic",
+                    "valueDisplayMode": "text"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "showHeader": true,
+          "cellHeight": "sm",
+          "footer": {
+            "show": false,
+            "reducer": [
+              "sum"
+            ],
+            "countRows": false,
+            "fields": ""
+          }
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "sort_desc(last_over_time(tachyk_crm_firewall_events_by_rule_24h{host=\"$host\"}[35m]))",
+            "legendFormat": "{{rule}}",
+            "refId": "A",
+            "instant": true,
+            "range": false,
+            "format": "table"
+          }
+        ],
+        "transformations": [
+          {
+            "id": "filterFieldsByName",
+            "options": {
+              "include": {
+                "names": [
+                  "rule",
+                  "Value"
+                ]
+              }
+            }
+          },
+          {
+            "id": "merge",
+            "options": {}
+          },
+          {
+            "id": "organize",
+            "options": {
+              "excludeByName": {},
+              "indexByName": {
+                "rule": 0,
+                "Value": 2
+              },
+              "renameByName": {
+                "rule": "Rule",
+                "Value": "Events"
+              }
+            }
+          },
+          {
+            "id": "sortBy",
+            "options": {
+              "sort": [
+                {
+                  "field": "Events",
+                  "desc": true
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": 24,
+        "type": "row",
+        "title": "CRM Worker tachyk-crm (last 24 hours)",
+        "collapsed": false,
+        "gridPos": {
+          "x": 0,
+          "y": 74,
+          "w": 24,
+          "h": 1
+        },
+        "panels": []
+      },
+      {
+        "id": 25,
+        "type": "stat",
+        "title": "Invocations",
+        "description": "Invocations of the tachyk-crm Worker in the last 24 hours.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 75,
+          "w": 6,
+          "h": 4
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "min": 0,
+            "decimals": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "#3b82c4"
+            },
+            "noValue": "No data in the last 24 hours",
+            "custom": {}
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Invocations"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#3b82c4"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "value",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_crm_worker_invocations_24h{host=\"$host\",worker=\"tachyk-crm\"}[35m]))",
+            "legendFormat": "Invocations",
+            "refId": "A",
+            "instant": true,
+            "range": false
+          }
+        ]
+      },
+      {
+        "id": 26,
+        "type": "stat",
+        "title": "Worker errors",
+        "description": "Errors of the tachyk-crm Worker in the last 24 hours.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 6,
+          "y": 75,
+          "w": 6,
+          "h": 4
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "min": 0,
+            "decimals": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "#e05d44"
+            },
+            "noValue": "No data in the last 24 hours",
+            "custom": {}
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Worker errors"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#e05d44"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "value",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_crm_worker_errors_24h{host=\"$host\",worker=\"tachyk-crm\"}[35m]))",
+            "legendFormat": "Worker errors",
+            "refId": "A",
+            "instant": true,
+            "range": false
+          }
+        ]
+      },
+      {
+        "id": 27,
+        "type": "stat",
+        "title": "CPU time p50",
+        "description": "Median CPU time of the tachyk-crm Worker in the last 24 hours.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 12,
+          "y": 75,
+          "w": 6,
+          "h": 4
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "ms",
+            "min": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "#3b82c4"
+            },
+            "noValue": "No data in the last 24 hours",
+            "custom": {}
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "CPU time p50"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#3b82c4"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "value",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_crm_worker_cpu_milliseconds_24h{host=\"$host\",worker=\"tachyk-crm\",quantile=\"p50\"}[35m]))",
+            "legendFormat": "CPU time p50",
+            "refId": "A",
+            "instant": true,
+            "range": false
+          }
+        ]
+      },
+      {
+        "id": 28,
+        "type": "stat",
+        "title": "CPU time p99",
+        "description": "99th percentile CPU time of the tachyk-crm Worker in the last 24 hours.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 18,
+          "y": 75,
+          "w": 6,
+          "h": 4
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "ms",
+            "min": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "#3b82c4"
+            },
+            "noValue": "No data in the last 24 hours",
+            "custom": {}
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "CPU time p99"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#3b82c4"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "reduceOptions": {
+            "calcs": [
+              "lastNotNull"
+            ],
+            "fields": "",
+            "values": false
+          },
+          "orientation": "auto",
+          "textMode": "value",
+          "colorMode": "value",
+          "graphMode": "none",
+          "justifyMode": "auto"
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "max(last_over_time(tachyk_crm_worker_cpu_milliseconds_24h{host=\"$host\",worker=\"tachyk-crm\",quantile=\"p99\"}[35m]))",
+            "legendFormat": "CPU time p99",
+            "refId": "A",
+            "instant": true,
+            "range": false
+          }
+        ]
+      },
+      {
+        "id": 29,
+        "type": "timeseries",
+        "title": "Worker invocations and errors per hour",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 79,
+          "w": 12,
+          "h": 8
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "min": 0,
+            "decimals": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "blue"
+            },
+            "noValue": "No data in the last 24 hours",
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "stepAfter",
+              "lineWidth": 2,
+              "fillOpacity": 12,
+              "showPoints": "never",
+              "spanNulls": false
+            }
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Invocations"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#3b82c4"
+                  }
+                }
+              ]
+            },
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Errors"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#e05d44"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "tooltip": {
+            "mode": "multi",
+            "sort": "desc"
+          },
+          "legend": {
+            "displayMode": "list",
+            "placement": "bottom",
+            "calcs": []
+          }
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "last_over_time(tachyk_crm_worker_hourly_invocations{host=\"$host\",worker=\"tachyk-crm\"}[1h])",
+            "legendFormat": "Invocations",
+            "refId": "A",
+            "instant": false,
+            "range": true
+          },
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "last_over_time(tachyk_crm_worker_hourly_errors{host=\"$host\",worker=\"tachyk-crm\"}[1h])",
+            "legendFormat": "Errors",
+            "refId": "B",
+            "instant": false,
+            "range": true
+          }
+        ],
+        "interval": "1h"
+      },
+      {
+        "id": 30,
+        "type": "timeseries",
+        "title": "Worker CPU time",
+        "description": "",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 12,
+          "y": 79,
+          "w": 12,
+          "h": 8
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "ms",
+            "min": 0,
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "blue"
+            },
+            "noValue": "No data in the last 24 hours",
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "stepAfter",
+              "lineWidth": 2,
+              "fillOpacity": 12,
+              "showPoints": "never",
+              "spanNulls": false
+            }
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "p50"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#3b82c4"
+                  }
+                }
+              ]
+            },
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "p99"
+              },
+              "properties": [
+                {
+                  "id": "color",
+                  "value": {
+                    "mode": "fixed",
+                    "fixedColor": "#f48120"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "tooltip": {
+            "mode": "multi",
+            "sort": "desc"
+          },
+          "legend": {
+            "displayMode": "list",
+            "placement": "bottom",
+            "calcs": []
+          }
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "last_over_time(tachyk_crm_worker_cpu_milliseconds_hourly{host=\"$host\",worker=\"tachyk-crm\",quantile=\"p50\"}[1h])",
+            "legendFormat": "p50",
+            "refId": "A",
+            "instant": false,
+            "range": true
+          },
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "last_over_time(tachyk_crm_worker_cpu_milliseconds_hourly{host=\"$host\",worker=\"tachyk-crm\",quantile=\"p99\"}[1h])",
+            "legendFormat": "p99",
+            "refId": "B",
+            "instant": false,
+            "range": true
+          }
+        ],
+        "interval": "1h"
+      },
+      {
+        "id": 31,
+        "type": "table",
+        "title": "Top ASNs in firewall events",
+        "description": "Autonomous systems of Cloudflare firewall events for crm.tachyk.com only. This does not represent all HTTP traffic.",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tachyk-dev-vm"
+        },
+        "gridPos": {
+          "x": 12,
+          "y": 61,
+          "w": 12,
+          "h": 12
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "short",
+            "decimals": 0,
+            "noValue": "No data in the last 24 hours",
+            "custom": {
+              "align": "left",
+              "cellOptions": {
+                "type": "auto"
+              },
+              "filterable": false
+            },
+            "color": {
+              "mode": "fixed",
+              "fixedColor": "blue"
+            }
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "Events"
+              },
+              "properties": [
+                {
+                  "id": "custom.width",
+                  "value": 260
+                },
+                {
+                  "id": "custom.cellOptions",
+                  "value": {
+                    "type": "gauge",
+                    "mode": "basic",
+                    "valueDisplayMode": "text"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "showHeader": true,
+          "cellHeight": "sm",
+          "footer": {
+            "show": false,
+            "reducer": [
+              "sum"
+            ],
+            "countRows": false,
+            "fields": ""
+          }
+        },
+        "targets": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "tachyk-dev-vm"
+            },
+            "expr": "sort_desc(last_over_time(tachyk_crm_firewall_events_by_asn_24h{host=\"$host\"}[35m]))",
+            "legendFormat": "{{asn}}",
+            "refId": "A",
+            "instant": true,
+            "range": false,
+            "format": "table"
+          }
+        ],
+        "transformations": [
+          {
+            "id": "filterFieldsByName",
+            "options": {
+              "include": {
+                "names": [
+                  "asn",
+                  "Value"
+                ]
+              }
+            }
+          },
+          {
+            "id": "merge",
+            "options": {}
+          },
+          {
+            "id": "organize",
+            "options": {
+              "excludeByName": {},
+              "indexByName": {
+                "asn": 0,
+                "Value": 2
+              },
+              "renameByName": {
+                "asn": "Autonomous system",
+                "Value": "Events"
+              }
+            }
+          },
+          {
+            "id": "sortBy",
+            "options": {
+              "sort": [
+                {
+                  "field": "Events",
+                  "desc": true
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

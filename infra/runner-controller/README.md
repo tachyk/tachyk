@@ -1,0 +1,13 @@
+# tachyk Ephemeral Runner Controller
+
+Pure-Rust Cloudflare Worker (WebAssembly) that provisions disposable per-job Hetzner Cloud VMs for `pull_request` workflows targeting `tachyk-ephemeral`.
+
+## Configuration
+
+Non-secret configuration lives in `wrangler.toml`. The following encrypted Worker secrets must be provisioned via `wrangler secret put` and are never committed:
+
+- `GITHUB_TOKEN`: Organization Actions runner administration token (for `generate-jitconfig` and job status checks).
+- `HCLOUD_TOKEN`: Hetzner Cloud API token scoped to the tachyk project.
+- `WEBHOOK_SECRET`: Shared HMAC-SHA256 secret matching the repository `workflow_job` webhooks.
+
+See [CI Runners and Isolation](../../docs/ci-runners.md) for the full architecture and threat model.

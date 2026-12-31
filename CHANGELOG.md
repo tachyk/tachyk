@@ -8,12 +8,26 @@ All notable changes are documented here. Format follows
 
 ### Breaking Changes
 
+These changes are introduced in v0.6.0.
+
+
 - **Kubernetes HTTP shim (`--k8s-http`) requires TLS and RBAC by default**: `tachyk serve --k8s-http <addr>` now refuses to start in cleartext HTTP without TLS unless `--insecure-cleartext-http` is explicitly passed for local development. Reverse-proxy identity headers (`X-Remote-User`) are no longer trusted by default; pass `--k8s-trust-proxy-headers` together with mTLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`) when fronting with an authenticating proxy. Startup bearer tokens are no longer printed to stdout/stderr.
   - **Migration**: Pass `--tls-cert`, `--tls-key`, and `--tls-client-ca` (or generate certs via `tachyk cert init`) when running `tachyk serve --k8s-http`. For local development/CI without TLS, explicitly add `--insecure-cleartext-http`. Terraform users on `tachyk/terraform-null-tachyk` can opt in via `k8s_trust_proxy_headers` / `insecure_cleartext_http` (both default to `false`).
 - **Secrets encryption at rest enabled by default**: `tachyk serve` now automatically generates a local 256-bit AES-256-GCM key at `<data-dir>/secrets.key` (mode `0600`) on first start when neither `--encryption-provider-config` nor `--secrets-encryption-key-file` is supplied. Pass `--insecure-plaintext-secrets` to explicitly opt out (emits a startup warning and fails `tachyk doctor`).
 
+- **Pod Security Admission restricted is the cluster-wide default**: `tachyk serve` enforces Pod Security `restricted` by default, except in `kube-system`, `kube-public`, `kube-node-lease`, and `tachyk-system`. Pods that omit a seccomp profile receive `RuntimeDefault`, and the node agent applies that filter. Non-exempt pods that do not request host namespaces receive `hostUsers: false` when user namespaces are supported.
+  - **Migration**: Workloads that need a relaxed profile must label their namespace `pod-security.kubernetes.io/enforce: baseline` or `privileged`, or start the server with `--pod-security-default-level baseline|privileged`. Disable automatic user namespaces with `--default-user-namespaces never`.
+- **Security audit log is on by default**: `tachyk serve` writes a rotating `0600` JSONL audit log to `<data-dir>/audit.jsonl` unless `--no-audit-log` is set. Tune retention with `--audit-policy-level`, `--audit-log-max-size`, `--audit-log-max-backups`, and `--audit-log-max-age`.
+  - **Migration**: Ensure the data directory has space for audit logs, or pass `--no-audit-log` if audit logging must stay disabled.
+
+- **Serving certificates renew automatically**: On the mTLS API listener, `tachyk serve` now replaces the serving certificate and private key 2 days before expiry with a new 7-day certificate when a `ca.key` file exists in `<data-dir>/pki`, the certificate directory, or the data directory. The renewed certificate retains DNS and IP subject alternative names and uses the common name `kube-apiserver`.
+  - **Migration**: If an external process manages the serving certificate, keep the cluster CA private key out of these directories. Update clients or configuration that pin the previous certificate or depend on URI subject alternative names.
+
 ### Security
 - Add short-lived certificate auto-renewal presets (`AutoRenewConfig::for_serving`, `for_node`, `for_client`) and single-use, time-limited join tokens (`JoinTokenStore`, 24h default TTL, SHA-256-only `0600` persistence, atomic single-use consumption).
+- Add `release` GitHub environment requirement to `release.yml`, expand `.github/CODEOWNERS` for security-critical paths, pin `rust-toolchain.toml`, and enable deterministic release builds (`SOURCE_DATE_EPOCH`, `--remap-path-prefix`, `--locked`) with dual-builder SHA-256 verification (`.github/workflows/reproducible-build.yml`).
+- Run cargo vet and reproducible-build checks on Hetzner runners (ephemeral VMs for pull requests), add StepSecurity `harden-runner` (`egress-policy: block`) steps to CI that activate only on GitHub-hosted runners (all current Linux jobs run on Hetzner), and document `nftables` egress allowlists for self-hosted release runners.
+- Initialize `cargo vet` (`supply-chain/`) with Mozilla, Google, Bytecode Alliance, and Embark Studios audit imports and enforce `cargo vet --locked` in CI.
 - Add optional KMS v2 providers for Secrets envelope encryption behind feature flags in `tachyk-security`: HashiCorp Vault Transit (`kms-vault`) with AAD context binding and HTTPS/SSRF enforcement, and PKCS#11/HSM (`kms-pkcs11`) with dynamic module loading and software token test backend.
 - Add `tachyk doctor --security` (`--format text|json`, `--strict`) to audit running clusters against tachyk secure-default rules (insecure flags, cleartext listeners, `--k8s-http` TLS/auth, PSA default level, audit log, secrets encryption, Raft mTLS, Cells isolation, and key permissions) with severity ratings.
 

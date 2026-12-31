@@ -4,6 +4,8 @@ Bug reports and patches are welcome.
 
 ## Before sending a PR
 
+The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted jobs use the persistent pool, and pull request jobs use disposable per-job VMs. The only GitHub-hosted job is the macOS release build. See [CI/CD Runner Isolation](SECURITY.md#cicd-runner-isolation).
+
 ```sh
 cargo xtask check
 ```
@@ -28,6 +30,8 @@ conformance results, Kubernetes versions, and CLI commands and flags with the
 source and recorded evidence. See the
 [documentation update matrix](docs/maintenance/docs-update-matrix.md) for the
 artifacts that each kind of change must update.
+
+Pull request workflows run on disposable per-job Hetzner VMs (`tachyk-ephemeral`); see [CI Runners and Isolation](docs/ci-runners.md).
 
 Pull requests that change only documentation or static files (`*.md`,
 `docs/`, `assets/`, `LICENSE*`, `NOTICE`) take the CI fast path: the required

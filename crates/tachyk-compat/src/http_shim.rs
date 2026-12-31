@@ -53,12 +53,15 @@ use crate::pod_bridge::{
     reconcile_no_execute_taints, refresh_all_pod_volumes, refresh_namespace_pod_volumes,
     schedule_and_bridge_k8s_pod, schedule_pending_pods, spawn_native_pod_status_projector,
 };
+pub use crate::policy_resources::{
+    DEFAULT_PSA_EXEMPT_NAMESPACES, PodSecurityLevel, probe_user_namespaces_supported,
+};
 use crate::policy_resources::{
     apply_and_validate_limit_ranges, apply_and_validate_pvc_limit_ranges,
-    check_pod_eviction_allowed, check_resource_quota, check_resource_quota_with_existing,
-    reconcile_pdbs_in_namespace, reconcile_resource_quotas, record_pod_disruption,
-    resolve_pod_priority, validate_k8s_security_invariants, validate_mountable_secrets,
-    validate_pod_security_standards,
+    apply_pod_security_defaults, check_pod_eviction_allowed, check_resource_quota,
+    check_resource_quota_with_existing, reconcile_pdbs_in_namespace, reconcile_resource_quotas,
+    record_pod_disruption, resolve_pod_priority, validate_k8s_security_invariants,
+    validate_mountable_secrets, validate_pod_security_standards,
 };
 use crate::protobuf::decode_request_body;
 use crate::resources::{
@@ -198,6 +201,14 @@ pub struct HttpShimConfig {
     pub node_remediation: crate::node_remediation::NodeRemediationConfig,
     /// Optional `io_uring` network receive reactor with provided buffer rings.
     pub io_uring_net: Option<Arc<tachyk_net::io_uring_net::IoUringNetReactor>>,
+    /// Cluster-wide default Pod Security Admission level for namespaces without an explicit label.
+    pub default_pod_security_level: PodSecurityLevel,
+    /// Namespaces exempted from cluster-wide default Pod Security Admission and default user namespaces.
+    pub pod_security_exempt_namespaces: Vec<String>,
+    /// Automatically set `seccompProfile.type = RuntimeDefault` when a pod specifies none.
+    pub default_seccomp_runtime_default: bool,
+    /// Automatically set `hostUsers = false` on non-exempt pods when the kernel supports user namespaces.
+    pub default_user_namespaces: bool,
 }
 
 impl Default for HttpShimConfig {
@@ -222,6 +233,13 @@ impl Default for HttpShimConfig {
             enable_pod_mtls: false,
             node_remediation: crate::node_remediation::NodeRemediationConfig::default(),
             io_uring_net: None,
+            default_pod_security_level: PodSecurityLevel::Privileged,
+            pod_security_exempt_namespaces: DEFAULT_PSA_EXEMPT_NAMESPACES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            default_seccomp_runtime_default: true,
+            default_user_namespaces: probe_user_namespaces_supported(),
         }
     }
 }
@@ -3270,11 +3288,45 @@ fn classify_resource_label(path: &str) -> &'static str {
 async fn handle_node_health_and_remediation_request(
     req: Request<Incoming>,
     state: &Arc<ShimState>,
+    peer_subject: Option<&str>,
     method: &Method,
     path: &str,
     version: Version,
     keep_alive: bool,
 ) -> Response<ShimBody> {
+    if let Some(auth) = state.config.auth.as_ref() {
+        let Some(identity) =
+            authenticate_request(&req, auth, &state.token_signer, peer_subject).await
+        else {
+            let err = k8s_status_error(
+                401,
+                "Unauthorized",
+                "Unauthorized: missing or invalid credentials",
+            );
+            return json_value_response(StatusCode::UNAUTHORIZED, &err, version, keep_alive);
+        };
+        if let Some(verb) = map_http_verb(method, path != "/tachyk/v1/node-health", false)
+            && !auth.rbac.authorize_identity(
+                &identity.subject,
+                &identity.groups,
+                verb,
+                "nodes/",
+                None,
+            )
+        {
+            let err = k8s_status_error(
+                403,
+                "Forbidden",
+                &format!(
+                    "node-health/remediation is forbidden: User \"{}\" cannot {} resource \"nodes\"",
+                    identity.subject,
+                    verb.as_str()
+                ),
+            );
+            return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
+        }
+    }
+
     if *method == Method::GET && path == "/tachyk/v1/node-health" {
         let reports = crate::node_remediation::list_node_health_reports(&state.store);
         let body = json!({
@@ -3595,7 +3647,13 @@ async fn dispatch_request(
     // Built-in Node Problem Detector & Automatic Node Remediation API
     if path.starts_with("/tachyk/v1/node-health") || path.starts_with("/tachyk/v1/remediation") {
         return handle_node_health_and_remediation_request(
-            req, &state, &method, &path, version, keep_alive,
+            req,
+            &state,
+            peer_subject.as_deref(),
+            &method,
+            &path,
+            version,
+            keep_alive,
         )
         .await;
     }
@@ -3619,6 +3677,50 @@ async fn dispatch_request(
     if method == Method::GET {
         match path.as_str() {
             "/metrics" => {
+                if let Some(auth) = state.config.auth.as_ref() {
+                    let Some(identity) = authenticate_request(
+                        &req,
+                        auth,
+                        &state.token_signer,
+                        peer_subject.as_deref(),
+                    )
+                    .await
+                    else {
+                        let err = k8s_status_error(
+                            401,
+                            "Unauthorized",
+                            "Unauthorized: missing or invalid credentials",
+                        );
+                        return json_value_response(
+                            StatusCode::UNAUTHORIZED,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    };
+                    if !auth.rbac.authorize_identity(
+                        &identity.subject,
+                        &identity.groups,
+                        Verb::Get,
+                        "metrics",
+                        None,
+                    ) {
+                        let err = k8s_status_error(
+                            403,
+                            "Forbidden",
+                            &format!(
+                                "metrics is forbidden: User \"{}\" cannot get \"/metrics\"",
+                                identity.subject
+                            ),
+                        );
+                        return json_value_response(
+                            StatusCode::FORBIDDEN,
+                            &err,
+                            version,
+                            keep_alive,
+                        );
+                    }
+                }
                 let body = state.metrics.render_prometheus(
                     &state.store,
                     &state.watch_hub,
@@ -4575,6 +4677,8 @@ async fn dispatch_request(
                         ns,
                         &pod_obj,
                         state.config.multi_tenancy_isolation,
+                        state.config.default_pod_security_level,
+                        &state.config.pod_security_exempt_namespaces,
                     ) {
                         let err = k8s_status_error(403, "Forbidden", &msg);
                         return json_value_response(
@@ -6492,12 +6596,23 @@ async fn dispatch_request(
                     let err = k8s_status_error(403, "Forbidden", &msg);
                     return json_value_response(StatusCode::FORBIDDEN, &err, version, keep_alive);
                 }
+                if let Some(ns_name) = ns {
+                    apply_pod_security_defaults(
+                        &mut obj,
+                        ns_name,
+                        state.config.default_seccomp_runtime_default,
+                        state.config.default_user_namespaces,
+                        &state.config.pod_security_exempt_namespaces,
+                    );
+                }
                 if let Some(ns_name) = ns
                     && let Err(msg) = validate_pod_security_standards(
                         store,
                         ns_name,
                         &obj,
                         state.config.multi_tenancy_isolation,
+                        state.config.default_pod_security_level,
+                        &state.config.pod_security_exempt_namespaces,
                     )
                 {
                     let err = k8s_status_error(403, "Forbidden", &msg);
@@ -6985,11 +7100,20 @@ async fn dispatch_request(
             if route.group == "v1" && route.plural == "pods" {
                 apply_pod_container_defaults(&mut obj);
                 if let Some(ns_name) = ns {
+                    apply_pod_security_defaults(
+                        &mut obj,
+                        ns_name,
+                        state.config.default_seccomp_runtime_default,
+                        state.config.default_user_namespaces,
+                        &state.config.pod_security_exempt_namespaces,
+                    );
                     if let Err(msg) = validate_pod_security_standards(
                         store,
                         ns_name,
                         &obj,
                         state.config.multi_tenancy_isolation,
+                        state.config.default_pod_security_level,
+                        &state.config.pod_security_exempt_namespaces,
                     ) {
                         let err = k8s_status_error(403, "Forbidden", &msg);
                         return json_value_response(
@@ -7376,11 +7500,20 @@ async fn dispatch_request(
             if route.group == "v1" && route.plural == "pods" {
                 apply_pod_container_defaults(&mut obj);
                 if let Some(ns_name) = ns {
+                    apply_pod_security_defaults(
+                        &mut obj,
+                        ns_name,
+                        state.config.default_seccomp_runtime_default,
+                        state.config.default_user_namespaces,
+                        &state.config.pod_security_exempt_namespaces,
+                    );
                     if let Err(msg) = validate_pod_security_standards(
                         store,
                         ns_name,
                         &obj,
                         state.config.multi_tenancy_isolation,
+                        state.config.default_pod_security_level,
+                        &state.config.pod_security_exempt_namespaces,
                     ) {
                         let err = k8s_status_error(403, "Forbidden", &msg);
                         return json_value_response(

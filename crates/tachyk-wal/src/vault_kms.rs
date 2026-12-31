@@ -139,6 +139,94 @@ impl fmt::Debug for VaultTransitKms {
     }
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                    || v4.is_broadcast();
+            }
+            let segs = v6.segments();
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            is_link_local || is_aws_imds_v6 || v6.is_unspecified() || v6.is_multicast()
+        }
+    }
+}
+
+fn validate_vault_addr_inner(raw: &str, label: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} URL must not be empty"));
+    }
+    if trimmed.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+        return Err(format!("{label} URL must not contain control characters"));
+    }
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| format!("{label} URL must start with https:// (or http:// for loopback)"))?;
+    let scheme_lc = scheme.to_ascii_lowercase();
+    if scheme_lc != "https" && scheme_lc != "http" {
+        return Err(format!("{label} URL scheme '{scheme}' is not permitted"));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(format!("{label} URL must include a host"));
+    }
+    if authority.contains('@') {
+        return Err(format!("{label} URL must not contain embedded credentials"));
+    }
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket
+            .split_once(']')
+            .map(|(h, _)| h)
+            .ok_or_else(|| format!("{label} URL has malformed IPv6 host"))?
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err(format!("{label} URL host must not be empty"));
+    }
+    if host.eq_ignore_ascii_case("metadata.google.internal")
+        || host.eq_ignore_ascii_case("metadata.goog")
+        || host.eq_ignore_ascii_case("instance-data")
+    {
+        return Err(format!("{label} URL host '{host}' is blocked"));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>()
+        && is_blocked_ip(ip)
+    {
+        return Err(format!(
+            "{label} URL IP '{ip}' is blocked (link-local/IMDS/unspecified)"
+        ));
+    }
+    if scheme_lc == "http" && !is_loopback_host(host) {
+        return Err(format!(
+            "{label} URL must use https:// for non-loopback host '{host}'"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_vault_addr(addr: &str) -> Result<(), String> {
+    validate_vault_addr_inner(addr, "vault")
+}
+
 impl VaultTransitKms {
     /// Constructs a new Vault Transit KMS client and starts its internal HTTP worker thread.
     pub fn new(config: VaultTransitConfig) -> Result<Self, KmsError> {
@@ -146,6 +234,7 @@ impl VaultTransitKms {
         if addr.is_empty() {
             return Err(KmsError::Provider("vault addr must not be empty".into()));
         }
+        validate_vault_addr(&addr).map_err(KmsError::Provider)?;
         if config.token.trim().is_empty() {
             return Err(KmsError::Provider("vault token must not be empty".into()));
         }
@@ -158,7 +247,9 @@ impl VaultTransitKms {
             return Err(KmsError::Provider("vault mount must not be empty".into()));
         }
 
-        let mut builder = reqwest::Client::builder().timeout(config.timeout);
+        let mut builder = reqwest::Client::builder()
+            .timeout(config.timeout)
+            .redirect(reqwest::redirect::Policy::none());
         if let Some(ref pem) = config.ca_cert_pem {
             let cert = reqwest::Certificate::from_pem(pem.as_bytes())
                 .map_err(|e| KmsError::Provider(format!("invalid vault CA PEM: {e}")))?;
@@ -497,4 +588,26 @@ fn decode_hex_key(hex: &str) -> Result<[u8; KEY_LEN], KmsError> {
             .map_err(|_| KmsError::Provider("invalid hex character in local KEK".into()))?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod security_pass2_tests {
+    use super::*;
+
+    #[test]
+    fn vault_kms_rejects_imds_and_remote_cleartext_addrs() {
+        for bad in [
+            "http://169.254.169.254:8200",
+            "https://169.254.169.254:8200",
+            "http://vault.example.com:8200",
+            "https://user:pass@vault.example.com:8200",
+            "http://metadata.google.internal",
+        ] {
+            let cfg = VaultTransitConfig::new(bad, "s.testtoken", "tachyk-key");
+            assert!(
+                VaultTransitKms::new(cfg).is_err(),
+                "expected VaultTransitKms::new to reject {bad}"
+            );
+        }
+    }
 }
