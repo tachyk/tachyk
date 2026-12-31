@@ -8,7 +8,7 @@ tachyk executes all Linux GitHub Actions workflows on self-hosted Hetzner Cloud 
 | --- | --- | --- | --- | --- |
 | Persistent trusted pool: `hetzner-1`, `hetzner-2`, `hetzner-3`, `hetzner-4`, `hetzner-5`, `hetzner-6`, `hetzner-7`, `hetzner-8`, `kogge-runner-2-tachyk-9`, `kogge-runner-2-tachyk-10`, `kogge-runner-2-tachyk-11` | `[self-hosted, Linux, X64, hetzner, tachyk]` | `Default` | `push` to `main`, release tags (`v*`), scheduled jobs, maintainer `workflow_dispatch` | Long-lived hardened Linux hosts, non-root `runner` user, no sudo, no Docker daemon. `hetzner-4` through `hetzner-8` are dedicated tachyk servers; `hetzner-1` through `hetzner-3` and the three Kogge-named runners share hosts with Kogge. |
 | Development metrics subset of the persistent pool: `hetzner-4` through `hetzner-8` | `[self-hosted, Linux, X64, hetzner, tachyk, tachyk-metrics-writer]` | `Default` | `.github/workflows/dev-metrics.yml` on `main` | The same dedicated hosts as in the persistent pool; no additional runners |
-| Ephemeral PR pool (`eph-<job_id>`) | `[self-hosted, Linux, X64, hetzner, tachyk-ephemeral]` (and `ARM64` variant on `cax21`) | `tachyk-ephemeral` | `pull_request` across all tachyk repositories | Single-job disposable Hetzner VM (`cx33` x86 or `cax21` ARM64), powered off and deleted immediately after job completion |
+| Ephemeral PR pool (`eph-<job_id>-<suffix>`) | `[self-hosted, Linux, X64, hetzner, tachyk-ephemeral]` (and `ARM64` variant on `cax21`) | `tachyk-ephemeral` | `pull_request` across all tachyk repositories | Single-job disposable Hetzner VM (`cx33` x86 or `cax21` ARM64), powered off and deleted immediately after job completion |
 
 ### Development Metrics Runners
 
@@ -81,8 +81,8 @@ The ephemeral runner controller lives in `infra/runner-controller/` and runs as 
 
 1. **Webhook ingestion (`POST /webhook`)**: Verifies `X-Hub-Signature-256` with constant-time HMAC-SHA256 against the Worker secret `WEBHOOK_SECRET`, validates that `repository.full_name` belongs to the `tachyk/` organization, and handles `workflow_job` events carrying the `tachyk-ephemeral` label.
 2. **Just-in-time provisioning (`queued`)**: Requests a single-use JIT configuration from `POST /orgs/tachyk/actions/runners/generate-jitconfig` scoped to the `tachyk-ephemeral` runner group and creates a fresh Hetzner Cloud VM (`cx33` for x86_64, `cax21` for ARM64) behind the inbound-closed firewall `tachyk-runners-fw`.
-3. **Immediate teardown (`completed`)**: Deletes the Hetzner VM matching `gh_job_id` as soon as the job completes. The VM also powers itself off immediately when `./run.sh --jitconfig` exits.
-4. **Reaper and reconciler (2-minute cron)**: Deletes any ephemeral VM that is powered off, whose GitHub job is completed, or whose age exceeds the 2-hour maximum lifetime (`MAX_VM_LIFETIME_SECS = 7200`). Reconciles any queued `tachyk-ephemeral` jobs that were deferred while at the concurrency cap (`MAX_CONCURRENT_VMS = 20`).
+3. **Immediate teardown (`completed`)**: Deletes the Hetzner VM whose name equals the completed job's `runner_name`, and only if that server passes the deletion guard. The VM also powers itself off immediately when `./run.sh --jitconfig` exits.
+4. **Reaper and reconciler (2-minute cron)**: Deletes any ephemeral VM that is powered off or whose age exceeds the 2-hour maximum lifetime (`MAX_VM_LIFETIME_SECS = 7200`). Reconciles queued `tachyk-ephemeral` jobs that were deferred while at the concurrency cap (`MAX_CONCURRENT_VMS = 19`). It pages through every queued and in-progress run and every job page, then starts the oldest queued jobs first, so older jobs are not starved by the newest page.
 
 ## Threat Model
 
@@ -91,10 +91,52 @@ The ephemeral runner controller lives in `infra/runner-controller/` and runs as 
 | Public pull request code | Compromising persistent release/signing runners or stealing OIDC/Cosign credentials | Pull requests never target `[self-hosted, Linux, X64, hetzner, tachyk]`. Each PR job runs in a fresh disposable Hetzner VM with no shared disk, no private network to persistent hosts, and no secrets other than its single-use JIT token. |
 | Ephemeral VM network | Lateral movement to persistent infrastructure or inbound exploitation | Dedicated Hetzner firewall (`tachyk-runners-fw`) blocks all inbound traffic; SSH is disabled; no private network is attached; no SSH keys are injected. |
 | Ephemeral VM privilege escalation | Breaking out of runner user or persisting across jobs | Runner runs as unprivileged user `runner` without `sudo` and without a Docker daemon. Kernel hardening sysctls (`kptr_restrict=2`, `dmesg_restrict=1`, `yama.ptrace_scope=1`, `unprivileged_bpf_disabled=1`) are applied at boot. The VM is destroyed after one job. |
-| Controller webhook endpoint | Forged `workflow_job` requests spawning VMs or exhausting quota | Constant-time HMAC-SHA256 verification on raw request body (`401` on mismatch), org prefix check (`tachyk/`), idempotency by `gh_job_id`, and a hard cap of 20 concurrent VMs. |
+| Controller webhook endpoint | Forged `workflow_job` requests spawning VMs or exhausting quota | Constant-time HMAC-SHA256 verification on raw request body (`401` on mismatch), org prefix check (`tachyk/`), idempotency by `gh_job_id`, and a cap of 19 concurrent ephemeral VMs and a shared-core budget check. |
 | Leaked controller credentials | Exposure of GitHub or Hetzner API tokens in git | Zero secrets are stored in the repository. `GITHUB_TOKEN`, `HCLOUD_TOKEN`, and `WEBHOOK_SECRET` exist only as encrypted Cloudflare Worker secrets. |
 | Runaway or orphaned VMs | Unbounded cloud spend from stuck jobs or missed webhooks | Wrapper enforces a 110-minute job timeout followed by `poweroff -f`, and the 2-minute scheduled reaper deletes any VM older than 2 hours. |
 | Shared Cargo home on persistent hosts | One job deleting or overwriting dependency sources while another job builds | Every Linux Rust job uses a fresh private `CARGO_HOME` under its runner's temporary directory; cache restoration and pruning affect only that directory. |
 | Shared Rustup home on persistent hosts | One job changing or removing a compiler or changing the default compiler used by another job | Every Linux Rust job uses a private `RUSTUP_HOME` and pinned compilers; only complete pinned toolchains are copied into it. |
 | Shared Rustup proxies on persistent hosts | Cache cleanup deleting Rustup or concurrent Rustup installations making `cargo` and `rustc` unavailable | Every Linux Rust job uses private Rustup, Cargo, and compiler proxies that cache restoration and cleanup do not modify. |
 | Shared loopback ports on persistent hosts | One test job sending requests to another job's server | Each defensive CI job selects its own ports and verifies listener ownership before testing. |
+
+## Controller credentials and deletion guard
+
+The controller deletes a Hetzner server only when all of the following are true:
+
+- the server name starts with `eph-`;
+- the server name does not start with `hetzner-`;
+- the label `managed_by` is `tachyk-runner-controller`;
+- the label `role` is `tachyk-ephemeral-runner`;
+- the server ID is not one of the protected IDs `42307980`, `183209323`, `183885362`, `183885369`, `183892402`, `183892411`, `183892414`, or `183893356` (`tachyk-metrics`). The controller also refuses deletion when the server is named `tachyk-metrics`, or when it carries `permanent=true` or `role=tachyk-metrics`. It never deletes or modifies firewall `tachyk-metrics-fw` (`12541856`), and it refuses to attach that firewall to an ephemeral VM.
+
+Unit tests cover the allow path and each deny path.
+
+GitHub authentication prefers a dedicated GitHub App owned by the tachyk organization. When `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, and `GITHUB_APP_PRIVATE_KEY` are configured as Worker secrets, the controller signs a short-lived RS256 JWT and exchanges it for an installation access token. The App needs organization self-hosted runners read/write, repository metadata read, and actions read. Until that App exists, the controller keeps using the existing `GITHUB_TOKEN` secret.
+
+The Hetzner API token is project-scoped. The project that holds the ephemeral runners also holds protected servers, so a leaked token could delete servers outside the controller's own guard. A separate Hetzner Cloud project used only for ephemeral runners, with its own token, removes that residual risk. Creating a project requires the Hetzner Console.
+
+The `tachyk-ephemeral` runner group is limited to `tachyk`, `terraform-null-tachyk`, `tachyk-com`, `tachyk-enterprise`, `tachyk-crm`, and `tavrend-site`. The Default runner group still allows public repositories, because trusted `main` and release jobs of the public repositories run there. GitHub runner-group workflow restrictions require an exact existing ref, so they cannot allow future `v*` release tags. Pull request jobs stay off the persistent runners because those workflows select the `tachyk-ephemeral` label, not because the Default group rejects pull request events.
+
+The `tachyk-ephemeral` runner group also includes `tachyk-enterprise`, `tachyk-crm`, and `tavrend-site`. Their `pull_request` jobs use the `tachyk-ephemeral` label, so persistent runners do not run those pull request jobs.
+
+The controller deletes only ephemeral runner VMs it created itself: names starting with `eph-`, labeled `managed_by=tachyk-runner-controller` and `role=tachyk-ephemeral-runner`. It never deletes servers named `hetzner-*`, `tachyk-*`, or `gb*`, including `42307980`, `183209323`, and `183893356`. It never deletes or modifies firewalls `12541428` (`tachyk-runners-fw`) or `12541856` (`tachyk-metrics-fw`). New ephemeral VMs are created with `tachyk-runners-fw` attached; that association does not change the firewall rules.
+
+GitHub list requests use conditional requests (`If-None-Match`) and back off on secondary rate limits (HTTP 403 or 429), honoring `Retry-After` when present.
+
+New ephemeral VMs are created with IPv4 only, so each uses one primary IP. The binding limit is now shared cores, not primary IPs. The project currently uses 119 shared cores. Creating another shared-core server returns HTTP 403 `resource_limit_exceeded` with `server_shared_cores_limit`. That observation is consistent with a shared-core limit of 120, because one unused core cannot fit a 2-core or 4-core server. Persistent runners and other non-ephemeral servers use 41 shared cores, which leaves 79 shared cores for ephemeral runners. Each ephemeral VM is a cx33 with 4 shared cores, so the VM cap is 19. Before each create, the controller lists every server in the project, sums shared cores, and leaves the job queued when the next cx33 would exceed 120 shared cores. If Hetzner still returns a resource-limit error, the controller stops that reconcile pass and does not retry the remaining queued jobs in a tight loop. Those jobs stay queued until a later cron pass after capacity is freed. Raising the shared-core limit to 240 would allow about 40 concurrent cx33 ephemeral VMs while leaving the persistent servers in place.
+
+A JIT runner is not bound to the job named in its VM label. If that labeled job is still queued and the registered runner is busy, the runner is executing a different job. The reconciler then treats the labeled job as uncovered and may create another ephemeral VM for it, oldest queued job first, while capacity remains, and no more than two VMs labeled for the same queued job are kept at one time. An idle online runner still covers its labeled job. A runner that is offline or missing for more than 10 minutes is reaped only when the VM is a controller-managed ephemeral runner.
+
+The webhook creates a VM immediately only when no older workflow run is queued. Otherwise the new job remains queued and the two-minute reconciler starts jobs oldest first. Before creating a VM, the controller recounts ephemeral VMs from a fresh list of all project servers as well as checking the shared-core budget. Simultaneous requests can still briefly exceed the VM cap; Hetzner enforces the project shared-core limit, and a limit error leaves the job queued.
+
+The reconciler queries GitHub for each existing controller-managed ephemeral runner by name, so old offline runner registrations do not hide active runners.
+
+Build and deploy from `infra/runner-controller/`:
+
+```sh
+cargo build --target wasm32-unknown-unknown --release
+wasm-bindgen --target bundler --out-dir build/worker --out-name index target/wasm32-unknown-unknown/release/tachyk_runner_controller.wasm
+npx wrangler deploy
+```
+
+The output name must be `index`, because `build/worker/shim.mjs` imports `index_bg.wasm`. Deploy from the merged `main` commit and tag the deployment with that commit using `--tag`.
