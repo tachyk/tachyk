@@ -10011,8 +10011,7 @@ mod tests {
     where
         F: std::future::Future<Output = ()>,
     {
-        let mut config = super::HttpShimConfig::default();
-        config.auth = None;
+        let config = insecure_test_config(super::HttpShimConfig::default());
         super::serve_k8s_http_on_listener_with_config(listener, store, config, shutdown).await
     }
 

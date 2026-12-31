@@ -488,8 +488,10 @@ async fn serve_k8s_http_shim<F>(
 where
     F: std::future::Future<Output = ()>,
 {
-    let mut config = tachyk_compat::http_shim::HttpShimConfig::default();
-    config.auth = None;
+    let config = tachyk_compat::http_shim::HttpShimConfig {
+        auth: None,
+        ..tachyk_compat::http_shim::HttpShimConfig::default()
+    };
     tachyk_compat::http_shim::serve_k8s_http_shim_with_config(bind_addr, store, config, shutdown)
         .await
 }
