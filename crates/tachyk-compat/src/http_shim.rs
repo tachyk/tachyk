@@ -3852,9 +3852,7 @@ async fn dispatch_request(
                     .headers()
                     .get("accept")
                     .and_then(|h| h.to_str().ok())
-                    .is_some_and(|a| {
-                        a.contains(crate::openapi_protobuf::OPENAPI_PROTOBUF_CONTENT_TYPE)
-                    });
+                    .is_some_and(crate::openapi_protobuf::accepts_openapi_protobuf);
                 let mut resp = if wants_protobuf {
                     let pb = crate::openapi_protobuf::encode_openapi_v2_protobuf(&v);
                     let mut resp = Response::new(ShimBody::Full(Some(Bytes::from(pb))));

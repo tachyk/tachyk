@@ -1,14 +1,24 @@
 //! Protobuf encoding of the Swagger 2.0 OpenAPI document (GET /openapi/v2).
 //!
 //! Kubernetes clients built on client-go (including Argo CD) request the protobuf form
-//! application/com.github.proto-openapi.spec.v2.v1.0+protobuf, which is the
+//! application/com.github.proto-openapi.spec.v2@v1.0+protobuf, which is the
 //! gnostic.openapiv2.Document message. This module converts the JSON document produced by
 //! the OpenAPI builder into that wire format without external dependencies.
 
 use serde_json::Value;
 
 pub(crate) const OPENAPI_PROTOBUF_CONTENT_TYPE: &str =
+    "application/com.github.proto-openapi.spec.v2@v1.0+protobuf";
+
+/// Older drafts and some tools spell the same media type with a dot instead of `@`.
+const OPENAPI_PROTOBUF_CONTENT_TYPE_DOT: &str =
     "application/com.github.proto-openapi.spec.v2.v1.0+protobuf";
+
+/// True when an Accept header asks for the protobuf OpenAPI v2 document.
+pub(crate) fn accepts_openapi_protobuf(accept: &str) -> bool {
+    accept.contains(OPENAPI_PROTOBUF_CONTENT_TYPE)
+        || accept.contains(OPENAPI_PROTOBUF_CONTENT_TYPE_DOT)
+}
 
 fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
@@ -401,5 +411,16 @@ mod tests {
         let needle = b"x-kubernetes-preserve-unknown-fields";
         assert!(bytes.windows(needle.len()).any(|w| w == needle));
         assert_ne!(bytes.first(), Some(&b'{'));
+    }
+
+    #[test]
+    fn recognizes_client_go_protobuf_accept_header() {
+        assert!(accepts_openapi_protobuf(
+            "application/com.github.proto-openapi.spec.v2@v1.0+protobuf"
+        ));
+        assert!(accepts_openapi_protobuf(
+            "application/com.github.proto-openapi.spec.v2.v1.0+protobuf"
+        ));
+        assert!(!accepts_openapi_protobuf("application/json"));
     }
 }
