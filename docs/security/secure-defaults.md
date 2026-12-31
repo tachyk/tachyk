@@ -5,7 +5,7 @@ tachyk enforces hardened security defaults out of the box on `tachyk serve`.
 ## Pod Security Admission (`restricted` by default)
 
 - **Cluster-wide default**: `--pod-security-default-level` defaults to `restricted` (configurable via `--pod-security-default-level <restricted|baseline|privileged>` or `TACHYK_POD_SECURITY_DEFAULT_LEVEL`).
-- **System namespace exemptions**: `kube-system`, `kube-public`, `kube-node-lease`, and `tachyk-system` are exempted by default (`--pod-security-exempt-namespaces` / `TACHYK_POD_SECURITY_EXEMPT_NAMESPACES`).
+- **System namespace exemptions**: `kube-system`, `kube-public`, `kube-node-lease`, and `tachyk-system` are exempted by default (`--pod-security-exempt-namespaces` / `TACHYK_POD_SECURITY_EXEMPT_NAMESPACES`). These four namespaces remain exempt from the cluster-wide Pod Security default even if the list changes; set an explicit `pod-security.kubernetes.io/enforce` label on a namespace to enforce a policy there.
 - **Per-namespace override**: An explicit `pod-security.kubernetes.io/enforce` label on any namespace takes precedence over the cluster default.
 
 ## Automatic Seccomp `RuntimeDefault`
@@ -37,9 +37,13 @@ Admission writes the defaults into the pod spec. The node agent applies them whe
 - `seccompProfile.type=RuntimeDefault` installs a default-allow seccomp filter that returns `EPERM` for kernel module loading, `kexec`, `reboot`, `ptrace`, `bpf`, `mount`, namespace changes, keyring calls, and related dangerous syscalls. Privileged containers are not filtered. OCI runtimes receive the filter in `config.json`; the sandbox and linux-ns backends install the same denylist before exec.
 - `hostUsers: false` starts the container in a user namespace that maps container uid 0 to host uid 100000 for 65536 ids, and serves the root filesystem through an idmapped mount so image files owned by root remain readable. A rootful agent refuses to start the OCI container if it cannot create that idmapped mount. The idmapped mount is removed when the container stops. A rootless agent uses its own user namespace. Direct process workloads using the sandbox and linux-ns backends do not create this OCI user namespace.
 
+## Terraform
+
+The root module of [tachyk/terraform-null-tachyk](https://github.com/tachyk/terraform-null-tachyk) provides the same defaults through `pod_security_default_level`, `pod_security_exempt_namespaces`, `default_seccomp_runtime_default`, `default_user_namespaces`, `enable_audit_log`, `audit_policy_level`, `audit_log_max_size`, `audit_log_max_backups`, and `audit_log_max_age`. Its bootstrap script passes each new flag only when the installed tachyk binary lists it. The module currently defaults to v0.5.1; set `tachyk_version` to `"0.6.0"` when v0.6.0 is released.
+
 ## Breaking changes when upgrading
 
-The restricted Pod Security default, the default `hostUsers: false`, and default audit logging change behavior for existing deployments.
+Starting with v0.6.0, the restricted Pod Security default, the default `hostUsers: false`, and default audit logging change behavior for existing deployments.
 
 - Before upgrading, give non-system workloads a non-root user, set `allowPrivilegeEscalation: false`, and drop all capabilities. During a migration, a namespace can use the label `pod-security.kubernetes.io/enforce: baseline` or `privileged`, or the server can be started with `--pod-security-default-level baseline` or `privileged`.
 - If a workload must share the host user namespace, set `spec.hostUsers: true` for that pod, or start the server with `--default-user-namespaces never`.

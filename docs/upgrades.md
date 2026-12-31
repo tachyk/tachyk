@@ -13,6 +13,8 @@ Before upgrading to v0.6.0 or a newer development build from main, check workloa
 
 The mTLS API listener also renews its serving certificate automatically when the cluster CA private key is available. See [Short-Lived Credentials and Join Tokens](security/short-lived-credentials.md).
 
+For Terraform deployments, the module passes the new security flags only to binaries that support them. The module currently defaults to v0.5.1; set `tachyk_version` to `"0.6.0"` when v0.6.0 is released. All v0.6.0 breaking changes are listed in [CHANGELOG.md](../CHANGELOG.md#unreleased).
+
 ## Recorded live upgrade
 
 The [live recording on tachyk.dev](https://tachyk.dev/#rolling-upgrade) shows a three-node cluster upgraded from `v0.5.0` to `main` (`6d99f963`) on 2026-12-29. All 7 upgrade steps succeeded. In-cluster load generators recorded 0 failed requests out of 4,538 API requests and 0 out of 4,538 Service requests during the upgrade, and 0 out of 586 requests of each type afterwards. After the upgrade, all 3 nodes reported both peers as up.
