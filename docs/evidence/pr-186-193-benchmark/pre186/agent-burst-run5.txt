@@ -1,0 +1,1 @@
+tachyk_agent_burst | endpoint=unix:///root/work.3knK/agent/api.sock pods=100 | throughput=10.1 pods/s | p50=5019.95 ms | p95=9353.84 ms | p99=9740.79 ms | total=9.865s

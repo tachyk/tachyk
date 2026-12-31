@@ -1,0 +1,1 @@
+tachyk_agent_sequential | endpoint=unix:///root/work.ydMj/agent/api.sock pods=50 | throughput=1.7 pods/s | p50=111.64 ms | p95=2070.42 ms | p99=2336.87 ms | total=29.693s

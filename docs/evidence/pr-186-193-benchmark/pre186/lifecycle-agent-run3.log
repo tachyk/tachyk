@@ -1,0 +1,3 @@
+tachyk agent started: node=bench-node endpoint=unix:///root/work.nFzy/life/agent.sock cpu=2000m mem=3826MiB runtime=linux-ns(user+pid+uts+ipc) (oci=none userns=true cgroups_v2=true/rw=true)
+mtu: uplink=eth0 (1500, source route) overlay=none underlay=ipv4 uplink_mtu=1500 overhead=0 overlay_mtu=1500 pod_mtu=1500 (pod MTU: uplink MTU; overlay MTU: derived)
+service proxy started: node=bench-node mode=builtin (ClusterIP/NodePort NAT)

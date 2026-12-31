@@ -1,0 +1,13 @@
+tachyk remote bench | endpoint=127.0.0.1:17443 | ops=10000 | threads=4 | value_size=256B | durable_ops=4000
+
+Benchmark                                   Ops   Throughput   p50 (µs)   p95 (µs)   p99 (µs)  Time (s)
+-------------------------------------------------------------------------------------------------------
+remote_read (1T)                          10000      11398/s      81.53     131.77     177.61     0.877
+remote_read (MT)                          10000      63562/s      44.71     145.46     275.76     0.157
+remote_hot_write_async (1T)               10000      12452/s      78.81     120.82     148.13     0.803
+remote_hot_write_async (MT)               10000      52232/s      59.51     164.55     256.54     0.191
+remote_durable_write (1T)                  1000       2372/s     412.19     527.42     621.15     0.422
+remote_durable_write (MT)                  4000       5752/s     681.28     863.70    1014.04     0.695
+remote_list_prefix (100/10k)               1000       9111/s     103.95     151.68     173.89     0.110
+
+Server summary: live_keys=10000 revision=35001 durable_rev=35001 wal_bytes=10815321

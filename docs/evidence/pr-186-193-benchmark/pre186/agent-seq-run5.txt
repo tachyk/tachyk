@@ -1,0 +1,1 @@
+tachyk_agent_sequential | endpoint=unix:///root/work.3knK/agent/api.sock pods=50 | throughput=10.4 pods/s | p50=92.75 ms | p95=112.03 ms | p99=196.18 ms | total=4.816s

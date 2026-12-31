@@ -1,0 +1,1 @@
+tachyk_agent_sequential | endpoint=unix:///root/work.8UA6/agent/api.sock pods=50 | throughput=1.7 pods/s | p50=108.13 ms | p95=2047.85 ms | p99=2540.08 ms | total=29.374s

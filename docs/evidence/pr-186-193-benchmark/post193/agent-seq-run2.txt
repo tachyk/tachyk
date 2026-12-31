@@ -1,0 +1,1 @@
+tachyk_agent_sequential | endpoint=unix:///root/work.gdF7/agent/api.sock pods=50 | throughput=1.5 pods/s | p50=114.19 ms | p95=2557.03 ms | p99=2708.52 ms | total=34.136s

@@ -1,0 +1,1 @@
+tachyk_agent_sequential | endpoint=unix:///root/work.f29q/agent/api.sock pods=50 | throughput=0.7 pods/s | p50=1653.01 ms | p95=2452.65 ms | p99=2846.57 ms | total=75.681s

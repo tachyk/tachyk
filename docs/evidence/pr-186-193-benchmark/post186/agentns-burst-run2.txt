@@ -1,0 +1,1 @@
+tachyk_agent_burst | endpoint=unix:///root/work.KaLX/agentns/api.sock pods=100 | throughput=9.9 pods/s | p50=4946.55 ms | p95=9544.97 ms | p99=9975.61 ms | total=10.127s

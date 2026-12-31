@@ -1,0 +1,1 @@
+tachyk_agent_sequential | endpoint=unix:///root/work.UlrC/agentns/api.sock pods=50 | throughput=5.5 pods/s | p50=98.02 ms | p95=122.99 ms | p99=4100.02 ms | total=9.056s

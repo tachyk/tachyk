@@ -1,0 +1,1 @@
+tachyk_agent_burst | endpoint=unix:///root/work.ydMj/agent/api.sock pods=100 | throughput=8.0 pods/s | p50=7396.65 ms | p95=11910.94 ms | p99=12349.23 ms | total=12.463s

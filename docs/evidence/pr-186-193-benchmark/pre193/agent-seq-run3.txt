@@ -1,0 +1,1 @@
+tachyk_agent_sequential | endpoint=unix:///root/work.bI4t/agent/api.sock pods=50 | throughput=1.5 pods/s | p50=119.02 ms | p95=2375.45 ms | p99=2845.63 ms | total=34.093s

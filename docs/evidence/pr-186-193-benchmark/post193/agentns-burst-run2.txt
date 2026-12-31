@@ -1,0 +1,1 @@
+tachyk_agent_burst | endpoint=unix:///root/work.gdF7/agentns/api.sock pods=100 | throughput=8.3 pods/s | p50=6615.42 ms | p95=11411.10 ms | p99=11865.56 ms | total=11.994s

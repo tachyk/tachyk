@@ -1,0 +1,1 @@
+tachyk_agent_sequential | endpoint=unix:///root/work.SkQI/agent/api.sock pods=50 | throughput=1.8 pods/s | p50=106.38 ms | p95=2420.79 ms | p99=2574.26 ms | total=27.367s
