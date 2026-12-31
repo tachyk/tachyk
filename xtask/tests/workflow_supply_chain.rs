@@ -421,6 +421,17 @@ exit "$LINT_STATUS"
         .find(|s| s["name"] == "Run actionlint with ShellCheck")
         .unwrap();
     assert_unconditional(lint);
+    let lint_steps = steps(&gate["jobs"]["workflow-lint"]);
+    let lint_index = lint_steps
+        .iter()
+        .position(|s| s["name"] == "Run actionlint with ShellCheck")
+        .unwrap();
+    let python = lint_steps[..lint_index]
+        .iter()
+        .find(|s| uses(s).starts_with("actions/setup-python@"))
+        .expect("workflow linting must set up Python before running the wrapper");
+    assert_unconditional(python);
+    assert_eq!(python["with"]["python-version"], "3.12");
     assert!(
         lint["run"]
             .as_str()
