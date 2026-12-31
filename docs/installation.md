@@ -158,6 +158,8 @@ docker pull ghcr.io/tachyk/tachyk:main
 docker run --rm ghcr.io/tachyk/tachyk:main --help
 ```
 
+The image uses a distroless runtime and runs as the non-root user `tachyk`. It contains no shell or package manager.
+
 Images are signed with Cosign keyless OIDC. See
 [Container Image](../README.md#container-image).
 

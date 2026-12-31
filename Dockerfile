@@ -18,7 +18,24 @@ COPY xtask ./xtask
 RUN cargo build --release --locked -p tachyk-cli --bin tachyk \
     && install -m 0755 target/release/tachyk /usr/local/bin/tachyk
 
-FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS runtime-config
+
+# Runtime user for the distroless image, which has no shell or user management tools.
+RUN mkdir -p /runtime/etc /runtime/var/lib/tachyk/data \
+    && printf "%s\n" \
+      "root:x:0:0:root:/root:/sbin/nologin" \
+      "nobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin" \
+      "tachyk:x:65532:65532::/var/lib/tachyk:/usr/sbin/nologin" > /runtime/etc/passwd \
+    && printf "%s\n" \
+      "root:x:0:" \
+      "nobody:x:65534:" \
+      "tty:x:5:" \
+      "staff:x:50:" \
+      "tachyk:x:65532:" > /runtime/etc/group \
+    && chown -R 65532:65532 /runtime/var/lib/tachyk
+
+# Distroless runtime without a shell or package manager.
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 
 ARG VERSION=dev
 ARG REVISION=unknown
@@ -29,9 +46,9 @@ LABEL org.opencontainers.image.title="tachyk" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}"
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 65532 --home-dir /var/lib/tachyk --create-home tachyk \
-    && mkdir -p /var/lib/tachyk/data && chown -R tachyk:tachyk /var/lib/tachyk
+COPY --from=runtime-config /runtime/etc/passwd /etc/passwd
+COPY --from=runtime-config /runtime/etc/group /etc/group
+COPY --from=runtime-config --chown=65532:65532 /runtime/var/lib/tachyk /var/lib/tachyk
 
 COPY --from=builder /usr/local/bin/tachyk /usr/local/bin/tachyk
 COPY LICENSE NOTICE /usr/share/doc/tachyk/

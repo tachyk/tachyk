@@ -20,10 +20,7 @@ permissions:
 env:
   IMAGE: ghcr.io/tachyk/tachyk
   # Pinned base image, identical to the runtime stage of the Dockerfile.
-  BASE_IMAGE: debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
-  # Debian bookworm ca-certificates package (all architecture).
-  CA_CERTIFICATES_DEB: https://deb.debian.org/debian/pool/main/c/ca-certificates/ca-certificates_20230311+deb12u1_all.deb
-  CA_CERTIFICATES_SHA256: 0d5f444f594e48c1e16a41d8fc628a09b24c658916a1274025c2330f2a802bed
+  BASE_IMAGE: gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
   ZIG_VERSION: 0.17.1
   ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
   CARGO_ZIGBUILD_VERSION: 0.25.1
@@ -60,8 +57,8 @@ jobs:
       # The self-hosted runners have no Docker daemon, no sudo, and no system
       # Python. The image is therefore assembled without a daemon: the binary is
       # cross-built with cargo-zigbuild against glibc 2.36 (the Debian bookworm
-      # glibc), and crane appends it, the runtime user, and the CA certificates
-      # to the pinned debian:bookworm-slim base image.
+      # glibc), and crane appends it and the runtime user
+      # to the pinned distroless cc-debian13 base image.
       - name: Install Zig, cargo-zigbuild, and crane
         run: |
           set -euo pipefail
@@ -94,32 +91,18 @@ jobs:
           set -euo pipefail
           work="$RUNNER_TEMP/oci-image"
           rm -rf "$work"
-          mkdir -p "$work/ca" "$work/layer"
+          mkdir -p "$work/layer/etc"
           cd "$work"
 
-          # Runtime user and CA certificates, mirroring the Dockerfile runtime stage.
-          curl -fsSL --retry 5 -o ca/ca.deb "$CA_CERTIFICATES_DEB"
-          echo "${CA_CERTIFICATES_SHA256}  ca/ca.deb" | sha256sum -c -
-          (cd ca && ar x ca.deb && tar -xJf data.tar.xz -C ../layer)
-
-          crane pull --platform linux/amd64 "$BASE_IMAGE" base.tar
+          # Runtime user. The distroless base image provides the CA certificates.
           mkdir -p base
-          layer_blob="$(tar -xOf base.tar manifest.json | jq -r '.[0].Layers[0]')"
-          tar -xOf base.tar "$layer_blob" | tar -xz -C base
-          cp base/etc/passwd base/etc/group layer/etc/
+          crane export --platform linux/amd64 "$BASE_IMAGE" base/base.tar
+          # Replace the distroless nonroot account with the tachyk account (same uid).
+          tar -xOf base/base.tar etc/passwd | awk -F: '$3 != 65532' > layer/etc/passwd
+          tar -xOf base/base.tar etc/group | awk -F: '$3 != 65532' > layer/etc/group
+          rm base/base.tar
           echo 'tachyk:x:65532:65532::/var/lib/tachyk:/usr/sbin/nologin' >> layer/etc/passwd
           echo 'tachyk:x:65532:' >> layer/etc/group
-
-          root="$PWD/layer"
-          (cd "$root/usr/share/ca-certificates" && find . -name '*.crt' | LC_ALL=C sort | sed 's|^\./||') \
-            > "$root/etc/ca-certificates.conf"
-          sh "$root/usr/sbin/update-ca-certificates" --fresh \
-            --certsconf "$root/etc/ca-certificates.conf" \
-            --certsdir "$root/usr/share/ca-certificates" \
-            --localcertsdir "$root/usr/local/share/ca-certificates" \
-            --etccertsdir "$root/etc/ssl/certs" \
-            --hooksdir "$root/etc/ca-certificates/update.d"
-          test -s "$root/etc/ssl/certs/ca-certificates.crt"
 
           install -D -m 0755 "$GITHUB_WORKSPACE/target/x86_64-unknown-linux-gnu/release/tachyk" layer/usr/local/bin/tachyk
           mkdir -p layer/usr/share/doc/tachyk layer/var/lib/tachyk/data
