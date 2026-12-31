@@ -479,6 +479,9 @@ async fn pull_image_from_endpoint(
     let staging = rootfs_base.join(format!("{rootfs_key}.tmp-{}-{seq}", std::process::id()));
     let mut staging_guard = StagingGuard::new(staging.clone());
     fs::create_dir_all(&staging)?;
+    // The staging directory becomes the image rootfs; its own mode must not
+    // depend on the agent umask, or non-root containers cannot load libraries.
+    crate::runtime::ensure_container_traversable_dir(&staging);
 
     let layers = doc.layers.unwrap_or_default();
     for layer in &layers {

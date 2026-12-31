@@ -673,6 +673,12 @@ pub fn materialize_pod_volumes_with_fs_group(
             continue;
         }
         fs::create_dir_all(&vol_dir)?;
+        // Projected, ConfigMap, Secret and DownwardAPI volumes share kind "files".
+        // Their directory must be traversable by the container user regardless of
+        // the agent umask. File modes stay as projected.
+        if vol.kind == "files" || vol.kind == "projected" {
+            ensure_container_traversable_dir(&vol_dir);
+        }
         if vol.kind == "emptyDir" {
             #[cfg(unix)]
             {
@@ -694,6 +700,7 @@ pub fn materialize_pod_volumes_with_fs_group(
             let target = vol_dir.join(rel);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
+                ensure_container_traversable_dir(parent);
                 apply_fs_group(parent, fs_group, true);
             }
             let bytes = BASE64_STD
