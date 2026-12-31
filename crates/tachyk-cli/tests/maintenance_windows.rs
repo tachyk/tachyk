@@ -4,6 +4,15 @@
 //! that serves a newer build with its SHA256SUMS file, and the real
 //! `tachyk maintenance` commands.
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use rcgen::{
+    BasicConstraints, CertificateParams, CustomExtension, DistinguishedName, DnType, IsCa, Issuer,
+    KeyPair as RcgenKeyPair, SanType,
+};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
@@ -95,8 +104,12 @@ impl Cluster {
     }
 
     fn cli(&self, args: &[&str]) -> std::process::Output {
-        Command::new(bin())
-            .arg("--addr")
+        let mut cmd = Command::new(bin());
+        let tr = self.root.path().join("releases").join("trusted_root.json");
+        if tr.is_file() {
+            cmd.env("TACHYK_TRUST_ROOT", tr);
+        }
+        cmd.arg("--addr")
             .arg(format!("127.0.0.1:{}", self.api_ports[0]))
             .args(args)
             .output()
@@ -172,6 +185,111 @@ fn start_cluster() -> Cluster {
     c
 }
 
+fn sign_test_sha256sums(dir: &Path, rel_dir: &Path, tag: &str, sums_bytes: &[u8]) {
+    let san_uri =
+        format!("https://github.com/tachyk/tachyk/.github/workflows/release.yml@refs/tags/{tag}");
+    let oidc_issuer = "https://token.actions.githubusercontent.com";
+
+    let ca_kp = RcgenKeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, "tachyk-maint-test-fulcio");
+    ca_params.distinguished_name = dn;
+    let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
+    let ca_issuer = Issuer::new(ca_params, ca_kp);
+
+    let leaf_kp = RcgenKeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut leaf_params = CertificateParams::default();
+    leaf_params.subject_alt_names = vec![SanType::URI(san_uri.try_into().unwrap())];
+    let mut ext_val = vec![0x0cu8, oidc_issuer.len() as u8];
+    ext_val.extend_from_slice(oidc_issuer.as_bytes());
+    let mut ext = CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 57264, 1, 8], ext_val);
+    ext.set_criticality(false);
+    leaf_params.custom_extensions.push(ext);
+    let leaf_cert = leaf_params.signed_by(&leaf_kp, &ca_issuer).unwrap();
+    let leaf_der = leaf_cert.der().to_vec();
+    let leaf_pem = leaf_cert.pem();
+    let leaf_pkcs8 = leaf_kp.serialize_der();
+
+    let rng = SystemRandom::new();
+    let rekor_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let rekor_kp =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, rekor_pkcs8.as_ref()).unwrap();
+    let mut rekor_spki = vec![
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+    ];
+    rekor_spki.extend_from_slice(rekor_kp.public_key().as_ref());
+    let log_id: [u8; 32] = Sha256::digest(&rekor_spki).into();
+    let log_id_b64 = B64.encode(log_id);
+    let log_id_hex: String = log_id.iter().map(|b| format!("{b:02x}")).collect();
+
+    let trust_root_json = serde_json::json!({
+        "mediaType": "application/vnd.dev.sigstore.trustedroot+json;version=0.1",
+        "certificateAuthorities": [{
+            "certChain": { "certificates": [{ "rawBytes": B64.encode(ca_cert.der()) }] }
+        }],
+        "tlogs": [{
+            "logId": { "keyId": log_id_b64 },
+            "publicKey": {
+                "rawBytes": B64.encode(&rekor_spki),
+                "keyDetails": "PKIX_ECDSA_P256_SHA_256"
+            }
+        }]
+    })
+    .to_string();
+    fs::write(dir.join("trusted_root.json"), trust_root_json).unwrap();
+
+    let leaf_ec = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &leaf_pkcs8).unwrap();
+    let digest: [u8; 32] = Sha256::digest(sums_bytes).into();
+    let digest_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let sig = leaf_ec.sign(&rng, sums_bytes).unwrap();
+    let sig_b64 = B64.encode(sig.as_ref());
+    let body = serde_json::json!({
+        "apiVersion": "0.0.1",
+        "kind": "hashedrekord",
+        "spec": {
+            "data": { "hash": { "algorithm": "sha256", "value": digest_hex } },
+            "signature": {
+                "content": sig_b64,
+                "publicKey": { "content": B64.encode(leaf_pem.as_bytes()) }
+            }
+        }
+    });
+    let body_b64 = B64.encode(serde_json::to_vec(&body).unwrap());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let set_payload = format!(
+        r#"{{"body":{},"integratedTime":{},"logID":{},"logIndex":1}}"#,
+        serde_json::to_string(&body_b64).unwrap(),
+        now,
+        serde_json::to_string(&log_id_hex).unwrap()
+    );
+    let set_sig = rekor_kp.sign(&rng, set_payload.as_bytes()).unwrap();
+    let bundle = serde_json::json!({
+        "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+        "verificationMaterial": {
+            "certificate": { "rawBytes": B64.encode(&leaf_der) },
+            "tlogEntries": [{
+                "logIndex": "1",
+                "logId": { "keyId": log_id_b64 },
+                "integratedTime": now.to_string(),
+                "inclusionPromise": { "signedEntryTimestamp": B64.encode(set_sig.as_ref()) },
+                "canonicalizedBody": body_b64
+            }]
+        },
+        "messageSignature": {
+            "messageDigest": { "algorithm": "SHA2_256", "digest": B64.encode(digest) },
+            "signature": sig_b64
+        }
+    })
+    .to_string();
+    fs::write(rel_dir.join("SHA256SUMS.sigstore.json"), bundle).unwrap();
+}
+
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The next patch release, so the upgrade tests remain valid after version bumps.
@@ -210,7 +328,9 @@ fn make_release_source(dir: &Path, version: &str) -> String {
         .unwrap();
     assert!(out.status.success(), "tar failed");
     let (_, sha) = compute_file_sha256(&rel_dir.join(&asset)).unwrap();
-    fs::write(rel_dir.join("SHA256SUMS"), format!("{sha}  {asset}\n")).unwrap();
+    let sums_content = format!("{sha}  {asset}\n");
+    fs::write(rel_dir.join("SHA256SUMS"), &sums_content).unwrap();
+    sign_test_sha256sums(dir, &rel_dir, &tag, sums_content.as_bytes());
     fs::write(
         dir.join("releases.json"),
         format!("[{{\"tag_name\":\"v{CURRENT_VERSION}\"}},{{\"tag_name\":\"{tag}\"}}]"),
@@ -592,8 +712,12 @@ fn maintenance_upgrades_over_mtls() {
     let _node = node.expect("spawn mTLS node");
     let client_dir = root.path().join("client");
     let cli = |args: &[&str]| {
-        Command::new(bin())
-            .arg("--data-dir")
+        let mut cmd = Command::new(bin());
+        let tr = root.path().join("releases").join("trusted_root.json");
+        if tr.is_file() {
+            cmd.env("TACHYK_TRUST_ROOT", tr);
+        }
+        cmd.arg("--data-dir")
             .arg(&client_dir)
             .args([
                 "--addr",

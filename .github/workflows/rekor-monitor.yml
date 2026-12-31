@@ -1,0 +1,23 @@
+name: rekor-transparency-monitor
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  monitor:
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk] # zizmor: ignore[self-hosted-runner]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Audit Rekor transparency log entries for tachyk release identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: cargo xtask rekor-monitor --repo "${{ github.repository }}"

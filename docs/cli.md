@@ -40,6 +40,7 @@ Run `cargo xtask docs-cli` after changing CLI commands. Run
 | `tachyk cluster` | `status` |
 | `tachyk maintenance` | `set`, `status`, `run-now`, `controller` |
 | `tachyk upgrade` | `preflight`, `plan`, `apply`, `status`, `rollback` |
+| `tachyk verify` | None |
 | `tachyk bench-raft` | None |
 | `tachyk status` | None |
 | `tachyk snapshot` | None |

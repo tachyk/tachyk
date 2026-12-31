@@ -68,6 +68,14 @@ Verify checksums (run `cosign verify-blob` on `SHA256SUMS` first so the checksum
 sha256sum -c SHA256SUMS
 ```
 
+You can also verify any release artifact in pure Rust with `tachyk verify` (no `cosign` binary required):
+
+```sh
+tachyk verify tachyk-<tag>-linux-x86_64.tar.gz --checksums SHA256SUMS --provenance tachyk-<version>.intoto.jsonl
+```
+
+Both `install.sh` (Cosign enabled by default on `main` and later releases built from it, pinned to the exact release tag and workflow identity; the published `v0.5.1` installer requires `--verify-cosign`) and `tachyk upgrade apply` refuse unsigned, tampered, or wrong-identity artifacts by default. A scheduled Rekor transparency monitor (`.github/workflows/rekor-monitor.yml`, running `cargo xtask rekor-monitor` on the persistent self-hosted Hetzner runners) audits published release artifacts against the public Rekor transparency log every 6 hours.
+
 A release artifact that fails any of these checks did not come from the official tachyk release pipeline. Do not run it, and report it as described in this file.
 
 ### macOS code signature

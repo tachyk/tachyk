@@ -26,6 +26,7 @@ mod support_bundle;
 mod tenant_cli;
 mod upgrade;
 mod upgrade_preflight;
+mod verify_cli;
 
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
@@ -980,6 +981,8 @@ enum Commands {
         #[command(subcommand)]
         cmd: upgrade::UpgradeCmd,
     },
+    /// Verify release artifacts (SHA-256 checksums, Sigstore/Cosign bundles, and SLSA provenance).
+    Verify(verify_cli::VerifyArgs),
     /// Benchmark 3-node Raft HA quorum writes and reads.
     BenchRaft {
         /// Comma-separated API endpoints of the Raft cluster nodes.
@@ -3192,6 +3195,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Upgrade { cmd } => {
             upgrade::run_upgrade_cmd(&cli.data_dir, cli.addr.as_deref(), cmd).await?;
+        }
+        Commands::Verify(args) => {
+            verify_cli::run_verify_cmd(args)?;
         }
         Commands::BenchRaft {
             addrs,
