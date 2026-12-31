@@ -1,7 +1,17 @@
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use rcgen::{
+    BasicConstraints, CertificateParams, CustomExtension, DistinguishedName, DnType, IsCa, Issuer,
+    KeyPair as RcgenKeyPair, SanType,
+};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
@@ -18,6 +28,118 @@ use tachyk_scheduler::{Node, Pod, PodPhase, node_key, now_ns, pod_key};
 use tachyk_store::{Store, StoreConfig};
 use tempfile::TempDir;
 use tokio::sync::{Mutex, oneshot};
+
+/// Signs an existing upgrade fixture with a synthetic Fulcio/Rekor chain whose
+/// SAN matches the pinned tachyk release workflow identity. Returns the trust
+/// root path the CLI must be given with --trust-root.
+fn sign_upgrade_fixture(binary: &Path, tag: &str) -> PathBuf {
+    let san_uri =
+        format!("https://github.com/tachyk/tachyk/.github/workflows/release.yml@refs/tags/{tag}");
+    let oidc_issuer = "https://token.actions.githubusercontent.com";
+    let bytes = fs::read(binary).unwrap();
+
+    let ca_kp = RcgenKeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, "tachyk-upgrade-test-fulcio");
+    ca_params.distinguished_name = dn;
+    let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
+    let ca_issuer = Issuer::new(ca_params, ca_kp);
+
+    let leaf_kp = RcgenKeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut leaf_params = CertificateParams::default();
+    leaf_params.subject_alt_names = vec![SanType::URI(san_uri.try_into().unwrap())];
+    let mut ext_val = vec![0x0cu8, oidc_issuer.len() as u8];
+    ext_val.extend_from_slice(oidc_issuer.as_bytes());
+    let mut ext = CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 57264, 1, 8], ext_val);
+    ext.set_criticality(false);
+    leaf_params.custom_extensions.push(ext);
+    let leaf_cert = leaf_params.signed_by(&leaf_kp, &ca_issuer).unwrap();
+    let leaf_der = leaf_cert.der().to_vec();
+    let leaf_pem = leaf_cert.pem();
+    let leaf_pkcs8 = leaf_kp.serialize_der();
+
+    let rng = SystemRandom::new();
+    let rekor_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let rekor_kp =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, rekor_pkcs8.as_ref()).unwrap();
+    let mut rekor_spki = vec![
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+    ];
+    rekor_spki.extend_from_slice(rekor_kp.public_key().as_ref());
+    let log_id: [u8; 32] = Sha256::digest(&rekor_spki).into();
+    let log_id_b64 = B64.encode(log_id);
+    let log_id_hex: String = log_id.iter().map(|b| format!("{b:02x}")).collect();
+
+    let trust_root_json = serde_json::json!({
+        "mediaType": "application/vnd.dev.sigstore.trustedroot+json;version=0.1",
+        "certificateAuthorities": [{
+            "certChain": { "certificates": [{ "rawBytes": B64.encode(ca_cert.der()) }] }
+        }],
+        "tlogs": [{
+            "logId": { "keyId": log_id_b64 },
+            "publicKey": {
+                "rawBytes": B64.encode(&rekor_spki),
+                "keyDetails": "PKIX_ECDSA_P256_SHA_256"
+            }
+        }]
+    })
+    .to_string();
+    let trust_root = binary.parent().unwrap().join("trusted_root.json");
+    fs::write(&trust_root, trust_root_json).unwrap();
+
+    let leaf_ec = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &leaf_pkcs8).unwrap();
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    let digest_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let sig = leaf_ec.sign(&rng, &bytes).unwrap();
+    let sig_b64 = B64.encode(sig.as_ref());
+    let body = serde_json::json!({
+        "apiVersion": "0.0.1",
+        "kind": "hashedrekord",
+        "spec": {
+            "data": { "hash": { "algorithm": "sha256", "value": digest_hex } },
+            "signature": {
+                "content": sig_b64,
+                "publicKey": { "content": B64.encode(leaf_pem.as_bytes()) }
+            }
+        }
+    });
+    let body_b64 = B64.encode(serde_json::to_vec(&body).unwrap());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let set_payload = format!(
+        r#"{{"body":{},"integratedTime":{},"logID":{},"logIndex":1}}"#,
+        serde_json::to_string(&body_b64).unwrap(),
+        now,
+        serde_json::to_string(&log_id_hex).unwrap()
+    );
+    let set_sig = rekor_kp.sign(&rng, set_payload.as_bytes()).unwrap();
+    let bundle = serde_json::json!({
+        "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+        "verificationMaterial": {
+            "certificate": { "rawBytes": B64.encode(&leaf_der) },
+            "tlogEntries": [{
+                "logIndex": "1",
+                "logId": { "keyId": log_id_b64 },
+                "integratedTime": now.to_string(),
+                "inclusionPromise": { "signedEntryTimestamp": B64.encode(set_sig.as_ref()) },
+                "canonicalizedBody": body_b64
+            }]
+        },
+        "messageSignature": {
+            "messageDigest": { "algorithm": "SHA2_256", "digest": B64.encode(digest) },
+            "signature": sig_b64
+        }
+    })
+    .to_string();
+    let bundle_path = PathBuf::from(format!("{}.sigstore.json", binary.display()));
+    fs::write(bundle_path, bundle).unwrap();
+    trust_root
+}
 
 fn free_addr() -> SocketAddr {
     static NEXT_PORT: AtomicU16 = AtomicU16::new(22_000);
@@ -558,6 +680,7 @@ async fn cli_upgrade_plan_apply_status_rollback_e2e() {
     fs::create_dir_all(install_path.parent().unwrap()).unwrap();
     fs::write(&install_path, b"old-binary-v0.3.0").unwrap();
     fs::write(&new_bin, b"new-binary-v0.4.0").unwrap();
+    let trust_root = sign_upgrade_fixture(&new_bin, "v0.4.0");
     let (_, old_sha) = compute_file_sha256(&install_path).unwrap();
     let (_, new_sha) = compute_file_sha256(&new_bin).unwrap();
 
@@ -600,6 +723,8 @@ async fn cli_upgrade_plan_apply_status_rollback_e2e() {
             new_bin.to_str().unwrap(),
             "--sha256",
             &new_sha,
+            "--trust-root",
+            trust_root.to_str().unwrap(),
             "--install-path",
             install_path.to_str().unwrap(),
             "--state-dir",
@@ -1074,6 +1199,7 @@ async fn cli_preflight_blocks_apply_and_force_overrides_with_cells() {
     fs::create_dir_all(install_path.parent().unwrap()).unwrap();
     fs::write(&install_path, b"old-binary-v0.5.0").unwrap();
     fs::write(&new_bin, b"new-binary-v0.6.0").unwrap();
+    let trust_root = sign_upgrade_fixture(&new_bin, "v0.6.0");
     let (_, old_sha) = compute_file_sha256(&install_path).unwrap();
     let (_, new_sha) = compute_file_sha256(&new_bin).unwrap();
 
@@ -1091,6 +1217,8 @@ async fn cli_preflight_blocks_apply_and_force_overrides_with_cells() {
             new_bin.to_str().unwrap(),
             "--sha256",
             &new_sha,
+            "--trust-root",
+            trust_root.to_str().unwrap(),
             "--install-path",
             install_path.to_str().unwrap(),
             "--state-dir",
@@ -1130,6 +1258,8 @@ async fn cli_preflight_blocks_apply_and_force_overrides_with_cells() {
             new_bin.to_str().unwrap(),
             "--sha256",
             &new_sha,
+            "--trust-root",
+            trust_root.to_str().unwrap(),
             "--install-path",
             install_path.to_str().unwrap(),
             "--state-dir",

@@ -1109,12 +1109,18 @@ pub async fn download_verified_release(
     fs::write(&sums_path, &sums).map_err(|e| format!("write {}: {e}", sums_path.display()))?;
     fs::write(&sums_bundle_path, &sums_bundle)
         .map_err(|e| format!("write {}: {e}", sums_bundle_path.display()))?;
+    // Test-only override so maintenance integration tests can verify synthetic
+    // Sigstore bundles. Release builds ignore the variable and always use the
+    // embedded Sigstore public-good trust root.
+    #[cfg(debug_assertions)]
     let trust_root_json = match std::env::var("TACHYK_TRUST_ROOT") {
         Ok(p) if !p.trim().is_empty() => {
             Some(fs::read_to_string(&p).map_err(|e| format!("read TACHYK_TRUST_ROOT {p}: {e}"))?)
         }
         _ => None,
     };
+    #[cfg(not(debug_assertions))]
+    let trust_root_json: Option<String> = None;
     let policy = tachyk_security::VerifyPolicy {
         trust_root_json,
         ..tachyk_security::VerifyPolicy::default()

@@ -35,7 +35,13 @@ jobs:
           TACHYK_INSTALL_DIR: ${{ runner.temp }}/bin
         run: |
           set -euo pipefail
-          curl -fsSL https://raw.githubusercontent.com/tachyk/tachyk/main/install.sh | sh
+          curl -fsSL -o install.sh https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh
+          curl -fsSL -o install.sh.sigstore.json https://github.com/tachyk/tachyk/releases/download/v0.5.0/install.sh.sigstore.json
+          cosign verify-blob --bundle install.sh.sigstore.json \
+            --certificate-identity-regexp '^https://github\.com/tachyk/tachyk/\.github/workflows/release\.yml@refs/tags/v.+$' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            install.sh
+          sh install.sh
           echo "$TACHYK_INSTALL_DIR" >> "$GITHUB_PATH"
 
       - name: Start tachyk serve
