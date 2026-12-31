@@ -171,7 +171,7 @@ fn run_nft(script: &str) -> Result<(), String> {
         .arg("-f")
         .arg("-")
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped()) // Avoid opening /dev/null under Landlock.
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot execute nft: {e}"))?;
