@@ -126,6 +126,15 @@ fn detect_serve_cmdline() -> Option<Vec<String>> {
                 {
                     args.push("--insecure-raft-plaintext".to_string());
                 }
+                if fs::read(entry.path().join("environ")).is_ok_and(|env| {
+                    env.split(|&b| b == 0).any(|kv| {
+                        kv.strip_prefix(b"TACHYK_K8S_TOKENS=")
+                            .is_some_and(|v| !v.iter().all(u8::is_ascii_whitespace))
+                    })
+                }) {
+                    // Marker so checks see static tokens configured through the environment.
+                    args.push("--k8s-tokens-env".to_string());
+                }
                 return Some(args);
             }
         }
@@ -227,7 +236,9 @@ pub fn evaluate(ctx: &SecurityContext) -> SecurityReport {
     let has_tls = has_flag(args, "--tls-cert") && has_flag(args, "--tls-key");
     let has_auth = has_flag(args, "--rbac")
         || has_flag(args, "--oidc-issuer-url")
-        || has_flag(args, "--k8s-token");
+        || has_flag(args, "--k8s-token")
+        || has_flag(args, "--k8s-token-file")
+        || has_flag(args, "--k8s-tokens-env");
 
     if api_cleartext || (k8s_http_enabled && (!has_tls || !has_auth)) {
         findings.push(SecurityFinding {

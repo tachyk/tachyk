@@ -46,9 +46,18 @@ pub enum TenantCmd {
         /// Kubernetes HTTP API base URL (e.g. http://127.0.0.1:6443).
         #[arg(long, env = "TACHYK_K8S_URL", default_value = "http://127.0.0.1:6443")]
         k8s_url: String,
-        /// Optional Bearer token for Kubernetes HTTP API authentication.
-        #[arg(long, env = "TACHYK_K8S_TOKEN")]
+        /// Deprecated and rejected by default: Bearer token for Kubernetes HTTP API authentication. Process arguments are readable by every local user; use --token-file or TACHYK_K8S_TOKEN.
+        #[arg(long)]
         token: Option<String>,
+        /// File holding the Bearer token for Kubernetes HTTP API authentication (mode 0600 or stricter).
+        #[arg(long, value_name = "PATH")]
+        token_file: Option<std::path::PathBuf>,
+        /// Accept the deprecated --token argument, which exposes the token in /proc/<pid>/cmdline (prints a warning).
+        #[arg(long)]
+        allow_insecure_token_arg: bool,
+        /// Accept a token file that is readable or writable by group or others.
+        #[arg(long)]
+        allow_insecure_token_file_permissions: bool,
         /// Print the generated tenant resource manifests as JSON without contacting the API server.
         #[arg(long)]
         dry_run: bool,
@@ -447,9 +456,21 @@ pub async fn run_tenant_cmd(cmd: TenantCmd) -> Result<(), Box<dyn std::error::Er
             subject,
             k8s_url,
             token,
+            token_file,
+            allow_insecure_token_arg,
+            allow_insecure_token_file_permissions,
             dry_run,
             json: json_out,
         } => {
+            let token = crate::secret_input::resolve_secret(&crate::secret_input::SecretSources {
+                arg_flag: "--token",
+                file_flag: "--token-file",
+                env_var: "TACHYK_K8S_TOKEN",
+                arg_values: token.as_slice(),
+                file: token_file.as_deref(),
+                allow_insecure_arg: allow_insecure_token_arg,
+                allow_insecure_file_permissions: allow_insecure_token_file_permissions,
+            })?;
             let subject_name = subject.unwrap_or_else(|| format!("{name}-admin"));
             let spec = TenantSpec {
                 name: name.clone(),

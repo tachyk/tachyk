@@ -260,15 +260,57 @@ fn concrete_path(template: &str) -> String {
     out
 }
 
-/// Runs the gate. args accepts --base-url <url> and --token <token>.
+fn read_token_file(path: &std::path::Path) -> Result<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("cannot inspect token file {}: {e}", path.display()))?;
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "token file {} has mode {mode:04o} and is accessible by group or others; run chmod 0600",
+            path.display()
+        ));
+    }
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read token file {}: {e}", path.display()))?;
+    let token = content.trim_end_matches(['\n', '\r']).to_string();
+    if token.is_empty() {
+        return Err(format!("token file {} is empty", path.display()));
+    }
+    Ok(token)
+}
+
+/// Runs the gate. args accepts --base-url <url> and --token-file <path>.
+///
+/// The admin bearer token is read from --token-file (mode 0600 or stricter) or
+/// from TACHYK_API_AUTH_TOKEN, and defaults to the CI test token. `--token`
+/// would put the token in the process arguments, so it is rejected.
 pub fn check(args: &[String]) -> bool {
     let mut base_url = "http://127.0.0.1:6443".to_string();
-    let mut token = "ci-admin-token".to_string();
+    let mut token = std::env::var("TACHYK_API_AUTH_TOKEN")
+        .ok()
+        .map(|t| t.trim_end_matches(['\n', '\r']).to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "ci-admin-token".to_string());
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--base-url" if i + 1 < args.len() => base_url = args[i + 1].clone(),
-            "--token" if i + 1 < args.len() => token = args[i + 1].clone(),
+            "--token-file" if i + 1 < args.len() => {
+                match read_token_file(std::path::Path::new(&args[i + 1])) {
+                    Ok(t) => token = t,
+                    Err(e) => {
+                        eprintln!("api-auth-check: {e}");
+                        return false;
+                    }
+                }
+            }
+            "--token" => {
+                eprintln!(
+                    "api-auth-check: --token puts the token in the process arguments, where local users can read it; use --token-file <path> or TACHYK_API_AUTH_TOKEN"
+                );
+                return false;
+            }
             other => {
                 eprintln!("api-auth-check: unexpected argument {other}");
                 return false;

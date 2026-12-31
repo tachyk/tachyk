@@ -20,9 +20,18 @@ pub enum AutoscalerCmd {
         /// Kubernetes HTTP/JSON API endpoint (e.g. http://127.0.0.1:8080).
         #[arg(long, default_value = "http://127.0.0.1:8080")]
         api: String,
-        /// Optional Kubernetes API bearer token (or set TACHYK_API_TOKEN).
-        #[arg(long, env = "TACHYK_API_TOKEN")]
+        /// Deprecated and rejected by default: Kubernetes API bearer token. Process arguments are readable by every local user; use --token-file or TACHYK_API_TOKEN.
+        #[arg(long)]
         token: Option<String>,
+        /// File holding the Kubernetes API bearer token (mode 0600 or stricter).
+        #[arg(long, value_name = "PATH")]
+        token_file: Option<PathBuf>,
+        /// Accept the deprecated --token argument, which exposes the token in /proc/<pid>/cmdline (prints a warning).
+        #[arg(long)]
+        allow_insecure_token_arg: bool,
+        /// Accept a token file that is readable or writable by group or others.
+        #[arg(long)]
+        allow_insecure_token_file_permissions: bool,
         /// Reconciliation interval in seconds.
         #[arg(long, default_value_t = 15)]
         interval_secs: u64,
@@ -62,11 +71,23 @@ pub async fn run_autoscaler_cmd(cmd: AutoscalerCmd) -> Result<(), Box<dyn std::e
             config,
             api,
             token,
+            token_file,
+            allow_insecure_token_arg,
+            allow_insecure_token_file_permissions,
             interval_secs,
             dry_run,
             once,
             print_metrics,
         } => {
+            let token = crate::secret_input::resolve_secret(&crate::secret_input::SecretSources {
+                arg_flag: "--token",
+                file_flag: "--token-file",
+                env_var: "TACHYK_API_TOKEN",
+                arg_values: token.as_slice(),
+                file: token_file.as_deref(),
+                allow_insecure_arg: allow_insecure_token_arg,
+                allow_insecure_file_permissions: allow_insecure_token_file_permissions,
+            })?;
             let cfg = AutoscalerConfig::from_file(&config)?;
             let providers = build_providers_from_config(&cfg)?;
             let cluster = Arc::new(HttpClusterClient::new(api.clone(), token)?);

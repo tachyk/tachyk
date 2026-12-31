@@ -32,7 +32,7 @@
 
 ## 3. Authentication, RBAC & Audit Logging (`rbac.rs`, `audit.rs`, `http_shim.rs`)
 
-- **HTTP Shim AuthN (`HttpAuthConfig`):** Supports OpenID Connect (OIDC) JWT SSO (`--oidc-issuer-url`, `--oidc-client-id`, `--oidc-username-claim`, `--oidc-groups-claim`, `--oidc-required-claim`, `--oidc-ca-file` — see [OIDC / SSO Authentication](oidc-sso.md)), Kubernetes `ServiceAccount` JWTs, static Bearer tokens (`--k8s-token <token=user>`), mTLS client certificate `CN`, and optional `X-Remote-User` proxy identity. Unauthenticated requests return standard Kubernetes `401 Unauthorized` `Status` payloads.
+- **HTTP Shim AuthN (`HttpAuthConfig`):** Supports OpenID Connect (OIDC) JWT SSO (`--oidc-issuer-url`, `--oidc-client-id`, `--oidc-username-claim`, `--oidc-groups-claim`, `--oidc-required-claim`, `--oidc-ca-file` — see [OIDC / SSO Authentication](oidc-sso.md)), Kubernetes `ServiceAccount` JWTs, static Bearer tokens (`--k8s-token-file <path>` or `TACHYK_K8S_TOKENS`), mTLS client certificate `CN`, and optional `X-Remote-User` proxy identity. Unauthenticated requests return standard Kubernetes `401 Unauthorized` `Status` payloads.
 - **Sub-microsecond in-memory RBAC (`RbacEngine`, `--rbac`):**
   - Precompiled `Role`/`RoleBinding` rules stored in an atomically swappable `Arc<CompiledRbac>` behind `parking_lot::RwLock`.
   - Evaluates verbs (`Get`, `List`, `Watch`, `Put`, `Delete`, `Cluster`, `All`), resource prefixes, and namespaces without heap allocation; denied HTTP requests return standard Kubernetes `403 Forbidden` `Status` payloads.
@@ -83,7 +83,7 @@ The server ignores `X-Remote-User` and `X-Remote-Group` by default. `--k8s-trust
 
 ## 7. CLI Flags
 
-- `tachyk serve ... [--tls-cert <p> --tls-key <p> --tls-client-ca <p>] [--k8s-http <addr>] [--rbac] [--k8s-token <token=user>] [--audit-log <p>]`
+- `tachyk serve ... [--tls-cert <p> --tls-key <p> --tls-client-ca <p>] [--k8s-http <addr>] [--rbac] [--k8s-token-file <path>] [--audit-log <p>]`
 - `tachyk cert init|issue|rotate-ca <start|status|complete> ...`, `tachyk kubeconfig ...`, `tachyk apply -f <file.yaml> [--dry-run]`, `tachyk bench-security ...`
 
 ### 2.3 Workload Sandbox Confinement & Process Hardening

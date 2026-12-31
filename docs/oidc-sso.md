@@ -11,7 +11,7 @@ The `--k8s-http` server examples on this page use mutual TLS and authentication.
 - **Pure-Rust Cryptography (`aws-lc-rs`):** Verifies `RS256`, `RS384`, `RS512`, `ES256` (P-256), `ES384` (P-384), and `EdDSA` (Ed25519) signatures; rejects `alg: "none"`.
 - **Strict Claim Validation:** Enforces `iss`, `aud` (string or array matching `--oidc-client-id`), `exp`, `nbf` (with 60s clock-skew tolerance), `email_verified != false` when `--oidc-username-claim=email`, and arbitrary repeatable `--oidc-required-claim key=value` checks.
 - **RBAC User & Group Enforcement:** Maps OIDC usernames and groups (string array or single string) with optional prefixes directly into Kubernetes `RoleBinding`, `ClusterRoleBinding`, `SelfSubjectAccessReview` (`kubectl auth can-i`), and `TokenReview`.
-- **Safe Auth Fallback:** Static bootstrap tokens (`--k8s-token`) and Kubernetes `ServiceAccount` JWTs continue to work alongside OIDC; `X-Remote-User` proxy trust is automatically disabled whenever OIDC is enabled.
+- **Safe Auth Fallback:** Static bootstrap tokens (`--k8s-token-file` or `TACHYK_K8S_TOKENS`) and Kubernetes `ServiceAccount` JWTs continue to work alongside OIDC; `X-Remote-User` proxy trust is automatically disabled whenever OIDC is enabled.
 
 ## CLI Flags (`tachyk serve`)
 

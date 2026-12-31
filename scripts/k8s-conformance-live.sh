@@ -158,13 +158,13 @@ echo "6. Live RBAC Instance"
 PORT_RPC2=18403
 PORT_K8S2=18404
 BASE2="http://127.0.0.1:$PORT_K8S2"
+(umask 077 && printf 'viewer-tok=viewer\nadmin-tok=admin\n' >"$TMPDIR_ROOT/k8s-tokens")
 "$BIN" --data-dir "$TMPDIR_ROOT/data2" serve \
   --listen "127.0.0.1:$PORT_RPC2" \
   --k8s-http "127.0.0.1:$PORT_K8S2" \
   --insecure-cleartext-http \
   --rbac \
-  --k8s-token "viewer-tok=viewer" \
-  --k8s-token "admin-tok=admin" \
+  --k8s-token-file "$TMPDIR_ROOT/k8s-tokens" \
   >"$TMPDIR_ROOT/serve2.log" 2>&1 &
 PIDS+=($!)
 wait_ready "$BASE2"

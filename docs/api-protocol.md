@@ -70,7 +70,7 @@
   - `tachyk_compat`: `HttpShimConfig`, `HttpAuthConfig`, `AdmissionRegistry`, `parse_cel`, `eval_cel`.
     The default `HttpShimConfig` requires authentication and rejects requests without valid credentials. Callers must explicitly set `auth` to `None` to disable authentication for tests or local development.
 - **CLI commands:**
-  - `tachyk serve --data-dir <PATH> --listen <unix:///path | host:port> [--k8s-http <host:port>] [--rbac] [--k8s-token <token=user>]`
+  - `tachyk serve --data-dir <PATH> --listen <unix:///path | host:port> [--k8s-http <host:port>] [--rbac] [--k8s-token-file <path>]`
   - Global flag `--addr <unix:///path | host:port>` (env `TACHYK_ADDR`) for `put`, `get`, `delete`, `list`, `watch`, `status`, `snapshot`, and `bench`.
 
 ## 5. Verification & Conformance

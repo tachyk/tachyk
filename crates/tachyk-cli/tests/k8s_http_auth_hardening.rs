@@ -261,14 +261,20 @@ async fn rbac_without_tokens_rejects_spoofed_x_remote_user_and_redacts_tokens() 
     // Case B: static bearer token must NEVER appear in stdout/stderr logs.
     let secret_tok = TEST_TOKEN;
     let log_path2 = tmp.path().join("serve2.log");
+    let token_file2 = tmp.path().join("k8s-tokens");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&token_file2, format!("{secret_tok}=admin\n")).unwrap();
+        std::fs::set_permissions(&token_file2, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let mut server2 = Server::start(
         &tmp.path().join("d2"),
         &log_path2,
         &[],
         &[
             "--rbac",
-            "--k8s-token",
-            &format!("{secret_tok}=admin"),
+            "--k8s-token-file",
+            token_file2.to_str().unwrap(),
             "--insecure-cleartext-http",
         ],
     );

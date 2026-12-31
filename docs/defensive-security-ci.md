@@ -13,7 +13,7 @@ The suite is defensive only: API contract and authentication checks, hardening r
 | Job | What it checks | Fails when |
 | --- | --- | --- |
 | Hardening regression tests (RBAC, NetworkPolicy, Seccomp, Landlock, mTLS) | `security_and_compat_hardening`, `mtls_rotation`, `api_hardening`, `workload_isolation`, `cni_conformance` (including NetworkPolicy default-deny), and `conformance_suite` (including RBAC 401/403) | Any test fails, or the runner kernel lacks Seccomp-BPF or Landlock (`TACHYK_REQUIRE_SANDBOX=1` turns the otherwise silent skip into a failure) |
-| API contract and auth fuzzing (Schemathesis) | Starts `tachyk serve --rbac --k8s-token ci-admin-token=admin`; `cargo xtask api-auth-check` sends every operation in the served OpenAPI v2 document without credentials and with an invalid bearer token, then with the admin token; Schemathesis 4.36.5 fuzzes the same document with the admin token (fixed seed, 10 examples per operation, 5 minute budget); the auth gate runs again afterwards | Any documented operation accepts a request without valid credentials (anything other than 401 or 403), rejects the admin token, returns a 5xx response, or the server stops responding |
+| API contract and auth fuzzing (Schemathesis) | Starts `tachyk serve --rbac --k8s-token-file <0600 file>`; `cargo xtask api-auth-check` sends every operation in the served OpenAPI v2 document without credentials and with an invalid bearer token, then with the admin token; Schemathesis 4.36.5 fuzzes the same document with the admin token (fixed seed, 10 examples per operation, 5 minute budget); the auth gate runs again afterwards | Any documented operation accepts a request without valid credentials (anything other than 401 or 403), rejects the admin token, returns a 5xx response, or the server stops responding |
 | Cluster posture (Kubescape, kube-bench) | Starts a local single-node `tachyk serve` Kubernetes API, scans it with Kubescape 4.0.23 (NSA and MITRE frameworks), and runs kube-bench 0.17.0 (CIS Kubernetes Benchmark, `cis-1.24`) | Kubescape cannot collect cluster resources, evaluates no controls, or reports a failed high or critical control; kube-bench fails to run or writes an empty report |
 
 Notes:
@@ -55,8 +55,8 @@ cargo deny check advisories licenses bans sources
 TACHYK_REQUIRE_SANDBOX=1 cargo test --locked -p tachyk-agent --test workload_isolation
 
 cargo build --locked -p tachyk-cli -p xtask
-./target/debug/tachyk serve --insecure-cleartext-http --k8s-http 127.0.0.1:6443 --rbac --k8s-token ci-admin-token=admin &
-cargo xtask api-auth-check --base-url http://127.0.0.1:6443 --token ci-admin-token
+./target/debug/tachyk serve --insecure-cleartext-http --k8s-http 127.0.0.1:6443 --rbac --k8s-token-file ./k8s-tokens &
+cargo xtask api-auth-check --base-url http://127.0.0.1:6443
 schemathesis run http://127.0.0.1:6443/openapi/v2 -H "Authorization: Bearer ci-admin-token" \
   --checks not_a_server_error --seed 1
 

@@ -922,9 +922,33 @@ fn first_static_token(serve: &ProcessInfo) -> Option<String> {
             values.push(v.to_string());
         }
     }
-    values
+    let from_args = values
         .iter()
         .flat_map(|v| v.split(','))
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(t, _)| t.trim().to_string())
+        .find(|t| !t.is_empty());
+    if from_args.is_some() {
+        return from_args;
+    }
+    // Tokens loaded from --k8s-token-file or TACHYK_K8S_TOKENS are not on the command line.
+    let mut contents = Vec::new();
+    if let Some(path) = serve.opt("k8s-token-file", None) {
+        let path = if Path::new(&path).is_absolute() {
+            PathBuf::from(&path)
+        } else {
+            serve.cwd.join(&path)
+        };
+        if let Ok(content) = fs::read_to_string(&path) {
+            contents.push(content);
+        }
+    }
+    if let Some(env) = serve.env.get("TACHYK_K8S_TOKENS") {
+        contents.push(env.clone());
+    }
+    contents
+        .iter()
+        .flat_map(|v| v.split([',', '\n', '\r']))
         .filter_map(|pair| pair.split_once('='))
         .map(|(t, _)| t.trim().to_string())
         .find(|t| !t.is_empty())
@@ -1296,7 +1320,7 @@ static ANONYMOUS_AUTH: RuleMeta = RuleMeta {
         "1.2.1",
         "Ensure that the --anonymous-auth argument is set to false",
     )],
-    remediation: "start tachyk serve with --rbac (and --k8s-token or OIDC), or enable OIDC, so requests without credentials receive 401",
+    remediation: "start tachyk serve with --rbac (and --k8s-token-file, TACHYK_K8S_TOKENS, or OIDC), or enable OIDC, so requests without credentials receive 401",
 };
 impl Rule for AnonymousAuth {
     fn meta(&self) -> &'static RuleMeta {
@@ -1382,14 +1406,14 @@ impl Rule for RbacEnabled {
 struct StaticTokens;
 static STATIC_TOKENS: RuleMeta = RuleMeta {
     id: "hardening.auth.static-tokens",
-    title: "Static tokens on the command line",
+    title: "Static tokens are not passed on the command line",
     critical: false,
     cis: &[cis_eq(
         "1.2.2",
         "Ensure that the --token-auth-file parameter is not set",
-        "tachyk has no token auth file; --k8s-token puts static tokens on the command line, where they are visible in /proc/<pid>/cmdline to local users",
+        "tachyk loads static tokens from --k8s-token-file or TACHYK_K8S_TOKENS; the deprecated --k8s-token argument puts them on the command line, where they are visible in /proc/<pid>/cmdline to local users",
     )],
-    remediation: "prefer OIDC or short-lived service account tokens, and restrict /proc visibility (systemd ProtectProc=invisible) if static tokens are required",
+    remediation: "replace --k8s-token with --k8s-token-file <path> (mode 0600) or TACHYK_K8S_TOKENS, or prefer OIDC or short-lived service account tokens",
 };
 impl Rule for StaticTokens {
     fn meta(&self) -> &'static RuleMeta {
@@ -1417,7 +1441,7 @@ impl Rule for StaticTokens {
             })
             .sum::<usize>();
         if count == 0 {
-            Outcome::pass("no static tokens configured with --k8s-token")
+            Outcome::pass("no static tokens passed with --k8s-token on the command line")
         } else {
             Outcome::warn(format!(
                 "{count} static token(s) configured with --k8s-token on the command line"
@@ -1450,7 +1474,12 @@ impl Rule for RemoteUserHeader {
         let tokens = serve
             .args
             .iter()
-            .any(|a| a == "--k8s-token" || a.starts_with("--k8s-token="));
+            .any(|a| a == "--k8s-token" || a.starts_with("--k8s-token="))
+            || serve.opt("k8s-token-file", None).is_some()
+            || serve
+                .env
+                .get("TACHYK_K8S_TOKENS")
+                .is_some_and(|v| !v.trim().is_empty());
         let oidc = serve
             .opt("oidc-issuer-url", Some("TACHYK_OIDC_ISSUER_URL"))
             .is_some();
@@ -1458,7 +1487,7 @@ impl Rule for RemoteUserHeader {
             Outcome::pass("static tokens or OIDC configured; X-Remote-User headers are not trusted")
         } else {
             Outcome::fail(
-                "--rbac without --k8s-token or OIDC trusts client-supplied X-Remote-User and X-Remote-Group headers",
+                "--rbac without static tokens (--k8s-token-file or TACHYK_K8S_TOKENS) or OIDC trusts client-supplied X-Remote-User and X-Remote-Group headers",
             )
         }
     }

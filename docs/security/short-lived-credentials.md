@@ -22,4 +22,4 @@ tachyk minimizes credential blast radius using short-lived automatically rotated
 - **Single-use**: `consume()` verifies the token via constant-time SHA-256 digest comparison and atomically marks it consumed so replays and concurrent duplicate joins are rejected (`JoinTokenError::AlreadyUsed`).
 - **Hashed persistence**: Disk persistence (`0600`) stores only SHA-256 digests and metadata, never plaintext token secrets.
 
-The join token store is currently a library component. The `tachyk join --token` command does not yet transmit or consume these tokens; worker nodes continue to authenticate through the existing mTLS configuration.
+The join token store is currently a library component. The `tachyk join --token-file` command does not yet transmit or consume these tokens; worker nodes continue to authenticate through the existing mTLS configuration.

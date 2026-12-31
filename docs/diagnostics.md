@@ -298,7 +298,7 @@ chmod 0700 /var/lib/tachyk /var/lib/tachyk/pki
 chmod 0600 /var/lib/tachyk/pki/*.key
 tachyk secrets keygen --out /etc/tachyk/secrets-kek.key
 tachyk serve --data-dir /var/lib/tachyk --k8s-http 127.0.0.1:6443 --tls-cert /var/lib/tachyk/pki/server.crt --tls-key /var/lib/tachyk/pki/server.key --tls-client-ca /var/lib/tachyk/pki/ca.crt \
-  --rbac --k8s-token "$TACHYK_ADMIN_TOKEN=admin" \
+  --rbac --k8s-token-file /etc/tachyk/k8s-tokens \
   --secrets-encryption-key-file /etc/tachyk/secrets-kek.key \
   --audit-log /var/log/tachyk/audit.jsonl \
   --seccomp --landlock --no-dumpable
