@@ -634,8 +634,24 @@ pub(crate) fn build_openapi_v2(crds: &CrdRegistry) -> Value {
                     "type": "array",
                     "items": { "type": "object" },
                     "description": "ManagedFields maps workflow-id and version to the set of fields that are managed by that workflow."
+                },
+                "deletionTimestamp": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "DeletionTimestamp is RFC 3339 date and time at which this resource will be deleted."
+                },
+                "finalizers": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Must be empty before the object is deleted from the registry."
+                },
+                "ownerReferences": {
+                    "type": "array",
+                    "items": { "type": "object" },
+                    "description": "List of objects depended by this object."
                 }
-            }
+            },
+            "x-kubernetes-preserve-unknown-fields": true
         }),
     );
     defs.insert(
