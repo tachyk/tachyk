@@ -1113,10 +1113,8 @@ impl NodeAgent {
         }
         let mut stopped_keys = Vec::new();
         while let Some(res) = join_set.join_next().await {
-            if let Ok((k, cleanup)) = res {
-                if cleanup {
-                    stopped_keys.push(k);
-                }
+            if let Ok((k, true)) = res {
+                stopped_keys.push(k);
             }
         }
         for k in stopped_keys {
@@ -3743,7 +3741,6 @@ impl NodeAgent {
 /// Sweeps any pod workdir under `work_dir` that is not in `live_workdirs` (excluding
 /// `oci-cache` and internal dot-directories such as `.oci-state` and `.rootfs-template`),
 /// force-stopping recorded OCI containers and removing the orphaned directory.
-
 fn pod_key_workdir_folder(key: &str) -> Option<String> {
     let rest = key.strip_prefix("pods/")?;
     let (ns, name) = rest.split_once('/')?;
