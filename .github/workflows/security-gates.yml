@@ -58,12 +58,6 @@ jobs:
           tar xzf actionlint.tar.gz -C bin actionlint
           echo "$RUNNER_TEMP/wf-tools/bin" >> "$GITHUB_PATH"
 
-      # Some persistent runners do not provide Python on PATH.
-      - name: Set up Python for workflow linting
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
       - name: Run actionlint with ShellCheck
         env:
           SHELLCHECK_VERSION: "0.11.0"
@@ -78,7 +72,7 @@ jobs:
             tar -xJf "$dir/shellcheck.tar.xz" -C "$dir"
             export PATH="$dir/shellcheck-v${SHELLCHECK_VERSION}:$PATH"
           fi
-          python3 -B scripts/actionlint-workflows.py
+          bash scripts/actionlint-workflows.sh
 
       - name: Run zizmor SARIF export (auditor persona, online audits)
         env:

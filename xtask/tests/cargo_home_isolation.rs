@@ -1,8 +1,12 @@
 use serde_json::Value;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::thread;
+use std::time::Duration;
 
 const ACTION: &str = "./.github/actions/isolate-cargo-home";
 const FUZZ_TOOLCHAIN: &str = "nightly-2026-12-25";
@@ -416,10 +420,243 @@ fn defensive_servers_use_verified_job_specific_ports() {
             }
         }
     }
-    let output = Command::new("python3")
-        .arg(root().join("scripts/test-ci-start-test-server.py"))
+    run_ci_test_server_regression();
+}
+
+fn flag_value<'a>(args: &'a [String], flag: &str) -> &'a str {
+    let index = args
+        .iter()
+        .position(|arg| arg == flag)
+        .unwrap_or_else(|| panic!("missing {flag} in {args:?}"));
+    args.get(index + 1)
+        .unwrap_or_else(|| panic!("missing value for {flag} in {args:?}"))
+}
+
+fn listen_port(address: &str) -> u16 {
+    address
+        .rsplit_once(':')
+        .unwrap_or_else(|| panic!("listen address {address:?} has no port"))
+        .1
+        .parse()
+        .unwrap_or_else(|_| panic!("listen address {address:?} has an invalid port"))
+}
+
+fn serve_http(mut stream: TcpStream) {
+    let mut buf = [0_u8; 1024];
+    let _ = stream.read(&mut buf);
+    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+}
+
+fn hold_listener(listener: TcpListener) {
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            drop(stream);
+        }
+    });
+}
+
+/// Fake `tachyk serve` used only by the CI test-server regression checks.
+/// The helper is a no-op unless the regression harness starts it.
+#[test]
+fn ci_test_server_fake_process() {
+    if std::env::var_os("TACHYK_CI_FAKE_SERVER").is_none() {
+        return;
+    }
+    let args: Vec<String> = std::env::var("TACHYK_CI_FAKE_ARGV")
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let native = listen_port(flag_value(&args, "--listen"));
+    let http = listen_port(flag_value(&args, "--k8s-http"));
+    if std::env::var("FAKE_SERVER_MODE").ok().as_deref() == Some("fail") {
+        println!("simulated startup failure");
+        println!("k8s-http server error: simulated");
+        std::process::exit(1);
+    }
+    if let Ok(counter) = std::env::var("FAKE_SERVER_COUNTER") {
+        let first = !Path::new(&counter).exists();
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&counter)
+            .unwrap();
+        writeln!(file, "1").unwrap();
+        if first {
+            println!("k8s-http server error: Address already in use (os error 98)");
+            thread::sleep(Duration::from_secs(60));
+            std::process::exit(1);
+        }
+    }
+
+    let native_listener = TcpListener::bind(("127.0.0.1", native)).unwrap();
+    hold_listener(native_listener);
+    let http_listener = TcpListener::bind(("127.0.0.1", http)).unwrap();
+    let extra = args.get(6..).unwrap_or(&[]);
+    println!("arguments: {}", extra.join(" "));
+    for stream in http_listener.incoming().flatten() {
+        thread::spawn(move || serve_http(stream));
+    }
+}
+
+fn write_fake_tachyk(path: &Path) {
+    let helper = std::env::current_exe().unwrap();
+    let script = format!(
+        "#!/bin/sh\nset -eu\nexport TACHYK_CI_FAKE_SERVER=1\nargv_file=$(mktemp)\nfor arg in \"$@\"; do\n  printf '%s\\n' \"$arg\" >> \"$argv_file\"\ndone\nexport TACHYK_CI_FAKE_ARGV=\"$(cat \"$argv_file\")\"\nrm -f \"$argv_file\"\nexec \"{}\" --exact ci_test_server_fake_process --nocapture\n",
+        helper.display()
+    );
+    write_executable(path, &script);
+}
+
+fn stop_fake_servers(base: &Path) {
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let pidfile = entry.path().join("serve.pid");
+        let Ok(pid) = fs::read_to_string(&pidfile) else {
+            continue;
+        };
+        let pid = pid.trim();
+        if pid.is_empty() {
+            continue;
+        }
+        let _ = Command::new("kill").args(["-TERM", pid]).status();
+    }
+}
+
+fn run_start_script(base: &Path, name: &str, extra: &[(&str, &str)]) -> Output {
+    let env_file = base.join(format!("{name}.env"));
+    fs::write(&env_file, "").unwrap();
+    let mut command = Command::new("bash");
+    command
+        .arg(root().join("scripts/ci-start-test-server.sh"))
+        .arg(base.join(name))
+        .args(["--insecure-cleartext-http", "--rbac"])
+        .current_dir(base)
+        .env("GITHUB_ENV", &env_file);
+    for (key, value) in extra {
+        command.env(key, value);
+    }
+    command.output().expect("run CI test-server startup script")
+}
+
+fn run_ci_test_server_regression() {
+    let temp = Temp::new();
+    let base = &temp.0;
+    fs::create_dir_all(base.join("target/debug")).unwrap();
+    write_fake_tachyk(&base.join("target/debug/tachyk"));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let counter = base.join("counter");
+        let first = run_start_script(
+            base,
+            "first",
+            &[("FAKE_SERVER_COUNTER", counter.to_str().unwrap())],
+        );
+        assert!(
+            first.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&first.stdout),
+            String::from_utf8_lossy(&first.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&counter).unwrap().lines().count(),
+            2,
+            "{}{}",
+            String::from_utf8_lossy(&first.stdout),
+            String::from_utf8_lossy(&first.stderr)
+        );
+
+        let second = run_start_script(base, "second", &[]);
+        assert!(
+            second.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&second.stdout),
+            String::from_utf8_lossy(&second.stderr)
+        );
+
+        let mut ports = Vec::new();
+        for name in ["first", "second"] {
+            let state = base.join(name);
+            let port: u16 = fs::read_to_string(state.join("http-port"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            ports.push(port);
+            assert!((20000..30000).contains(&port), "{name}: port {port}");
+            assert_eq!(
+                fs::read_to_string(base.join(format!("{name}.env"))).unwrap(),
+                format!("TACHYK_CI_HTTP_PORT={port}\n")
+            );
+            let pid = fs::read_to_string(state.join("serve.pid")).unwrap();
+            assert!(
+                Command::new("kill")
+                    .args(["-0", pid.trim()])
+                    .status()
+                    .unwrap()
+                    .success(),
+                "{name}: server process is not running"
+            );
+            let log = fs::read_to_string(state.join("serve.log")).unwrap();
+            assert!(
+                log.contains("--insecure-cleartext-http --rbac"),
+                "{name}: {log}"
+            );
+        }
+        assert_ne!(ports[0], ports[1]);
+
+        let failed = run_start_script(base, "failed", &[("FAKE_SERVER_MODE", "fail")]);
+        assert!(!failed.status.success());
+        assert_eq!(fs::read_to_string(base.join("failed.env")).unwrap(), "");
+        assert!(!base.join("failed/serve.pid").exists());
+        for name in ["first", "second"] {
+            let pid = fs::read_to_string(base.join(name).join("serve.pid")).unwrap();
+            assert!(
+                Command::new("kill")
+                    .args(["-0", pid.trim()])
+                    .status()
+                    .unwrap()
+                    .success(),
+                "{name}: a failed startup stopped another job's server"
+            );
+        }
+    }));
+    stop_fake_servers(base);
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+#[test]
+fn ci_test_server_regression_runs_without_python() {
+    let tmp = Temp::new();
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("python") {
+                continue;
+            }
+            let dest = tmp.0.join(&name);
+            if dest.symlink_metadata().is_err() && entry.path().is_file() {
+                symlink(entry.path(), &dest).unwrap();
+            }
+        }
+    }
+    assert!(tmp.0.join("bash").is_file(), "bash is required");
+    assert!(tmp.0.join("python3").symlink_metadata().is_err());
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "defensive_servers_use_verified_job_specific_ports",
+            "--exact",
+            "--nocapture",
+        ])
+        .env("PATH", &tmp.0)
         .output()
-        .expect("run CI test-server regression tests");
+        .unwrap();
     assert!(
         output.status.success(),
         "stdout:\n{}\nstderr:\n{}",
