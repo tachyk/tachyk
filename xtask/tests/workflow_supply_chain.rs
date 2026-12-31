@@ -1,5 +1,4 @@
 use serde_json::Value;
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -214,142 +213,82 @@ if [ "$FAIL_INSTALL" = 1 ]; then exit 42; fi
 }
 
 #[test]
-fn semgrep_and_all_dependencies_require_hashes() {
+fn semgrep_runs_from_the_digest_pinned_official_image() {
     let wf = workflow("security-gates.yml");
     let job_steps = steps(&wf["jobs"]["semgrep-rules"]);
-    let index = job_steps
+    let runs: Vec<&str> = job_steps
         .iter()
-        .position(|s| s["name"] == "Install pinned Semgrep")
-        .unwrap();
-    let step = &job_steps[index];
-    assert_unconditional(step);
-    let script = step["run"].as_str().unwrap();
-    let installs: Vec<_> = script
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.contains("pip install"))
+        .filter_map(|s| s["run"].as_str())
         .collect();
-    assert_eq!(
-        installs,
-        vec![
-            r#""$venv/bin/python" -m pip install --disable-pip-version-check --require-hashes -r .github/workflows/semgrep-requirements.txt"#
-        ]
+    assert!(
+        !runs.iter().any(|r| r.contains("pip install")),
+        "Semgrep must not be installed with pip"
     );
+    assert!(
+        !root()
+            .join(".github/workflows/semgrep-requirements.txt")
+            .exists(),
+        "the pip hash lock for Semgrep must stay removed"
+    );
+    let image_steps: Vec<usize> = job_steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s["run"]
+                .as_str()
+                .is_some_and(|r| r.contains("scripts/run-semgrep-image.sh"))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(image_steps.len(), 2, "rule tests and blocking scan");
+    for i in &image_steps {
+        assert_unconditional(&job_steps[*i]);
+    }
+    assert!(
+        job_steps[image_steps[0]]["run"]
+            .as_str()
+            .unwrap()
+            .contains("--test .semgrep")
+    );
+    let scan = job_steps[image_steps[1]]["run"].as_str().unwrap();
+    for flag in [
+        "--config .semgrep/blocking",
+        "--sarif",
+        "--output /out/semgrep-custom.sarif",
+        "--error",
+        "crates templates",
+    ] {
+        assert!(scan.contains(flag), "missing {flag}");
+    }
+    assert_eq!(
+        job_steps[image_steps[1]]["env"]["SEMGREP_OUTPUT_DIR"],
+        "${{ runner.temp }}"
+    );
+
+    let script = fs::read_to_string(root().join("scripts/run-semgrep-image.sh")).unwrap();
     assert!(script.contains("set -euo pipefail"));
-    assert!(script.contains(r#"python3 -m venv "$venv""#));
-    assert!(!script.contains("--system-site-packages"));
-    let scan = job_steps
-        .iter()
-        .position(|s| s["name"] == "Verify Semgrep rule unit tests")
-        .unwrap();
-    assert!(index < scan);
+    assert!(script.contains("sha256sum -c -"));
+    assert!(script.contains("crane export --platform linux/amd64"));
+    assert!(script.contains("@sha256:[0-9a-f]{64}$"));
+    assert!(!script.contains("pip install"));
 
-    let lock =
-        fs::read_to_string(root().join(".github/workflows/semgrep-requirements.txt")).unwrap();
-    let mut packages = BTreeSet::new();
-    let mut current: Option<(String, usize)> = None;
-    for line in lock.lines().chain(std::iter::once("end==0")) {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some(hash) = line.strip_prefix("--hash=sha256:") {
-            let hash = hash.trim_end_matches(" \\").trim();
-            assert_eq!(hash.len(), 64, "{line}");
-            assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()), "{line}");
-            current.as_mut().expect("hash without a package").1 += 1;
-            continue;
-        }
-        if let Some((package, hashes)) = current.take() {
-            assert!(hashes > 0, "{package} has no hashes");
-        }
-        if line == "end==0" {
-            break;
-        }
-        let requirement = line.trim_end_matches(" \\").trim();
-        let (name, version) = requirement
-            .split_once("==")
-            .unwrap_or_else(|| panic!("unpinned requirement: {line}"));
-        assert!(!name.is_empty() && !version.is_empty(), "{line}");
-        assert!(
-            version
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.'),
-            "{line}"
-        );
-        assert!(packages.insert(name.to_string()), "duplicate {name}");
-        current = Some((name.to_string(), 0));
-    }
-    assert!(packages.contains("semgrep"));
-    assert!(packages.len() > 1);
-}
+    let image = fs::read_to_string(root().join(".github/semgrep-image/Dockerfile")).unwrap();
+    let from: Vec<&str> = image
+        .lines()
+        .filter(|l| l.starts_with("FROM "))
+        .collect();
+    assert_eq!(from.len(), 1);
+    let reference = from[0].trim_start_matches("FROM ").trim();
+    let (name, digest) = reference
+        .split_once("@sha256:")
+        .expect("Semgrep image must be pinned by digest");
+    assert!(name.starts_with("docker.io/semgrep/semgrep:"), "{name}");
+    assert_eq!(digest.len(), 64, "{digest}");
+    assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()), "{digest}");
 
-#[cfg(unix)]
-#[test]
-fn semgrep_installation_fails_closed() {
-    let wf = workflow("security-gates.yml");
-    let script = steps(&wf["jobs"]["semgrep-rules"])
-        .iter()
-        .find(|s| s["name"] == "Install pinned Semgrep")
-        .unwrap()["run"]
-        .as_str()
-        .unwrap();
-
-    for fail in [false, true] {
-        let temp = Temp::new();
-        temp.executable(
-            "python3",
-            r#"#!/bin/sh
-set -eu
-[ "$1" = -m ] && [ "$2" = venv ]
-mkdir -p "$3/bin"
-cat > "$3/bin/python" <<'PY'
-#!/bin/sh
-echo "$*" >> "$TEST_ROOT/calls"
-exit "$FAIL_INSTALL"
-PY
-chmod +x "$3/bin/python"
-"#,
-        );
-        fs::write(temp.0.join("path"), "").unwrap();
-        let output = Command::new("bash")
-            .args([
-                "--noprofile",
-                "--norc",
-                "-e",
-                "-o",
-                "pipefail",
-                "-c",
-                script,
-            ])
-            .current_dir(root())
-            .env(
-                "PATH",
-                format!(
-                    "{}:{}",
-                    temp.0.join("bin").display(),
-                    std::env::var("PATH").unwrap()
-                ),
-            )
-            .env("TEST_ROOT", &temp.0)
-            .env("RUNNER_TEMP", &temp.0)
-            .env("GITHUB_PATH", temp.0.join("path"))
-            .env("FAIL_INSTALL", if fail { "1" } else { "0" })
-            .output()
-            .unwrap();
-        assert_eq!(output.status.success(), !fail);
-        let path = fs::read_to_string(temp.0.join("path")).unwrap();
-        if fail {
-            assert!(path.is_empty());
-        } else {
-            assert_eq!(
-                path.trim(),
-                temp.0.join("semgrep-venv/bin").to_str().unwrap()
-            );
-        }
-        let calls = fs::read_to_string(temp.0.join("calls")).unwrap();
-        assert!(calls.contains("--require-hashes -r .github/workflows/semgrep-requirements.txt"));
-    }
+    let dependabot = fs::read_to_string(root().join(".github/dependabot.yml")).unwrap();
+    assert!(!dependabot.contains("package-ecosystem: pip"));
+    assert!(dependabot.contains("/.github/semgrep-image"));
 }
 
 #[cfg(unix)]

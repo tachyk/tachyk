@@ -29,6 +29,7 @@ updates:
       - "/"
       - "/appliance"
       - "/.clusterfuzzlite"
+      - "/.github/semgrep-image"
     schedule:
       interval: weekly
       day: monday

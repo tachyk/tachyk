@@ -35,7 +35,7 @@ The publish-macos and publish-packages jobs read the exact Rust version from [`r
 
 The publishing jobs reference the repository's Cosign and GitHub CLI installation actions with `uses: $/.github/actions/<name>`. GitHub loads these actions from the exact commit of the running workflow, independently of the state of the workspace. This syntax requires GitHub Actions runner 2.336.0 or newer. Because actionlint 1.7.12 does not yet parse this syntax, [scripts/actionlint-workflows.sh](../scripts/actionlint-workflows.sh) verifies that each referenced action exists and passes an equivalent local reference to actionlint, preserving its checks of action inputs. The wrapper is a Bash script, so the workflow lint job does not need Python. Other workflows are passed to actionlint unchanged.
 
-The required [security gates workflow](../.github/workflows/security-gates.yml) creates a fresh virtual environment and installs Semgrep 1.158.0 and all of its transitive dependencies from [`semgrep-requirements.txt`](../.github/workflows/semgrep-requirements.txt) with `pip install --require-hashes`. Installation stops if a package is unpinned or its hash does not match.
+The required [security gates workflow](../.github/workflows/security-gates.yml) runs Semgrep 1.158.0 from the official `docker.io/semgrep/semgrep` container image, pinned by digest in [`.github/semgrep-image/Dockerfile`](../.github/semgrep-image/Dockerfile). The self-hosted runners have no Docker daemon, so [`scripts/run-semgrep-image.sh`](../scripts/run-semgrep-image.sh) downloads a checksum-pinned `crane`, exports the image filesystem, and runs Semgrep from that filesystem inside an unprivileged user namespace. The job stops if the image reference is not pinned by digest or the crane checksum does not match.
 
 Run the regression tests for these workflows with:
 
@@ -81,7 +81,7 @@ Both modes fail if any non-Kubernetes advisory under `security/cve-coverage/` la
 
 ## Workflow credential and dependency protections
 
-The CI, release, reproducible-build, and Terraform sync workflows set `persist-credentials: false` for every checkout, so later steps do not find the GitHub token stored in the local Git configuration. The required Semgrep gate installs Semgrep and all of its Python dependencies from [`.github/workflows/semgrep-requirements.txt`](../.github/workflows/semgrep-requirements.txt) with `pip install --require-hashes`. Release scripts receive build matrix values through environment variables. `cargo test -p xtask --test workflow_hardening --locked` checks these protections.
+The CI, release, reproducible-build, and Terraform sync workflows set `persist-credentials: false` for every checkout, so later steps do not find the GitHub token stored in the local Git configuration. The required Semgrep gate runs Semgrep from the official container image pinned by digest in [`.github/semgrep-image/Dockerfile`](../.github/semgrep-image/Dockerfile). Release scripts receive build matrix values through environment variables. `cargo test -p xtask --test workflow_hardening --locked` checks these protections.
 
 ## Static analysis exception for default HTTPS probes
 

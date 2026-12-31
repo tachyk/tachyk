@@ -105,43 +105,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Provide libsqlite3 for Python
-        env:
-          LIBSQLITE3_DEB: https://deb.debian.org/debian/pool/main/s/sqlite3/libsqlite3-0_3.40.1-2+deb12u2_amd64.deb
-          LIBSQLITE3_SHA256: a8d78b40e9b4e422224aeebfe0e4dfc243f6acf3532490b0c05480d4283d41e2
-        run: |
-          set -euo pipefail
-          dir="$RUNNER_TEMP/libsqlite3"
-          mkdir -p "$dir"
-          curl -fsSL --retry 5 -o "$dir/libsqlite3.deb" "$LIBSQLITE3_DEB"
-          echo "${LIBSQLITE3_SHA256}  $dir/libsqlite3.deb" | sha256sum -c -
-          (cd "$dir" && ar x libsqlite3.deb && tar -xJf data.tar.xz)
-          libdir="$dir/usr/lib/x86_64-linux-gnu"
-          echo "LD_LIBRARY_PATH=$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-          LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" python3 -c 'import sqlite3; print(sqlite3.sqlite_version)'
-
-      - name: Install pinned Semgrep
-        shell: bash
-        run: |
-          set -euo pipefail
-          : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
-          venv="$RUNNER_TEMP/semgrep-venv"
-          rm -rf -- "$venv"
-          python3 -m venv "$venv"
-          "$venv/bin/python" -m pip install --disable-pip-version-check --require-hashes -r .github/workflows/semgrep-requirements.txt
-          echo "$venv/bin" >> "$GITHUB_PATH"
-
-      - name: Verify Semgrep rule unit tests
-        run: semgrep --test .semgrep
+      # The self-hosted runners have no Docker daemon, so the pinned official
+      # Semgrep image is exported with crane and Semgrep runs from its root
+      # filesystem inside an unprivileged user namespace. The image reference
+      # is pinned by digest in .github/semgrep-image/Dockerfile.
+      - name: Run custom Semgrep rule unit tests in the pinned Semgrep image
+        run: scripts/run-semgrep-image.sh --test .semgrep
 
       - name: Run custom Semgrep security rules (blocking, SARIF export)
-        run: |
-          set -euo pipefail
-          semgrep --config .semgrep/blocking --sarif --output "$RUNNER_TEMP/semgrep-custom.sarif" --error crates templates
+        env:
+          SEMGREP_OUTPUT_DIR: ${{ runner.temp }}
+        run: scripts/run-semgrep-image.sh --config .semgrep/blocking --sarif --output /out/semgrep-custom.sarif --error crates templates
 
       - name: Upload Semgrep SARIF to code scanning
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
