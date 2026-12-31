@@ -14,7 +14,7 @@ on:
     - cron: '43 3 * * *'
 
 permissions:
-  contents: read
+  contents: read # Check out the repository without write access.
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
@@ -27,7 +27,7 @@ jobs:
     # so they never execute on persistent self-hosted release hosts.
     runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     permissions:
-      contents: read
+      contents: read # Check out the repository without write access.
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-12-25
     strategy:
