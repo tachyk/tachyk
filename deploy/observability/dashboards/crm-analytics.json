@@ -126,7 +126,7 @@
             "range": true
           }
         ],
-        "interval": "1h"
+        "interval": "1m"
       },
       {
         "id": 2,
@@ -200,7 +200,7 @@
             "range": true
           }
         ],
-        "interval": "1h"
+        "interval": "1m"
       },
       {
         "id": 3,
@@ -273,7 +273,7 @@
             "range": true
           }
         ],
-        "interval": "1h"
+        "interval": "1m"
       },
       {
         "id": 4,
@@ -346,7 +346,7 @@
             "range": true
           }
         ],
-        "interval": "1h"
+        "interval": "1m"
       },
       {
         "id": 5,
@@ -420,7 +420,7 @@
             "range": true
           }
         ],
-        "interval": "1h"
+        "interval": "1m"
       },
       {
         "id": 6,
