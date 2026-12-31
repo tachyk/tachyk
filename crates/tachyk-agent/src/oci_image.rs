@@ -1455,7 +1455,7 @@ mod fast_copy_tests {
             verify_image_content(&parsed, "image layer", b"modified layer", &expected).is_err()
         );
 
-        let dir = TempDir::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("layer");
         fs::write(&path, content).unwrap();
         assert_eq!(file_manifest_digest(&path).unwrap(), expected);
