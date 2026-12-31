@@ -1,5 +1,6 @@
 use base64::Engine as _;
 use std::fs;
+use std::io::{Read, Seek};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -14,20 +15,318 @@ use tachyk_security::{
 use tachyk_store::{Store, StoreConfig};
 use tempfile::TempDir;
 
-struct ChildGuard(Vec<Child>);
+struct NodeLogs {
+    stdout: PathBuf,
+    stderr: PathBuf,
+}
 
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        for child in &mut self.0 {
-            let _ = child.kill();
-            let _ = child.wait();
+// These leases remain held after the allocation listeners are released and
+// until the cluster processes have stopped. They prevent concurrent instances
+// of this test on the same Linux host from selecting the same ports.
+struct PortLease {
+    #[cfg(target_os = "linux")]
+    _lock: std::os::unix::net::UnixListener,
+}
+
+impl PortLease {
+    fn acquire(port: u16) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt;
+            let name = format!("tachyk-ca-rotation-e2e-port-{port}");
+            let addr = std::os::unix::net::SocketAddr::from_abstract_name(name).unwrap();
+            std::os::unix::net::UnixListener::bind_addr(&addr)
+                .ok()
+                .map(|_lock| Self { _lock })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = port;
+            Some(Self {})
         }
     }
 }
 
-fn free_addr() -> SocketAddr {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    l.local_addr().expect("local_addr")
+struct ChildGuard {
+    children: Vec<Child>,
+    logs: Vec<NodeLogs>,
+    port_leases: Vec<PortLease>,
+}
+
+impl ChildGuard {
+    fn new() -> Self {
+        Self {
+            children: Vec::new(),
+            logs: Vec::new(),
+            port_leases: Vec::new(),
+        }
+    }
+
+    fn startup_port_collision(&mut self) -> bool {
+        let mut collisions = 0;
+        for (i, child) in self.children.iter_mut().enumerate() {
+            match child.try_wait() {
+                Ok(None) => {}
+                Ok(Some(status)) if !status.success() => {
+                    let error = fs::read_to_string(&self.logs[i].stderr).unwrap_or_default();
+                    if error.lines().any(|line| {
+                        line.starts_with("error:") && line.contains("Address already in use")
+                    }) {
+                        collisions += 1;
+                    } else {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        collisions > 0
+    }
+
+    // A Raft listener bind failure can leave the API process running, so
+    // inspect socket ownership as well as process exit status.
+    fn foreign_port(&self, api: &[SocketAddr; 3], raft: &[SocketAddr; 3]) -> Option<SocketAddr> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::collections::HashSet;
+
+            fn tcp_sockets() -> Vec<(u16, bool, String)> {
+                let mut sockets = Vec::new();
+                for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+                    let Ok(contents) = fs::read_to_string(table) else {
+                        continue;
+                    };
+                    for line in contents.lines().skip(1) {
+                        let fields: Vec<_> = line.split_whitespace().collect();
+                        if fields.len() <= 9 || fields[9] == "0" {
+                            continue;
+                        }
+                        let Some((_, port)) = fields[1].rsplit_once(':') else {
+                            continue;
+                        };
+                        if let Ok(port) = u16::from_str_radix(port, 16) {
+                            sockets.push((
+                                port,
+                                fields[3] == "0A",
+                                format!("socket:[{}]", fields[9]),
+                            ));
+                        }
+                    }
+                }
+                sockets
+            }
+
+            fn owned_sockets(pid: u32) -> HashSet<String> {
+                fs::read_dir(format!("/proc/{pid}/fd"))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|fd| fs::read_link(fd.path()).ok())
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect()
+            }
+
+            let sockets = tcp_sockets();
+            for (i, child) in self.children.iter().enumerate() {
+                let pid = child.id();
+                let owned = owned_sockets(pid);
+                for addr in [api[i], raft[i]] {
+                    let node_listening = sockets.iter().any(|(port, listening, inode)| {
+                        *port == addr.port() && *listening && owned.contains(inode)
+                    });
+                    for (port, listening, inode) in &sockets {
+                        if *port != addr.port() || owned.contains(inode) {
+                            continue;
+                        }
+                        // Established connections can disappear while the
+                        // snapshot is being inspected. Only another listener
+                        // competes with a node that already owns the port.
+                        if node_listening && !*listening {
+                            continue;
+                        }
+                        if owned_sockets(pid).contains(inode) {
+                            continue;
+                        }
+                        // Ignore sockets that closed after the first snapshot.
+                        if tcp_sockets()
+                            .iter()
+                            .any(|(p, _, current)| p == port && current == inode)
+                        {
+                            return Some(addr);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (api, raft);
+            None
+        }
+    }
+
+    fn check_running(&mut self) {
+        for (i, child) in self.children.iter_mut().enumerate() {
+            match child.try_wait() {
+                Ok(None) => {}
+                Ok(Some(status)) => panic!("node {} exited unexpectedly: {status}", i + 1),
+                Err(e) => panic!("cannot check node {} process status: {e}", i + 1),
+            }
+        }
+    }
+}
+
+fn private_log(path: &Path) -> fs::File {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).expect("create node log")
+}
+
+fn log_tail(path: &Path) -> String {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => return format!("cannot read {}: {e}", path.display()),
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut clean = String::new();
+    let mut private_key = false;
+    for line in text.split_inclusive('\n') {
+        let begin = ["-----BEGIN", " "].concat();
+        if !private_key && line.contains(&begin) && line.contains("PRIVATE KEY-----") {
+            private_key = true;
+            clean.push_str("[redacted private key]\n");
+        }
+        if private_key {
+            if line.contains("-----END ") && line.contains("PRIVATE KEY-----") {
+                private_key = false;
+            }
+            continue;
+        }
+        clean.push_str(line);
+    }
+    let chars: Vec<char> = clean.chars().collect();
+    chars[chars.len().saturating_sub(8000)..].iter().collect()
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let failed = std::thread::panicking();
+        let statuses: Vec<_> = self
+            .children
+            .iter_mut()
+            .map(|child| {
+                let status = child.try_wait();
+                let _ = child.kill();
+                status
+            })
+            .collect();
+        for child in &mut self.children {
+            let _ = child.wait();
+        }
+        if failed {
+            let mut report = String::new();
+            for (i, status) in statuses.iter().enumerate() {
+                report.push_str(&format!(
+                    "node {} process status before cleanup: {status:?}\n",
+                    i + 1
+                ));
+                if let Some(logs) = self.logs.get(i) {
+                    report.push_str(&format!(
+                        "node {} stdout:\n{}\nnode {} stderr:\n{}\n",
+                        i + 1,
+                        log_tail(&logs.stdout),
+                        i + 1,
+                        log_tail(&logs.stderr)
+                    ));
+                }
+            }
+            eprint!("{report}");
+        }
+    }
+}
+
+struct TrafficGuard(tokio::task::AbortHandle);
+
+impl Drop for TrafficGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct PortReservation {
+    listeners: Vec<TcpListener>,
+    leases: Vec<PortLease>,
+    api: [SocketAddr; 3],
+    raft: [SocketAddr; 3],
+}
+
+// Prefer ports outside Linux's ephemeral range, where outgoing connections
+// cannot claim them between releasing the reservation and starting the server.
+fn reserve_cluster_ports() -> PortReservation {
+    let ephemeral = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|s| {
+            let mut parts = s.split_whitespace();
+            Some((
+                parts.next()?.parse::<u16>().ok()?,
+                parts.next()?.parse::<u16>().ok()?,
+            ))
+        });
+    let mut listeners: Vec<TcpListener> = Vec::new();
+    let mut leases: Vec<PortLease> = Vec::new();
+    if let Some((low, high)) = ephemeral {
+        let candidates: Vec<u16> = (10_000..60_000).filter(|p| *p < low || *p > high).collect();
+        if !candidates.is_empty() {
+            use std::hash::BuildHasher;
+            let seed = std::collections::hash_map::RandomState::new()
+                .hash_one((std::process::id(), Instant::now())) as usize;
+            for offset in 0..candidates.len() {
+                let port = candidates[((seed % candidates.len()) + offset) % candidates.len()];
+                if let Some(lease) = PortLease::acquire(port)
+                    && let Ok(listener) = TcpListener::bind(("127.0.0.1", port))
+                {
+                    listeners.push(listener);
+                    leases.push(lease);
+                }
+                if listeners.len() == 6 {
+                    break;
+                }
+            }
+        }
+    }
+    while listeners.len() < 6 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback port");
+        let port = listener.local_addr().expect("local_addr").port();
+        if let Some(lease) = PortLease::acquire(port) {
+            listeners.push(listener);
+            leases.push(lease);
+        }
+    }
+    let addrs: [SocketAddr; 6] =
+        std::array::from_fn(|i| listeners[i].local_addr().expect("local_addr"));
+    PortReservation {
+        listeners,
+        leases,
+        api: [addrs[0], addrs[1], addrs[2]],
+        raft: [addrs[3], addrs[4], addrs[5]],
+    }
+}
+
+struct CliGuard(Child);
+
+impl Drop for CliGuard {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
 }
 
 fn tachyk_bin() -> PathBuf {
@@ -35,19 +334,53 @@ fn tachyk_bin() -> PathBuf {
 }
 
 fn run_cli(args: &[&str]) -> String {
-    let out = Command::new(tachyk_bin())
+    let mut stdout = tempfile::tempfile().expect("create CLI stdout file");
+    let mut stderr = tempfile::tempfile().expect("create CLI stderr file");
+    let child = Command::new(tachyk_bin())
         .args(args)
-        .output()
+        .stdout(Stdio::from(stdout.try_clone().unwrap()))
+        .stderr(Stdio::from(stderr.try_clone().unwrap()))
+        .spawn()
         .expect("spawn tachyk cli");
+    let mut child = CliGuard(child);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("wait for tachyk cli") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.0.kill();
+            let _ = child.0.wait();
+            stdout.rewind().unwrap();
+            stderr.rewind().unwrap();
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            stdout.read_to_end(&mut out).unwrap();
+            stderr.read_to_end(&mut err).unwrap();
+            panic!(
+                "tachyk {:?} timed out after 60 s:\nstdout:\n{}\nstderr:\n{}",
+                args,
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    stdout.rewind().unwrap();
+    stderr.rewind().unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    stdout.read_to_end(&mut out).unwrap();
+    stderr.read_to_end(&mut err).unwrap();
     assert!(
-        out.status.success(),
+        status.success(),
         "tachyk {:?} failed (status={}):\nstdout:\n{}\nstderr:\n{}",
         args,
-        out.status,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        status,
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err)
     );
-    String::from_utf8_lossy(&out.stdout).to_string()
+    String::from_utf8_lossy(&out).to_string()
 }
 
 fn extract_kubeconfig_ca_pem(kubeconfig_path: &Path) -> String {
@@ -80,85 +413,174 @@ async fn three_node_raft_mtls_two_phase_ca_rotation_zero_errors_and_old_ca_rejec
     fs::copy(pki.join("admin.key"), old_client_dir.join("admin.key")).unwrap();
 
     // 2. Launch a real 3-process Raft + mTLS cluster.
-    let api_addrs = [free_addr(), free_addr(), free_addr()];
-    let raft_addrs = [free_addr(), free_addr(), free_addr()];
-    let peers_arg = format!(
-        "1={},2={},3={}",
-        raft_addrs[0], raft_addrs[1], raft_addrs[2]
-    );
+    // Declared after the temporary directory so that unwinding stops every
+    // server and prints its logs before the directory is removed.
+    let mut guards = ChildGuard::new();
+    let mut node_dirs: Vec<PathBuf>;
+    let api_addrs: [SocketAddr; 3];
+    let raft_addrs: [SocketAddr; 3];
+    let ready_deadline = Instant::now() + Duration::from_secs(60);
+    let mut startup_attempt = 0;
+    (api_addrs, raft_addrs) = loop {
+        startup_attempt += 1;
+        let PortReservation {
+            listeners: port_reservations,
+            leases,
+            api: attempt_api,
+            raft: attempt_raft,
+        } = reserve_cluster_ports();
+        guards.port_leases = leases;
+        // Shadow the outer addresses for this startup attempt.
+        let api_addrs = attempt_api;
+        let raft_addrs = attempt_raft;
+        node_dirs = Vec::new();
+        drop(port_reservations);
 
-    let mut guards = ChildGuard(Vec::new());
-    let mut node_dirs = Vec::new();
-    for i in 0..3 {
-        let nid = i + 1;
-        let ndir = tmp.path().join(format!("node-{nid}"));
-        fs::create_dir_all(&ndir).unwrap();
-        node_dirs.push(ndir.clone());
-        let child = Command::new(tachyk_bin())
-            .env("TACHYK_CERT_POLL_MS", "150")
-            .args([
-                "--data-dir",
-                &ndir.to_string_lossy(),
-                "--tls-cert",
-                &pki.join("server.crt").to_string_lossy(),
-                "--tls-key",
-                &pki.join("server.key").to_string_lossy(),
-                "serve",
-                "--listen",
-                &api_addrs[i].to_string(),
-                "--tls-client-ca",
-                &pki.join("ca.crt").to_string_lossy(),
-                "--node-id",
-                &nid.to_string(),
-                "--raft-addr",
-                &raft_addrs[i].to_string(),
-                "--peers",
-                &peers_arg,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn tachyk serve");
-        guards.0.push(child);
-    }
+        let peers_arg = format!(
+            "1={},2={},3={}",
+            raft_addrs[0], raft_addrs[1], raft_addrs[2]
+        );
 
-    // Wait until all 3 nodes accept mTLS and Raft has a working leader.
-    let ready_deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let cfg = build_client_tls_config(
-            &pki.join("ca.crt"),
-            &pki.join("admin.crt"),
-            &pki.join("admin.key"),
-        )
-        .unwrap();
-        let mut all_ok = true;
-        for addr in &api_addrs {
-            let ep = Endpoint::Tcp(*addr);
-            match Client::connect_tls(&ep, Arc::clone(&cfg), "localhost").await {
-                Ok(mut c) => {
-                    if c.put(b"/ca-rot-test/bootstrap", b"ready", false)
+        for i in 0..3 {
+            let nid = i + 1;
+            let ndir = tmp.path().join(format!("node-{nid}"));
+            fs::create_dir_all(&ndir).unwrap();
+            node_dirs.push(ndir.clone());
+            let logs = NodeLogs {
+                stdout: tmp.path().join(format!("node-{nid}.stdout.log")),
+                stderr: tmp.path().join(format!("node-{nid}.stderr.log")),
+            };
+            let stdout = private_log(&logs.stdout);
+            let stderr = private_log(&logs.stderr);
+            guards.logs.push(logs);
+            let child = Command::new(tachyk_bin())
+                .env("TACHYK_CERT_POLL_MS", "150")
+                .args([
+                    "--data-dir",
+                    &ndir.to_string_lossy(),
+                    "--tls-cert",
+                    &pki.join("server.crt").to_string_lossy(),
+                    "--tls-key",
+                    &pki.join("server.key").to_string_lossy(),
+                    "serve",
+                    "--listen",
+                    &api_addrs[i].to_string(),
+                    "--tls-client-ca",
+                    &pki.join("ca.crt").to_string_lossy(),
+                    "--node-id",
+                    &nid.to_string(),
+                    "--raft-addr",
+                    &raft_addrs[i].to_string(),
+                    "--peers",
+                    &peers_arg,
+                ])
+                .stdout(Stdio::from(stdout))
+                .stderr(Stdio::from(stderr))
+                .spawn()
+                .expect("spawn tachyk serve");
+            guards.children.push(child);
+        }
+
+        // Wait until all 3 nodes accept mTLS and Raft has a working leader.
+        let mut last_results: [String; 3] = std::array::from_fn(|_| "not checked".to_string());
+        let mut retry_startup = false;
+        loop {
+            let foreign = guards.foreign_port(&api_addrs, &raft_addrs);
+            if startup_attempt < 5 && (foreign.is_some() || guards.startup_port_collision()) {
+                eprintln!(
+                    "node port was taken during startup attempt {startup_attempt} (foreign port: {foreign:?}); restarting cluster with new ports"
+                );
+                retry_startup = true;
+                break;
+            }
+            guards.check_running();
+            let cfg = build_client_tls_config(
+                &pki.join("ca.crt"),
+                &pki.join("admin.crt"),
+                &pki.join("admin.key"),
+            )
+            .unwrap();
+            let mut all_ok = true;
+            for (i, addr) in api_addrs.iter().enumerate() {
+                let remaining = ready_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    all_ok = false;
+                    break;
+                }
+                let ep = Endpoint::Tcp(*addr);
+                let probe = async {
+                    let mut c = Client::connect_tls(&ep, Arc::clone(&cfg), "localhost")
                         .await
-                        .is_err()
-                    {
+                        .map_err(|e| format!("connect: {e:?}"))?;
+                    let status = c
+                        .cluster_status()
+                        .await
+                        .map_err(|e| format!("cluster status: {e:?}"))?;
+                    let expected = format!("node_id={}", i + 1);
+                    if !status.split_whitespace().any(|field| field == expected) {
+                        return Err(format!("expected {expected}, received: {status}"));
+                    }
+                    c.put(b"/ca-rot-test/bootstrap", b"ready", false)
+                        .await
+                        .map_err(|e| format!("write: {e:?}"))?;
+                    Ok::<(), String>(())
+                };
+                match tokio::time::timeout(remaining.min(Duration::from_secs(2)), probe).await {
+                    Ok(Ok(())) => last_results[i] = "ready".to_string(),
+                    Ok(Err(e)) => {
+                        last_results[i] = e;
+                        all_ok = false;
+                        break;
+                    }
+                    Err(_) => {
+                        last_results[i] = format!("mTLS readiness attempt to {addr} timed out");
                         all_ok = false;
                         break;
                     }
                 }
-                Err(_) => {
-                    all_ok = false;
-                    break;
+            }
+            if all_ok {
+                guards.check_running();
+                let foreign = guards.foreign_port(&api_addrs, &raft_addrs);
+                if foreign.is_some() && startup_attempt < 5 {
+                    continue;
+                }
+                assert!(
+                    foreign.is_none(),
+                    "cluster port is occupied by another process: {foreign:?}"
+                );
+                break;
+            }
+            if startup_attempt < 5
+                && (guards.startup_port_collision()
+                    || guards.foreign_port(&api_addrs, &raft_addrs).is_some())
+            {
+                continue;
+            }
+            let remaining = ready_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "3-node mTLS Raft cluster did not become ready in time; last results: {last_results:?}"
+            );
+            tokio::time::sleep(remaining.min(Duration::from_millis(150))).await;
+        }
+
+        if retry_startup {
+            drop(guards);
+            guards = ChildGuard::new();
+            for dir in &node_dirs {
+                fs::remove_dir_all(dir).expect("remove data from failed startup");
+            }
+            for i in 1..=3 {
+                for stream in ["stdout", "stderr"] {
+                    fs::remove_file(tmp.path().join(format!("node-{i}.{stream}.log")))
+                        .expect("remove log from failed startup");
                 }
             }
+            continue;
         }
-        if all_ok {
-            break;
-        }
-        assert!(
-            Instant::now() < ready_deadline,
-            "3-node mTLS Raft cluster did not become ready in time"
-        );
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
+        break (attempt_api, attempt_raft);
+    };
 
     // 3. Start a continuous mTLS API client loop across all 3 nodes during the entire rotation.
     let (reloadable_client_cfg, client_resolver) = build_reloadable_client_tls_config(
@@ -214,6 +636,8 @@ async fn three_node_raft_mtls_two_phase_ca_rotation_zero_errors_and_old_ca_rejec
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
     });
+
+    let _traffic_guard = TrafficGuard(traffic_task.abort_handle());
 
     // Let baseline traffic run briefly.
     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -273,8 +697,9 @@ async fn three_node_raft_mtls_two_phase_ca_rotation_zero_errors_and_old_ca_rejec
     }
 
     // 5. Wait for all 3 nodes to hot-reload and report readiness in Raft store.
-    let status_deadline = Instant::now() + Duration::from_secs(12);
+    let status_deadline = Instant::now() + Duration::from_secs(60);
     loop {
+        guards.check_running();
         let status_out = run_cli(&[
             "--addr",
             &api1,
@@ -433,21 +858,54 @@ async fn three_node_raft_mtls_two_phase_ca_rotation_zero_errors_and_old_ca_rejec
     )
     .await
     .unwrap();
-    let health_deadline = Instant::now() + Duration::from_secs(10);
+    let health_deadline = Instant::now() + Duration::from_secs(60);
+    let mut last_summary = String::from("not checked");
     loop {
-        let summary = monitor.cluster_status().await.unwrap();
-        if summary.contains("peers=[") && !summary.contains(":down") && summary.contains(":up") {
-            break;
-        }
+        guards.check_running();
+        let remaining = health_deadline.saturating_duration_since(Instant::now());
         assert!(
-            Instant::now() < health_deadline,
-            "Raft peers were not reported healthy over mTLS: {summary}"
+            !remaining.is_zero(),
+            "Raft peers were not reported healthy over mTLS: {last_summary}"
         );
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        match tokio::time::timeout(
+            remaining.min(Duration::from_secs(3)),
+            monitor.cluster_status(),
+        )
+        .await
+        {
+            Ok(summary) => {
+                last_summary = summary.unwrap();
+                if last_summary.contains("peers=[")
+                    && !last_summary.contains(":down")
+                    && last_summary.contains(":up")
+                {
+                    break;
+                }
+            }
+            Err(_) => {
+                last_summary = "cluster status request timed out".to_string();
+                // A cancelled request may leave unread data on the connection.
+                let remaining = health_deadline.saturating_duration_since(Instant::now());
+                monitor = tokio::time::timeout(
+                    remaining.min(Duration::from_secs(3)),
+                    Client::connect_tls(
+                        &Endpoint::Tcp(api_addrs[0]),
+                        Arc::clone(&current_client_cfg),
+                        "localhost",
+                    ),
+                )
+                .await
+                .expect("timed out reconnecting cluster monitor over mTLS")
+                .unwrap();
+            }
+        }
+        let remaining = health_deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep(remaining.min(Duration::from_millis(200))).await;
     }
     drop(monitor);
 
     // 8. Stop processes and verify rotation state persisted in Raft store across restarts.
+    guards.check_running();
     drop(guards);
     let store = Store::open(&node_dirs[0], StoreConfig::default()).unwrap();
     let persisted = store
@@ -508,4 +966,102 @@ fn per_cell_two_phase_ca_rotation_refreshes_cell_kubeconfig() {
         parsed2[0].0.fingerprint_sha256,
         done.new_ca.as_ref().unwrap().fingerprint_sha256
     );
+}
+
+#[test]
+fn ca_rotation_test_reserves_distinct_loopback_ports() {
+    let reservation = reserve_cluster_ports();
+    assert_eq!(reservation.listeners.len(), 6);
+    let addrs: Vec<_> = reservation
+        .api
+        .iter()
+        .chain(reservation.raft.iter())
+        .copied()
+        .collect();
+    let unique: std::collections::HashSet<_> = addrs.iter().copied().collect();
+    assert_eq!(unique.len(), 6);
+    for addr in addrs {
+        assert!(addr.ip().is_loopback());
+        assert_ne!(addr.port(), 0);
+        assert!(
+            TcpListener::bind(addr).is_err(),
+            "port {addr} must remain reserved until the servers start"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ca_rotation_test_kills_and_reaps_children_on_panic() {
+    const HELPER: &str = "TACHYK_CA_ROTATION_CLEANUP_TEST_DIR";
+    if let Some(dir) = std::env::var_os(HELPER) {
+        let dir = PathBuf::from(dir);
+        let mut guard = ChildGuard::new();
+        let mut pids = String::new();
+        for i in 0..3 {
+            let logs = NodeLogs {
+                stdout: dir.join(format!("child-{i}.stdout")),
+                stderr: dir.join(format!("child-{i}.stderr")),
+            };
+            let child = Command::new("sh")
+                .args([
+                    "-c",
+                    &format!("echo stdout-{i}; echo stderr-{i} >&2; exec sleep 60"),
+                ])
+                .stdout(Stdio::from(private_log(&logs.stdout)))
+                .stderr(Stdio::from(private_log(&logs.stderr)))
+                .spawn()
+                .unwrap();
+            pids.push_str(&format!("{} ", child.id()));
+            guard.logs.push(logs);
+            guard.children.push(child);
+        }
+        fs::write(dir.join("pids"), pids).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !guard.logs.iter().all(|logs| {
+            !fs::read(&logs.stdout).unwrap_or_default().is_empty()
+                && !fs::read(&logs.stderr).unwrap_or_default().is_empty()
+        }) {
+            assert!(Instant::now() < deadline, "children did not write output");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("exercise child cleanup");
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "ca_rotation_test_kills_and_reaps_children_on_panic",
+            "--nocapture",
+        ])
+        .env(HELPER, tmp.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "helper process must panic");
+    assert!(
+        stderr.contains("exercise child cleanup"),
+        "unexpected helper output:\n{stdout}\n{stderr}"
+    );
+    for i in 0..3 {
+        assert!(
+            stderr.contains(&format!("node {} stdout:\nstdout-{i}\n", i + 1)),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("node {} stderr:\nstderr-{i}\n", i + 1)),
+            "{stderr}"
+        );
+    }
+    let pids = fs::read_to_string(tmp.path().join("pids")).unwrap();
+    let pids: Vec<_> = pids.split_whitespace().collect();
+    assert_eq!(pids.len(), 3);
+    for pid in pids {
+        assert!(
+            !Path::new("/proc").join(pid).exists(),
+            "child {pid} survived the panicking test"
+        );
+    }
 }
