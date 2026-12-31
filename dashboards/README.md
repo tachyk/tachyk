@@ -72,3 +72,5 @@ See [Observability](../docs/observability.md) for the metric reference.
 ## Internal development dashboards
 
 Separate private dashboards for development, CI runners, security, releases, costs, service availability, and CRM analytics are maintained in [`deploy/observability/dashboards/`](../deploy/observability/dashboards/). They are provisioned automatically by `.github/workflows/dev-metrics.yml` on persistent self-hosted runners with the `tachyk-metrics-writer` label. See [Engineering and CI dashboards](../docs/observability.md#engineering-and-ci-dashboards).
+
+Both development provisioning commands require an HTTPS `GRAFANA_URL` and reject link-local and cloud metadata destinations. See [Engineering and CI dashboards](../docs/observability.md#engineering-and-ci-dashboards).
