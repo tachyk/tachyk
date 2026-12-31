@@ -89,3 +89,32 @@ fn semgrep_installation_requires_hashes() {
     assert!(packages.iter().any(|p| p.starts_with("semgrep==")));
     assert!(hashes > 0);
 }
+
+#[test]
+fn rekor_monitor_passes_repository_through_environment() {
+    let wf = workflow("rekor-monitor.yml");
+    assert_eq!(
+        wf["concurrency"]["group"],
+        "${{ github.workflow }}-${{ github.ref }}"
+    );
+    assert_eq!(wf["concurrency"]["cancel-in-progress"], false);
+
+    let job = &wf["jobs"]["monitor"];
+    assert_eq!(job["name"], "Monitor Rekor transparency log");
+    let steps = job["steps"].as_array().unwrap();
+    let commands: Vec<&str> = steps
+        .iter()
+        .filter_map(|step| step["run"].as_str())
+        .collect();
+    assert!(!commands.is_empty());
+    for command in &commands {
+        assert!(
+            !command.contains("${{"),
+            "rekor-monitor.yml embeds a workflow expression in a script"
+        );
+    }
+    assert_eq!(
+        commands,
+        ["cargo xtask rekor-monitor --repo \"$GITHUB_REPOSITORY\""]
+    );
+}
