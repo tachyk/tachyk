@@ -14,10 +14,14 @@ All notable changes are documented here. Format follows
 
 ### Security
 - Add short-lived certificate auto-renewal presets (`AutoRenewConfig::for_serving`, `for_node`, `for_client`) and single-use, time-limited join tokens (`JoinTokenStore`, 24h default TTL, SHA-256-only `0600` persistence, atomic single-use consumption).
+- Add optional KMS v2 providers for Secrets envelope encryption behind feature flags in `tachyk-security`: HashiCorp Vault Transit (`kms-vault`) with AAD context binding and HTTPS/SSRF enforcement, and PKCS#11/HSM (`kms-pkcs11`) with dynamic module loading and software token test backend.
 - Add `tachyk doctor --security` (`--format text|json`, `--strict`) to audit running clusters against tachyk secure-default rules (insecure flags, cleartext listeners, `--k8s-http` TLS/auth, PSA default level, audit log, secrets encryption, Raft mTLS, Cells isolation, and key permissions) with severity ratings.
 
 - **Cell API authentication and pod mirroring hardening**: Cell HTTP APIs require bearer-token authentication by default, and host pod mirroring sanitizes privileged host fields (`hostNetwork`, `hostPID`, `hostIPC`, `hostPath`, `privileged`, dangerous capabilities, and `hostPort`).
 - **Playground API proxy quotas and strict CSP**: `tachyk playground serve` now enforces per-session `proxy_k8s` request rate limits (`--max-k8s-requests-per-minute`), total object quotas (`--max-objects-per-session`), and replica caps, and serves the playground UI with per-response CSP nonces without `'unsafe-inline'`.
+- **Cell API authentication and pod mirroring hardening**: Cell HTTP APIs require bearer-token authentication by default, and host pod mirroring sanitizes privileged host fields (`hostNetwork`, `hostPID`, `hostIPC`, `hostPath`, `privileged`, dangerous capabilities, and `hostPort`).
+- **Playground API proxy quotas and strict CSP**: `tachyk playground serve` now enforces per-session `proxy_k8s` request rate limits (`--max-k8s-requests-per-minute`), total object quotas (`--max-objects-per-session`), and replica caps, and serves the playground UI with per-response CSP nonces without `'unsafe-inline'`.
+- Add optional KMS v2 providers for Secrets envelope encryption behind feature flags in `tachyk-security`: HashiCorp Vault Transit (`kms-vault`) with AAD context binding, HTTPS enforcement (cleartext only to loopback), no redirect following, and metadata/link-local SSRF blocking, and PKCS#11/HSM (`kms-pkcs11`) with dynamic module loading and software token test backend.
 - Harden container volume `subPath` resolution (`tachyk-agent`): reject symlink traversal and canonical escapes outside the volume root.
 - Harden admission webhook URL resolution (`tachyk-compat`): block metadata/link-local targets, control characters, and external cleartext HTTP endpoints.
 - Harden OCI registry mirror outbound requests (`tachyk-agent`): block metadata/link-local/userinfo URLs and external cleartext Bearer realms.

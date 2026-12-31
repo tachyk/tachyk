@@ -343,6 +343,7 @@ cargo xtask changelog --check  # validate changelog fragments
 ## Documentation
 
 - [Short-Lived Credentials and Join Tokens](docs/security/short-lived-credentials.md) — auto-rotating node/client/serving certificates and single-use 24h join tokens
+- [Optional KMS v2 Providers](docs/security/kms-providers.md) — HashiCorp Vault Transit (`kms-vault`) and PKCS#11/HSM (`kms-pkcs11`) envelope encryption providers
 - [Security Posture Check (`tachyk doctor --security`)](docs/security/doctor-security.md) — automated cluster audit against tachyk secure-default rules with severity ratings
 
 ### Get started

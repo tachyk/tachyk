@@ -4,6 +4,10 @@ pub mod certs;
 pub mod encryption;
 pub mod fips;
 pub mod join_tokens;
+#[cfg(feature = "kms-pkcs11")]
+pub mod kms_pkcs11;
+#[cfg(feature = "kms-vault")]
+pub mod kms_vault;
 pub mod ktls;
 pub mod oidc;
 pub mod rbac;
@@ -45,6 +49,12 @@ pub use join_tokens::{
     ConsumedJoinToken, DEFAULT_JOIN_TOKEN_TTL, IssuedJoinToken, JOIN_TOKEN_PREFIX, JoinTokenError,
     JoinTokenRecord, JoinTokenStore,
 };
+#[cfg(feature = "kms-pkcs11")]
+pub use kms_pkcs11::{
+    DynamicPkcs11Backend, Pkcs11Backend, Pkcs11Config, Pkcs11KmsProvider, SoftPkcs11Backend,
+};
+#[cfg(feature = "kms-vault")]
+pub use kms_vault::{VaultTransitConfig, VaultTransitKmsProvider};
 pub use ktls::{
     AcceptedTlsStream, CorkStream, KtlsCapabilities, KtlsComponent, KtlsMetricsSnapshot, KtlsMode,
     MaybeKtlsClientStream, MaybeKtlsServerStream, accept_maybe_ktls, connect_maybe_ktls,
