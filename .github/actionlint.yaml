@@ -3,3 +3,4 @@ self-hosted-runner:
     - hetzner
     - tachyk
     - tachyk-ephemeral
+    - tachyk-metrics-writer

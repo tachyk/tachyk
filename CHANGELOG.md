@@ -19,6 +19,9 @@ These changes are introduced in v0.6.0.
   - **Migration**: Workloads that need a relaxed profile must label their namespace `pod-security.kubernetes.io/enforce: baseline` or `privileged`, or start the server with `--pod-security-default-level baseline|privileged`. Disable automatic user namespaces with `--default-user-namespaces never`.
 - **Security audit log is on by default**: `tachyk serve` writes a rotating `0600` JSONL audit log to `<data-dir>/audit.jsonl` unless `--no-audit-log` is set. Tune retention with `--audit-policy-level`, `--audit-log-max-size`, `--audit-log-max-backups`, and `--audit-log-max-age`.
   - **Migration**: Ensure the data directory has space for audit logs, or pass `--no-audit-log` if audit logging must stay disabled.
+- **io_uring WAL backend is off by default**: Starting with v0.6.0, `tachyk serve` uses `pwrite+fdatasync` for the WAL backend, and `WalConfig::enable_io_uring` defaults to `false`, reducing the Linux kernel attack surface.
+  - **Migration**: To keep the previous backend, pass `--enable-io-uring` or set `TACHYK_ENABLE_IO_URING=true` (Terraform: `enable_io_uring = true`). `--disable-io-uring` remains accepted. See [Linux Kernel Security Hardening](docs/kernel-security.md).
+
 
 - **Serving certificates renew automatically**: On the mTLS API listener, `tachyk serve` now replaces the serving certificate and private key 2 days before expiry with a new 7-day certificate when a `ca.key` file exists in `<data-dir>/pki`, the certificate directory, or the data directory. The renewed certificate retains DNS and IP subject alternative names and uses the common name `kube-apiserver`.
   - **Migration**: If an external process manages the serving certificate, keep the cluster CA private key out of these directories. Update clients or configuration that pin the previous certificate or depend on URI subject alternative names.

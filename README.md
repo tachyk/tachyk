@@ -15,11 +15,11 @@ The published v0.5.1 Linux x86_64 executable is 22,394,608 bytes (21.36 MiB);
 its tar.gz download is 8,989,467 bytes (8.57 MiB). The Linux binaries are
 dynamically linked against glibc. The earlier 6.7 MiB release + LTO measurement
 describes a different build, not this published artifact.
-State lives in memory and is made durable by an async group-commit WAL on
-`io_uring`. No etcd, no external database.
+State lives in memory and is made durable by an async group-commit WAL using
+`pwrite` + `fdatasync` by default, with optional `io_uring`. No etcd, no external database.
 
 - Sub-millisecond reads (38 µs p50 over UDS, 8 threads) and 17.8 MiB idle RSS
-- Group-commit WAL with `io_uring` (`SQPOLL`, `DEFER_TASKRUN`, `RWF_DONTCACHE`, `RWF_ATOMIC`), `fdatasync` barrier per batch, `MADV_HUGEPAGE` staging buffers, S3-compatible PITR backups, read-only WAL timeline replay (`tachyk replay`), and live node/cluster state migration (`tachyk migrate`)
+- Group-commit WAL with `pwrite` + `fdatasync` by default and opt-in `io_uring` (`--enable-io-uring`; `SQPOLL`, `DEFER_TASKRUN`, `RWF_DONTCACHE`, `RWF_ATOMIC`), `fdatasync` barrier per batch, `MADV_HUGEPAGE` staging buffers, S3-compatible PITR backups, read-only WAL timeline replay (`tachyk replay`), and live node/cluster state migration (`tachyk migrate`)
 - 3-node Raft HA with quorum-lease reads, sub-second leader failover, and dynamic `tachyk join` / `tachyk leave` membership changes
 - Kubernetes 1.38 HTTP/1.1 + HTTP/2 shim (JSON and Kubernetes Protobuf requests): core/`apps/v1`/`batch/v1` resources, dynamic CRDs (`apiextensions.k8s.io/v1`), Server-Side Apply, `/status`, `/openapi/v2`, admission webhooks + in-process Rust CEL, and 58/58 live API conformance checks passing
 - OCI runtime support (`crun`) with a pure-Rust `composefs`/`EROFS` content-addressed image store (`--image-store auto|composefs|overlayfs`, SHA-256 deduplication, `fs-verity`, automatic `overlayfs` fallback), built-in OCI Distribution v2 pull-through registry mirror (`tachyk registry serve`, `--registry-mirror`, `--offline`, and air-gapped `tachyk image export`/`import` bundles), standard volumes, CSI lifecycle, `initContainers`, probes, `logs`/`exec`/`port-forward`, `NetworkPolicy`, Gateway API, and eBPF `SOCKMAP` dataplane
@@ -326,8 +326,9 @@ cargo build --release
 ./target/release/tachyk --version
 ```
 
-Requires Rust stable (edition 2024) and Linux ≥ 5.10 for `io_uring`;
-older kernels fall back to `pwrite` + `fdatasync`.
+Requires Rust stable (edition 2024). The WAL uses `pwrite` + `fdatasync` by
+default. The optional `io_uring` backend requires Linux ≥ 5.10 and
+`--enable-io-uring`; older kernels fall back to `pwrite` + `fdatasync`.
 
 Repository checks are collected in the `xtask` crate:
 
@@ -374,10 +375,11 @@ The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted 
 - Detect and repair unhealthy nodes automatically: [Node Health and Remediation](docs/node-health-remediation.md).
 - Upgrade or roll back a running cluster: [Zero-Downtime Rolling Upgrades](docs/upgrades.md), [Maintenance Windows](docs/upgrades.md#maintenance-windows-and-opt-in-automatic-upgrades), and [Store Migrations](docs/migrations.md).
 - Back up and restore cluster state: [Encrypted S3 Backup and Disaster Recovery](docs/backup-restore.md), [Named Snapshots and Rollback](docs/rollback.md), and [Multi-Cluster DR Federation](docs/dr-federation.md).
-- Tune the host for performance: [Linux Kernel Tuning](docs/kernel-tuning.md).
+- Tune the host for performance: [Linux Kernel Tuning](docs/kernel-tuning.md). See also the [io_uring benchmark record](docs/evidence/io-uring-benchmark.md).
 
 ### Secure
 
+- Harden the Linux host and enable the peer-restricted nftables host firewall: [Linux Kernel Security Hardening](docs/kernel-security.md). `io_uring` is off by default; opt in with `--enable-io-uring`. Enable the firewall with `tachyk serve --host-firewall`.
 - Configure the Kubernetes API with TLS and authentication: [Security and Kubernetes Compatibility](docs/security-and-compat.md).
 - Connect single sign-on and map users to roles: [OIDC and RBAC](docs/oidc-sso.md).
 - Isolate teams and tenants: [Cells](docs/cells.md) and [Multi-Tenancy](docs/multi-tenancy.md).

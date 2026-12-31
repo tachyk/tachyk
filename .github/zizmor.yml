@@ -1,0 +1,16 @@
+rules:
+  self-hosted-runner:
+    ignore:
+      # Trusted-only workflows (push to main, release tags, schedule, workflow_dispatch;
+      # never triggered by pull_request or pull_request_target).
+      - release.yml
+      - sign-existing-releases.yml
+      - conformance-history.yml
+      - scorecard.yml
+  secrets-outside-env:
+    ignore:
+      # Trusted automated release, conformance, and module-sync workflows that
+      # intentionally read repository secrets without interactive environment gates.
+      - release.yml
+      - conformance-history.yml
+      - terraform-module-sync.yml

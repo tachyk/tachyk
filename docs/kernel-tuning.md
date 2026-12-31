@@ -18,7 +18,8 @@ Every Linux kernel optimization in `tachyk` is probed at runtime (`KernelCapabil
 
 - **Preallocated, pre-zeroed WAL segments:** `try_fallocate_extend` reserves chunks via `fallocate` (default 8 MiB on release Linux builds) and `prezero_extend` keeps segment size fixed so `fdatasync` avoids inode-size metadata flushes. Recovery treats a zero frame header at the logical tail as clean EOF while still catching real torn tails and mid-file CRC32 corruption.
 - **`io_uring` backend (`WalBackendKind`):**
-  - Probes `IoUringSqpoll` (`IORING_SETUP_SQPOLL`), then `IoUring` with `IORING_SETUP_DEFER_TASKRUN` (Linux 6.1+, reduces cross-CPU task work IPIs), and falls back to `PwriteFdatasync`.
+  - Default is `PwriteFdatasync`. `io_uring` is opt-in with `tachyk serve --enable-io-uring` (`TACHYK_ENABLE_IO_URING=true`).
+  - When opted in, probes `IoUringSqpoll` (`IORING_SETUP_SQPOLL`), then `IoUring` with `IORING_SETUP_DEFER_TASKRUN` (Linux 6.1+, reduces cross-CPU task work IPIs), and falls back to `PwriteFdatasync`.
   - Uses pre-registered 1 MiB page-aligned fixed buffers (`AlignedBuffer`, `FIXED_BUF_BYTES = 1 MiB`) with `IORING_OP_WRITE_FIXED` and linked `IORING_OP_FSYNC` (`IORING_FSYNC_DATASYNC`) SQEs in a single `io_uring_enter` syscall.
   - Supports sector-aligned `O_DIRECT` (`DIRECT_IO_ALIGN = 4096`) and `RWF_DSYNC` with automatic buffered fallback when the filesystem rejects direct I/O.
 - **Modern Linux write flags (`WalKernelCaps`):**
@@ -40,8 +41,9 @@ For dedicated bare-metal or VM nodes, `tachyk OS` (`appliance/`) pairs these per
 
 ## 6. CLI Flags & Inspection
 
-- `tachyk serve [--pin-cores] [--mlock] [--landlock] [--seccomp] [--no-dumpable] [--disable-io-uring]`
-- `tachyk agent [--seccomp] [--landlock] [--image-store auto|composefs|overlayfs]`
+- `tachyk serve [--pin-cores] [--mlock] [--landlock] [--seccomp] [--no-dumpable] [--enable-io-uring] [--strict-kernel] [--apply-kernel-sysctls] [--host-firewall]`
+- `tachyk agent [--seccomp] [--landlock] [--image-store auto|composefs|overlayfs] [--strict-kernel] [--apply-kernel-sysctls]`
+- `--disable-io-uring` is still accepted for backwards compatibility; `io_uring` is now off by default. See [Linux Kernel Security Hardening](kernel-security.md) for the security flags and host firewall options.
 - `tachyk status`: displays active `WalBackendKind`, `fallocate` state, `WalKernelCaps`, and `KernelCapabilities`.
 
 ## Phase 2 Kernel Hardening, Netlink, Idmapped Mounts & PSI Scheduling
