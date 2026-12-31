@@ -1750,7 +1750,7 @@ fn render_argocd_tree(
                     "policies",
                     &t.components.policies.namespace,
                     &t.catalog.policies,
-                    "          admissionController:\n            replicas: 1\n",
+                    "          admissionController:\n            replicas: 1\n          backgroundController:\n            replicas: 1\n          cleanupController:\n            replicas: 1\n          reportsController:\n            replicas: 1\n",
                 ),
             );
             resources.push("app-policy-rules.yaml");
@@ -1960,7 +1960,7 @@ fn render_flux_tree(
                     &t.components.policies.namespace,
                     "kyverno",
                     &t.catalog.policies,
-                    "    admissionController:\n      replicas: 1\n",
+                    "    admissionController:\n      replicas: 1\n    backgroundController:\n      replicas: 1\n    cleanupController:\n      replicas: 1\n    reportsController:\n      replicas: 1\n",
                 ),
             );
         }
