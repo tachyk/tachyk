@@ -69,6 +69,8 @@ same pinned compilers. The previous job's private Rustup home is removed when
 the runner starts its next isolated job. macOS release builds keep their
 existing setup.
 
+The CodeQL workflow installs the pinned Rust toolchain from `rust-toolchain.toml` before analyzing Rust, because the Rust extractor needs `cargo` to load the workspace even with `build-mode: none`. Ephemeral pull request VMs do not ship Rust, and the persistent runners do not reliably put `cargo` on `PATH`. After the analysis, the Rust job fails if no Rust file was extracted without error, so a broken extraction cannot pass as a successful scan.
+
 ## Test Server Ports
 
 The API contract and cluster posture jobs in `defensive-security` start their loopback servers with `scripts/ci-start-test-server.sh`. The script selects available ports for the native and HTTP listeners and verifies through `/proc` that the job's own server process owns both listeners before running tests. If a port is taken during startup, it stops only its own process and retries. It fails if no server becomes ready. This prevents concurrent jobs on the same host from connecting to another job's server, while preserving each job's authentication settings. Run `python3 scripts/test-ci-start-test-server.py` to test this behavior.
