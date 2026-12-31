@@ -10,6 +10,8 @@ pub mod metrics;
 pub mod node_problem_detector;
 pub mod oci_image;
 pub mod overlay_sync;
+#[cfg(target_os = "linux")]
+pub mod pod_netlink;
 pub mod pod_netns;
 pub mod probes;
 pub mod psi_eviction;
