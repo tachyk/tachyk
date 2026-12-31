@@ -360,8 +360,8 @@ fn actionlint_wrapper_preserves_validation_and_rejects_missing_actions() {
     fs::create_dir_all(temp.0.join(".github/workflows")).unwrap();
     fs::create_dir_all(temp.0.join(".github/actions/install-gh")).unwrap();
     fs::copy(
-        root().join("scripts/actionlint-workflows.py"),
-        temp.0.join("scripts/actionlint-workflows.py"),
+        root().join("scripts/actionlint-workflows.sh"),
+        temp.0.join("scripts/actionlint-workflows.sh"),
     )
     .unwrap();
     fs::write(
@@ -391,9 +391,8 @@ exit "$LINT_STATUS"
         let original = format!("      - uses: {reference}\n");
         fs::write(&wf, &original).unwrap();
         fs::write(temp.0.join("calls"), "").unwrap();
-        let output = Command::new("python3")
-            .arg("-B")
-            .arg(temp.0.join("scripts/actionlint-workflows.py"))
+        let output = Command::new("bash")
+            .arg(temp.0.join("scripts/actionlint-workflows.sh"))
             .env("ACTIONLINT", temp.0.join("bin/actionlint"))
             .env("TEST_ROOT", &temp.0)
             .env("LINT_STATUS", lint_status)
@@ -422,20 +421,16 @@ exit "$LINT_STATUS"
         .unwrap();
     assert_unconditional(lint);
     let lint_steps = steps(&gate["jobs"]["workflow-lint"]);
-    let lint_index = lint_steps
-        .iter()
-        .position(|s| s["name"] == "Run actionlint with ShellCheck")
-        .unwrap();
-    let python = lint_steps[..lint_index]
-        .iter()
-        .find(|s| uses(s).starts_with("actions/setup-python@"))
-        .expect("workflow linting must set up Python before running the wrapper");
-    assert_unconditional(python);
-    assert_eq!(python["with"]["python-version"], "3.12");
     assert!(
         lint["run"]
             .as_str()
             .unwrap()
-            .contains("python3 -B scripts/actionlint-workflows.py")
+            .contains("bash scripts/actionlint-workflows.sh")
+    );
+    assert!(
+        !lint_steps
+            .iter()
+            .any(|s| uses(s).starts_with("actions/setup-python@")),
+        "workflow linting must not depend on a host or downloaded Python interpreter"
     );
 }
