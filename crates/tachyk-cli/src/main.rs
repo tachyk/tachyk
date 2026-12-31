@@ -1751,7 +1751,23 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 Some(tachyk_security::AuditLogger::open_with_config(audit_cfg)?)
             };
             let k8s_rbac = rbac_eng.clone();
-            let k8s_tls_cfg = tls_cfg.clone();
+            // The Kubernetes HTTPS listener must accept clients that authenticate with
+            // bearer tokens or service-account tokens and do not present a client
+            // certificate. Client certificates remain verified when presented.
+            // The native API listener keeps strict mutual TLS.
+            let (k8s_tls_cfg, _k8s_cert_rotator) =
+                match (&cli.tls_cert, &cli.tls_key, &tls_client_ca) {
+                    (Some(c), Some(k), Some(ca)) => {
+                        let (cfg, resolver) =
+                            tachyk_security::build_reloadable_optional_mtls_server_tls_config(
+                                c, k, ca,
+                            )?;
+                        let rotator =
+                            tachyk_security::CertRotator::spawn(resolver, cert_poll, None);
+                        (Some(cfg), Some(rotator))
+                    }
+                    _ => (tls_cfg.clone(), None),
+                };
             let security = if tls_cfg.is_some() || rbac_eng.is_some() || audit.is_some() {
                 Some(ServerSecurity {
                     tls_config: tls_cfg,
