@@ -2111,6 +2111,63 @@ fn detach_mount_path(path: &Path) {
     let _ = path;
 }
 
+/// Creates missing bind-mount targets in a user-namespace root filesystem.
+///
+/// The rebuilt overlay root directory is owned by host root. Inside the pod user
+/// namespace that owner is unmapped, so crun cannot create `/etc` and fails with
+/// `mkdir /etc: Permission denied`. The host agent creates those targets first.
+#[cfg(target_os = "linux")]
+fn ensure_userns_bind_mount_targets(root: &Path, config_json: &str) -> io::Result<()> {
+    let cfg: serde_json::Value = serde_json::from_str(config_json)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let Some(mounts) = cfg.get("mounts").and_then(|m| m.as_array()) else {
+        return Ok(());
+    };
+    for mount in mounts {
+        let Some(dest) = mount.get("destination").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !dest.starts_with('/') || dest.contains("..") {
+            continue;
+        }
+        // /dev, /proc, and /tmp already exist in the image and are replaced by
+        // runtime mounts. Other destinations, including /sys/fs/cgroup, may need
+        // missing parent directories created by the host.
+        if dest == "/dev"
+            || dest == "/proc"
+            || dest == "/tmp"
+            || dest.starts_with("/dev/")
+            || dest.starts_with("/proc/")
+            || dest.starts_with("/tmp/")
+        {
+            continue;
+        }
+        let kind = mount.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let source = mount.get("source").and_then(|v| v.as_str()).unwrap_or("");
+        let source_is_dir =
+            kind != "bind" || fs::metadata(source).map(|m| m.is_dir()).unwrap_or(true);
+        let mut current = root.to_path_buf();
+        let parts: Vec<&str> = dest.split('/').filter(|p| !p.is_empty()).collect();
+        for (idx, part) in parts.iter().enumerate() {
+            current.push(part);
+            let last = idx + 1 == parts.len();
+            match fs::symlink_metadata(&current) {
+                Ok(meta) if meta.file_type().is_symlink() => break,
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    if last && !source_is_dir {
+                        fs::File::create(&current)?;
+                    } else {
+                        fs::create_dir(&current)?;
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// On kernels that cannot idmap an overlay mount itself, rebuild the overlay
 /// from idmapped lower, upper, and work layers.
 #[cfg(target_os = "linux")]
@@ -2168,12 +2225,6 @@ fn mount_overlay_with_idmapped_layers(overlay: &Path, workdir: &Path) -> io::Res
             Ok(target.to_string_lossy().into_owned())
         };
         let mut new_options = Vec::new();
-        let writable_parent = options
-            .split(',')
-            .find_map(|o| o.strip_prefix("upperdir="))
-            .and_then(|u| Path::new(u).parent())
-            .map(Path::to_path_buf);
-        let mut shared: Option<(PathBuf, String)> = None;
         for option in options.split(',') {
             // mountinfo includes generic superblock flags that overlayfs does not accept.
             if matches!(option, "rw" | "ro" | "") {
@@ -2199,21 +2250,14 @@ fn mount_overlay_with_idmapped_layers(overlay: &Path, workdir: &Path) -> io::Res
             } else if option.starts_with("upperdir=") || option.starts_with("workdir=") {
                 let (key, path) = option.split_once('=').unwrap();
                 let path = Path::new(path);
-                if let Some(parent) = writable_parent.as_ref()
-                    && path.parent() == Some(parent.as_path())
-                {
-                    if shared.is_none() {
-                        let mapped = map_layer(&parent.to_string_lossy())?;
-                        shared = Some((parent.clone(), mapped));
-                    }
-                    let name = path
-                        .file_name()
-                        .ok_or_else(|| io::Error::other("invalid overlay writable layer"))?;
-                    let mapped = &shared.as_ref().unwrap().1;
-                    new_options.push(format!("{key}={}", Path::new(mapped).join(name).display()));
-                } else {
-                    new_options.push(format!("{key}={}", map_layer(&path.to_string_lossy())?));
-                }
+                // Do not idmap upperdir/workdir. The idmapping shifts host uid 0 to
+                // the pod range, so the host agent is unmapped on that mount and
+                // overlayfs cannot create work/work (EOVERFLOW). It then mounts the
+                // overlay read-only, and crun fails with mkdir /etc: Read-only file system.
+                // Lower layers stay idmapped so image files owned by host root appear
+                // as container root. Files the host creates in the plain upper layer
+                // are owned by host root and appear as overflow inside the pod.
+                new_options.push(format!("{key}={}", path.display()));
             } else if let Some(data) = option.strip_prefix("datadir+") {
                 let (key, path) = data
                     .split_once('=')
@@ -2386,6 +2430,20 @@ pub fn write_oci_config_with_template_and_store(
         euid,
         egid,
     );
+    if pod
+        .runtime_spec
+        .env
+        .get("TACHYK_USERNS_IDMAPPED")
+        .map(String::as_str)
+        == Some("1")
+        && let Err(err) = ensure_userns_bind_mount_targets(&root_path, &config_json)
+    {
+        detach_user_namespace_mounts(workdir);
+        if overlay.mounted_overlay {
+            unmount_overlay_rootfs(&overlay.root_path);
+        }
+        return Err(err);
+    }
     if let Err(err) = fs::write(workdir.join("config.json"), config_json) {
         detach_user_namespace_mounts(workdir);
         if overlay.mounted_overlay {
@@ -3826,6 +3884,104 @@ mod oci_tests {
                 .nth(4)
                 .is_some_and(|m| m.starts_with(&prefix))
         }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn userns_rootfs_gets_bind_mount_targets_created_by_host() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let hosts = tmp.path().join("hosts");
+        fs::write(&hosts, b"127.0.0.1 localhost\n").unwrap();
+        let sa = tmp.path().join("sa");
+        fs::create_dir_all(&sa).unwrap();
+        let cfg = format!(
+            r#"{{"mounts":[{{"destination":"/etc/hosts","type":"bind","source":"{}"}},{{"destination":"/var/run/secrets/kubernetes.io/serviceaccount","type":"bind","source":"{}"}},{{"destination":"/sys/fs/cgroup","type":"cgroup","source":"cgroup"}}]}}"#,
+            hosts.display(),
+            sa.display()
+        );
+        ensure_userns_bind_mount_targets(&root, &cfg).expect("create mount targets");
+        assert!(root.join("etc").is_dir());
+        assert!(root.join("etc/hosts").is_file());
+        assert!(
+            root.join("var/run/secrets/kubernetes.io/serviceaccount")
+                .is_dir()
+        );
+        assert!(root.join("sys/fs/cgroup").is_dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn idmapped_overlay_layers_keep_user_namespace_rootfs_writable() {
+        if current_euid_egid().0 != 0 {
+            return;
+        }
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let lower = tmp.path().join("lower");
+        let overlay = tmp.path().join("overlay");
+        let upper = overlay.join("upper");
+        let work = overlay.join("work");
+        let merged = overlay.join("merged");
+        for dir in [&lower, &upper, &work, &merged] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(lower.join("image-file"), b"image").unwrap();
+        let mounted = std::process::Command::new("mount")
+            .args([
+                "-t",
+                "overlay",
+                "overlay",
+                "-o",
+                &format!(
+                    "lowerdir={},upperdir={},workdir={}",
+                    lower.display(),
+                    upper.display(),
+                    work.display()
+                ),
+            ])
+            .arg(&merged)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !mounted {
+            return;
+        }
+        let bundle = tmp.path().join("bundle");
+        fs::create_dir_all(&bundle).unwrap();
+        let result = mount_overlay_with_idmapped_layers(&merged, &bundle);
+        let mapped = bundle.join("rootfs-userns");
+        let write_etc = result
+            .as_ref()
+            .ok()
+            .map(|()| fs::create_dir(mapped.join("etc")));
+        let image_owner = fs::metadata(mapped.join("image-file"))
+            .ok()
+            .map(|m| m.uid());
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let mapped_line = mountinfo
+            .lines()
+            .find(|line| line.split_whitespace().nth(4) == Some(mapped.to_string_lossy().as_ref()));
+        let readonly = mapped_line.is_some_and(|line| {
+            line.split(" - ")
+                .nth(1)
+                .is_some_and(|super_opts| super_opts.split_whitespace().nth(1) == Some("ro"))
+        });
+        detach_user_namespace_mounts(&bundle);
+        unmount_overlay_rootfs(&merged);
+        result.expect("rebuild overlay from idmapped layers");
+        write_etc
+            .expect("mapped rootfs exists")
+            .expect("hostUsers=false rootfs must stay writable so /etc can be created");
+        assert!(
+            !readonly,
+            "idmapped overlay rootfs must not be mounted read-only"
+        );
+        assert_eq!(
+            image_owner,
+            Some(POD_USERNS_HOST_BASE),
+            "image files must still be shifted into the pod user namespace"
+        );
     }
 
     #[test]
