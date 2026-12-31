@@ -341,6 +341,8 @@ cargo xtask dco --range origin/main..HEAD  # verify commit sign-offs
 cargo xtask changelog --check  # validate changelog fragments
 ```
 
+The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted jobs use the persistent pool, and pull request jobs use disposable per-job VMs. The only GitHub-hosted job is the macOS release build. See [CI/CD Runner Isolation](SECURITY.md#cicd-runner-isolation).
+
 ## Documentation
 
 - [Optional KMS v2 Providers](docs/security/kms-providers.md) — HashiCorp Vault Transit (`kms-vault`) and PKCS#11/HSM (`kms-pkcs11`) envelope encryption providers
