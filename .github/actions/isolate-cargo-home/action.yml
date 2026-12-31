@@ -103,13 +103,50 @@ runs:
         printf 'version = "12"\ndefault_toolchain = "%s"\nprofile = "minimal"\n\n[overrides]\n' "$pinned" > "$isolated_rustup/settings.toml"
         chmod 600 -- "$isolated_rustup/settings.toml"
 
-        # Keep rustup and Cargo available on runners where they are installed
-        # in the original Cargo home but that directory is absent from PATH.
-        if [ -d "$original/bin" ]; then
-          if ! command -v rustup >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
-            printf '%s\n' "$original/bin" >> "$GITHUB_PATH"
+        # Swatinem/rust-cache removes existing regular files from Cargo's bin
+        # directory when it saves a cache. On self-hosted runners this includes
+        # the shared Rustup binary, breaking its Cargo and compiler proxies.
+        # Give this job independent proxies outside CARGO_HOME so neither
+        # restoring nor saving a cache can replace or remove them.
+        proxies="$isolated/rustup-proxies"
+        mkdir -m 700 -- "$proxies"
+        source_rustup="$(command -v rustup || true)"
+        if [ -z "$source_rustup" ] && [ -x "$original/bin/rustup" ]; then
+          source_rustup="$original/bin/rustup"
+        fi
+
+        copied_rustup=false
+        if [ -n "$source_rustup" ]; then
+          if cp -L -- "$source_rustup" "$proxies/rustup" &&
+             chmod 700 -- "$proxies/rustup" &&
+             RUSTUP_HOME="$isolated_rustup" "$proxies/rustup" --version >/dev/null 2>&1; then
+            copied_rustup=true
+          else
+            rm -f -- "$proxies/rustup"
+            echo "Could not copy host Rustup; installing a private copy"
           fi
         fi
+
+        if [ "$copied_rustup" = true ]; then
+          for proxy in cargo cargo-clippy cargo-fmt cargo-miri clippy-driver rust-analyzer rust-gdb rust-gdbgui rust-lldb rustc rustdoc rustfmt; do
+            ln -s rustup "$proxies/$proxy"
+          done
+        else
+          installer="$isolated/rustup-init.sh"
+          install_home="$isolated/rustup-installer"
+          curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused --location --silent --show-error --fail https://sh.rustup.rs --output "$installer"
+          CARGO_HOME="$install_home" RUSTUP_HOME="$isolated_rustup" sh "$installer" --default-toolchain none --no-modify-path -y
+          cp -L -- "$install_home/bin/rustup" "$proxies/rustup"
+          chmod 700 -- "$proxies/rustup"
+          for proxy in cargo cargo-clippy cargo-fmt cargo-miri clippy-driver rust-analyzer rust-gdb rust-gdbgui rust-lldb rustc rustdoc rustfmt; do
+            ln -s rustup "$proxies/$proxy"
+          done
+          rm -rf -- "$installer" "$install_home"
+          printf 'version = "12"\ndefault_toolchain = "%s"\nprofile = "minimal"\n\n[overrides]\n' "$pinned" > "$isolated_rustup/settings.toml"
+          chmod 600 -- "$isolated_rustup/settings.toml"
+        fi
+
         printf '%s\n' "$isolated/bin" >> "$GITHUB_PATH"
+        printf '%s\n' "$proxies" >> "$GITHUB_PATH"
         printf 'CARGO_HOME=%s\n' "$isolated" >> "$GITHUB_ENV"
         printf 'RUSTUP_HOME=%s\n' "$isolated_rustup" >> "$GITHUB_ENV"

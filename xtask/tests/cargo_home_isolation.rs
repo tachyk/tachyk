@@ -196,14 +196,37 @@ fn action_script() -> String {
 }
 
 fn run(base: &Path, runner: &Runner, temp: Option<&Path>, cargo_home: Option<&Path>) -> Output {
+    run_with_path(base, runner, temp, cargo_home, None)
+}
+
+fn write_executable(path: &Path, contents: &str) {
+    fs::write(path, contents).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn run_with_path(
+    base: &Path,
+    runner: &Runner,
+    temp: Option<&Path>,
+    cargo_home: Option<&Path>,
+    path: Option<&Path>,
+) -> Output {
     fs::write(&runner.env, "").unwrap();
     fs::write(&runner.path, "").unwrap();
+    let tools = base.join("fixture-tools");
+    let search = if let Some(path) = path {
+        format!("{}:/usr/bin:/bin", path.display())
+    } else {
+        fs::create_dir_all(&tools).unwrap();
+        write_executable(&tools.join("rustup"), "#!/bin/sh\nexit 0\n");
+        format!("{}:/usr/bin:/bin", tools.display())
+    };
     let mut command = Command::new("bash");
     command
         .args(["--noprofile", "--norc", "-e", "-o", "pipefail", "-c"])
         .arg(action_script())
         .env_clear()
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", search)
         .env("HOME", base.join("home"))
         .env("GITHUB_ENV", &runner.env)
         .env("GITHUB_PATH", &runner.path)
@@ -271,8 +294,11 @@ fn concurrent_jobs_get_private_fresh_cargo_homes() {
         );
         let paths = fs::read_to_string(&runner.path).unwrap();
         assert_eq!(
-            paths.lines().last(),
-            Some(home.join("bin").to_str().unwrap())
+            paths.lines().collect::<Vec<_>>(),
+            vec![
+                home.join("bin").to_str().unwrap(),
+                home.join("rustup-proxies").to_str().unwrap()
+            ]
         );
         fs::create_dir_all(home.join("registry/src")).unwrap();
         fs::write(home.join("registry/src/dependency.rs"), "dependency").unwrap();
@@ -472,5 +498,99 @@ fn fuzz_lockfile_audits_use_the_pinned_project_compiler() {
     assert_eq!(audits.len(), 2);
     for step in audits {
         assert_eq!(step["env"]["RUSTUP_TOOLCHAIN"], "1.100.1");
+    }
+}
+
+#[test]
+fn private_proxies_survive_removal_of_shared_rustup() {
+    for on_path in [false, true] {
+        let temp = Temp::new();
+        let base = &temp.0;
+        let shared = base.join("home/.cargo/bin");
+        let empty = base.join("empty");
+        let download = base.join("download");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir(&empty).unwrap();
+        fs::create_dir(&download).unwrap();
+        let rustup = "#!/bin/sh\nexit 0\n";
+        write_executable(&shared.join("rustup"), rustup);
+        symlink("rustup", shared.join("cargo")).unwrap();
+        symlink("rustup", shared.join("rustc")).unwrap();
+
+        let dir = base.join("runner");
+        fs::create_dir(&dir).unwrap();
+        let runner = Runner {
+            env: dir.join("env"),
+            path: dir.join("path"),
+            temp: dir.clone(),
+        };
+        let search = if on_path { &shared } else { &empty };
+        let output = run_with_path(base, &runner, Some(&dir), None, Some(search));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let home = isolated_home(&runner);
+        let proxies = home.join("rustup-proxies");
+
+        // Cache cleanup removed the shared regular Rustup binary.
+        fs::remove_file(shared.join("rustup")).unwrap();
+        assert!(!shared.join("cargo").exists());
+        let paths = fs::read_to_string(&runner.path).unwrap();
+        assert!(!paths.lines().any(|p| Path::new(p) == shared));
+        assert_eq!(paths.lines().last(), proxies.to_str());
+        assert!(
+            !fs::symlink_metadata(proxies.join("rustup"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        for proxy in ["rustup", "cargo", "rustc", "cargo-clippy", "rustfmt"] {
+            assert!(
+                Command::new(proxies.join(proxy))
+                    .arg("--version")
+                    .status()
+                    .unwrap()
+                    .success(),
+                "{proxy} must remain available"
+            );
+        }
+
+        // If Rustup is already absent, install only into private directories.
+        write_executable(
+            &download.join("curl"),
+            r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--output" ]; then
+    shift
+    out="$1"
+  fi
+  shift
+done
+cat > "$out" <<'SCRIPT'
+set -eu
+mkdir -p "$CARGO_HOME/bin"
+printf '#!/bin/sh\nexit 0\n' > "$CARGO_HOME/bin/rustup"
+chmod 700 "$CARGO_HOME/bin/rustup"
+SCRIPT
+"#,
+        );
+        let output = run_with_path(base, &runner, Some(&dir), None, Some(&download));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(proxies.join("rustc").exists());
+        assert!(!shared.join("rustup").exists());
+        assert!(!home.join("rustup-installer").exists());
+        let settings = fs::read_to_string(dir.join("tachyk-rustup-home/settings.toml")).unwrap();
+        assert!(settings.contains("default_toolchain = "));
+
+        write_executable(&download.join("curl"), "#!/bin/sh\nexit 22\n");
+        let output = run_with_path(base, &runner, Some(&dir), None, Some(&download));
+        assert!(!output.status.success());
+        assert_eq!(fs::read_to_string(&runner.env).unwrap(), "");
     }
 }

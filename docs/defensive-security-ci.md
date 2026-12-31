@@ -6,7 +6,7 @@ The workflow [`.github/workflows/defensive-security.yml`](../.github/workflows/d
 
 The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted jobs use the persistent pool, and pull request jobs use disposable per-job VMs. The only GitHub-hosted job is the macOS release build. See [CI/CD Runner Isolation](../SECURITY.md#cicd-runner-isolation).
 
-The API contract and cluster posture jobs each allocate their own local server ports; see [Test Server Ports](ci-runners.md#test-server-ports). Every job in this workflow uses a fresh private Cargo home under `$RUNNER_TEMP`, so concurrent workflows cannot remove its dependencies while saving or restoring caches. See [Cargo Home Isolation](ci-runners.md#cargo-home-isolation). Every job also uses a private Rustup home. The fuzz lockfile audits use the pinned project compiler, and fuzzing uses `nightly-2026-12-25`.
+The API contract and cluster posture jobs each allocate their own local server ports; see [Test Server Ports](ci-runners.md#test-server-ports). Every job in this workflow uses a fresh private Cargo home under `$RUNNER_TEMP`, so concurrent workflows cannot remove its dependencies while saving or restoring caches. See [Cargo Home Isolation](ci-runners.md#cargo-home-isolation). Every job also uses a private Rustup home and private Rustup proxies, so Cargo remains available for both building and running fuzz targets. The fuzz lockfile audits use the pinned project compiler, and fuzzing uses `nightly-2026-12-25`.
 
 The suite is defensive only: dependency auditing, bounded fuzzing, API contract and authentication checks, hardening regression tests, and Kubernetes posture scans. Every job fails closed when a tool cannot run, a report is missing, or a check finds a regression.
 
