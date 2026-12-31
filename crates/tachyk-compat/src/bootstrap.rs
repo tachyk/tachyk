@@ -136,6 +136,10 @@ pub(crate) fn cluster_root_ca_pem() -> &'static str {
     cluster_tls_bundle().ca_cert_pem.as_str()
 }
 
+pub(crate) fn front_proxy_ca_pem() -> &'static str {
+    cluster_tls_bundle().ca_cert_pem.as_str()
+}
+
 pub(crate) fn front_proxy_client_credentials() -> (&'static str, &'static str) {
     let b = cluster_tls_bundle();
     (
@@ -145,13 +149,15 @@ pub(crate) fn front_proxy_client_credentials() -> (&'static str, &'static str) {
 }
 
 /// Ensures the `kube-system/extension-apiserver-authentication` ConfigMap exists and matches
-/// the active cluster Root CA so aggregated API servers can verify front-proxy mTLS headers.
+/// the active cluster client CA and front-proxy requestheader CA so aggregated API servers
+/// can verify both direct client certificates and front-proxy mTLS headers.
 pub(crate) fn ensure_extension_apiserver_auth_configmap(store: &Store) {
     let key = "k8s/v1/configmaps/kube-system/extension-apiserver-authentication";
-    let ca_pem = cluster_root_ca_pem();
+    let client_ca_pem = cluster_root_ca_pem();
+    let front_proxy_ca = front_proxy_ca_pem();
     let data = json!({
-        "client-ca-file": ca_pem,
-        "requestheader-client-ca-file": ca_pem,
+        "client-ca-file": client_ca_pem,
+        "requestheader-client-ca-file": front_proxy_ca,
         "requestheader-allowed-names": r#"["front-proxy-client"]"#,
         "requestheader-username-headers": r#"["X-Remote-User"]"#,
         "requestheader-group-headers": r#"["X-Remote-Group"]"#,
@@ -159,12 +165,15 @@ pub(crate) fn ensure_extension_apiserver_auth_configmap(store: &Store) {
     });
     if let Some(existing) = store.get(key.as_bytes()) {
         if let Ok(mut obj) = serde_json::from_slice::<Value>(&existing.value) {
-            if obj
+            let cur_client_ca = obj
+                .get("data")
+                .and_then(|d| d.get("client-ca-file"))
+                .and_then(Value::as_str);
+            let cur_fp_ca = obj
                 .get("data")
                 .and_then(|d| d.get("requestheader-client-ca-file"))
-                .and_then(Value::as_str)
-                == Some(ca_pem)
-            {
+                .and_then(Value::as_str);
+            if cur_client_ca == Some(client_ca_pem) && cur_fp_ca == Some(front_proxy_ca) {
                 return;
             }
             if let Some(root) = obj.as_object_mut() {
@@ -1226,5 +1235,67 @@ mod tests {
             .expect("system:auth-delegator ClusterRole must be bootstrapped");
         let cr_val: Value = serde_json::from_slice(&cr.value).unwrap();
         assert_eq!(cr_val["kind"], "ClusterRole");
+    }
+
+    #[test]
+    fn extension_apiserver_auth_publishes_matching_front_proxy_ca() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), tachyk_store::StoreConfig::default()).unwrap();
+
+        // Seed a stale ConfigMap whose requestheader-client-ca-file points to an unrelated CA.
+        let unrelated_ca = tachyk_security::generate_root_ca_pem().unwrap();
+        let key = "k8s/v1/configmaps/kube-system/extension-apiserver-authentication";
+        let stale = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": "extension-apiserver-authentication",
+                "namespace": "kube-system",
+                "resourceVersion": "1"
+            },
+            "data": {
+                "client-ca-file": unrelated_ca,
+                "requestheader-client-ca-file": unrelated_ca
+            }
+        });
+        store
+            .put(key.as_bytes().to_vec(), serde_json::to_vec(&stale).unwrap())
+            .unwrap();
+
+        ensure_extension_apiserver_auth_configmap(&store);
+
+        let entry = store.get(key.as_bytes()).expect("configmap present");
+        let cm: Value = serde_json::from_slice(&entry.value).unwrap();
+        assert_eq!(
+            cm["data"]["client-ca-file"].as_str(),
+            Some(cluster_root_ca_pem())
+        );
+        let published_fp_ca = cm["data"]["requestheader-client-ca-file"]
+            .as_str()
+            .expect("requestheader-client-ca-file present");
+        assert_eq!(published_fp_ca, front_proxy_ca_pem());
+        assert_ne!(published_fp_ca, unrelated_ca);
+
+        // Verify that the published front-proxy CA validates front_proxy_client_credentials().
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+        let (fp_cert_pem, _fp_key_pem) = front_proxy_client_credentials();
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(published_fp_ca.as_bytes()) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .unwrap();
+        let leaf = CertificateDer::pem_slice_iter(fp_cert_pem.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        let verified = verifier.verify_client_cert(&leaf, &[], rustls::pki_types::UnixTime::now());
+        assert!(
+            verified.is_ok(),
+            "front-proxy client cert must verify against requestheader-client-ca-file"
+        );
     }
 }
