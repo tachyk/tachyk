@@ -1403,6 +1403,26 @@ fn resolve_safe_subpath(volume_root: &Path, sub: &str) -> Result<PathBuf, Volume
         }
     }
     if cur.exists() {
+        #[cfg(target_os = "linux")]
+        {
+            // Kernel-enforced TOCTOU-free resolution via openat2(2) (Linux 5.6+):
+            // rejects symlinks, magic links, and any escape outside volume_root.
+            match tachyk_api::openat2_beneath(&canon_root, Path::new(sub), libc::O_PATH as u64) {
+                Ok(_fd) => {}
+                Err(err) if err.raw_os_error() == Some(libc::ENOSYS) => {}
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::EXDEV | libc::ELOOP | libc::EPERM | libc::EACCES)
+                    ) =>
+                {
+                    return Err(VolumeError::PathTraversal(format!(
+                        "subPath '{sub}' blocked by openat2 RESOLVE_BENEATH/NO_SYMLINKS: {err}"
+                    )));
+                }
+                Err(err) => return Err(VolumeError::Io(err)),
+            }
+        }
         let canon_target = fs::canonicalize(&cur)?;
         if !canon_target.starts_with(&canon_root) {
             return Err(VolumeError::PathTraversal(format!(
