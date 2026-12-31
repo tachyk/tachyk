@@ -174,8 +174,12 @@ with `concurrency: 1` and the `conformance` GitHub Environment:
    PKI (`tachyk cert init`), secrets-at-rest encryption (`tachyk secrets keygen`),
    and RBAC with a per-run random bearer token, starts one control plane and
    two mTLS workers with the VXLAN overlay, waits for three Ready nodes, checks
-   DNS with a preflight pod, and runs `hydrophone --conformance` with
-   `registry.k8s.io/conformance:v1.38.0`.
+   DNS with a restricted preflight pod (retrying once after 15 seconds),
+   and runs `hydrophone --conformance` with
+   `registry.k8s.io/conformance:v1.38.0`. If the diagnostic preflight still fails, the lab logs a warning
+   and continues with the full suite so that conformance results and failed
+   specs are recorded. The run still fails if `hydrophone` produces no JUnit
+   report.
 5. `cargo xtask conformance-lab collect` downloads `junit_01.xml`, `e2e.log`,
    and the hydrophone log, which are uploaded as workflow artifacts.
 6. `cargo xtask conformance-report` records the result. When the result
