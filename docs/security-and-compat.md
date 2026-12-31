@@ -57,7 +57,7 @@ Generate certificates only once for a new cluster; use the existing CA when the 
 
 The server ignores `X-Remote-User` and `X-Remote-Group` by default. `--k8s-trust-proxy-headers` accepts them only when `--tls-cert`, `--tls-key`, and `--tls-client-ca` are set, so the reverse proxy must present a certificate signed by that CA.
 
-`--insecure-cleartext-http` allows cleartext HTTP or operation without authentication. Use it only on an isolated local development machine or in automated tests. The released v0.5.0 does not include these defaults or the two new flags.
+`--insecure-cleartext-http` allows cleartext HTTP or operation without authentication. Use it only on an isolated local development machine or in automated tests. These defaults and flags were introduced in v0.5.1 (v0.5.0 did not include them).
 
 ## 4. Admission Webhooks & In-Process CEL (`tachyk-compat/src/admission.rs`)
 
