@@ -436,6 +436,9 @@ impl NodePodIpam {
                 .or_else(|_| IpamAllocator::from_cidr(DEFAULT_LOCAL_POD_CIDR))
                 .expect("default local pod CIDR is valid"),
         );
+        for ip in crate::pod_netns::existing_pod_netns_ipv4s() {
+            a.reserve(ip);
+        }
         st.allocator = Some(Arc::clone(&a));
         a
     }

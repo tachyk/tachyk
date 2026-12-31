@@ -2705,7 +2705,7 @@ pub fn build_oci_config_json_with_subid(
     "cwd": {},
     "noNewPrivileges": {},{}
     "rlimits": [
-      {{ "type": "RLIMIT_NOFILE", "hard": 4096, "soft": 4096 }}
+      {{ "type": "RLIMIT_NOFILE", "hard": 1048576, "soft": 4096 }}
     ]
   }},
   "root": {{ "path": {}, "readonly": {} }},

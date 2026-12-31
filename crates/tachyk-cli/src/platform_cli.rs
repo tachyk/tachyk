@@ -1818,8 +1818,20 @@ fn render_argocd_helm_app(
     chart: &PinnedChart,
     values_block: &str,
 ) -> String {
+    // Argo CD renders Helm charts offline, so Helm `lookup` returns nothing and the
+    // kube-prometheus-stack Grafana chart generates a new random admin password on
+    // every render. Ignore that generated password and the checksum derived from it,
+    // otherwise the monitoring Application never reports Synced.
+    let prefix = format!("{}-monitoring", t.spec.name);
+    let ignore = if component == "monitoring" {
+        format!(
+            "  ignoreDifferences:\n    - group: \"\"\n      kind: Secret\n      name: {prefix}-grafana\n      jsonPointers:\n        - /data/admin-password\n    - group: apps\n      kind: Deployment\n      name: {prefix}-grafana\n      jqPathExpressions:\n        - .spec.template.metadata.annotations[\"checksum/secret\"]\n"
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "apiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: '{}-{component}'\n  namespace: argocd\n  labels:\n    tachyk.dev/target: '{}'\n    tachyk.dev/target-kind: '{}'\n    tachyk.dev/package-version: '{}'\nspec:\n  project: tachyk-platform\n  source:\n    repoURL: '{}'\n    chart: {}\n    targetRevision: '{}'\n    helm:\n      valuesObject:\n{values_block}  destination:\n    server: {}\n    namespace: {namespace}\n  syncPolicy:\n    automated:\n      prune: true\n      selfHeal: true\n    syncOptions:\n      - CreateNamespace=true\n      - ServerSideApply=true\n",
+        "apiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: '{}-{component}'\n  namespace: argocd\n  labels:\n    tachyk.dev/target: '{}'\n    tachyk.dev/target-kind: '{}'\n    tachyk.dev/package-version: '{}'\nspec:\n  project: tachyk-platform\n  source:\n    repoURL: '{}'\n    chart: {}\n    targetRevision: '{}'\n    helm:\n      valuesObject:\n{values_block}  destination:\n    server: {}\n    namespace: {namespace}\n  syncPolicy:\n    automated:\n      prune: true\n      selfHeal: true\n    syncOptions:\n      - CreateNamespace=true\n      - ServerSideApply=true\n{ignore}",
         t.spec.name,
         t.spec.name,
         t.spec.kind.as_str(),

@@ -20,8 +20,7 @@ const OPENAPI_PROTOBUF_ACCEPT_AT: &str =
 
 /// True when an Accept header asks for the protobuf OpenAPI v2 document.
 pub(crate) fn accepts_openapi_protobuf(accept: &str) -> bool {
-    accept.contains(OPENAPI_PROTOBUF_CONTENT_TYPE)
-        || accept.contains(OPENAPI_PROTOBUF_ACCEPT_AT)
+    accept.contains(OPENAPI_PROTOBUF_CONTENT_TYPE) || accept.contains(OPENAPI_PROTOBUF_ACCEPT_AT)
 }
 
 fn put_varint(out: &mut Vec<u8>, mut v: u64) {

@@ -887,8 +887,23 @@ impl NodeAgent {
         } else if self.use_builtin_pod_netns() {
             // Built-in tachyk-net mode: allocate from this node's pod CIDR
             // and create an isolated Linux network namespace + veth attached to tachyk-br0.
-            let allocated_ip = if let Some(ref existing) = pod.pod_ip {
-                existing.parse::<std::net::Ipv4Addr>().ok()
+            let stored_ip = pod
+                .pod_ip
+                .as_deref()
+                .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+                .filter(|ip| {
+                    let key_check = key.clone();
+                    let ip = *ip;
+                    !crate::pod_netns::pod_ip_held_by_other_netns(&key_check, ip)
+                });
+            if stored_ip.is_none() && pod.pod_ip.is_some() {
+                eprintln!(
+                    "tachyk-agent [WARN] pod={key} stage=ipam message=stored pod IP is held by another pod namespace; allocating a new address"
+                );
+                pod.pod_ip = None;
+            }
+            let allocated_ip = if let Some(ip) = stored_ip {
+                Some(ip)
             } else {
                 match self.pod_ipam.allocator().allocate(&key) {
                     Ok(ip) => {
