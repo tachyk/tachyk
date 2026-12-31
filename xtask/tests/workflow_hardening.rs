@@ -75,7 +75,7 @@ fn semgrep_image_is_pinned_by_digest() {
             .is_some_and(|run| run.contains("scripts/run-semgrep-image.sh"))
     }));
 
-    let image = fs::read_to_string(root().join(".github/semgrep-image/Dockerfile")).unwrap();
+    let image = fs::read_to_string(root().join("ci/semgrep-image/Dockerfile")).unwrap();
     let from = image
         .lines()
         .find(|l| l.starts_with("FROM "))

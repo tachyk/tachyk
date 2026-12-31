@@ -271,7 +271,7 @@ fn semgrep_runs_from_the_digest_pinned_official_image() {
     assert!(script.contains("@sha256:[0-9a-f]{64}$"));
     assert!(!script.contains("pip install"));
 
-    let image = fs::read_to_string(root().join(".github/semgrep-image/Dockerfile")).unwrap();
+    let image = fs::read_to_string(root().join("ci/semgrep-image/Dockerfile")).unwrap();
     let from: Vec<&str> = image.lines().filter(|l| l.starts_with("FROM ")).collect();
     assert_eq!(from.len(), 1);
     let reference = from[0].trim_start_matches("FROM ").trim();
@@ -287,7 +287,50 @@ fn semgrep_runs_from_the_digest_pinned_official_image() {
 
     let dependabot = fs::read_to_string(root().join(".github/dependabot.yml")).unwrap();
     assert!(!dependabot.contains("package-ecosystem: pip"));
-    assert!(dependabot.contains("/.github/semgrep-image"));
+    assert!(dependabot.contains("/ci/semgrep-image"));
+}
+
+#[test]
+fn semgrep_image_is_updatable_by_dependabot() {
+    let dependabot = fs::read_to_string(root().join(".github/dependabot.yml")).unwrap();
+    let config: Value = serde_saphyr::from_str(&dependabot).unwrap();
+    let docker = config["updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["package-ecosystem"] == "docker")
+        .expect("Dependabot must monitor Docker images");
+    let mut directories: Vec<&str> = Vec::new();
+    if let Some(dir) = docker["directory"].as_str() {
+        directories.push(dir);
+    }
+    if let Some(dirs) = docker["directories"].as_array() {
+        directories.extend(dirs.iter().map(|d| d.as_str().unwrap()));
+    }
+    assert!(
+        directories.contains(&"/ci/semgrep-image"),
+        "{directories:?}"
+    );
+
+    // GitHub refuses Dependabot Docker updates to files under .github/.
+    for dir in &directories {
+        let normalized = dir.trim_start_matches('/');
+        assert!(
+            normalized != ".github" && !normalized.starts_with(".github/"),
+            "Dependabot cannot update Docker images in {dir}"
+        );
+    }
+
+    let script = fs::read_to_string(root().join("scripts/run-semgrep-image.sh")).unwrap();
+    assert!(script.contains(r#"image_file="${repo_root}/ci/semgrep-image/Dockerfile""#));
+    assert!(root().join("ci/semgrep-image/Dockerfile").is_file());
+    assert!(
+        !root().join(".github/semgrep-image/Dockerfile").exists(),
+        "the Semgrep image pin must stay outside .github/"
+    );
+
+    let owners = fs::read_to_string(root().join(".github/CODEOWNERS")).unwrap();
+    assert!(owners.lines().any(|l| l == "/ci/ @jhelbling"));
 }
 
 #[cfg(unix)]

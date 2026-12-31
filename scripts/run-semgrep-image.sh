@@ -12,7 +12,7 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-image_file="${repo_root}/.github/semgrep-image/Dockerfile"
+image_file="${repo_root}/ci/semgrep-image/Dockerfile"
 work="${RUNNER_TEMP:-$(mktemp -d)}/semgrep-image"
 
 crane_version="0.22.1"
@@ -27,7 +27,7 @@ done
 # Read the digest-pinned image reference from the Dockerfile that Dependabot updates.
 image="$(awk '$1 == "FROM" { print $2 }' "$image_file" | tail -n 1)"
 if [[ ! "$image" =~ ^docker\.io/semgrep/semgrep:[0-9]+\.[0-9]+\.[0-9]+-nonroot@sha256:[0-9a-f]{64}$ ]]; then
-  echo "::error::Expected a digest-pinned docker.io/semgrep/semgrep nonroot image in .github/semgrep-image/Dockerfile, got '${image}'"
+  echo "::error::Expected a digest-pinned docker.io/semgrep/semgrep nonroot image in ci/semgrep-image/Dockerfile, got '${image}'"
   exit 1
 fi
 

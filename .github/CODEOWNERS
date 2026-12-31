@@ -5,6 +5,7 @@
 # Security-critical paths: CI/CD, release signing, installer, auth, Cells, and supply-chain policy.
 /.github/ @jhelbling
 /.github/workflows/release.yml @jhelbling
+/ci/ @jhelbling
 /install.sh @jhelbling
 /packaging/ @jhelbling
 /SECURITY.md @jhelbling

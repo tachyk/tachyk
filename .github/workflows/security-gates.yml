@@ -109,7 +109,7 @@ jobs:
       # namespaces are not permitted on the ephemeral runners. The pinned
       # official Semgrep image is exported with crane and Semgrep runs from
       # its root filesystem through PRoot. The image reference is pinned by
-      # digest in .github/semgrep-image/Dockerfile.
+      # digest in ci/semgrep-image/Dockerfile.
       - name: Run custom Semgrep rule unit tests in the pinned Semgrep image
         run: scripts/run-semgrep-image.sh --test .semgrep
 
