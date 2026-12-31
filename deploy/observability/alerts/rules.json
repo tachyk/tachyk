@@ -583,5 +583,239 @@
         }
       }
     ]
+  },
+  {
+    "uid": "tachyk-alert-data-stale",
+    "title": "Development metrics source stale",
+    "folderUID": "tachyk-ci-runners",
+    "ruleGroup": "Observability Freshness Alerts",
+    "orgID": 1,
+    "condition": "C",
+    "for": "10m",
+    "noDataState": "Alerting",
+    "execErrState": "Alerting",
+    "annotations": {
+      "summary": "At least one development metrics collector (runner_load, costs_uptime, crm_analytics, full) has not written data for more than 30 minutes. Check the tachyk-metrics collectors and the Dev Metrics & Dashboards workflow."
+    },
+    "labels": {
+      "project": "tachyk",
+      "managed_by": "ci"
+    },
+    "data": [
+      {
+        "refId": "A",
+        "queryType": "",
+        "relativeTimeRange": {
+          "from": 600,
+          "to": 0
+        },
+        "datasourceUid": "tachyk-dev-vm",
+        "model": {
+          "expr": "max(time() - max by (collector) (tlast_over_time(tachyk_dev_metrics_collector_up[1d])))",
+          "instant": true,
+          "intervalMs": 1000,
+          "maxDataPoints": 43200,
+          "refId": "A"
+        }
+      },
+      {
+        "refId": "B",
+        "queryType": "",
+        "relativeTimeRange": {
+          "from": 600,
+          "to": 0
+        },
+        "datasourceUid": "__expr__",
+        "model": {
+          "conditions": [
+            {
+              "evaluator": {
+                "params": [],
+                "type": "gt"
+              },
+              "operator": {
+                "type": "and"
+              },
+              "query": {
+                "params": [
+                  "B"
+                ]
+              },
+              "reducer": {
+                "params": [],
+                "type": "last"
+              },
+              "type": "query"
+            }
+          ],
+          "datasource": {
+            "type": "__expr__",
+            "uid": "__expr__"
+          },
+          "expression": "A",
+          "reducer": "last",
+          "refId": "B",
+          "type": "reduce"
+        }
+      },
+      {
+        "refId": "C",
+        "queryType": "",
+        "relativeTimeRange": {
+          "from": 600,
+          "to": 0
+        },
+        "datasourceUid": "__expr__",
+        "model": {
+          "conditions": [
+            {
+              "evaluator": {
+                "params": [
+                  1800
+                ],
+                "type": "gt"
+              },
+              "operator": {
+                "type": "and"
+              },
+              "query": {
+                "params": [
+                  "C"
+                ]
+              },
+              "reducer": {
+                "params": [],
+                "type": "last"
+              },
+              "type": "query"
+            }
+          ],
+          "datasource": {
+            "type": "__expr__",
+            "uid": "__expr__"
+          },
+          "expression": "B",
+          "refId": "C",
+          "type": "threshold"
+        }
+      }
+    ]
+  },
+  {
+    "uid": "tachyk-alert-shared-cores",
+    "title": "Hetzner shared cores above 90 percent of the limit",
+    "folderUID": "tachyk-ci-runners",
+    "ruleGroup": "Observability Freshness Alerts",
+    "orgID": 1,
+    "condition": "C",
+    "for": "10m",
+    "noDataState": "OK",
+    "execErrState": "Alerting",
+    "annotations": {
+      "summary": "Shared vCPUs in the Hetzner project exceed 90 percent of the 240 shared-core limit. New ephemeral runner VMs may stay queued."
+    },
+    "labels": {
+      "project": "tachyk",
+      "managed_by": "ci"
+    },
+    "data": [
+      {
+        "refId": "A",
+        "queryType": "",
+        "relativeTimeRange": {
+          "from": 600,
+          "to": 0
+        },
+        "datasourceUid": "tachyk-dev-vm",
+        "model": {
+          "expr": "sum(last_over_time(tachyk_hetzner_shared_cores[10m])) / max(last_over_time(tachyk_hetzner_shared_cores_limit[10m]))",
+          "instant": true,
+          "intervalMs": 1000,
+          "maxDataPoints": 43200,
+          "refId": "A"
+        }
+      },
+      {
+        "refId": "B",
+        "queryType": "",
+        "relativeTimeRange": {
+          "from": 600,
+          "to": 0
+        },
+        "datasourceUid": "__expr__",
+        "model": {
+          "conditions": [
+            {
+              "evaluator": {
+                "params": [],
+                "type": "gt"
+              },
+              "operator": {
+                "type": "and"
+              },
+              "query": {
+                "params": [
+                  "B"
+                ]
+              },
+              "reducer": {
+                "params": [],
+                "type": "last"
+              },
+              "type": "query"
+            }
+          ],
+          "datasource": {
+            "type": "__expr__",
+            "uid": "__expr__"
+          },
+          "expression": "A",
+          "reducer": "last",
+          "refId": "B",
+          "type": "reduce"
+        }
+      },
+      {
+        "refId": "C",
+        "queryType": "",
+        "relativeTimeRange": {
+          "from": 600,
+          "to": 0
+        },
+        "datasourceUid": "__expr__",
+        "model": {
+          "conditions": [
+            {
+              "evaluator": {
+                "params": [
+                  0.9
+                ],
+                "type": "gt"
+              },
+              "operator": {
+                "type": "and"
+              },
+              "query": {
+                "params": [
+                  "C"
+                ]
+              },
+              "reducer": {
+                "params": [],
+                "type": "last"
+              },
+              "type": "query"
+            }
+          ],
+          "datasource": {
+            "type": "__expr__",
+            "uid": "__expr__"
+          },
+          "expression": "B",
+          "refId": "C",
+          "type": "threshold"
+        }
+      }
+    ]
   }
 ]

@@ -384,7 +384,7 @@
         "id": 7,
         "type": "bargauge",
         "title": "Hetzner Monthly Run Rate by Server (EUR gross)",
-        "description": "",
+        "description": "Only servers that still exist. A server disappears from this list within 10 minutes after it is deleted.",
         "datasource": {
           "type": "prometheus",
           "uid": "tachyk-dev-vm"
@@ -422,7 +422,7 @@
               "type": "prometheus",
               "uid": "tachyk-dev-vm"
             },
-            "expr": "last_over_time(tachyk_cost_hetzner_server_monthly_eur[24h])",
+            "expr": "last_over_time(tachyk_cost_hetzner_server_monthly_eur[10m])",
             "legendFormat": "{{server}} ({{server_type}}, {{location}})",
             "refId": "A",
             "instant": true
@@ -433,7 +433,7 @@
         "id": 8,
         "type": "bargauge",
         "title": "Hetzner Month-to-Date Cost by Server (EUR gross)",
-        "description": "",
+        "description": "Only servers that still exist. A server disappears from this list within 10 minutes after it is deleted.",
         "datasource": {
           "type": "prometheus",
           "uid": "tachyk-dev-vm"
@@ -471,7 +471,7 @@
               "type": "prometheus",
               "uid": "tachyk-dev-vm"
             },
-            "expr": "last_over_time(tachyk_cost_hetzner_server_mtd_eur[24h])",
+            "expr": "last_over_time(tachyk_cost_hetzner_server_mtd_eur[10m])",
             "legendFormat": "{{server}} ({{server_type}})",
             "refId": "A",
             "instant": true

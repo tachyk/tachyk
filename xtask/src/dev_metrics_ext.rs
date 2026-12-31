@@ -820,6 +820,12 @@ pub(crate) async fn run_costs_uptime_once(
     let mut lines = Vec::new();
     collect_costs(http, &gh_token, &hcloud_token, &scw_key, ts_ms, &mut lines).await;
     collect_uptime_and_services(http, &gh_token, &fly_token, &cf_token, ts_ms, &mut lines).await;
+    lines.push(fmt_metric(
+        "tachyk_dev_metrics_collector_up",
+        &[("collector", "costs_uptime")],
+        1.0,
+        Some(ts_ms),
+    ));
     push_metrics(vm_client, &lines).await?;
     Ok(lines.len())
 }
