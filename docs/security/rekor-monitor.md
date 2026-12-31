@@ -34,4 +34,4 @@ Set `GH_TOKEN` or `GITHUB_TOKEN` to a token with read access to increase the Git
 
 The Rekor subject index matches certificate subjects exactly and is documented by Rekor as experimental and possibly incomplete. The separate checks of published release artifacts remain in place. If a tag or branch is deleted before the monitor runs, the monitor cannot enumerate its identity from the repository's current tags and branches.
 
-See [Security Policy](../SECURITY.md) to report an unexpected signature, and [Installation](installation.md#verifying-artifacts-with-tachyk-verify) to verify a release yourself.
+See [Security Policy](../../SECURITY.md) to report an unexpected signature, and [Installation](../installation.md#verifying-artifacts-with-tachyk-verify) to verify a release yourself.
