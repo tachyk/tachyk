@@ -46,6 +46,8 @@ These changes are introduced in v0.6.0.
 
 ### Fixed
 
+- **Pod startup latency with per-pod network namespaces**: On single-node root agents, builtin per-pod network namespaces are still created for every non-hostNetwork pod, but node-global bridge, sysctl, and firewall reconciliation now runs once at first use and again only when the pod CIDR or MTU changes or the bridge disappears. Pod links, addresses, routes, and named namespaces are configured with rtnetlink instead of spawning `ip`, and the veth peer is created directly in the pod namespace. Node firewall rules are installed in one `iptables-restore --noflush` transaction. Stale veth and namespace cleanup checks whether the object exists before deleting it, so a missing object does not fail pod startup. Per-pod network isolation, bridge forwarding rules, DNS input rules, and masquerade rules are unchanged.
+
 - **Linux namespace intermediate process file descriptors**: The intermediate process created for a Linux user and PID namespace now closes inherited file descriptors other than stdio. Because that process never execs, close-on-exec did not drop them, so it could keep another process's stdin pipe open and make process exit observation unreliable.
 
 - **Leftover pod network namespaces**: The node agent now removes builtin pod network namespaces that do not belong to a pod still assigned to the node, before it starts pods during reconciliation. Namespaces left behind after an agent restart could keep a pod IP that IPAM assigned again, so probes and pod-to-pod traffic intermittently reached the leftover namespace.
