@@ -31,6 +31,8 @@ struct RepoInfo {
 struct WorkflowJob {
     id: u64,
     #[serde(default)]
+    run_id: u64,
+    #[serde(default)]
     labels: Vec<String>,
     runner_name: Option<String>,
 }
@@ -438,7 +440,6 @@ async fn http_json(
     Ok((status, text))
 }
 
-
 fn github_backoff_ms(attempt: u32, retry_after_secs: Option<u64>) -> u64 {
     if let Some(secs) = retry_after_secs {
         return secs.saturating_mul(1000).min(30_000);
@@ -578,6 +579,20 @@ fn shared_core_budget_allows(servers: &[HcloudServer], needed_cores: u32) -> boo
     shared_cores_in_use(servers).saturating_add(needed_cores) <= SHARED_CORE_LIMIT
 }
 
+fn fresh_ephemeral_count(servers: &[HcloudServer]) -> usize {
+    servers
+        .iter()
+        .filter(|s| s.labels.get("role").map(String::as_str) == Some(EPHEMERAL_ROLE))
+        .count()
+}
+
+/// A newly queued job waits for the oldest-first reconciler when another
+/// older workflow run is already queued.
+fn has_older_queued_run(runs: &[WorkflowRunItem], current_run_id: u64) -> bool {
+    runs.iter()
+        .any(|run| run.id != current_run_id && (current_run_id == 0 || run.id < current_run_id))
+}
+
 fn is_hetzner_limit_error(status: u16, body: &str) -> bool {
     status == 403
         && (body.contains("resource_limit_exceeded")
@@ -640,7 +655,6 @@ fn may_delete_server(server: &HcloudServer) -> bool {
     }
     true
 }
-
 
 /// Protected firewalls are never deleted or modified by this controller.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -740,6 +754,9 @@ async fn spawn_ephemeral_vm(
     // Callers pass only ephemeral servers. Shared-core usage includes the
     // persistent runners and every other server in the project.
     let project_servers = list_all_servers(cfg).await?;
+    if fresh_ephemeral_count(&project_servers) >= cfg.max_concurrent_vms {
+        return Ok("at-capacity");
+    }
     if !shared_core_budget_allows(&project_servers, EPHEMERAL_X64_CORES) {
         console_log!(
             "shared core budget exhausted: used={} limit={}; leaving job {} queued",
@@ -806,7 +823,9 @@ async fn spawn_ephemeral_vm(
         }
         return Err(Error::RustError(format!(
             "hetzner create server failed for job {}: status={} body={}",
-            job_id, status, text.chars().take(300).collect::<String>()
+            job_id,
+            status,
+            text.chars().take(300).collect::<String>()
         )));
     }
     Ok("spawned")
@@ -857,7 +876,6 @@ fn parse_rfc3339_epoch_secs(iso: &str) -> Option<u64> {
     }
 }
 
-
 const RUNNER_BOOT_GRACE_SECS: u64 = 600;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -875,12 +893,28 @@ struct OrgRunnersResponse {
     runners: Vec<OrgRunner>,
 }
 
-async fn list_org_runners(cfg: &Config) -> Result<HashMap<String, OrgRunner>> {
+async fn list_org_runners(
+    cfg: &Config,
+    servers: &[HcloudServer],
+) -> Result<HashMap<String, OrgRunner>> {
     let mut all = HashMap::new();
-    for page in 1..=40 {
+    // Query each active ephemeral runner by name. The organization can retain
+    // thousands of offline registrations, which would make a full listing slow
+    // and could truncate the result, causing a live runner to look missing.
+    for srv in servers {
+        if !may_delete_server(srv) {
+            continue;
+        }
+        if !srv
+            .name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(Error::RustError("unexpected ephemeral runner name".into()));
+        }
         let url = format!(
-            "https://api.github.com/orgs/{}/actions/runners?per_page=100&page={}",
-            cfg.github_org, page
+            "https://api.github.com/orgs/{}/actions/runners?name={}&per_page=100",
+            cfg.github_org, srv.name
         );
         let (status, text) = github_get(&url, &cfg.github_token).await?;
         if status != 200 {
@@ -890,12 +924,10 @@ async fn list_org_runners(cfg: &Config) -> Result<HashMap<String, OrgRunner>> {
         }
         let parsed: OrgRunnersResponse =
             serde_json::from_str(&text).map_err(|e| Error::RustError(e.to_string()))?;
-        let count = parsed.runners.len();
         for runner in parsed.runners {
-            all.insert(runner.name.clone(), runner);
-        }
-        if count < 100 {
-            break;
+            if runner.name == srv.name {
+                all.insert(runner.name.clone(), runner);
+            }
         }
     }
     Ok(all)
@@ -905,7 +937,11 @@ async fn list_org_runners(cfg: &Config) -> Result<HashMap<String, OrgRunner>> {
 /// JIT runners are not bound to the job they were created for. If the labeled
 /// job is still queued and the runner is busy, the runner is executing a
 /// different job, so the labeled job must be eligible for another VM.
-fn job_is_covered_by_vm(labeled_job_queued: bool, runner: Option<&OrgRunner>, age_secs: u64) -> bool {
+fn job_is_covered_by_vm(
+    labeled_job_queued: bool,
+    runner: Option<&OrgRunner>,
+    age_secs: u64,
+) -> bool {
     if !labeled_job_queued {
         return false;
     }
@@ -966,7 +1002,12 @@ async fn run_reaper_and_reconciler(cfg: &Config) -> Result<()> {
             let runs = match list_workflow_runs(cfg, repo, run_status).await {
                 Ok(runs) => runs,
                 Err(e) => {
-                    console_error!("reconciler list runs failed for {} {}: {:?}", repo, run_status, e);
+                    console_error!(
+                        "reconciler list runs failed for {} {}: {:?}",
+                        repo,
+                        run_status,
+                        e
+                    );
                     continue;
                 }
             };
@@ -974,7 +1015,12 @@ async fn run_reaper_and_reconciler(cfg: &Config) -> Result<()> {
                 let jobs = match list_workflow_jobs(cfg, repo, run.id).await {
                     Ok(jobs) => jobs,
                     Err(e) => {
-                        console_error!("reconciler list jobs failed for {}/{}: {:?}", repo, run.id, e);
+                        console_error!(
+                            "reconciler list jobs failed for {}/{}: {:?}",
+                            repo,
+                            run.id,
+                            e
+                        );
                         continue;
                     }
                 };
@@ -1003,7 +1049,7 @@ async fn run_reaper_and_reconciler(cfg: &Config) -> Result<()> {
 
     let queued_ids: HashSet<String> = candidates.iter().map(|j| j.job_id.to_string()).collect();
     let mut labeled_vm_counts: HashMap<String, usize> = HashMap::new();
-    match list_org_runners(cfg).await {
+    match list_org_runners(cfg, &surviving).await {
         Ok(runners) => {
             let mut kept = Vec::new();
             for srv in surviving {
@@ -1043,7 +1089,10 @@ async fn run_reaper_and_reconciler(cfg: &Config) -> Result<()> {
             }
         }
         Err(e) => {
-            console_error!("runner list failed, keeping label-based job coverage: {:?}", e);
+            console_error!(
+                "runner list failed, keeping label-based job coverage: {:?}",
+                e
+            );
             for srv in &surviving {
                 if let Some(jid) = srv.labels.get("gh_job_id") {
                     active_job_ids.insert(jid.clone());
@@ -1061,9 +1110,22 @@ async fn run_reaper_and_reconciler(cfg: &Config) -> Result<()> {
         if active_job_ids.contains(&jid_str) {
             continue;
         }
-        match spawn_ephemeral_vm(cfg, &job.repo, job.job_id, &job.labels, &surviving, Some(&active_job_ids)).await {
+        match spawn_ephemeral_vm(
+            cfg,
+            &job.repo,
+            job.job_id,
+            &job.labels,
+            &surviving,
+            Some(&active_job_ids),
+        )
+        .await
+        {
             Ok("spawned") => {
-                console_log!("reconciler spawned ephemeral VM for {}/{}", job.repo, job.job_id);
+                console_log!(
+                    "reconciler spawned ephemeral VM for {}/{}",
+                    job.repo,
+                    job.job_id
+                );
                 active_job_ids.insert(jid_str);
                 current_count += 1;
             }
@@ -1132,7 +1194,11 @@ async fn list_workflow_runs(
     Ok(all)
 }
 
-async fn list_workflow_jobs(cfg: &Config, repo: &str, run_id: u64) -> Result<Vec<WorkflowJobDetail>> {
+async fn list_workflow_jobs(
+    cfg: &Config,
+    repo: &str,
+    run_id: u64,
+) -> Result<Vec<WorkflowJobDetail>> {
     let mut all = Vec::new();
     for page in 1..=GITHUB_MAX_PAGES {
         let url = format!(
@@ -1209,12 +1275,45 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
 
     match payload.action.as_deref() {
         Some("queued") => {
-            let servers = list_ephemeral_servers(&cfg).await?;
-            let outcome = match spawn_ephemeral_vm(&cfg, &repo.name, job.id, &job.labels, &servers, None).await {
-                Ok(outcome) => outcome,
-                Err(e) => {
-                    console_error!("webhook spawn failed for {}: {:?}", job.id, e);
-                    "spawn-failed"
+            let mut defer = false;
+            let mut repos: Vec<&str> = vec![repo.name.as_str()];
+            if repo.name != "tachyk" && cfg.watched_repos.iter().any(|r| r == "tachyk") {
+                repos.push("tachyk");
+            }
+            for watched in repos {
+                let url = format!(
+                    "https://api.github.com/repos/{}/{}/actions/runs?status=queued&per_page=100",
+                    cfg.github_org, watched
+                );
+                match github_get(&url, &cfg.github_token).await {
+                    Ok((200, text)) => match serde_json::from_str::<WorkflowRunsResponse>(&text) {
+                        Ok(parsed) => {
+                            if watched != repo.name {
+                                defer |= !parsed.workflow_runs.is_empty();
+                            } else {
+                                defer |= has_older_queued_run(&parsed.workflow_runs, job.run_id);
+                            }
+                        }
+                        Err(_) => defer = true,
+                    },
+                    _ => defer = true,
+                }
+                if defer {
+                    break;
+                }
+            }
+            let outcome = if defer {
+                "deferred-to-reconciler"
+            } else {
+                let servers = list_ephemeral_servers(&cfg).await?;
+                match spawn_ephemeral_vm(&cfg, &repo.name, job.id, &job.labels, &servers, None)
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(e) => {
+                        console_error!("webhook spawn failed for {}: {:?}", job.id, e);
+                        "spawn-failed"
+                    }
                 }
             };
             Response::from_json(
@@ -1326,7 +1425,9 @@ mod delete_guard_tests {
             Some("tachyk-runner-controller"),
             Some("tachyk-ephemeral-runner"),
         );
-        permanent.labels.insert("permanent".to_string(), "true".to_string());
+        permanent
+            .labels
+            .insert("permanent".to_string(), "true".to_string());
         assert!(!may_delete_server(&permanent));
         let metrics_role = server(
             183_999_012,
@@ -1350,7 +1451,13 @@ mod delete_guard_tests {
 
     #[test]
     fn denies_persistent_runner_names() {
-        for name in ["hetzner-4", "tachyk-metrics", "tachyk-obs", "gb353-platform-live", "gb366-bench-1"] {
+        for name in [
+            "hetzner-4",
+            "tachyk-metrics",
+            "tachyk-obs",
+            "gb353-platform-live",
+            "gb366-bench-1",
+        ] {
             let s = server(
                 183_999_002,
                 name,
@@ -1595,17 +1702,30 @@ mod stranded_job_tests {
         assert!(!job_is_covered_by_vm(true, None, RUNNER_BOOT_GRACE_SECS));
         let offline = runner("offline", false);
         assert!(job_is_covered_by_vm(true, Some(&offline), 60));
-        assert!(!job_is_covered_by_vm(true, Some(&offline), RUNNER_BOOT_GRACE_SECS + 1));
+        assert!(!job_is_covered_by_vm(
+            true,
+            Some(&offline),
+            RUNNER_BOOT_GRACE_SECS + 1
+        ));
     }
 
     #[test]
     fn reaps_offline_or_missing_runner_only_after_boot_grace() {
         let offline = runner("offline", false);
         assert!(!should_reap_unregistered_runner(Some(&offline), 60));
-        assert!(should_reap_unregistered_runner(Some(&offline), RUNNER_BOOT_GRACE_SECS));
-        assert!(should_reap_unregistered_runner(None, RUNNER_BOOT_GRACE_SECS));
+        assert!(should_reap_unregistered_runner(
+            Some(&offline),
+            RUNNER_BOOT_GRACE_SECS
+        ));
+        assert!(should_reap_unregistered_runner(
+            None,
+            RUNNER_BOOT_GRACE_SECS
+        ));
         let online = runner("online", true);
-        assert!(!should_reap_unregistered_runner(Some(&online), RUNNER_BOOT_GRACE_SECS + 50));
+        assert!(!should_reap_unregistered_runner(
+            Some(&online),
+            RUNNER_BOOT_GRACE_SECS + 50
+        ));
     }
 }
 
@@ -1617,5 +1737,51 @@ mod replacement_limit_tests {
         assert!(!replacement_limit_reached(1));
         assert!(replacement_limit_reached(2));
         assert!(replacement_limit_reached(3));
+    }
+}
+
+#[cfg(test)]
+mod fresh_capacity_and_fifo_tests {
+    use super::*;
+
+    #[test]
+    fn defers_new_webhook_jobs_when_older_runs_are_queued() {
+        let runs = vec![
+            WorkflowRunItem {
+                id: 10,
+                created_at: String::new(),
+            },
+            WorkflowRunItem {
+                id: 20,
+                created_at: String::new(),
+            },
+        ];
+        assert!(!has_older_queued_run(&[], 20));
+        assert!(!has_older_queued_run(&runs[..1], 10));
+        assert!(has_older_queued_run(&runs, 20));
+        assert!(!has_older_queued_run(&runs[1..], 20));
+        assert!(has_older_queued_run(&runs, 0));
+    }
+
+    #[test]
+    fn counts_only_ephemeral_servers_in_fresh_project_inventory() {
+        let make = |name: &str, role: &str| {
+            let mut labels = HashMap::new();
+            labels.insert("role".to_string(), role.to_string());
+            HcloudServer {
+                id: 1,
+                name: name.to_string(),
+                status: "running".to_string(),
+                created: String::new(),
+                labels,
+                server_type: HcloudServerType::default(),
+            }
+        };
+        let servers = vec![
+            make("eph-1-1", EPHEMERAL_ROLE),
+            make("hetzner-4", "persistent"),
+            make("eph-2-1", EPHEMERAL_ROLE),
+        ];
+        assert_eq!(fresh_ephemeral_count(&servers), 2);
     }
 }
