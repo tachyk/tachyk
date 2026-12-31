@@ -21,6 +21,21 @@ jobs:
     # so they never execute on persistent self-hosted release hosts.
     runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }}
     steps:
+      - name: Harden runner egress (GitHub-hosted PR runners)
+        if: runner.environment == 'github-hosted'
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            objects.githubusercontent.com:443
+            static.rust-lang.org:443
+            crates.io:443
+            index.crates.io:443
+            static.crates.io:443
+            release-assets.githubusercontent.com:443
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -66,6 +81,19 @@ jobs:
     # pull_request-only job: always run on a disposable per-job Hetzner VM.
     runs-on: [self-hosted, Linux, X64, hetzner, tachyk-ephemeral]
     steps:
+      - name: Harden runner egress
+        if: runner.environment == 'github-hosted'
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            objects.githubusercontent.com:443
+            static.rust-lang.org:443
+            crates.io:443
+            index.crates.io:443
+            static.crates.io:443
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -87,3 +115,22 @@ jobs:
             opts+=(--allow-dependabot)
           fi
           cargo xtask dco --range "$BASE_SHA..$HEAD_SHA" "${opts[@]}"
+
+  cargo-vet:
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install pinned cargo-vet
+        env:
+          VET_URL: "https://github.com/mozilla/cargo-vet/releases/download/v0.10.5/cargo-vet-x86_64-unknown-linux-gnu.tar.xz"
+          VET_SHA256: "b4f365ae6acf5f4600e3d4f39102e1ea01228e8b91690ca928324a0aadc267ae"
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/vet"
+          curl -fsSL "$VET_URL" -o "$RUNNER_TEMP/vet/cargo-vet.tar.xz"
+          echo "${VET_SHA256}  $RUNNER_TEMP/vet/cargo-vet.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/vet/cargo-vet.tar.xz" -C "$RUNNER_TEMP/vet" --strip-components=1
+          echo "$RUNNER_TEMP/vet" >> "$GITHUB_PATH"
+      - name: Verify dependency audits
+        run: cargo vet --locked

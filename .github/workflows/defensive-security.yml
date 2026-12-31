@@ -142,15 +142,15 @@ jobs:
 
       - name: Build fuzz targets
         working-directory: fuzz
-        run: cargo fuzz build
+        run: RUSTUP_TOOLCHAIN=nightly cargo fuzz build
 
       - name: Run bounded fuzz smoke
         working-directory: fuzz
         run: |
           set -euo pipefail
           for target in parse_k8s_yaml decode_wal_frames parse_quantities; do
-            echo "::group::cargo fuzz run ${target}"
-            cargo fuzz run "$target" -- -max_total_time=30 -rss_limit_mb=4096 -timeout=10
+            echo "::group::RUSTUP_TOOLCHAIN=nightly cargo fuzz run ${target}"
+            RUSTUP_TOOLCHAIN=nightly cargo fuzz run "$target" -- -max_total_time=30 -rss_limit_mb=4096 -timeout=10
             echo "::endgroup::"
           done
 

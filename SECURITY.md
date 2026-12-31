@@ -76,6 +76,13 @@ spctl --assess --type execute --verbose tachyk
 
 The `spctl` output should report `accepted` with `source=Notarized Developer ID`.
 
+## Release Protection, Egress Controls, and Supply Chain
+
+- **Protected release environment & tag rulesets**: `release.yml` jobs require the `release` GitHub environment, restricted exclusively to `v*` tags. Repository tag rulesets prevent non-admin creation, movement, or deletion of `v*` tags.
+- **Runner egress allowlists**: New cargo vet and reproducible-build jobs run on ephemeral Hetzner VMs for pull requests and on persistent Hetzner runners for trusted events. The `check` and `dco` jobs also define pinned `step-security/harden-runner` (`egress-policy: block`) steps that run only on GitHub-hosted runners and are skipped on Hetzner. Self-hosted Hetzner release runners have a documented `nftables` egress allowlist that is not applied by this change ([Runner Egress Controls](docs/security/runner-egress.md)).
+- **Reproducible builds**: `rust-toolchain.toml` pins the compiler toolchain; release builds set `SOURCE_DATE_EPOCH`, `--remap-path-prefix`, `CARGO_INCREMENTAL=0`, and `--locked`. `.github/workflows/reproducible-build.yml` verifies identical SHA-256 digests across two independent builders ([Reproducible Builds](docs/security/reproducible-builds.md)).
+- **Dependency auditing**: `cargo vet` (`supply-chain/`) imports public audit sets (Mozilla, Google, Bytecode Alliance, Embark Studios) and runs in CI on every pull request.
+
 ## Kubernetes and Upstream CVE Coverage
 
 tachyk maintains machine-readable coverage tracking under `security/cve-coverage/` across the official Kubernetes CVE feed and 15 mapped upstream projects/subsystems (`containerd`, `runc`, `etcd`, `coredns`, `cni-plugins`, `gateway-api`, `cert-manager`, `spegel`, `spire`, `dex`, `vcluster`, `kyverno`, `k3s`, `velero`, and `linux-kernel` subsystems).
@@ -124,6 +131,7 @@ tachyk maintains machine-readable coverage tracking under `security/cve-coverage
 All Linux GitHub Actions workflows run on self-hosted Hetzner Cloud infrastructure with strict separation between trusted and untrusted workloads:
 
 - **Trusted events** (`push` to `main`, release tags `v*`, scheduled jobs, maintainer `workflow_dispatch`) run on persistent hardened Hetzner runners (`[self-hosted, Linux, X64, hetzner, tachyk]`).
+- The development metrics workflow also requires `tachyk-metrics-writer`, which is assigned only to the dedicated runners `hetzner-4` through `hetzner-8` that the metrics firewall allows.
 - **Pull requests** run exclusively on disposable per-job Hetzner VMs (`[self-hosted, Linux, X64, hetzner, tachyk-ephemeral]`) provisioned on demand with single-use GitHub JIT tokens behind an inbound-closed firewall, and destroyed immediately upon job completion.
 - **Cargo dependencies**: Every Linux Rust job uses a fresh private Cargo home, preventing concurrent jobs on the same host from pruning or overwriting each other's dependencies. See [Cargo Home Isolation](docs/ci-runners.md#cargo-home-isolation).
 - **macOS release exception**: Only `build-macos` in `.github/workflows/release.yml` runs on GitHub-hosted `macos-latest` runners. It is tag-triggered only (never pull requests), and its artifacts are signed and verified before publication.
