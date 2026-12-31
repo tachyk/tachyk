@@ -377,6 +377,7 @@ The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted 
 
 ### Get started
 
+- Node image signature policy: [Image signature policy](docs/image-signature-policy.md).
 - Install tachyk and verify the download: [Installation](docs/installation.md) (Homebrew, Debian and RPM packages, Nix, and the Cosign-verified install script), or boot the [tachyk OS read-only UKI appliance](appliance/README.md).
 - Try tachyk without installing it: [Browser Playground](docs/playground.md).
 - Start a local cluster and use it in CI: [Local Development and CI](docs/local-dev.md).

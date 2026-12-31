@@ -5,6 +5,7 @@ pub mod csi;
 pub mod env;
 pub mod gpu;
 pub mod idmap;
+pub mod image_signature;
 pub mod metrics;
 pub mod node_problem_detector;
 pub mod oci_image;
