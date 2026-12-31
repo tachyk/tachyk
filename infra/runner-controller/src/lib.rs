@@ -12,6 +12,7 @@ const RUNNER_SHA256_X64: &str = "54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d
 const RUNNER_SHA256_ARM64: &str =
     "e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0";
 const EPHEMERAL_LABEL: &str = "tachyk-ephemeral";
+const EPHEMERAL_LIGHT_LABEL: &str = "tachyk-ephemeral-light";
 const EPHEMERAL_ROLE: &str = "tachyk-ephemeral-runner";
 
 #[derive(Debug, Deserialize)]
@@ -73,6 +74,7 @@ struct HcloudServer {
 /// with that observation: one core can remain unused because no plan uses it.
 const SHARED_CORE_LIMIT: u32 = 120;
 const EPHEMERAL_X64_CORES: u32 = 4;
+const EPHEMERAL_LIGHT_X64_CORES: u32 = 2;
 
 #[derive(Debug, Deserialize)]
 struct WorkflowRunsResponse {
@@ -298,9 +300,53 @@ fn verify_github_signature(secret: &str, body: &[u8], header_value: &str) -> boo
 }
 
 fn has_ephemeral_label(labels: &[String]) -> bool {
+    labels.iter().any(|l| {
+        l.eq_ignore_ascii_case(EPHEMERAL_LABEL) || l.eq_ignore_ascii_case(EPHEMERAL_LIGHT_LABEL)
+    })
+}
+
+fn is_light_job(labels: &[String]) -> bool {
     labels
         .iter()
-        .any(|l| l.eq_ignore_ascii_case(EPHEMERAL_LABEL))
+        .any(|l| l.eq_ignore_ascii_case(EPHEMERAL_LIGHT_LABEL))
+}
+
+/// Light and standard runners register disjoint labels. A light runner can
+/// never receive a heavy job, and every VM still executes a single job.
+fn runner_labels(arch: Arch, light: bool) -> Vec<&'static str> {
+    match (arch, light) {
+        (Arch::X64, true) => vec![
+            "self-hosted",
+            "Linux",
+            "X64",
+            "hetzner",
+            EPHEMERAL_LIGHT_LABEL,
+        ],
+        (Arch::X64, false) => vec!["self-hosted", "Linux", "X64", "hetzner", EPHEMERAL_LABEL],
+        (Arch::Arm64, _) => vec!["self-hosted", "Linux", "ARM64", "hetzner", EPHEMERAL_LABEL],
+    }
+}
+
+/// Cheapest server types first, followed by available equivalents with the
+/// same architecture, core count, and shared CPU type.
+fn server_types_for(arch: Arch, light: bool) -> &'static [&'static str] {
+    match (arch, light) {
+        (Arch::X64, true) => &["cx23", "cpx22"],
+        (Arch::X64, false) => &["cx33", "cpx32"],
+        (Arch::Arm64, _) => &["cax21"],
+    }
+}
+
+fn is_resource_unavailable(status: u16, body: &str) -> bool {
+    matches!(status, 400 | 409 | 412 | 503)
+        && serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/error/code")
+                    .and_then(|c| c.as_str())
+                    .map(str::to_owned)
+            })
+            .is_some_and(|code| code == "resource_unavailable")
 }
 
 fn detect_arch(labels: &[String]) -> Arch {
@@ -696,15 +742,17 @@ async fn delete_hcloud_server(cfg: &Config, server: &HcloudServer) -> Result<()>
     Ok(())
 }
 
-async fn generate_jit_config(cfg: &Config, runner_name: &str, arch: Arch) -> Result<String> {
+async fn generate_jit_config(
+    cfg: &Config,
+    runner_name: &str,
+    arch: Arch,
+    light: bool,
+) -> Result<String> {
     let url = format!(
         "https://api.github.com/orgs/{}/actions/runners/generate-jitconfig",
         cfg.github_org
     );
-    let labels = match arch {
-        Arch::X64 => vec!["self-hosted", "Linux", "X64", "hetzner", EPHEMERAL_LABEL],
-        Arch::Arm64 => vec!["self-hosted", "Linux", "ARM64", "hetzner", EPHEMERAL_LABEL],
-    };
+    let labels = runner_labels(arch, light);
     let payload = serde_json::json!({
         "name": runner_name,
         "runner_group_id": cfg.runner_group_id,
@@ -751,19 +799,34 @@ async fn spawn_ephemeral_vm(
     if existing_servers.len() >= cfg.max_concurrent_vms {
         return Ok("at-capacity");
     }
+    let arch = detect_arch(labels);
+    let light = is_light_job(labels);
+    if light && arch == Arch::Arm64 {
+        return Err(Error::RustError(
+            "tachyk-ephemeral-light supports only X64 jobs".into(),
+        ));
+    }
+    let needed_cores = if light {
+        EPHEMERAL_LIGHT_X64_CORES
+    } else {
+        EPHEMERAL_X64_CORES
+    };
     // Callers pass only ephemeral servers. Shared-core usage includes the
     // persistent runners and every other server in the project.
     let project_servers = list_all_servers(cfg).await?;
     if fresh_ephemeral_count(&project_servers) >= cfg.max_concurrent_vms {
         return Ok("at-capacity");
     }
-    if !shared_core_budget_allows(&project_servers, EPHEMERAL_X64_CORES) {
+    if !shared_core_budget_allows(&project_servers, needed_cores) {
         console_log!(
             "shared core budget exhausted: used={} limit={}; leaving job {} queued",
             shared_cores_in_use(&project_servers),
             SHARED_CORE_LIMIT,
             job_id
         );
+        if shared_core_budget_allows(&project_servers, EPHEMERAL_LIGHT_X64_CORES) {
+            return Ok("light-only");
+        }
         return Ok("at-capacity");
     }
 
@@ -775,18 +838,15 @@ async fn spawn_ephemeral_vm(
             "refusing to attach a protected firewall".into(),
         ));
     }
-    let arch = detect_arch(labels);
     let suffix = Date::now().as_millis() % 10000;
     let runner_name = format!("eph-{}-{}", job_id, suffix);
-    let jit_config = generate_jit_config(cfg, &runner_name, arch).await?;
+    let jit_config = generate_jit_config(cfg, &runner_name, arch, light).await?;
     let user_data = build_ephemeral_cloud_init(arch, &jit_config);
 
-    let server_type = match arch {
-        Arch::X64 => "cx33",
-        Arch::Arm64 => "cax21",
-    };
+    let server_types = server_types_for(arch, light);
+    let server_type = server_types[0];
     let location = if job_id % 2 == 0 { "fsn1" } else { "nbg1" };
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "name": runner_name,
         "server_type": server_type,
         "image": "ubuntu-24.04",
@@ -805,14 +865,32 @@ async fn spawn_ephemeral_vm(
         "user_data": user_data
     });
 
-    let (status, text) = http_json(
-        Method::Post,
-        "https://api.hetzner.cloud/v1/servers",
-        &cfg.hcloud_token,
-        "tachyk-runner-controller/0.1",
-        Some(payload.to_string()),
-    )
-    .await?;
+    let mut attempt = 0;
+    let (status, text) = loop {
+        payload["server_type"] = serde_json::json!(server_types[attempt]);
+        let (status, text) = http_json(
+            Method::Post,
+            "https://api.hetzner.cloud/v1/servers",
+            &cfg.hcloud_token,
+            "tachyk-runner-controller/0.1",
+            Some(payload.to_string()),
+        )
+        .await?;
+        // Retry only an explicit refusal to allocate the requested server type.
+        // A refused request creates no server, so the unused JIT configuration
+        // can be used for the equivalent type without starting a second VM.
+        if is_resource_unavailable(status, &text) && attempt + 1 < server_types.len() {
+            console_log!(
+                "server type {} unavailable for job {}; trying {}",
+                server_types[attempt],
+                job_id,
+                server_types[attempt + 1]
+            );
+            attempt += 1;
+            continue;
+        }
+        break (status, text);
+    };
     if status != 201 {
         if is_hetzner_limit_error(status, &text) {
             console_error!(
@@ -1102,12 +1180,18 @@ async fn run_reaper_and_reconciler(cfg: &Config) -> Result<()> {
     }
 
     let mut current_count = surviving.len();
+    let mut light_only = false;
     for job in candidates {
         if current_count >= cfg.max_concurrent_vms {
             break;
         }
         let jid_str = job.job_id.to_string();
         if active_job_ids.contains(&jid_str) {
+            continue;
+        }
+        // Use cores that are too few for an older standard job. This does not
+        // take capacity away from that job.
+        if light_only && !is_light_job(&job.labels) {
             continue;
         }
         match spawn_ephemeral_vm(
@@ -1128,6 +1212,9 @@ async fn run_reaper_and_reconciler(cfg: &Config) -> Result<()> {
                 );
                 active_job_ids.insert(jid_str);
                 current_count += 1;
+            }
+            Ok("light-only") => {
+                light_only = true;
             }
             Ok("at-capacity") | Ok("limit-exceeded") => {
                 console_log!(
@@ -1783,5 +1870,58 @@ mod fresh_capacity_and_fifo_tests {
             make("eph-2-1", EPHEMERAL_ROLE),
         ];
         assert_eq!(fresh_ephemeral_count(&servers), 2);
+    }
+    fn label_list(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn light_jobs_use_two_cores_and_cannot_receive_heavy_jobs() {
+        let light = label_list(&[
+            "self-hosted",
+            "Linux",
+            "X64",
+            "hetzner",
+            "tachyk-ephemeral-light",
+        ]);
+        let heavy = label_list(&["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]);
+        assert!(has_ephemeral_label(&light));
+        assert!(has_ephemeral_label(&heavy));
+        assert!(!has_ephemeral_label(&label_list(&[
+            "self-hosted",
+            "tachyk"
+        ])));
+        assert!(is_light_job(&light));
+        assert!(!is_light_job(&heavy));
+
+        let light_runner = runner_labels(Arch::X64, true);
+        let heavy_runner = runner_labels(Arch::X64, false);
+        assert!(light.iter().all(|l| light_runner.contains(&l.as_str())));
+        assert!(heavy.iter().all(|l| heavy_runner.contains(&l.as_str())));
+        assert!(!heavy.iter().all(|l| light_runner.contains(&l.as_str())));
+        assert!(!light.iter().all(|l| heavy_runner.contains(&l.as_str())));
+        for labels in [light_runner, heavy_runner] {
+            assert!(!labels.contains(&"tachyk"));
+        }
+        assert_eq!(server_types_for(Arch::X64, true), &["cx23", "cpx22"]);
+        assert_eq!(server_types_for(Arch::X64, false), &["cx33", "cpx32"]);
+        assert_eq!(server_types_for(Arch::Arm64, false), &["cax21"]);
+    }
+
+    #[test]
+    fn falls_back_only_when_server_type_is_unavailable() {
+        assert!(is_resource_unavailable(
+            412,
+            r#"{"error":{"code":"resource_unavailable","message":"error during placement"}}"#
+        ));
+        assert!(!is_resource_unavailable(
+            403,
+            r#"{"error":{"code":"resource_limit_exceeded","message":"server_shared_cores_limit"}}"#
+        ));
+        assert!(!is_resource_unavailable(500, "internal error"));
+        assert!(!is_resource_unavailable(
+            409,
+            r#"{"error":{"code":"uniqueness_error"}}"#
+        ));
     }
 }

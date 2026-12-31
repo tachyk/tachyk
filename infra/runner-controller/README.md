@@ -1,6 +1,6 @@
 # tachyk Ephemeral Runner Controller
 
-Pure-Rust Cloudflare Worker (WebAssembly) that provisions disposable per-job Hetzner Cloud VMs for `pull_request` workflows targeting `tachyk-ephemeral`.
+Pure-Rust Cloudflare Worker (WebAssembly) that provisions disposable per-job Hetzner Cloud VMs for `pull_request` workflows targeting `tachyk-ephemeral` or `tachyk-ephemeral-light`.
 
 ## Configuration
 
@@ -26,4 +26,4 @@ When all three are set, the controller mints a short-lived installation token. `
 
 ## Capacity and scheduling
 
-`MAX_CONCURRENT_VMS = 19` fits the observed Hetzner shared-core limit of 120. Before every create, the controller counts shared cores across the whole project and counts the current ephemeral VMs. When no older workflow run is queued, a webhook can create a VM immediately. When older runs are queued, the two-minute reconciler serves the queue oldest first. Resource-limit errors stop the current pass and leave jobs queued. See [CI Runners and Isolation](../../docs/ci-runners.md) for the build and deployment commands.
+`MAX_CONCURRENT_VMS = 36` leaves room for primary IPs while the shared-core budget enforces the observed Hetzner limit of 120. Standard jobs use four-core VMs; `tachyk-ephemeral-light` jobs use two-core VMs. If the cheaper CX type is unavailable, the controller falls back to the CPX type with the same number of cores. Before every create, the controller counts shared cores across the whole project and counts the current ephemeral VMs. When no older workflow run is queued, a webhook can create a VM immediately. When older runs are queued, the two-minute reconciler serves the queue oldest first. Resource-limit errors stop the current pass and leave jobs queued. See [CI Runners and Isolation](../../docs/ci-runners.md) for the build and deployment commands.

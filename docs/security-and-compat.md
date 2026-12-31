@@ -74,7 +74,7 @@ The server ignores `X-Remote-User` and `X-Remote-Group` by default. `--k8s-trust
 ## 6. Supply Chain & Immutable Appliance Posture
 
 - **Signed releases:** Every release tarball, `SHA256SUMS`, `SHA256SUMS-darwin`, the SPDX SBOM (`tachyk-<tag>-sbom.spdx.json`), the CycloneDX SBOM, and the SLSA provenance file (`tachyk-<version>.intoto.jsonl`) are signed with Sigstore Cosign keyless OIDC and ship with GitHub SLSA build provenance attestations (plus optional Apple Developer ID notarization for macOS). See [SECURITY.md](../SECURITY.md) for verification commands.
-- **Defensive security CI:** Every pull request and push to `main` that changes product files runs dependency auditing (`cargo-audit`, `cargo-deny`), a bounded `cargo-fuzz` smoke test, Schemathesis API contract fuzzing with a live unauthenticated-request rejection gate, RBAC, NetworkPolicy, Seccomp-BPF, Landlock, and mTLS regression tests, and Kubescape and kube-bench posture scans. See [Defensive Security CI](defensive-security-ci.md).
+- **Defensive security CI:** Every pull request and push to `main` that changes product files runs Schemathesis API contract fuzzing with a live unauthenticated-request rejection gate, RBAC, NetworkPolicy, Seccomp-BPF, Landlock, and mTLS regression tests, and Kubescape and kube-bench posture scans. The required security gates perform dependency auditing on every pull request, and ClusterFuzzLite runs on `main`, daily, and on pull requests that change fuzzing. See [Defensive Security CI](defensive-security-ci.md).
 - **Read-only UKI appliance:** For hardened immutable node deployments, see [appliance/README.md](../appliance/README.md) (`tachyk OS` UEFI Secure Boot UKI + `EROFS`/`composefs`/`fs-verity` + TPM 2.0 PCR 7/11).
 
 ## CVE coverage gate

@@ -129,6 +129,12 @@ fn check_workflow_runner_isolation(root: &Path) -> Result<String, String> {
                 .iter()
                 .position(is_job)
                 .map_or(lines.len(), |p| idx + 1 + p);
+            // Normalize only the light ephemeral label, so the light routes must
+            // still match the exact approved ephemeral routing expressions.
+            let normalized_runner = runner
+                .replace(r#""tachyk-ephemeral-light""#, r#""tachyk-ephemeral""#)
+                .replace("tachyk-ephemeral-light]", "tachyk-ephemeral]");
+            let runner = normalized_runner.as_str();
             let ephemeral_only =
                 runner == "runs-on: [self-hosted, Linux, X64, hetzner, tachyk-ephemeral]";
             let routes_pr_to_ephemeral = runner

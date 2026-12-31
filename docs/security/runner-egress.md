@@ -4,7 +4,7 @@ tachyk restricts outbound network access with StepSecurity on GitHub-hosted runn
 
 ## Pull Request Runners
 
-All Linux pull-request jobs, including cargo vet and reproducible builds, run on ephemeral Hetzner VMs (`tachyk-ephemeral`); trusted events run on persistent Hetzner runners. The `check` and `dco` jobs in `.github/workflows/ci.yml` also contain pinned `step-security/harden-runner` (`egress-policy: block`) steps. These steps are conditional on `runner.environment == 'github-hosted'` and are skipped on the Hetzner runners. Only explicitly listed HTTPS endpoints (`github.com`, `api.github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `static.rust-lang.org`, `crates.io`, `index.crates.io`, `static.crates.io`) are permitted.
+All Linux pull-request jobs, including cargo vet and reproducible builds, run on ephemeral Hetzner VMs (`tachyk-ephemeral` or `tachyk-ephemeral-light`); trusted events run on persistent Hetzner runners. The `check` and `dco` jobs in `.github/workflows/ci.yml` also contain pinned `step-security/harden-runner` (`egress-policy: block`) steps. These steps are conditional on `runner.environment == 'github-hosted'` and are skipped on the Hetzner runners. Only explicitly listed HTTPS endpoints (`github.com`, `api.github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `static.rust-lang.org`, `crates.io`, `index.crates.io`, `static.crates.io`) are permitted.
 
 ## Self-Hosted Release Runners (Hetzner)
 

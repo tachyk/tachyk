@@ -144,7 +144,7 @@
         "id": 3,
         "type": "stat",
         "title": "Hetzner Ephemeral Burn Rate",
-        "description": "Live hourly gross cost of active ephemeral PR VMs (cx33 0.0162 EUR/h, cax21 0.0200 EUR/h).",
+        "description": "Live hourly gross cost of active ephemeral PR VMs by server type (cx33 and cx23, cpx32 and cpx22 fallbacks, and cax21; prices are read from the Hetzner pricing API).",
         "datasource": {
           "type": "prometheus",
           "uid": "tachyk-dev-vm"
