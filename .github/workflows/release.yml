@@ -4,11 +4,18 @@ on:
   push:
     tags: ["v*"]
 
+# Serialize reruns for the same release tag without interrupting an active
+# build, signing, or publication.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
 jobs:
   build-linux:
+    name: build-linux
     environment: release
     strategy:
       matrix:
@@ -20,9 +27,12 @@ jobs:
             arch: aarch64
             runner: [self-hosted, Linux, X64, hetzner, tachyk]
     runs-on: ${{ matrix.runner }}
+    env:
+      BUILD_TARGET: ${{ matrix.target }}
+      BUILD_ARCH: ${{ matrix.arch }}
     permissions:
       contents: read
-      id-token: write
+      id-token: write # Obtain the OIDC identity token for keyless Cosign signing.
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,12 +69,12 @@ jobs:
           export SOURCE_DATE_EPOCH
           export CARGO_INCREMENTAL=0
           export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${HOME}/.cargo=/cargo"
-          cargo zigbuild --release --locked --target ${{ matrix.target }}.2.36 -p tachyk-cli
+          cargo zigbuild --release --locked --target "${BUILD_TARGET}.2.36" -p tachyk-cli
       - name: package
         run: |
-          name=tachyk-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}
+          name="tachyk-${GITHUB_REF_NAME}-linux-${BUILD_ARCH}"
           mkdir "$name"
-          cp target/${{ matrix.target }}/release/tachyk LICENSE NOTICE README.md "$name"/
+          cp "target/${BUILD_TARGET}/release/tachyk" LICENSE NOTICE README.md "$name"/
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner -cf - "$name" | gzip -n > "$name.tar.gz"
       - name: install packaging tools
@@ -75,9 +85,9 @@ jobs:
         working-directory: crates/tachyk-cli
         run: |
           version="${GITHUB_REF_NAME#v}"
-          cargo deb --no-build --locked --target ${{ matrix.target }} --deb-version "$version" --output ../..
+          cargo deb --no-build --locked --target "${BUILD_TARGET}" --deb-version "$version" --output ../..
           ln -snf ../../target target
-          cargo generate-rpm --target ${{ matrix.target }} --payload-compress gzip --set-metadata "version = \"$version\"" -o ../..
+          cargo generate-rpm --target "${BUILD_TARGET}" --payload-compress gzip --set-metadata "version = \"$version\"" -o ../..
           rm -f target
           ls -l ../../*.deb ../../*.rpm
       - uses: ./.github/actions/install-cosign
@@ -96,11 +106,12 @@ jobs:
             *.sigstore.json
 
   publish:
+    name: publish
     environment: release
     needs: [build-linux]
     runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     permissions:
-      contents: write
+      contents: write # Publish release files.
       id-token: write
       attestations: write
     steps:
@@ -170,6 +181,7 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/breaking-changes.md" --generate-notes ./*.tar.gz ./*.deb ./*.rpm ./SHA256SUMS ./*.spdx.json ./*.cdx.json ./*.intoto.jsonl ./*.sigstore.json
 
   build-macos:
+    name: build-macos
     environment: release
     runs-on: macos-latest
     env:
@@ -177,7 +189,7 @@ jobs:
     continue-on-error: true
     permissions:
       contents: read
-      id-token: write
+      id-token: write # Obtain the OIDC identity token for keyless Cosign signing.
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -264,13 +276,14 @@ jobs:
             *.sigstore.json
 
   publish-macos:
+    name: publish-macos
     environment: release
     needs: [publish, build-macos]
     if: needs.publish.result == 'success' && needs.build-macos.result == 'success'
     runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     continue-on-error: true
     permissions:
-      contents: write
+      contents: write # Publish release files.
       id-token: write
       attestations: write
     steps:
@@ -346,12 +359,13 @@ jobs:
         run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber ./*.tar.gz ./SHA256SUMS-darwin ./*.cdx.json ./*-darwin.intoto.jsonl ./*.sigstore.json
 
   publish-packages:
+    name: publish-packages
     needs: [publish, publish-macos]
     if: always() && needs.publish.result == 'success'
     runs-on: [self-hosted, Linux, X64, hetzner, tachyk]
     environment: release
     permissions:
-      contents: write
+      contents: write # Publish release files.
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
