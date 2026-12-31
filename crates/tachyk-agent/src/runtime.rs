@@ -2551,6 +2551,39 @@ pub fn write_oci_config(
     fs::write(workdir.join("config.json"), cfg)
 }
 
+/// Returns the `(soft, hard)` `RLIMIT_NOFILE` values written into OCI container configs.
+///
+/// The desired hard limit is 1048576, but an unprivileged runtime cannot raise the hard
+/// limit above the hard limit of the calling process, and crun aborts container creation
+/// when `setrlimit` fails with `EPERM`. Cap both values at the current hard limit so
+/// containers start on hosts with a lower limit, and never request a soft limit above
+/// the hard limit.
+fn container_nofile_limits() -> (u64, u64) {
+    const DESIRED_SOFT: u64 = 4096;
+    const DESIRED_HARD: u64 = 1_048_576;
+    #[cfg(unix)]
+    let host_hard = {
+        let mut rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `getrlimit` writes into a valid, fully initialized `rlimit`.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 {
+            rl.rlim_max
+        } else {
+            DESIRED_HARD
+        }
+    };
+    #[cfg(not(unix))]
+    let host_hard = DESIRED_HARD;
+    clamp_nofile_limits(DESIRED_SOFT, DESIRED_HARD, host_hard)
+}
+
+fn clamp_nofile_limits(desired_soft: u64, desired_hard: u64, host_hard: u64) -> (u64, u64) {
+    let hard = desired_hard.min(host_hard);
+    (desired_soft.min(hard), hard)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_oci_config_json(
     root_path: &str,
@@ -3282,6 +3315,7 @@ pub fn build_oci_config_json_with_subid(
         r#"{ "uid": 0, "gid": 0 }"#.to_string()
     };
 
+    let (nofile_soft, nofile_hard) = container_nofile_limits();
     let cfg = format!(
         r#"{{
   "ociVersion": "1.0.2",
@@ -3293,7 +3327,7 @@ pub fn build_oci_config_json_with_subid(
     "cwd": {},
     "noNewPrivileges": {},{}
     "rlimits": [
-      {{ "type": "RLIMIT_NOFILE", "hard": 1048576, "soft": 4096 }}
+      {{ "type": "RLIMIT_NOFILE", "hard": {nofile_hard}, "soft": {nofile_soft} }}
     ]
   }},
   "root": {{ "path": {}, "readonly": {} }},
