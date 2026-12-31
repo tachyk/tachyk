@@ -4,7 +4,7 @@ Bug reports and patches are welcome.
 
 ## Before sending a PR
 
-The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted jobs use the persistent pool, and pull request jobs use disposable per-job VMs. The only GitHub-hosted job is the macOS release build. See [CI/CD Runner Isolation](SECURITY.md#cicd-runner-isolation).
+The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted jobs use the persistent pool, and pull request jobs use disposable per-job VMs. The development metrics workflow additionally requires the `tachyk-metrics-writer` label to run on persistent runners that can reach the metrics server. The only GitHub-hosted job is the macOS release build. See [CI/CD Runner Isolation](SECURITY.md#cicd-runner-isolation).
 
 ```sh
 cargo xtask check
