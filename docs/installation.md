@@ -88,6 +88,8 @@ valid Sigstore signature; unsigned provenance is rejected.
 default and refuses unsigned, tampered, or wrong-identity binaries. By default,
 upgrades also require the signing certificate to name the target release tag.
 
+The public [Rekor Transparency Monitor](security/rekor-monitor.md) lists transparency log entries made by tachyk signing identities and fails when it finds an unexpected entry.
+
 ## Homebrew
 
 The formula in [`packaging/homebrew/tachyk.rb`](../packaging/homebrew/tachyk.rb)

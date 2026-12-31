@@ -32,7 +32,7 @@ State lives in memory and is made durable by an async group-commit WAL using
 - mTLS (TLS 1.3 via `aws-lc-rs`), required by default between multi-member Raft peers, with automatic certificate hot-rotation (`CertRotator`) and two-phase CA rotation (`tachyk cert rotate-ca`), optional FIPS 140-3 build profiles (`--features fips` / `--features fips-module`), K8s RBAC, Linux Landlock (`--landlock`) + Seccomp-BPF (`--seccomp`) self-sandboxing, `memfd_secret(2)` key storage for long-lived private keys with an automatic, logged locked-memory fallback (`--secret-memory`, reported by `tachyk doctor`), pure-Rust cgroup v2 enforcement, Prometheus `/metrics`, Cosign/SLSA signed releases, and a read-only `tachyk OS` UKI + `composefs` appliance (`appliance/`)
 - Opt-in [OpenStack Nova and Keystone integration](docs/openstack.md#9-native-nova-and-keystone-integration) (`--cloud-provider openstack`, default `none`): node metadata, removal of nodes whose Nova servers were deleted, and worker autoscaling. Available on main, in next release.
 - Optional [Linux kernel TLS](docs/ktls-offload.md) (`--ktls off|auto|on`, default `off`): offloads TLS records after a userspace `rustls` handshake, with fallback to userspace `rustls`. Disabled in FIPS builds. In the measured software-only benchmark, kTLS reduced userspace CPU but increased total CPU and lowered throughput. Available on main, in next release.
-- Signed installation and upgrades: Cosign verification by default in `install.sh`, offline `tachyk verify`, and `tachyk upgrade` that refuses unsigned or tampered artifacts. Available on main, in next release.
+- Signed installation and upgrades: Cosign verification by default in `install.sh`, offline `tachyk verify`, and `tachyk upgrade` that refuses unsigned or tampered artifacts. Available on main, in next release. See also the public [Rekor transparency monitor](docs/security/rekor-monitor.md).
 
 > Status: v0.6.0. APIs and on-disk formats may change before 1.0.
 
@@ -347,6 +347,8 @@ tachyk verify tachyk-v0.5.1-linux-x86_64.tar.gz \
   --provenance tachyk-0.5.1.intoto.jsonl
 ```
 
+Every six hours, the [Rekor transparency monitor](docs/security/rekor-monitor.md) audits the public Rekor log for signatures made by tachyk signing identities and publishes its report with the workflow run.
+
 ## Building
 
 ```sh
@@ -417,6 +419,7 @@ The repository's Linux CI workflows run on self-hosted Hetzner runners: trusted 
 - Encrypt secrets and rotate encryption keys: [Secrets Encryption at Rest](docs/secrets-encryption.md).
 - Encrypt traffic between workloads: [Pod-to-Pod mTLS and SPIFFE](docs/spiffe-mtls.md), or use [Linux Kernel TLS Offload](docs/ktls-offload.md).
 - Send audit logs to a SIEM: [SIEM Audit Log Streaming](docs/audit-streaming.md).
+- Check public transparency log entries for tachyk signing identities: [Rekor Transparency Monitor](docs/security/rekor-monitor.md).
 - Verify release signatures and report a vulnerability: [Security Policy](SECURITY.md).
 
 ### Extend
