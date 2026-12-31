@@ -9998,6 +9998,11 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
 
+    fn insecure_test_config(mut config: HttpShimConfig) -> HttpShimConfig {
+        config.auth = None;
+        config
+    }
+
     async fn serve_k8s_http_on_listener<F>(
         listener: tokio::net::TcpListener,
         store: std::sync::Arc<tachyk_store::Store>,
@@ -10309,10 +10314,7 @@ mod tests {
             let _ = serve_k8s_http_on_listener_with_config(
                 listener,
                 store,
-                HttpShimConfig {
-                    auth: None,
-                    ..HttpShimConfig::default()
-                },
+                insecure_test_config(HttpShimConfig::default()),
                 async {
                     let _ = rx.await;
                 },
@@ -10372,11 +10374,10 @@ Host: localhost
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = oneshot::channel::<()>();
-        let cfg = HttpShimConfig {
+        let cfg = insecure_test_config(HttpShimConfig {
             bookmark_interval: Duration::from_millis(80),
-            auth: None,
             ..HttpShimConfig::default()
-        };
+        });
         let srv = tokio::spawn(async move {
             let _ = serve_k8s_http_on_listener_with_config(listener, store, cfg, async {
                 let _ = rx.await;
@@ -14002,10 +14003,7 @@ Host: localhost
             let _ = serve_k8s_http_on_listener_with_config(
                 listener,
                 store,
-                HttpShimConfig {
-                    auth: None,
-                    ..HttpShimConfig::default()
-                },
+                insecure_test_config(HttpShimConfig::default()),
                 async move {
                     let _ = rx.await;
                 },
@@ -14164,10 +14162,7 @@ Connection: close
             let _ = serve_k8s_http_on_listener_with_config(
                 listener,
                 store,
-                HttpShimConfig {
-                    auth: None,
-                    ..HttpShimConfig::default()
-                },
+                insecure_test_config(HttpShimConfig::default()),
                 async move {
                     let _ = rx.await;
                 },
@@ -14322,10 +14317,7 @@ Connection: close
             let _ = serve_k8s_http_on_listener_with_config(
                 listener,
                 store,
-                HttpShimConfig {
-                    auth: None,
-                    ..HttpShimConfig::default()
-                },
+                insecure_test_config(HttpShimConfig::default()),
                 async move {
                     let _ = rx.await;
                 },
