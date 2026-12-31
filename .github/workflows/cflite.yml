@@ -18,6 +18,8 @@ jobs:
     runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     permissions:
       contents: read
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-12-25
     concurrency:
       group: ${{ github.workflow }}-${{ matrix.sanitizer }}-${{ github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
