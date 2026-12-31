@@ -51,3 +51,9 @@ At startup `RuntimeCapabilities::probe()` selects the strongest working backend 
   - `tachyk bench-agent --addr <uds|tcp> [--pods 100] [--runtime auto|sandbox|linux-ns|oci]`
 - **Projected & Downward API Volumes + Env Expansion:** Standalone `downwardAPI` volumes (`fieldRef` and `resourceFieldRef` with `divisor`), combined `projected` volumes (`configMap`, `secret`, `downwardAPI`, `serviceAccountToken`) using atomic `..data` symlink swaps, and `env.rs` resolving `envFrom`, `valueFrom`, and Kubernetes `$(VAR_NAME)` / `$(LITERAL)` expansion across container `env`, `command`, and `args`.
 - **Tests:** `crates/tachyk-agent/tests/agent_e2e.rs` plus unit tests across `volumes.rs`, `env.rs`, `csi.rs`, `probes.rs`, `streams.rs`, `runtime.rs`, and `oci_image.rs`.
+
+## Workload file descriptor limits and pod addresses
+
+OCI workload containers start with a soft `RLIMIT_NOFILE` of 4096 and a hard limit of 1048576, so workloads such as Memcached can raise their own open-file limit.
+
+When the agent restarts, it reserves pod addresses that existing `tachyk-*` pod network namespaces still hold. If a stored pod address is held by another pod namespace, the agent allocates a new address instead of reusing it.

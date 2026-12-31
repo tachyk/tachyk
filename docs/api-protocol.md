@@ -42,7 +42,7 @@
   - `admissionregistration.k8s.io/v1`: `validatingwebhookconfigurations`, `mutatingwebhookconfigurations`, `validatingadmissionpolicies`.
   - `apiextensions.k8s.io/v1`: dynamic `CustomResourceDefinition` registry with live `/apis` and `/apis/{group}` discovery, namespaced and cluster-scoped custom resource CRUD/List/Patch/Watch, and `/status` subresources.
   - Isolated `/status` subresource handling (spec updates preserve status, `PUT /status` and `PATCH /status` preserve spec and enforce optimistic concurrency `409 Conflict` on stale `resourceVersion`).
-  - Full Swagger 2.0 `GET /openapi/v2` document including built-in schemas and dynamically registered CRDs, plus `GET /version`, `/healthz`, `/livez`, `/readyz`, and `fieldSelector` / `labelSelector` filtering on `LIST`.
+  - Full Swagger 2.0 `GET /openapi/v2` document including built-in schemas and dynamically registered CRDs, served as gnostic protobuf when the client accepts `application/com.github.proto-openapi.spec.v2@v1.0+protobuf` (the media type client-go sends) or its dotted form, and as JSON otherwise, plus `GET /version`, `/healthz`, `/livez`, `/readyz`, and `fieldSelector` / `labelSelector` filtering on `LIST`.
 - **All four Kubernetes `PATCH` modes:**
   - JSON Patch (`application/json-patch+json`, RFC 6902 including `test` with `422` mismatch)
   - JSON Merge Patch (`application/merge-patch+json`, RFC 7386)

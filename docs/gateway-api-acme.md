@@ -10,7 +10,7 @@ The core Gateway API resources are registered in the Kubernetes HTTP API shim (`
 
 | Resource | Scope | Capabilities |
 | --- | --- | --- |
-| `GatewayClass` | Cluster | Controller discovery (`tachyk.dev/gateway-controller`) |
+| `GatewayClass` | Cluster | Controller discovery (`tachyk.dev/gateway-controller`), automatic `Accepted` status |
 | `Gateway` | Namespaced | HTTP/HTTPS listeners, exact & wildcard hostnames, `tls.certificateRefs` (Kubernetes TLS `Secret`s), automatic `Accepted`/`Programmed` status reconciliation |
 | `HTTPRoute` | Namespaced | Exact/wildcard hostname matching, `Exact`/`PathPrefix`/`RegularExpression` (bounded ReDoS-safe Thompson NFA) path matching, header & query parameter matching, weighted backend splitting, `RequestHeaderModifier`, `ResponseHeaderModifier`, `RequestRedirect` (e.g., HTTP-to-HTTPS 301/302), `URLRewrite`, per-route timeouts, and WebSocket upgrades |
 | `TLSRoute` | Namespaced | SNI hostname matching and weighted backend selection |
