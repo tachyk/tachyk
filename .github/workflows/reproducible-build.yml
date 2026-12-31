@@ -4,21 +4,15 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-  pull_request:
-    paths:
-      - ".github/actions/isolate-cargo-home/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".github/workflows/reproducible-build.yml"
-      - ".github/workflows/release.yml"
+  schedule:
+    - cron: "37 1 * * 0"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -89,7 +83,7 @@ jobs:
   compare:
     name: compare
     needs: [build-a, build-b]
-    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral-light"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

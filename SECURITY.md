@@ -33,6 +33,9 @@ installer.
 
 ## CI/CD Runner Isolation
 
+Light pull request jobs use the label `[self-hosted, Linux, X64, hetzner, tachyk-ephemeral-light]` on two-core disposable VMs in the same ephemeral runner group. These VMs follow the same isolation, hardening, and single-use rules as the standard `tachyk-ephemeral` VMs.
+
+
 Pull-request workflows (`pull_request` / `pull_request_target`) in the tachyk repositories run on disposable per-job Hetzner VMs labeled `tachyk-ephemeral`, so untrusted code does not execute on persistent build infrastructure. Trusted `push` builds on protected `main`, signed `v*` release tags (`release.yml`), and scheduled or maintainer-dispatched checks run on the persistent self-hosted Linux runner pool. The private repositories `tachyk-enterprise`, `tachyk-crm`, and `tavrend-site` also run `pull_request` jobs on those ephemeral VMs. See [CI Runner Isolation](#ci-runner-isolation).
 
 ## Secure Product Defaults
@@ -119,7 +122,7 @@ Per-finding details from Code Scanning, Trivy, Semgrep, and security advisories 
 - **Protected release environment & tag rulesets**: `release.yml` jobs require the `release` GitHub environment, restricted exclusively to `v*` tags. Repository tag rulesets prevent non-admin creation, movement, or deletion of `v*` tags.
 - **Runner egress allowlists**: New cargo vet and reproducible-build jobs run on ephemeral Hetzner VMs for pull requests and on persistent Hetzner runners for trusted events. The `check` and `dco` jobs also define pinned `step-security/harden-runner` (`egress-policy: block`) steps that run only on GitHub-hosted runners and are skipped on Hetzner. Self-hosted Hetzner release runners have a documented `nftables` egress allowlist that is not applied by this change ([Runner Egress Controls](docs/security/runner-egress.md)).
 - **Reproducible builds**: `rust-toolchain.toml` pins the compiler toolchain; release builds set `SOURCE_DATE_EPOCH`, `--remap-path-prefix`, `CARGO_INCREMENTAL=0`, and `--locked`. `.github/workflows/reproducible-build.yml` verifies identical SHA-256 digests across two independent builders ([Reproducible Builds](docs/security/reproducible-builds.md)).
-- **Dependency auditing**: `cargo vet` (`supply-chain/`) imports public audit sets (Mozilla, Google, Bytecode Alliance, Embark Studios) and runs in CI on every pull request.
+- **Dependency auditing**: `cargo vet` (`supply-chain/`) imports public audit sets (Mozilla, Google, Bytecode Alliance, Embark Studios) and runs in CI on every pull request except documentation-only pull requests, which do not change dependencies.
 
 ## Kubernetes and Upstream CVE Coverage
 

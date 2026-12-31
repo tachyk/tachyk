@@ -31,12 +31,25 @@ source and recorded evidence. See the
 [documentation update matrix](docs/maintenance/docs-update-matrix.md) for the
 artifacts that each kind of change must update.
 
-Pull request workflows run on disposable per-job Hetzner VMs (`tachyk-ephemeral`); see [CI Runners and Isolation](docs/ci-runners.md).
+Pull request workflows run on disposable per-job Hetzner VMs (`tachyk-ephemeral`, or `tachyk-ephemeral-light` for two-core jobs); see [CI Runners and Isolation](docs/ci-runners.md).
 
 Pull requests that change only documentation or static files (`*.md`,
-`docs/`, `assets/`, `LICENSE*`, `NOTICE`) take the CI fast path: the required
-`check` job runs `cargo xtask hygiene` and `cargo xtask docs-check` and skips
-the Rust build, lint, and test steps, except for building `xtask` itself.
+`docs/`, `assets/`, `LICENSE*`, `NOTICE`) take the CI fast path: the lightweight
+`dco` job verifies sign-offs and runs `cargo xtask hygiene` and `cargo xtask docs-check`.
+The required `check` job and `cargo-vet` are then skipped. GitHub treats the skipped
+required job as successful. The `ci` and `security-gates` workflows start for every
+pull request, and all required security gates run even for documentation-only changes.
+
+A new push to a pull request cancels the older run of the same workflow for that
+pull request. Runs for `main`, tags, and releases are not cancelled by pull request
+concurrency.
+
+Only `.github/workflows/ci.yml` runs workspace formatting, Clippy, and the full test
+suite. Dependency auditing runs in the required security gates. The reproducible
+build runs on `main`, release tags, manually, and weekly. Container images are built
+on `main` and release tags, and on pull requests that change container packaging.
+Fuzzing runs on `main`, daily, and on pull requests that change the fuzzing setup.
+See [Defensive Security CI](docs/defensive-security-ci.md).
 
 - One logical change per PR. Keep refactors separate from behavior changes.
 - When adding or changing a CVE coverage entry under `security/cve-coverage/`, record a per-advisory `assessment` for every non-Kubernetes advisory and run `cargo xtask upstream-cve-check --offline`. The gate fails if an assessment is missing.

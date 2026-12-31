@@ -3,6 +3,9 @@ name: ci
 on:
   push:
     branches: [main]
+  # Start for every pull request so the required check always reports.
+  # Documentation-only pull requests are handled by the lightweight dco job;
+  # the heavy jobs are then skipped, which GitHub counts as a successful check.
   pull_request:
 
 env:
@@ -12,12 +15,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
     name: check
+    needs: [dco]
+    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && needs.dco.outputs.docs_only == 'true') }}
     # Untrusted pull_request workflows run on ephemeral per-job Hetzner VMs
     # so they never execute on persistent self-hosted release hosts.
     runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
@@ -81,9 +86,11 @@ jobs:
 
   dco:
     name: dco
+    outputs:
+      docs_only: ${{ steps.changes.outputs.run_rust == 'false' && 'true' || 'false' }}
     if: github.event_name == 'pull_request'
     # pull_request-only job: always run on a disposable per-job Hetzner VM.
-    runs-on: [self-hosted, Linux, X64, hetzner, tachyk-ephemeral] # zizmor: ignore[self-hosted-runner]
+    runs-on: [self-hosted, Linux, X64, hetzner, tachyk-ephemeral-light] # zizmor: ignore[self-hosted-runner]
     steps:
       - name: Harden runner egress
         if: runner.environment == 'github-hosted'
@@ -110,6 +117,14 @@ jobs:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Detect docs-only PR
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: cargo xtask ci-scope
+
       - name: Verify DCO sign-offs
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -123,9 +138,18 @@ jobs:
           fi
           cargo xtask dco --range "$BASE_SHA..$HEAD_SHA" "${opts[@]}"
 
+      - name: Hygiene for documentation-only pull request
+        if: steps.changes.outputs.run_rust == 'false'
+        run: cargo xtask hygiene
+      - name: Documentation drift gate for documentation-only pull request
+        if: steps.changes.outputs.run_rust == 'false'
+        run: cargo xtask docs-check
+
   cargo-vet:
     name: cargo-vet
-    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
+    needs: [dco]
+    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && needs.dco.outputs.docs_only == 'true') }}
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["self-hosted", "Linux", "X64", "hetzner", "tachyk-ephemeral-light"]' || '["self-hosted", "Linux", "X64", "hetzner", "tachyk"]') }} # zizmor: ignore[self-hosted-runner]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

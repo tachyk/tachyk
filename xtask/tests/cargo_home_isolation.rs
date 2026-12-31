@@ -528,17 +528,7 @@ fn rustup_homes_contain_independent_complete_pinned_toolchains() {
 #[test]
 fn fuzz_lockfile_audits_use_the_pinned_project_compiler() {
     let workflow = yaml(&root().join(".github/workflows/defensive-security.yml"));
-    let steps = workflow["jobs"]["dependency-audit"]["steps"]
-        .as_array()
-        .unwrap();
-    let audits: Vec<&Value> = steps
-        .iter()
-        .filter(|s| s["working-directory"] == "fuzz")
-        .collect();
-    assert_eq!(audits.len(), 2);
-    for step in audits {
-        assert_eq!(step["env"]["RUSTUP_TOOLCHAIN"], "1.100.1");
-    }
+    assert!(workflow["jobs"].get("dependency-audit").is_none());
 
     let gates = yaml(&root().join(".github/workflows/security-gates.yml"));
     let gate_audits: Vec<&Value> = gates["jobs"]["dependency-audit-gate"]["steps"]

@@ -1,7 +1,13 @@
 name: ClusterFuzzLite
 
 on:
+  # Every change to main and the daily schedule run all fuzz targets.
+  # Pull requests run them only when they change the fuzzing setup.
   pull_request:
+    paths:
+      - fuzz/**
+      - .clusterfuzzlite/**
+      - .github/workflows/cflite.yml
   push:
     branches: [main]
   schedule:
@@ -9,6 +15,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   fuzz:
@@ -20,9 +30,6 @@ jobs:
       contents: read
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-12-25
-    concurrency:
-      group: ${{ github.workflow }}-${{ matrix.sanitizer }}-${{ github.ref }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     strategy:
       fail-fast: false
       matrix:
