@@ -100,6 +100,9 @@ struct Config {
     max_vm_lifetime_secs: u64,
     watched_repos: Vec<String>,
     github_token: String,
+    github_app_id: Option<String>,
+    github_app_installation_id: Option<String>,
+    github_app_private_key: Option<String>,
     hcloud_token: String,
     webhook_secret: String,
 }
@@ -134,7 +137,17 @@ impl Config {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        let github_token = env.secret("GITHUB_TOKEN")?.to_string();
+        let github_app_id = optional_secret(env, "GITHUB_APP_ID");
+        let github_app_installation_id = optional_secret(env, "GITHUB_APP_INSTALLATION_ID");
+        let github_app_private_key = optional_secret(env, "GITHUB_APP_PRIVATE_KEY");
+        let github_token = if github_app_id.is_some()
+            && github_app_installation_id.is_some()
+            && github_app_private_key.is_some()
+        {
+            String::new()
+        } else {
+            env.secret("GITHUB_TOKEN")?.to_string()
+        };
         let hcloud_token = env.secret("HCLOUD_TOKEN")?.to_string();
         let webhook_secret = env.secret("WEBHOOK_SECRET")?.to_string();
         Ok(Self {
@@ -145,9 +158,99 @@ impl Config {
             max_vm_lifetime_secs,
             watched_repos,
             github_token,
+            github_app_id,
+            github_app_installation_id,
+            github_app_private_key,
             hcloud_token,
             webhook_secret,
         })
+    }
+}
+
+fn b64url(data: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
+}
+
+/// Builds a GitHub App JWT (RS256) valid for nine minutes.
+fn github_app_jwt(app_id: &str, private_key_pem: &str, now_secs: u64) -> Result<String> {
+    use rsa::pkcs1::DecodeRsaPrivateKey;
+    use rsa::pkcs8::DecodePrivateKey;
+    use rsa::sha2::Sha256;
+    use rsa::signature::{SignatureEncoding, Signer};
+    use rsa::{pkcs1v15::SigningKey, PrivateKey};
+
+    let pem = private_key_pem.replace("\\n", "\n");
+    let key = PrivateKey::from_pkcs8_pem(&pem)
+        .or_else(|_| PrivateKey::from_pkcs1_pem(&pem))
+        .map_err(|_| Error::RustError("invalid GitHub App private key".into()))?;
+    let header = b64url(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let claims = serde_json::json!({
+        "iat": now_secs.saturating_sub(60),
+        "exp": now_secs + 540,
+        "iss": app_id,
+    });
+    let payload = b64url(claims.to_string().as_bytes());
+    let signing_input = format!("{header}.{payload}");
+    let signer = SigningKey::<Sha256>::new(key);
+    let signature = signer.sign(signing_input.as_bytes());
+    Ok(format!("{signing_input}.{}", b64url(&signature.to_vec())))
+}
+
+#[derive(Debug, Deserialize)]
+struct InstallationTokenResponse {
+    token: String,
+}
+
+/// Exchanges a GitHub App JWT for a short-lived installation access token.
+async fn mint_installation_token(
+    app_id: &str,
+    installation_id: &str,
+    private_key_pem: &str,
+) -> Result<String> {
+    let now_secs = (Date::now().as_millis() / 1000) as u64;
+    let jwt = github_app_jwt(app_id, private_key_pem, now_secs)?;
+    let url = format!("https://api.github.com/app/installations/{installation_id}/access_tokens");
+    let (status, text) = http_json(
+        Method::Post,
+        &url,
+        &jwt,
+        "tachyk-runner-controller/0.1",
+        Some("{}".to_string()),
+    )
+    .await?;
+    if status != 201 {
+        return Err(Error::RustError(format!(
+            "github installation token request failed: status={status}"
+        )));
+    }
+    let parsed: InstallationTokenResponse =
+        serde_json::from_str(&text).map_err(|e| Error::RustError(e.to_string()))?;
+    Ok(parsed.token)
+}
+
+fn optional_secret(env: &Env, name: &str) -> Option<String> {
+    env.secret(name)
+        .ok()
+        .map(|v| v.to_string())
+        .filter(|v| !v.trim().is_empty())
+}
+
+impl Config {
+    /// Uses a short-lived GitHub App installation token when the App secrets
+    /// are configured; otherwise falls back to the personal access token.
+    async fn resolve_github_token(&mut self) -> Result<()> {
+        if let (Some(app_id), Some(installation_id), Some(key)) = (
+            self.github_app_id.as_deref(),
+            self.github_app_installation_id.as_deref(),
+            self.github_app_private_key.as_deref(),
+        ) {
+            self.github_token = mint_installation_token(app_id, installation_id, key).await?;
+        }
+        if self.github_token.is_empty() {
+            return Err(Error::RustError("no GitHub credential configured".into()));
+        }
+        Ok(())
     }
 }
 
@@ -336,7 +439,52 @@ async fn list_ephemeral_servers(cfg: &Config) -> Result<Vec<HcloudServer>> {
     Ok(parsed.servers)
 }
 
-async fn delete_hcloud_server(cfg: &Config, server_id: u64) -> Result<()> {
+/// Hetzner server IDs the controller must never delete: protected project
+/// servers and the dedicated persistent runner servers.
+const PROTECTED_SERVER_IDS: &[u64] = &[
+    42_307_980,  // cloud.eu.fastnetworks.biz
+    183_209_323, // tachyk-obs
+    183_885_362, // hetzner-4
+    183_885_369, // hetzner-5
+    183_892_402, // hetzner-6
+    183_892_411, // hetzner-7
+    183_892_414, // hetzner-8
+];
+const CONTROLLER_MANAGER: &str = "tachyk-runner-controller";
+const EPHEMERAL_NAME_PREFIX: &str = "eph-";
+
+/// Returns true only for servers this controller created: label
+/// managed_by=tachyk-runner-controller, label role=tachyk-ephemeral-runner,
+/// name prefix eph-, and an ID and name outside the protected set.
+fn may_delete_server(server: &HcloudServer) -> bool {
+    if PROTECTED_SERVER_IDS.contains(&server.id) {
+        return false;
+    }
+    if server.name.starts_with("hetzner-") {
+        return false;
+    }
+    if !server.name.starts_with(EPHEMERAL_NAME_PREFIX) {
+        return false;
+    }
+    if server.labels.get("managed_by").map(String::as_str) != Some(CONTROLLER_MANAGER) {
+        return false;
+    }
+    if server.labels.get("role").map(String::as_str) != Some(EPHEMERAL_ROLE) {
+        return false;
+    }
+    true
+}
+
+async fn delete_hcloud_server(cfg: &Config, server: &HcloudServer) -> Result<()> {
+    if !may_delete_server(server) {
+        console_error!(
+            "refusing to delete server {} ({}): not a controller-managed ephemeral runner",
+            server.name,
+            server.id
+        );
+        return Ok(());
+    }
+    let server_id = server.id;
     let url = format!("https://api.hetzner.cloud/v1/servers/{}", server_id);
     let (status, _text) = http_json(
         Method::Delete,
@@ -355,7 +503,7 @@ async fn delete_hcloud_server(cfg: &Config, server_id: u64) -> Result<()> {
     Ok(())
 }
 
-async fn generate_jit_config(cfg: &Config, job_id: u64, arch: Arch) -> Result<String> {
+async fn generate_jit_config(cfg: &Config, runner_name: &str, arch: Arch) -> Result<String> {
     let url = format!(
         "https://api.github.com/orgs/{}/actions/runners/generate-jitconfig",
         cfg.github_org
@@ -365,7 +513,7 @@ async fn generate_jit_config(cfg: &Config, job_id: u64, arch: Arch) -> Result<St
         Arch::Arm64 => vec!["self-hosted", "Linux", "ARM64", "hetzner", EPHEMERAL_LABEL],
     };
     let payload = serde_json::json!({
-        "name": format!("eph-{}", job_id),
+        "name": runner_name,
         "runner_group_id": cfg.runner_group_id,
         "labels": labels,
         "work_folder": "_work"
@@ -408,7 +556,9 @@ async fn spawn_ephemeral_vm(
     }
 
     let arch = detect_arch(labels);
-    let jit_config = generate_jit_config(cfg, job_id, arch).await?;
+    let suffix = Date::now().as_millis() % 10000;
+    let runner_name = format!("eph-{}-{}", job_id, suffix);
+    let jit_config = generate_jit_config(cfg, &runner_name, arch).await?;
     let user_data = build_ephemeral_cloud_init(arch, &jit_config);
 
     let server_type = match arch {
@@ -417,7 +567,7 @@ async fn spawn_ephemeral_vm(
     };
     let location = if job_id % 2 == 0 { "fsn1" } else { "nbg1" };
     let payload = serde_json::json!({
-        "name": format!("eph-{}", job_id),
+        "name": runner_name,
         "server_type": server_type,
         "image": "ubuntu-24.04",
         "location": location,
@@ -459,7 +609,7 @@ async fn delete_vm_for_completed_job(cfg: &Config, runner_name: Option<&str>) ->
     let mut deleted = 0;
     for srv in servers {
         if srv.name == rname {
-            delete_hcloud_server(cfg, srv.id).await?;
+            delete_hcloud_server(cfg, &srv).await?;
             deleted += 1;
         }
     }
@@ -513,7 +663,7 @@ async fn run_reaper_and_reconciler(cfg: &Config) -> Result<()> {
                 expired,
                 powered_off
             );
-            let _ = delete_hcloud_server(cfg, srv.id).await;
+            let _ = delete_hcloud_server(cfg, &srv).await;
         } else {
             if let Some(jid) = srv.labels.get("gh_job_id") {
                 active_job_ids.insert(jid.clone());
@@ -614,7 +764,8 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         return Response::error("not found", 404);
     }
 
-    let cfg = Config::from_env(&env)?;
+    let mut cfg = Config::from_env(&env)?;
+    cfg.resolve_github_token().await?;
     let sig_header = req
         .headers()
         .get("X-Hub-Signature-256")?
@@ -673,7 +824,11 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
 #[event(scheduled)]
 async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     match Config::from_env(&env) {
-        Ok(cfg) => {
+        Ok(mut cfg) => {
+            if let Err(e) = cfg.resolve_github_token().await {
+                console_error!("github credential error: {:?}", e);
+                return;
+            }
             if let Err(e) = run_reaper_and_reconciler(&cfg).await {
                 console_error!("scheduled reaper/reconciler error: {:?}", e);
             }
@@ -681,5 +836,163 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         Err(e) => {
             console_error!("config error in scheduled handler: {:?}", e);
         }
+    }
+}
+
+#[cfg(test)]
+mod delete_guard_tests {
+    use super::*;
+
+    fn server(id: u64, name: &str, managed_by: Option<&str>, role: Option<&str>) -> HcloudServer {
+        let mut labels = HashMap::new();
+        if let Some(v) = managed_by {
+            labels.insert("managed_by".to_string(), v.to_string());
+        }
+        if let Some(v) = role {
+            labels.insert("role".to_string(), v.to_string());
+        }
+        HcloudServer {
+            id,
+            name: name.to_string(),
+            status: "running".to_string(),
+            created: "2026-12-31T00:00:00+00:00".to_string(),
+            labels,
+        }
+    }
+
+    #[test]
+    fn allows_controller_managed_ephemeral_server() {
+        let s = server(
+            183_999_001,
+            "eph-163669249445-386",
+            Some("tachyk-runner-controller"),
+            Some("tachyk-ephemeral-runner"),
+        );
+        assert!(may_delete_server(&s));
+    }
+
+    #[test]
+    fn denies_protected_server_ids_even_with_ephemeral_labels() {
+        for id in [
+            42_307_980,
+            183_209_323,
+            183_885_362,
+            183_885_369,
+            183_892_402,
+            183_892_411,
+            183_892_414,
+        ] {
+            let s = server(
+                id,
+                "eph-1-1",
+                Some("tachyk-runner-controller"),
+                Some("tachyk-ephemeral-runner"),
+            );
+            assert!(!may_delete_server(&s), "protected id {id} must be denied");
+        }
+    }
+
+    #[test]
+    fn denies_persistent_runner_names() {
+        let s = server(
+            183_999_002,
+            "hetzner-4",
+            Some("tachyk-runner-controller"),
+            Some("tachyk-ephemeral-runner"),
+        );
+        assert!(!may_delete_server(&s));
+    }
+
+    #[test]
+    fn denies_missing_or_foreign_managed_by_label() {
+        let missing = server(
+            183_999_003,
+            "eph-2-2",
+            None,
+            Some("tachyk-ephemeral-runner"),
+        );
+        let foreign = server(
+            183_999_004,
+            "eph-3-3",
+            Some("someone-else"),
+            Some("tachyk-ephemeral-runner"),
+        );
+        assert!(!may_delete_server(&missing));
+        assert!(!may_delete_server(&foreign));
+    }
+
+    #[test]
+    fn denies_non_ephemeral_name_or_role() {
+        let name = server(
+            183_999_005,
+            "gb366-bench-1",
+            Some("tachyk-runner-controller"),
+            Some("tachyk-ephemeral-runner"),
+        );
+        let role = server(
+            183_999_006,
+            "eph-4-4",
+            Some("tachyk-runner-controller"),
+            Some("tachyk-persistent-runner"),
+        );
+        assert!(!may_delete_server(&name));
+        assert!(!may_delete_server(&role));
+    }
+}
+
+#[cfg(test)]
+mod github_app_jwt_tests {
+    use super::*;
+    use base64::Engine;
+    use rsa::pkcs1::DecodeRsaPrivateKey;
+    use rsa::pkcs8::DecodePrivateKey;
+    use rsa::signature::Verifier;
+    use rsa::{pkcs1v15::VerifyingKey, PrivateKey};
+
+    fn throwaway_key() -> String {
+        let out = std::process::Command::new("openssl")
+            .args(["genrsa", "2048"])
+            .output()
+            .expect("openssl genrsa");
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    fn jwt_is_rs256_and_verifies() {
+        let pem = throwaway_key();
+        let jwt = github_app_jwt("12345", &pem, 1_800_000_000).unwrap();
+        let parts: Vec<&str> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(parts[0])
+            .unwrap();
+        assert_eq!(header, br#"{"alg":"RS256","typ":"JWT"}"#);
+        let claims: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(parts[1])
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(claims["iss"], "12345");
+        assert_eq!(
+            claims["exp"].as_u64().unwrap() - claims["iat"].as_u64().unwrap(),
+            600
+        );
+        let key = PrivateKey::from_pkcs8_pem(&pem)
+            .or_else(|_| PrivateKey::from_pkcs1_pem(&pem))
+            .unwrap();
+        let sig_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(parts[2])
+            .unwrap();
+        let sig = rsa::pkcs1v15::Signature::try_from(sig_bytes.as_slice()).unwrap();
+        let verifier = VerifyingKey::<rsa::sha2::Sha256>::new(key.to_public_key());
+        let input = format!("{}.{}", parts[0], parts[1]);
+        verifier.verify(input.as_bytes(), &sig).unwrap();
+    }
+
+    #[test]
+    fn jwt_rejects_invalid_private_key() {
+        assert!(github_app_jwt("1", "not a pem", 1_800_000_000).is_err());
     }
 }
