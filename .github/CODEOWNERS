@@ -1,3 +1,18 @@
 # Default owners for every file in the repository.
 # Additional team members can be added here as they join the tachyk organization.
 * @jhelbling
+
+# Security-critical paths: CI/CD, release signing, installer, auth, Cells, and supply-chain policy.
+/.github/ @jhelbling
+/.github/workflows/release.yml @jhelbling
+/install.sh @jhelbling
+/packaging/ @jhelbling
+/SECURITY.md @jhelbling
+/supply-chain/ @jhelbling
+/rust-toolchain.toml @jhelbling
+/deny.toml @jhelbling
+/crates/tachyk-security/ @jhelbling
+/crates/tachyk-api/src/auth* @jhelbling
+/crates/tachyk-compat/src/cell* @jhelbling
+/crates/tachyk-compat/src/policy_resources.rs @jhelbling
+/crates/tachyk-cli/src/main.rs @jhelbling
